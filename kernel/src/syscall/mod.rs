@@ -5542,7 +5542,13 @@ pub fn sys_surface_destroy(cap_slot: usize, surface_id: u32) -> Result<(), Sysca
         .map_err(|_| SyscallResult::PermissionDenied);
     drop(display);
     drop(kms);
-    crate::drivers::input::INPUT_PIPELINE.lock().clear();
+    // WHY no input cleanup here: the input pipeline is keyed by TASK, not by
+    // surface. This call used to clear every queued event on the device, so
+    // one application leaving wiped the taps and keys that another
+    // application had not read yet -- the browser lost the tap that opened its
+    // address field whenever a second app exited. A task's own queued events
+    // are dropped by the task-exit path (`drivers::input::cleanup_task`), which
+    // is the only moment the platform knows the task is really gone.
     res
 }
 

@@ -99,7 +99,7 @@ def test_queue_overflow_and_backpressure_bounds():
     must(inp, "RouteOutcome::Dropped", "dropped event outcome")
     must(inp, "RouteOutcome::ReplacedOldest", "evicted event outcome")
     must(inp, "[INPUT DROP]", "truthful report of a discarded input event")
-    must(inp, "routed = pipe.route_to_task(TaskId(owner), event);", "outcome-aware routing")
+    must(inp, "let routed = route_event_to_task(owner, event);", "outcome-aware routing")
 
     # PS/2 driver drops Move when full to coalesce pointer motion
     must(ps2, "const EVENT_CAPACITY: usize = 64;", "PS/2 event capacity")
@@ -127,12 +127,50 @@ def test_pointer_touch_and_cancel_invariants():
     must(router, "kind: GestureKind::Cancel,", "Cancel gesture emission")
 
 
+def test_surface_destroy_does_not_clear_another_tasks_input():
+    """A task that closes its surface must not throw away the input that other
+    tasks have already queued.
+
+    WHY this matters: the pipeline is keyed by task. `sys_surface_destroy` used
+    to clear the WHOLE pipeline, so the first task to close a surface deleted
+    every other task's pending taps, and the person who was typing lost the
+    characters that had not been read yet.
+    """
+    sys = (ROOT / "kernel/src/syscall/mod.rs").read_text(encoding="utf-8")
+    destroy = sys[sys.index("pub fn sys_surface_destroy"):]
+    destroy = destroy[:destroy.index("\n}")]
+    assert "INPUT_PIPELINE" not in destroy, (
+        "sys_surface_destroy still touches the input pipeline: closing one task's "
+        "surface discards another task's queued input"
+    )
+
+
+def test_a_lock_failure_is_never_reported_as_a_delivery():
+    """When the pipeline could not be reached, the event is deferred and the
+    console says so.
+
+    WHY this matters: the dispatch path used to report "complete" after a
+    failed lock acquisition, so the platform claimed a delivery that never
+    happened while the tap was sitting in a deferred queue.
+    """
+    inp = (ROOT / "kernel/src/drivers/input.rs").read_text(encoding="utf-8")
+    must(inp, "RouteOutcome::Deferred", "deferred routing outcome")
+    must(inp, "[INPUT DEFERRED]", "truthful report of a deferred input event")
+    must(inp, "if matches!(routed, RouteOutcome::Queued | RouteOutcome::ReplacedOldest) {",
+         "delivery notification gated on a real queueing")
+    must(inp, "fn route_event_to_task(owner: u64, event: InputEvent) -> RouteOutcome",
+         "bounded routing helper")
+    must(inp, "defer_input(event);", "deferred event kept for a later attempt")
+
+
 def main():
     test_input_pipeline_contract()
     test_inputd_service_drain_contract()
     test_focused_task_dispatch_and_no_thundering_herd()
     test_queue_overflow_and_backpressure_bounds()
     test_pointer_touch_and_cancel_invariants()
+    test_surface_destroy_does_not_clear_another_tasks_input()
+    test_a_lock_failure_is_never_reported_as_a_delivery()
     print("input event pipeline contract: PASS")
 
     test_first_party_apps_accept_canonical_system_gestures()

@@ -151,6 +151,15 @@ pub enum RouteOutcome {
     /// The pipeline was at its limit and the event was discarded. The task
     /// never saw it.
     Dropped,
+    /// The pipeline could not be reached, so the event was put back on the
+    /// deferred queue for a later attempt.
+    ///
+    /// WHY this is not `Queued`: the event is not in the task's queue yet. The
+    /// dispatch used to leave its outcome at `Queued` when the lock could not
+    /// be taken, and the console then said the event had been dispatched to the
+    /// task. A person whose tap never arrived was told the platform had
+    /// delivered it, which is the same false claim this enum exists to end.
+    Deferred,
 }
 
 pub struct InputPipeline {
@@ -656,33 +665,33 @@ fn dispatch_in_task_context(event: InputEvent) {
     };
     if let Some(owner) = owner {
         crate::serial_println!("[INPUT DISPATCH] Routing to task {}", owner);
-        let mut routed = RouteOutcome::Queued;
-        for _ in 0..1000 {
-            if let Some(mut pipe) = INPUT_PIPELINE.try_lock() {
-                routed = pipe.route_to_task(TaskId(owner), event);
-                break;
+        let routed = route_event_to_task(owner, event);
+        // WHY the notification waits for the queue to accept the event: the IPC
+        // message and the wake both tell the task that input is waiting for
+        // it. Sending them for an event that is still on the deferred queue
+        // wakes the task for nothing and hides the fact that the tap has not
+        // arrived yet.
+        if matches!(routed, RouteOutcome::Queued | RouteOutcome::ReplacedOldest) {
+            let mut msg = [0u8; 24];
+            msg[0] = event.kind as u8;
+            msg[4..8].copy_from_slice(&event.x.to_le_bytes());
+            msg[8..12].copy_from_slice(&event.y.to_le_bytes());
+            msg[12..16].copy_from_slice(&event.dx.to_le_bytes());
+            msg[16..20].copy_from_slice(&event.dy.to_le_bytes());
+            msg[20..24].copy_from_slice(&event.scale_milli.to_le_bytes());
+            for _ in 0..1000 {
+                if let Some(mut router) = crate::ipc::IPC_ROUTER.try_lock() {
+                    let _ = router.send_direct(TaskId(0), TaskId(owner), 0x494E_5054, &msg);
+                    break;
+                }
+                core::hint::spin_loop();
             }
-            core::hint::spin_loop();
+            crate::event::post_event(TaskId(owner), crate::event::EVENT_TOUCH_INPUT);
+            // Stamped after the wake is posted: the clock this measures is the one a
+            // person waits on, which starts when the owning task is told there is
+            // input and ends when a flip puts the result on the scanout.
+            crate::performance::record_touch_dispatched(crate::interrupts::get_system_ticks(), owner);
         }
-        let mut msg = [0u8; 24];
-        msg[0] = event.kind as u8;
-        msg[4..8].copy_from_slice(&event.x.to_le_bytes());
-        msg[8..12].copy_from_slice(&event.y.to_le_bytes());
-        msg[12..16].copy_from_slice(&event.dx.to_le_bytes());
-        msg[16..20].copy_from_slice(&event.dy.to_le_bytes());
-        msg[20..24].copy_from_slice(&event.scale_milli.to_le_bytes());
-        for _ in 0..1000 {
-            if let Some(mut router) = crate::ipc::IPC_ROUTER.try_lock() {
-                let _ = router.send_direct(TaskId(0), TaskId(owner), 0x494E_5054, &msg);
-                break;
-            }
-            core::hint::spin_loop();
-        }
-        crate::event::post_event(TaskId(owner), crate::event::EVENT_TOUCH_INPUT);
-        // Stamped after the wake is posted: the clock this measures is the one a
-        // person waits on, which starts when the owning task is told there is
-        // input and ends when a flip puts the result on the scanout.
-        crate::performance::record_touch_dispatched(crate::interrupts::get_system_ticks(), owner);
         // WHY the outcome decides the wording: "complete" is a claim that the
         // event reached the task. An event the pipeline refused never got
         // there, so the console says the event was discarded instead of
@@ -698,8 +707,34 @@ fn dispatch_in_task_context(event: InputEvent) {
             RouteOutcome::Dropped => {
                 crate::serial_println!("[INPUT DROP] The input pipeline was full; the event for task {} was discarded and never reached the task.", owner);
             }
+            RouteOutcome::Deferred => {
+                crate::serial_println!("[INPUT DEFERRED] The input pipeline was busy; the event for task {} was put back for a later attempt and has not reached the task yet.", owner);
+            }
         }
     }
+}
+
+/// Places an event in a task's queue and reports what happened to it.
+///
+/// WHY this is a function of its own: the difference between "the event is in
+/// the task's queue" and "the platform could not reach the pipeline" is the
+/// difference between a delivery and a claim, and it has to be provable
+/// without a compositor, a scheduler and a screen. The bounded spin keeps the
+/// path usable from an interrupt-reachable context, where a blocking lock
+/// would deadlock the one CPU this kernel has.
+fn route_event_to_task(owner: u64, event: InputEvent) -> RouteOutcome {
+    for _ in 0..1000 {
+        if let Some(mut pipe) = INPUT_PIPELINE.try_lock() {
+            return pipe.route_to_task(TaskId(owner), event);
+        }
+        core::hint::spin_loop();
+    }
+    // The pipeline could not be reached within the bounded spin. The event is
+    // NOT lost: it goes back on the deferred queue, which the next drain
+    // retries. Reporting it as queued would be a claim about a delivery that
+    // did not happen.
+    defer_input(event);
+    RouteOutcome::Deferred
 }
 
 pub fn pump_touch_events() {
@@ -1014,6 +1049,9 @@ mod tests {
                     RouteOutcome::Dropped => dropped += 1,
                     RouteOutcome::ReplacedOldest => replaced += 1,
                     RouteOutcome::Queued => {}
+                    // The pipeline was never contended in this case, so a deferral
+                    // would mean the route could not reach the queue at all.
+                    RouteOutcome::Deferred => panic!("the pipeline was never contended here"),
                 }
             }
         }
@@ -1042,6 +1080,11 @@ mod tests {
     /// Serializes the tests that touch the global deferred queue, so a
     /// neighbour's push cannot be counted as this test's event.
     static DEFERRED_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Serializes the tests that touch the global input pipeline, so one
+    /// case's hold of the lock cannot turn another case's delivery into a
+    /// deferral.
+    static PIPELINE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn home_key() -> InputEvent {
         InputEvent::from_key(crate::input::KeyEvent {
@@ -1318,5 +1361,113 @@ mod tests {
             queue.head = 0;
             queue.len = 0;
         }
+    }
+
+    /// A contended pipeline must never look like a delivery.
+    ///
+    /// WHY this case exists: the dispatch used to leave its outcome at
+    /// `Queued` when the bounded spin on the pipeline lock ran out, so the
+    /// console printed "Dispatched to task N complete" for an event that was
+    /// never queued. A person whose tap never arrived was told the platform
+    /// had delivered it. Here another thread holds the pipeline, so the route
+    /// has to report a deferral -- and the event has to still be there for the
+    /// next drain, because a deferral is a delay and not a loss.
+    #[test]
+    fn a_contended_pipeline_reports_a_deferral_instead_of_a_delivery() {
+        let _serialized = PIPELINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _deferred = DEFERRED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut queue = DEFERRED_INPUT.lock();
+            queue.head = 0;
+            queue.len = 0;
+        }
+
+        let event = InputEvent {
+            kind: InputEventKind::Tap,
+            x: 321,
+            y: 654,
+            ..InputEvent::EMPTY
+        };
+        let outcome = {
+            let _held = INPUT_PIPELINE.lock();
+            let worker = std::thread::spawn(move || super::route_event_to_task(7, event));
+            worker.join().expect("the routing thread must not panic")
+        };
+        assert_eq!(
+            outcome,
+            RouteOutcome::Deferred,
+            "a pipeline that could not be reached must never be reported as a delivery"
+        );
+        assert_eq!(
+            DEFERRED_INPUT.lock().pop(),
+            Some(event),
+            "a deferred event must still be waiting for the next drain"
+        );
+    }
+
+    /// Two tasks routed at the same time keep their own events, in their own
+    /// order.
+    ///
+    /// WHY this case exists: the pipeline serves every task on the device, so
+    /// a routing mistake does not stay inside one application -- it delivers
+    /// another application's tap to the wrong process. The queue is the only
+    /// thing that keeps the two apart, and the ownership rule has to hold when
+    /// two producers are inside it at the same time.
+    #[test]
+    fn concurrent_routing_keeps_each_tasks_events_in_order() {
+        let _serialized = PIPELINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut pipe = INPUT_PIPELINE.lock();
+            pipe.clear();
+        }
+
+        let first = std::thread::spawn(|| {
+            for i in 0..32u32 {
+                let outcome = super::route_event_to_task(
+                    101,
+                    InputEvent {
+                        kind: InputEventKind::Tap,
+                        x: i,
+                        y: 0,
+                        ..InputEvent::EMPTY
+                    },
+                );
+                assert_ne!(outcome, RouteOutcome::Dropped);
+            }
+        });
+        let second = std::thread::spawn(|| {
+            for i in 0..32u32 {
+                let outcome = super::route_event_to_task(
+                    202,
+                    InputEvent {
+                        kind: InputEventKind::Key,
+                        x: i,
+                        y: 1,
+                        ..InputEvent::EMPTY
+                    },
+                );
+                assert_ne!(outcome, RouteOutcome::Dropped);
+            }
+        });
+        first.join().expect("the first producer must not panic");
+        second.join().expect("the second producer must not panic");
+
+        let mut pipe = INPUT_PIPELINE.lock();
+        for i in 0..32u32 {
+            let event = pipe
+                .pop_for_task(TaskId(101))
+                .expect("task 101 keeps its own events");
+            assert_eq!(event.kind, InputEventKind::Tap);
+            assert_eq!(event.x, i, "task 101's events must arrive in the order they were routed");
+        }
+        for i in 0..32u32 {
+            let event = pipe
+                .pop_for_task(TaskId(202))
+                .expect("task 202 keeps its own events");
+            assert_eq!(event.kind, InputEventKind::Key);
+            assert_eq!(event.x, i, "task 202's events must arrive in the order they were routed");
+        }
+        assert!(pipe.pop_for_task(TaskId(101)).is_none());
+        assert!(pipe.pop_for_task(TaskId(202)).is_none());
     }
 }
