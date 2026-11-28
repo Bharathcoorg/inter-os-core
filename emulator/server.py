@@ -95,6 +95,14 @@ ws_subproc = None
 # The VNC port the studio's own websockify bridge currently points at.
 ws_bridge_port = None
 serial_lines = []
+# WHY an offset beside the buffer: the buffer is truncated when it grows past
+# twenty thousand lines, and a truncation renumbers every index in it. A
+# cursor kept as a buffer index therefore points at a different line after a
+# rotation -- which is how a reboot wait could see the OLD boot's launcher
+# lines and call a guest that never rebooted "back". The absolute index of a
+# line is `serial_offset + its index in the buffer`, and the offset only ever
+# moves forward, so a cursor keeps meaning the same moment in the guest's life.
+serial_offset = 0
 serial_socket_conn = None
 serial_socket_lock = threading.Lock()
 telemetry_lock = threading.Lock()
@@ -749,19 +757,40 @@ def portrait_from_framebuffer(gx, gy):
 
 last_reboot_cursor = 0
 
+
+def serial_lines_since(cursor):
+    """The guest's serial lines that arrived after the given absolute index.
+
+    WHY an absolute index and not a buffer index: the buffer is truncated when
+    it grows past twenty thousand lines, and a truncation renumbers every
+    index in it. A buffer index would then point at a different line after a
+    rotation, which is how a wait could read the PREVIOUS boot's launcher and
+    call a guest that never rebooted "back".
+    """
+    with telemetry_lock:
+        start = cursor - serial_offset
+        if start <= 0:
+            # Everything still held arrived after the cursor.
+            return list(serial_lines)
+        if start >= len(serial_lines):
+            return []
+        return list(serial_lines[start:])
+
+
 def check_launcher_ready():
     global launcher_has_booted, last_reboot_cursor
     if launcher_has_booted:
         return True
+    recent = serial_lines_since(last_reboot_cursor)
+    if any("[LAUNCHER]" in line for line in recent) or any("name=launcher" in line for line in recent):
+        launcher_has_booted = True
+        return True
+    # If no reboot was requested or cursor is at start, check all lines
     with telemetry_lock:
-        recent = serial_lines[last_reboot_cursor:] if last_reboot_cursor < len(serial_lines) else []
-        if any("[LAUNCHER]" in line for line in recent) or any("name=launcher" in line for line in recent):
-            launcher_has_booted = True
-            return True
-        # If no reboot was requested or cursor is at start, check all lines
-        if any("[LAUNCHER]" in line for line in serial_lines) or any("name=launcher" in line for line in serial_lines):
-            launcher_has_booted = True
-            return True
+        everything = list(serial_lines)
+    if any("[LAUNCHER]" in line for line in everything) or any("name=launcher" in line for line in everything):
+        launcher_has_booted = True
+        return True
     # Disk boot log check if the serial_lines memory buffer was rotated. Only
     # the log this server rewrote for the CURRENT boot session may latch
     # readiness: a historical log from an earlier session describes a guest
@@ -791,24 +820,59 @@ def request_guest_reboot(timeout=15.0):
     command is a reset request from the kernel itself, so it behaves the same
     way under every accelerator.
 
+    WHY a refusal is an answer: on a production image the console power verbs
+    are compiled out, because COM1 carries no CapHandle and an unauthenticated
+    line must not be able to reset the device. The guest says so by name, and
+    the caller has to read that as "this guest will not reboot from the
+    console" rather than as silence.
+
     Returns (accepted, detail). `accepted` means the guest acknowledged the
     request, not that the boot has finished; the caller still has to watch for
-    the new launcher.
+    the new boot.
     """
     marker = '[SYSTEM] System reboot requested via COM1 serial.'
+    refusal = '[SYSTEM] err=REFUSED'
     with telemetry_lock:
-        start = len(serial_lines)
+        start = serial_offset + len(serial_lines)
     sent, detail = send_guest_serial_command('REBOOT', timeout=timeout)
     if not sent:
         return False, detail
     deadline = time.time() + timeout
     while time.time() < deadline:
-        with telemetry_lock:
-            recent = serial_lines[start:]
+        recent = serial_lines_since(start)
         if any(marker in line for line in recent):
             return True, 'the guest accepted the reboot request'
+        if any(refusal in line for line in recent):
+            return False, ('the guest refused the console reboot request: this image '
+                           'does not carry the development control plane')
         time.sleep(0.25)
     return False, 'the guest did not acknowledge the reboot request'
+
+
+def relaunch_owned_guest():
+    """Stops the guest this Studio owns and launches it again from the same disk.
+
+    WHY this is a legitimate last resort: the accelerator may reset the
+    devices without restarting the guest CPU, so after a reset the Studio can
+    be left holding a guest whose console is dead and whose kernel never
+    booted again. Relaunching the QEMU this Studio started is a cold boot of
+    the same disks: the durable data on those disks is what survives, and the
+    boot that comes back is a genuinely new instance.
+
+    Returns (ok, detail, info).
+    """
+    global launcher_has_booted
+    launcher_has_booted = False
+    stop_tracked_qemu()
+    ok, message, info = launch_qemu_profile(active_profile_key)
+    if not ok:
+        return False, message, info
+    # A process that started is not a guest that booted: the new boot is
+    # watched for exactly like a reset's boot.
+    rebooted, boot_detail = await_guest_reboot(timeout=120.0)
+    if not rebooted:
+        return False, f"{message}; {boot_detail}", info
+    return True, f"{message}; {boot_detail}", info
 
 
 def perform_warm_reboot():
@@ -816,10 +880,13 @@ def perform_warm_reboot():
 
     The order is deliberate. The guest's own REBOOT command is tried first
     because it is a real reset request from the kernel and works under every
-    accelerator. The host-level monitor reset is the fallback for a guest whose
-    console no longer answers, and the cold relaunch is the last resort for a
-    guest this Studio owns, because a guest it does not own must never be
-    terminated from here.
+    accelerator -- on an image that carries the development control plane. The
+    host-level monitor reset is the fallback for a guest whose console does
+    not answer, and the cold relaunch is the last resort for a guest this
+    Studio owns, because a guest it does not own must never be terminated
+    from here. A production image refuses the console verb, and the
+    accelerator may refuse to restart the guest after a monitor reset, so the
+    chain has to end somewhere that is still a real boot.
 
     Returns (ok, message, restart_method).
     """
@@ -850,7 +917,16 @@ def perform_warm_reboot():
     vnc_client.force_reconnect()
     rebooted, boot_detail = await_guest_reboot()
     if not rebooted:
-        return False, f"{detail} -- {boot_detail}", restart_method
+        # The reset did not produce a new boot. Under WHPX a monitor reset
+        # resets the devices but does not restart the guest CPU, so the Studio
+        # can be left with a guest whose console is dead. This Studio owns
+        # that guest, so it may relaunch it -- and a relaunch is a real cold
+        # boot of the same disk, so the durable data on that disk survives.
+        relaunched, relaunch_detail, _info = relaunch_owned_guest()
+        if relaunched:
+            return True, (f"{detail} -- {boot_detail}; the guest was relaunched from "
+                          f"its own disk instead: {relaunch_detail}"), 'backend_relaunch'
+        return False, f"{detail} -- {boot_detail}; {relaunch_detail}", restart_method
     return True, f"{detail} -- {boot_detail}", restart_method
 
 
@@ -865,24 +941,33 @@ def await_guest_reboot(timeout=90.0, rotate_after=25.0):
     a route that waited without reconnecting would be waiting on the socket the
     reset abandoned.
 
+    WHY the boot marker comes first: the launcher lines of the PREVIOUS boot
+    are still in the console buffer, and a wait that only looked for the
+    launcher could read them and report a guest that never rebooted as "back".
+    The kernel prints one line per boot ("[BOOT] Serial COM1 online"), so a
+    launcher line that arrives after that marker belongs to a new kernel
+    instance and to nothing else.
+
     Returns (rebooted, detail). `detail` states what was actually seen so the
     caller can report the truth.
     """
     global last_reboot_cursor
-    with telemetry_lock:
-        cursor = min(last_reboot_cursor, len(serial_lines))
     deadline = time.time() + timeout
     saw_kernel = False
     last_progress = time.time()
-    seen_count = cursor
+    seen_count = 0
     while time.time() < deadline:
-        with telemetry_lock:
-            recent = serial_lines[cursor:] if cursor < len(serial_lines) else []
+        recent = serial_lines_since(last_reboot_cursor)
+        boot_seen = False
         for line in recent:
             if '[BOOT] Serial COM1 online' in line:
+                # A new kernel instance starts here. Anything before it belongs
+                # to the boot that was already running.
+                boot_seen = True
                 saw_kernel = True
-            if '[LAUNCHER] Step 5' in line:
-                return True, 'the guest presented its launcher again'
+                continue
+            if '[LAUNCHER] Step 5' in line and boot_seen:
+                return True, 'the guest booted again and presented its launcher'
         if len(recent) > seen_count:
             seen_count = len(recent)
             last_progress = time.time()
@@ -894,12 +979,8 @@ def await_guest_reboot(timeout=90.0, rotate_after=25.0):
             release_stale_serial_client('reboot wait saw no new boot output')
             last_progress = time.time()
         time.sleep(0.5)
-    with telemetry_lock:
-        recent = serial_lines[cursor:] if cursor < len(serial_lines) else []
     if saw_kernel:
         return False, 'the guest kernel restarted but never presented its launcher'
-    if recent:
-        return False, 'the guest produced no new boot output after the reset'
     return False, 'the guest produced no new boot output after the reset'
 
 
@@ -1399,10 +1480,15 @@ def serial_stream_worker():
                             line, buf = buf.split('\n', 1)
                             clean = line.strip('\r').strip()
                             if clean:
+                                global serial_offset
                                 with telemetry_lock:
                                     serial_lines.append(clean)
                                     if len(serial_lines) > 20000:
+                                        dropped = len(serial_lines) - 10000
                                         serial_lines = serial_lines[-10000:]
+                                        # The retained lines keep their absolute
+                                        # indices: the first of them is now this.
+                                        serial_offset += dropped
                                 if current_serial_log_path:
                                     try:
                                         with open(current_serial_log_path, "a", encoding="utf-8", errors="replace") as f:
@@ -1756,7 +1842,7 @@ def send_qemu_monitor_cmd(cmd_str, host='127.0.0.1', port=None, timeout=0.8):
                     if not chunk:
                         raise ConnectionResetError("QEMU monitor closed connection")
                     resp += chunk
-                return True, resp.decode('utf-8', errors='replace').strip()
+                return True, _clean_monitor_text(resp.decode('utf-8', errors='replace'))
             except Exception as e:
                 try:
                     if _persistent_monitor_sock:
@@ -1767,6 +1853,26 @@ def send_qemu_monitor_cmd(cmd_str, host='127.0.0.1', port=None, timeout=0.8):
                 if attempt == 1:
                     return False, str(e)
         return False, "Failed to send monitor command"
+
+
+_ANSI_ESCAPE = re.compile(r'\x1b\[[0-9;?]*[ -/]*[@-~]')
+
+
+def _clean_monitor_text(text):
+    """The monitor's answer without the terminal control sequences.
+
+    WHY: the HMP monitor redraws its prompt with escape sequences, so a reply
+    that is copied into an API answer carries control characters and a stream
+    of partial echoes. The text is still the monitor's answer; it is just the
+    answer a terminal would have rendered. The prompt itself is dropped: it is
+    the monitor talking to itself, not a fact about the device.
+    """
+    cleaned = _ANSI_ESCAPE.sub('', text)
+    cleaned = cleaned.replace('\r\n', '\n').replace('\r', '\n')
+    lines = [line.rstrip() for line in cleaned.split('\n')]
+    while lines and (not lines[-1] or lines[-1].strip() == '(qemu)'):
+        lines.pop()
+    return '\n'.join(lines).strip()
 
 
 def reset_monitor_connection():
@@ -1838,6 +1944,10 @@ class VncScanoutClient:
         # the session, which is the failure this whole check exists to stop.
         self._portrait_mismatch_confirmed_at = 0.0
         self._last_scanout_probe = 0.0
+        # True while the session describes a surface the guest has not
+        # engaged yet (the VGA text mode the device presents until it sets
+        # the phone scanout). Nothing from such a session is published.
+        self._awaiting_canonical = False
         self.metrics = {
             'fps': 0.0,
             'frame_us': 0,
@@ -1960,6 +2070,26 @@ class VncScanoutClient:
         time.sleep(0.75)
         raise ConnectionError(reason)
 
+    def _rehandshake_for_scanout(self, s, reason):
+        """Re-handshakes a session that is still on the guest's transitional surface.
+
+        WHY a fresh handshake: an RFB desktop size is fixed at the handshake, so
+        a session opened while the guest was still in the VGA text mode keeps
+        describing that boot-time surface. QEMU does not send a DesktopSize
+        update when the guest changes the display mode, so the session cannot
+        learn the new geometry by waiting; only a new handshake asks the server
+        what the surface is now. This is a resync of the transport, not an
+        error: the screen is unchanged, only the session's view of it was.
+        """
+        print(f"[vnc] {reason}; re-handshaking")
+        self._invalidate_cached_frame()
+        try:
+            s.close()
+        except Exception:
+            pass
+        self.connected = False
+        self._force_reconnect = True
+
     def _worker_loop(self):
         backoff = 0.5
         while self.running:
@@ -1998,6 +2128,7 @@ class VncScanoutClient:
         return bytes(buf)
 
     def _run_session(self):
+        global guest_framebuffer_size
         # WHY the process check comes before the connection: the VNC port can
         # be held by something that is not the guest (a stale listener, another
         # program). Attaching to it would publish another program's pixels as
@@ -2036,14 +2167,24 @@ class VncScanoutClient:
         if name_len > 0:
             self._recv_exact(s, name_len)
 
-        if w <= 0 or h <= 0 or w > MAX_SCANOUT_DIM or h > MAX_SCANOUT_DIM or not is_canonical_scanout(w, h):
-            # Stale or transitional session: never publish crops from it.
-            self._abort_session(s, f"non-canonical VNC desktop size {w}x{h}")
+        if w <= 0 or h <= 0 or w > MAX_SCANOUT_DIM or h > MAX_SCANOUT_DIM:
+            # A size outside the bounds is a corrupt session, not a guest that
+            # has not modeset yet: there is nothing to wait for.
+            self._abort_session(s, f"invalid VNC desktop size {w}x{h}")
         self.width = w
         self.height = h
-        global guest_framebuffer_size
-        guest_framebuffer_size = (w, h)
         self.scanout_buf = bytearray(w * h * 4)
+        # WHY a non-canonical size is not an error: the VGA device reports the
+        # text-mode surface (720x400) until the guest engages the phone
+        # scanout, so every cold boot opens the session on a transitional
+        # geometry. Tearing the session down there made the Studio resync in
+        # a loop for the whole boot -- a reconnect every 0.5s with a growing
+        # backoff, and no frame at all until the guest finally modeset. The
+        # session now waits for the DesktopSize update that carries the real
+        # geometry and publishes nothing until it arrives.
+        self._awaiting_canonical = not is_canonical_scanout(w, h)
+        if not self._awaiting_canonical:
+            guest_framebuffer_size = (w, h)
         # A new handshake is the session's own answer about the live surface,
         # so any cached verdict about an off-geometry desktop starts over.
         self._portrait_mismatch_confirmed_at = 0.0
@@ -2069,12 +2210,20 @@ class VncScanoutClient:
                     rh = self._recv_exact(s, 12)
                     rx, ry, rw, rh_val, enc = struct.unpack('>HHHHi', rh)
                     if enc == -239:
-                        if (rw <= 0 or rh_val <= 0 or rw > MAX_SCANOUT_DIM or rh_val > MAX_SCANOUT_DIM
-                                or not is_canonical_scanout(rw, rh_val)):
-                            self._abort_session(s, f"non-canonical VNC desktop size {rw}x{rh_val}")
+                        if (rw <= 0 or rh_val <= 0 or rw > MAX_SCANOUT_DIM or rh_val > MAX_SCANOUT_DIM):
+                            self._abort_session(s, f"invalid VNC desktop size {rw}x{rh_val}")
                         self.width, self.height = rw, rh_val
-                        guest_framebuffer_size = (rw, rh_val)
                         self.scanout_buf = bytearray(rw * rh_val * 4)
+                        if is_canonical_scanout(rw, rh_val):
+                            # The guest engaged the phone scanout: this session
+                            # now describes the live surface.
+                            self._awaiting_canonical = False
+                            guest_framebuffer_size = (rw, rh_val)
+                        else:
+                            # Still transitional. The session stays open and
+                            # keeps waiting for the geometry the device will
+                            # actually present.
+                            self._awaiting_canonical = True
                         continue
                     if enc != 0:
                         # Only Raw was negotiated; anything else cannot be
@@ -2107,7 +2256,29 @@ class VncScanoutClient:
                                 dst_off = ((ry + row) * self.width + rx) * 4
                                 self.scanout_buf[dst_off : dst_off + rw * 4] = temp_buf[src_off : src_off + rw * 4]
 
-                self._publish_frame(t_frame_start)
+                # WHY the publish is conditional: a session that opened on the
+                # guest's transitional surface describes a screen that does not
+                # exist yet, so its pixels are not the phone's picture. The
+                # frame is kept out of the cache until the guest's own mode set
+                # arrives with a canonical geometry.
+                if self._awaiting_canonical:
+                    # WHY the probe: QEMU's VNC server does not send a
+                    # DesktopSize update when the guest changes the display
+                    # mode, so a session opened while the guest was still in
+                    # the VGA text mode never learns the phone scanout's
+                    # geometry on its own. The monitor's screendump is the
+                    # ground truth for the live surface: when it reports the
+                    # device's geometry, this session is describing a surface
+                    # that is gone and a fresh handshake is what carries the
+                    # real screen. Until then the session stays quiet.
+                    expected_w, expected_h = device_guest_geometry()
+                    live = self._monitor_scanout_size()
+                    if live is not None and live == (expected_w, expected_h):
+                        self._rehandshake_for_scanout(
+                            s, f"the guest engaged the {expected_w}x{expected_h} scanout")
+                        break
+                else:
+                    self._publish_frame(t_frame_start)
 
                 # WHY re-request here: each VNC update request is one-shot, so
                 # without an incremental request after every update the next
@@ -2554,10 +2725,14 @@ def launch_qemu_profile(profile_key="x86_64", ram_mb=None, smp=1):
     state the Studio can prove once the guest is up.
     """
     global qemu_subproc, active_profile_key, current_serial_log_path, launcher_has_booted, last_reboot_cursor
-    global serial_log_is_session, active_vnc_display, active_vnc_port
+    global serial_log_is_session, serial_offset, active_vnc_display, active_vnc_port
     launcher_has_booted = False
     with telemetry_lock:
-        last_reboot_cursor = len(serial_lines)
+        # WHY an absolute index and not a buffer index: the console buffer is
+        # truncated when it grows, and a truncation renumbers every index in
+        # it. The cursor has to keep meaning the same moment in the guest's
+        # life, so it is the absolute index of the next line.
+        last_reboot_cursor = serial_offset + len(serial_lines)
     # The guest this Studio launched (or adopted from an earlier Studio
     # instance) is the only QEMU that may be stopped here.
     stop_tracked_qemu()
@@ -2760,7 +2935,12 @@ def launch_qemu_profile(profile_key="x86_64", ram_mb=None, smp=1):
     # QEMU's default accelerator exactly as before.
     accel_candidates = qemu_x86_accel_candidates(exe) if arch == "x86_64" else [None]
     try:
-        serial_lines.clear()
+        with telemetry_lock:
+            # The buffer is emptied for the new session, so the lines that are
+            # dropped from its front move the offset with them: a cursor taken
+            # before the launch still points at "before this boot".
+            serial_offset += len(serial_lines)
+            serial_lines.clear()
         # The display substitution is part of this launch's story, so it is
         # written after the log buffer is reset for the new session.
         serial_lines.extend(display_note_lines)
@@ -5726,7 +5906,10 @@ class StudioAPIHandler(http.server.SimpleHTTPRequestHandler):
                 global launcher_has_booted, last_reboot_cursor
                 launcher_has_booted = False
                 with telemetry_lock:
-                    last_reboot_cursor = len(serial_lines)
+                    # The reboot is measured from THIS moment: everything the
+                    # guest says after it belongs to the new boot, and the
+                    # lines before it are the boot that is being replaced.
+                    last_reboot_cursor = serial_offset + len(serial_lines)
                 _last_frame_cache['time'] = 0
                 # capture_qemu_screen_frame only ever writes the portrait
                 # keys; popping retired landscape/full keys left the stale
@@ -5742,6 +5925,18 @@ class StudioAPIHandler(http.server.SimpleHTTPRequestHandler):
                     stop_tracked_qemu()
                     ok, resp, info = launch_qemu_profile(active_profile_key)
                     restart_method = 'backend_relaunch'
+                    if ok:
+                        # WHY the wait: a started process is not a booted guest.
+                        # The cold restart is only done when the new instance
+                        # prints its own boot marker and presents its launcher,
+                        # so the answer describes a guest that came back rather
+                        # than a QEMU that was spawned.
+                        booted, boot_detail = await_guest_reboot(timeout=120.0)
+                        if not booted:
+                            ok = False
+                            resp = f"{resp}; {boot_detail}"
+                    else:
+                        resp = str(resp)
                 else:
                     # WHY the guest-level reboot first: QEMU's monitor
                     # `system_reset` resets the machine's devices even when the
