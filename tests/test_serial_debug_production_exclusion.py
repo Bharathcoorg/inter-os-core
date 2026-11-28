@@ -173,6 +173,31 @@ def _handler_gate_line(lines, verb: str) -> str:
     raise AssertionError(f"handler for verb {verb!r} not found in serial.rs")
 
 
+def _gate_lines_for_verb(lines, verb: str):
+    """Every attribute line that guards a handler mentioning `verb`.
+
+    The power verbs are dispatched as pairs ("SHUTDOWN" or "POWEROFF"), so the
+    handler line is not found by a whole-line match on one literal.
+    """
+    gates = []
+    for i, line in enumerate(lines):
+        if f'eq_ignore_ascii_case("{verb}")' not in line:
+            continue
+        if not line.lstrip().startswith("if "):
+            continue
+        j = i - 1
+        while j >= 0:
+            stripped = lines[j].strip()
+            if stripped == "" or stripped.startswith("//"):
+                j -= 1
+                continue
+            break
+        assert j >= 0, f"no attribute line above the {verb} handler"
+        gates.append(lines[j].strip())
+    assert gates, f"handler for verb {verb!r} not found in serial.rs"
+    return gates
+
+
 def test_feature_is_default_off():
     text = CARGO_TOML.read_text(encoding="utf-8")
     block = _features_block(text)
@@ -422,6 +447,77 @@ def test_production_release_binary_keeps_readonly_diagnostics():
     assert not missing, (
         f"production release kernel {binary} is missing kept diagnostic markers {missing}. "
         f"The gate over-reached and removed read-only diagnostics (TLS_TRUST_LIST, "
-        f"PANIC_POLICY GET) or the synthetic SENSOR_INJECT label that Device Studio and "
+        f"PANIC_POLICY GET) or the synthetic-labelled sensor injection that Device Studio and "
         f"the runtime suites depend on."
+    )
+
+
+# The console's power control is the sharpest edge on the unauthenticated COM1
+# line: REBOOT/RESET ends the running session as an uncontrolled restart, and
+# SHUTDOWN/POWEROFF turns the device off. Both are development verbs behind the
+# same feature as the other unauthenticated mutations, and a production image
+# has to refuse them BY NAME rather than pretend the verb does not exist.
+POWER_CONTROL_VERBS = ("SHUTDOWN", "POWEROFF", "REBOOT", "RESET")
+
+# The reply strings the gated power handlers emit. Their presence in a
+# production ELF would prove that an unauthenticated console line can still
+# reset or power off the device.
+POWER_CONTROL_ACK_MARKERS = (
+    "[SYSTEM] System reboot requested via COM1 serial.",
+    "[SYSTEM] Clean shutdown requested via COM1 serial.",
+)
+
+# The production refusal strings: a refusal that names the feature it needs is
+# the honest answer, and it must survive into the shipped image.
+POWER_CONTROL_REFUSAL_MARKERS = (
+    "production reboot control requires the debug-control-plane feature",
+    "production power control requires the debug-control-plane feature",
+)
+
+
+def test_console_power_control_is_cfg_gated_in_source():
+    lines = SERIAL_RS.read_text(encoding="utf-8").splitlines()
+    for verb in POWER_CONTROL_VERBS:
+        gates = _gate_lines_for_verb(lines, verb)
+        assert CFG_GATE in gates, (
+            f"{verb} has no #[cfg(feature = \"debug-control-plane\")] arm: an "
+            f"unauthenticated console line could end the device's session"
+        )
+        assert CFG_NOT_GATE in gates, (
+            f"{verb} has no #[cfg(not(feature = \"debug-control-plane\"))] production "
+            f"refusal arm: a production image would ignore the verb silently"
+        )
+
+
+def test_console_power_control_refusal_names_the_feature():
+    text = SERIAL_RS.read_text(encoding="utf-8")
+    prod = text.split("mod tests {", 1)[0]
+    for marker in POWER_CONTROL_REFUSAL_MARKERS:
+        assert marker in prod, (
+            f"the production power-control refusal does not contain {marker!r}: the "
+            f"guest would have to guess why the verb was refused"
+        )
+
+
+def test_production_release_binary_excludes_console_power_control():
+    binary = next((p for p in BINARY_CANDIDATES if p.is_file()), None)
+    if binary is None:
+        pytest.skip(
+            "LOUD SKIP (NOT A PASS): no release kernel binary at "
+            "target/x86_64-unknown-none/release/kernel (or the kernel/target mirror). "
+            "Build a default production image (e.g. `python tools/interos.py build demo`, "
+            "feature OFF) and re-run to prove the console power verbs are absent from "
+            "the shipped ELF."
+        )
+    data = binary.read_bytes()
+    present = [m for m in POWER_CONTROL_ACK_MARKERS if m.encode("ascii") in data]
+    assert not present, (
+        f"production release kernel {binary} still contains the console power-control "
+        f"reply markers {present}. An unauthenticated COM1 line can still reset or "
+        f"power off the device. Rebuild with the feature OFF and re-run."
+    )
+    missing = [m for m in POWER_CONTROL_REFUSAL_MARKERS if m.encode("ascii") not in data]
+    assert not missing, (
+        f"production release kernel {binary} is missing the power-control refusal "
+        f"markers {missing}. The refusal has to name the feature it needs."
     )

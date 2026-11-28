@@ -2005,14 +2005,35 @@ fn handle_serial_command(cmd: &[u8]) {
         return;
     }
 
+    // DEBUG-ONLY: power control from the unauthenticated console.
+    //
+    // WHY this is compiled out of production images: COM1 carries no CapHandle
+    // and no identity, so every line that reaches it is the kernel's
+    // administrator. A reset is an uncontrolled restart -- nothing is flushed,
+    // the filesystem has to recover from its journal, and a line that keeps
+    // arriving is a reboot loop. A shutdown is the same denial of service
+    // with the device off. Both are therefore development verbs, behind the
+    // same `debug-control-plane` feature as the other unauthenticated
+    // mutations, and a production image refuses them by name instead of
+    // pretending the verb does not exist.
+    #[cfg(feature = "debug-control-plane")]
     if verb.eq_ignore_ascii_case("SHUTDOWN") || verb.eq_ignore_ascii_case("POWEROFF") {
         crate::serial_println!("[SYSTEM] Clean shutdown requested via COM1 serial.");
         crate::hal::traits::PowerController::shutdown(&crate::hal::platform::POWER);
     }
+    #[cfg(not(feature = "debug-control-plane"))]
+    if verb.eq_ignore_ascii_case("SHUTDOWN") || verb.eq_ignore_ascii_case("POWEROFF") {
+        crate::serial_println!("[SYSTEM] err=REFUSED current=production power control requires the debug-control-plane feature");
+    }
 
+    #[cfg(feature = "debug-control-plane")]
     if verb.eq_ignore_ascii_case("REBOOT") || verb.eq_ignore_ascii_case("RESET") {
         crate::serial_println!("[SYSTEM] System reboot requested via COM1 serial.");
         crate::hal::traits::PowerController::reset(&crate::hal::platform::POWER);
+    }
+    #[cfg(not(feature = "debug-control-plane"))]
+    if verb.eq_ignore_ascii_case("REBOOT") || verb.eq_ignore_ascii_case("RESET") {
+        crate::serial_println!("[SYSTEM] err=REFUSED current=production reboot control requires the debug-control-plane feature");
     }
 
     if verb.eq_ignore_ascii_case("PANIC_POLICY") {
@@ -2586,6 +2607,53 @@ mod tests {
         assert!(
             !lines.iter().any(|l| l.contains("[FILE_READ]")),
             "READ_FILE produced a handler reply in a production build: {:?}",
+            lines
+        );
+    }
+
+    /// Production exclusion for the console's power control (default build).
+    ///
+    /// WHY this is its own case: REBOOT/RESET and SHUTDOWN/POWEROFF are the
+    /// two things an unauthenticated serial line can do that end the device's
+    /// session -- an uncontrolled restart, or an outright power-off. Both are
+    /// development verbs behind `debug-control-plane`. The check below is
+    /// behavioural: the verb is dispatched for real, so if the gate were
+    /// missing the host test would execute a platform reset (an `out`
+    /// instruction in user mode) and the test process would die instead of
+    /// quietly passing.
+    #[cfg(not(feature = "debug-control-plane"))]
+    #[test]
+    fn production_build_refuses_console_power_control() {
+        capture_clear();
+        handle_serial_command(b"REBOOT");
+        handle_serial_command(b"RESET");
+        handle_serial_command(b"SHUTDOWN");
+        handle_serial_command(b"POWEROFF");
+        let lines = capture_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("[SYSTEM] err=REFUSED")
+                && l.contains("reboot control requires the debug-control-plane feature")),
+            "REBOOT/RESET were not refused by name in a production build: {:?}",
+            lines
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("[SYSTEM] err=REFUSED")
+                && l.contains("power control requires the debug-control-plane feature")),
+            "SHUTDOWN/POWEROFF were not refused by name in a production build: {:?}",
+            lines
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.contains("System reboot requested via COM1 serial")),
+            "a production build acknowledged a console reboot request: {:?}",
+            lines
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.contains("Clean shutdown requested via COM1 serial")),
+            "a production build acknowledged a console shutdown request: {:?}",
             lines
         );
     }

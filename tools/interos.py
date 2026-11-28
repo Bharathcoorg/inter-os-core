@@ -506,11 +506,12 @@ def _build_x86_kernel_and_image():
         log_warn("unlock the owner account, inject synthetic battery telemetry,")
         log_warn("toggle the hardware kill-switches, read/write arbitrary guest")
         log_warn("paths, mint RAPP publisher trust roots, install/revoke TLS trust")
-        log_warn("anchors, change the panic policy and force a kernel panic")
+        log_warn("anchors, change the panic policy, force a kernel panic and end")
+        log_warn("the device's session (REBOOT/RESET, SHUTDOWN/POWEROFF)")
         log_warn("(FINGERPRINT_INJECT, BATTERY_SET, KILLSWITCH_TOGGLE, READ_FILE,")
         log_warn("WRITE_FILE, RAPP_TRUST, TLS_TRUST*, PANIC_POLICY SET,")
-        log_warn("TRIGGER_KERNEL_PANIC). DEVELOPMENT ONLY -- never ship or demo")
-        log_warn("this image.")
+        log_warn("TRIGGER_KERNEL_PANIC, REBOOT, RESET, SHUTDOWN, POWEROFF).")
+        log_warn("DEVELOPMENT ONLY -- never ship or demo this image.")
         log_warn("=" * 72)
     else:
         log("Kernel debug control plane: DISABLED (production default; set "

@@ -107,6 +107,17 @@ class SerialMonitorClient:
             cmd_str += "\n"
         self.ser_sock.sendall(cmd_str.encode('utf-8'))
 
+    def seen(self, marker):
+        """Whether the marker was already seen on the console.
+
+        WHY THIS EXISTS: `wait_for` consumes the console as it reads it, so a
+        line that arrives during one wait is gone from the socket by the time
+        the next wait starts. A refusal that arrived while the run was waiting
+        for an acknowledgement is therefore found in the captured log, not on
+        the wire.
+        """
+        return any(marker in line for line in self.captured_logs)
+
     def screendump(self, dest_path, min_size=1000, timeout=12.0):
         # Format path using forward slashes for QEMU monitor
         norm_path = str(dest_path).replace("\\", "/")
@@ -189,7 +200,13 @@ def analyze_ppm(ppm_path):
 
 def main():
     qemu_exe = find_qemu()
-    kernel_img = ROOT / "target" / "inter-os-bios.img"
+    # WHY the override: the scanout suite ends the guest's session with the
+    # console SHUTDOWN verb, which is compiled out of a production image. The
+    # default stays the production image; the chosen one is printed so the run
+    # states which image it used.
+    kernel_img = Path(os.environ.get(
+        "INTEROS_KERNEL_IMAGE", str(ROOT / "target" / "inter-os-bios.img")))
+    print(f"[TEST SETUP] Boot image: {kernel_img}")
     assert kernel_img.exists(), f"Kernel image not found: {kernel_img}"
 
     ser_port = 5590
@@ -301,21 +318,44 @@ def main():
         print("  [OK] Oversized mode safely rejected (no out-of-bounds mapping).")
 
         # ---------------------------------------------------------------------
-        # Phase 5: Clean ACPI Shutdown
+        # Phase 5: Ending the guest's session
         # ---------------------------------------------------------------------
+        # WHY THIS PHASE ACCEPTS TWO ANSWERS: the console power verbs are
+        # compiled out of a production image, and a production image refuses
+        # them by name. A development image answers the request and powers the
+        # device off; a production image refuses, and the run then ends the
+        # guest through the QEMU monitor instead. Both outcomes are the device
+        # behaving as it is built -- the run must not fail a production image
+        # for refusing, and must not pretend a refused request was a clean
+        # shutdown.
         print("\n[PHASE 5] Executing clean ACPI shutdown...")
         client.send_cmd("SHUTDOWN")
         shutdown_ack = client.wait_for("[SYSTEM] Clean shutdown requested via COM1 serial.", timeout=10.0)
-        assert shutdown_ack, "Clean shutdown acknowledgment missing"
 
-        ser_sock.close()
-        ser_sock = None
-        mon_sock.close()
-        mon_sock = None
+        if shutdown_ack:
+            ser_sock.close()
+            ser_sock = None
+            mon_sock.close()
+            mon_sock = None
 
-        exit_code = proc.wait(timeout=15.0)
-        print(f"  [OK] QEMU exited cleanly with code {exit_code}")
-        assert exit_code == 0, f"QEMU exited with code {exit_code}"
+            exit_code = proc.wait(timeout=15.0)
+            print(f"  [OK] QEMU exited cleanly with code {exit_code}")
+            assert exit_code == 0, f"QEMU exited with code {exit_code}"
+            shutdown_outcome = "acknowledged"
+        else:
+            refusal = client.seen("err=REFUSED") or client.wait_for("err=REFUSED", timeout=5.0)
+            assert refusal, (
+                "the guest neither acknowledged the shutdown nor refused it by name")
+            print("  [OK] The production image refused the console shutdown by name.")
+            mon_sock.sendall(b"quit\n")
+            time.sleep(1.0)
+            try:
+                exit_code = proc.wait(timeout=15.0)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                exit_code = proc.wait(timeout=10.0)
+            print(f"  [OK] The guest was ended through the QEMU monitor (exit code {exit_code}).")
+            shutdown_outcome = "refused_by_production_image"
 
         # ---------------------------------------------------------------------
         # Save JSON Report
@@ -330,7 +370,9 @@ def main():
                 "baseline_720x1440": stats_720,
                 "native_1080x2400": stats_1080,
                 "safety_gate_verified": True,
-                "clean_shutdown": True
+                "boot_image": str(kernel_img),
+                "session_end": shutdown_outcome,
+                "clean_shutdown": shutdown_outcome == "acknowledged"
             }, f, indent=2)
         print(f"\n[REPORT] Saved report to {report_path}")
         print("\n" + "=" * 72)
