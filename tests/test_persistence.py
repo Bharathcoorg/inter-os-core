@@ -187,8 +187,15 @@ def main():
     print("=" * 70)
 
     qemu_exe = find_qemu("qemu-system-x86_64.exe")
-    boot_img = ROOT / "target" / "inter-os-bios.img"
+    # WHY the override: this suite drives the guest through the development
+    # control plane (WRITE_FILE, FSCK, SHUTDOWN), and those verbs are compiled
+    # out of a production image. The default stays the production image, so a
+    # run without the variable still refuses the verbs by name; a run against
+    # the development image says so in the log line below.
+    boot_img = Path(os.environ.get(
+        "INTEROS_KERNEL_IMAGE", str(ROOT / "target" / "inter-os-bios.img")))
     storage_img = ROOT / "target" / "test_persistence.img"
+    print(f"[TEST SETUP] Boot image: {boot_img}")
 
     assert boot_img.exists(), f"Boot image not found at {boot_img}"
 

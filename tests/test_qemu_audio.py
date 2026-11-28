@@ -36,7 +36,13 @@ def test_ac97_qemu_audio():
         print("[SKIP] qemu-system-x86_64 not found.")
         sys.exit(2)
 
-    kernel_img = os.path.join(ROOT, "target", "inter-os-bios.img")
+    # WHY the override: the audio suite ends the guest's session with the
+    # console SHUTDOWN verb, which is compiled out of a production image. The
+    # default stays the production image; the chosen one is printed so the run
+    # states which image it used.
+    kernel_img = os.environ.get("INTEROS_KERNEL_IMAGE",
+                                os.path.join(ROOT, "target", "inter-os-bios.img"))
+    print(f"[TEST SETUP] Boot image: {kernel_img}")
     if not os.path.exists(kernel_img):
         print(f"[ERROR] Kernel image not found at {kernel_img}")
         sys.exit(1)

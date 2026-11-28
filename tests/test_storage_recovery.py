@@ -198,8 +198,14 @@ def main():
     print("=" * 70)
 
     qemu_exe = find_qemu("qemu-system-x86_64.exe")
-    boot_img = ROOT / "target" / "inter-os-bios.img"
+    # WHY the override: the recovery suite drives the guest through the
+    # development control plane (WRITE_FILE, FSCK), and those verbs are
+    # compiled out of a production image. The default stays the production
+    # image; the chosen one is printed so the run states which image it used.
+    boot_img = Path(os.environ.get(
+        "INTEROS_KERNEL_IMAGE", str(ROOT / "target" / "inter-os-bios.img")))
     recovery_img = ROOT / "target" / "test_recovery.img"
+    print(f"[TEST SETUP] Boot image: {boot_img}")
 
     assert boot_img.exists(), f"Boot image missing: {boot_img}"
 
