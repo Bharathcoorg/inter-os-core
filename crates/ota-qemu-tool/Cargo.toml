@@ -1,0 +1,20 @@
+[package]
+license = "AGPL-3.0-only"
+name = "ota-qemu-tool"
+version = "0.1.0"
+edition = "2021"
+authors = ["Inter OS Contributors"]
+description = "Host-side A/B OTA slot tool: stages an image into a durable slot on a real disk and selects the slot the device boots"
+
+# WHY this crate exists: the A/B update path needs a component that can write a
+# slot onto a REAL disk image and then hand the selected slot's bytes to the
+# boot path. The decision logic is not re-implemented here -- it is the
+# repository's own `interos-ota` state machine and durable store, used exactly
+# as a device would use them. This crate only supplies the block device (a file
+# on a host) and the command line around it.
+#
+# WHY there are no third-party dependencies: the repository takes no
+# third-party crates in its constrained core, and this tool lives next to that
+# core. `interos-ota` is a path dependency inside this repository.
+[dependencies]
+interos-ota = { path = "../interos-ota" }

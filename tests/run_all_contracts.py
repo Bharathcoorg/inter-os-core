@@ -25,6 +25,7 @@ RUNTIME_DEPENDENT_SKIPPED_FILES = frozenset({
     "tests/test_cross_arch_persistence.py",
     "tests/test_end_to_end_smartphone_acceptance.py",
     "tests/test_interactive_lifecycle.py",
+    "tests/test_ota_qemu_update.py",
     "tests/test_qemu_audio.py",
     "tests/test_build_workflow.py",
     "tests/test_lifecycle_stress.py",
