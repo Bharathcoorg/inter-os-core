@@ -291,8 +291,17 @@ impl CandidateArtifactStore {
     }
 
     /// Reads a chunk from a staged candidate artifact for userspace verification.
-    pub fn read_chunk(&self, handle: u32, offset: usize, out: &mut [u8]) -> Result<usize, ()> {
+    pub fn read_chunk(
+        &self,
+        handle: u32,
+        caller_task_id: u64,
+        offset: usize,
+        out: &mut [u8],
+    ) -> Result<usize, ()> {
         let candidate = self.candidates.iter().find(|c| c.handle == handle).ok_or(())?;
+        if candidate.caller_task_id != caller_task_id {
+            return Err(());
+        }
         if offset >= candidate.bytes.len() {
             return Ok(0);
         }
@@ -303,14 +312,34 @@ impl CandidateArtifactStore {
     }
 
     /// Consumes and removes a candidate artifact upon atomic registration promotion.
-    pub fn take_candidate(&mut self, handle: u32) -> Option<CandidateArtifact> {
+    pub fn take_candidate(&mut self, handle: u32, caller_task_id: u64) -> Option<CandidateArtifact> {
         let pos = self.candidates.iter().position(|c| c.handle == handle)?;
+        if self.candidates[pos].caller_task_id != caller_task_id {
+            return None;
+        }
         Some(self.candidates.remove(pos))
     }
 
+    /// Transfers an unclaimed candidate to the authenticated coordinator that will verify it.
+    pub fn claim_candidate(&mut self, handle: u32, caller_task_id: u64) -> Result<(), ()> {
+        if caller_task_id == 0 {
+            return Err(());
+        }
+        let candidate = self.candidates.iter_mut().find(|c| c.handle == handle).ok_or(())?;
+        if candidate.caller_task_id != 0 {
+            return Err(());
+        }
+        candidate.caller_task_id = caller_task_id;
+        Ok(())
+    }
+
     /// Discards a candidate artifact.
-    pub fn discard(&mut self, handle: u32) {
-        self.candidates.retain(|c| c.handle != handle);
+    pub fn discard(&mut self, handle: u32, caller_task_id: u64) {
+        let Some(pos) = self.candidates.iter().position(|c| c.handle == handle) else { return; };
+        if self.candidates[pos].caller_task_id != caller_task_id {
+            return;
+        }
+        self.candidates.remove(pos);
     }
 }
 
@@ -391,5 +420,31 @@ mod tests {
         let small_digest = crate::crypto::Sha256::digest(small);
         assert!(store.put_verified("pkg.nodisk", (1, 0, 0), small_digest, small).is_err());
         assert!(store.get("pkg.nodisk").is_none());
+    }
+
+    #[test]
+    fn candidate_read_and_take_are_owner_scoped() {
+        let mut store = CandidateArtifactStore::new();
+        let handle = store.stage_chunk(0, 42, b"candidate", false).unwrap();
+        let mut out = [0u8; 9];
+
+        assert!(store.read_chunk(handle, 43, 0, &mut out).is_err());
+        assert_eq!(store.read_chunk(handle, 42, 0, &mut out).unwrap(), 9);
+        assert_eq!(&out, b"candidate");
+        assert!(store.take_candidate(handle, 43).is_none());
+        assert!(store.take_candidate(handle, 42).is_some());
+    }
+
+    #[test]
+    fn candidate_ownership_can_be_claimed_once() {
+        let mut store = CandidateArtifactStore::new();
+        let handle = store.allocate_session("pkg.owner", 4).unwrap();
+        store.append_chunk(handle, b"data").unwrap();
+
+        assert!(store.claim_candidate(handle, 7).is_ok());
+        assert!(store.claim_candidate(handle, 8).is_err());
+        let mut out = [0u8; 4];
+        assert!(store.read_chunk(handle, 8, 0, &mut out).is_err());
+        assert_eq!(store.read_chunk(handle, 7, 0, &mut out).unwrap(), 4);
     }
 }

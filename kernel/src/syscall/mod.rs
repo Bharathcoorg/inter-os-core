@@ -1954,7 +1954,7 @@ pub extern "C" fn sys_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
             let cand_store = crate::package::store::CANDIDATE_ARTIFACT_STORE.lock();
             let mut buf = alloc::vec::Vec::with_capacity(len);
             buf.resize(len, 0);
-            match cand_store.read_chunk(handle, offset, &mut buf) {
+            match cand_store.read_chunk(handle, caller_id.0, offset, &mut buf) {
                 Ok(n) => {
                     if copy_to_user(a3, &buf[..n]).is_err() {
                         return SyscallResult::InvalidArguments as i64;
@@ -6745,7 +6745,9 @@ pub fn sys_package_register_apk(
 
     if candidate_handle > 0 {
         let mut cand_store = crate::package::store::CANDIDATE_ARTIFACT_STORE.lock();
-        let candidate = cand_store.take_candidate(candidate_handle).ok_or(SyscallResult::FileNotFound)?;
+        let candidate = cand_store
+            .take_candidate(candidate_handle, caller_id.0)
+            .ok_or(SyscallResult::FileNotFound)?;
         drop(cand_store);
 
         let computed_digest = crate::crypto::Sha256::digest(&candidate.bytes);

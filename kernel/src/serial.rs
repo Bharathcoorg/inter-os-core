@@ -979,6 +979,14 @@ fn handle_rapp_command(s: &str) -> bool {
                 return true;
             }
         };
+        if crate::package::store::CANDIDATE_ARTIFACT_STORE
+            .lock()
+            .claim_candidate(handle, acrd_tid.0)
+            .is_err()
+        {
+            serial_println!("[APK_HOST] REJECT candidate ownership claim failed");
+            return true;
+        }
         // Construct 48-byte INST descriptor to acrd
         let mut inst_msg = [0u8; 48];
         inst_msg[0..4].copy_from_slice(b"INST");
