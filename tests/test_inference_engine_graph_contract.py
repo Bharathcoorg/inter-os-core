@@ -28,9 +28,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SERVICE = ROOT / "userspace" / "system-service" / "src"
 
-# The five GGML dtype ids `quantised_row_bytes` gives a row layout to. 0 and 8 are
-# the two the published file actually uses; 1, 2 and 12 are read because the same
-# code paths answer other files the platform has been handed.
+# The eight GGML dtype ids `quantised_row_bytes` gives a row layout to. 0, 8, 12
+# and 35 are the ones the published files use; 1, 2, 13 and 14 are read because
+# the same code paths answer other files the platform has been handed.
 MAPPED_DTYPES = [0, 1, 2, 8, 12, 13, 14, 35]
 
 # The thirteen tensors the published file declares inside every one of its 24 blocks.
@@ -143,17 +143,17 @@ def arm_ids(body: str, after: str) -> list:
 
 
 # ---------------------------------------------------------------------------
-# The dtype set: five ids sized, everything else refused by its number.
+# The dtype set: eight ids sized, everything else refused by its number.
 # ---------------------------------------------------------------------------
 
 
-def test_the_engine_sizes_a_row_for_exactly_five_dtype_ids():
+def test_the_engine_sizes_a_row_for_exactly_eight_dtype_ids():
     """The count a comment carries has to be the count the arithmetic carries.
 
     WHY the arms and not the comment: `quantised_row_bytes` is what the loader calls
     to size every tensor row it reads, and `gemv` and `embedding_row_into` are what
-    interpret the bytes. A sixth id claimed anywhere is a sixth layout nobody wrote;
-    a dtype outside the five read with a neighbour's block width returns plausible
+    interpret the bytes. A ninth id claimed anywhere is a ninth layout nobody wrote;
+    a dtype outside the eight read with a neighbour's block width returns plausible
     floats from the wrong bytes, which is worse than a refusal and invisible in an
     embedding until someone compares two of them.
     """
@@ -173,7 +173,7 @@ def test_the_engine_sizes_a_row_for_exactly_five_dtype_ids():
             f"{name} no longer refuses a dtype it has no layout for by its number"
         )
         assert arm_ids(body, anchor) == MAPPED_DTYPES, (
-            f"{name}'s arms no longer name the five ids the loader sizes rows for: "
+            f"{name}'s arms no longer name the eight ids the loader sizes rows for: "
             f"{arm_ids(body, anchor)}"
         )
 
@@ -203,14 +203,14 @@ def test_the_dtype_gate_can_fail():
     """A gate nobody has seen fail is a comment.
 
     Each block puts one fault into a copy and runs the same detector the gate above
-    runs, so the five-id set, the enumeration and the refusal are each proved
+    runs, so the eight-id set, the enumeration and the refusal are each proved
     observable.
     """
     inference = read("inference.rs")
     baseline = dtype_ids_sized(inference)
     assert baseline == MAPPED_DTYPES
 
-    # 1. A sixth arm appears and the set the engine sizes parts from the set the
+    # 1. A ninth arm appears and the set the engine sizes parts from the set the
     # contract names.
     grown = inference.replace(
         "        8 => blocks(32, 34),",
@@ -219,7 +219,7 @@ def test_the_dtype_gate_can_fail():
     )
     assert grown != inference, "the dtype match moved; this fixture is stale"
     assert dtype_ids_sized(grown) != MAPPED_DTYPES, (
-        "an added arm would keep the five-id gate green"
+        "an added arm would keep the eight-id gate green"
     )
 
     # 2. The Q8_0 arm -- the published file's own quantisation -- disappears. The

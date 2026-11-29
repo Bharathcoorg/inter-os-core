@@ -12,16 +12,19 @@ those measurements. Platform truth: "Gemma 4 Mobile Lite" is NOT a published
 variant (gguf.rs says so in its own comments); the artifact this platform targets
 is this QAT-mobile E2B file, arch `gemma4`, size_label "4.6B".
 
-HONESTY RULE: point 14 (end-to-end generation) is NOT VERIFIED. Sixty-one of this
-file's tensors are TQ2_0 (dtype 35), which the engine's decode set [0,1,2,8,12]
-does not map -- including `token_embd.weight` itself; the per-layer input table is
-9.84x the per-mapping ceiling (one row IS streamable, but the graph does not yet
-consume the per-layer input mechanism); and the twenty shared-KV layers declare
-no attn_k/attn_v/attn_k_norm the thirteen-name block loader requires. A suite
-reporting 15/15 green without a demonstrated run would be a fabricated success
-report. Blocked points skip with the specific reason and file:line evidence; no
-point is deleted or weakened to get green, and no fixture's output is asserted as
-this model's.
+HONESTY RULE: point 14 (end-to-end generation) is NOT VERIFIED. The quantisation
+blockers are gone -- the engine's decode set is [0,1,2,8,12,13,14,35], so this
+file's TQ2_0 (35) token embedding and FFN matrices now decode, and the F16
+per_layer_model_proj is mapped. What still stands is the file's GRAPH: it declares
+20 shared key/value layers (15..34) and a 256-wide per-layer input, it declares
+no output.weight head, and it states a logit softcapping of 30.0 -- three
+declarations the engine names as unwalkable rather than runs without
+(`unwalkable_graph_declaration`). The per-layer token table is 1,321,205,760 B,
+9.84x the per-mapping ceiling (one row IS streamable, but the graph has no
+per-layer input path). A suite reporting 15/15 green without a demonstrated run
+would be a fabricated success report. Blocked points skip with the specific
+reason and file:line evidence; no point is deleted or weakened to get green, and
+no fixture's output is asserted as this model's.
 
 Tensor sizes are measured by offset deltas (sort by offset; size = next offset
 minus this offset; last = payload end minus offset). The deltas sum EXACTLY to the
@@ -605,8 +608,8 @@ def test_point_04_exactly_one_tensor_exceeds_the_per_mapping_ceiling(gguf):
     """VERIFIED: exactly ONE tensor over 134,213,632 B -- per_layer_token_embd at
     1,321,205,760 B (9.84x). The ceiling is read from the engine's own constant,
     not remembered, and is never weakened to make the model fit. The second
-    largest, token_embd (103,809,024 B, 0.77x), fits the ceiling but is TQ2_0 and
-    undecodable (point 06).
+    largest, token_embd (103,809,024 B, 0.77x), fits the ceiling and is TQ2_0,
+    which the engine decodes (point 06).
     """
     assert const_value(read("inference.rs"), "LARGEST_SINGLE_BUFFER_BYTES") == CEILING
     assert ceiling_defects(gguf) == []
@@ -639,12 +642,14 @@ def test_point_05_the_over_ceiling_table_is_row_streamable(gguf):
 
 
 def test_point_06_dtype_census_and_the_undecodable_tensors(gguf):
-    """VERIFIED: census {0:263, 1:1, 2:146, 8:70, 35:61}; 61 TQ2_0 tensors are
-    UNDECODABLE -- token_embd.weight itself and the three FFN matrices of every
-    shared-KV layer. All 541 tensors are PLACEABLE (the placement table sizes 16
-    ids including TQ2_0 35), so the walk places them and decode refuses by name
-    and number. The F16 per_layer_model_proj (dtype 1) IS in the decode set. The
-    decode set is pinned at five ids by the graph contract and is not widened.
+    """VERIFIED: census {0:263, 1:1, 2:146, 8:70, 35:61}; every tensor this
+    file declares is DECODABLE -- the decode set is [0,1,2,8,12,13,14,35], so
+    the 61 TQ2_0 tensors (token_embd.weight and the FFN matrices) and the F16
+    per_layer_model_proj are all mapped, and the unmapped set is empty. All 541
+    tensors are PLACEABLE (the placement table sizes 16 ids including TQ2_0 35),
+    so the walk places them and decode refuses by name and number for any id
+    outside the set. Quantisation is not this file's blocker; its graph is
+    (point 14).
     """
     inference = read("inference.rs")
     weights = read("weights.rs")
@@ -669,9 +674,10 @@ def test_point_06_dtype_census_and_the_undecodable_tensors(gguf):
 
 def test_point_07_the_refusal_names_the_tensor_and_the_number():
     """VERIFIED (source contract): an unmapped dtype is refused, never read as a
-    neighbour's layout. Runtime execution of the refusal is NOT VERIFIED while
-    the crate's test target does not compile (inference.rs geometry work in
-    flight); the mutation meta-test below proves this gate can fail.
+    neighbour's layout. The engine's own test target compiles at this HEAD and
+    its refusal arms are exercised there, so the refusal is a runtime fact as
+    well as a source contract; the mutation meta-test below proves this gate can
+    fail.
     """
     assert refusal_defects(read("inference.rs"), read("weights.rs")) == []
 
@@ -878,23 +884,35 @@ def test_point_14_end_to_end_generation(gguf):
     inference = read("inference.rs")
     weights = read("weights.rs")
     evidence = [
-        "token_embd.weight and the FFN matrices of layers 15..34 are TQ2_0 "
-        "(dtype 35), 61 tensors outside the decode set [0,1,2,8,12] "
+        "the decode set is [0,1,2,8,12,13,14,35], so this file's 61 TQ2_0 tensors "
+        "and its F16 per_layer_model_proj are all mapped -- quantisation is NOT "
+        "the blocker any more "
         f"(inference.rs:{line_of(inference, 'pub fn quantised_row_bytes(')})",
+        "the file declares 20 shared key/value layers (15..34) and no "
+        "attn_k/attn_v/attn_k_norm of their own; the loader refuses a shared-KV "
+        "layer by the count the file stated "
+        f"(weights.rs:{line_of(weights, 'fn validate_block_geometry(')}) and the "
+        "engine names the declaration as unwalkable "
+        f"(inference.rs:{line_of(inference, 'pub fn unwalkable_graph_declaration(')})",
+        "the file declares a 256-wide per-layer input (embedding_length_per_layer_input) "
+        "and every block ships inp_gate/proj/layer_output_scale/post_norm beyond "
+        "the loader's thirteen names "
+        f"(weights.rs:{line_of(weights, 'pub const BLOCK_QUANTISED')}); the engine "
+        "names that declaration as unwalkable too",
         "per_layer_token_embd.weight is 1,321,205,760 B, 9.84x the per-mapping "
         "ceiling; the whole mapping is refused "
         f"(weights.rs:{line_of(weights, 'fn read_raw_tensor(')}); a 5,040-byte row "
         "loader exists "
         f"(weights.rs:{line_of(weights, 'pub fn load_per_layer_token_embd_row(')}) "
-        "but the graph does not yet consume the per-layer input mechanism",
-        "the 20 shared-KV layers (15..34) declare no attn_k/attn_v/attn_k_norm; "
-        "the thirteen-name block loader requires them "
-        f"(weights.rs:{line_of(weights, 'pub const BLOCK_QUANTISED')}) -> TensorAbsent",
-        "the file declares no output.weight head; every block also declares "
-        "inp_gate/proj/layer_output_scale/post_norm beyond the loader's thirteen",
-        "the geometry/buffer work in inference.rs (ModelConfig) is in flight and "
-        "the crate's test target does not compile at this HEAD; no guest or host "
-        "run has been measured, and host-backed would still be host-backed",
+        "but the graph has no per-layer input path to consume it with",
+        "the file declares no output.weight head, so the generative path refuses "
+        "before it reads a tensor "
+        f"(weights.rs:{line_of(weights, 'fn run_generative_model')}); the file "
+        "also states final_logit_softcapping 30.0, a cap this engine's logits do "
+        "not apply",
+        "the engine's test target compiles at this HEAD and the service's own tests "
+        "pass; no guest or host run of this file has been measured, and host-backed "
+        "would still be host-backed",
     ]
     pytest.skip("NOT VERIFIED / BLOCKED: end-to-end generation is not demonstrated. "
                 + "; ".join(evidence))

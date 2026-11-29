@@ -14,14 +14,17 @@ its hidden width is 512 (768 is `embedding_length_out`), and the 300M predecesso
 (`embeddinggemma-300M-Q8_0.gguf`, arch `gemma-embedding`) is a DIFFERENT,
 previous-generation model that must never be presented as this one.
 
-HONESTY RULE: point 14 (end-to-end embedding generation) is NOT VERIFIED. Two of
-this file's tensors use quantisations the engine's decode set [0, 1, 2, 8, 12] does
-not map (Q5_K 13 and Q6_K 14, one tensor each), every block declares four per-layer
-input tensors the loader's thirteen-tensor block does not yet consume, and the
-geometry/buffer work in `inference.rs` is in flight. A suite reporting 15/15 green
-without a demonstrated run would be a fabricated success report. Blocked points
-skip with the specific reason and file:line evidence; no point is deleted or
-weakened to get green, and no fixture's output is asserted as this model's.
+HONESTY RULE: point 14 (end-to-end embedding generation) is NOT VERIFIED. The
+quantisation blockers are gone -- the engine's decode set is [0,1,2,8,12,13,14,35],
+so this file's Q5_K (13) and Q6_K (14) tensors are mapped and the unmapped set is
+empty. What still stands is the file's GRAPH: it declares a 512-wide per-layer
+input, a 768-wide embedding output over a 512-wide stream, and bidirectional
+attention (`attention.causal = 0`) -- three declarations the engine names as
+unwalkable rather than runs without (`unwalkable_graph_declaration`). A suite
+reporting 15/15 green without a demonstrated run would be a fabricated success
+report. Blocked points skip with the specific reason and file:line evidence; no
+point is deleted or weakened to get green, and no fixture's output is asserted as
+this model's.
 
 Tensor sizes are measured by offset deltas (sort by offset; size = next offset minus
 this offset; last = payload end minus offset). The deltas sum EXACTLY to the payload
@@ -524,13 +527,13 @@ def test_point_04_every_tensor_fits_the_per_mapping_ceiling(gguf):
 
 
 def test_point_05_placement_geometry_is_not_the_decode_set(gguf):
-    """VERIFIED: the file is fully PLACEABLE; two tensors remain UNDECODABLE.
+    """VERIFIED: the file is fully PLACEABLE and fully DECODABLE.
 
     weights.rs's `ggml_block_geometry` sizes sixteen dtype ids for placement
     arithmetic (including Q5_K 13 and Q6_K 14), while row decoding goes through
-    the engine's five-id `quantised_row_bytes`. Every EG2 tensor's delta matches
-    the placement geometry -- so the walk can place all 413 tensors, and the two
-    unmapped ones are refused by name and number at decode, not mis-sized.
+    the engine's eight-id `quantised_row_bytes`. Every EG2 tensor's delta matches
+    the placement geometry -- so the walk can place all 413 tensors -- and every
+    dtype the file declares is in the decode set, so none of them is refused.
     """
     weights = read("weights.rs")
     body = function_body(weights, "fn ggml_block_geometry(")
@@ -549,11 +552,12 @@ def test_point_05_placement_geometry_is_not_the_decode_set(gguf):
 
 
 def test_point_06_dtype_census_and_the_undecodable_tensors(gguf):
-    """VERIFIED: census {0:194, 8:48, 12:169, 13:1, 14:1}; the engine cannot
-    decode `output.weight` (Q6_K, 14) or `per_layer_model_proj.weight` (Q5_K, 13).
+    """VERIFIED: census {0:194, 8:48, 12:169, 13:1, 14:1}; every tensor this
+    file declares is DECODABLE -- the decode set is [0,1,2,8,12,13,14,35], so
+    the Q6_K `output.weight` (14) and the Q5_K `per_layer_model_proj.weight` (13)
+    are mapped and the unmapped set is empty.
 
-    This is a real, honest limitation: the decode set is pinned at five ids by
-    tests/test_inference_engine_graph_contract.py and is not widened here.
+    Quantisation is not this file's blocker; its graph is (point 14).
     """
     inference = read("inference.rs")
     assert mapped_dtype_ids(inference) == MAPPED_DTYPES
@@ -565,9 +569,10 @@ def test_point_06_dtype_census_and_the_undecodable_tensors(gguf):
 
 def test_point_07_the_refusal_names_the_tensor_and_the_number():
     """VERIFIED (source contract): an unmapped dtype is refused, never read as a
-    neighbour's layout. Runtime execution of the refusal is NOT VERIFIED while
-    the crate's test target does not compile (inference.rs geometry work in
-    flight); the mutation meta-test below proves this gate can fail.
+    neighbour's layout. The engine's own test target compiles at this HEAD and
+    its refusal arms are exercised there, so the refusal is a runtime fact as
+    well as a source contract; the mutation meta-test below proves this gate can
+    fail.
     """
     assert refusal_defects(read("inference.rs"), read("weights.rs")) == []
 
@@ -752,16 +757,25 @@ def test_point_14_end_to_end_embedding_generation(gguf):
     inference = read("inference.rs")
     weights = read("weights.rs")
     evidence = [
-        "output.weight is Q6_K (dtype 14) and per_layer_model_proj.weight is Q5_K "
-        "(dtype 13); the decode set is [0,1,2,8,12] "
+        "the decode set is [0,1,2,8,12,13,14,35], so this file's Q6_K "
+        "output.weight and Q5_K per_layer_model_proj.weight are mapped -- "
+        "quantisation is NOT the blocker any more "
         f"(inference.rs:{line_of(inference, 'pub fn quantised_row_bytes(')})",
-        "every block declares inp_gate/proj/layer_output_scale/post_norm beyond the "
-        "loader's thirteen-tensor block (weights.rs BLOCK_QUANTISED/BLOCK_NORMS at "
-        f"weights.rs:{line_of(weights, 'pub const BLOCK_QUANTISED')})",
-        "SWA layers declare 256-wide heads while full-attention layers declare 512; "
-        "the geometry/buffer work in inference.rs (ModelConfig) is in flight and the "
-        "crate's test target does not compile at this HEAD",
-        "no guest run has been measured; host-backed would still be host-backed",
+        "the file declares a 512-wide per-layer input (embedding_length_per_layer_input) "
+        "and every block declares inp_gate/proj/layer_output_scale/post_norm beyond "
+        "the loader's thirteen-tensor block (weights.rs BLOCK_QUANTISED/BLOCK_NORMS at "
+        f"weights.rs:{line_of(weights, 'pub const BLOCK_QUANTISED')}); the engine names "
+        "that declaration as unwalkable "
+        f"(inference.rs:{line_of(inference, 'pub fn unwalkable_graph_declaration(')})",
+        "the file declares embedding_length_out 768 over a 512-wide stream, a width "
+        "the embedding head produces and this engine's extractor does not "
+        f"(inference.rs:{line_of(inference, 'pub fn unwalkable_graph_declaration(')})",
+        "the file declares attention.causal = 0, i.e. bidirectional attention, which "
+        "this engine's causal span does not walk "
+        f"(inference.rs:{line_of(inference, 'pub fn unwalkable_graph_declaration(')})",
+        "the engine's test target compiles at this HEAD and the service's own tests "
+        "pass; no guest run of this file has been measured, and host-backed would "
+        "still be host-backed",
     ]
     pytest.skip("NOT VERIFIED / BLOCKED: end-to-end embedding generation is not "
                 "demonstrated. " + "; ".join(evidence))

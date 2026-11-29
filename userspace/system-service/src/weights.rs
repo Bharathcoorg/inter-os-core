@@ -175,8 +175,8 @@ impl From<InferenceError> for LoadError {
 ///
 /// WHY this lives here and covers more than the engine decodes: the descriptor walk
 /// has to size a payload to place it and bound its read, and a published file may
-/// quantise tensors the engine has no row layout for (EmbeddingGemma 2 states Q5_K
-/// and Q6_K; Gemma 4 E2B states TQ2_0). Sizing those from the format's own block
+/// quantise a tensor in a layout the engine does not decode (Q4_1, Q5_0, Q5_1,
+/// Q8_1, Q2_K, Q3_K, Q8_K, BF16). Sizing those from the format's own block
 /// geometry lets the table be walked and the unsupported ones refused by number at
 /// the read, instead of the walk dying on the first descriptor it cannot size. This
 /// is placement arithmetic only -- it never dequantises a row, and `None` for an id
