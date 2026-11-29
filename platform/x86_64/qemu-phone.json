@@ -32,6 +32,14 @@
     "touch_protocol": "INPUT_TOUCH",
     "keyboard_protocol": "INPUT_KEY"
   },
+  "storage": {
+    "data_disk": {
+      "path": "target/inter-os-data-master.img",
+      "bytes": 6442450944,
+      "sectors": 12582912,
+      "sector_bytes": 512
+    }
+  },
   "endpoints": {
     "serial": "127.0.0.1:4301",
     "hmp": "127.0.0.1:44445",

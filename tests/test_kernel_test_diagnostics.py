@@ -149,9 +149,11 @@ def test_kernel_command_is_the_one_agents_md_mandates():
 
 def test_kernel_target_is_registered_on_the_cli():
     """`interos.py test --target kernel` must exist, or the diagnostics are unreachable."""
+    assert "kernel" in interos.TEST_TARGETS, "the test subparser must offer a kernel target"
     source = (ROOT / "tools" / "interos.py").read_text(encoding="utf-8")
-    choices_line = source.split("p_tst.add_argument")[1].split("\n")[0]
-    assert '"kernel"' in choices_line, "the test subparser must offer a kernel target"
+    assert "choices=list(TEST_TARGETS)" in source, (
+        "the test subparser must take its target choices from the registered targets"
+    )
 
 
 def test_diagnostic_environment_excludes_secrets():

@@ -110,16 +110,16 @@ class TestRunnerIntegrity(unittest.TestCase):
         self.assertIn("tests/qemu/test_qemu_boot.py", runner_mod.RUNTIME_DEPENDENT_SKIPPED_FILES)
         self.assertIn("tests/qemu/test_vault_persistence.py", runner_mod.RUNTIME_DEPENDENT_SKIPPED_FILES)
 
-    def test_runner_labels_subset_run(self):
-        """Proves runner explicitly labels subset execution and does not claim full suite passed."""
+    def test_runner_labels_subset_run_as_incomplete(self):
+        """Proves runner explicitly labels subset execution and never returns completion success."""
         with tempfile.NamedTemporaryFile("w", prefix="test_tmp_", suffix=".py", dir="tests", delete=False) as f:
             f.write("def test_one(): pass\n")
             temp_path = f.name
         try:
             r = subprocess.run([sys.executable, self.runner_path, temp_path], capture_output=True, text=True)
-            self.assertEqual(r.returncode, 0)
+            self.assertEqual(r.returncode, 2)
             self.assertIn("[PARTIAL SUBSET RUN:", r.stdout)
-            self.assertIn("[PARTIAL SUBSET RUN PASSED]", r.stdout)
+            self.assertIn("[PARTIAL SUBSET RUN INCOMPLETE]", r.stdout)
             self.assertNotIn("ALL LOCAL CONTRACT TEST CASES PASSED", r.stdout)
         finally:
             if os.path.exists(temp_path):
@@ -167,6 +167,21 @@ class TestRunnerIntegrity(unittest.TestCase):
             if os.path.exists(temp_path):
                 os.remove(temp_path)
 
+    def test_runner_rejects_skipped_required_cases(self):
+        """Proves a skipped case in an active suite cannot be reported as a pass."""
+        with tempfile.NamedTemporaryFile("w", prefix="test_tmp_", suffix=".py", dir="tests", delete=False) as f:
+            f.write("import pytest\n\ndef test_skipped_required_case():\n    pytest.skip('required evidence unavailable')\n")
+            temp_path = f.name
+        try:
+            r = subprocess.run([sys.executable, self.runner_path, temp_path], capture_output=True, text=True)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("required case(s) skipped", r.stdout)
+            self.assertIn("FAIL:", r.stdout)
+            self.assertNotIn("ALL LOCAL CONTRACT TEST CASES PASSED", r.stdout)
+        finally:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+
     def test_runner_fails_on_import_or_syntax_error(self):
         """Proves runner exits nonzero on import error or syntax error."""
         with tempfile.NamedTemporaryFile("w", prefix="test_tmp_", suffix=".py", dir="tests", delete=False) as f:
@@ -187,9 +202,9 @@ class TestRunnerIntegrity(unittest.TestCase):
             temp_path = f.name
         try:
             r = subprocess.run([sys.executable, self.runner_path, temp_path], capture_output=True, text=True)
-            self.assertEqual(r.returncode, 0)
+            self.assertEqual(r.returncode, 2)
             self.assertIn("Ran 3 cases", r.stdout)
-            self.assertIn("[PARTIAL SUBSET RUN PASSED]", r.stdout)
+            self.assertIn("[PARTIAL SUBSET RUN INCOMPLETE]", r.stdout)
             self.assertIn("3 framework test cases", r.stdout)
         finally:
             if os.path.exists(temp_path):

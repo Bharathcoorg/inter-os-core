@@ -320,11 +320,11 @@ def run_framework_suite(path: str, timeout: int):
             stats["errored"] += len(unattributed)
         if stats["failed"] or stats["errored"]:
             return False, f"FAILED: {summarize_counts(stats)}", stats
+        if stats["skipped"]:
+            return False, f"FAILED: {stats['skipped']} required case(s) skipped", stats
         if stats["passed"] == 0:
             return False, f"FAILED: 0 test cases executed ({stats['skipped']} skipped)", stats
         detail = f"Ran {stats['passed']} cases"
-        if stats["skipped"]:
-            detail += f" + {stats['skipped']} skipped"
         return True, detail, stats
     finally:
         try:
@@ -566,6 +566,9 @@ def run_contracts(target_files=None):
             if stats["failed"] > 0 or stats["errored"] > 0:
                 failures.append(p)
                 file_reports[p] = (False, f"FAILED: {summarize_counts(stats)}")
+            elif stats["skipped"] > 0:
+                failures.append(p)
+                file_reports[p] = (False, f"FAILED: {stats['skipped']} required case(s) skipped")
             elif stats["passed"] == 0:
                 # 0 executed tests for a framework test file is an execution
                 # failure even when pytest skipped everything on purpose.
@@ -573,8 +576,6 @@ def run_contracts(target_files=None):
                 file_reports[p] = (False, f"FAILED: 0 test cases executed ({stats['skipped']} skipped)")
             else:
                 detail = f"Ran {stats['passed']} cases"
-                if stats["skipped"]:
-                    detail += f" + {stats['skipped']} skipped"
                 file_reports[p] = (True, detail)
 
         # WHY passed is summed over every suite, not only the green ones: the
@@ -695,11 +696,11 @@ def run_contracts(target_files=None):
         print("\nERROR: 0 total test cases executed across all discovered files!", file=sys.stderr)
         return 1
     elif is_subset_run:
-        print(f"\n[PARTIAL SUBSET RUN PASSED]")
+        print(f"\n[PARTIAL SUBSET RUN INCOMPLETE]")
         print(f"Executed: {len(tests)} selected suites ({len(all_test_files) - len(tests)} suites in repository unexecuted).")
         print(f"Passed:   {framework_cases_passed} framework test cases + {script_contracts_passed} script contracts (total {total_passed} test cases/contracts).")
-        print(f"Skipped:  {framework_cases_skipped} framework test cases were reported SKIPPED by pytest; they are counted, not dropped.")
-        return 0
+        print("Verdict:  INCOMPLETE - a subset is never completion evidence; run the full battery.")
+        return 2
     else:
         print(f"\nALL LOCAL CONTRACT TEST CASES PASSED.")
         print(f"Passed:   {framework_cases_passed} framework test cases across {len(framework_tests)} suites + {script_contracts_passed} standalone script contracts (total {total_passed} across {len(tests)} active suites).")

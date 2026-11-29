@@ -11,7 +11,7 @@ InterOS Core kernels and sovereign Rust Mobile Application Packages (.rapp).
 Usage:
   python tools/interos.py doctor
   python tools/interos.py build [--target x86_64|aarch64|riscv64|all|<app_name>]
-  python tools/interos.py test [--target unit|kernel|x86_64|aarch64|riscv64|security|adversarial|qemu|lifecycle|contracts|stress|recovery|persistence|storage_recovery|crash|watchdog|panic|all]
+  python tools/interos.py test [--target unit|kernel|x86_64|aarch64|riscv64|qemu|lifecycle|contracts|security|stress|recovery|persistence|storage_recovery|watchdog|ota|inference|fault_containment|audio|smartphone|all]
   python tools/interos.py new <app_name> [--template basic|sensor]
   python tools/interos.py package <app_name> [--output dist/<app_name>.rapp]
   python tools/interos.py sign <package_or_file> [--key <key_path>]
@@ -344,9 +344,14 @@ def _resolve_llvm_strip():
     except (OSError, subprocess.CalledProcessError):
         r = None
     if r is not None:
-        matches = list((Path(r.stdout.strip())).glob("lib/rustlib/**/llvm-strip"))
-        if matches:
-            return matches[0]
+        sysroot = Path(r.stdout.strip())
+        patterns = ["lib/rustlib/**/llvm-strip"]
+        if sys.platform == "win32":
+            patterns.append("lib/rustlib/**/llvm-strip.exe")
+        for pattern in patterns:
+            matches = list(sysroot.glob(pattern))
+            if matches:
+                return matches[0]
     on_path = shutil.which("llvm-strip")
     if on_path:
         return Path(on_path)
@@ -738,6 +743,83 @@ def _pack_aarch64_image(profile="debug"):
     return 0
 
 
+def _canonical_data_disk_geometry():
+    """The pristine data disk's path and size, as the canonical profile declares them.
+
+    The profile is read from the repository; the disk itself is placed under the
+    workspace root, so a caller that redirects the workspace gets its own disk
+    with the geometry the profile publishes.
+    """
+    profile_path = WORKSPACE_ROOT / "platform" / "x86_64" / "qemu-phone.json"
+    with open(profile_path, "r", encoding="utf-8") as handle:
+        profile = json.load(handle)
+    disk = profile["storage"]["data_disk"]
+    return WORKSPACE_ROOT / disk["path"], int(disk["bytes"])
+
+
+def _build_canonical_data_disk(args):
+    """Create the canonical pristine data disk with the documented geometry.
+
+    WHY this is a build step and not a side effect of launching: the disk the
+    Studio refuses to resize is the user's persistent data, so the only safe
+    way to get a correctly sized pristine disk is to create it deliberately,
+    under a known name, with the geometry the kernel's storage ceiling
+    allows. An existing disk is never resized, truncated or overwritten here:
+    a wrong-sized file at that path is an audit copy or a user's data, and
+    replacing it is a decision an operator has to make out loud.
+    """
+    try:
+        disk_path, size_bytes = _canonical_data_disk_geometry()
+    except (OSError, KeyError, ValueError) as exc:
+        log_error(f"Canonical phone profile does not declare a data disk: {exc}")
+        return 1
+
+    if disk_path.exists():
+        actual = disk_path.stat().st_size
+        if actual != size_bytes:
+            log_error(
+                f"Canonical data disk '{disk_path}' has {actual} bytes; the profile declares "
+                f"{size_bytes}. Refusing to resize or truncate it. Move the file aside "
+                "yourself if it is an audit copy, then run this command again."
+            )
+            return 1
+        log_success(
+            f"Canonical data disk already present: {disk_path.relative_to(WORKSPACE_ROOT)} "
+            f"({actual} bytes)."
+        )
+        return 0
+
+    disk_path.parent.mkdir(parents=True, exist_ok=True)
+    free_bytes = shutil.disk_usage(str(disk_path.parent)).free
+    if free_bytes < size_bytes:
+        log_error(
+            f"Only {free_bytes} bytes are free on the volume that holds '{disk_path}', and the "
+            f"canonical data disk needs {size_bytes}. Refusing to create an image that would "
+            "fill the host."
+        )
+        return 1
+
+    qemu_img = shutil.which("qemu-img")
+    if qemu_img:
+        result = subprocess.run(
+            [qemu_img, "create", "-f", "raw", str(disk_path), str(size_bytes)],
+            capture_output=True, text=True,
+        )
+        if result.returncode != 0:
+            log_error(f"qemu-img could not create the data disk: {result.stderr.strip()}")
+            return 1
+    else:
+        with open(disk_path, "wb") as handle:
+            handle.truncate(size_bytes)
+
+    log_success(
+        f"Canonical data disk created: {disk_path.relative_to(WORKSPACE_ROOT)} "
+        f"({size_bytes} bytes, {size_bytes // 512} sectors). The guest formats it as its own "
+        "filesystem on first mount; Studio writes to a disposable overlay, never to this file."
+    )
+    return 0
+
+
 def cmd_build(args):
     target_arg = getattr(args, "target", None) or getattr(args, "name", "all")
     target_lower = target_arg.lower().replace("-", "_")
@@ -775,6 +857,9 @@ def cmd_build(args):
 
     if target_lower in ("demo", "qemu", "phone"):
         return _build_x86_kernel_and_image()
+
+    if target_lower in ("data_disk", "data-disk", "datadisk"):
+        return _build_canonical_data_disk(args)
 
     if target_lower in ("acceptance_dev", "acceptance-dev", "e2e_dev", "e2e-dev", "acceptance"):
         os.environ["INTEROS_DEBUG_CONTROL_PLANE"] = "1"
@@ -998,183 +1083,159 @@ def run_kernel_tests():
     return returncode
 
 
+TEST_TARGETS = (
+    "unit",
+    "kernel",
+    "x86_64",
+    "x86",
+    "aarch64",
+    "aarch64_interactive",
+    "aarch64_smp",
+    "riscv64",
+    "riscv64_interactive",
+    "cross_arch_persistence",
+    "security",
+    "adversarial",
+    "qemu",
+    "lifecycle",
+    "contracts",
+    "stress",
+    "recovery",
+    "persistence",
+    "storage_recovery",
+    "crash",
+    "watchdog",
+    "panic",
+    "ota",
+    "inference",
+    "fault_containment",
+    "audio",
+    "smartphone",
+    "all",
+)
+
+PYTHON_TEST_TARGETS = {
+    "x86_64": (("x86_64 boot verification", "tests/verify_x86_boot.py"),),
+    "x86": (("x86_64 boot verification", "tests/verify_x86_boot.py"),),
+    "aarch64": (("AArch64 boot verification", "tests/verify_aarch64_boot.py"),),
+    "aarch64_interactive": (("AArch64 interactive verification", "tests/verify_aarch64_interactive.py"),),
+    "aarch64_smp": (("AArch64 SMP verification", "tests/verify_aarch64_smp.py"),),
+    "riscv64": (("RISC-V boot verification", "tests/verify_riscv_boot.py"),),
+    "riscv64_interactive": (("RISC-V interactive verification", "tests/verify_riscv_interactive.py"),),
+    "cross_arch_persistence": (("cross-architecture persistence", "tests/test_cross_arch_persistence.py"),),
+    "qemu": (
+        ("x86_64 boot verification", "tests/verify_x86_boot.py"),
+        ("interactive smartphone lifecycle", "tests/test_interactive_lifecycle.py"),
+    ),
+    "lifecycle": (("interactive smartphone lifecycle", "tests/test_interactive_lifecycle.py"),),
+    "stress": (("lifecycle stress", "tests/test_lifecycle_stress.py"),),
+    "recovery": (("reboot recovery", "tests/test_reboot_recovery.py"),),
+    "persistence": (("persistent storage", "tests/test_persistence.py"),),
+    "storage_recovery": (("storage recovery", "tests/test_storage_recovery.py"),),
+    "crash": (("storage recovery", "tests/test_storage_recovery.py"),),
+    "watchdog": (("crash watchdog", "tests/test_crash_watchdog.py"),),
+    "panic": (("crash watchdog", "tests/test_crash_watchdog.py"),),
+    "ota": (("QEMU OTA update", "tests/test_ota_qemu_update.py"),),
+    "inference": (("QEMU inference acceptance", "tests/test_qemu_inference_acceptance.py"),),
+    "fault_containment": (("ring-3 fault containment", "tests/test_ring3_fault_containment.py"),),
+    "audio": (("QEMU audio acceptance", "tests/test_qemu_audio.py"),),
+    "smartphone": (("end-to-end smartphone acceptance", "tests/test_end_to_end_smartphone_acceptance.py"),),
+    "security": (
+        ("adversarial security", "tests/test_adversarial_security.py"),
+        ("Studio security", "tests/test_studio_security.py"),
+    ),
+    "adversarial": (
+        ("adversarial security", "tests/test_adversarial_security.py"),
+        ("Studio security", "tests/test_studio_security.py"),
+    ),
+}
+
+PYTHON_TEST_TARGETS["all"] = (
+    ("x86_64 boot verification", "tests/verify_x86_boot.py"),
+    ("interactive smartphone lifecycle", "tests/test_interactive_lifecycle.py"),
+    ("AArch64 boot verification", "tests/verify_aarch64_boot.py"),
+    ("AArch64 interactive verification", "tests/verify_aarch64_interactive.py"),
+    ("AArch64 SMP verification", "tests/verify_aarch64_smp.py"),
+    ("RISC-V boot verification", "tests/verify_riscv_boot.py"),
+    ("RISC-V interactive verification", "tests/verify_riscv_interactive.py"),
+    ("cross-architecture persistence", "tests/test_cross_arch_persistence.py"),
+    ("adversarial security", "tests/test_adversarial_security.py"),
+    ("Studio security", "tests/test_studio_security.py"),
+    ("lifecycle stress", "tests/test_lifecycle_stress.py"),
+    ("reboot recovery", "tests/test_reboot_recovery.py"),
+    ("persistent storage", "tests/test_persistence.py"),
+    ("storage recovery", "tests/test_storage_recovery.py"),
+    ("crash watchdog", "tests/test_crash_watchdog.py"),
+    ("QEMU OTA update", "tests/test_ota_qemu_update.py"),
+    ("QEMU inference acceptance", "tests/test_qemu_inference_acceptance.py"),
+    ("ring-3 fault containment", "tests/test_ring3_fault_containment.py"),
+    ("QEMU audio acceptance", "tests/test_qemu_audio.py"),
+    ("end-to-end smartphone acceptance", "tests/test_end_to_end_smartphone_acceptance.py"),
+)
+
+
+def _run_test_command(label, command):
+    result = subprocess.run(command, cwd=str(WORKSPACE_ROOT))
+    if result.returncode == 0:
+        log_success(f"{label}: PASS")
+    elif result.returncode == 2:
+        log_error(f"{label}: BLOCKED (exit 2)")
+    else:
+        log_error(f"{label}: FAIL (exit {result.returncode})")
+    return result.returncode
+
+
+def _run_test_script(label, relative_path):
+    script = WORKSPACE_ROOT / relative_path
+    if not script.is_file():
+        log_error(f"{label}: BLOCKED (runner missing: {relative_path})")
+        return 2
+    return _run_test_command(label, [sys.executable, "-u", str(script)])
+
+
+def _run_test_target(target):
+    results = []
+    if target in ("unit", "all"):
+        results.append(_run_test_command(
+            "host-compatible crate tests",
+            ["cargo", "test", "--locked", "-p", "interos-std"],
+        ))
+        if (WORKSPACE_ROOT / "boot" / "Cargo.toml").is_file():
+            results.append(_run_test_command(
+                "boot crate tests",
+                ["cargo", "test", "--locked", "--manifest-path", "boot/Cargo.toml"],
+            ))
+
+    if target in ("kernel", "all"):
+        results.append(run_kernel_tests())
+
+    if target in ("contracts", "all"):
+        results.append(_run_test_script("contract battery", "tests/run_all_contracts.py"))
+
+    for name, script in PYTHON_TEST_TARGETS.get(target, ()):
+        results.append(_run_test_script(name, script))
+
+    failures = [result for result in results if result != 0]
+    if failures:
+        return failures[0]
+    return 0
+
+
 def cmd_test(args):
     test_target = getattr(args, "target", "all").lower()
-    valid_targets = ["unit", "kernel", "x86_64", "x86", "aarch64", "riscv64", "security", "adversarial", "qemu", "lifecycle", "contracts", "m10_m12", "stress", "recovery", "persistence", "storage_recovery", "crash", "watchdog", "panic", "all"]
-    if test_target not in valid_targets:
-        log_error(f"Unknown test target: '{test_target}'. Valid targets: {', '.join(valid_targets)}")
+    if test_target not in TEST_TARGETS:
+        log_error(f"Unknown test target: '{test_target}'. Valid targets: {', '.join(TEST_TARGETS)}")
         return 1
 
     log(f"Executing InterOS test suite (Target: {test_target})...")
-    overall_rc = 0
-
-    if test_target in ["kernel", "all"]:
-        rc = run_kernel_tests()
-        if rc != 0:
-            overall_rc = rc
-            if test_target == "kernel":
-                return rc
-
-    if test_target in ["contracts", "all"]:
-        contracts_script = WORKSPACE_ROOT / "tests" / "run_all_contracts.py"
-        if contracts_script.exists():
-            log("Executing InterOS Core Contract Test Suite...")
-            res = subprocess.run([sys.executable, str(contracts_script)], cwd=str(WORKSPACE_ROOT))
-            if res.returncode != 0:
-                overall_rc = res.returncode
-                if test_target == "contracts":
-                    return res.returncode
-
-    if test_target in ["unit", "all"]:
-        log("Running cargo test on host-compatible crates...")
-        res = subprocess.run(["cargo", "test", "--locked", "-p", "interos-std"], cwd=str(WORKSPACE_ROOT))
-        if res.returncode != 0:
-            overall_rc = res.returncode
-            if test_target == "unit":
-                return res.returncode
-        if (WORKSPACE_ROOT / "boot" / "Cargo.toml").exists():
-            res_boot = subprocess.run(["cargo", "test", "--locked", "--manifest-path", "boot/Cargo.toml"], cwd=str(WORKSPACE_ROOT))
-            if res_boot.returncode != 0:
-                overall_rc = res_boot.returncode
-
-    if test_target in ["x86_64", "x86", "all"]:
-        x86_script = WORKSPACE_ROOT / "tests" / "verify_x86_boot.ps1"
-        if x86_script.exists() and sys.platform == "win32":
-            log("Executing QEMU x86_64 boot and serial verification...")
-            res = subprocess.run(["powershell", "-ExecutionPolicy", "Bypass", "-File", str(x86_script)])
-            if res.returncode != 0:
-                overall_rc = res.returncode
-                if test_target in ["x86_64", "x86"]:
-                    return res.returncode
-
-
-    if test_target in ["qemu", "lifecycle", "all"]:
-        if test_target in ["qemu", "all"]:
-            boot_script = WORKSPACE_ROOT / "tests" / "verify_x86_boot.py"
-            if boot_script.exists():
-                log("Executing canonical x86_64 QEMU boot verification...")
-                res_boot = subprocess.run([sys.executable, "-u", str(boot_script)], cwd=str(WORKSPACE_ROOT))
-                if res_boot.returncode != 0:
-                    overall_rc = res_boot.returncode
-                    if test_target == "qemu":
-                        return res_boot.returncode
-
-        lifecycle_script = WORKSPACE_ROOT / "tests" / "test_interactive_lifecycle.py"
-        if lifecycle_script.exists():
-            log("Executing QEMU full interactive smartphone lifecycle verification...")
-            res = subprocess.run([sys.executable, "-u", str(lifecycle_script)], cwd=str(WORKSPACE_ROOT))
-            if res.returncode != 0:
-                overall_rc = res.returncode
-                if test_target in ["qemu", "lifecycle"]:
-                    return res.returncode
-
-    if test_target in ["stress"]:
-        stress_script = WORKSPACE_ROOT / "tests" / "test_lifecycle_stress.py"
-        if stress_script.exists():
-            log("Executing QEMU multi-round lifecycle stress & resource verification...")
-            res = subprocess.run([sys.executable, "-u", str(stress_script)], cwd=str(WORKSPACE_ROOT))
-            if res.returncode != 0:
-                return res.returncode
-
-    if test_target in ["recovery"]:
-        rec_script = WORKSPACE_ROOT / "tests" / "test_reboot_recovery.py"
-        if rec_script.exists():
-            log("Executing QEMU clean reboot recovery verification...")
-            res = subprocess.run([sys.executable, "-u", str(rec_script)], cwd=str(WORKSPACE_ROOT))
-            if res.returncode != 0:
-                return res.returncode
-
-    if test_target in ["persistence"]:
-        pers_script = WORKSPACE_ROOT / "tests" / "test_persistence.py"
-        if pers_script.exists():
-            log("Executing QEMU cross-process persistent storage verification...")
-            res = subprocess.run([sys.executable, "-u", str(pers_script)], cwd=str(WORKSPACE_ROOT))
-            if res.returncode != 0:
-                return res.returncode
-
-    if test_target in ["storage_recovery", "crash"]:
-        sr_script = WORKSPACE_ROOT / "tests" / "test_storage_recovery.py"
-        if sr_script.exists():
-            log("Executing QEMU power-loss crash recovery & transactional rollback verification...")
-            res = subprocess.run([sys.executable, "-u", str(sr_script)], cwd=str(WORKSPACE_ROOT))
-            if res.returncode != 0:
-                return res.returncode
-
-    if test_target in ["watchdog", "panic"]:
-        wd_script = WORKSPACE_ROOT / "tests" / "test_crash_watchdog.py"
-        if wd_script.exists():
-            log("Executing QEMU controlled panic & watchdog recovery verification...")
-            res = subprocess.run([sys.executable, "-u", str(wd_script)], cwd=str(WORKSPACE_ROOT))
-            if res.returncode != 0:
-                return res.returncode
-
-    if test_target in ["aarch64", "all"]:
-        arm_py = WORKSPACE_ROOT / "tests" / "verify_aarch64_boot.py"
-        arm_script = WORKSPACE_ROOT / "tests" / "test_aarch64.ps1"
-        if arm_py.exists():
-            log("Executing QEMU AArch64 boot verification...")
-            res = subprocess.run([sys.executable, str(arm_py)])
-            if res.returncode != 0:
-                overall_rc = res.returncode
-                if test_target == "aarch64":
-                    return res.returncode
-        elif arm_script.exists() and sys.platform == "win32":
-            log("Executing QEMU AArch64 boot verification...")
-            res = subprocess.run(["powershell", "-ExecutionPolicy", "Bypass", "-File", str(arm_script)])
-            if res.returncode != 0:
-                overall_rc = res.returncode
-                if test_target == "aarch64":
-                    return res.returncode
-
-    if test_target in ["riscv64", "all"]:
-        riscv_py = WORKSPACE_ROOT / "tests" / "verify_riscv_boot.py"
-        riscv_script = WORKSPACE_ROOT / "tests" / "test_riscv64.ps1"
-        if riscv_py.exists():
-            log("Executing QEMU RISC-V boot verification...")
-            res = subprocess.run([sys.executable, str(riscv_py)])
-            if res.returncode != 0:
-                overall_rc = res.returncode
-                if test_target == "riscv64":
-                    return res.returncode
-        elif riscv_script.exists() and sys.platform == "win32":
-            log("Executing QEMU RISC-V boot verification...")
-            res = subprocess.run(["powershell", "-ExecutionPolicy", "Bypass", "-File", str(riscv_script)])
-            if res.returncode != 0:
-                overall_rc = res.returncode
-                if test_target == "riscv64":
-                    return res.returncode
-
-    if test_target in ["security", "adversarial", "all"]:
-        sec_script = WORKSPACE_ROOT / "tests" / "test_adversarial_security.py"
-        if sec_script.exists():
-            log("Executing Zero-Trust Adversarial Security Verification Suite...")
-            res = subprocess.run([sys.executable, str(sec_script)])
-            if res.returncode != 0:
-                log_error("Adversarial security test suite failed!")
-                overall_rc = res.returncode
-                if test_target in ["security", "adversarial"]:
-                    return res.returncode
-            else:
-                log_success("All adversarial security invariants validated.")
-
-        studio_sec_script = WORKSPACE_ROOT / "tests" / "test_studio_security.py"
-        if studio_sec_script.exists():
-            log("Executing Studio Adversarial Security Verification Suite...")
-            res = subprocess.run([sys.executable, str(studio_sec_script)])
-            if res.returncode != 0:
-                log_error("Studio security test suite failed!")
-                overall_rc = res.returncode
-                if test_target in ["security", "adversarial"]:
-                    return res.returncode
-            else:
-                log_success("Studio adversarial security invariants validated.")
-
-    if overall_rc != 0:
-        log_error(f"Test execution finished with failure (code: {overall_rc}).")
-        return overall_rc
-
-    log_success("Test execution finished successfully.")
-    return 0
+    result = _run_test_target(test_target)
+    if result == 2:
+        log_error("Test execution is BLOCKED by a missing prerequisite.")
+    elif result != 0:
+        log_error(f"Test execution finished with failure (code: {result}).")
+    else:
+        log_success("Test execution finished successfully.")
+    return result
 
 
 # =============================================================================
@@ -1651,7 +1712,14 @@ def _ensure_studio(port):
         return False
 
     log("Device Studio is offline; starting the local server...")
-    kwargs = {"cwd": str(WORKSPACE_ROOT)}
+    # The server reads its ports from the environment, so a requested Studio
+    # port has to reach it: without this the server binds its own default and
+    # the readiness probe below watches a port nothing ever opens.
+    env = os.environ.copy()
+    env["STUDIO_PORT"] = str(port)
+    env.setdefault("SERIAL_PORT", str(port + 1))
+    env.setdefault("QMP_PORT", str(port + 2))
+    kwargs = {"cwd": str(WORKSPACE_ROOT), "env": env}
     if sys.platform == "win32":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     subprocess.Popen([sys.executable, str(server)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kwargs)
@@ -2229,7 +2297,7 @@ def main():
 
     # test
     p_tst = subparsers.add_parser("test", help="Execute automated test suite across targets")
-    p_tst.add_argument("--target", choices=["unit", "kernel", "x86_64", "x86", "aarch64", "riscv64", "security", "adversarial", "qemu", "lifecycle", "contracts", "m10_m12", "stress", "recovery", "persistence", "storage_recovery", "crash", "watchdog", "panic", "all"], default="all", help="Select a specific local test suite")
+    p_tst.add_argument("--target", choices=list(TEST_TARGETS), default="all", help="Select a specific local test suite")
     p_tst.set_defaults(func=cmd_test)
 
     # new

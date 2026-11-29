@@ -79,7 +79,11 @@ class TestHarnessModelTruth(unittest.TestCase):
             with open(os.path.join(models, "gemma-tiny-f32.gguf"), "wb") as fh:
                 fh.write(b"GGUF" + bytes(60))
             r = run_runner_subset(cwd, "test_probe_ok.py", OK_SUITE)
-            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            # A subset run is never completion evidence, so the runner reports
+            # it as incomplete (exit 2) rather than as a pass.
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn("PARTIAL SUBSET RUN INCOMPLETE", r.stdout,
+                          "a subset run must report itself as incomplete")
             self.assertFalse(
                 weights_fabricated(cwd),
                 "the harness fabricated the published weights at their real path")
@@ -114,7 +118,7 @@ class TestHarnessModelTruth(unittest.TestCase):
             work = os.path.join(cwd, "work")
             os.makedirs(work)
             r = run_runner_subset(work, "test_probe_ok.py", OK_SUITE, runner=runner_copy)
-            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
             self.assertTrue(
                 weights_fabricated(work),
                 "the mutation did not reproduce the fabrication; the detector is untested")
@@ -133,8 +137,10 @@ class TestHarnessSkipHonesty(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as cwd:
             r = run_runner_subset(cwd, "test_probe_skip.py", source)
-            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            self.assertIn("+ 1 skipped", r.stdout)
+            # A required case that never ran is a failure, not a quiet pass.
+            self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("FAILED: 1 required case(s) skipped", r.stdout)
+            self.assertIn("1 passed + 0 failed + 0 errored + 1 skipped", r.stdout)
             fields = integrity_fields(r.stdout)
             self.assertEqual(fields["framework_passed"], "1")
             self.assertEqual(fields["framework_skipped"], "1")
@@ -152,7 +158,8 @@ class TestHarnessSkipHonesty(unittest.TestCase):
             r = run_runner_subset(cwd, "test_probe_allskip.py", source)
             self.assertNotEqual(r.returncode, 0,
                                 "an all-skipped suite must not report success")
-            self.assertIn("0 test cases executed", r.stdout)
+            self.assertIn("FAILED: 1 required case(s) skipped", r.stdout)
+            self.assertIn("0 passed + 0 failed + 0 errored + 1 skipped", r.stdout)
 
 
 class TestHarnessIntegrityArithmetic(unittest.TestCase):
