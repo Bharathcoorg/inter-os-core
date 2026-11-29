@@ -14,7 +14,29 @@ description = "Host-side A/B OTA slot tool: stages an image into a durable slot 
 # on a host) and the command line around it.
 #
 # WHY there are no third-party dependencies: the repository takes no
-# third-party crates in its constrained core, and this tool lives next to that
+# third-party crates in the constrained core, and this tool lives next to that
 # core. `interos-ota` is a path dependency inside this repository.
+#
+# THE ONE THIRD-PARTY DEPENDENCY, and the fit decision for it: the publisher
+# of an update signs the package manifest, and this tool is the publisher's
+# side of that work. It uses `ed25519-dalek`, the same implementation and the
+# same version the kernel already uses to verify publisher signatures
+# (`kernel/Cargo.toml`), so the bytes this tool signs and the bytes the kernel
+# verifies are interpreted by one implementation rather than two. The tool is
+# a host binary with a standard library; it is not linked into the kernel and
+# not part of the constrained core, so no constrained-core rule is touched.
+# `interos-ota` stays dependency-free, and the kernel gains no dependency it
+# did not already have.
+#
+# WHY THE `std` FEATURE IS NOT TURNED ON: the tool itself is a standard-library
+# program and does not need its crypto crate to be one. The `std` feature of
+# `ed25519-dalek` reaches `sha2` and `digest`, and the workspace's userspace
+# daemons share those crates -- a `digest` built with a standard library puts
+# that library in the daemon's dependency graph, and a daemon that owns its own
+# panic handler cannot also carry the standard library's. The workspace build
+# failed on exactly that when the feature was on. The tool needs none of it:
+# the implementation works without a standard library and the host program
+# supplies the allocator.
 [dependencies]
+ed25519-dalek = { version = "2.1.1", default-features = false }
 interos-ota = { path = "../interos-ota" }

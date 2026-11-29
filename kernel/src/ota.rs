@@ -28,6 +28,9 @@ use crate::crypto::constant_time_eq_32;
 use crate::crypto::sha256::Sha256;
 use crate::drivers::ata::AtaDrive;
 use crate::storage::block::{BlockDevice, BlockDeviceError};
+use interos_ota::package::{
+    PackageManifest, ARCH_X86_64, BOARD_X86_QEMU_PHONE, PACKAGE_HEADER_LEN,
+};
 use interos_ota::policy::select_boot_slot;
 use interos_ota::state::{select_latest, MetadataRecord, OtaError, Slot};
 use interos_ota::store::{
@@ -127,10 +130,68 @@ pub struct DurableOtaReport {
     pub selected_slot_bytes: u32,
     /// The digest the durable metadata names for the selected slot.
     pub selected_slot_digest: Option<[u8; 32]>,
-    /// Whether the image the device booted from hashes to that digest.
+    /// What the package in the selected slot says about itself, and whether
+    /// the device accepts it.
+    pub package: Option<PackageVerdict>,
+    /// Whether the image the device booted from hashes to the digest the
+    /// package names.
     pub running_image_matches: Option<bool>,
     /// The version each slot's metadata names.
     pub slot_versions: [u32; 2],
+}
+
+/// What the device concluded about the package in the selected slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackageVerdict {
+    /// The package is signed by a publisher the owner installed, and it is
+    /// for this board, this architecture and a version the device accepts.
+    Accepted {
+        /// The publisher's public key.
+        publisher_key: [u8; 32],
+        /// The version the package claims.
+        version: u32,
+        /// The SHA-256 of the image the package carries.
+        image_digest: [u8; 32],
+    },
+    /// The package was refused, and this is why.
+    Refused(PackageRefusal),
+}
+
+/// Why a package was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackageRefusal {
+    /// The slot's bytes are not a package at all.
+    NotAPackage,
+    /// The package is for another board.
+    WrongBoard,
+    /// The package is for another architecture.
+    WrongArchitecture,
+    /// The package's version is below the floor the device accepts.
+    VersionTooOld,
+    /// The package's version does not match the version the media records.
+    VersionMismatch,
+    /// The image's bytes do not hash to the digest the package names.
+    DigestMismatch,
+    /// The publisher's signature does not verify.
+    SignatureInvalid,
+    /// The signature is good, but the device does not trust that publisher.
+    PublisherNotTrusted,
+}
+
+impl PackageRefusal {
+    /// The refusal, in words.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            PackageRefusal::NotAPackage => "the slot does not hold a signed package",
+            PackageRefusal::WrongBoard => "the package is for another board",
+            PackageRefusal::WrongArchitecture => "the package is for another architecture",
+            PackageRefusal::VersionTooOld => "the package's version is below the floor this device accepts",
+            PackageRefusal::VersionMismatch => "the package's version does not match the version the media records",
+            PackageRefusal::DigestMismatch => "the image's bytes do not match the digest the package names",
+            PackageRefusal::SignatureInvalid => "the publisher's signature does not verify",
+            PackageRefusal::PublisherNotTrusted => "the device does not trust that publisher for updates",
+        }
+    }
 }
 
 /// Reads the durable A/B state off the OTA device.
@@ -159,6 +220,7 @@ pub fn read_durable_state(
             selected_slot_verified: None,
             selected_slot_bytes: 0,
             selected_slot_digest: None,
+            package: None,
             running_image_matches: None,
             slot_versions: [0, 0],
         });
@@ -167,12 +229,12 @@ pub fn read_durable_state(
     let state = record.state;
     let boot_slot = select_boot_slot(&state);
     let slot_versions = [state.slot_a.version, state.slot_b.version];
-    let (selected_slot_verified, selected_slot_bytes, selected_slot_digest) = match boot_slot {
-        None => (None, 0, None),
+    let (selected_slot_verified, selected_slot_bytes, selected_slot_digest, package) = match boot_slot {
+        None => (None, 0, None, None),
         Some(slot) => {
             let metadata = state.slot(slot);
             if metadata.content_len == 0 {
-                (None, 0, None)
+                (None, 0, None, None)
             } else {
                 // `verify_slot_from` re-hashes the bytes it reads back and
                 // compares them with the digest in the slot's own header, so
@@ -184,7 +246,18 @@ pub fn read_durable_state(
                     Err(OtaError::SlotDigestMismatch) => (false, metadata.content_len),
                     Err(error) => return Err(error),
                 };
-                (Some(verified.0), verified.1, Some(metadata.content_digest))
+                let verdict = verify_slot_package(
+                    &mut device,
+                    &layout,
+                    slot,
+                    metadata.version,
+                );
+                (
+                    Some(verified.0),
+                    verified.1,
+                    Some(metadata.content_digest),
+                    Some(verdict),
+                )
             }
         }
     };
@@ -195,9 +268,123 @@ pub fn read_durable_state(
         selected_slot_verified,
         selected_slot_bytes,
         selected_slot_digest,
+        package,
         running_image_matches: None,
         slot_versions,
     })
+}
+
+/// Verifies the package the selected slot carries.
+///
+/// WHY THE PACKAGE IS READ FROM THE SLOT AND NOT FROM THE METADATA: the
+/// metadata says which version a slot holds; the package says who published
+/// that version, for which board and architecture, and what its image hashes
+/// to. A device that trusts only the metadata trusts whoever wrote the disk.
+///
+/// WHY THE IMAGE IS HASHED HERE AND NOT READ INTO MEMORY: the image is
+/// fifteen mebibytes, and the kernel has no room for it. The bytes are
+/// hashed as they come off the media.
+fn verify_slot_package(
+    device: &mut StagingDevice<'_>,
+    layout: &Layout,
+    slot: Slot,
+    recorded_version: u32,
+) -> PackageVerdict {
+    let mut header_sector = [0u8; 512];
+    if device
+        .read_sector(layout.slot_payload_base(slot), &mut header_sector)
+        .is_err()
+    {
+        return PackageVerdict::Refused(PackageRefusal::NotAPackage);
+    }
+    let Ok(manifest) = PackageManifest::decode(&header_sector[..]) else {
+        return PackageVerdict::Refused(PackageRefusal::NotAPackage);
+    };
+    if manifest.board != BOARD_X86_QEMU_PHONE {
+        return PackageVerdict::Refused(PackageRefusal::WrongBoard);
+    }
+    if manifest.architecture != ARCH_X86_64 {
+        return PackageVerdict::Refused(PackageRefusal::WrongArchitecture);
+    }
+    // The version floor: version 0 is the empty slot on a fresh device, so a
+    // package that claims it is not an update package at all.
+    //
+    // WHY NOT THE POLICY'S "NEWER THAN EVERYTHING" RULE: that rule belongs to
+    // staging a new candidate, where it stops a downgrade. Reading a package
+    // back is a different question -- and a rollback target is by definition
+    // older than the trial it replaces. What the package has to agree with
+    // here is the version the media itself records for the slot, which is
+    // checked below.
+    if manifest.version == 0 {
+        return PackageVerdict::Refused(PackageRefusal::VersionTooOld);
+    }
+    if manifest.version != recorded_version {
+        return PackageVerdict::Refused(PackageRefusal::VersionMismatch);
+    }
+    // The signature is checked before the trust store, because a signature
+    // that does not verify says nothing about who the publisher is.
+    if !crate::crypto::ed25519::verify_signature_with_key(
+        &manifest.publisher_key,
+        &manifest.signed_bytes(),
+        &manifest.signature,
+    ) {
+        return PackageVerdict::Refused(PackageRefusal::SignatureInvalid);
+    }
+    if !crate::package::REVOCATION_REGISTRY
+        .lock()
+        .is_update_key_trusted(&manifest.publisher_key)
+    {
+        return PackageVerdict::Refused(PackageRefusal::PublisherNotTrusted);
+    }
+    // The image's bytes have to hash to the digest the package names.
+    let image_digest = hash_slot_image(device, layout, slot, manifest.image_len);
+    let Some(image_digest) = image_digest else {
+        return PackageVerdict::Refused(PackageRefusal::DigestMismatch);
+    };
+    if !constant_time_eq_32(&image_digest, &manifest.image_digest) {
+        return PackageVerdict::Refused(PackageRefusal::DigestMismatch);
+    }
+    PackageVerdict::Accepted {
+        publisher_key: manifest.publisher_key,
+        version: manifest.version,
+        image_digest: manifest.image_digest,
+    }
+}
+
+/// Hashes the image bytes a slot's package carries.
+///
+/// WHY THE HEADER IS SKIPPED BY BYTE AND NOT BY SECTOR: the package header is
+/// 208 bytes, so the image begins inside the first sector of the payload. A
+/// skip that counted whole sectors would hash the wrong bytes and every
+/// digest would disagree with the publisher's.
+fn hash_slot_image(
+    device: &mut StagingDevice<'_>,
+    layout: &Layout,
+    slot: Slot,
+    image_len: u32,
+) -> Option<[u8; 32]> {
+    let mut hasher = Sha256::new();
+    let mut sector = [0u8; 512];
+    let mut lba = layout.slot_payload_base(slot);
+    let mut remaining = image_len as usize;
+    let mut skip = PACKAGE_HEADER_LEN;
+    while remaining > 0 {
+        if device.read_sector(lba, &mut sector).is_err() {
+            return None;
+        }
+        if skip >= 512 {
+            skip -= 512;
+            lba += 1;
+            continue;
+        }
+        let start = skip;
+        skip = 0;
+        let take = remaining.min(512 - start);
+        hasher.update(&sector[start..start + take]);
+        remaining -= take;
+        lba += 1;
+    }
+    Some(hasher.finalize())
 }
 
 /// Hashes the image the device booted from, sector by sector.
@@ -240,8 +427,16 @@ fn running_image_digest(drive: &mut AtaDrive) -> Result<[u8; 32], BlockDeviceErr
 /// is intact; this asks whether the device is running *that* copy. A device
 /// can pass the first and fail the second -- when the host booted a different
 /// file, or when the disk was rewritten after the boot.
+///
+/// WHY THE PACKAGE'S DIGEST AND NOT THE SLOT'S: the slot holds a package, and
+/// the slot's digest is the digest of the package. The running image is the
+/// image inside the package, so the digest it has to match is the one the
+/// publisher signed.
 fn attest_running_image(report: &DurableOtaReport) -> Option<bool> {
-    let digest = report.selected_slot_digest?;
+    let digest = match report.package {
+        Some(PackageVerdict::Accepted { image_digest, .. }) => image_digest,
+        _ => return None,
+    };
     let mut boot_drive = crate::drivers::ata::ATA_BOOT.lock().take()?;
     let computed = running_image_digest(&mut boot_drive);
     *crate::drivers::ata::ATA_BOOT.lock() = Some(boot_drive);
@@ -317,12 +512,32 @@ pub fn report_durable_ota_state() {
                     "[OTA] the selected slot holds no published image to check."
                 ),
             }
+            match report.package {
+                Some(PackageVerdict::Accepted { publisher_key, version, .. }) => {
+                    crate::serial_println!(
+                        "[OTA] the selected slot's package is accepted: version {}, publisher key {}.",
+                        version,
+                        crate::package::revocation::publisher_fingerprint(&publisher_key)
+                    );
+                }
+                Some(PackageVerdict::Refused(refusal)) => {
+                    crate::serial_println!(
+                        "[OTA] the selected slot's package is REFUSED: {}.",
+                        refusal.reason()
+                    );
+                }
+                None => {
+                    crate::serial_println!(
+                        "[OTA] the selected slot holds no package to check."
+                    );
+                }
+            }
             match attest_running_image(&report) {
                 Some(true) => crate::serial_println!(
-                    "[OTA] the running image's digest matches the selected slot's digest."
+                    "[OTA] the running image's digest matches the digest the package signs."
                 ),
                 Some(false) => crate::serial_println!(
-                    "[OTA] the running image's digest does NOT match the selected slot's digest."
+                    "[OTA] the running image's digest does NOT match the digest the package signs."
                 ),
                 None => crate::serial_println!(
                     "[OTA] the running image could not be compared with the selected slot."

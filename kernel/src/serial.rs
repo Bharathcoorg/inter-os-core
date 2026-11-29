@@ -1290,6 +1290,63 @@ fn handle_rapp_command(s: &str) -> bool {
         return true;
     }
 
+    // DEBUG-ONLY: installs an update publisher key from the unauthenticated
+    // console.
+    //
+    // WHY this verb exists: an update package names the publisher that signed
+    // it, and the device has to decide whether that publisher may replace the
+    // running image. The device decides that against a trust root the owner
+    // installed -- the same shape as `RAPP_TRUST`, and the same channel: the
+    // console the owner holds.
+    //
+    // WHY it is a SEPARATE verb from `RAPP_TRUST`: an update publisher may
+    // replace the operating system image, and an application publisher may
+    // not. Installing one must never install the other, so the owner makes
+    // two decisions in two words.
+    //
+    // WHY it is compiled out of production images behind
+    // `debug-control-plane`: the console carries no CapHandle and no caller
+    // identity, so a production image keeps the keys it was provisioned with
+    // but cannot mint new ones over COM1.
+    #[cfg(feature = "debug-control-plane")]
+    if verb.eq_ignore_ascii_case("OTA_TRUST") {
+        let Some(key_hex) = parts.next() else {
+            serial_println!("[OTA_HOST] REJECT trust key missing");
+            return true;
+        };
+        if key_hex.len() != 64 {
+            serial_println!("[OTA_HOST] REJECT trust key dimensions");
+            return true;
+        }
+        let raw = key_hex.as_bytes();
+        let mut key = [0u8; 32];
+        let mut valid_hex = true;
+        for i in 0..32 {
+            let hi = hex_nibble(raw[i * 2]);
+            let lo = hex_nibble(raw[i * 2 + 1]);
+            match (hi, lo) {
+                (Some(h), Some(l)) => key[i] = (h << 4) | l,
+                _ => {
+                    valid_hex = false;
+                    break;
+                }
+            }
+        }
+        if !valid_hex {
+            serial_println!("[OTA_HOST] REJECT trust hex");
+            return true;
+        }
+        // The publisher identity is derived from the key itself, so the console
+        // line cannot claim a publisher the key does not belong to.
+        let publisher = format!("update-publisher-{}", crate::package::revocation::publisher_fingerprint(&key));
+        let mut reg = crate::package::REVOCATION_REGISTRY.lock();
+        match reg.trust_update_key(key, &publisher) {
+            Ok(()) => serial_println!("[OTA_HOST] TRUSTED update publisher={}", publisher),
+            Err(err) => serial_println!("[OTA_HOST] TRUST_FAILED {}", err),
+        }
+        return true;
+    }
+
     // DEBUG-ONLY: adopts the publisher of a staged APK artifact into the device
     // trust store.
     //

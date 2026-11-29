@@ -58,3 +58,20 @@ pub fn verify_detached_signature(data: &[u8], publisher_id: &str, signature_byte
     let signature = Signature::from_bytes(signature_bytes);
     public_key.verify_strict(data, &signature).is_ok()
 }
+
+/// Verifies a detached signature under a key the caller names.
+///
+/// WHY THIS EXISTS: the key an update package names is not necessarily a key
+/// the image was built with, and the image must not carry a trust root of its
+/// own. The caller -- the device's trust store -- decides which key may sign
+/// an update; this function only answers whether the signature is good under
+/// the key it was given.
+pub fn verify_signature_with_key(
+    public_key: &[u8; PUBLIC_KEY_LEN],
+    data: &[u8],
+    signature_bytes: &[u8; SIGNATURE_LEN],
+) -> bool {
+    let Ok(public_key) = VerifyingKey::from_bytes(public_key) else { return false; };
+    let signature = Signature::from_bytes(signature_bytes);
+    public_key.verify_strict(data, &signature).is_ok()
+}

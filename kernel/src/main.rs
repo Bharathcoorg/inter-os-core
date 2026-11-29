@@ -321,7 +321,16 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         Err(e) => serial_println!("[WARN] Persistent InterFS unavailable: {:?}", e),
     }
 
-    // 10a. Read the durable A/B media, when the platform has one attached.
+    // 10a. Restore the device's trust state before anything may act on it.
+    //
+    // WHY this runs here: the owner-installed publisher roots and the
+    // owner-installed update publisher keys live in the journal on the
+    // device's own data disk, and the device has to know them before it
+    // judges an update package. A device that cannot say who it trusts says
+    // so on its console, and refuses everything it cannot place.
+    kernel::package::REVOCATION_REGISTRY.lock().seed();
+
+    // 10b. Read the durable A/B media, when the platform has one attached.
     //
     // WHY this runs here and not later: the OTA device is a separate disk, and
     // the reading needs the ATA driver, which is online by now. It is a
@@ -329,14 +338,14 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // QEMU started, and the console line says so.
     kernel::ota::report_durable_ota_state();
 
-    // 10b. Resolve the boot integrity profile before the VFS seeds the policy
+    // 10c. Resolve the boot integrity profile before the VFS seeds the policy
     // file: the profile decides what the device says about itself, and the
     // device-side request lives on the disk that was just mounted. A verified
     // build refuses a request for the development profile here, so nothing
     // downstream can talk it out of the profile it shipped with.
     let policy_selection = kernel::storage::verified::resolve_boot_policy();
 
-    // 10c. Virtual Filesystem (VFS) Initialization & Package Runtime
+    // 10d. Virtual Filesystem (VFS) Initialization & Package Runtime
     serial_println!("\n--- [Initializing Virtual Filesystem & Package Runtime] ---");
     // Persistent storage is now ready; recovery/update journals are restored before userspace starts.
     kernel::recovery::init();
@@ -344,7 +353,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 
     kernel::fs::init();
 
-    // 10d. Authenticate the protected system objects before userspace starts.
+    // 10e. Authenticate the protected system objects before userspace starts.
     //
     // WHY this runs here and not inside the VFS seed: the profile decides what
     // a failed authentication means, and the profile is only known once the
@@ -390,7 +399,6 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     }
     kernel::package::PACKAGE_BLOB_STORE.lock().restore();
     kernel::package::PACKAGE_REGISTRY.lock().seed();
-    kernel::package::REVOCATION_REGISTRY.lock().seed();
     // WHY the intent registry is seeded here: a package's declared handlers
     // are part of what the device is, so they have to exist before the first
     // app asks "who handles this file?". The first-party applications run as

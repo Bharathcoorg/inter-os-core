@@ -9,10 +9,15 @@
 //! block device -- and exposes the four operations a device needs:
 //!
 //!   * `stage`    -- write an image into the inactive slot, verify it on the
-//!                   media and select it for a trial boot.
+//!                   media and select it for a trial boot. The image is
+//!                   wrapped in a signed package: the publisher's signature
+//!                   names the board, the architecture, the version and the
+//!                   image's digest, and the device refuses a package it
+//!                   cannot attribute to a publisher it trusts.
 //!   * `select`   -- run the boot-time repair pass and report (and optionally
 //!                   extract) the slot the device must boot, verifying the
-//!                   slot's bytes against the digest the media names.
+//!                   slot's bytes against the digest the media names and the
+//!                   package's publisher signature.
 //!   * `boot-ok`  -- record that the trial boot succeeded, so the slot becomes
 //!                   a confirmed image.
 //!   * `boot-fail`-- record that the trial boot failed; the policy spends the
@@ -36,7 +41,11 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use interos_ota::engine::OtaEngine;
+use interos_ota::package::{
+    build_package, verify_package, PackageError, PackageManifest, ARCH_X86_64, BOARD_X86_QEMU_PHONE,
+};
 use interos_ota::sha256::sha256;
 use interos_ota::state::{OtaError, Slot, SlotStatus, SECTOR_SIZE};
 use interos_ota::store::{BlockDevice, BlockDeviceOtaStore, BlockError, Layout};
@@ -50,6 +59,10 @@ use interos_ota::store::{BlockDevice, BlockDeviceOtaStore, BlockError, Layout};
 const DEFAULT_BASE_LBA: u32 = interos_ota::store::X86_PHONE_OTA_BASE_LBA;
 /// Default sectors reserved for one slot's image (16 MiB).
 const DEFAULT_SLOT_SECTORS: u32 = interos_ota::store::X86_PHONE_OTA_SLOT_SECTORS;
+/// The board this tool writes packages for.
+const DEFAULT_BOARD: u32 = BOARD_X86_QEMU_PHONE;
+/// The architecture this tool writes packages for.
+const DEFAULT_ARCHITECTURE: u32 = ARCH_X86_64;
 
 /// A raw disk file presented to the OTA store as a block device.
 struct FileBlockDevice {
@@ -154,11 +167,38 @@ impl BlockDevice for FileBlockDevice {
 
 /// The arguments every subcommand shares.
 struct Args {
-    disk: PathBuf,
+    disk: Option<PathBuf>,
     base: u32,
     slot_sectors: u32,
     crash_after_writes: Option<u64>,
+    /// The publisher's Ed25519 seed, in hex: the key that signs a package.
+    sign_seed: Option<String>,
+    /// The publisher public key this device trusts, in hex.
+    publisher_key: Option<String>,
+    /// The board packages are written for.
+    board: u32,
+    /// The architecture packages are written for.
+    architecture: u32,
     rest: Vec<String>,
+}
+
+/// Decodes a hex string into bytes.
+fn decode_hex(text: &str, expected_len: usize) -> Result<Vec<u8>, String> {
+    if text.len() != expected_len * 2 {
+        return Err(format!(
+            "expected {} hex characters, got {}",
+            expected_len * 2,
+            text.len()
+        ));
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(expected_len);
+    for index in 0..expected_len {
+        let hi = (bytes[index * 2] as char).to_digit(16).ok_or("the value is not hex")?;
+        let lo = (bytes[index * 2 + 1] as char).to_digit(16).ok_or("the value is not hex")?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Ok(out)
 }
 
 fn parse_args(argv: Vec<String>) -> Result<Args, String> {
@@ -166,6 +206,10 @@ fn parse_args(argv: Vec<String>) -> Result<Args, String> {
     let mut base = DEFAULT_BASE_LBA;
     let mut slot_sectors = DEFAULT_SLOT_SECTORS;
     let mut crash_after_writes = None;
+    let mut sign_seed = None;
+    let mut publisher_key = None;
+    let mut board = DEFAULT_BOARD;
+    let mut architecture = DEFAULT_ARCHITECTURE;
     let mut rest = Vec::new();
     let mut argv = argv.into_iter();
     while let Some(arg) = argv.next() {
@@ -197,15 +241,38 @@ fn parse_args(argv: Vec<String>) -> Result<Args, String> {
                         .map_err(|_| "--crash-after-writes needs a number")?,
                 );
             }
+            "--sign-seed" => {
+                sign_seed = Some(argv.next().ok_or("--sign-seed needs a hex seed")?);
+            }
+            "--publisher-key" => {
+                publisher_key = Some(argv.next().ok_or("--publisher-key needs a hex key")?);
+            }
+            "--board" => {
+                board = argv
+                    .next()
+                    .ok_or("--board needs a number")?
+                    .parse()
+                    .map_err(|_| "--board needs a number")?;
+            }
+            "--arch" => {
+                architecture = argv
+                    .next()
+                    .ok_or("--arch needs a number")?
+                    .parse()
+                    .map_err(|_| "--arch needs a number")?;
+            }
             other => rest.push(other.to_string()),
         }
     }
-    let disk = disk.ok_or("--disk <path> is required")?;
     Ok(Args {
         disk,
         base,
         slot_sectors,
         crash_after_writes,
+        sign_seed,
+        publisher_key,
+        board,
+        architecture,
         rest,
     })
 }
@@ -220,7 +287,8 @@ fn open_engine(
 ) -> Result<OtaEngine<BlockDeviceOtaStore<FileBlockDevice>>, String> {
     let layout = layout_for(args);
     let total = layout.total_sectors();
-    let mut device = FileBlockDevice::open(&args.disk, total, create).map_err(|e| e.to_string())?;
+    let disk = args.disk.as_ref().ok_or("--disk <path> is required")?;
+    let mut device = FileBlockDevice::open(disk, total, create).map_err(|e| e.to_string())?;
     device.ensure_size().map_err(|e| e.to_string())?;
     device.crash_after_writes = args.crash_after_writes;
     let store = BlockDeviceOtaStore::new(device, layout);
@@ -275,6 +343,53 @@ fn cmd_status(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
+/// Signs a package manifest with the publisher's seed.
+fn sign_manifest(
+    manifest: &PackageManifest,
+    seed_hex: &str,
+) -> Result<(PackageManifest, [u8; 32]), String> {
+    let seed = decode_hex(seed_hex, 32)?;
+    let mut seed_bytes = [0u8; 32];
+    seed_bytes.copy_from_slice(&seed);
+    let signing_key = SigningKey::from_bytes(&seed_bytes);
+    let signature: Signature = signing_key.sign(&manifest.signed_bytes());
+    Ok((
+        manifest.clone().with_signature(signature.to_bytes()),
+        signing_key.verifying_key().to_bytes(),
+    ))
+}
+
+/// The public key a publisher seed signs with.
+fn publisher_key_from_seed(seed_hex: &str) -> Result<[u8; 32], String> {
+    let seed = decode_hex(seed_hex, 32)?;
+    let mut seed_bytes = [0u8; 32];
+    seed_bytes.copy_from_slice(&seed);
+    Ok(SigningKey::from_bytes(&seed_bytes).verifying_key().to_bytes())
+}
+
+/// The publisher key a device is told to trust, when the caller named one.
+fn expected_publisher_key(args: &Args) -> Result<Option<[u8; 32]>, String> {
+    match &args.publisher_key {
+        None => Ok(None),
+        Some(hex_key) => {
+            let bytes = decode_hex(hex_key, 32)?;
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&bytes);
+            Ok(Some(key))
+        }
+    }
+}
+
+/// Whether a signature verifies under a key.
+fn signature_verifies(key: &[u8; 32], signature: &[u8; 64], signed: &[u8]) -> bool {
+    let Ok(verifying_key) = VerifyingKey::from_bytes(key) else {
+        return false;
+    };
+    verifying_key
+        .verify_strict(signed, &Signature::from_bytes(signature))
+        .is_ok()
+}
+
 fn cmd_stage(args: &Args) -> Result<(), String> {
     let image_path = args
         .rest
@@ -292,16 +407,45 @@ fn cmd_stage(args: &Args) -> Result<(), String> {
         .read_to_end(&mut image)
         .map_err(|e| format!("cannot read {}: {}", image_path, e))?;
     let digest = sha256(&image);
+
+    // WHY A PACKAGE AND NOT A BARE IMAGE: an image on the update media with
+    // nothing that says who published it is an image anyone may have written.
+    // The package carries the publisher's signature over the board, the
+    // architecture, the version and the image's digest, and the device checks
+    // it before it accepts the slot.
+    let Some(seed_hex) = &args.sign_seed else {
+        return Err(
+            "stage needs --sign-seed <hex>: an update without a publisher signature is not stageable"
+                .to_string(),
+        );
+    };
+    // The publisher key goes into the manifest before it is signed, because
+    // the signed bytes carry the key: a package whose signature covers one
+    // key and names another is not a package anybody signed.
+    let publisher_key = publisher_key_from_seed(seed_hex)?;
+    let unsigned = PackageManifest::for_image(
+        &image,
+        args.board,
+        args.architecture,
+        version,
+        publisher_key,
+    );
+    let (signed, publisher_key) = sign_manifest(&unsigned, seed_hex)?;
+    let package = build_package(&signed, &image);
+
     let mut engine = open_engine(args, true)?;
     // The repair pass first: it records the factory baseline on a fresh device
     // and makes sure the active slot may be booted at all.
     engine.reconcile().map_err(|e| format!("reconcile failed: {:?}", e))?;
+    let package_digest = sha256(&package);
     let slot = engine
-        .stage_image(version, &image, &digest)
+        .stage_image(version, &package, &package_digest)
         .map_err(|e| format!("staging failed: {:?}", e))?;
     println!("staged_slot={}", slot_name(slot));
     println!("version={}", version);
     println!("digest={}", hex(&digest));
+    println!("package_digest={}", hex(&package_digest));
+    println!("publisher_key={}", hex(&publisher_key));
     print_state(&engine);
     Ok(())
 }
@@ -337,15 +481,53 @@ fn cmd_select(args: &Args) -> Result<(), String> {
                 hex(&expected_digest)
             ));
         }
+        // The slot holds a signed package. The image that boots is the image
+        // inside it, and the package's own fields are checked before the image
+        // is handed to the boot path.
+        let trusted = expected_publisher_key(args)?;
+        let manifest = verify_package(&bytes, args.board, args.architecture, 0, |key, signature, signed| {
+            match trusted {
+                Some(expected) => key == &expected && signature_verifies(key, signature, signed),
+                None => signature_verifies(key, signature, signed),
+            }
+        })
+        .map_err(|e| format!("the slot's package was refused: {}", package_error(&e)))?;
+        let image = interos_ota::package::package_image(&bytes)
+            .map_err(|e| format!("the slot's package was refused: {}", package_error(&e)))?;
+        println!("package_version={}", manifest.version);
+        println!("publisher_key={}", hex(&manifest.publisher_key));
         File::create(&path)
             .map_err(|e| format!("cannot write {}: {}", path.display(), e))?
-            .write_all(&bytes)
+            .write_all(image)
             .map_err(|e| format!("cannot write {}: {}", path.display(), e))?;
         println!("extracted={}", path.display());
-        println!("extracted_len={}", bytes.len());
+        println!("extracted_len={}", image.len());
     }
     print_state(&engine);
     Ok(())
+}
+
+/// Why a package was refused, in words.
+fn package_error(error: &PackageError) -> String {
+    match error {
+        PackageError::TooShort => "the package is shorter than its header".to_string(),
+        PackageError::BadMagic => "the package does not open with the package magic".to_string(),
+        PackageError::BadFormatVersion => "the package names an unknown format version".to_string(),
+        PackageError::BadHeaderLength => "the package's header length is not the one this tool writes".to_string(),
+        PackageError::BadSignedLength => "the package's signed region has the wrong length".to_string(),
+        PackageError::ImageTruncated => "the package ends before the image it names".to_string(),
+        PackageError::DigestMismatch => "the image's bytes do not match the digest the package names".to_string(),
+        PackageError::WrongBoard { expected, found } => {
+            format!("the package is for board {}, not {}", found, expected)
+        }
+        PackageError::WrongArchitecture { expected, found } => {
+            format!("the package is for architecture {}, not {}", found, expected)
+        }
+        PackageError::VersionTooOld { required, found } => {
+            format!("the package's version {} is below the floor {}", found, required)
+        }
+        PackageError::SignatureInvalid => "the publisher's signature does not verify".to_string(),
+    }
 }
 
 fn cmd_boot_ok(args: &Args) -> Result<(), String> {
@@ -368,12 +550,25 @@ fn cmd_boot_fail(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_pubkey(args: &Args) -> Result<(), String> {
+    let Some(seed_hex) = &args.sign_seed else {
+        return Err("pubkey needs --sign-seed <hex>".to_string());
+    };
+    let seed = decode_hex(seed_hex, 32)?;
+    let mut seed_bytes = [0u8; 32];
+    seed_bytes.copy_from_slice(&seed);
+    let signing_key = SigningKey::from_bytes(&seed_bytes);
+    println!("publisher_key={}", hex(&signing_key.verifying_key().to_bytes()));
+    Ok(())
+}
+
 fn usage() {
     eprintln!(
         "usage:\n  \
          ota-qemu-tool status  --disk <img> [--base <lba>] [--slot-sectors <n>]\n  \
-         ota-qemu-tool stage   --disk <img> <image> <version> [--base <lba>] [--slot-sectors <n>]\n  \
-         ota-qemu-tool select  --disk <img> [extract-to] [--base <lba>] [--slot-sectors <n>]\n  \
+         ota-qemu-tool pubkey  --sign-seed <hex>\n  \
+         ota-qemu-tool stage   --disk <img> <image> <version> --sign-seed <hex> [--board <n>] [--arch <n>] [--base <lba>] [--slot-sectors <n>]\n  \
+         ota-qemu-tool select  --disk <img> [extract-to] [--publisher-key <hex>] [--board <n>] [--arch <n>] [--base <lba>] [--slot-sectors <n>]\n  \
          ota-qemu-tool boot-ok --disk <img> [--base <lba>] [--slot-sectors <n>]\n  \
          ota-qemu-tool boot-fail --disk <img> [--base <lba>] [--slot-sectors <n>]"
     );
@@ -396,6 +591,7 @@ fn main() -> ExitCode {
     };
     let result = match command.as_str() {
         "status" => cmd_status(&args),
+        "pubkey" => cmd_pubkey(&args),
         "stage" => cmd_stage(&args),
         "select" => cmd_select(&args),
         "boot-ok" => cmd_boot_ok(&args),

@@ -24,6 +24,7 @@
 //! acceptable".
 
 use alloc::collections::BTreeMap;
+use alloc::format;
 use alloc::string::{String, ToString};
 use spin::Mutex;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
@@ -33,6 +34,7 @@ const MAX_PERSISTED_RECORDS: usize = 24;
 const RECORD_SIZE: usize = 105;
 const REVOCATION_MAGIC: &[u8; 4] = b"RVK1";
 const TRUST_MAGIC: &[u8; 4] = b"TRS1";
+const UPDATE_TRUST_MAGIC: &[u8; 4] = b"UTK1";
 const TRUST_RECORD_SIZE: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +89,17 @@ pub struct RevocationRegistry {
     /// trusted, whatever else the image happens to contain. There is no
     /// compiled-in public key and no built-in publisher.
     pub trusted_keys: BTreeMap<[u8; 32], String>,
+    /// Publisher public keys the owner installed for *updates*: the keys whose
+    /// signatures make an update package acceptable to this device.
+    ///
+    /// WHY THIS IS A SEPARATE MAP AND NOT A FLAG ON THE OTHER ONE: a
+    /// publisher the owner trusts to install an application is not thereby
+    /// trusted to replace the operating system image. One map would make every
+    /// application publisher an operating-system publisher, which is a
+    /// privilege the owner never granted. The update trust root is installed
+    /// by the same owner's act, on the same channel, and it says only one
+    /// thing: this key may sign an image for this device.
+    pub trusted_update_keys: BTreeMap<[u8; 32], String>,
 }
 
 impl RevocationRegistry {
@@ -96,6 +109,7 @@ impl RevocationRegistry {
             revoked_keys: BTreeMap::new(),
             rotated_keys: BTreeMap::new(),
             trusted_keys: BTreeMap::new(),
+            trusted_update_keys: BTreeMap::new(),
         }
     }
 
@@ -261,6 +275,104 @@ impl RevocationRegistry {
                 "[TRUST] No publisher trust root is installed on this device; every publisher is untrusted until the owner installs one."
             );
         }
+        if self.restore_trusted_update_keys() {
+            serial_println!(
+                "[OTA] {} operator-installed update publisher key(s) restored.",
+                self.trusted_update_keys.len()
+            );
+        } else {
+            serial_println!(
+                "[OTA] No update publisher key is installed on this device; every update package is untrusted until the owner installs one."
+            );
+        }
+    }
+
+    /// Journals the update publisher keys the owner installed.
+    ///
+    /// WHY A SEPARATE RECORD AND A SEPARATE KIND: the record for application
+    /// publishers and the record for update publishers say different things,
+    /// and a device that restored one of them as the other would trust a
+    /// publisher for the wrong thing. The kind is 9; kinds 1 to 8 are taken.
+    fn persist_trusted_update_keys(&self) -> Result<(), ()> {
+        let mut buf = [0u8; 4096];
+        buf[0..4].copy_from_slice(UPDATE_TRUST_MAGIC);
+        let count = self.trusted_update_keys.len().min(MAX_PERSISTED_RECORDS);
+        buf[4] = count as u8;
+        let mut pos = 5usize;
+        for (key, publisher) in self.trusted_update_keys.iter().take(count) {
+            if pos + TRUST_RECORD_SIZE > buf.len() { break; }
+            buf[pos..pos + 32].copy_from_slice(key);
+            pos += 32;
+            buf[pos..pos + 32].fill(0);
+            let bytes = publisher.as_bytes();
+            let n = bytes.len().min(32);
+            buf[pos..pos + n].copy_from_slice(&bytes[..n]);
+            pos += 32;
+        }
+        crate::storage::persistent::commit_kind(&buf[..pos], 9).map(|_| ()).map_err(|_| ())
+    }
+
+    /// Restores the update publisher keys the owner installed.
+    fn restore_trusted_update_keys(&mut self) -> bool {
+        let mut buf = [0u8; 4096];
+        let Ok(Some((_generation, len))) =
+            crate::storage::persistent::load_latest_kind(&mut buf, 9) else { return false; };
+        if len < 5 || &buf[..4] != UPDATE_TRUST_MAGIC { return false; }
+        self.trusted_update_keys.clear();
+        let count = (buf[4] as usize).min(MAX_PERSISTED_RECORDS);
+        let mut pos = 5usize;
+        for _ in 0..count {
+            if pos + TRUST_RECORD_SIZE > len { return false; }
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&buf[pos..pos + 32]);
+            pos += 32;
+            let raw = &buf[pos..pos + 32];
+            let end = raw.iter().position(|b| *b == 0).unwrap_or(32);
+            let publisher = match core::str::from_utf8(&raw[..end]) {
+                Ok(v) => v.to_string(),
+                Err(_) => return false,
+            };
+            pos += 32;
+            self.trusted_update_keys.insert(key, publisher);
+        }
+        true
+    }
+
+    /// Installs an update publisher key, on behalf of the owner of the device.
+    ///
+    /// WHY THIS IS NOT `trust_key`: an update publisher may replace the
+    /// operating system image, and an application publisher may not. The two
+    /// trust roots are installed by the same owner through the same channel,
+    /// and they are recorded in different places, so granting one never grants
+    /// the other.
+    pub fn trust_update_key(&mut self, key: [u8; 32], publisher: &str) -> Result<(), &'static str> {
+        if is_system_publisher_identity(publisher) {
+            return Err("platform publisher authority requires an authenticated provisioning channel");
+        }
+        if !self.trusted_update_keys.contains_key(&key)
+            && self.trusted_update_keys.len() >= MAX_PERSISTED_RECORDS
+        {
+            return Err("update publisher trust store is full");
+        }
+        let previous = self.trusted_update_keys.get(&key).cloned();
+        self.trusted_update_keys.insert(key, publisher.to_string());
+        if self.persist_trusted_update_keys().is_err() {
+            match previous {
+                Some(old) => { self.trusted_update_keys.insert(key, old); }
+                None => { self.trusted_update_keys.remove(&key); }
+            }
+            return Err("failed to persist update publisher trust root");
+        }
+        Ok(())
+    }
+
+    /// Whether the device trusts this key to sign an update package.
+    ///
+    /// WHY A REVOKED KEY IS NOT TRUSTED EVEN WHEN IT IS IN THE STORE: the
+    /// revocation list is the owner's way of withdrawing a root, and a
+    /// withdrawn root must stop working at once.
+    pub fn is_update_key_trusted(&self, key: &[u8; 32]) -> bool {
+        self.trusted_update_keys.contains_key(key) && !self.revoked_keys.contains_key(key)
     }
 
     pub fn revoke_package(&mut self, package_id: &str, reason: RevocationReason, epoch: u64, issuer: &str) -> Result<(), &'static str> {
@@ -529,6 +641,20 @@ pub const SYSTEM_PUBLISHER_NAMESPACE: &str = "org.interos.";
 pub fn is_system_publisher_identity(publisher: &str) -> bool {
     SYSTEM_PUBLISHER_IDENTITIES.contains(&publisher)
         || publisher.starts_with(SYSTEM_PUBLISHER_NAMESPACE)
+}
+
+/// A short, stable name for a publisher key.
+///
+/// WHY THE NAME IS DERIVED FROM THE KEY: the console line that installs an
+/// update publisher key names the key, and the identity recorded beside it
+/// has to be that key's own -- a line that could name any publisher would be
+/// a line that could claim a publisher the key does not belong to.
+pub fn publisher_fingerprint(key: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(16);
+    for byte in key.iter().take(8) {
+        out.push_str(&format!("{:02X}", byte));
+    }
+    out
 }
 
 

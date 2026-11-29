@@ -64,13 +64,22 @@ import ota_qemu  # noqa: E402
 WORK = ROOT / "target" / "ota_update"
 PRODUCTION_IMAGE = ROOT / "target" / "inter-os-bios.img"
 DEVELOPMENT_IMAGE = ROOT / "target" / "verify" / "e2e_acceptance" / "inter-os-bios-tls-dev.img"
-DATA_DISK = ROOT / "target" / "inter-os-data-master.img"
 
 BASE_LBA = 2048
 SLOT_SECTORS = 32 * 1024
 
 PRODUCTION_ANSWER = "err=REFUSED"
 DEVELOPMENT_ANSWER = "System reboot requested"
+
+# The publisher's Ed25519 seed, and a second one that the device never
+# trusts.
+#
+# WHY A FIXED SEED: the journey has to sign the same package on every run, so
+# that the trust root the owner installs and the signature on the media are
+# about the same publisher. The seed is a test value that belongs to no real
+# publisher and grants nothing outside this suite.
+PUBLISHER_SEED = "0f1e2d3c4b5a69788796a5b4c3d2e1f00112233445566778899aabbccddeeff0"
+UNTRUSTED_SEED = "ffeeddccbbaa99887766554433221100f0e1d2c3b4a5968778695a4b3c2d1e0f"
 
 
 def log(message: str) -> None:
@@ -87,9 +96,10 @@ def tool(*args: str, expect_success: bool = True):
 
 
 def stage(disk: Path, image: Path, version: int,
-          crash_after_writes: int | None = None):
+          crash_after_writes: int | None = None, seed: str = PUBLISHER_SEED):
     args = [
         "stage", "--disk", str(disk), str(image), str(version),
+        "--sign-seed", seed,
         "--base", str(BASE_LBA), "--slot-sectors", str(SLOT_SECTORS),
     ]
     if crash_after_writes is not None:
@@ -114,11 +124,14 @@ def boot_fail(disk: Path) -> str:
     return values.get("active_slot_after_failure", "")
 
 
-def boot(disk: Path, selection: ota_qemu.SlotSelection, label: str) -> ota_qemu.BootEvidence:
+def boot(disk: Path, selection: ota_qemu.SlotSelection, label: str,
+         data_disk: Path | None = None, data_writable: bool = False,
+         trust_update_key: str | None = None) -> ota_qemu.BootEvidence:
     log(f"  [BOOT] booting slot {selection.slot} (version {selection.version}, "
         f"status {selection.status})")
     evidence = ota_qemu.boot_slot_image(
-        selection.image_path, data_disk=DATA_DISK, ota_disk=disk)
+        selection.image_path, data_disk=data_disk, ota_disk=disk,
+        data_writable=data_writable, trust_update_key=trust_update_key)
     require(evidence.booted, f"{label}: the guest never printed its boot marker")
     require(evidence.launcher, f"{label}: the guest never presented its launcher")
     log(f"  [BOOT] the guest answered the console: {evidence.probe_answer or 'NOTHING'}")
@@ -130,14 +143,51 @@ def expect_answer(evidence: ota_qemu.BootEvidence, expected: str, label: str) ->
             f"{label}: the guest answered {evidence.probe_answer!r}, expected {expected!r}")
 
 
-def scenario_update_is_durable(disk: Path) -> None:
+def publisher_key(seed: str) -> str:
+    """The public key a publisher seed signs with."""
+    values = ota_qemu.parse_tool_output(
+        tool("pubkey", "--sign-seed", seed).stdout)
+    return values.get("publisher_key", "")
+
+
+def create_data_disk(path: Path, size_mb: int = 64) -> None:
+    """A blank disk for the device's own storage.
+
+    WHY THE JOURNEY HAS ITS OWN DISK: the owner installs the update publisher
+    key into the journal on the device's data disk, and a verification run
+    must not write to the shared master image.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "wb") as handle:
+        handle.seek(size_mb * 1024 * 1024 - 1)
+        handle.write(b"\0")
+
+
+def provision_update_trust_root(data_disk: Path, key_hex: str) -> None:
+    """Installs the update publisher key on the device, as the owner would.
+
+    WHY THE OWNER DOES THIS: the device decides whether an update package is
+    acceptable, and that decision is against a trust root the owner
+    installed. The console is the channel the owner holds, exactly as it is
+    for the application publisher roots.
+    """
+    log("\n--- [PROVISIONING: the owner installs the update publisher key] ---")
+    evidence = ota_qemu.boot_slot_image(
+        DEVELOPMENT_IMAGE, data_disk=data_disk, data_writable=True,
+        trust_update_key=key_hex)
+    require("[OTA_HOST] TRUSTED" in evidence.trust_answer,
+            f"the device did not install the update publisher key: {evidence.trust_answer!r}")
+    log("  [OK] the device installed the update publisher key.")
+
+
+def scenario_update_is_durable(disk: Path, data_disk: Path) -> None:
     log("\n--- [SCENARIO 1: an update is staged, is durable, and is what boots] ---")
     log(f"[SETUP] disk: {disk}")
     stage(disk, PRODUCTION_IMAGE, 1)
     factory = select(disk, "s1_factory.img")
     log(f"  [STATE] boot_slot={factory.slot} version={factory.version} status={factory.status}")
     require(factory.version == 1, "the device did not select the staged factory image")
-    evidence = boot(disk, factory, "scenario 1 factory")
+    evidence = boot(disk, factory, "scenario 1 factory", data_disk=data_disk)
     expect_answer(evidence, PRODUCTION_ANSWER, "scenario 1 factory")
     log("  [OK] the device booted the factory image and the guest itself said so.")
     # The factory boot succeeded, so the slot is confirmed: a rollback target
@@ -149,7 +199,7 @@ def scenario_update_is_durable(disk: Path) -> None:
     log(f"  [STATE] boot_slot={updated.slot} version={updated.version} status={updated.status}")
     require(updated.version == 2, f"the device did not select the update (version {updated.version})")
     require(updated.slot != factory.slot, "the update was staged into the slot that was running")
-    evidence = boot(disk, updated, "scenario 1 update")
+    evidence = boot(disk, updated, "scenario 1 update", data_disk=data_disk)
     expect_answer(evidence, DEVELOPMENT_ANSWER, "scenario 1 update")
     log("  [OK] the device booted the updated image and the guest itself said so.")
     boot_ok(disk)
@@ -163,25 +213,25 @@ def scenario_update_is_durable(disk: Path) -> None:
             "the update did not survive the reboot on the disk")
     require(after_reboot.status == "valid",
             f"the successful trial boot was not confirmed on the disk (status {after_reboot.status})")
-    evidence = boot(disk, after_reboot, "scenario 1 after reboot")
+    evidence = boot(disk, after_reboot, "scenario 1 after reboot", data_disk=data_disk)
     expect_answer(evidence, DEVELOPMENT_ANSWER, "scenario 1 after reboot")
     log("  [OK] the update survived the reboot and was still the image that booted.")
 
 
-def scenario_interrupted_update(disk: Path) -> None:
+def scenario_interrupted_update(disk: Path, data_disk: Path) -> None:
     log("\n--- [SCENARIO 2: an interrupted update changes nothing] ---")
     log(f"[SETUP] disk: {disk}")
     stage(disk, PRODUCTION_IMAGE, 1)
     factory = select(disk, "s2_factory.img")
     require(factory.version == 1, "the device did not select the staged factory image")
-    evidence = boot(disk, factory, "scenario 2 factory")
+    evidence = boot(disk, factory, "scenario 2 factory", data_disk=data_disk)
     expect_answer(evidence, PRODUCTION_ANSWER, "scenario 2 factory")
     boot_ok(disk)
 
     stage(disk, DEVELOPMENT_IMAGE, 2)
     updated = select(disk, "s2_updated.img")
     require(updated.version == 2, f"the device did not select the update (version {updated.version})")
-    evidence = boot(disk, updated, "scenario 2 update")
+    evidence = boot(disk, updated, "scenario 2 update", data_disk=data_disk)
     expect_answer(evidence, DEVELOPMENT_ANSWER, "scenario 2 update")
     log("  [OK] the update is running.")
 
@@ -197,18 +247,18 @@ def scenario_interrupted_update(disk: Path) -> None:
             f"an interrupted update changed the selection to version {interrupted.version}")
     require(interrupted.slot == updated.slot,
             "an interrupted update moved the device to another slot")
-    evidence = boot(disk, interrupted, "scenario 2 interrupted")
+    evidence = boot(disk, interrupted, "scenario 2 interrupted", data_disk=data_disk)
     expect_answer(evidence, DEVELOPMENT_ANSWER, "scenario 2 interrupted")
     log("  [OK] the interrupted update left the device on the image it was running.")
 
 
-def scenario_rollback(disk: Path) -> None:
+def scenario_rollback(disk: Path, data_disk: Path) -> None:
     log("\n--- [SCENARIO 3: a failed trial boot rolls back] ---")
     log(f"[SETUP] disk: {disk}")
     stage(disk, PRODUCTION_IMAGE, 1)
     factory = select(disk, "s3_factory.img")
     require(factory.version == 1, "the device did not select the staged factory image")
-    evidence = boot(disk, factory, "scenario 3 factory")
+    evidence = boot(disk, factory, "scenario 3 factory", data_disk=data_disk)
     expect_answer(evidence, PRODUCTION_ANSWER, "scenario 3 factory")
     boot_ok(disk)
 
@@ -230,12 +280,18 @@ def scenario_rollback(disk: Path) -> None:
     require(rolled_back.slot != trial.slot, "the rollback did not move the device to the other slot")
     require(rolled_back.status == "valid",
             f"the rollback target is not a confirmed image (status {rolled_back.status})")
-    evidence = boot(disk, rolled_back, "scenario 3 rollback")
+    evidence = boot(disk, rolled_back, "scenario 3 rollback", data_disk=data_disk)
     expect_answer(evidence, PRODUCTION_ANSWER, "scenario 3 rollback")
     log("  [OK] the failed trial boot rolled the device back to the previous image.")
 
 
-def scenario_guest_reads_durable_media(disk: Path) -> None:
+def ota_lines(console: str) -> str:
+    """The lines the guest printed about the update media."""
+    return "\n".join(line for line in console.splitlines()
+                     if "[OTA]" in line or "[ATA]" in line or "[TRUST]" in line)
+
+
+def scenario_guest_reads_durable_media(disk: Path, data_disk: Path) -> None:
     """The running guest reads the A/B media itself, and says what it found.
 
     WHY THIS SCENARIO EXISTS: the other scenarios prove the host's side of the
@@ -256,7 +312,7 @@ def scenario_guest_reads_durable_media(disk: Path) -> None:
     stage(disk, PRODUCTION_IMAGE, 1)
     selection = select(disk, "s4_staged.img")
     require(selection.version == 1, "the device did not select the staged image")
-    evidence = boot(disk, selection, "scenario 4 guest read")
+    evidence = boot(disk, selection, "scenario 4 guest read", data_disk=data_disk)
 
     console = evidence.serial_log
     require("[ATA] staging channel:" in console,
@@ -267,12 +323,54 @@ def scenario_guest_reads_durable_media(disk: Path) -> None:
             "the guest never reported which slot the media's policy selects")
     require("[OTA] the selected slot's bytes match the digest in its own header" in console,
             "the guest did not verify the selected slot's bytes against its header digest")
-    require("[OTA] the running image's digest matches the selected slot's digest" in console,
-            "the guest did not attest that the image it is running is the image the slot names")
+    require("[OTA] the selected slot's package is accepted" in console,
+            "the guest did not accept the selected slot's signed package:\n"
+            + ota_lines(console))
+    require("[OTA] the running image's digest matches the digest the package signs" in console,
+            "the guest did not attest that the image it is running is the image the package signs")
     require("[OTA] device-side slot selection is not implemented" in console,
             "the guest did not say that the host made the boot decision")
     log("  [OK] the guest read the durable media, checked the selected slot's bytes, "
-        "attested the running image, and named whose decision booted the device.")
+        "accepted the signed package, attested the running image, and named whose "
+        "decision booted the device.")
+
+
+def scenario_untrusted_publisher_is_refused(disk: Path, data_disk: Path) -> None:
+    """A package from a publisher the device does not trust is refused.
+
+    WHY THIS SCENARIO EXISTS: the signature on a package says who wrote it,
+    but a signature alone is not trust. The device accepts an update package
+    only when its publisher is a root the owner installed. So this scenario
+    stages a correctly signed package from a publisher nobody installed, and
+    the guest has to refuse it in its own words.
+    """
+    log("\n--- [SCENARIO 5: an update from an untrusted publisher is refused] ---")
+    log(f"[SETUP] disk: {disk}")
+    stage(disk, PRODUCTION_IMAGE, 1, seed=UNTRUSTED_SEED)
+    selection = select(disk, "s5_untrusted.img")
+    require(selection.version == 1, "the device did not select the staged image")
+
+    # The host side refuses it too, when the owner pins a publisher: the tool
+    # is not a second authority, but it must not hand the device an image
+    # whose publisher is not the one the owner named.
+    pinned = tool(
+        "select", "--disk", str(disk), str(WORK / "s5_pinned.img"),
+        "--base", str(BASE_LBA), "--slot-sectors", str(SLOT_SECTORS),
+        "--publisher-key", publisher_key(PUBLISHER_SEED),
+        expect_success=False)
+    require(pinned.returncode != 0,
+            "the tool handed over an image from a publisher the owner did not name")
+    log(f"  [OK] the tool refused the package: {pinned.stderr.strip()}")
+
+    evidence = boot(disk, selection, "scenario 5 untrusted publisher",
+                    data_disk=data_disk)
+
+    console = evidence.serial_log
+    require("[OTA] the selected slot's package is REFUSED" in console,
+            "the guest accepted an update package from an untrusted publisher")
+    require("does not trust that publisher for updates" in console,
+            "the guest did not say why it refused the package")
+    log("  [OK] the guest refused the package from the untrusted publisher.")
 
 
 def main() -> int:
@@ -293,10 +391,21 @@ def main() -> int:
     for stale in WORK.glob("*.img"):
         stale.unlink()
 
-    scenario_update_is_durable(WORK / "update.img")
-    scenario_interrupted_update(WORK / "interrupted.img")
-    scenario_rollback(WORK / "rollback.img")
-    scenario_guest_reads_durable_media(WORK / "guest_read.img")
+    # The device's own data disk, and the update publisher root the owner
+    # installs on it before any update is considered.
+    data_disk = WORK / "device_data.img"
+    create_data_disk(data_disk)
+    trusted_publisher = publisher_key(PUBLISHER_SEED)
+    require(trusted_publisher, "the OTA tool did not report the publisher key")
+    log(f"[SETUP] the device's data disk: {data_disk}")
+    log(f"[SETUP] the trusted update publisher key: {trusted_publisher}")
+    provision_update_trust_root(data_disk, trusted_publisher)
+
+    scenario_update_is_durable(WORK / "update.img", data_disk)
+    scenario_interrupted_update(WORK / "interrupted.img", data_disk)
+    scenario_rollback(WORK / "rollback.img", data_disk)
+    scenario_guest_reads_durable_media(WORK / "guest_read.img", data_disk)
+    scenario_untrusted_publisher_is_refused(WORK / "untrusted.img", data_disk)
 
     log("\n" + "=" * 74)
     log("  A/B OTA update path on a real virtual disk: ALL PASS")

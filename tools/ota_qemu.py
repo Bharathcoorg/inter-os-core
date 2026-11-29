@@ -168,11 +168,16 @@ OTA_SLOT_SECTORS = 32 * 1024
 
 
 def select_boot_slot(disk: Path, extract_to: Path, base_lba: int = OTA_BASE_LBA,
-                     slot_sectors: int = OTA_SLOT_SECTORS) -> SlotSelection:
+                     slot_sectors: int = OTA_SLOT_SECTORS,
+                     publisher_key: str | None = None) -> SlotSelection:
     """The slot the device must boot, with its verified bytes on disk."""
-    result = run_tool(
+    args = [
         "select", "--disk", str(disk), str(extract_to),
-        "--base", str(base_lba), "--slot-sectors", str(slot_sectors))
+        "--base", str(base_lba), "--slot-sectors", str(slot_sectors),
+    ]
+    if publisher_key is not None:
+        args.extend(["--publisher-key", publisher_key])
+    result = run_tool(*args)
     values = parse_tool_output(result.stdout)
     if "boot_slot" not in values:
         raise OtaError(f"the OTA tool did not name a boot slot: {result.stdout!r}")
@@ -193,6 +198,23 @@ def select_boot_slot(disk: Path, extract_to: Path, base_lba: int = OTA_BASE_LBA,
     return selection
 
 
+def stage_image(disk: Path, image: Path, version: int, seed_hex: str,
+                base_lba: int = OTA_BASE_LBA,
+                slot_sectors: int = OTA_SLOT_SECTORS) -> dict:
+    """Stages a signed update package into the device's update media.
+
+    WHY A SIGNATURE IS REQUIRED: the slot holds a package whose manifest names
+    the publisher that signed it. An image on the update media with nothing
+    that says who published it is an image anyone may have written, so the
+    tool refuses to stage one.
+    """
+    result = run_tool(
+        "stage", "--disk", str(disk), str(image), str(version),
+        "--sign-seed", seed_hex,
+        "--base", str(base_lba), "--slot-sectors", str(slot_sectors))
+    return parse_tool_output(result.stdout)
+
+
 @dataclass
 class BootEvidence:
     """What the booted guest actually did."""
@@ -202,19 +224,22 @@ class BootEvidence:
     launcher: bool
     probe_answer: str
     qemu_log: str = ""
+    trust_answer: str = ""
 
     def as_dict(self) -> dict:
         return {
             "booted": self.booted,
             "launcher": self.launcher,
             "probe_answer": self.probe_answer,
+            "trust_answer": self.trust_answer,
             "serial_tail": self.serial_log[-2000:],
         }
 
 
 def boot_slot_image(image_path: Path, data_disk: Path | None = None,
                     ota_disk: Path | None = None, timeout: float = 240.0,
-                    probe: str = "REBOOT") -> BootEvidence:
+                    probe: str = "REBOOT", data_writable: bool = False,
+                    trust_update_key: str | None = None) -> BootEvidence:
     """Boots `image_path` in QEMU and asks the guest one question.
 
     WHY THE PROBE: the two images this path ships differ in a way the guest
@@ -222,6 +247,12 @@ def boot_slot_image(image_path: Path, data_disk: Path | None = None,
     and refuses them by name; the development image carries them and answers.
     So the answer to one line on the console says which image is really
     running, read from the guest and not from the host's bookkeeping.
+
+    WHY `data_writable`: the device's owner installs an update publisher key
+    over the console, and that record is journalled on the device's own data
+    disk. The provisioning boot is the one boot that may write it; every other
+    boot reads the disk as a snapshot, so a verification run cannot change the
+    bytes on the medium.
     """
     qemu = find_qemu()
     # WHY A SOCKET CHANDEV AND NOT STDIO: the console the probe uses has to be
@@ -259,8 +290,13 @@ def boot_slot_image(image_path: Path, data_disk: Path | None = None,
     if data_disk is not None and Path(data_disk).exists():
         # The device's own data disk is attached as a snapshot: the guest may
         # read it, and the copy on disk is not touched by a verification run.
+        # The one exception is the provisioning boot, which writes the owner's
+        # update publisher key into the journal on that disk.
+        drive = f"format=raw,file={data_disk},if=none,id=datad"
+        if not data_writable:
+            drive += ",snapshot=on"
         cmd.extend([
-            "-drive", f"format=raw,file={data_disk},if=none,id=datad,snapshot=on",
+            "-drive", drive,
             "-device", "ide-hd,bus=ide.0,unit=1,drive=datad",
         ])
     if ota_disk is not None and Path(ota_disk).exists():
@@ -302,10 +338,17 @@ def boot_slot_image(image_path: Path, data_disk: Path | None = None,
     answer = ""
     probe_sent = False
     probe_deadline = 0.0
+    trust_answer = ""
 
     def find_answer() -> str:
         for line in lines:
             if "err=REFUSED" in line or "System reboot requested" in line:
+                return line.strip()
+        return ""
+
+    def find_trust_answer() -> str:
+        for line in lines:
+            if "[OTA_HOST] TRUSTED" in line or "[OTA_HOST] TRUST_FAILED" in line:
                 return line.strip()
         return ""
 
@@ -316,6 +359,21 @@ def boot_slot_image(image_path: Path, data_disk: Path | None = None,
                 booted = True
             if not launcher and LAUNCHER_MARKER in text:
                 launcher = True
+            # The owner installs the update publisher key first: the device
+            # decides whether an update package is acceptable, and that
+            # decision is against a root the owner installed.
+            if launcher and trust_update_key is not None and not trust_answer:
+                try:
+                    serial_sock.sendall(f"OTA_TRUST {trust_update_key}\n".encode())
+                except Exception:
+                    pass
+                trust_deadline = time.time() + 20.0
+                while time.time() < trust_deadline and not trust_answer:
+                    trust_answer = find_trust_answer()
+                    if trust_answer:
+                        break
+                    time.sleep(0.25)
+                continue
             if launcher and not probe_sent:
                 # The guest is up: ask it the one question that says which
                 # image is running.
@@ -371,6 +429,7 @@ def boot_slot_image(image_path: Path, data_disk: Path | None = None,
         booted=booted,
         launcher=launcher,
         probe_answer=answer,
+        trust_answer=trust_answer,
     )
 
 

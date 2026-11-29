@@ -47,6 +47,7 @@
 extern crate alloc;
 
 pub mod engine;
+pub mod package;
 pub mod policy;
 pub mod sha256;
 pub mod state;
@@ -60,6 +61,10 @@ mod fake_device;
 mod tests;
 
 pub use engine::OtaEngine;
+pub use package::{
+    build_package, package_image, verify_package, PackageError, PackageManifest,
+    PACKAGE_HEADER_LEN, PACKAGE_IMAGE_OFFSET, PACKAGE_MAGIC, PACKAGE_SIGNED_LEN,
+};
 pub use policy::{
     account_boot_failure, accepts_version, mark_corrupted, mark_unverified, promote_to_valid,
     select_boot_slot, stage_candidate,
