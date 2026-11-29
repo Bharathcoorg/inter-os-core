@@ -1630,32 +1630,132 @@ def _resolve_artifact(*candidates):
     return best
 
 
-def ensure_data_disk(path, size_bytes=6 * 1024 * 1024 * 1024):
-    """Creates the guest's 6GB data disk if it does not exist yet.
+def _canonical_data_disk_bytes():
+    """The data-disk geometry the canonical phone profile declares.
 
-    The guest formats whatever disk it is handed as its own filesystem. Pointing
-    it at the boot image destroys the bootloader stages the kernel is embedded
-    in, so the next boot runs a corrupted kernel.
+    WHY the profile is the source: the size appeared in three places (this
+    server, the kernel's storage ceiling and the tooling that provisions
+    model images), and a Studio that sizes a disk differently from the kernel
+    that has to mount it produces a guest that cannot address its own storage.
+    The profile file is the one place all three can be checked against.
     """
+    profile_path = os.path.join(WORKSPACE_ROOT, "platform", "x86_64", "qemu-phone.json")
     try:
-        if os.path.exists(path) and os.path.getsize(path) >= size_bytes:
-            return path
-        elif os.path.exists(path) and os.path.getsize(path) < size_bytes:
-            # Upgrade existing storage disk to full 6GB capacity
-            with open(path, "r+b") as handle:
-                handle.truncate(size_bytes)
-            return path
-    except OSError:
+        with open(profile_path, "r", encoding="utf-8") as handle:
+            profile = json.load(handle)
+        declared = int(profile["storage"]["data_disk"]["bytes"])
+        if declared > 0:
+            return declared
+    except Exception:
         pass
+    return 6 * 1024 * 1024 * 1024
+
+
+DATA_DISK_SIZE_BYTES = _canonical_data_disk_bytes()
+STUDIO_DATA_DIR = os.path.join(WORKSPACE_ROOT, "target", "studio")
+
+
+def ensure_data_disk(path, size_bytes=None):
+    """Create a data disk only when absent; never resize an existing image."""
+    path = os.path.abspath(path)
+    if size_bytes is None:
+        size_bytes = DATA_DISK_SIZE_BYTES
+    if os.path.exists(path):
+        actual = os.path.getsize(path)
+        if actual != size_bytes:
+            raise ValueError(
+                f"Data disk '{path}' has {actual} bytes; expected {size_bytes}. "
+                "Refusing to resize or truncate an existing disk."
+            )
+        return path
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     qemu_img = shutil.which("qemu-img")
     if qemu_img:
-        subprocess.run([qemu_img, "create", "-f", "raw", path, str(size_bytes)],
-                       check=True, capture_output=True)
+        subprocess.run(
+            [qemu_img, "create", "-f", "raw", path, str(size_bytes)],
+            check=True,
+            capture_output=True,
+        )
     else:
         with open(path, "wb") as handle:
             handle.truncate(size_bytes)
     return path
+
+
+def _data_disk_source(arch):
+    names = ["inter-os-data-master.img"]
+    if arch != "x86_64":
+        names = [f"interos-data-{arch}.img"]
+    for directory in (os.path.join(WORKSPACE_ROOT, "target"), WORKSPACE_ROOT):
+        for name in names:
+            candidate = os.path.join(directory, name)
+            if os.path.isfile(candidate) and os.path.getsize(candidate) > 0:
+                return candidate
+    return None
+
+
+def prepare_studio_data_disk(arch="x86_64", explicit_path=None):
+    """Return a writable Studio disk without modifying its backing image."""
+    source = os.path.abspath(explicit_path) if explicit_path else _data_disk_source(arch)
+    explicit = explicit_path is not None
+    source_created = False
+    if source is None:
+        source_dir = os.path.join(STUDIO_DATA_DIR, "sources")
+        source = os.path.join(source_dir, f"inter-os-data-{arch}.img")
+        ensure_data_disk(source)
+        source_created = True
+    elif not os.path.exists(source):
+        ensure_data_disk(source)
+        source_created = True
+    else:
+        actual = os.path.getsize(source)
+        if actual != DATA_DISK_SIZE_BYTES:
+            raise ValueError(
+                f"Data disk source '{source}' has {actual} bytes; expected "
+                f"{DATA_DISK_SIZE_BYTES}. Refusing to resize or truncate it."
+            )
+
+    os.makedirs(STUDIO_DATA_DIR, exist_ok=True)
+    source_key = hashlib.sha256(source.encode("utf-8")).hexdigest()[:12]
+    overlay = os.path.join(STUDIO_DATA_DIR, f"inter-os-data-{arch}-{source_key}.qcow2")
+    qemu_img = shutil.which("qemu-img")
+    if qemu_img:
+        if not os.path.exists(overlay):
+            subprocess.run(
+                [
+                    qemu_img,
+                    "create",
+                    "-f",
+                    "qcow2",
+                    "-F",
+                    "raw",
+                    "-b",
+                    source,
+                    overlay,
+                    str(DATA_DISK_SIZE_BYTES),
+                ],
+                check=True,
+                capture_output=True,
+            )
+        return {
+            "path": overlay,
+            "format": "qcow2",
+            "source": source,
+            "source_kind": "explicit" if explicit else "master",
+            "writable_target": overlay,
+        }
+
+    if explicit or not source_created:
+        raise RuntimeError(
+            "qemu-img is required to keep the selected data disk source immutable."
+        )
+    return {
+        "path": source,
+        "format": "raw",
+        "source": source,
+        "source_kind": "studio",
+        "writable_target": source,
+    }
 
 
 SUPPORTED_PROFILES = {
@@ -1664,7 +1764,7 @@ SUPPORTED_PROFILES = {
         "arch": "x86_64",
         "machine": "q35",
         "cpu": "qemu64",
-        "ram": 4096,
+        "ram": 1024,
         "boot_type": "BIOS/MBR Bootloader",
         "image": os.environ.get("INTEROS_KERNEL_IMAGE") or os.path.join(WORKSPACE_ROOT, "target", "inter-os-bios.img"),
         "status": "Primary QEMU Phone contract",
@@ -2761,16 +2861,14 @@ def launch_qemu_profile(profile_key="x86_64", ram_mb=None, smp=1):
     img_path = prof["image"]
     if not os.path.exists(img_path):
         return False, f"Boot image not found at '{img_path}'. Build target first with 'interos build {arch}'.", launch_info
-    default_data_disk = "inter-os-data-master.img" if arch == "x86_64" else f"interos-data-{arch}.img"
-    default_candidates = [
-        os.path.join(WORKSPACE_ROOT, "target", "verify", "models_both.img"),
-        os.path.join(WORKSPACE_ROOT, "target", default_data_disk),
-        os.path.join(WORKSPACE_ROOT, default_data_disk),
-    ]
-    candidate_disk = next((c for c in default_candidates if os.path.exists(c) and os.path.getsize(c) > 0), os.path.join(WORKSPACE_ROOT, "target", default_data_disk))
-    data_disk_path = os.environ.get("DATA_DISK_PATH", candidate_disk)
-    if not os.path.isabs(data_disk_path) and ".." in data_disk_path:
+    explicit_data_disk = os.environ.get("DATA_DISK_PATH")
+    if explicit_data_disk and not os.path.isabs(explicit_data_disk) and ".." in explicit_data_disk:
         return False, "Security violation: Invalid data disk path traversal detected.", launch_info
+    try:
+        data_disk = prepare_studio_data_disk(arch, explicit_data_disk)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        return False, f"Data disk preparation failed: {exc}", launch_info
+    launch_info["data_disk"] = data_disk
 
     ram = ram_mb or prof["ram"]
     serial_log = os.path.join(WORKSPACE_ROOT, "target", f"{arch}_boot.log")
@@ -2900,9 +2998,8 @@ def launch_qemu_profile(profile_key="x86_64", ram_mb=None, smp=1):
             "-drive", f"format=raw,file={img_path},if=none,id=bootd",
             "-device", "ide-hd,bus=ide.0,unit=0,drive=bootd,bootindex=1",
         ])
-        ensure_data_disk(data_disk_path)
         cmd.extend([
-            "-drive", f"format=raw,file={data_disk_path},if=none,id=datad",
+            "-drive", f"format={data_disk['format']},file={data_disk['path']},if=none,id=datad",
             "-device", "ide-hd,bus=ide.0,unit=1,drive=datad",
         ])
         # A real E1000 NIC on user-mode networking. Without one the guest has no

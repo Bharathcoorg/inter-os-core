@@ -32,6 +32,41 @@ def test_phone_profile_transport_ports_match_studio_defaults():
     assert profile["endpoints"]["vnc"].endswith(":5901")
     assert profile["endpoints"]["websocket"].endswith(":6081")
 
+
+def test_the_profile_data_disk_geometry_is_the_one_the_kernel_can_mount():
+    """The disk the Studio sizes must be the disk the kernel's storage ceiling allows.
+
+    WHY this is pinned across all three places: the Studio refuses to resize a
+    disk of another size, the kernel refuses to address more than its own
+    ceiling, and the geometry the profile publishes is what the tooling
+    provisions. If any one of them drifts, the guest boots with a disk it
+    cannot mount, and the failure appears as a storage error rather than as
+    the geometry disagreement it is.
+    """
+    profile = json.loads((ROOT / "platform/x86_64/qemu-phone.json").read_text(encoding="utf-8"))
+    disk = profile["storage"]["data_disk"]
+    assert disk["bytes"] == 6 * 1024 * 1024 * 1024
+    assert disk["sectors"] == 12_582_912
+    assert disk["sector_bytes"] == 512
+    assert disk["bytes"] == disk["sectors"] * disk["sector_bytes"]
+    assert disk["path"] == "target/inter-os-data-master.img"
+
+    server = (ROOT / "emulator" / "server.py").read_text(encoding="utf-8")
+    assert "DATA_DISK_SIZE_BYTES = _canonical_data_disk_bytes()" in server, (
+        "the Studio must take the data-disk size from the canonical profile"
+    )
+
+    persistent = (ROOT / "kernel" / "src" / "storage" / "persistent.rs").read_text(encoding="utf-8")
+    assert "pub const MAX_PERSISTENT_STORAGE_BYTES: u64 = 6 * 1024 * 1024 * 1024;" in persistent
+
+
+def test_the_canonical_data_disk_has_a_build_step_that_never_resizes():
+    """`interos.py build data-disk` creates the pristine disk and refuses to touch one."""
+    cli = (ROOT / "tools" / "interos.py").read_text(encoding="utf-8")
+    assert "def _build_canonical_data_disk(" in cli
+    assert '"data_disk", "data-disk", "datadisk"' in cli
+    assert "Refusing to resize or truncate it." in cli
+
 def test_device_studio_x86_profile_matches_canonical_scanout():
     profile = json.loads((ROOT / "platform/x86_64/qemu-phone.json").read_text(encoding="utf-8"))
     width = profile["display"]["width"]
