@@ -752,12 +752,26 @@ pub fn redirect_error_document(fault: RedirectFault, last_url: &[u8], out: &mut 
 // Cookies (RFC 6265 subset)
 // =============================================================================
 //
-// LIMITATION: there is no public-suffix list. A server at
-// `example.co.uk` can therefore set a cookie for `co.uk`. The jar enforces
-// the RFC's domain-match rule, path-match rule, Secure and HttpOnly flags,
-// expiry and a fixed capacity, but it cannot know which registrable domains
-// a suffix list would contain. The device has no PSL data, and shipping a
-// stale copy inside the app would be a different lie.
+// The device holds no public-suffix list.
+//
+// WHY there is no list here: a copy of the public suffix list inside the
+// application would be a stale copy presented as the list, and the browser
+// would then make a security decision from data that is quietly wrong. The
+// device has no suffix data to consult, so the browser refuses the cookie
+// rules that need it rather than guessing.
+//
+// WHAT the browser does instead: a `Domain` attribute is accepted only when
+// it names the host that set the cookie, so every cookie this browser stores
+// is host-only. A cookie for a parent domain is refused, because the device
+// cannot tell a registrable domain (`example.com`) from a public suffix
+// (`co.uk`), and a cookie that spans a public suffix is a cookie every site
+// under that suffix can read.
+//
+// The same limit decides what "same site" means. Without suffix data the
+// browser cannot establish a registrable domain, so a host is its own site:
+// a request to a different host is cross-site, and a cookie never crosses to
+// a host the person did not visit. That is stricter than the web platform,
+// and it is the direction the strictness has to fail in.
 
 pub const MAX_COOKIES: usize = 24;
 const COOKIE_NAME_MAX: usize = 64;
@@ -772,24 +786,25 @@ pub enum SameSitePolicy {
     Strict,
 }
 
-pub fn is_public_suffix(domain: &[u8]) -> bool {
-    let lower = lower_host(domain);
-    if !lower.contains(&b'.') {
-        return true;
-    }
-    matches!(
-        lower,
-        b"co.uk"
-            | b"org.uk"
-            | b"gov.uk"
-            | b"ac.uk"
-            | b"com.au"
-            | b"net.au"
-            | b"org.au"
-            | b"co.jp"
-            | b"ne.jp"
-            | b"com.br"
-    )
+/// Whether a request to `request_host` is cross-site relative to the page that
+/// initiated it.
+///
+/// WHY the comparison is on the whole host: the device holds no public-suffix
+/// list, so it cannot establish the registrable domain two hosts would have to
+/// share to count as one site. Two hosts are the same site only when they are
+/// the same host.
+pub fn is_cross_site(initiator_host: &[u8], request_host: &[u8]) -> bool {
+    !initiator_host.eq_ignore_ascii_case(request_host)
+}
+
+/// Whether a `Domain` attribute may be stored for a cookie set by `host`.
+///
+/// WHY the rule is so narrow: a domain attribute names a domain, and the
+/// device cannot tell which domains are registrable. The attribute is
+/// therefore honoured only when it names the host itself, which is the
+/// host-only cookie every RFC 6265 jar produces when the attribute is absent.
+pub fn domain_attribute_allowed(host: &[u8], domain: &[u8]) -> bool {
+    domain.eq_ignore_ascii_case(host)
 }
 
 #[derive(Clone, Copy)]
@@ -988,14 +1003,16 @@ impl CookieJar {
                     candidate = &candidate[1..];
                 }
                 let candidate = lower_host(candidate);
-                if candidate.is_empty()
-                    || is_public_suffix(candidate)
-                    || !domain_matches(host, candidate)
-                {
+                // WHY the attribute is honoured only for the host itself: the
+                // device holds no public-suffix list, so it cannot tell a
+                // registrable domain from a public suffix. A cookie for a
+                // parent domain is refused rather than stored under a rule
+                // the device cannot actually evaluate.
+                if candidate.is_empty() || !domain_attribute_allowed(host, candidate) {
                     return CookieOutcome::Rejected;
                 }
                 domain = candidate;
-                host_only = false;
+                host_only = true;
             } else if key.eq_ignore_ascii_case(b"path") {
                 if value.starts_with(b"/") && value.len() <= COOKIE_PATH_MAX {
                     path = value;
@@ -1017,6 +1034,13 @@ impl CookieJar {
                     }
                 }
             }
+        }
+
+        // RFC 6265bis §5.6: a `SameSite=None` cookie is only accepted when it
+        // is also `Secure`. Without that rule a site could set a cookie that
+        // is sent on every cross-site request, over plaintext as well.
+        if same_site == SameSitePolicy::None && !secure {
+            return CookieOutcome::Rejected;
         }
 
         let existing = self.find(name, domain, path);
@@ -1080,15 +1104,26 @@ impl CookieJar {
     /// Returns zero when no cookie applies. The caller decides whether to
     /// send the header at all.
     pub fn header_for(&mut self, url: &[u8], now: u64, out: &mut [u8]) -> usize {
-        self.header_for_request(url, false, true, now, out)
+        self.header_for_request(url, false, true, true, now, out)
     }
 
     /// Writes the `Cookie` header value for `url`, longest path first,
-    /// enforcing SameSite policy under cross-site context and HTTP method safety.
+    /// enforcing SameSite under the request's own context.
+    ///
+    /// `is_cross_site` says whether the request's origin is a different site
+    /// from the one that initiated it, `is_top_level_navigation` says whether
+    /// the request is a navigation the person can see, and `is_safe_method`
+    /// says whether the request's method is one that does not change state.
+    ///
+    /// WHY all three are needed: `Strict` cookies never leave their site,
+    /// `Lax` cookies leave it only on a top-level navigation with a safe
+    /// method, and `None` cookies leave it on any request. A request that
+    /// only knows its method cannot answer that.
     pub fn header_for_request(
         &mut self,
         url: &[u8],
         is_cross_site: bool,
+        is_top_level_navigation: bool,
         is_safe_method: bool,
         now: u64,
         out: &mut [u8],
@@ -1142,8 +1177,16 @@ impl CookieJar {
                 if is_cross_site {
                     match cookie.same_site {
                         SameSitePolicy::Strict => continue,
-                        SameSitePolicy::Lax if !is_safe_method => continue,
-                        _ => {}
+                        SameSitePolicy::Lax => {
+                            // WHY the navigation matters and not only the
+                            // method: a `Lax` cookie is sent on a top-level
+                            // navigation the person started, not on a request
+                            // the page made for itself.
+                            if !(is_top_level_navigation && is_safe_method) {
+                                continue;
+                            }
+                        }
+                        SameSitePolicy::None => {}
                     }
                 }
                 match best {
@@ -2533,8 +2576,32 @@ mod tests {
     }
 
     #[test]
-    fn a_domain_cookie_is_sent_to_a_subdomain() {
+    fn a_domain_cookie_for_a_parent_domain_is_refused() {
         let mut jar = CookieJar::new();
+        // WHY this is refused: the device holds no public-suffix list, so it
+        // cannot tell a registrable domain from a public suffix. A cookie for
+        // a parent domain is stored only when the device can evaluate that
+        // rule, and it cannot.
+        assert_eq!(
+            jar.store(
+                b"https://api.example.com/",
+                b"a=1; Domain=.example.com; Path=/",
+                1_700_000_000
+            ),
+            CookieOutcome::Rejected
+        );
+        let mut out = [0u8; 64];
+        assert_eq!(
+            jar.header_for(b"https://api.example.com/", 1_700_000_100, &mut out),
+            0
+        );
+    }
+
+    #[test]
+    fn a_domain_attribute_naming_the_host_is_stored_as_a_host_only_cookie() {
+        let mut jar = CookieJar::new();
+        // The attribute names the host that set the cookie, so it adds
+        // nothing: the cookie stays on that host.
         assert_eq!(
             jar.store(
                 b"https://example.com/",
@@ -2544,8 +2611,12 @@ mod tests {
             CookieOutcome::Stored
         );
         let mut out = [0u8; 64];
-        let n = jar.header_for(b"https://deep.sub.example.com/", 1_700_000_100, &mut out);
+        let n = jar.header_for(b"https://example.com/", 1_700_000_100, &mut out);
         assert_eq!(&out[..n], b"a=1");
+        assert_eq!(
+            jar.header_for(b"https://deep.sub.example.com/", 1_700_000_100, &mut out),
+            0
+        );
     }
 
     #[test]
@@ -2960,11 +3031,12 @@ mod tests {
     #[test]
     fn test_cookie_jar_scoping_rules() {
         let mut jar = CookieJar::new();
-        // Domain cookie: scoped to .example.com
+        // A cookie whose domain attribute names the host itself is the
+        // host-only cookie: it stays on that host.
         assert_eq!(
             jar.store(
                 b"https://api.example.com/",
-                b"global=1; Domain=example.com; Path=/",
+                b"global=1; Domain=api.example.com; Path=/",
                 1000
             ),
             CookieOutcome::Stored
@@ -2995,17 +3067,18 @@ mod tests {
 
         let mut out = [0u8; 256];
 
-        // Root request to example.com should receive global cookie, but NOT path or host-only
-        let n = jar.header_for(b"https://example.com/", 1001, &mut out);
+        // Root request to api.example.com receives the host-only cookie, but
+        // NOT the path or the auth cookie.
+        let n = jar.header_for(b"https://api.example.com/", 1001, &mut out);
         let header = core::str::from_utf8(&out[..n]).unwrap();
         assert!(header.contains("global=1"));
         assert!(!header.contains("auth_token"));
         assert!(!header.contains("app_state"));
 
-        // Request to auth.example.com/login (HTTPS) should receive both global and auth_token
+        // Request to auth.example.com/login (HTTPS) receives the auth cookie
         let n = jar.header_for(b"https://auth.example.com/login", 1001, &mut out);
         let header = core::str::from_utf8(&out[..n]).unwrap();
-        assert!(header.contains("global=1"));
+        assert!(!header.contains("global=1"));
         assert!(header.contains("auth_token=secret"));
 
         // Insecure HTTP request to auth.example.com/login must NOT receive Secure auth_token
@@ -3053,6 +3126,7 @@ mod tests {
             b"https://service.example.com/api",
             false,
             true,
+            true,
             1000,
             &mut out,
         );
@@ -3061,9 +3135,10 @@ mod tests {
         assert!(header.contains("c_lax=B"));
         assert!(header.contains("c_none=C"));
 
-        // Cross-site safe GET: Strict omitted, Lax and None included
+        // Cross-site top-level GET: Strict omitted, Lax and None included
         let n = jar.header_for_request(
             b"https://service.example.com/api",
+            true,
             true,
             true,
             1000,
@@ -3074,9 +3149,10 @@ mod tests {
         assert!(header.contains("c_lax=B"));
         assert!(header.contains("c_none=C"));
 
-        // Cross-site unsafe POST: Strict and Lax omitted, only None included
+        // Cross-site top-level POST: Strict and Lax omitted, only None included
         let n = jar.header_for_request(
             b"https://service.example.com/api",
+            true,
             true,
             false,
             1000,
@@ -3086,6 +3162,59 @@ mod tests {
         assert!(!header.contains("c_strict="));
         assert!(!header.contains("c_lax="));
         assert!(header.contains("c_none=C"));
+
+        // Cross-site request the page made for itself: Lax is omitted even
+        // though the method is safe. A Lax cookie is for a navigation the
+        // person started, not for a request the page made.
+        let n = jar.header_for_request(
+            b"https://service.example.com/api",
+            true,
+            false,
+            true,
+            1000,
+            &mut out,
+        );
+        let header = core::str::from_utf8(&out[..n]).unwrap();
+        assert!(!header.contains("c_strict="));
+        assert!(!header.contains("c_lax="));
+        assert!(header.contains("c_none=C"));
+    }
+
+    /// A `SameSite=None` cookie without `Secure` is refused.
+    ///
+    /// WHY this matters: a `None` cookie is sent on every cross-site request,
+    /// so without `Secure` a site could set one that also travels over
+    /// plaintext.
+    #[test]
+    fn a_samesite_none_cookie_without_secure_is_refused() {
+        let mut jar = CookieJar::new();
+        assert_eq!(
+            jar.store(b"https://service.example.com/", b"c_none=C; SameSite=None", 1000),
+            CookieOutcome::Rejected
+        );
+        assert_eq!(
+            jar.store(
+                b"https://service.example.com/",
+                b"c_none=C; SameSite=None; Secure",
+                1000
+            ),
+            CookieOutcome::Stored
+        );
+    }
+
+    /// Two hosts are the same site only when they are the same host.
+    ///
+    /// WHY this matters: the device holds no public-suffix list, so it cannot
+    /// establish the registrable domain two hosts would have to share.
+    #[test]
+    fn a_different_host_is_a_different_site() {
+        assert!(!is_cross_site(b"example.com", b"example.com"));
+        assert!(!is_cross_site(b"example.com", b"EXAMPLE.com"));
+        assert!(is_cross_site(b"example.com", b"other.com"));
+        assert!(
+            is_cross_site(b"www.example.com", b"example.com"),
+            "without suffix data a parent host is not the same site"
+        );
     }
 
     #[test]
@@ -3106,14 +3235,25 @@ mod tests {
             CookieOutcome::Rejected
         );
 
-        // Valid registrable domain under public suffix is accepted
+        // WHY a parent domain is refused too: the device holds no
+        // public-suffix list, so it cannot tell `example.co.uk` (a
+        // registrable domain) from `co.uk` (a public suffix). The attribute
+        // is honoured only when it names the host itself.
         assert_eq!(
             jar.store(
                 b"https://sub.example.co.uk/",
                 b"k=v; Domain=example.co.uk",
                 1000
             ),
-            CookieOutcome::Stored
+            CookieOutcome::Rejected
+        );
+        assert_eq!(
+            jar.store(
+                b"https://api.example.com/",
+                b"k=v; Domain=example.com",
+                1000
+            ),
+            CookieOutcome::Rejected
         );
 
         // Reject setting cookie for completely unrelated domain
@@ -3121,6 +3261,23 @@ mod tests {
             jar.store(b"https://site.example.com/", b"k=v; Domain=other.com", 1000),
             CookieOutcome::Rejected
         );
+
+        // A domain attribute that names the host itself is the host-only
+        // cookie every jar produces when the attribute is absent.
+        assert_eq!(
+            jar.store(
+                b"https://site.example.com/",
+                b"k=v; Domain=site.example.com",
+                1000
+            ),
+            CookieOutcome::Stored
+        );
+        let mut out = [0u8; 256];
+        let n = jar.header_for(b"https://site.example.com/", 1000, &mut out);
+        let header = core::str::from_utf8(&out[..n]).unwrap();
+        assert!(header.contains("k=v"));
+        let n = jar.header_for(b"https://other.example.com/", 1000, &mut out);
+        assert_eq!(n, 0, "a host-only cookie does not travel to another host");
     }
 
     #[test]

@@ -3359,6 +3359,16 @@ pub struct BrowserApp {
     /// the one on screen.
     pub current_url: [u8; browser::MAX_URL_LEN],
     pub current_url_len: usize,
+    /// The host of the page that asked for the next navigation, if any.
+    ///
+    /// WHY it is kept: a `SameSite` cookie may only travel with a request
+    /// that is same-site with the page that made it, and a link the person
+    /// followed or a form the page submitted has an initiator while an
+    /// address the person typed does not. The navigation reads this once and
+    /// clears it, so the next navigation starts from the person's own
+    /// action.
+    initiator_host: [u8; 256],
+    initiator_host_len: usize,
     /// How far the reader has been scrolled, and how far it can be.
     ///
     /// WHY the platform's scroll model and not a bare offset: the reader
@@ -3630,6 +3640,8 @@ impl BrowserApp {
         let mut app = Self {
             current_url: [0; 256],
             current_url_len: 0,
+            initiator_host: [0; 256],
+            initiator_host_len: 0,
             scroll: ScrollState::new(0, READER_VIEWPORT_H, 0),
             pages_loaded: 0,
             trackers_blocked: 0,
@@ -5516,6 +5528,10 @@ impl BrowserApp {
         if body.len() > body_buf.len() {
             return false;
         }
+        // WHY the page is recorded as the initiator: the page submitted this
+        // form, so a `SameSite` cookie is judged against the page's site and
+        // a cross-site submission does not carry a `Lax` cookie.
+        self.set_current_page_as_initiator();
         body_buf[..body.len()].copy_from_slice(body);
         self.form_post_len = body.len();
         self.history.push(target);
@@ -5528,6 +5544,10 @@ impl BrowserApp {
     /// the current page address.
     pub fn navigate_href(&mut self, href: &[u8]) -> bool {
         let _ = std::audio_haptic_click();
+        // WHY the page is recorded as the initiator: the person followed a
+        // link, so the request belongs to the page that carried it and a
+        // `SameSite` cookie is judged against that page's site.
+        self.set_current_page_as_initiator();
         let target_uri = browser::parse_uri(href);
         if target_uri.scheme != browser::UriScheme::Unknown {
             return self.navigate(href);
@@ -6460,6 +6480,23 @@ impl BrowserApp {
         self.gateway_reason_len = written;
     }
 
+    /// Records the page that is on screen as the initiator of the next
+    /// navigation.
+    ///
+    /// WHY the host and not the whole address: the question a `SameSite`
+    /// cookie asks is whether the request's origin is the same site as the
+    /// page that made it, and the site is decided by the host.
+    fn set_current_page_as_initiator(&mut self) {
+        let url_len = self.current_url_len.min(self.current_url.len());
+        let parsed = parse_uri(&self.current_url[..url_len]);
+        let host_len = parsed.host.len().min(self.initiator_host.len());
+        if host_len == 0 {
+            return;
+        }
+        self.initiator_host[..host_len].copy_from_slice(&parsed.host[..host_len]);
+        self.initiator_host_len = host_len;
+    }
+
     pub fn navigate_again(&mut self, target: &[u8]) -> bool {
         // A hostname typed without a scheme is fetched over HTTPS, so the
         // address bar records the address the request actually names.
@@ -6593,6 +6630,14 @@ impl BrowserApp {
         let mut tracker = browser::http::RedirectTracker::new();
         tracker.start(&hop_buf[..hop_len]);
 
+        // The host of the page that asked for this navigation, if the
+        // navigation came from one. A redirect replaces it with the host that
+        // redirected, because the redirect is what asked for the next hop.
+        let mut initiator = [0u8; 256];
+        let mut initiator_len = self.initiator_host_len.min(self.initiator_host.len());
+        initiator[..initiator_len].copy_from_slice(&self.initiator_host[..initiator_len]);
+        self.initiator_host_len = 0;
+
         let mut document_len = 0usize;
         let mut document_kind = browser::PayloadKind::Markup;
         let mut final_truncated = false;
@@ -6653,8 +6698,26 @@ impl BrowserApp {
             // Cookies are matched to the address whose turn this is, so a
             // cookie set by a redirect is sent on the next hop and not to
             // the address that set it.
+            //
+            // WHY the request's own context decides what travels: a cookie
+            // with a `SameSite` policy may only leave its site when the
+            // request allows it, and the request's context is the page that
+            // asked for it, the hop that redirected to it, and whether the
+            // method changes state.
             let cookie_header = unsafe { &mut *core::ptr::addr_of_mut!(COOKIE_HEADER_BUF) };
-            let cookie_len = jar.header_for(&hop_buf[..hop_len], 0, cookie_header);
+            let hop_cross_site = if initiator_len == 0 {
+                false
+            } else {
+                browser::http::is_cross_site(&initiator[..initiator_len], hop_parsed.host)
+            };
+            let cookie_len = jar.header_for_request(
+                &hop_buf[..hop_len],
+                hop_cross_site,
+                true,
+                method == browser::http::HttpMethod::Get,
+                0,
+                cookie_header,
+            );
 
             // A cached document is never assumed fresh: its validator is
             // sent and the origin decides. Without a wall clock this is the
@@ -6950,6 +7013,16 @@ impl BrowserApp {
                             if method != browser::http::HttpMethod::Post {
                                 post_len = 0;
                             }
+                            // WHY the redirecting host becomes the initiator:
+                            // the redirect is what asked for the next hop, so
+                            // that hop's cookies are judged against the site
+                            // that redirected, not against the site the
+                            // person started from.
+                            let redirecting_host = hop_parsed.host;
+                            let redirecting_len = redirecting_host.len().min(initiator.len());
+                            initiator[..redirecting_len]
+                                .copy_from_slice(&redirecting_host[..redirecting_len]);
+                            initiator_len = redirecting_len;
                             hop_buf[..next_len].copy_from_slice(&next[..next_len]);
                             hop_len = next_len;
                             std::log("[BROWSER APP] The origin redirected; the browser follows the Location under its own hop bound.").ok();
