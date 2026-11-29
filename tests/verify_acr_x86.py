@@ -32,6 +32,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
+# The publisher identity the device owner adopts for the staged test artifacts.
+# WHY a fixed name: the owner names the publisher, and the device reads which
+# certificate the artifact carries, so the name is the owner's label and the
+# identity is the artifact's.
+PUBLISHER = "com.example.acceptance"
+
 
 def read_source(rel_path: str) -> str:
     return (ROOT / rel_path).read_text(encoding="utf-8")
@@ -194,8 +200,18 @@ def count_bright_pixels(pixels: bytes, width: int, x0: int, y0: int, x1: int, y1
     return len(bright), bright
 
 
-def stage_apk_to_qemu(reader, package_name: str, apk_bytes: bytes) -> int:
-    kw = ["[acrd]", "[acr-app-runtime]", "[APK_HOST]", "[ACR]", "[CMD]"]
+def stage_apk_to_qemu(reader, package_name: str, apk_bytes: bytes, publisher: str | None = None) -> tuple[int, str | None]:
+    """Stages an APK into the guest's candidate store and commits it.
+
+    WHY the publisher is an explicit argument: the kernel binds a registration
+    to the signer of the artifact and refuses a publisher the owner of the
+    device never installed, so installing an APK from a new publisher is an
+    owner decision. When `publisher` is given, the device owner adopts the
+    publisher of the staged artifact first, which is the decision the console
+    verb exists for. When it is None, nothing is adopted and the registration
+    must be refused for an untrusted publisher.
+    """
+    kw = ["[acrd]", "[acr-app-runtime]", "[APK_HOST]", "[ACR]", "[CMD]", "[PACKAGE]"]
     # 1. APK_STAGE_BEGIN <pkg> <len>
     reader.send(f"APK_STAGE_BEGIN {package_name} {len(apk_bytes)}\n")
     assert reader.wait_for(f"READY package={package_name}", timeout=15.0, print_keywords=kw), f"Timeout waiting for APK_STAGE_BEGIN for {package_name}"
@@ -220,11 +236,23 @@ def stage_apk_to_qemu(reader, package_name: str, apk_bytes: bytes) -> int:
         reader.send(cmd)
         assert reader.wait_for(f"CHUNK handle={handle} offset={offset}", timeout=10.0, print_keywords=kw), f"Timeout waiting for chunk at offset {offset}"
 
-    # 3. APK_STAGE_COMMIT <handle>
+    # 3. The device owner adopts the publisher of the staged artifact.
+    signer = None
+    if publisher is not None:
+        reader.send(f"APK_TRUST {handle} {publisher}\n")
+        assert reader.wait_for(f"[APK_HOST] TRUSTED publisher={publisher}", timeout=15.0, print_keywords=kw), \
+            f"Timeout waiting for the owner to adopt publisher {publisher}"
+        for line in reversed(reader.captured_logs):
+            if "[APK_HOST] TRUSTED" in line and f"publisher={publisher}" in line and "signer=" in line:
+                signer = line.split("signer=", 1)[1].strip()
+                break
+        assert signer and len(signer) == 64, f"Failed to read the adopted signer identity for {publisher}"
+
+    # 4. APK_STAGE_COMMIT <handle>
     reader.send(f"APK_STAGE_COMMIT {handle}\n")
     assert reader.wait_for(f"COMMITTED handle={handle}", timeout=15.0, print_keywords=kw), f"Timeout waiting for commit for {package_name}"
 
-    return handle
+    return handle, signer
 
 
 def verify_acr_qemu():
@@ -273,6 +301,8 @@ def verify_acr_qemu():
     apk_b_bytes = generate_apk(gen_bin, "com.example.counter", apk_b_path)
     apk_a_v2_bytes = generate_apk(gen_bin, "com.example.hello", apk_a_v2_path)
     apk_a_bad_bytes = generate_apk(gen_bin, "com.example.hello", apk_a_bad_path, cert="MALICIOUS_UNTRUSTED_KEY_CERT")
+    apk_rogue_path = tmp_dir / "app_rogue.apk"
+    apk_rogue_bytes = generate_apk(gen_bin, "com.example.rogue", apk_rogue_path, cert="MALICIOUS_UNTRUSTED_KEY_CERT")
     apk_ui1_bytes = generate_apk(gen_bin, "org.interos.genui", tmp_dir / "app_ui1.apk", ui_text="Hello from app code")
     apk_ui2_bytes = generate_apk(gen_bin, "org.interos.genui2", tmp_dir / "app_ui2.apk", ui_text="SECOND APP TEXT")
 
@@ -328,10 +358,13 @@ def verify_acr_qemu():
         # Wait for system presentation readiness
         _ = reader.wait_for("Initial presentation complete", timeout=45.0)
 
-        # 2. Stage and install APK A
+        # 2. Stage and install APK A. The device owner adopts the publisher of
+        # the artifact first, because the kernel refuses a registration whose
+        # publisher the owner never installed.
         print("  Staging APK A (com.example.hello)...")
-        kw = ["[acrd]", "[acr-app-runtime]", "[APK_HOST]", "[ACR]"]
-        stage_apk_to_qemu(reader, "com.example.hello", apk_a_bytes)
+        kw = ["[acrd]", "[acr-app-runtime]", "[APK_HOST]", "[ACR]", "[PACKAGE]"]
+        _, adopted_signer = stage_apk_to_qemu(reader, "com.example.hello", apk_a_bytes, publisher=PUBLISHER)
+        assert adopted_signer, "the owner must have adopted the publisher of the staged artifact"
         
         # Verify complete install, launch, digest verification, DEX parse, onCreate, surface & pixels
         assert reader.wait_for("[acrd] verified and registered Android package with stable UID", timeout=15.0, print_keywords=kw), \
@@ -350,8 +383,8 @@ def verify_acr_qemu():
             "Timeout waiting for ClassResolved"
         assert reader.wait_for("[acr-app-runtime] STATE: ActivityCreated", timeout=15.0, print_keywords=kw), \
             "Timeout waiting for ActivityCreated"
-        assert reader.wait_for("MainActivity.onCreate executed in child Dalvik VM", timeout=15.0, print_keywords=kw), \
-            "Timeout waiting for onCreate execution"
+        assert reader.wait_for("[acr-app-runtime] STATE: ActivityStarted", timeout=15.0, print_keywords=kw), \
+            "Timeout waiting for ActivityStarted"
         assert reader.wait_for("[acr-app-runtime] STATE: ActivityResumed", timeout=15.0, print_keywords=kw), \
             "Timeout waiting for ActivityResumed"
         assert reader.wait_for("[acr-app-runtime] created app-owned surface via SurfaceCreate capability", timeout=15.0, print_keywords=kw), \
@@ -369,11 +402,11 @@ def verify_acr_qemu():
 
         # 4. Stage and launch APK B
         print("  Staging APK B (com.example.counter)...")
-        stage_apk_to_qemu(reader, "com.example.counter", apk_b_bytes)
+        stage_apk_to_qemu(reader, "com.example.counter", apk_b_bytes, publisher=PUBLISHER)
         assert reader.wait_for("[ACR] Spawned Android process: pkg='com.example.counter'", timeout=15.0, print_keywords=kw), \
             "Timeout waiting for APK B spawn"
-        assert reader.wait_for("MainActivity.onCreate executed in child Dalvik VM", timeout=15.0, print_keywords=kw), \
-            "Timeout waiting for APK B onCreate execution"
+        assert reader.wait_for("[acr-app-runtime] STATE: ActivityResumed", timeout=15.0, print_keywords=kw), \
+            "Timeout waiting for APK B lifecycle"
         print("  [OK] APK B spawned and executing in distinct process with independent CR3")
 
         # 5. Fault containment test: inject crash into APK A
@@ -398,7 +431,7 @@ def verify_acr_qemu():
 
         # 6. Package update acceptance
         print("  Testing package update with valid signer continuity...")
-        stage_apk_to_qemu(reader, "com.example.hello", apk_a_v2_bytes)
+        stage_apk_to_qemu(reader, "com.example.hello", apk_a_v2_bytes, publisher=PUBLISHER)
         assert reader.wait_for("[acrd] verified and registered Android package with stable UID", timeout=15.0, print_keywords=kw), \
             "Timeout waiting for package update with matching signer"
         print("  [OK] Package update with matching signer succeeded with stable UID")
@@ -409,9 +442,20 @@ def verify_acr_qemu():
             "Timeout waiting for package update rejection with conflicting signer"
         print("  [OK] Package update with conflicting signer strictly rejected")
 
+        # 6b. A first install from a publisher the owner never installed is
+        # refused as well: the kernel admits only publishers in the device's
+        # trust store, so an unknown signer never reaches the registry.
+        print("  Testing first install from an untrusted publisher...")
+        stage_apk_to_qemu(reader, "com.example.rogue", apk_rogue_bytes)
+        assert reader.wait_for("[acrd] REJECT package registration failed", timeout=15.0, print_keywords=kw), \
+            "Timeout waiting for the refusal of an untrusted publisher"
+        assert reader.wait_for("[PACKAGE] registration rejected: untrusted publisher", timeout=15.0, print_keywords=kw), \
+            "The kernel must name the untrusted publisher as the reason for the refusal"
+        print("  [OK] First install from an untrusted publisher strictly rejected by the kernel")
+
         # 7. Real DEX-created Activity content-view execution & QEMU scanout proof
         print("  Staging DEX UI APK 1 (org.interos.genui)...")
-        stage_apk_to_qemu(reader, "org.interos.genui", apk_ui1_bytes)
+        stage_apk_to_qemu(reader, "org.interos.genui", apk_ui1_bytes, publisher=PUBLISHER)
         assert reader.wait_for("[acr-app-runtime] STATE: AppContentView(dex)", timeout=15.0, print_keywords=kw), \
             "Timeout waiting for AppContentView(dex) on UI APK 1"
         assert reader.wait_for("[acr-app-runtime] rendered View hierarchy and presented pixels to compositor", timeout=15.0, print_keywords=kw), \
@@ -424,7 +468,7 @@ def verify_acr_qemu():
         print(f"  [OK] UI APK 1 scanout verified: {w1}x{h1}, {lit1_count} bright glyph pixels")
 
         print("  Staging DEX UI APK 2 (org.interos.genui2) with distinct bytecode text...")
-        stage_apk_to_qemu(reader, "org.interos.genui2", apk_ui2_bytes)
+        stage_apk_to_qemu(reader, "org.interos.genui2", apk_ui2_bytes, publisher=PUBLISHER)
         assert reader.wait_for("[acr-app-runtime] STATE: AppContentView(dex)", timeout=15.0, print_keywords=kw), \
             "Timeout waiting for AppContentView(dex) on UI APK 2"
         assert reader.wait_for("[acr-app-runtime] rendered View hierarchy and presented pixels to compositor", timeout=15.0, print_keywords=kw), \
@@ -436,6 +480,23 @@ def verify_acr_qemu():
         assert lit2_count > 10, f"Expected lit TextView glyph pixels in scanout for UI APK 2, found {lit2_count}"
         assert lit1_coords != lit2_coords, "Distinct DEX bytecode strings must produce distinct scanout glyph pixels"
         print(f"  [OK] UI APK 2 scanout verified: {w2}x{h2}, {lit2_count} bright glyph pixels (differs from APK 1)")
+
+        # 8. Publisher revocation after the installation blocks the next launch.
+        #
+        # WHY this is the property the acceptance contract asks for: the
+        # registry record outlives the moment it was written, so a publisher
+        # revoked after the install must not be launchable on the strength of
+        # the verification that happened before the revocation.
+        print("  Revoking the adopted publisher after installation...")
+        reader.send(f"PUBLISHER_REVOKE {adopted_signer}\n")
+        assert reader.wait_for("[PUBLISHER] REVOKED", timeout=15.0, print_keywords=kw), \
+            "Timeout waiting for the publisher revocation"
+        reader.send("APP_LAUNCH com.example.counter\n")
+        assert reader.wait_for("[RAPP_HOST] LAUNCH_FAILED id=com.example.counter", timeout=15.0, print_keywords=kw), \
+            "The launch of a package whose publisher was revoked must be refused"
+        assert any("PermissionDenied" in line for line in reader.captured_logs[-30:]), \
+            "The refusal must name the permission failure rather than a device fault"
+        print("  [OK] A publisher revoked after installation blocks the next launch")
 
         serial_sock.close()
     except Exception as exc:

@@ -37,7 +37,7 @@ pub use jni::{JNINativeMethod, JavaVM, JniEnv};
 pub use looper::{ActivityRecord, Choreographer, Looper, Message, MessageQueue, TaskRecord};
 pub use resources::{ResourceError, ResourceTable, ResourceValue};
 pub use runtime::{DalvikVmError, DalvikVmState};
-pub use signing::{ApkSignatureScheme, ApkSigningDetails, verify_apk_signing_block};
+pub use signing::{ApkSignatureScheme, ApkSigningDetails, apk_signer_identity, verify_apk_signing_block};
 pub use view::{LayoutDimension, MeasureMode, MeasureSpec, MotionAction, MotionEvent, View, ViewGroupKind, ViewType, ViewVisibility};
 pub use xml::{AxmlDocument, AxmlElement, AxmlError};
 

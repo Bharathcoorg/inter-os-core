@@ -846,6 +846,40 @@ mod tests {
         assert_ne!(details.primary_cert_fingerprint, [0u8; 32]);
     }
 
+    /// Reports the certificate this verifier names for a cross-check artifact.
+    ///
+    /// WHY this exists: the kernel binds a package registration to the identity
+    /// it derives from the artifact, and the coordinator passes the identity it
+    /// derived from the same artifact. Those two derivations are made by two
+    /// independent implementations, and the contract suite compares them by
+    /// running this case and the kernel's counterpart over the same artifact.
+    ///
+    /// WHY the artifact arrives through the environment: the suite chooses the
+    /// artifact, and a case that hard-codes one would only ever prove the
+    /// agreement for that one file.
+    #[test]
+    fn test_cross_check_signer_fingerprint() {
+        use std::string::String;
+        let Ok(path) = std::env::var("INTEROS_CROSS_CHECK_APK") else {
+            std::println!("cross-check not run: INTEROS_CROSS_CHECK_APK names no artifact");
+            return;
+        };
+        let data = std::fs::read(&path).expect("the cross-check artifact must be readable");
+        let details = verify_apk_signing_block(&data)
+            .expect("the cross-check artifact must carry a verified signing block");
+        let mut hex = String::new();
+        for byte in details.primary_cert_fingerprint.iter() {
+            hex.push_str(&std::format!("{:02x}", byte));
+        }
+        std::println!("INTEROS_CROSS_CHECK_SIGNER={}", hex);
+        if let Ok(expected) = std::env::var("INTEROS_CROSS_CHECK_APK_SIGNER") {
+            assert_eq!(
+                hex, expected,
+                "the userspace verifier and the kernel verifier must name the same certificate"
+            );
+        }
+    }
+
     #[test]
     fn test_certificate_spki_binding_forgery_fails_closed() {
         use crate::crypto::{public_key_from_private_p256, sign_ecdsa_p256, build_test_certificate_der};

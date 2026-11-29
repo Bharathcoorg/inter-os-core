@@ -185,6 +185,26 @@ pub enum CapabilityType {
     PackageInstall,
     /// Permission to create and present application-owned surfaces to the compositor.
     SurfaceCreate,
+    /// Permission to manage operating-system updates.
+    ///
+    /// WHY this exists: applying an update rewrites the image the device runs,
+    /// so it is authority over every program on the device, including the ones
+    /// that are currently running. `SystemControl` would have covered it, but
+    /// `SystemControl` is also the authority for power, crypto, telephony and
+    /// device policy, so a holder of it could already read the clock, seal
+    /// records and place calls. An update capability that could be borrowed
+    /// from that bundle would give every one of those programs the power to
+    /// replace the system, so the update authority is named on its own.
+    ///
+    /// WHY no guest API is exposed yet: the capability is defined and
+    /// representable so that the authority is explicit, but no syscall grants
+    /// or consumes it, and no application is minted it. Adding the API later
+    /// is then a matter of checking for this capability rather than inventing
+    /// one on the way in.
+    ///
+    /// Like `CryptoEntropyRead` and `TlsTrustRead`, this sits outside the
+    /// RAPP manifest ladder: a third-party manifest cannot ask for it.
+    OtaManagement,
 }
 
 /// Convenience alias matching system architecture specifications.
@@ -230,6 +250,7 @@ impl CapabilityType {
             CapabilityType::AiResourceDiscovery => 40,
             CapabilityType::PackageInstall => 41,
             CapabilityType::SurfaceCreate => 42,
+            CapabilityType::OtaManagement => 43,
         }
     }
 
@@ -272,6 +293,7 @@ impl CapabilityType {
             40 => Some(CapabilityType::AiResourceDiscovery),
             41 => Some(CapabilityType::PackageInstall),
             42 => Some(CapabilityType::SurfaceCreate),
+            43 => Some(CapabilityType::OtaManagement),
             _ => None,
         }
     }
@@ -316,6 +338,7 @@ impl CapabilityType {
             CapabilityType::AiResourceDiscovery => "ai.resource_discovery",
             CapabilityType::PackageInstall => "package.install",
             CapabilityType::SurfaceCreate => "surface.create",
+            CapabilityType::OtaManagement => "ota.management",
         }
     }
 
@@ -359,6 +382,7 @@ impl CapabilityType {
             "ai.resource_discovery" => Some(CapabilityType::AiResourceDiscovery),
             "package.install" => Some(CapabilityType::PackageInstall),
             "surface.create" => Some(CapabilityType::SurfaceCreate),
+            "ota.management" => Some(CapabilityType::OtaManagement),
             _ => None,
         }
     }

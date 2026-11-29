@@ -1290,6 +1290,155 @@ fn handle_rapp_command(s: &str) -> bool {
         return true;
     }
 
+    // DEBUG-ONLY: adopts the publisher of a staged APK artifact into the device
+    // trust store.
+    //
+    // WHY this verb exists: the kernel binds a package registration to the
+    // signer of the artifact and refuses a publisher the owner of the device
+    // never installed, so installing an APK from a new publisher requires an
+    // owner decision. The console is the channel the owner holds, exactly as
+    // it is for `RAPP_TRUST`.
+    //
+    // WHY the identity comes from the artifact and not from the console line:
+    // the owner names the publisher, and the device reads which certificate
+    // the staged bytes claim. A console line that named a key could trust a
+    // publisher the artifact does not carry, which is the same forgery the
+    // registration path refuses.
+    //
+    // WHY it is compiled out of production: the console carries no CapHandle
+    // and no caller identity, so a production image keeps the roots it was
+    // provisioned with and cannot mint new ones over COM1.
+    #[cfg(feature = "debug-control-plane")]
+    if verb.eq_ignore_ascii_case("APK_TRUST") {
+        let Some(handle) = parts.next().and_then(|v| v.parse::<u32>().ok()) else {
+            serial_println!("[APK_HOST] REJECT trust handle missing");
+            return true;
+        };
+        let Some(publisher) = parts.next() else {
+            serial_println!("[APK_HOST] REJECT trust publisher missing");
+            return true;
+        };
+        if publisher.is_empty() || publisher.len() > 32 {
+            serial_println!("[APK_HOST] REJECT trust publisher dimensions");
+            return true;
+        }
+        if crate::package::revocation::is_system_publisher_identity(publisher) {
+            serial_println!("[APK_HOST] REJECT system publisher cannot be provisioned via serial");
+            return true;
+        }
+        let signer = {
+            let store = crate::package::store::CANDIDATE_ARTIFACT_STORE.lock();
+            let Some(candidate) = store.get_candidate(handle) else {
+                serial_println!("[APK_HOST] REJECT trust handle not found");
+                return true;
+            };
+            match crate::compat::android::signing::apk_signer_identity(&candidate.bytes) {
+                Ok(signer) => signer,
+                Err(_) => {
+                    serial_println!("[APK_HOST] REJECT staged artifact carries no signing block");
+                    return true;
+                }
+            }
+        };
+        let mut reg = crate::package::REVOCATION_REGISTRY.lock();
+        let res = reg.trust_key(signer, publisher).or_else(|_| {
+            reg.grant_trust_root(signer, publisher)
+        });
+        match res {
+            Ok(()) => {
+                let mut hex = [0u8; 64];
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                for (i, byte) in signer.iter().enumerate() {
+                    hex[i * 2] = HEX[(byte >> 4) as usize];
+                    hex[i * 2 + 1] = HEX[(byte & 0x0f) as usize];
+                }
+                serial_println!(
+                    "[APK_HOST] TRUSTED publisher={} signer={}",
+                    publisher,
+                    core::str::from_utf8(&hex).unwrap_or("invalid")
+                );
+            }
+            Err(err) => serial_println!("[APK_HOST] TRUST_FAILED {}", err),
+        }
+        return true;
+    }
+
+    // DEBUG-ONLY: places a publisher key on the device's revocation list.
+    //
+    // WHY this verb exists: the owner of a device must be able to withdraw a
+    // publisher it installed, and the revocation has to take effect on the
+    // next launch of that publisher's packages. The console is the channel
+    // the owner holds, exactly as it is for `RAPP_TRUST`.
+    //
+    // WHY the key arrives as hex: the owner learns a publisher identity from
+    // the reply to `APK_TRUST`, which prints the identity the artifact
+    // carried, so the value is known rather than typed from memory.
+    //
+    // WHY it is compiled out of production: the console carries no CapHandle
+    // and no caller identity, so a production image keeps the trust state it
+    // was provisioned with.
+    #[cfg(feature = "debug-control-plane")]
+    if verb.eq_ignore_ascii_case("PUBLISHER_REVOKE") {
+        let Some(key_hex) = parts.next() else {
+            serial_println!("[PUBLISHER] REJECT revoke key missing");
+            return true;
+        };
+        if key_hex.len() != 64 {
+            serial_println!("[PUBLISHER] REJECT revoke key dimensions");
+            return true;
+        }
+        let raw = key_hex.as_bytes();
+        let mut key = [0u8; 32];
+        let mut valid_hex = true;
+        for i in 0..32 {
+            let hi = hex_nibble(raw[i * 2]);
+            let lo = hex_nibble(raw[i * 2 + 1]);
+            match (hi, lo) {
+                (Some(h), Some(l)) => key[i] = (h << 4) | l,
+                _ => {
+                    valid_hex = false;
+                    break;
+                }
+            }
+        }
+        if !valid_hex {
+            serial_println!("[PUBLISHER] REJECT revoke hex");
+            return true;
+        }
+        let mut reg = crate::package::REVOCATION_REGISTRY.lock();
+        // WHY a platform publisher is refused here: revoking a platform root
+        // from an unauthenticated console would let anyone who reaches the
+        // serial socket take the device's own administration away.
+        if reg
+            .trusted_publisher(&key)
+            .map(crate::package::revocation::is_system_publisher_identity)
+            .unwrap_or(false)
+        {
+            serial_println!("[PUBLISHER] REJECT platform publisher cannot be revoked via serial");
+            return true;
+        }
+        let res = reg
+            .revoke_key(
+                &key,
+                crate::package::revocation::RevocationReason::MaliciousBehavior,
+                0,
+                "console",
+            )
+            .or_else(|_| {
+                reg.place_key_on_crl(
+                    &key,
+                    crate::package::revocation::RevocationReason::MaliciousBehavior,
+                    0,
+                    "console",
+                )
+            });
+        match res {
+            Ok(()) => serial_println!("[PUBLISHER] REVOKED signer={}", key_hex),
+            Err(err) => serial_println!("[PUBLISHER] REVOKE_FAILED {}", err),
+        }
+        return true;
+    }
+
     false
 }
 

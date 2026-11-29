@@ -676,10 +676,22 @@ impl PackageRegistry {
         Ok(())
     }
 
+    /// Decides whether a package may be launched right now.
+    ///
+    /// WHY the publisher state is consulted here and not only at registration:
+    /// a registration record is written once and lives on, while the device's
+    /// trust store and revocation list can change after it. A publisher that
+    /// was revoked after the install must block the next launch, so the
+    /// question "may this package still run?" is answered against the current
+    /// trust state every time it is asked.
     pub fn launch_allowed(&self, package_id:&str, version:(u16,u16,u16))->bool {
         self.entries.iter()
             .find(|e| e.package_id == package_id)
-            .map(|e| matches!(e.state, PackageState::Active) && version == e.version)
+            .map(|e| {
+                matches!(e.state, PackageState::Active)
+                    && version == e.version
+                    && crate::package::publisher_may_launch(&e.signer_identity)
+            })
             .unwrap_or(false)
     }
 
@@ -837,6 +849,33 @@ impl PackageRegistry {
             state: PackageState::Staged,
             version,
             kind: PackageKind::NativeRapp,
+            app_uid: uid,
+            code_digest: crate::crypto::Sha256::digest(package_id.as_bytes()),
+            version_code: 1,
+            min_sdk: 0,
+            target_sdk: 0,
+            signer_identity,
+            principal_id: uid as u64,
+        });
+    }
+
+    /// Inserts an *active* record bound to a chosen publisher key.
+    ///
+    /// WHY this exists beside the staged helper: activation cannot complete on
+    /// a host test machine, because the registry journal is not bound there and
+    /// the durable commit is what fails. The invariant under test is the
+    /// launch gate, and that gate reads the signer of an active record, so the
+    /// record has to be active for the test to reach it.
+    #[cfg(test)]
+    pub fn insert_active_with_signer_for_test(&mut self, package_id: &str, version: (u16, u16, u16), signer_identity: [u8; 32]) {
+        self.entries.retain(|e| e.package_id != package_id);
+        let uid = 1000 + (self.entries.len() as u32);
+        self.entries.push(PackageEntry {
+            package_id: package_id.to_string(),
+            generation: 1,
+            state: PackageState::Active,
+            version,
+            kind: PackageKind::AndroidApk,
             app_uid: uid,
             code_digest: crate::crypto::Sha256::digest(package_id.as_bytes()),
             version_code: 1,

@@ -3,16 +3,25 @@
 
 //! Android APK Signature Scheme (v2, v3, v4) & Signing Block Parser
 //!
-//! Implements strict, fail-closed parsing and cryptographic verification of the
-//! Android APK Signing Block according to the Android Open Source Project (AOSP)
-//! specifications:
-//! - APK Signing Block format (v2/v3/v4 magic: "APK Sig Block 42")
+//! Implements strict, fail-closed parsing of the Android APK Signing Block
+//! according to the Android Open Source Project (AOSP) specifications:
+//! - APK Signing Block format (v2/v3 magic: "APK Sig Block 42")
 //! - ID-value pairs:
 //!     * 0x7109871a (APK Signature Scheme v2)
 //!     * 0xf05368c0 (APK Signature Scheme v3)
-//!     * 0x42726577 (APK Signature Scheme v4)
 //! - Multi-chunk 1 MiB Merkle-tree content digest verification (SHA-256)
 //! - Signer sequence, certificate extraction, and fingerprint computation
+//!
+//! WHAT THIS MODULE DOES NOT DO: it does not verify the certificate signature.
+//! The kernel has no asymmetric-signature verifier, so this module proves that
+//! the signing block declares a content digest that matches the artifact's
+//! bytes and reports which certificate the block claims. It is a digest-only
+//! verifier, not a signature verifier. The cryptographic signature check lives
+//! in the userspace verifier (`crates/interos-android-format/src/signing.rs`),
+//! which the coordinator runs before the kernel is asked to register anything.
+//! The two are deliberately distinct: this module answers "which signer does
+//! this artifact claim, and are its bytes the bytes the block describes?", and
+//! the userspace verifier answers "did that signer actually sign these bytes?".
 //!
 //! Enforces Zone 4 security invariants:
 //! - Zero ambient authority: unsigned or tampered packages strictly fail closed.
@@ -466,8 +475,12 @@ fn parse_signer_data(signer_bytes: &[u8]) -> Result<(u32, [u8; 32], [u8; 32]), A
     Ok((primary_algo, primary_digest, cert_fingerprint))
 }
 
-/// Verifies whether the APK binary contains a cryptographically verified
-/// APK Signature Scheme v2, v3, or v4 signing block matching the content digests.
+/// Verifies whether the APK binary contains an APK Signature Scheme v2 or v3
+/// signing block whose declared content digest matches the artifact's bytes.
+///
+/// This is a digest-only check: it does not verify the certificate signature.
+/// See the module documentation for the division of labour between this
+/// verifier and the userspace cryptographic verifier.
 pub fn verify_apk_signing_block(apk_bytes: &[u8]) -> Result<ApkSigningDetails, ApkError> {
     let bounds = find_apk_signing_block(apk_bytes)?;
     let pairs = parse_signing_block_pairs(apk_bytes, &bounds)?;
@@ -512,6 +525,29 @@ pub fn verify_apk_signing_block(apk_bytes: &[u8]) -> Result<ApkSigningDetails, A
         signing_block_offset: bounds.start_offset,
         signing_block_size: bounds.size,
     })
+}
+
+/// Derives the publisher identity an APK artifact claims for itself.
+///
+/// WHY this exists: registration must bind a package to the signer of the
+/// artifact that was actually verified, and the caller is not allowed to name
+/// that signer on the kernel's behalf. The identity is therefore read out of
+/// the artifact's own signing block -- the SHA-256 digest of the DER
+/// certificate the block carries -- so a caller that declares a different
+/// signer than the artifact contains is caught by comparison rather than
+/// believed.
+///
+/// WHAT IT IS NOT: this is not a signature verification. It reports which
+/// certificate the artifact claims; whether that certificate actually signed
+/// the artifact is answered by the userspace cryptographic verifier, and
+/// whether the device accepts that publisher is answered by the device's
+/// publisher trust store.
+pub fn apk_signer_identity(apk_bytes: &[u8]) -> Result<[u8; 32], ApkError> {
+    let details = verify_apk_signing_block(apk_bytes)?;
+    if details.primary_cert_fingerprint == [0u8; 32] {
+        return Err(ApkError::InvalidSignature);
+    }
+    Ok(details.primary_cert_fingerprint)
 }
 
 /// Constructs a valid deterministic APK Signing Block v2 for testing and signed APK fixtures.
@@ -668,6 +704,89 @@ mod tests {
         assert_eq!(APK_SIGNATURE_SCHEME_V2_BLOCK_ID, 0x7109871a);
         assert_eq!(APK_SIGNATURE_SCHEME_V3_BLOCK_ID, 0xf05368c0);
         assert_eq!(APK_SIGNATURE_SCHEME_V4_BLOCK_ID, 0x42726577);
+    }
+
+    /// The publisher identity the kernel binds a registration to is read out of
+    /// the artifact, and it is the digest of the certificate the artifact's own
+    /// signing block carries.
+    ///
+    /// WHY this is pinned against the certificate digest rather than against a
+    /// literal: the registration path compares the identity it derived from the
+    /// artifact with the identity the coordinator derived from the same
+    /// artifact, so the definition has to be the digest of the DER
+    /// certificate. A literal would only pin one fixture.
+    ///
+    /// Pinning assertions: the derived identity is the certificate digest, an
+    /// artifact with no signing block yields no identity, and a tampered
+    /// artifact yields no identity either.
+    #[test]
+    fn the_signer_identity_is_the_digest_of_the_cert_the_artifact_carries() {
+        let cert = b"INTEROS_ACR_DETERMINISTIC_TEST_SIGNER_CERTIFICATE_V2";
+        let signed_apk = create_signed_test_apk("org.whispersystems.signal", &["android.permission.INTERNET"]);
+
+        let expected = Sha256::digest(cert);
+        let mut expected_fp = [0u8; 32];
+        expected_fp.copy_from_slice(&expected);
+        assert_eq!(
+            apk_signer_identity(&signed_apk).expect("a signed artifact names a signer"),
+            expected_fp,
+            "the identity must be the digest of the certificate the signing block carries"
+        );
+
+        let unsigned_apk = crate::compat::android::apk::create_test_apk(
+            "org.whispersystems.signal",
+            &["android.permission.INTERNET"],
+        );
+        assert!(
+            apk_signer_identity(&unsigned_apk).is_err(),
+            "an artifact with no signing block must name no signer"
+        );
+
+        let mut tampered = signed_apk.clone();
+        tampered[10] ^= 0xFF;
+        assert!(
+            apk_signer_identity(&tampered).is_err(),
+            "a tampered artifact must name no signer"
+        );
+    }
+
+    /// The kernel's digest-only verifier and the userspace cryptographic
+    /// verifier must name the same certificate for the same artifact.
+    ///
+    /// WHY this compares two implementations instead of one: the registration
+    /// path compares the identity the kernel derived from the artifact with
+    /// the identity the coordinator derived from the same artifact, so the two
+    /// implementations have to agree about which certificate an artifact
+    /// carries. A kernel-only test cannot show that.
+    ///
+    /// WHY the artifact and the expected identity arrive through the
+    /// environment: the contract suite drives this case with a real artifact
+    /// and the identity the userspace verifier derived from it. When the
+    /// environment names no artifact, the case does not run and says so
+    /// instead of passing silently.
+    #[test]
+    fn the_kernel_verifier_names_the_same_certificate_as_the_userspace_verifier() {
+        let Ok(path) = std::env::var("INTEROS_CROSS_CHECK_APK") else {
+            std::println!("cross-check not run: INTEROS_CROSS_CHECK_APK names no artifact");
+            return;
+        };
+        let bytes = std::fs::read(&path).expect("the cross-check artifact must be readable");
+        let derived = apk_signer_identity(&bytes)
+            .expect("the cross-check artifact must carry a signing block");
+        let mut hex = [0u8; 64];
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        for (i, byte) in derived.iter().enumerate() {
+            hex[i * 2] = HEX[(byte >> 4) as usize];
+            hex[i * 2 + 1] = HEX[(byte & 0x0f) as usize];
+        }
+        let hex = std::str::from_utf8(&hex).expect("hex is ascii");
+        std::println!("INTEROS_CROSS_CHECK_SIGNER={}", hex);
+        if let Ok(expected) = std::env::var("INTEROS_CROSS_CHECK_APK_SIGNER") {
+            assert_eq!(
+                hex, expected,
+                "the kernel verifier and the userspace verifier must name the same certificate"
+            );
+        }
     }
 }
 

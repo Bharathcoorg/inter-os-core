@@ -1110,6 +1110,7 @@ TEST_TARGETS = (
     "inference",
     "fault_containment",
     "audio",
+    "acr",
     "smartphone",
     "all",
 )
@@ -1139,6 +1140,7 @@ PYTHON_TEST_TARGETS = {
     "inference": (("QEMU inference acceptance", "tests/test_qemu_inference_acceptance.py"),),
     "fault_containment": (("ring-3 fault containment", "tests/test_ring3_fault_containment.py"),),
     "audio": (("QEMU audio acceptance", "tests/test_qemu_audio.py"),),
+    "acr": (("Android compatibility runtime acceptance", "tests/verify_acr_x86.py"),),
     "smartphone": (("end-to-end smartphone acceptance", "tests/test_end_to_end_smartphone_acceptance.py"),),
     "security": (
         ("adversarial security", "tests/test_adversarial_security.py"),
@@ -1170,6 +1172,7 @@ PYTHON_TEST_TARGETS["all"] = (
     ("QEMU inference acceptance", "tests/test_qemu_inference_acceptance.py"),
     ("ring-3 fault containment", "tests/test_ring3_fault_containment.py"),
     ("QEMU audio acceptance", "tests/test_qemu_audio.py"),
+    ("Android compatibility runtime acceptance", "tests/verify_acr_x86.py"),
     ("end-to-end smartphone acceptance", "tests/test_end_to_end_smartphone_acceptance.py"),
 )
 

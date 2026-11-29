@@ -28,6 +28,73 @@ pub use revocation::{
     KeyRotationProof, RevocationReason, RevocationRecord, RevocationRegistry, REVOCATION_REGISTRY,
 };
 
+/// Decides whether a registered package's publisher may still be launched.
+///
+/// WHY the question is asked again at launch: an installation record outlives
+/// the moment it was written. The registry journal restores records across a
+/// reboot, and a publisher key can be revoked at any time after the package
+/// was verified. A launch therefore asks the device's publisher trust store
+/// and its revocation list again, and a publisher that is no longer trusted
+/// blocks the next launch rather than only the next install.
+///
+/// WHY the zero key is exempt: a zero-valued signer identity is how the
+/// registry records an entry that has no publisher key at all -- the
+/// first-party records the image seeds -- and not the identity of a publisher
+/// whose key happens to be zero. The trust store only ever holds real
+/// publisher keys, so a zero identity is not "an untrusted publisher", it is
+/// "not a publisher at all".
+pub fn publisher_may_launch(signer_identity: &[u8; 32]) -> bool {
+    if *signer_identity == [0u8; 32] {
+        return true;
+    }
+    REVOCATION_REGISTRY.lock().is_key_trusted(signer_identity)
+}
+
+/// The outcome of the kernel's publisher admission check for a registration.
+///
+/// WHY the check exists as one decision: a registration has to answer three
+/// questions about the same signer -- does the caller's declaration match the
+/// artifact, is the signer revoked, and does the device trust the signer --
+/// and the answers have to agree with each other. Keeping them in one place
+/// means the syscall cannot accidentally admit a signer that one of the
+/// questions refuses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublisherAdmission {
+    /// The declared signer is the artifact's signer, and the device trusts it.
+    Admitted,
+    /// The caller named a signer the artifact does not carry.
+    SignerMismatch,
+    /// The artifact's signer is on the device's revocation list.
+    RevokedPublisher,
+    /// The artifact's signer is a publisher the owner of the device never installed.
+    UntrustedPublisher,
+}
+
+/// Decides whether a package registration may proceed.
+///
+/// WHY the declared signer is compared with the artifact's signer: the caller
+/// is the party asking for the install, and a caller that may name its own
+/// signer could claim the identity of any publisher the device trusts. The
+/// artifact's own signing block is the only authority on which publisher
+/// signed it.
+///
+/// WHY an untrusted signer is refused rather than admitted: the OS ships no
+/// publisher root of its own, so a signer the owner of the device never
+/// installed is a signer the device knows nothing about.
+pub fn admit_publisher(declared_signer: &[u8; 32], artifact_signer: &[u8; 32]) -> PublisherAdmission {
+    if declared_signer != artifact_signer {
+        return PublisherAdmission::SignerMismatch;
+    }
+    let revocation = REVOCATION_REGISTRY.lock();
+    if revocation.is_key_revoked(artifact_signer) {
+        return PublisherAdmission::RevokedPublisher;
+    }
+    if !revocation.is_key_trusted(artifact_signer) {
+        return PublisherAdmission::UntrustedPublisher;
+    }
+    PublisherAdmission::Admitted
+}
+
 
 /// First-party package registry metadata used by the userspace package service.
 #[derive(Debug, Clone, Copy)]
@@ -248,6 +315,121 @@ mod tests {
         RAPP_SIGNATURE_SIZE, RAPP_V3_HEADER_SIZE,
     };
     use ed25519_dalek::Signer;
+
+    /// A registration is admitted only for the signer the artifact carries and
+    /// only while the device still trusts that signer.
+    ///
+    /// WHY each refusal is pinned separately: the three refusals describe
+    /// three different faults -- a caller that named a publisher the artifact
+    /// does not carry, a publisher the device has revoked, and a publisher the
+    /// owner of the device never installed -- and a caller that is told the
+    /// wrong fault is told the wrong thing about what to fix.
+    ///
+    /// Pinning assertions: a mismatch is refused even when the declared
+    /// publisher is trusted, an untrusted publisher is refused even when the
+    /// declaration matches, a revoked publisher is refused by name, and the
+    /// matching, trusted, unrevoked case is admitted.
+    #[test]
+    fn a_registration_is_admitted_only_for_the_artifact_signer_the_device_trusts() {
+        let artifact_signer = [0x61u8; 32];
+        let other_signer = [0x62u8; 32];
+
+        REVOCATION_REGISTRY
+            .lock()
+            .grant_trust_root(artifact_signer, "com.example.trusted")
+            .expect("the trust store has room");
+
+        assert_eq!(
+            admit_publisher(&artifact_signer, &artifact_signer),
+            PublisherAdmission::Admitted,
+            "the artifact's own trusted publisher must be admitted"
+        );
+        assert_eq!(
+            admit_publisher(&other_signer, &artifact_signer),
+            PublisherAdmission::SignerMismatch,
+            "a declaration that names another publisher must be refused even when that publisher is trusted"
+        );
+
+        REVOCATION_REGISTRY
+            .lock()
+            .place_key_on_crl(&artifact_signer, RevocationReason::KeyCompromised, 30, "package-test")
+            .expect("the CRL has room");
+        assert_eq!(
+            admit_publisher(&artifact_signer, &artifact_signer),
+            PublisherAdmission::RevokedPublisher,
+            "a revoked publisher must be refused by name"
+        );
+        REVOCATION_REGISTRY.lock().revoked_keys.remove(&artifact_signer);
+
+        let unknown = [0x63u8; 32];
+        assert_eq!(
+            admit_publisher(&unknown, &unknown),
+            PublisherAdmission::UntrustedPublisher,
+            "a publisher the owner never installed must be refused as untrusted"
+        );
+
+        REVOCATION_REGISTRY.lock().trusted_keys.remove(&artifact_signer);
+    }
+
+    /// A revocation that arrives after the installation blocks the next launch.
+    ///
+    /// WHY this is the property the acceptance contract asks for: the registry
+    /// record outlives the moment it was written, so a publisher that is
+    /// revoked afterwards must not be launchable on the strength of the
+    /// verification that happened before the revocation.
+    ///
+    /// Pinning assertions: the package is launchable while its publisher is
+    /// trusted, and it stops being launchable the moment the publisher is
+    /// revoked -- with no reinstall in between.
+    #[test]
+    fn a_revocation_after_installation_blocks_the_next_launch() {
+        let signer = [0x64u8; 32];
+        let package_id = "org.interos.launch_after_revocation_test";
+
+        REVOCATION_REGISTRY
+            .lock()
+            .grant_trust_root(signer, "com.example.launchable")
+            .expect("the trust store has room");
+
+        let mut registry = PackageRegistry::new();
+        registry.insert_active_with_signer_for_test(package_id, (1, 0, 0), signer);
+        assert!(
+            registry.launch_allowed(package_id, (1, 0, 0)),
+            "a package whose publisher is trusted must be launchable"
+        );
+
+        REVOCATION_REGISTRY
+            .lock()
+            .place_key_on_crl(&signer, RevocationReason::MaliciousBehavior, 31, "package-test")
+            .expect("the CRL has room");
+        assert!(
+            !registry.launch_allowed(package_id, (1, 0, 0)),
+            "a publisher revoked after the installation must block the next launch"
+        );
+        assert!(
+            !publisher_may_launch(&signer),
+            "the launch gate must report the revoked publisher as unlaunchable"
+        );
+
+        REVOCATION_REGISTRY.lock().revoked_keys.remove(&signer);
+        REVOCATION_REGISTRY.lock().trusted_keys.remove(&signer);
+    }
+
+    /// The first-party records the image seeds carry no publisher, and they
+    /// must not be mistaken for an untrusted publisher.
+    ///
+    /// WHY this exemption exists: a zero-valued signer identity is how the
+    /// registry records an entry that has no publisher key at all. The trust
+    /// store only holds real publisher keys, so asking it about a zero
+    /// identity would answer "untrusted" about a package that was never
+    /// signed by anybody.
+    #[test]
+    fn a_first_party_record_is_not_treated_as_an_untrusted_publisher() {
+        assert!(
+            publisher_may_launch(&[0u8; 32]),
+            "a record with no publisher key must not be refused as an untrusted publisher"
+        );
+    }
 
     #[test]
     fn seed_intent_registry_populates_first_party_intents() {

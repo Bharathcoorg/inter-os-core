@@ -6720,6 +6720,18 @@ pub fn sys_task_identity_query(
 ///
 /// Binds the verified code digest and allocates a persistent stable Android UID in range 10000..19999.
 /// Enforces PackageInstall capability authority and strictly rejects FileSystemWrite ambient authority.
+///
+/// WHY the signer identity is derived from the artifact and not taken from the
+/// caller: the caller is the party that asked for the install, and a caller
+/// that may name its own signer can claim the identity of any publisher the
+/// device trusts. The kernel therefore reads the claimed signer out of the
+/// staged artifact's own signing block and refuses the registration unless the
+/// caller's declaration matches it byte for byte.
+///
+/// WHY the publisher must already be in the device's trust store: the OS
+/// ships no publisher root of its own, so a signer the owner of the device
+/// never installed is a signer the device knows nothing about, and an unknown
+/// publisher is not a trusted publisher.
 pub fn sys_package_register_apk(
     package_id: &str,
     version: (u16, u16, u16),
@@ -6743,56 +6755,84 @@ pub fn sys_package_register_apk(
     }
     drop(sched);
 
-    if candidate_handle > 0 {
-        let mut cand_store = crate::package::store::CANDIDATE_ARTIFACT_STORE.lock();
-        let candidate = cand_store
-            .take_candidate(candidate_handle, caller_id.0)
-            .ok_or(SyscallResult::FileNotFound)?;
-        drop(cand_store);
-
-        let computed_digest = crate::crypto::Sha256::digest(&candidate.bytes);
-        if computed_digest != code_digest {
-            return Err(SyscallResult::InvalidArguments);
-        }
-
-        crate::package::PACKAGE_REGISTRY.lock().seed();
-        let reg_result = crate::package::PACKAGE_REGISTRY
-            .lock()
-            .register_verified_apk(
-                package_id,
-                version,
-                version_code,
-                min_sdk,
-                target_sdk,
-                code_digest,
-                signer_identity,
-            );
-        let app_uid = match reg_result {
-            Ok(uid) => uid,
-            Err(_) => return Err(SyscallResult::DeviceError),
-        };
-
-        let mut store = crate::package::PACKAGE_BLOB_STORE.lock();
-        if store.put_verified(package_id, version, code_digest, &candidate.bytes).is_err() {
-            let _ = crate::package::PACKAGE_REGISTRY.lock().rollback_install(package_id, None);
-            return Err(SyscallResult::DeviceError);
-        }
-        Ok(app_uid)
-    } else {
-        crate::package::PACKAGE_REGISTRY.lock().seed();
-        crate::package::PACKAGE_REGISTRY
-            .lock()
-            .register_verified_apk(
-                package_id,
-                version,
-                version_code,
-                min_sdk,
-                target_sdk,
-                code_digest,
-                signer_identity,
-            )
-            .map_err(|_| SyscallResult::DeviceError)
+    if candidate_handle == 0 {
+        // WHY an artifact is required: without the artifact there is nothing to
+        // bind the registration to, so the only signer identity available is the
+        // caller's own claim, and a caller's claim is never authoritative.
+        crate::serial_println!("[PACKAGE] registration rejected: no verified artifact for '{}'", package_id);
+        return Err(SyscallResult::IntegrityViolation);
     }
+
+    let mut cand_store = crate::package::store::CANDIDATE_ARTIFACT_STORE.lock();
+    let candidate = cand_store
+        .take_candidate(candidate_handle, caller_id.0)
+        .ok_or(SyscallResult::FileNotFound)?;
+    drop(cand_store);
+
+    let computed_digest = crate::crypto::Sha256::digest(&candidate.bytes);
+    if computed_digest != code_digest {
+        return Err(SyscallResult::InvalidArguments);
+    }
+
+    // The signer identity is read out of the artifact, not believed from the
+    // caller. The kernel's own verifier is digest-only (it proves the artifact
+    // carries the signing block whose content digest matches these bytes and
+    // reports the certificate the block claims); the coordinator has already
+    // proven cryptographically that the claimed certificate signed these bytes
+    // with the userspace verifier. Comparing the two identities is what makes
+    // the registration record refer to the artifact that was verified.
+    let artifact_signer = crate::compat::android::signing::apk_signer_identity(&candidate.bytes)
+        .map_err(|_| {
+            crate::serial_println!("[PACKAGE] registration rejected: artifact carries no verifiable signing block for '{}'", package_id);
+            SyscallResult::IntegrityViolation
+        })?;
+    if artifact_signer != signer_identity {
+        crate::serial_println!("[PACKAGE] registration rejected: declared signer does not match the artifact for '{}'", package_id);
+        return Err(SyscallResult::IntegrityViolation);
+    }
+
+    // The publisher trust store is the device's authority on which signers it
+    // accepts. A revoked publisher is refused by name, and a publisher the
+    // owner never installed is refused as untrusted rather than admitted.
+    match crate::package::admit_publisher(&signer_identity, &artifact_signer) {
+        crate::package::PublisherAdmission::Admitted => {}
+        crate::package::PublisherAdmission::SignerMismatch => {
+            crate::serial_println!("[PACKAGE] registration rejected: declared signer does not match the artifact for '{}'", package_id);
+            return Err(SyscallResult::IntegrityViolation);
+        }
+        crate::package::PublisherAdmission::RevokedPublisher => {
+            crate::serial_println!("[PACKAGE] registration rejected: revoked publisher for '{}'", package_id);
+            return Err(SyscallResult::PermissionDenied);
+        }
+        crate::package::PublisherAdmission::UntrustedPublisher => {
+            crate::serial_println!("[PACKAGE] registration rejected: untrusted publisher for '{}'", package_id);
+            return Err(SyscallResult::PermissionDenied);
+        }
+    }
+
+    crate::package::PACKAGE_REGISTRY.lock().seed();
+    let reg_result = crate::package::PACKAGE_REGISTRY
+        .lock()
+        .register_verified_apk(
+            package_id,
+            version,
+            version_code,
+            min_sdk,
+            target_sdk,
+            code_digest,
+            artifact_signer,
+        );
+    let app_uid = match reg_result {
+        Ok(uid) => uid,
+        Err(_) => return Err(SyscallResult::DeviceError),
+    };
+
+    let mut store = crate::package::PACKAGE_BLOB_STORE.lock();
+    if store.put_verified(package_id, version, code_digest, &candidate.bytes).is_err() {
+        let _ = crate::package::PACKAGE_REGISTRY.lock().rollback_install(package_id, None);
+        return Err(SyscallResult::DeviceError);
+    }
+    Ok(app_uid)
 }
 
 /// Advances or interacts with the Gravity Glass fluid inertial physics scroller.
@@ -8960,6 +9000,20 @@ pub fn dev_launch_app(app_id: &str) -> Result<crate::task::TaskId, SyscallResult
     // so the new application's transparent regions show the old one's
     // frame and two applications' text lands on top of each other.
     hide_background_surfaces();
+    // A registered Android package is launched through the registry's launch
+    // path, so a launcher tap and this bridge ask the same question of the
+    // registry and the same question of the publisher trust store.
+    let registered_android = {
+        crate::package::PACKAGE_REGISTRY.lock().seed();
+        crate::package::PACKAGE_REGISTRY
+            .lock()
+            .entries()
+            .iter()
+            .any(|e| e.package_id == app_id && e.kind == crate::package::PackageKind::AndroidApk)
+    };
+    if registered_android {
+        return launch_registered_package(app_id, crate::task::TaskId(0));
+    }
     // External verified `.rapp` blobs take precedence when present.
     if let Some(blob) = crate::package::PACKAGE_BLOB_STORE.lock().get(app_id).cloned() {
         let verified = crate::package::parse_rapp(&blob.bytes)
@@ -9153,6 +9207,14 @@ fn launch_registered_package(app_id: &str, parent_id: TaskId) -> Result<crate::t
         Some(r) if matches!(r.state, crate::package::PackageState::Active) => r,
         _ => return Err(SyscallResult::FileNotFound),
     };
+
+    // The publisher state is re-read at launch. A package whose publisher was
+    // revoked after the installation is refused here, so the revocation takes
+    // effect on the next launch rather than only on the next install.
+    if !crate::package::publisher_may_launch(&registered.signer_identity) {
+        serial_println!("[PACKAGE] launch refused: publisher of '{}' is no longer trusted", app_id);
+        return Err(SyscallResult::PermissionDenied);
+    }
 
     // Launch is single-instance per device, not per caller: the same package
     // reached from the shell, an intent, or a second caller is one running app.
