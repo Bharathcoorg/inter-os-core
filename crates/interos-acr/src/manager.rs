@@ -10,8 +10,9 @@
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
-use interos_android_format::apk::{is_valid_package_name, AcrAuditStatus, ApkPackage};
+use interos_android_format::apk::{is_valid_package_name, AcrAuditStatus, ApkPackage, ZipArchive};
 use interos_android_format::dex::DexPackage;
+use interos_android_format::manifest::AndroidManifest;
 use crate::runtime::{DalvikVmError, DalvikVmState};
 use crate::looper::{Choreographer, Looper, TaskRecord};
 use crate::framework::ActivityLifecycleState;
@@ -33,6 +34,18 @@ pub enum AcrError {
     InvalidPackageName,
     /// The application's own click handler did not run to completion.
     CallbackExecutionFailed,
+    /// The APK's manifest could not be read as an Android manifest.
+    ManifestParseFailed,
+    /// The manifest's package name disagrees with the identity the audit
+    /// approved, so the two cannot both be true.
+    ManifestPackageMismatch,
+    /// The manifest declares no activity the launcher can start.
+    LauncherActivityNotFound,
+    /// The manifest names an activity the application's own bytecode does not
+    /// define.
+    ActivityClassNotFound,
+    /// The application's activity defines no `onCreate` to run.
+    LifecycleMethodMissing,
 }
 
 /// The private directory an application keeps its own files in.
@@ -54,35 +67,131 @@ fn private_data_dir(package_name: &str) -> String {
     alloc::format!("/data/data/{}", package_name)
 }
 
+pub fn parse_android_manifest(apk_bytes: &[u8]) -> Result<AndroidManifest, AcrError> {
+    let archive = ZipArchive::parse(apk_bytes).map_err(|_| AcrError::ManifestParseFailed)?;
+    let manifest_bytes = archive
+        .extract_file("AndroidManifest.xml")
+        .map_err(|_| AcrError::ManifestParseFailed)?;
+    AndroidManifest::parse_axml(&manifest_bytes).map_err(|_| AcrError::ManifestParseFailed)
+}
+
+/// Resolves the activity an application is started through.
+///
+/// WHY this reads the manifest: an Android application states which activity
+/// the launcher starts through a `MAIN`/`LAUNCHER` intent filter. A platform
+/// that picks the entry class by convention launches an activity the
+/// application never declared, and refuses applications whose entry class
+/// does not follow the convention.
+///
+/// WHY the manifest identity is checked: the manifest is read from the APK
+/// bytes, and those bytes must be the ones the audit approved. A manifest
+/// naming another package is refused rather than launched under an identity it
+/// does not own.
+pub fn resolve_entry_activity(
+    apk_bytes: &[u8],
+    dex: &DexPackage,
+    expected_package: &str,
+) -> Result<String, AcrError> {
+    let manifest = parse_android_manifest(apk_bytes)?;
+    if manifest.package_name != expected_package {
+        return Err(AcrError::ManifestPackageMismatch);
+    }
+    let launcher = manifest
+        .launcher_activity()
+        .ok_or(AcrError::LauncherActivityNotFound)?;
+    let class_exists = dex.types.iter().any(|class| class == &launcher.class_name)
+        || dex
+            .methods
+            .iter()
+            .any(|method| method.class_name == launcher.class_name);
+    if !class_exists {
+        return Err(AcrError::ActivityClassNotFound);
+    }
+    Ok(launcher.class_name)
+}
+
+/// Resolves the entry activity of an application artifact.
+///
+/// WHY an artifact without a manifest is a separate case: a bare DEX carries
+/// no manifest at all, so there is no declaration to read and the entry class
+/// is resolved from the bytecode's own class list. An APK always carries a
+/// manifest, so an APK whose manifest cannot be read is refused rather than
+/// resolved by guesswork.
+pub fn resolve_entry_activity_for_artifact(
+    artifact: &[u8],
+    dex: &DexPackage,
+    expected_package: &str,
+) -> Result<String, AcrError> {
+    if artifact.starts_with(b"PK\x03\x04") {
+        return resolve_entry_activity(artifact, dex, expected_package);
+    }
+    resolve_entry_activity_from_dex(dex, expected_package)
+}
+
+/// Resolves the entry activity from the bytecode's own class list.
+///
+/// WHY these names: they are the class names an Android application uses for
+/// its entry activity when it ships no manifest to declare one, and each one
+/// is only accepted when the application's own bytecode defines it.
+pub fn resolve_entry_activity_from_dex(
+    dex: &DexPackage,
+    package_name: &str,
+) -> Result<String, AcrError> {
+    let class_path = package_name.replace('.', "/");
+    let candidates = [
+        alloc::format!("L{}/activities/MainActivity;", class_path),
+        alloc::format!("L{}/MainActivity;", class_path),
+        alloc::format!("L{}/activities/SplashActivity;", class_path),
+        alloc::format!("L{}/SplashActivity;", class_path),
+    ];
+    for candidate in candidates.iter() {
+        let defined = dex.types.iter().any(|class| class == candidate)
+            || dex
+                .methods
+                .iter()
+                .any(|method| &method.class_name == candidate);
+        if defined {
+            return Ok(candidate.clone());
+        }
+    }
+    Err(AcrError::ActivityClassNotFound)
+}
+
 /// Runs the application's own activity lifecycle steps.
 ///
-/// WHY each step is run separately: Android calls `onCreate`, then
-/// `onStart`, then `onResume`, and an application builds its state in those
-/// calls. The manager used to run only `onCreate` and then declare the
-/// activity resumed, so the code between those points never ran. A step the
-/// APK does not define is not a failure: the framework's default runs in its
-/// place, and the lifecycle still advances.
-fn run_activity_lifecycle(
+/// WHY `onCreate` is required: the application's entry point is where it
+/// builds its state, and an activity that defines no `onCreate` has no state
+/// to show. Reporting such an activity as created would be a claim the
+/// application's own bytecode does not support.
+///
+/// WHY `onStart` and `onResume` are not required: Android runs the framework's
+/// default implementation in place of a step the application does not define,
+/// and the lifecycle still advances. A step that exists but cannot run to
+/// completion is a failure, and it is reported as one.
+pub fn run_activity_lifecycle(
     vm: &mut DalvikVmState,
     dex: &DexPackage,
     activity_class: &str,
 ) -> Result<ActivityLifecycleState, AcrError> {
-    let mut state = ActivityLifecycleState::Uninitialized;
-    for (method, next) in [
-        ("onCreate", ActivityLifecycleState::Created),
-        ("onStart", ActivityLifecycleState::Started),
-        ("onResume", ActivityLifecycleState::Resumed),
-    ] {
-        match vm.invoke_method(dex, activity_class, method) {
-            Ok(_) => {}
-            // The APK does not define this step. The framework's default
-            // runs in its place and the lifecycle still advances.
-            Err(DalvikVmError::MethodNotFound) => {}
-            Err(_) => return Err(AcrError::MethodExecutionFailed),
-        }
-        state = next;
+    match vm.invoke_method(dex, activity_class, "onCreate") {
+        Ok(_) => {}
+        Err(DalvikVmError::MethodNotFound) => return Err(AcrError::LifecycleMethodMissing),
+        Err(_) => return Err(AcrError::MethodExecutionFailed),
     }
-    Ok(state)
+
+    match vm.invoke_method(dex, activity_class, "onStart") {
+        Ok(_) => {}
+        Err(DalvikVmError::MethodNotFound) => {}
+        Err(_) => return Err(AcrError::MethodExecutionFailed),
+    }
+
+    match vm.invoke_method(dex, activity_class, "onResume") {
+        Ok(_) => {}
+        Err(DalvikVmError::MethodNotFound) => {}
+        Err(_) => return Err(AcrError::MethodExecutionFailed),
+    }
+
+    Ok(ActivityLifecycleState::Resumed)
 }
 
 /// An isolated Android application instance managed by the Ring-3 ACR manager.
@@ -277,9 +386,15 @@ impl AcrManager {
         let task_id = assigned_task_id.unwrap_or(pid as u64);
 
         // The activity lifecycle is the application's own code, run at the
-        // points Android runs it: onCreate, then onStart, then onResume.
+        // points Android runs it: onCreate, then onStart, then onResume. The
+        // entry activity is the one the application's manifest declares for
+        // the launcher.
         let mut vm = DalvikVmState::new();
-        let main_activity_class = alloc::format!("L{}/MainActivity;", profile.package_name.replace('.', "/"));
+        let main_activity_class = resolve_entry_activity(
+            apk_bytes,
+            &parsed_dex,
+            &profile.package_name,
+        )?;
         let activity_state = run_activity_lifecycle(&mut vm, &parsed_dex, &main_activity_class)?;
 
         let mut instance = AcrAppInstance::new(
@@ -646,6 +761,81 @@ mod tests {
         assert!(manager.activate_app(other));
         assert_eq!(manager.active_pid, Some(other));
         assert!(!manager.activate_app(9999));
+    }
+
+    /// The entry activity comes from the application's own manifest.
+    ///
+    /// WHY this matters: the platform used to pick the entry class by
+    /// convention, so an application that declares a different launcher
+    /// activity was never launched through it. The manifest is the only place
+    /// an Android application says which activity the launcher starts.
+    #[test]
+    fn the_entry_activity_comes_from_the_applications_manifest() {
+        let package = "org.example.manifestlauncher";
+        let main_class = alloc::format!("L{}/activities/HomeActivity;", package.replace('.', "/"));
+        let dex = interos_android_format::dex::create_lifecycle_test_dex(&main_class, None);
+        let apk = interos_android_format::apk::create_signed_test_apk_with_dex_and_launcher(
+            package,
+            &[],
+            &dex,
+            Some(".activities.HomeActivity"),
+        );
+        let mut manager = AcrManager::new();
+        let pid = manager
+            .install_and_launch(&apk, 1, 1024 * 1024)
+            .expect("an application that declares its launcher activity launches");
+        assert_eq!(
+            manager.apps.get(&pid).expect("app").activity_state,
+            ActivityLifecycleState::Resumed
+        );
+    }
+
+    /// An application that declares no launcher activity is not launched.
+    ///
+    /// WHY this matters: there is no activity the launcher could start, so
+    /// running one would mean running a class the application never offered.
+    #[test]
+    fn an_application_without_a_launcher_activity_is_refused() {
+        let package = "org.example.nolauncher";
+        let main_class = alloc::format!("L{}/MainActivity;", package.replace('.', "/"));
+        let dex = interos_android_format::dex::create_lifecycle_test_dex(&main_class, None);
+        let apk = interos_android_format::apk::create_signed_test_apk_with_dex_and_launcher(
+            package,
+            &[],
+            &dex,
+            None,
+        );
+        let mut manager = AcrManager::new();
+        assert_eq!(
+            manager.install_and_launch(&apk, 1, 1024 * 1024),
+            Err(AcrError::LauncherActivityNotFound)
+        );
+        assert!(manager.apps.is_empty());
+    }
+
+    /// A launcher activity the application's bytecode does not define is
+    /// refused.
+    ///
+    /// WHY this matters: the manifest names an activity that cannot run, and
+    /// reporting the application as running would claim a launch that never
+    /// happened.
+    #[test]
+    fn a_launcher_activity_the_bytecode_does_not_define_is_refused() {
+        let package = "org.example.missingactivity";
+        let main_class = alloc::format!("L{}/MainActivity;", package.replace('.', "/"));
+        let dex = interos_android_format::dex::create_lifecycle_test_dex(&main_class, None);
+        let apk = interos_android_format::apk::create_signed_test_apk_with_dex_and_launcher(
+            package,
+            &[],
+            &dex,
+            Some(".activities.NotInTheDex"),
+        );
+        let mut manager = AcrManager::new();
+        assert_eq!(
+            manager.install_and_launch(&apk, 1, 1024 * 1024),
+            Err(AcrError::ActivityClassNotFound)
+        );
+        assert!(manager.apps.is_empty());
     }
 
     /// A service answers only an application that asked for it.

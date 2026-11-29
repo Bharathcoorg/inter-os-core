@@ -10,6 +10,7 @@
 //! Non-Negotiable Principle #4: We innovate with Rust OS capabilities rather than copying
 //! legacy ambient-authority Android or Linux architectures.
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use super::manifest::AndroidManifest;
@@ -811,6 +812,219 @@ pub struct AcrContainerProfile {
     pub granted_permissions: Vec<String>,
 }
 
+/// Attribute value a fixture manifest element can carry.
+enum FixtureAttrValue<'a> {
+    Str(&'a str),
+    Int(u32),
+    Bool(bool),
+}
+
+/// Writes a binary Android XML (AXML) document with balanced elements.
+///
+/// WHY this exists: a manifest that only carries start elements cannot be read
+/// as a tree, so an application that declares its launcher activity could not
+/// be resolved from its own manifest. The writer emits the same chunk layout
+/// the AOSP format defines -- a string pool, then start and end element
+/// chunks -- so a fixture manifest is read by the production parser exactly as
+/// a real one is.
+struct FixtureAxmlWriter {
+    strings: Vec<String>,
+    string_index: BTreeMap<String, u32>,
+    chunks: Vec<u8>,
+    line: u32,
+}
+
+impl FixtureAxmlWriter {
+    fn new() -> Self {
+        Self {
+            strings: Vec::new(),
+            string_index: BTreeMap::new(),
+            chunks: Vec::new(),
+            line: 1,
+        }
+    }
+
+    fn intern(&mut self, text: &str) -> u32 {
+        if let Some(index) = self.string_index.get(text) {
+            return *index;
+        }
+        let index = self.strings.len() as u32;
+        self.strings.push(String::from(text));
+        self.string_index.insert(String::from(text), index);
+        index
+    }
+
+    fn start(&mut self, tag: &str, attributes: &[(&str, FixtureAttrValue<'_>)]) {
+        self.line += 1;
+        let line = self.line;
+        let name_index = self.intern(tag);
+        let mut encoded: Vec<(u32, u32, u8, u32)> = Vec::new();
+        for (attribute_name, value) in attributes {
+            let attribute_index = self.intern(attribute_name);
+            match value {
+                FixtureAttrValue::Str(text) => {
+                    let raw_index = self.intern(text);
+                    encoded.push((attribute_index, raw_index, 0x03, raw_index));
+                }
+                FixtureAttrValue::Int(number) => {
+                    encoded.push((attribute_index, 0xFFFF_FFFF, 0x10, *number));
+                }
+                FixtureAttrValue::Bool(flag) => {
+                    encoded.push((
+                        attribute_index,
+                        0xFFFF_FFFF,
+                        0x12,
+                        if *flag { 1 } else { 0 },
+                    ));
+                }
+            }
+        }
+
+        self.chunks
+            .extend_from_slice(&RES_XML_START_ELEMENT_TYPE.to_le_bytes());
+        self.chunks.extend_from_slice(&16u16.to_le_bytes());
+        self.chunks
+            .extend_from_slice(&(36 + 20 * encoded.len() as u32).to_le_bytes());
+        self.chunks.extend_from_slice(&line.to_le_bytes());
+        self.chunks.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        self.chunks.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        self.chunks.extend_from_slice(&name_index.to_le_bytes());
+        self.chunks.extend_from_slice(&20u16.to_le_bytes());
+        self.chunks.extend_from_slice(&20u16.to_le_bytes());
+        self.chunks.extend_from_slice(&(encoded.len() as u16).to_le_bytes());
+        self.chunks.extend_from_slice(&0u16.to_le_bytes());
+        self.chunks.extend_from_slice(&0u16.to_le_bytes());
+        self.chunks.extend_from_slice(&0u16.to_le_bytes());
+        for (attribute_index, raw_index, data_type, data) in encoded {
+            self.chunks.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            self.chunks.extend_from_slice(&attribute_index.to_le_bytes());
+            self.chunks.extend_from_slice(&raw_index.to_le_bytes());
+            self.chunks.extend_from_slice(&8u16.to_le_bytes());
+            self.chunks.extend_from_slice(&0u8.to_le_bytes());
+            self.chunks.push(data_type);
+            self.chunks.extend_from_slice(&data.to_le_bytes());
+        }
+    }
+
+    fn end(&mut self, tag: &str) {
+        self.line += 1;
+        let line = self.line;
+        let name_index = self.intern(tag);
+        self.chunks
+            .extend_from_slice(&RES_XML_END_ELEMENT_TYPE.to_le_bytes());
+        self.chunks.extend_from_slice(&16u16.to_le_bytes());
+        self.chunks.extend_from_slice(&24u32.to_le_bytes());
+        self.chunks.extend_from_slice(&line.to_le_bytes());
+        self.chunks.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        self.chunks.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        self.chunks.extend_from_slice(&name_index.to_le_bytes());
+    }
+
+    fn finish(self) -> Vec<u8> {
+        let mut axml = Vec::new();
+        axml.extend_from_slice(&RES_XML_TYPE.to_le_bytes());
+        axml.extend_from_slice(&8u16.to_le_bytes());
+        axml.extend_from_slice(&0u32.to_le_bytes());
+
+        let pool_start = axml.len();
+        axml.extend_from_slice(&RES_STRING_POOL_TYPE.to_le_bytes());
+        axml.extend_from_slice(&28u16.to_le_bytes());
+        axml.extend_from_slice(&0u32.to_le_bytes());
+        axml.extend_from_slice(&(self.strings.len() as u32).to_le_bytes());
+        axml.extend_from_slice(&0u32.to_le_bytes());
+        axml.extend_from_slice(&(1u32 << 8).to_le_bytes());
+        let strings_data_offset = 28 + self.strings.len() * 4;
+        axml.extend_from_slice(&(strings_data_offset as u32).to_le_bytes());
+        axml.extend_from_slice(&0u32.to_le_bytes());
+
+        let mut string_data = Vec::new();
+        for text in &self.strings {
+            axml.extend_from_slice(&(string_data.len() as u32).to_le_bytes());
+            let bytes = text.as_bytes();
+            string_data.push(bytes.len() as u8);
+            string_data.push(bytes.len() as u8);
+            string_data.extend_from_slice(bytes);
+            string_data.push(0);
+        }
+        axml.extend_from_slice(&string_data);
+        while axml.len() % 4 != 0 {
+            axml.push(0);
+        }
+        let pool_size = (axml.len() - pool_start) as u32;
+        axml[pool_start + 4..pool_start + 8].copy_from_slice(&pool_size.to_le_bytes());
+
+        axml.extend_from_slice(&self.chunks);
+        let total_size = axml.len() as u32;
+        axml[4..8].copy_from_slice(&total_size.to_le_bytes());
+        axml
+    }
+}
+
+/// Builds the binary manifest of a fixture APK.
+///
+/// WHY the launcher activity is declared here: the manifest is the only place
+/// an Android application says which activity the launcher starts, so the
+/// runtime resolves the entry point from this declaration rather than from a
+/// platform-side guess about class names.
+fn build_test_manifest_axml(
+    package: &str,
+    permissions: &[&str],
+    launcher_activity: Option<&str>,
+) -> Vec<u8> {
+    let mut writer = FixtureAxmlWriter::new();
+    writer.start(
+        "manifest",
+        &[
+            ("package", FixtureAttrValue::Str(package)),
+            ("versionCode", FixtureAttrValue::Int(1)),
+        ],
+    );
+    writer.start(
+        "uses-sdk",
+        &[("targetSdkVersion", FixtureAttrValue::Int(34))],
+    );
+    writer.end("uses-sdk");
+    for permission in permissions {
+        writer.start(
+            "uses-permission",
+            &[("name", FixtureAttrValue::Str(permission))],
+        );
+        writer.end("uses-permission");
+    }
+    writer.start("application", &[]);
+    if let Some(activity_name) = launcher_activity {
+        writer.start(
+            "activity",
+            &[
+                ("name", FixtureAttrValue::Str(activity_name)),
+                ("exported", FixtureAttrValue::Bool(true)),
+            ],
+        );
+        writer.start("intent-filter", &[]);
+        writer.start(
+            "action",
+            &[(
+                "name",
+                FixtureAttrValue::Str("android.intent.action.MAIN"),
+            )],
+        );
+        writer.end("action");
+        writer.start(
+            "category",
+            &[(
+                "name",
+                FixtureAttrValue::Str("android.intent.category.LAUNCHER"),
+            )],
+        );
+        writer.end("category");
+        writer.end("intent-filter");
+        writer.end("activity");
+    }
+    writer.end("application");
+    writer.end("manifest");
+    writer.finish()
+}
+
 /// Creates a deterministic, valid test APK containing binary `AndroidManifest.xml`
 /// and bytecode markers for self-tests and Ring 3 verification.
 pub fn create_test_apk(package: &str, permissions: &[&str]) -> Vec<u8> {
@@ -826,106 +1040,29 @@ pub fn create_test_apk(package: &str, permissions: &[&str]) -> Vec<u8> {
 /// Creates a deterministic, unsigned test APK containing binary `AndroidManifest.xml`
 /// and the caller-supplied `classes.dex` payload.
 pub fn create_test_apk_with_dex(package: &str, permissions: &[&str], dex_bytes: &[u8]) -> Vec<u8> {
+    create_test_apk_with_dex_and_launcher(package, permissions, dex_bytes, Some(".MainActivity"))
+}
+
+/// Creates a deterministic, unsigned test APK whose manifest declares the named
+/// launcher activity.
+///
+/// WHY the launcher is part of the manifest and not a platform guess: an
+/// Android application states which activity the launcher starts through a
+/// `MAIN`/`LAUNCHER` intent filter. A fixture that does not say so cannot be
+/// launched the way Android launches an application, so the fixture states it.
+///
+/// A fixture with no launcher activity declares an application that the
+/// launcher cannot start, which is what `None` produces.
+pub fn create_test_apk_with_dex_and_launcher(
+    package: &str,
+    permissions: &[&str],
+    dex_bytes: &[u8],
+    launcher_activity: Option<&str>,
+) -> Vec<u8> {
     let mut apk = Vec::new();
 
-    // 1. Build Binary Android XML (AXML) for AndroidManifest.xml
-    let mut axml = Vec::new();
-    let mut strings = Vec::new();
-    strings.push(String::from("manifest"));
-    strings.push(String::from("package"));
-    strings.push(String::from(package));
-    strings.push(String::from("uses-permission"));
-    strings.push(String::from("name"));
-    for p in permissions {
-        strings.push(String::from(*p));
-    }
+    let axml = build_test_manifest_axml(package, permissions, launcher_activity);
 
-    // AXML Header: Type = RES_XML_TYPE (0x0003), HdrSize = 8
-    axml.extend_from_slice(&RES_XML_TYPE.to_le_bytes());
-    axml.extend_from_slice(&8u16.to_le_bytes());
-    axml.extend_from_slice(&0u32.to_le_bytes()); // placeholder for total_size
-
-    // String Pool Chunk: Type = RES_STRING_POOL_TYPE (0x0001), HdrSize = 28
-    let str_pool_start = axml.len();
-    axml.extend_from_slice(&RES_STRING_POOL_TYPE.to_le_bytes());
-    axml.extend_from_slice(&28u16.to_le_bytes());
-    axml.extend_from_slice(&0u32.to_le_bytes()); // placeholder for chunk_size
-    axml.extend_from_slice(&(strings.len() as u32).to_le_bytes());
-    axml.extend_from_slice(&0u32.to_le_bytes()); // style count = 0
-    axml.extend_from_slice(&(1u32 << 8).to_le_bytes()); // flags = UTF8 (bit 8)
-    
-    // Offsets start at 28 + strings.len() * 4
-    let strings_data_offset = 28 + strings.len() * 4;
-    axml.extend_from_slice(&(strings_data_offset as u32).to_le_bytes());
-    axml.extend_from_slice(&0u32.to_le_bytes()); // styles start = 0
-
-    // Offsets table
-    let mut str_data = Vec::new();
-    for s in &strings {
-        let off = str_data.len() as u32;
-        axml.extend_from_slice(&off.to_le_bytes());
-        let s_bytes = s.as_bytes();
-        str_data.push(s_bytes.len() as u8); // char len
-        str_data.push(s_bytes.len() as u8); // byte len
-        str_data.extend_from_slice(s_bytes);
-        str_data.push(0); // null terminator
-    }
-    axml.extend_from_slice(&str_data);
-    // Align string pool to 4 bytes
-    while axml.len() % 4 != 0 {
-        axml.push(0);
-    }
-    let str_pool_size = (axml.len() - str_pool_start) as u32;
-    axml[str_pool_start + 4..str_pool_start + 8].copy_from_slice(&str_pool_size.to_le_bytes());
-
-    // START_ELEMENT chunk: <manifest package="...">
-    let _manifest_chunk_start = axml.len();
-    axml.extend_from_slice(&RES_XML_START_ELEMENT_TYPE.to_le_bytes());
-    axml.extend_from_slice(&16u16.to_le_bytes());
-    axml.extend_from_slice(&56u32.to_le_bytes()); // chunk size: 36 header + 20 attr = 56
-    axml.extend_from_slice(&1u32.to_le_bytes());  // line 1
-    axml.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // comment
-    axml.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // ns
-    axml.extend_from_slice(&0u32.to_le_bytes());  // name_idx = 0 ("manifest")
-    axml.extend_from_slice(&20u16.to_le_bytes()); // attr_start
-    axml.extend_from_slice(&20u16.to_le_bytes()); // attr_size
-    axml.extend_from_slice(&1u16.to_le_bytes());  // attr_count = 1
-    axml.extend_from_slice(&0u16.to_le_bytes());  // id_idx
-    axml.extend_from_slice(&0u16.to_le_bytes());  // class_idx
-    axml.extend_from_slice(&0u16.to_le_bytes());  // style_idx
-    // Attribute 0: package="com.example.app"
-    axml.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // ns
-    axml.extend_from_slice(&1u32.to_le_bytes()); // name_idx = 1 ("package")
-    axml.extend_from_slice(&2u32.to_le_bytes()); // raw_value_idx = 2 (package name)
-    axml.extend_from_slice(&0x030008u32.to_le_bytes()); // type = TYPE_STRING (0x03)
-    axml.extend_from_slice(&2u32.to_le_bytes()); // data = 2
-
-    // START_ELEMENT chunks for each permission: <uses-permission name="...">
-    for (i, _) in permissions.iter().enumerate() {
-        let p_str_idx = 5 + i as u32;
-        axml.extend_from_slice(&RES_XML_START_ELEMENT_TYPE.to_le_bytes());
-        axml.extend_from_slice(&16u16.to_le_bytes());
-        axml.extend_from_slice(&56u32.to_le_bytes());
-        axml.extend_from_slice(&(2 + i as u32).to_le_bytes()); // line
-        axml.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
-        axml.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
-        axml.extend_from_slice(&3u32.to_le_bytes()); // name_idx = 3 ("uses-permission")
-        axml.extend_from_slice(&20u16.to_le_bytes());
-        axml.extend_from_slice(&20u16.to_le_bytes());
-        axml.extend_from_slice(&1u16.to_le_bytes()); // attr_count = 1
-        axml.extend_from_slice(&0u16.to_le_bytes());
-        axml.extend_from_slice(&0u16.to_le_bytes());
-        axml.extend_from_slice(&0u16.to_le_bytes());
-        // Attribute: name="android.permission.X"
-        axml.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
-        axml.extend_from_slice(&4u32.to_le_bytes()); // name_idx = 4 ("name")
-        axml.extend_from_slice(&p_str_idx.to_le_bytes()); // raw_val = permission string
-        axml.extend_from_slice(&0x030008u32.to_le_bytes()); // TYPE_STRING
-        axml.extend_from_slice(&p_str_idx.to_le_bytes());
-    }
-
-    let total_axml_size = axml.len() as u32;
-    axml[4..8].copy_from_slice(&total_axml_size.to_le_bytes());
 
     // This fixture deliberately has no signature material. Tests must not confuse
     // a filename or synthetic certificate-shaped bytes with cryptographic proof.
@@ -1027,6 +1164,19 @@ fn sign_test_apk_with_cert(unsigned_apk: &[u8], cert: &[u8]) -> Vec<u8> {
 /// inside a real APK needs a signed APK around it.
 pub fn create_signed_test_apk_with_dex(package: &str, permissions: &[&str], dex_bytes: &[u8]) -> Vec<u8> {
     let unsigned_apk = create_test_apk_with_dex(package, permissions, dex_bytes);
+    sign_test_apk_with_cert(&unsigned_apk, b"INTEROS_ACR_DETERMINISTIC_TEST_SIGNER_CERTIFICATE_V2")
+}
+
+/// Creates a deterministically signed test APK whose manifest declares the
+/// named launcher activity.
+pub fn create_signed_test_apk_with_dex_and_launcher(
+    package: &str,
+    permissions: &[&str],
+    dex_bytes: &[u8],
+    launcher_activity: Option<&str>,
+) -> Vec<u8> {
+    let unsigned_apk =
+        create_test_apk_with_dex_and_launcher(package, permissions, dex_bytes, launcher_activity);
     sign_test_apk_with_cert(&unsigned_apk, b"INTEROS_ACR_DETERMINISTIC_TEST_SIGNER_CERTIFICATE_V2")
 }
 
@@ -1142,8 +1292,7 @@ mod tests {
     }
 
     #[test]
-    fn test_apk_zip_deflate_extraction() {
-        let apk_bytes = create_test_apk("org.interos.deflate", &["android.permission.INTERNET"]);
+    fn test_apk_zip_deflate_extraction() {        let apk_bytes = create_test_apk("org.interos.deflate", &["android.permission.INTERNET"]);
         let zip = ZipArchive::parse(&apk_bytes).expect("parse zip");
         let extracted = zip.extract_file("AndroidManifest.xml").expect("extract manifest");
         assert!(!extracted.is_empty());
@@ -1354,5 +1503,89 @@ mod tests {
         let zip = ZipArchive::parse(&apk).expect("legit deflate APK must parse");
         let out = zip.extract_file("classes.dex").expect("legit deflate member must extract");
         assert_eq!(out, payload);
+    }
+
+    /// The fixture manifest states the activity the launcher starts.
+    ///
+    /// WHY this matters: the runtime resolves the entry point from the
+    /// manifest, so a manifest whose declaration cannot be read would leave
+    /// the runtime guessing a class name instead.
+    #[test]
+    fn the_fixture_manifest_declares_its_launcher_activity() {
+        let apk = create_test_apk_with_dex_and_launcher(
+            "org.interos.launcher",
+            &[],
+            &[],
+            Some(".activities.HomeActivity"),
+        );
+        let zip = ZipArchive::parse(&apk).expect("fixture APK must parse");
+        let manifest_bytes = zip
+            .extract_file("AndroidManifest.xml")
+            .expect("fixture manifest must extract");
+        let manifest = AndroidManifest::parse_axml(&manifest_bytes)
+            .expect("fixture manifest must parse as an Android manifest");
+        assert_eq!(manifest.package_name, "org.interos.launcher");
+        assert_eq!(manifest.version_code, 1);
+        assert_eq!(manifest.target_sdk, 34);
+        let launcher = manifest
+            .launcher_activity()
+            .expect("the fixture declares a launcher activity");
+        assert_eq!(
+            launcher.class_name,
+            "Lorg/interos/launcher/activities/HomeActivity;"
+        );
+        assert!(!launcher.via_alias);
+    }
+
+    /// A manifest with no launcher activity declares an application the
+    /// launcher cannot start, and the runtime is told so rather than guessing.
+    #[test]
+    fn a_manifest_without_a_launcher_activity_declares_none() {
+        let apk =
+            create_test_apk_with_dex_and_launcher("org.interos.nolauncher", &[], &[], None);
+        let zip = ZipArchive::parse(&apk).expect("fixture APK must parse");
+        let manifest_bytes = zip
+            .extract_file("AndroidManifest.xml")
+            .expect("fixture manifest must extract");
+        let manifest = AndroidManifest::parse_axml(&manifest_bytes)
+            .expect("fixture manifest must parse as an Android manifest");
+        assert!(manifest.launcher_activity().is_none());
+    }
+
+    /// The binary XML tree parser reads an element's own attributes.
+    ///
+    /// WHY this matters: the attribute array starts 16 bytes into the element
+    /// chunk. Reading it from the chunk start places the first attribute over
+    /// the element's name, and every manifest attribute reads back empty.
+    #[test]
+    fn the_axml_tree_parser_reads_element_attributes() {
+        let apk = create_test_apk_with_dex_and_launcher(
+            "org.interos.attributes",
+            &["android.permission.INTERNET"],
+            &[],
+            Some(".MainActivity"),
+        );
+        let zip = ZipArchive::parse(&apk).expect("fixture APK must parse");
+        let manifest_bytes = zip
+            .extract_file("AndroidManifest.xml")
+            .expect("fixture manifest must extract");
+        let document = super::super::xml::AxmlDocument::parse(&manifest_bytes)
+            .expect("fixture manifest must parse as binary XML");
+        let root = document.root.as_ref().expect("a root element");
+        assert_eq!(root.tag, "manifest");
+        assert_eq!(root.get_attr_string("package"), Some("org.interos.attributes"));
+        let application = root
+            .children
+            .iter()
+            .find(|element| element.tag == "application")
+            .expect("the application element");
+        let activity = application
+            .children
+            .iter()
+            .find(|element| element.tag == "activity")
+            .expect("the activity element");
+        assert_eq!(activity.get_attr_string("name"), Some(".MainActivity"));
+        assert_eq!(activity.get_attr("exported").map(|a| a.data_type), Some(0x12));
+        assert_eq!(activity.get_attr("exported").map(|a| a.data_value), Some(1));
     }
 }

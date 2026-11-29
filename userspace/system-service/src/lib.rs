@@ -700,7 +700,8 @@ pub fn run_acr() -> ! {
 /// and View hierarchy.
 /// Authenticates the parent coordinator daemon (`acrd`), receives the launch descriptor,
 /// reads the verified artifact from the kernel repository, verifies cryptographic integrity,
-/// invokes `MainActivity.onCreate`, handles UI/frame pacing, and provides fault containment.
+/// resolves the launcher activity from the application's own manifest, runs that
+/// activity's lifecycle, handles UI/frame pacing, and provides fault containment.
 pub fn run_acr_app_runtime() -> ! {
     let _ = std::log("[acr-app-runtime] unprivileged Android app runtime started in child task.");
     let timer_slot = std::cap_lookup(std::cap_type::TIMER_TICK_READ, 0).ok();
@@ -819,25 +820,25 @@ pub fn run_acr_app_runtime() -> ! {
                                     }
                                 };
 
-                                let main_class_path = pkg_name.replace('.', "/");
-                                let candidate_activities = [
-                                    alloc::format!("L{}/activities/MainActivity;", main_class_path),
-                                    alloc::format!("L{}/MainActivity;", main_class_path),
-                                    alloc::format!("L{}/activities/SplashActivity;", main_class_path),
-                                    alloc::format!("L{}/SplashActivity;", main_class_path),
-                                ];
-                                let entry_activity = candidate_activities.iter().find(|act| {
-                                    parsed_dex.types.iter().any(|t| t == *act)
-                                        || parsed_dex.methods.iter().any(|m| &m.class_name == *act)
-                                }).cloned().unwrap_or_else(|| alloc::format!("L{}/MainActivity;", main_class_path));
-
-                                let main_activity_class = entry_activity;
-                                let class_exists = parsed_dex.types.iter().any(|t| t == &main_activity_class)
-                                    || parsed_dex.methods.iter().any(|m| m.class_name == main_activity_class);
-                                if !class_exists {
-                                    let _ = std::log("[acr-app-runtime] STATE: Failed(ClassNotFound) - MainActivity not found in DEX");
-                                    continue;
-                                }
+                                // The entry activity is the one the application's
+                                // own manifest declares for the launcher. A
+                                // bare DEX artifact carries no manifest, so the
+                                // entry class is resolved from the bytecode's
+                                // own class list instead.
+                                let entry_activity =
+                                    match interos_acr::manager::resolve_entry_activity_for_artifact(
+                                        &full_artifact,
+                                        &parsed_dex,
+                                        &pkg_name,
+                                    ) {
+                                        Ok(class) => class,
+                                        Err(error) => {
+                                            let _ = std::log("[acr-app-runtime] STATE: Failed(ClassNotFound) - no launcher activity the application declares and defines");
+                                            let _ = std::log("[acr-app-runtime] entry activity resolution refused");
+                                            let _ = error;
+                                            continue;
+                                        }
+                                    };
                                 let _ = std::log("[acr-app-runtime] STATE: ClassResolved");
                                 let _ = std::log("[acr-app-runtime] STATE: ApplicationCreated");
 
@@ -852,20 +853,26 @@ pub fn run_acr_app_runtime() -> ! {
                                     dex_bytes.clone(),
                                 );
 
-                                match inst.vm.invoke_method(&parsed_dex, &main_activity_class, "onCreate") {
-                                    Ok(_) => {
+                                // The application's own lifecycle steps run in
+                                // the order Android runs them, and the state
+                                // reported is the state the application's
+                                // bytecode actually reached.
+                                match interos_acr::manager::run_activity_lifecycle(
+                                    &mut inst.vm,
+                                    &parsed_dex,
+                                    &entry_activity,
+                                ) {
+                                    Ok(state) => {
+                                        inst.activity_state = state;
                                         let _ = std::log("[acr-app-runtime] STATE: ActivityCreated");
-                                        let _ = std::log("[acr-app-runtime] MainActivity.onCreate executed in child Dalvik VM");
+                                        let _ = std::log("[acr-app-runtime] STATE: ActivityStarted");
+                                        let _ = std::log("[acr-app-runtime] STATE: ActivityResumed");
                                     }
                                     Err(_) => {
                                         let _ = std::log("[acr-app-runtime] STATE: Failed(OnCreateFailed) - VM invocation returned error");
                                         continue;
                                     }
                                 }
-
-                                let _ = std::log("[acr-app-runtime] STATE: ActivityStarted");
-                                inst.activity_state = interos_acr::framework::ActivityLifecycleState::Resumed;
-                                let _ = std::log("[acr-app-runtime] STATE: ActivityResumed");
 
                                 // Prefer the Activity's OWN content view built by
                                 // DEX onCreate (TextView/Button/ViewGroup via the VM

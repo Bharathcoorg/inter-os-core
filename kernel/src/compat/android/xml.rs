@@ -152,10 +152,17 @@ impl AxmlDocument {
 
                     let mut elem = AxmlElement::new(tag, ns);
 
-                    // Attributes start at offset: cursor + attr_start (offset 24 in start element, 2 bytes)
+                    // The attribute array offset is relative to the attribute
+                    // extension structure, which begins 16 bytes into the
+                    // chunk. Reading it as an offset from the chunk start
+                    // would place the first attribute over the element's own
+                    // name and namespace fields.
                     let attr_start = u16::from_le_bytes([data[cursor + 24], data[cursor + 25]]) as usize;
                     let attr_size = u16::from_le_bytes([data[cursor + 26], data[cursor + 27]]) as usize;
-                    let mut attr_cur = cursor + attr_start;
+                    let mut attr_cur = cursor
+                        .checked_add(16)
+                        .and_then(|base| base.checked_add(attr_start))
+                        .ok_or(AxmlError::MalformedChunk)?;
 
                     for _i in 0..attr_count {
                         if attr_cur + 20 > cursor + sub_size {

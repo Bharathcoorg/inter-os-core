@@ -71,9 +71,16 @@ def test_acr_app_runtime_binary_and_child_execution():
 
     service_lib = read_source("userspace/system-service/src/lib.rs")
     assert "pub fn run_acr_app_runtime() -> !" in service_lib
-    # Child task owns Dalvik VM state and executes MainActivity.onCreate
-    assert "inst.vm.invoke_method(&parsed_dex, &main_activity_class, \"onCreate\")" in service_lib
-    assert "[acr-app-runtime] MainActivity.onCreate executed in child Dalvik VM" in service_lib
+    # Child task owns Dalvik VM state and executes the launcher's activity
+    # lifecycle, with the entry activity taken from the application's own
+    # manifest rather than a name the runtime invented.
+    assert "interos_acr::manager::resolve_entry_activity_for_artifact(" in service_lib
+    assert "interos_acr::manager::run_activity_lifecycle(" in service_lib
+    assert "MainActivity" not in service_lib
+    # The states reported are the ones the application's bytecode reached.
+    assert "[acr-app-runtime] STATE: ActivityCreated" in service_lib
+    assert "[acr-app-runtime] STATE: ActivityStarted" in service_lib
+    assert "[acr-app-runtime] STATE: ActivityResumed" in service_lib
     # Fault injection handler for deliberate crash containment
     assert "[acr-app-runtime] FAULT INJECTION" in service_lib
 
