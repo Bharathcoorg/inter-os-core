@@ -389,6 +389,8 @@ def _guest_read_faults(kernel_ota: str) -> list:
         faults.append("the guest no longer reads the platform's OTA geometry from the crate")
     if "verify_slot_from" not in kernel_ota:
         faults.append("the guest no longer re-hashes the selected slot's bytes")
+    if "fn running_image_digest(" not in kernel_ota:
+        faults.append("the guest no longer attests the digest of the image it is running")
     if "device-side slot selection is not implemented" not in kernel_ota:
         faults.append("the guest no longer says that the host made the boot decision")
     return faults
@@ -541,3 +543,15 @@ def test_the_durable_ab_contract_can_fail():
         "no longer says that the host made the boot decision" in fault
         for fault in _guest_read_faults(quiet)
     ), "a guest that hides who made the boot decision passed"
+
+    # 9. The guest stops attesting the image it is running.
+    unattested = kernel_ota.replace(
+        "fn running_image_digest(",
+        "fn _running_image_digest_removed(",
+        1,
+    )
+    assert unattested != kernel_ota, "the guest's attestation the detector watches moved; this fixture is stale"
+    assert any(
+        "no longer attests the digest of the image it is running" in fault
+        for fault in _guest_read_faults(unattested)
+    ), "a guest that never attests the running image passed"

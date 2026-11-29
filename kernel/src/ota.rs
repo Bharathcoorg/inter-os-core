@@ -24,8 +24,10 @@
 //! durable state was written under. A second copy of it in the kernel is a
 //! second answer to the same question, and the two would drift.
 
+use crate::crypto::constant_time_eq_32;
+use crate::crypto::sha256::Sha256;
 use crate::drivers::ata::AtaDrive;
-use crate::storage::block::BlockDevice;
+use crate::storage::block::{BlockDevice, BlockDeviceError};
 use interos_ota::policy::select_boot_slot;
 use interos_ota::state::{select_latest, MetadataRecord, OtaError, Slot};
 use interos_ota::store::{
@@ -123,6 +125,10 @@ pub struct DurableOtaReport {
     pub selected_slot_verified: Option<bool>,
     /// The number of bytes the selected slot's image holds.
     pub selected_slot_bytes: u32,
+    /// The digest the durable metadata names for the selected slot.
+    pub selected_slot_digest: Option<[u8; 32]>,
+    /// Whether the image the device booted from hashes to that digest.
+    pub running_image_matches: Option<bool>,
     /// The version each slot's metadata names.
     pub slot_versions: [u32; 2],
 }
@@ -152,6 +158,8 @@ pub fn read_durable_state(
             boot_slot: None,
             selected_slot_verified: None,
             selected_slot_bytes: 0,
+            selected_slot_digest: None,
+            running_image_matches: None,
             slot_versions: [0, 0],
         });
     };
@@ -159,23 +167,24 @@ pub fn read_durable_state(
     let state = record.state;
     let boot_slot = select_boot_slot(&state);
     let slot_versions = [state.slot_a.version, state.slot_b.version];
-    let (selected_slot_verified, selected_slot_bytes) = match boot_slot {
-        None => (None, 0),
+    let (selected_slot_verified, selected_slot_bytes, selected_slot_digest) = match boot_slot {
+        None => (None, 0, None),
         Some(slot) => {
             let metadata = state.slot(slot);
             if metadata.content_len == 0 {
-                (None, 0)
+                (None, 0, None)
             } else {
                 // `verify_slot_from` re-hashes the bytes it reads back and
                 // compares them with the digest in the slot's own header, so
                 // this is a check of the media and not a restatement of the
                 // metadata.
-                match verify_slot_from(&mut device, &layout, slot) {
-                    Ok(Some(len)) => (Some(true), len),
-                    Ok(None) => (Some(false), metadata.content_len),
-                    Err(OtaError::SlotDigestMismatch) => (Some(false), metadata.content_len),
+                let verified = match verify_slot_from(&mut device, &layout, slot) {
+                    Ok(Some(len)) => (true, len),
+                    Ok(None) => (false, metadata.content_len),
+                    Err(OtaError::SlotDigestMismatch) => (false, metadata.content_len),
                     Err(error) => return Err(error),
-                }
+                };
+                (Some(verified.0), verified.1, Some(metadata.content_digest))
             }
         }
     };
@@ -185,8 +194,59 @@ pub fn read_durable_state(
         boot_slot,
         selected_slot_verified,
         selected_slot_bytes,
+        selected_slot_digest,
+        running_image_matches: None,
         slot_versions,
     })
+}
+
+/// Hashes the image the device booted from, sector by sector.
+///
+/// WHY THE WHOLE DISK IS HASHED: the attestation the platform owes is that the
+/// running image is the image the selected slot names. The running image is
+/// the disk the BIOS booted, so its digest is the digest of that disk's bytes.
+/// Hashing a part of it would attest to a part.
+///
+/// WHY THE READS ARE BATCHED: the image is fifteen mebibytes. One PIO command
+/// per sector would spend the boot doing port I/O; the driver moves sixteen
+/// sectors per command when the disk accepts that, and falls back to one when
+/// it does not.
+fn running_image_digest(drive: &mut AtaDrive) -> Result<[u8; 32], BlockDeviceError> {
+    let mut hasher = Sha256::new();
+    let total = drive.sector_count();
+    let mut buffer = [0u8; 16 * 512];
+    let mut lba = 0u32;
+    while lba < total {
+        let count = core::cmp::min(16u32, total - lba);
+        let bytes = count as usize * 512;
+        match drive.read_multi_sector(lba, &mut buffer[..bytes]) {
+            Ok(true) => hasher.update(&buffer[..bytes]),
+            _ => {
+                for index in 0..count {
+                    let mut sector = [0u8; 512];
+                    drive.read_sector(lba + index, &mut sector)?;
+                    hasher.update(&sector);
+                }
+            }
+        }
+        lba += count;
+    }
+    Ok(hasher.finalize())
+}
+
+/// Attests whether the running image is the image the selected slot names.
+///
+/// WHY THIS IS A SEPARATE STEP: the slot check asks whether the media's copy
+/// is intact; this asks whether the device is running *that* copy. A device
+/// can pass the first and fail the second -- when the host booted a different
+/// file, or when the disk was rewritten after the boot.
+fn attest_running_image(report: &DurableOtaReport) -> Option<bool> {
+    let digest = report.selected_slot_digest?;
+    let mut boot_drive = crate::drivers::ata::ATA_BOOT.lock().take()?;
+    let computed = running_image_digest(&mut boot_drive);
+    *crate::drivers::ata::ATA_BOOT.lock() = Some(boot_drive);
+    let computed = computed.ok()?;
+    Some(constant_time_eq_32(&computed, &digest))
 }
 
 /// Reads one metadata copy, treating a copy that does not verify as absent.
@@ -255,6 +315,17 @@ pub fn report_durable_ota_state() {
                 ),
                 None => crate::serial_println!(
                     "[OTA] the selected slot holds no published image to check."
+                ),
+            }
+            match attest_running_image(&report) {
+                Some(true) => crate::serial_println!(
+                    "[OTA] the running image's digest matches the selected slot's digest."
+                ),
+                Some(false) => crate::serial_println!(
+                    "[OTA] the running image's digest does NOT match the selected slot's digest."
+                ),
+                None => crate::serial_println!(
+                    "[OTA] the running image could not be compared with the selected slot."
                 ),
             }
         }

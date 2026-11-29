@@ -49,7 +49,14 @@ class TestAdversarialSecurity(unittest.TestCase):
 
         try:
             socketserver.TCPServer.allow_reuse_address = True
-            cls._server = socketserver.TCPServer(("127.0.0.1", STUDIO_PORT), server.StudioAPIHandler)
+            # WHY A THREADED SERVER: the handler answers one request at a time
+            # on a plain TCPServer, and one request that waits on something
+            # outside this suite (a guest that is not running) then starves
+            # every request behind it. The suite would then report timeouts
+            # for tests that have nothing to do with the slow one, and the
+            # report would name a fault that is not in the code under test.
+            cls._server = socketserver.ThreadingTCPServer(("127.0.0.1", STUDIO_PORT), server.StudioAPIHandler)
+            cls._server.daemon_threads = True
             cls._server_thread = threading.Thread(target=cls._server.serve_forever, daemon=True)
             cls._server_thread.start()
             time.sleep(0.3)

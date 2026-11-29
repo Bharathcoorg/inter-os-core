@@ -267,10 +267,12 @@ def scenario_guest_reads_durable_media(disk: Path) -> None:
             "the guest never reported which slot the media's policy selects")
     require("[OTA] the selected slot's bytes match the digest in its own header" in console,
             "the guest did not verify the selected slot's bytes against its header digest")
+    require("[OTA] the running image's digest matches the selected slot's digest" in console,
+            "the guest did not attest that the image it is running is the image the slot names")
     require("[OTA] device-side slot selection is not implemented" in console,
             "the guest did not say that the host made the boot decision")
     log("  [OK] the guest read the durable media, checked the selected slot's bytes, "
-        "and named whose decision booted the device.")
+        "attested the running image, and named whose decision booted the device.")
 
 
 def main() -> int:
