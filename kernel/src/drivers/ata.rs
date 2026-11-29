@@ -333,6 +333,14 @@ fn map_block_error(e: AtaError) -> BlockDeviceError {
     match e { AtaError::DeviceNotFound => BlockDeviceError::DeviceNotFound, AtaError::Timeout => BlockDeviceError::Timeout, AtaError::LbaOutOfRange => BlockDeviceError::LbaOutOfRange, _ => BlockDeviceError::DeviceFault }
 }
 
+fn ata_status_error(status: u8) -> Option<BlockDeviceError> {
+    if (status & (STATUS_ERR | STATUS_DF)) != 0 {
+        Some(BlockDeviceError::DeviceFault)
+    } else {
+        None
+    }
+}
+
 impl BlockDevice for AtaDrive {
     fn read_sector(&mut self, lba: u32, buf: &mut [u8; SECTOR_SIZE]) -> Result<(), BlockDeviceError> {
         if self.total_sectors > 0 && lba >= self.total_sectors {
@@ -421,11 +429,15 @@ impl BlockDevice for AtaDrive {
             let select = if self.is_master { 0xE0 } else { 0xF0 };
             self.drive_head_port.write(select);
             self.delay_400ns();
-            if self.wait_not_busy().is_ok() {
-                self.cmd_port.write(CMD_CACHE_FLUSH);
-                self.delay_400ns();
-                let _ = self.wait_not_busy();
-                let _ = self.status_port.read();
+            let status = self.wait_not_busy().map_err(map_block_error)?;
+            if let Some(error) = ata_status_error(status) {
+                return Err(error);
+            }
+            self.cmd_port.write(CMD_CACHE_FLUSH);
+            self.delay_400ns();
+            let status = self.wait_not_busy().map_err(map_block_error)?;
+            if let Some(error) = ata_status_error(status) {
+                return Err(error);
             }
             Ok(())
         }
@@ -543,5 +555,12 @@ mod tests {
         assert_eq!(AtaDrive::PROBE_POLL_LIMIT, 200_000);
         assert_eq!(AtaDrive::TRANSFER_POLL_LIMIT, 10_000_000);
         assert!(AtaDrive::PROBE_POLL_LIMIT < AtaDrive::TRANSFER_POLL_LIMIT);
+    }
+
+    #[test]
+    fn cache_flush_status_errors_are_not_treated_as_success() {
+        assert_eq!(ata_status_error(STATUS_ERR), Some(BlockDeviceError::DeviceFault));
+        assert_eq!(ata_status_error(STATUS_DF), Some(BlockDeviceError::DeviceFault));
+        assert_eq!(ata_status_error(STATUS_RDY | STATUS_DRQ), None);
     }
 }
