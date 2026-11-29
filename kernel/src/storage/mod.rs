@@ -12,6 +12,7 @@ pub mod filesystem;
 pub mod encrypted;
 pub mod block;
 pub mod volume;
+pub mod layout;
 
 pub use block::{BlockDevice, BlockDeviceError, BlockDeviceInfo, BlockDeviceKind, SECTOR_SIZE};
 pub use boot_guard::{BootArea, ImageExtent, Refusal, SectorRange, WriteVerdict};

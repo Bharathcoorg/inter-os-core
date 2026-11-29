@@ -179,6 +179,10 @@ name = "interos-android-shared"
 version = "0.1.0"
 
 [[package]]
+name = "interos-ota"
+version = "0.1.0"
+
+[[package]]
 name = "kernel"
 version = "0.1.0"
 dependencies = [
@@ -186,6 +190,7 @@ dependencies = [
  "conquer-once",
  "ed25519-dalek",
  "interos-android-shared",
+ "interos-ota",
  "linked_list_allocator",
  "pc-keyboard",
  "pic8259",

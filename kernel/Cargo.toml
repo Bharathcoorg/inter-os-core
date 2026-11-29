@@ -64,6 +64,13 @@ ed25519-dalek = { version = "2.1.1", default-features = false, features = ["allo
 # legalization ICEs seen with the hosted SIMD backend.
 sha2 = { version = "0.10.9", default-features = false, features = ["force-soft"] }
 interos-android-shared = { path = "src/compat/android/shared" }
+# WHY this dependency: the A/B update state machine is the repository's own
+# crate, `no_std` and free of third-party dependencies, and the kernel needs
+# its layout policy to state where the update region lives and to prove that
+# region cannot share a sector with the filesystem, the vault, the journal or
+# the boot area. It is first-party code; no third-party crate enters the
+# constrained core.
+interos-ota = { path = "../crates/interos-ota" }
 
 [build-dependencies]
 sha2 = "0.10.9"

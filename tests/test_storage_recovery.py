@@ -51,6 +51,9 @@ def kill_proc_on_port(p):
 
 ROOT = Path(__file__).resolve().parent.parent
 
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8', errors='replace', line_buffering=True)
 
@@ -198,16 +201,26 @@ def main():
     print("=" * 70)
 
     qemu_exe = find_qemu("qemu-system-x86_64.exe")
-    # WHY the override: the recovery suite drives the guest through the
-    # development control plane (WRITE_FILE, FSCK), and those verbs are
-    # compiled out of a production image. The default stays the production
-    # image; the chosen one is printed so the run states which image it used.
-    boot_img = Path(os.environ.get(
-        "INTEROS_KERNEL_IMAGE", str(ROOT / "target" / "inter-os-bios.img")))
+    # WHY the development image is the default: the recovery suite drives the
+    # guest through the development control plane (WRITE_FILE, FSCK), and those
+    # verbs are compiled out of a production image. Pointing the suite at the
+    # production image made every scenario fail with no marker at all, which
+    # reads like a storage fault and is not one: the guest never had the verb.
+    # The override is kept for a run against a specific image, and the image
+    # that was used is printed and provenance-checked either way.
+    from tools.image_provenance import verify_boot_image_provenance
+
+    default_image = ROOT / "target" / "verify" / "e2e_acceptance" / "inter-os-bios-tls-dev.img"
+    boot_img = Path(os.environ.get("INTEROS_KERNEL_IMAGE", str(default_image)))
     recovery_img = ROOT / "target" / "test_recovery.img"
     print(f"[TEST SETUP] Boot image: {boot_img}")
 
-    assert boot_img.exists(), f"Boot image missing: {boot_img}"
+    assert boot_img.exists(), (
+        f"Boot image missing: {boot_img}. "
+        "Build it with `python tools/interos.py build acceptance-dev`."
+    )
+    verify_boot_image_provenance(boot_img, expected_debug_control_plane=True, allow_source_diff=True)
+    print("[TEST SETUP] Boot image provenance verified.")
 
     # 1. Fresh disk initialization
     create_blank_disk(recovery_img, size_mb=64)

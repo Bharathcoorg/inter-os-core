@@ -242,6 +242,13 @@ pub enum FsBackendError {
     /// image, and the caller has to say so on the console rather than report a
     /// capacity problem the user can do nothing about.
     BootDeviceProtected,
+    /// The filesystem was opened read-only, and the operation would have
+    /// written to it.
+    ///
+    /// WHY a distinct variant rather than `InvalidPath` or `Io`: a read-only
+    /// mount is a deliberate decision about authority, and the caller has to be
+    /// able to tell "this handle may not write" from "the medium failed".
+    ReadOnly,
 }
 
 impl From<BlockDeviceError> for FsBackendError {
@@ -448,6 +455,14 @@ pub struct InterFs<'a, D: BlockDevice + ?Sized> {
     device: &'a mut D,
     superblock: Superblock,
     base_lba: u32,
+    /// Whether this handle may write to the region.
+    ///
+    /// WHY the flag lives in the handle rather than in the mount path alone: a
+    /// read-only mount that recovered an interrupted transaction has already
+    /// written to the region once, and the handle it returns must not be able
+    /// to write again. The mount decides whether recovery is needed; the flag
+    /// decides what the caller may do afterwards.
+    readonly: bool,
 }
 
 impl<'a, D: BlockDevice + ?Sized> InterFs<'a, D> {
@@ -487,7 +502,7 @@ impl<'a, D: BlockDevice + ?Sized> InterFs<'a, D> {
         for lba in layout.inode_lba..layout.inode_lba + layout.inode_sectors {
             device.write_sector(base_lba + lba, &sector)?;
         }
-        Ok(Self { device, superblock: sb, base_lba })
+        Ok(Self { device, superblock: sb, base_lba, readonly: false })
     }
 
     pub fn mount(device: &'a mut D) -> Result<Self, FsBackendError> {
@@ -501,9 +516,10 @@ impl<'a, D: BlockDevice + ?Sized> InterFs<'a, D> {
 
     pub fn mount_region(device: &'a mut D, base_lba: u32, region_sectors: u32) -> Result<Self, FsBackendError> {
         // WHY mounting is guarded: `recover_transaction` republishes the
-        // superblock, so a mount is not a read. There is no read-only mount in
-        // this backend, which means "open the filesystem on this device" and
-        // "write to it" are the same decision and have to be guarded together.
+        // superblock, so a mount that recovers is not a read. The read path
+        // uses `mount_readonly_region`, which skips the recovery write when
+        // there is nothing to recover; this path always recovers and is
+        // therefore always a write, so it is guarded.
         if let Some(range) = SectorRange::new(base_lba, region_sectors) {
             if let WriteVerdict::Refused(refusal) = boot_guard::evaluate_device_writes(device, range) {
                 boot_guard::announce_refusal("InterFS mount", device, range, None, refusal);
@@ -521,12 +537,52 @@ impl<'a, D: BlockDevice + ?Sized> InterFs<'a, D> {
         if sb.total_sectors > region_sectors {
             return Err(FsBackendError::CorruptMetadata);
         }
-        let mut fs = Self { device, superblock: sb, base_lba };
+        let mut fs = Self { device, superblock: sb, base_lba, readonly: false };
         fs.recover_transaction()?;
         Ok(fs)
     }
 
+    /// Opens the region for reading, and writes to it only when it has to.
+    ///
+    /// WHY this path exists: a read that republished the superblock would be a
+    /// write, and a write on a read path is a write the caller did not ask
+    /// for -- on the device the kernel is running from, that is the difference
+    /// between reading a file and destroying the running image.
+    ///
+    /// WHY the one write that remains is guarded: an interrupted transaction
+    /// left the region in a state where the published inode and the extents on
+    /// the medium disagree. Recovery has to republish the superblock to settle
+    /// it, and that publication goes through the same boot-area guard the
+    /// ordinary mount uses. When there is no transaction outstanding -- the
+    /// normal case -- nothing is written at all.
+    pub fn mount_readonly_region(device: &'a mut D, base_lba: u32, region_sectors: u32) -> Result<Self, FsBackendError> {
+        let mut sector=[0u8; SECTOR_SIZE];
+        device.read_sector(base_lba + FS_SUPERBLOCK_LBA, &mut sector)?;
+        let sb=Superblock::decode(&sector)?;
+        if sb.total_sectors > region_sectors {
+            return Err(FsBackendError::CorruptMetadata);
+        }
+        let mut raw=[0u8; TXN_SIZE];
+        raw.copy_from_slice(&sector[TXN_OFFSET..TXN_OFFSET+TXN_SIZE]);
+        if FsTransaction::decode(&raw).is_some() {
+            let mut fs = Self::mount_region(device, base_lba, region_sectors)?;
+            fs.readonly = true;
+            return Ok(fs);
+        }
+        Ok(Self { device, superblock: sb, base_lba, readonly: true })
+    }
+
+    /// Whether this handle may write to the region.
+    pub fn is_readonly(&self) -> bool { self.readonly }
+
+    /// Refuses a write on a read-only handle.
+    fn ensure_writable(&self) -> Result<(), FsBackendError> {
+        if self.readonly { return Err(FsBackendError::ReadOnly); }
+        Ok(())
+    }
+
     fn write_transaction(&mut self, txn: &FsTransaction) -> Result<(), FsBackendError> {
+        self.ensure_writable()?;
         let mut sector=[0u8; SECTOR_SIZE];
         self.device.read_sector(self.base_lba + FS_SUPERBLOCK_LBA, &mut sector)?;
         let mut encoded=[0u8; TXN_SIZE];
@@ -538,6 +594,7 @@ impl<'a, D: BlockDevice + ?Sized> InterFs<'a, D> {
     }
 
     fn clear_transaction(&mut self) -> Result<(), FsBackendError> {
+        self.ensure_writable()?;
         let mut sector=[0u8; SECTOR_SIZE];
         self.device.read_sector(self.base_lba + FS_SUPERBLOCK_LBA, &mut sector)?;
         sector[TXN_OFFSET..TXN_OFFSET + TXN_SIZE].fill(0);
@@ -626,6 +683,7 @@ impl<'a, D: BlockDevice + ?Sized> InterFs<'a, D> {
     }
 
     fn write_inode(&mut self, index: u32, inode: &DiskInode) -> Result<(), FsBackendError> {
+        self.ensure_writable()?;
         if index >= MAX_INODES { return Err(FsBackendError::CorruptMetadata); }
         let lba=self.superblock.layout.inode_lba + index / INODES_PER_SECTOR as u32;
         let offset=(index as usize % INODES_PER_SECTOR) * INODE_SIZE;
@@ -653,6 +711,7 @@ impl<'a, D: BlockDevice + ?Sized> InterFs<'a, D> {
     /// Allocates or releases one data sector in the bitmap.
     #[allow(dead_code)]
     fn set_bitmap_bit(&mut self, block: u32, used: bool) -> Result<(), FsBackendError> {
+        self.ensure_writable()?;
         if block >= self.superblock.layout.data_sectors { return Err(FsBackendError::CorruptMetadata); }
         let byte_index=block as usize / 8;
         let bit=1u8 << (block % 8);
@@ -844,6 +903,7 @@ impl<'a, D: BlockDevice + ?Sized> InterFs<'a, D> {
     /// A sector that is only partly covered is read, patched and written back,
     /// because a streamed write lands on arbitrary byte offsets.
     fn write_extent_bytes(&mut self, inode: &DiskInode, offset: u64, data: &[u8]) -> Result<(), FsBackendError> {
+        self.ensure_writable()?;
         let mut written = 0usize;
         while written < data.len() {
             let absolute = offset + written as u64;
@@ -867,14 +927,27 @@ impl<'a, D: BlockDevice + ?Sized> InterFs<'a, D> {
     }
 
     /// Reads up to `out.len()` bytes from the file's extent at `offset`.
+    ///
+    /// WHY the range read: a file is a contiguous extent, so the aligned part
+    /// of a read is one range and not one request per sector. The bytes that
+    /// cross a sector boundary are still copied out of a single sector, so the
+    /// content the caller receives is the same either way.
     fn read_extent_bytes(&mut self, inode: &DiskInode, offset: u64, out: &mut [u8]) -> Result<usize, FsBackendError> {
         let mut copied = 0usize;
         while copied < out.len() {
             let absolute = offset + copied as u64;
             let sector_index = (absolute / SECTOR_SIZE as u64) as u32;
             let within = (absolute % SECTOR_SIZE as u64) as usize;
-            let take = core::cmp::min(SECTOR_SIZE - within, out.len() - copied);
             let lba = self.base_lba + self.superblock.layout.data_start + inode.start_sector + sector_index;
+            if within == 0 {
+                let aligned = (out.len() - copied) / SECTOR_SIZE * SECTOR_SIZE;
+                if aligned > 0 {
+                    self.device.read(lba, &mut out[copied..copied + aligned])?;
+                    copied += aligned;
+                    continue;
+                }
+            }
+            let take = core::cmp::min(SECTOR_SIZE - within, out.len() - copied);
             let mut sector = [0u8; SECTOR_SIZE];
             self.device.read_sector(lba, &mut sector)?;
             out[copied..copied + take].copy_from_slice(&sector[within..within + take]);
@@ -964,6 +1037,7 @@ impl<'a, D: BlockDevice + ?Sized> InterFs<'a, D> {
     }
 
     pub fn create_file(&mut self, path: &str, data: &[u8]) -> Result<u32, FsBackendError> {
+        self.ensure_writable()?;
         Self::validate_path(path)?;
         if self.find_inode(path)?.is_some() { return Err(FsBackendError::InvalidPath); }
         let data_len = data.len() as u64;
@@ -1089,6 +1163,7 @@ impl<'a, D: BlockDevice + ?Sized> InterFs<'a, D> {
     /// publication leaves the file at its old size, and the bytes past it are
     /// not part of the file.
     pub fn write_at(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<usize, FsBackendError> {
+        self.ensure_writable()?;
         Self::validate_path(path)?;
         if data.is_empty() { return Ok(0); }
         let (index, inode) = self.find_inode(path)?.ok_or(FsBackendError::FileNotFound)?;
@@ -1135,21 +1210,30 @@ impl<'a, D: BlockDevice + ?Sized> InterFs<'a, D> {
             return Err(FsBackendError::CorruptMetadata);
         }
         if out.len() < inode.file_size as usize { return Err(FsBackendError::FileTooLarge); }
-        let mut copied=0usize;
-        for block in 0..inode.sector_count {
-            let mut sector=[0u8; SECTOR_SIZE];
-            self.device.read_sector(self.base_lba + self.superblock.layout.data_start+inode.start_sector+block,&mut sector)?;
-            let take=(inode.file_size as usize-copied).min(SECTOR_SIZE);
-            if take>0 { out[copied..copied+take].copy_from_slice(&sector[..take]); copied+=take; }
-            if copied>=inode.file_size as usize { break; }
+        let size = inode.file_size as usize;
+        let full = size / SECTOR_SIZE;
+        let tail = size % SECTOR_SIZE;
+        let base = self.base_lba + self.superblock.layout.data_start + inode.start_sector;
+        if full > 0 {
+            // WHY the range read: the whole sectors of the file are one
+            // contiguous range, so they are fetched in one request. The bytes
+            // that follow are the tail of the last sector and are copied out
+            // of that sector, exactly as before.
+            self.device.read(base, &mut out[..full * SECTOR_SIZE])?;
         }
-        Ok(copied)
+        if tail > 0 {
+            let mut sector=[0u8; SECTOR_SIZE];
+            self.device.read_sector(base + full as u32, &mut sector)?;
+            out[full * SECTOR_SIZE..full * SECTOR_SIZE + tail].copy_from_slice(&sector[..tail]);
+        }
+        Ok(size)
     }
 
     /// Replaces file contents through the atomic transaction protocol: the intent
     /// is durable before extent reservation, payload is written before inode
     /// publication, and recovery finalizes or rolls back an interrupted update.
     pub fn write_file(&mut self, path: &str, data: &[u8]) -> Result<(), FsBackendError> {
+        self.ensure_writable()?;
         Self::validate_path(path)?;
         let (index,old)=self.find_inode(path)?.ok_or(FsBackendError::FileNotFound)?;
         let data_len = data.len() as u64;
@@ -1206,6 +1290,7 @@ impl<'a, D: BlockDevice + ?Sized> InterFs<'a, D> {
     /// file is large. A 2 GiB model cannot be resized that way on a 64 MiB
     /// heap, so the extent is resized in place instead.
     pub fn truncate_file(&mut self, path: &str, new_size: u64) -> Result<(), FsBackendError> {
+        self.ensure_writable()?;
         Self::validate_path(path)?;
         let (index, inode) = self.find_inode(path)?.ok_or(FsBackendError::FileNotFound)?;
         if new_size == inode.file_size {
@@ -1305,6 +1390,7 @@ impl<'a, D: BlockDevice + ?Sized> InterFs<'a, D> {
     }
 
     pub fn delete_file(&mut self, path: &str) -> Result<(), FsBackendError> {
+        self.ensure_writable()?;
         Self::validate_path(path)?;
         let (index, inode) = self.find_inode(path)?.ok_or(FsBackendError::FileNotFound)?;
         let txn = FsTransaction {
@@ -1337,11 +1423,14 @@ mod tests {
     struct SparseDevice {
         total: u32,
         sectors: BTreeMap<u32, [u8; SECTOR_SIZE]>,
+        /// How many sectors were written, so a test can prove a path wrote
+        /// nothing rather than only that it returned the right bytes.
+        writes: usize,
     }
 
     impl SparseDevice {
         fn new(total: u32) -> Self {
-            Self { total, sectors: BTreeMap::new() }
+            Self { total, sectors: BTreeMap::new(), writes: 0 }
         }
     }
 
@@ -1358,6 +1447,7 @@ mod tests {
         fn write_sector(&mut self, lba: u32, buf: &[u8; SECTOR_SIZE]) -> Result<(), BlockDeviceError> {
             if lba >= self.total { return Err(BlockDeviceError::LbaOutOfRange); }
             self.sectors.insert(lba, *buf);
+            self.writes += 1;
             Ok(())
         }
         fn sector_count(&self) -> u32 { self.total }
@@ -1405,8 +1495,7 @@ mod tests {
     /// The bitmap has to grow with the region, or the data region cannot be
     /// addressed at all.
     #[test]
-    fn the_bitmap_covers_the_whole_data_region() {
-        for total in [HALF_GB_SECTORS, SIX_GB_SECTORS] {
+    fn the_bitmap_covers_the_whole_data_region() {        for total in [HALF_GB_SECTORS, SIX_GB_SECTORS] {
             let layout = FsLayout::for_region(total).expect("a usable region");
             let bitmap_capacity = layout.bitmap_sectors as u64 * SECTOR_SIZE as u64 * 8;
             assert!(
@@ -1614,5 +1703,86 @@ mod tests {
         assert_eq!(fs.file_len("/models/large.gguf").expect("length"), (CHUNK * 6) as u64);
         let report = fs.check_integrity().expect("the filesystem is consistent after a resize");
         assert_eq!(report.used_inodes, 1);
+    }
+
+    /// The defect this pins: a read republished the superblock.
+    ///
+    /// WHY it matters: on the packaged single-disk image the filesystem region
+    /// starts inside the partition that holds the running kernel, so a read
+    /// that writes the superblock is a read that damages the image the device
+    /// is running from. The mount has to write nothing when there is nothing to
+    /// recover.
+    #[test]
+    fn a_read_only_mount_writes_nothing_when_there_is_nothing_to_recover() {
+        let mut dev = SparseDevice::new(HALF_GB_SECTORS);
+        {
+            let mut fs = InterFs::format_at(&mut dev, 0).expect("format");
+            fs.create_file("/data/hello", b"payload").expect("create");
+        }
+        let writes_before = dev.writes;
+        let mut out = [0u8; 16];
+        {
+            let mut fs = InterFs::mount_readonly_region(&mut dev, 0, HALF_GB_SECTORS).expect("read-only mount");
+            assert!(fs.is_readonly());
+            assert_eq!(fs.read_file("/data/hello", &mut out), Ok(7));
+            assert_eq!(&out[..7], b"payload");
+        }
+        assert_eq!(dev.writes, writes_before, "a read must not write a single sector");
+    }
+
+    /// A read-only handle is read-only: every write path refuses it.
+    #[test]
+    fn a_read_only_handle_refuses_every_write() {
+        let mut dev = SparseDevice::new(HALF_GB_SECTORS);
+        {
+            let mut fs = InterFs::format_at(&mut dev, 0).expect("format");
+            fs.create_file("/data/hello", b"payload").expect("create");
+        }
+        let writes_before = dev.writes;
+        {
+            let mut fs = InterFs::mount_readonly_region(&mut dev, 0, HALF_GB_SECTORS).expect("read-only mount");
+            assert_eq!(fs.write_file("/data/hello", b"other"), Err(FsBackendError::ReadOnly));
+            assert_eq!(fs.create_file("/data/new", b"other"), Err(FsBackendError::ReadOnly));
+            assert_eq!(fs.write_at("/data/hello", 0, b"other"), Err(FsBackendError::ReadOnly));
+            assert_eq!(fs.truncate_file("/data/hello", 0), Err(FsBackendError::ReadOnly));
+            assert_eq!(fs.delete_file("/data/hello"), Err(FsBackendError::ReadOnly));
+        }
+        assert_eq!(dev.writes, writes_before, "a refused write must not reach the device");
+    }
+
+    /// The one write a read-only mount may still make: the recovery of an
+    /// interrupted transaction, which has to settle the published inode
+    /// against the extents on the medium.
+    #[test]
+    fn a_read_only_mount_recovers_an_interrupted_transaction_and_then_refuses_writes() {
+        let mut dev = SparseDevice::new(HALF_GB_SECTORS);
+        InterFs::format_at(&mut dev, 0).expect("format");
+        // An interrupted create: the transaction names an extent the medium
+        // never received, so the recovery has to free it and clear the record.
+        let txn = FsTransaction {
+            op: TxnOp::Create as u8,
+            inode_index: 0,
+            old_used: false, old_size: 0, old_start: 0, old_count: 0,
+            new_used: true, new_size: SECTOR_SIZE as u64, new_start: 0, new_count: 1,
+        };
+        let mut encoded = [0u8; TXN_SIZE];
+        txn.encode(&mut encoded);
+        let mut sector = [0u8; SECTOR_SIZE];
+        dev.read_sector(0, &mut sector).expect("superblock");
+        sector[TXN_OFFSET..TXN_OFFSET + TXN_SIZE].copy_from_slice(&encoded);
+        dev.write_sector(0, &sector).expect("stage the interrupted transaction");
+
+        let writes_before = dev.writes;
+        {
+            let mut fs = InterFs::mount_readonly_region(&mut dev, 0, HALF_GB_SECTORS).expect("read-only mount");
+            assert!(fs.is_readonly());
+            assert_eq!(fs.write_file("/data/other", b"other"), Err(FsBackendError::ReadOnly));
+        }
+        assert!(dev.writes > writes_before, "the recovery had to republish the superblock");
+        let writes_after_recovery = dev.writes;
+        {
+            let _fs = InterFs::mount_readonly_region(&mut dev, 0, HALF_GB_SECTORS).expect("second mount");
+        }
+        assert_eq!(dev.writes, writes_after_recovery, "a settled region needs no recovery write");
     }
 }

@@ -270,11 +270,12 @@ pub fn init_block_filesystem() -> Result<(), FsBackendError> {
 
 pub fn load_data_file_with_device(device: &mut dyn BlockDevice, path: &str, out: &mut [u8]) -> Result<usize, FsBackendError> {
     let region = filesystem_region_sectors(device.sector_count())?;
-    // WHY the guard applies to a read as well: `mount_region` runs crash
-    // recovery, which republishes the superblock. There is no read-only mount in
-    // this backend, so "open it" and "write to it" are the same operation.
-    guard_region(device, BLOCK_FS_BASE_LBA, region, "InterFS mount")?;
-    let mut fs = InterFs::mount_region(device, BLOCK_FS_BASE_LBA, region)?;
+    // WHY the read-only mount: reading a file must not republish the
+    // superblock. The mount skips the recovery write when there is no
+    // interrupted transaction, and when there is one the recovery goes through
+    // the guarded path inside `mount_readonly_region`, so the boot area is
+    // still protected.
+    let mut fs = InterFs::mount_readonly_region(device, BLOCK_FS_BASE_LBA, region)?;
     fs.read_file(path, out)
 }
 
@@ -412,8 +413,7 @@ pub fn load_data_file_range_with_device(
     out: &mut [u8],
 ) -> Result<usize, FsBackendError> {
     let region = filesystem_region_sectors(device.sector_count())?;
-    guard_region(device, BLOCK_FS_BASE_LBA, region, "InterFS mount")?;
-    let mut fs = InterFs::mount_region(device, BLOCK_FS_BASE_LBA, region)?;
+    let mut fs = InterFs::mount_readonly_region(device, BLOCK_FS_BASE_LBA, region)?;
     fs.read_at(path, offset, out)
 }
 
@@ -460,8 +460,7 @@ pub fn data_file_len_with_device(
     path: &str,
 ) -> Result<u64, FsBackendError> {
     let region = filesystem_region_sectors(device.sector_count())?;
-    guard_region(device, BLOCK_FS_BASE_LBA, region, "InterFS mount")?;
-    let mut fs = InterFs::mount_region(device, BLOCK_FS_BASE_LBA, region)?;
+    let mut fs = InterFs::mount_readonly_region(device, BLOCK_FS_BASE_LBA, region)?;
     fs.file_len(path)
 }
 
@@ -544,8 +543,7 @@ pub fn load_provision_manifest_with_device(
     out: &mut [u8],
 ) -> Result<usize, FsBackendError> {
     let region = filesystem_region_sectors(device.sector_count())?;
-    guard_region(device, BLOCK_FS_BASE_LBA, region, "InterFS mount")?;
-    let mut fs = InterFs::mount_region(device, BLOCK_FS_BASE_LBA, region)?;
+    let mut fs = InterFs::mount_readonly_region(device, BLOCK_FS_BASE_LBA, region)?;
     fs.read_at(PROVISION_MANIFEST_PATH, 0, out)
 }
 

@@ -50,6 +50,8 @@ const ATA2_CONTROL_PORT: u16 = 0x376;
 const CMD_IDENTIFY: u8 = 0xEC;
 const CMD_READ_SECTORS: u8 = 0x20;
 const CMD_WRITE_SECTORS: u8 = 0x30;
+const CMD_READ_MULTIPLE_SECTORS: u8 = 0xC4;
+const CMD_WRITE_MULTIPLE_SECTORS: u8 = 0xC5;
 const CMD_CACHE_FLUSH: u8 = 0xE7;
 
 /// ATA Status bits.
@@ -86,6 +88,18 @@ pub struct AtaDrive {
     /// reads and reports absence instead of timing out on the console, because a
     /// provisioning channel that was never attached is not a fault.
     probe_only: bool,
+    /// Whether this drive has accepted the multi-sector commands, and whether
+    /// that is known yet.
+    ///
+    /// WHY the answer is remembered: a drive that refuses the multi-sector
+    /// command answers the refusal quickly, but a drive that simply never
+    /// asserts DRQ for the second sector of the transfer makes the caller wait
+    /// out the whole transfer patience. Remembering the refusal means the
+    /// single-sector path is used from the second request onwards, and the
+    /// guest is not paying a timeout on every read.
+    multi_sector_reads: Option<bool>,
+    /// The same, for writes.
+    multi_sector_writes: Option<bool>,
 }
 
 impl AtaDrive {
@@ -107,6 +121,8 @@ impl AtaDrive {
             model_name: String::new(),
             is_master: true,
             probe_only: false,
+            multi_sector_reads: None,
+            multi_sector_writes: None,
         }
     }
 
@@ -128,6 +144,8 @@ impl AtaDrive {
             model_name: String::new(),
             is_master: false,
             probe_only: false,
+            multi_sector_reads: None,
+            multi_sector_writes: None,
         }
     }
 
@@ -163,6 +181,8 @@ impl AtaDrive {
             // 0xE0 values the primary master does.
             is_master: true,
             probe_only: is_probe,
+            multi_sector_reads: None,
+            multi_sector_writes: None,
         }
     }
 
@@ -264,6 +284,89 @@ impl AtaDrive {
         Err(AtaError::Timeout)
     }
 
+    /// Selects the drive and programs the sector count and the LBA registers.
+    ///
+    /// WHY one helper: the multi-sector commands and the single-sector command
+    /// address the same registers, and a transfer that programmed them
+    /// differently from the single-sector path would be a second, subtly
+    /// different addressing scheme in the same driver.
+    fn program_transfer(&mut self, lba: u32, sectors: u32) {
+        unsafe {
+            let drive_head = (if self.is_master { 0xE0 } else { 0xF0 }) | ((lba >> 24) & 0x0F) as u8;
+            self.drive_head_port.write(drive_head);
+            self.delay_400ns();
+            self.sector_count_port.write(sectors as u8);
+            self.lba_low_port.write((lba & 0xFF) as u8);
+            self.lba_mid_port.write(((lba >> 8) & 0xFF) as u8);
+            self.lba_high_port.write(((lba >> 16) & 0xFF) as u8);
+        }
+    }
+
+    /// Reads `sectors` sectors with one multi-sector command.
+    ///
+    /// WHY the per-sector handshake: a device that implements the multi-sector
+    /// read command still hands the data over one sector at a time, dropping
+    /// and re-asserting DRQ between them. Reading 16 sectors as one block of
+    /// words would take the second sector's bytes while the drive was still
+    /// asserting DRQ for the first.
+    fn read_multiple_sectors(&mut self, lba: u32, sectors: u32, buffer: &mut [u8]) -> Result<(), AtaError> {
+        unsafe {
+            self.program_transfer(lba, sectors);
+            self.cmd_port.write(CMD_READ_MULTIPLE_SECTORS);
+            self.delay_400ns();
+            for index in 0..sectors as usize {
+                let status = self.wait_not_busy().map_err(map_block_error)?;
+                if let Some(error) = ata_status_error(status) { return Err(error); }
+                self.wait_drq().map_err(map_block_error)?;
+                let base = index * SECTOR_SIZE;
+                for word in 0..256 {
+                    let value = self.data_port.read();
+                    buffer[base + word * 2] = (value & 0xFF) as u8;
+                    buffer[base + word * 2 + 1] = (value >> 8) as u8;
+                }
+            }
+            let status = self.wait_not_busy().map_err(map_block_error)?;
+            if let Some(error) = ata_status_error(status) { return Err(error); }
+            Ok(())
+        }
+    }
+
+    /// Writes `sectors` sectors with one multi-sector command.
+    fn write_multiple_sectors(&mut self, lba: u32, sectors: u32, buffer: &[u8]) -> Result<(), AtaError> {
+        unsafe {
+            self.program_transfer(lba, sectors);
+            self.cmd_port.write(CMD_WRITE_MULTIPLE_SECTORS);
+            self.delay_400ns();
+            for index in 0..sectors as usize {
+                let status = self.wait_not_busy().map_err(map_block_error)?;
+                if let Some(error) = ata_status_error(status) { return Err(error); }
+                self.wait_drq().map_err(map_block_error)?;
+                let base = index * SECTOR_SIZE;
+                for word in 0..256 {
+                    let value = (buffer[base + word * 2] as u16) | ((buffer[base + word * 2 + 1] as u16) << 8);
+                    self.data_port.write(value);
+                }
+            }
+            let status = self.wait_not_busy().map_err(map_block_error)?;
+            if let Some(error) = ata_status_error(status) { return Err(error); }
+            Ok(())
+        }
+    }
+
+    /// Clears the error state a refused command left behind.
+    ///
+    /// WHY both registers are read: the status register holds the pending
+    /// interrupt and the error register holds the reason. A drive that is asked
+    /// for the next transfer while the previous error is still latched answers
+    /// the next command with the old error, so the fallback would fail for a
+    /// reason that has nothing to do with the data it is trying to read.
+    fn clear_error_state(&mut self) {
+        unsafe {
+            let _ = self._error_port.read();
+            let _ = self.status_port.read();
+        }
+    }
+
     /// Probes the drive using the ATA `IDENTIFY` command (0xEC).
     pub fn identify(&mut self) -> Result<(), AtaError> {
         unsafe {
@@ -339,6 +442,19 @@ fn ata_status_error(status: u8) -> Option<BlockDeviceError> {
     } else {
         None
     }
+}
+
+/// The sector count one multi-sector command may carry for a buffer of `bytes`.
+///
+/// WHY the bound is checked here rather than at the call site: the command
+/// programs the count into an eight-bit register, and a count of zero means
+/// "256 sectors" to the drive. A buffer that does not fit the transport's
+/// limit has to be refused, not truncated.
+fn multi_sector_count(bytes: usize) -> Option<u32> {
+    if bytes == 0 || bytes % SECTOR_SIZE != 0 { return None; }
+    let sectors = bytes / SECTOR_SIZE;
+    if sectors > crate::storage::block::MAX_MULTI_SECTOR_TRANSFER { return None; }
+    Some(sectors as u32)
 }
 
 impl BlockDevice for AtaDrive {
@@ -440,6 +556,87 @@ impl BlockDevice for AtaDrive {
                 return Err(error);
             }
             Ok(())
+        }
+    }
+
+    /// Reads several sectors with one command, falling back to the
+    /// single-sector path when the drive refuses the command.
+    ///
+    /// WHY the fallback lives here and not in the caller: a drive that answers
+    /// ERR or ABRT to the multi-sector command is a drive that can still be
+    /// read one sector at a time, and reporting that as a disk failure would be
+    /// a claim about the hardware that the hardware itself contradicts. The
+    /// refusal is remembered, so the drive is asked once and the single-sector
+    /// path is used from then on.
+    fn read_multi_sector(&mut self, lba: u32, buffer: &mut [u8]) -> Result<bool, BlockDeviceError> {
+        if self.multi_sector_reads == Some(false) {
+            return Ok(false);
+        }
+        let Some(sectors) = multi_sector_count(buffer.len()) else {
+            return Err(BlockDeviceError::InvalidBuffer);
+        };
+        if self.total_sectors > 0 {
+            let end = lba.checked_add(sectors).ok_or(BlockDeviceError::LbaOutOfRange)?;
+            if end > self.total_sectors { return Err(BlockDeviceError::LbaOutOfRange); }
+        }
+        match self.read_multiple_sectors(lba, sectors, buffer) {
+            Ok(()) => {
+                if self.multi_sector_reads.is_none() {
+                    crate::serial_println!(
+                        "[ATA] this drive accepted the multi-sector read command."
+                    );
+                }
+                self.multi_sector_reads = Some(true);
+                Ok(true)
+            }
+            Err(_) => {
+                self.multi_sector_reads = Some(false);
+                self.clear_error_state();
+                crate::serial_println!(
+                    "[ATA] this drive refused the multi-sector read command; using one sector per transfer."
+                );
+                Ok(false)
+            }
+        }
+    }
+
+    /// Writes several sectors with one command, falling back to the
+    /// single-sector path when the drive refuses the command.
+    ///
+    /// WHY the fallback is safe here: every sector of the request carries the
+    /// same bytes, so writing them again after a failed multi-sector command
+    /// leaves the medium holding either the old content or the new content --
+    /// the interrupted command may have written some of them, and the fallback
+    /// rewrites all of them with the same data.
+    fn write_multi_sector(&mut self, lba: u32, buffer: &[u8]) -> Result<bool, BlockDeviceError> {
+        if self.multi_sector_writes == Some(false) {
+            return Ok(false);
+        }
+        let Some(sectors) = multi_sector_count(buffer.len()) else {
+            return Err(BlockDeviceError::InvalidBuffer);
+        };
+        if self.total_sectors > 0 {
+            let end = lba.checked_add(sectors).ok_or(BlockDeviceError::LbaOutOfRange)?;
+            if end > self.total_sectors { return Err(BlockDeviceError::LbaOutOfRange); }
+        }
+        match self.write_multiple_sectors(lba, sectors, buffer) {
+            Ok(()) => {
+                if self.multi_sector_writes.is_none() {
+                    crate::serial_println!(
+                        "[ATA] this drive accepted the multi-sector write command."
+                    );
+                }
+                self.multi_sector_writes = Some(true);
+                Ok(true)
+            }
+            Err(_) => {
+                self.multi_sector_writes = Some(false);
+                self.clear_error_state();
+                crate::serial_println!(
+                    "[ATA] this drive refused the multi-sector write command; using one sector per transfer."
+                );
+                Ok(false)
+            }
         }
     }
 
@@ -562,5 +759,14 @@ mod tests {
         assert_eq!(ata_status_error(STATUS_ERR), Some(BlockDeviceError::DeviceFault));
         assert_eq!(ata_status_error(STATUS_DF), Some(BlockDeviceError::DeviceFault));
         assert_eq!(ata_status_error(STATUS_RDY | STATUS_DRQ), None);
+    }
+
+    #[test]
+    fn a_multi_sector_request_is_bounded_by_the_transport_limit() {
+        assert_eq!(multi_sector_count(SECTOR_SIZE), Some(1));
+        assert_eq!(multi_sector_count(SECTOR_SIZE * 16), Some(16));
+        assert_eq!(multi_sector_count(SECTOR_SIZE * 17), None);
+        assert_eq!(multi_sector_count(0), None);
+        assert_eq!(multi_sector_count(SECTOR_SIZE + 1), None);
     }
 }
