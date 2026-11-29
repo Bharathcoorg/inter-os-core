@@ -19,8 +19,10 @@ the bytes it was given were verified against the digest on the media.
 WHAT IS PROVEN HERE, and what is not: the slot state is durable on a real
 virtual disk, an interrupted update leaves the previous generation selected, a
 failed trial boot rolls back to the previous slot, and the image that boots is
-the image the metadata names. What is NOT proven here is a guest kernel that
-reads the A/B region itself; that part of the device does not exist yet.
+the image the metadata names. The running guest reads the same media itself
+and reports what it holds (see `kernel/src/ota.rs`). What is NOT proven here
+is a guest kernel that *chooses* the slot: that decision happens before the
+kernel exists, and the guest's own console line says so on every boot.
 """
 
 from __future__ import annotations
@@ -153,8 +155,20 @@ def parse_tool_output(text: str) -> dict:
     return values
 
 
-def select_boot_slot(disk: Path, extract_to: Path, base_lba: int = 2048,
-                     slot_sectors: int = 32 * 1024) -> SlotSelection:
+# The platform's OTA geometry.
+#
+# WHY THESE NUMBERS ARE RESTATED HERE: this helper cannot import the Rust
+# crate, and a second literal in a second language is a second chance to
+# disagree about where a slot lives. `tests/test_ota_durable_ab.py` pins these
+# two values to `interos_ota::store::X86_PHONE_OTA_BASE_LBA` and
+# `X86_PHONE_OTA_SLOT_SECTORS`, which are the numbers the host tool and the
+# kernel read.
+OTA_BASE_LBA = 2048
+OTA_SLOT_SECTORS = 32 * 1024
+
+
+def select_boot_slot(disk: Path, extract_to: Path, base_lba: int = OTA_BASE_LBA,
+                     slot_sectors: int = OTA_SLOT_SECTORS) -> SlotSelection:
     """The slot the device must boot, with its verified bytes on disk."""
     result = run_tool(
         "select", "--disk", str(disk), str(extract_to),

@@ -32,6 +32,14 @@ of the slot it was writing, and a rollback onto a destroyed slot is a device
 with no bootable slot -- a real failure, and one this suite does not hide by
 arranging for it not to happen.
 
+  4. THE GUEST READS THE SAME MEDIA. The running kernel opens the OTA disk on
+     the secondary channel, reads the durable metadata with the crate's own
+     rules, reports which slot the media's policy selects, and re-hashes the
+     selected slot's bytes against the digest in their own header. The guest
+     says on its console that the host made the boot decision, because that
+     is the truth: the kernel starts after the decision, so it can read and
+     attest the media but cannot own the choice.
+
 WHERE THE SELECTION HAPPENS: the boot path (tools/ota_qemu.py) asks the
 repository's own durable A/B subsystem which slot may be booted, reads that
 slot's bytes back from the disk and verifies them against the digest the media
@@ -39,7 +47,8 @@ names, and boots QEMU with exactly those bytes. The x86 BIOS image is produced
 by the `bootloader` crate, which owns the MBR stage and does not read an A/B
 region, so the slot choice is made by the boot path rather than inside the
 guest kernel. That limitation is stated here rather than hidden: a guest
-kernel that reads the A/B region itself does not exist yet.
+kernel that *chooses* the slot does not exist yet, and the guest's own console
+says so on every boot.
 """
 
 from __future__ import annotations
@@ -226,6 +235,44 @@ def scenario_rollback(disk: Path) -> None:
     log("  [OK] the failed trial boot rolled the device back to the previous image.")
 
 
+def scenario_guest_reads_durable_media(disk: Path) -> None:
+    """The running guest reads the A/B media itself, and says what it found.
+
+    WHY THIS SCENARIO EXISTS: the other scenarios prove the host's side of the
+    A/B contract -- that the media is durable, that an interrupted update
+    changes nothing, that a failed trial rolls back. They prove it by reading
+    the disk from the host. This one proves that the guest kernel, running on
+    the device, opens the same media, reads the same durable metadata, asks
+    the same policy which slot may boot, and re-hashes the selected slot's
+    bytes against the digest in its own header.
+
+    WHAT THE GUEST DOES NOT DO, and what its own console line says: it does
+    not choose the slot. The boot decision was made before the kernel
+    existed, by the host. A guest that claims otherwise would be claiming a
+    capability the platform does not have.
+    """
+    log("\n--- [SCENARIO 4: the guest reads the durable A/B media] ---")
+    log(f"[SETUP] disk: {disk}")
+    stage(disk, PRODUCTION_IMAGE, 1)
+    selection = select(disk, "s4_staged.img")
+    require(selection.version == 1, "the device did not select the staged image")
+    evidence = boot(disk, selection, "scenario 4 guest read")
+
+    console = evidence.serial_log
+    require("[ATA] staging channel:" in console,
+            "the guest never found the OTA disk on the secondary channel")
+    require("[OTA] durable media:" in console,
+            "the guest never reported the durable media's state")
+    require("[OTA] the media's policy selects slot" in console,
+            "the guest never reported which slot the media's policy selects")
+    require("[OTA] the selected slot's bytes match the digest in its own header" in console,
+            "the guest did not verify the selected slot's bytes against its header digest")
+    require("[OTA] device-side slot selection is not implemented" in console,
+            "the guest did not say that the host made the boot decision")
+    log("  [OK] the guest read the durable media, checked the selected slot's bytes, "
+        "and named whose decision booted the device.")
+
+
 def main() -> int:
     log("=" * 74)
     log("  InterOS Core — A/B OTA update path on a real virtual disk")
@@ -247,6 +294,7 @@ def main() -> int:
     scenario_update_is_durable(WORK / "update.img")
     scenario_interrupted_update(WORK / "interrupted.img")
     scenario_rollback(WORK / "rollback.img")
+    scenario_guest_reads_durable_media(WORK / "guest_read.img")
 
     log("\n" + "=" * 74)
     log("  A/B OTA update path on a real virtual disk: ALL PASS")

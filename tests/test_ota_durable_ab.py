@@ -179,18 +179,43 @@ def _slot_publish_faults(store: str) -> list:
         faults.append("the slot header is published before the image's bytes are written")
 
     # The reader has to re-hash the bytes that come back, or a torn image is
-    # indistinguishable from a whole one.
+    # indistinguishable from a whole one. The check lives in the borrowed
+    # reader the store's own method calls, so both bodies are read.
     read_body = without_comments(
         function_body(
             store, "fn read_slot(&mut self, slot: Slot) -> Result<Option<Vec<u8>>, OtaError>"
         )
     )
-    if "sha256(&out)" not in read_body:
+    free_body = without_comments(_block_after(store, "pub fn read_slot_from"))
+    combined = read_body + free_body
+    if "sha256(&out)" not in combined and "hasher.finalize()" not in combined:
         faults.append("the slot reader no longer hashes the bytes it read back")
-    if "SlotDigestMismatch" not in read_body:
+    if "SlotDigestMismatch" not in combined:
         faults.append("a slot whose bytes do not match its header is not refused")
 
     return faults
+
+
+def _block_after(text: str, marker: str) -> str:
+    """The brace-balanced block that follows `marker`.
+
+    A function whose parameters are written one per line puts its opening
+    brace several lines after its name, so the block is found by scanning
+    forward from the name rather than by looking for a brace right after it.
+    """
+    at = text.find(marker)
+    if at < 0:
+        raise AssertionError(f"no {marker!r} in the source")
+    brace = text.index("{", at)
+    depth = 0
+    for index in range(brace, len(text)):
+        if text[index] == "{":
+            depth += 1
+        elif text[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[brace:index]
+    raise AssertionError(f"unbalanced braces after {marker!r}")
 
 
 def _rollback_faults(policy: str, state: str) -> list:
@@ -266,6 +291,107 @@ def test_the_boot_policy_never_selects_an_unproven_slot():
     """An interrupted update leaves a candidate that must not be booted."""
     faults = _boot_policy_faults(source("policy.rs"))
     assert not faults, faults
+
+
+def _constant_u32(text: str, name: str):
+    """The value of a `pub const NAME: u32 = <expr>;` declaration.
+
+    The expression is a product of literals, so it is read as one rather than
+    as a number: the source states the size the way a reader understands it
+    (`32 * 1024`), and the contract checks the value it means.
+    """
+    match = re.search(rf"pub const {name}: u32 = ([0-9 *]+);", text)
+    if not match:
+        match = re.search(rf"^{name} = ([0-9 *]+)$", text, re.MULTILINE)
+    if not match:
+        return None
+    if not re.fullmatch(r"[0-9 *]+", match.group(1)):
+        return None
+    return eval(match.group(1), {"__builtins__": {}}, {})  # noqa: S307 - digits and multiplication only
+
+
+def _ota_geometry_faults(store: str, tool: str, python: str) -> list:
+    """Faults in the three places that name the platform's OTA geometry."""
+    faults = []
+    base = _constant_u32(store, "X86_PHONE_OTA_BASE_LBA")
+    sectors = _constant_u32(store, "X86_PHONE_OTA_SLOT_SECTORS")
+    if base is None or sectors is None:
+        faults.append("the crate no longer names the platform's OTA base and slot size")
+        return faults
+    if base != 2048:
+        faults.append(f"the OTA base is {base}, not 2048")
+    if sectors != 32 * 1024:
+        faults.append(f"the OTA slot size is {sectors}, not {32 * 1024}")
+    if "pub const fn x86_phone_ota_region() -> Layout" not in store:
+        faults.append("the crate no longer offers the platform's geometry as one constructor")
+    # The host tool must read the crate's numbers, not carry its own.
+    for constant in ("X86_PHONE_OTA_BASE_LBA", "X86_PHONE_OTA_SLOT_SECTORS"):
+        if f"interos_ota::store::{constant}" not in tool:
+            faults.append(f"the host tool no longer reads {constant} from the crate")
+    # The Python helper cannot import Rust, so its literals are pinned here.
+    python_base = _constant_u32(python, "OTA_BASE_LBA")
+    python_sectors = _constant_u32(python, "OTA_SLOT_SECTORS")
+    if python_base != base:
+        faults.append("the Python helper's base LBA drifted from the crate's")
+    if python_sectors != sectors:
+        faults.append("the Python helper's slot size drifted from the crate's")
+    if "base_lba: int = OTA_BASE_LBA" not in python or "slot_sectors: int = OTA_SLOT_SECTORS" not in python:
+        faults.append("the Python helper's defaults no longer come from its named constants")
+    return faults
+
+
+def test_one_geometry_names_where_the_platform_keeps_its_slots():
+    """The host tool, the kernel and the guest read the same slot geometry.
+
+    WHY THIS IS A CONTRACT AND NOT A COMMENT: the OTA region is a set of fixed
+    sector offsets. The host tool writes a slot at those offsets, the kernel
+    refuses to place an update region on a disk that already has one, and the
+    guest reads the same regions when it reports what the media holds. A
+    disagreement is an update that writes over the wrong sectors, and it is
+    invisible until an image stops booting.
+    """
+    faults = _ota_geometry_faults(
+        source("store.rs"),
+        (ROOT / "crates" / "ota-qemu-tool" / "src" / "main.rs").read_text(encoding="utf-8"),
+        (ROOT / "tools" / "ota_qemu.py").read_text(encoding="utf-8"),
+    )
+    assert not faults, faults
+
+
+def test_the_guest_reads_the_durable_media_through_the_crate_s_own_rules():
+    """The running kernel reads the A/B media with the crate's rules, not its own.
+
+    WHY THIS IS A CONTRACT: the guest and the host tool must answer the same
+    question -- which slot may boot -- with the same rules. A second copy of
+    the policy in the kernel is a second answer, and the two would drift. The
+    guest must also keep saying out loud that the host made the boot decision:
+    a kernel that starts after the boot decision cannot own it, and a log that
+    lets a reader believe otherwise is worse than no log.
+    """
+    kernel_ota = (ROOT / "kernel" / "src" / "ota.rs").read_text(encoding="utf-8")
+    main = (ROOT / "kernel" / "src" / "main.rs").read_text(encoding="utf-8")
+    faults = _guest_read_faults(kernel_ota)
+    if "kernel::ota::report_durable_ota_state()" not in main:
+        faults.append("the boot path no longer reads the durable A/B media")
+    assert not faults, faults
+
+
+def _guest_read_faults(kernel_ota: str) -> list:
+    """Faults in the guest's reading of the durable media."""
+    faults = []
+    if not re.search(r"select_boot_slot\(&", kernel_ota):
+        faults.append(
+            "the guest no longer asks the crate's own boot policy which slot may be booted"
+        )
+    if "select_latest" not in kernel_ota:
+        faults.append("the guest no longer chooses between the two metadata copies")
+    if "Layout::x86_phone_ota_region()" not in kernel_ota:
+        faults.append("the guest no longer reads the platform's OTA geometry from the crate")
+    if "verify_slot_from" not in kernel_ota:
+        faults.append("the guest no longer re-hashes the selected slot's bytes")
+    if "device-side slot selection is not implemented" not in kernel_ota:
+        faults.append("the guest no longer says that the host made the boot decision")
+    return faults
 
 
 def test_the_durable_ab_contract_can_fail():
@@ -389,3 +515,29 @@ def test_the_durable_ab_contract_can_fail():
         "no longer asks whether the active slot may be booted" in fault
         for fault in _boot_policy_faults(boot_anything)
     ), "a boot policy that boots anything passed"
+
+    # 7. The guest reads the media with its own rules instead of the crate's.
+    kernel_ota = (ROOT / "kernel" / "src" / "ota.rs").read_text(encoding="utf-8")
+    assert not _guest_read_faults(kernel_ota)
+    own_policy = kernel_ota.replace(
+        "select_boot_slot(&state)",
+        "if state.slot_a.status.is_bootable() { Some(state.active_slot) } else { None }",
+        1,
+    )
+    assert own_policy != kernel_ota, "the guest read the detector watches moved; this fixture is stale"
+    assert any(
+        "no longer asks the crate's own boot policy" in fault
+        for fault in _guest_read_faults(own_policy)
+    ), "a guest that answers with its own policy passed"
+
+    # 8. The guest stops saying whose boot decision it was.
+    quiet = kernel_ota.replace(
+        "device-side slot selection is not implemented",
+        "the device selected its own slot",
+        1,
+    )
+    assert quiet != kernel_ota, "the guest's truth line the detector watches moved; this fixture is stale"
+    assert any(
+        "no longer says that the host made the boot decision" in fault
+        for fault in _guest_read_faults(quiet)
+    ), "a guest that hides who made the boot decision passed"

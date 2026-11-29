@@ -42,9 +42,14 @@ use interos_ota::state::{OtaError, Slot, SlotStatus, SECTOR_SIZE};
 use interos_ota::store::{BlockDevice, BlockDeviceOtaStore, BlockError, Layout};
 
 /// Default first sector of the OTA region on the disk.
-const DEFAULT_BASE_LBA: u32 = 2048;
+///
+/// WHY IT IS THE CRATE'S CONSTANT AND NOT A LITERAL HERE: the kernel and the
+/// guest read the same geometry from `interos-ota`, and a second copy of the
+/// number in this tool is a second chance to write a slot somewhere the rest
+/// of the platform does not look.
+const DEFAULT_BASE_LBA: u32 = interos_ota::store::X86_PHONE_OTA_BASE_LBA;
 /// Default sectors reserved for one slot's image (16 MiB).
-const DEFAULT_SLOT_SECTORS: u32 = 32 * 1024;
+const DEFAULT_SLOT_SECTORS: u32 = interos_ota::store::X86_PHONE_OTA_SLOT_SECTORS;
 
 /// A raw disk file presented to the OTA store as a block device.
 struct FileBlockDevice {

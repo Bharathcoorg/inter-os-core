@@ -3,16 +3,22 @@
 
 //! The durable, block-device-backed A/B slot store.
 //!
-//! WHAT IS ON THE MEDIA, in plain words:
+//! WHAT IS ON THE MEDIA, in plain words, for the geometry the x86 QEMU phone
+//! uses (`x86_phone_ota_region`):
 //!
 //! ```text
-//!   LBA 2048   metadata copy A   (one sector: state + generation + digest)
-//!   LBA 2049   metadata copy B   (one sector: state + generation + digest)
-//!   LBA 2050   slot A header     (one sector: image length + image digest)
-//!   LBA 2051.. slot A image      (up to 64 sectors = 32 KiB)
-//!   LBA 2115   slot B header
-//!   LBA 2116.. slot B image
+//!   LBA 2048    metadata copy A   (one sector: state + generation + digest)
+//!   LBA 2049    metadata copy B   (one sector: state + generation + digest)
+//!   LBA 2050    slot A header     (one sector: image length + image digest)
+//!   LBA 2051..  slot A image      (up to 32768 sectors = 16 MiB)
+//!   LBA 34819   slot B header
+//!   LBA 34820.. slot B image      (up to 32768 sectors = 16 MiB)
 //! ```
+//!
+//! The same shape holds at any other base or slot size -- `Layout::at` is the
+//! only place the numbers are computed -- but the numbers themselves are named
+//! once, here, so the host tool, the kernel and the guest read the same
+//! geometry instead of three literals that can drift apart.
 //!
 //! THE INVARIANTS THIS FILE ENCODES:
 //!
@@ -37,13 +43,26 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::sha256::{constant_time_eq_32, sha256};
+use crate::sha256::{constant_time_eq_32, sha256, Sha256};
 use crate::state::{
     select_latest, MetadataRecord, OtaError, OtaState, Slot, SECTOR_SIZE,
 };
 
 /// Slot header magic: "INTR_SLH" (Inter OS SLOT Header).
 pub const SLOT_HEADER_MAGIC: [u8; 8] = *b"INTR_SLH";
+
+/// The first sector of the OTA region on the x86 QEMU phone's OTA device.
+///
+/// WHY IT IS NOT ZERO: the OTA device is a disk that may also carry a
+/// partition table, and an update write that could reach the first sectors
+/// would overwrite it. One mebibyte of reserved space keeps the two apart.
+pub const X86_PHONE_OTA_BASE_LBA: u32 = 2048;
+
+/// The sectors reserved for one slot's image on the x86 QEMU phone (16 MiB).
+///
+/// WHY 16 MiB: it holds the phone's boot image with room to spare, and the
+/// QEMU journey that installs a second image writes a payload of this order.
+pub const X86_PHONE_OTA_SLOT_SECTORS: u32 = 32 * 1024;
 
 /// Slot header format version.
 pub const SLOT_HEADER_VERSION: u32 = 1;
@@ -147,8 +166,27 @@ impl Layout {
     /// The layout used on the dedicated OTA device: it starts one mebibyte
     /// into the disk, so the first sectors of a disk that also carries a
     /// partition table are never in range of an OTA write.
+    ///
+    /// WHY THIS IS NOT THE PLATFORM'S GEOMETRY: this is the compact layout the
+    /// crate's own host tests use, so an in-memory fake device of a few
+    /// thousand sectors can hold a whole OTA region. The geometry the x86 QEMU
+    /// phone actually uses is `x86_phone_ota_region`, and the host tool, the
+    /// kernel and the guest all read their numbers from there.
     pub const fn default_ota_region() -> Layout {
         Layout::at(2048, 64)
+    }
+
+    /// The OTA geometry of the x86 QEMU phone: metadata at 2048 and 2049, and
+    /// 16 MiB of image space per slot.
+    ///
+    /// WHY THE NUMBERS ARE NAMED HERE AND NOT IN THE CALLERS: the host tool
+    /// writes this geometry, the kernel refuses to place an update region on a
+    /// disk that already carries one, and the guest reads the same regions when
+    /// it reports what the durable media holds. Three literals in three places
+    /// are three chances to disagree about where a slot lives, and a
+    /// disagreement here is an update that writes over the wrong sectors.
+    pub const fn x86_phone_ota_region() -> Layout {
+        Layout::at(X86_PHONE_OTA_BASE_LBA, X86_PHONE_OTA_SLOT_SECTORS)
     }
 
     /// The first sector of a slot's header.
@@ -410,33 +448,99 @@ impl<D: BlockDevice> OtaStore for BlockDeviceOtaStore<D> {
     }
 
     fn read_slot(&mut self, slot: Slot) -> Result<Option<Vec<u8>>, OtaError> {
-        let header = self.read_sector(self.layout.slot_base(slot))?;
-        if header[0..8] != SLOT_HEADER_MAGIC {
-            // No header: the slot holds no published image.
-            return Ok(None);
-        }
-        let (len, digest) = decode_slot_header(&header)?;
-        let capacity = self.layout.slot_capacity_bytes();
-        if len as usize > capacity {
-            return Err(OtaError::SlotContentTooLarge);
-        }
-        let mut out = vec![0u8; len as usize];
-        let payload_base = self.layout.slot_payload_base(slot);
-        let mut written = 0usize;
-        while written < out.len() {
-            let index = written / SECTOR_SIZE;
-            let sector = self.read_sector(payload_base + index as u32)?;
-            let take = (out.len() - written).min(SECTOR_SIZE);
-            out[written..written + take].copy_from_slice(&sector[..take]);
-            written += take;
-        }
-        // The bytes that came back are hashed again here. This is the check
-        // that makes a torn image detectable (invariant I5).
-        if !constant_time_eq_32(&sha256(&out), &digest) {
-            return Err(OtaError::SlotDigestMismatch);
-        }
-        Ok(Some(out))
+        read_slot_from(&mut self.device, &self.layout, slot)
     }
+}
+
+/// Reads a slot's published image off `device`, verifying it against the
+/// digest its own header names.
+///
+/// WHY THIS IS A FREE FUNCTION AND NOT ONLY A STORE METHOD: the guest reads
+/// the media after the boot decision, with a device it already owns and does
+/// not hand over. A free function over a borrowed device is what lets the
+/// kernel check the slot it is looking at without moving the drive into a
+/// store and back out of it again.
+pub fn read_slot_from<D: BlockDevice>(
+    device: &mut D,
+    layout: &Layout,
+    slot: Slot,
+) -> Result<Option<Vec<u8>>, OtaError> {
+    let header = read_sector(device, layout.slot_base(slot))?;
+    if header[0..8] != SLOT_HEADER_MAGIC {
+        // No header: the slot holds no published image.
+        return Ok(None);
+    }
+    let (len, digest) = decode_slot_header(&header)?;
+    let capacity = layout.slot_capacity_bytes();
+    if len as usize > capacity {
+        return Err(OtaError::SlotContentTooLarge);
+    }
+    let mut out = vec![0u8; len as usize];
+    let payload_base = layout.slot_payload_base(slot);
+    let mut written = 0usize;
+    while written < out.len() {
+        let index = written / SECTOR_SIZE;
+        let sector = read_sector(device, payload_base + index as u32)?;
+        let take = (out.len() - written).min(SECTOR_SIZE);
+        out[written..written + take].copy_from_slice(&sector[..take]);
+        written += take;
+    }
+    // The bytes that came back are hashed again here. This is the check
+    // that makes a torn image detectable (invariant I5).
+    if !constant_time_eq_32(&sha256(&out), &digest) {
+        return Err(OtaError::SlotDigestMismatch);
+    }
+    Ok(Some(out))
+}
+
+/// Reads one sector through the store's narrow block contract.
+fn read_sector<D: BlockDevice>(
+    device: &mut D,
+    lba: u32,
+) -> Result<[u8; SECTOR_SIZE], OtaError> {
+    let mut sector = [0u8; SECTOR_SIZE];
+    device
+        .read_sector(lba, &mut sector)
+        .map_err(|_| OtaError::PersistenceFailed)?;
+    Ok(sector)
+}
+
+/// Checks a slot's published image against the digest its own header names,
+/// without holding the image in memory.
+///
+/// WHY THE STREAMING FORM EXISTS: the image is up to sixteen mebibytes, and
+/// the reader may be a kernel with no room for it. The bytes are hashed as
+/// they come off the device, so the same check costs one sector of memory.
+pub fn verify_slot_from<D: BlockDevice>(
+    device: &mut D,
+    layout: &Layout,
+    slot: Slot,
+) -> Result<Option<u32>, OtaError> {
+    let header = read_sector(device, layout.slot_base(slot))?;
+    if header[0..8] != SLOT_HEADER_MAGIC {
+        // No header: the slot holds no published image.
+        return Ok(None);
+    }
+    let (len, digest) = decode_slot_header(&header)?;
+    let capacity = layout.slot_capacity_bytes();
+    if len as usize > capacity {
+        return Err(OtaError::SlotContentTooLarge);
+    }
+    let payload_base = layout.slot_payload_base(slot);
+    let mut hasher = Sha256::new();
+    let mut remaining = len as usize;
+    let mut index = 0u32;
+    while remaining > 0 {
+        let sector = read_sector(device, payload_base + index)?;
+        let take = remaining.min(SECTOR_SIZE);
+        hasher.update(&sector[..take]);
+        remaining -= take;
+        index += 1;
+    }
+    if !constant_time_eq_32(&hasher.finalize(), &digest) {
+        return Err(OtaError::SlotDigestMismatch);
+    }
+    Ok(Some(len))
 }
 
 /// Encodes a slot header naming an image.

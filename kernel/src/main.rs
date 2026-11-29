@@ -321,14 +321,22 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         Err(e) => serial_println!("[WARN] Persistent InterFS unavailable: {:?}", e),
     }
 
-    // 10a. Resolve the boot integrity profile before the VFS seeds the policy
+    // 10a. Read the durable A/B media, when the platform has one attached.
+    //
+    // WHY this runs here and not later: the OTA device is a separate disk, and
+    // the reading needs the ATA driver, which is online by now. It is a
+    // read-back of what the media holds -- the host chose the slot before
+    // QEMU started, and the console line says so.
+    kernel::ota::report_durable_ota_state();
+
+    // 10b. Resolve the boot integrity profile before the VFS seeds the policy
     // file: the profile decides what the device says about itself, and the
     // device-side request lives on the disk that was just mounted. A verified
     // build refuses a request for the development profile here, so nothing
     // downstream can talk it out of the profile it shipped with.
     let policy_selection = kernel::storage::verified::resolve_boot_policy();
 
-    // 10b. Virtual Filesystem (VFS) Initialization & Package Runtime
+    // 10c. Virtual Filesystem (VFS) Initialization & Package Runtime
     serial_println!("\n--- [Initializing Virtual Filesystem & Package Runtime] ---");
     // Persistent storage is now ready; recovery/update journals are restored before userspace starts.
     kernel::recovery::init();
@@ -336,7 +344,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 
     kernel::fs::init();
 
-    // 10c. Authenticate the protected system objects before userspace starts.
+    // 10d. Authenticate the protected system objects before userspace starts.
     //
     // WHY this runs here and not inside the VFS seed: the profile decides what
     // a failed authentication means, and the profile is only known once the

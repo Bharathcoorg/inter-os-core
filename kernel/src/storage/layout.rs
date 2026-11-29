@@ -17,6 +17,12 @@
 //! filesystem starts at LBA 4096. The update region therefore cannot share the
 //! data disk, and this module is where that fact is stated and checked rather
 //! than left to whoever adds the next region.
+//!
+//! WHY THE UPDATE REGION IS THE PLATFORM'S, NOT A COMPACT ONE: the region this
+//! module checks is the geometry `crates/interos-ota` names for the x86 QEMU
+//! phone -- metadata at 2048 and 2049, then two 16 MiB slots -- because that
+//! is the geometry the host tool writes and the guest reads. A smaller region
+//! would be easier to place and would prove nothing about the one in use.
 
 use crate::storage::boot_guard::SectorRange;
 use interos_ota::store::Layout as OtaLayout;
@@ -122,7 +128,7 @@ mod tests {
     #[test]
     fn the_update_region_cannot_share_the_data_disk() {
         let layout = DeviceLayout::canonical(SIX_GIB_SECTORS).expect("a layout for the canonical disk");
-        let region = DeviceLayout::update_region(&OtaLayout::default_ota_region());
+        let region = DeviceLayout::update_region(&OtaLayout::x86_phone_ota_region());
         // The update region starts inside the boot area of the data disk, so
         // placing it there would overwrite the running image.
         assert_eq!(layout.conflict_with(&region), Some("the boot area"));
@@ -136,7 +142,7 @@ mod tests {
 
     #[test]
     fn the_update_region_is_a_region_of_its_own_device() {
-        let ota = OtaLayout::default_ota_region();
+        let ota = OtaLayout::x86_phone_ota_region();
         let region = DeviceLayout::update_region(&ota);
         assert_eq!(region.start, ota.meta_a_lba);
         assert_eq!(region.end, ota.slot_b_lba + 1 + ota.slot_payload_sectors);
@@ -148,6 +154,13 @@ mod tests {
         // boot area, and the filesystem, the vault and the journal follow.
         let data = DeviceLayout::canonical(SIX_GIB_SECTORS).expect("a layout for the canonical disk");
         assert!(data.conflict_with(&region).is_some());
+        // WHY THE SIZE IS ASSERTED: the platform's OTA geometry is 16 MiB per
+        // slot, so the region is 33 MiB of the disk. A region that fitted
+        // inside the data disk's boot area would be a claim about a layout
+        // nobody uses; this one is the geometry the host tool writes and the
+        // guest reads, and it reaches past the boot area into the filesystem.
+        assert_eq!(region.end - region.start, 67_588 - 2048);
+        assert!(region.end > BLOCK_FS_BASE_LBA);
     }
 
     #[test]

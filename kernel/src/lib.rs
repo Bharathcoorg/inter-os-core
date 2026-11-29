@@ -48,6 +48,7 @@ pub mod memory;
 pub mod net;
 pub mod ai;
 pub mod notification;
+pub mod ota;
 pub mod package;
 pub mod performance;
 pub mod panic;
