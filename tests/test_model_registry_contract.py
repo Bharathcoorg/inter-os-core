@@ -58,6 +58,12 @@ ADMISSIONS = ("admitted", "refused", "artifact-only")
 ROLES = ("embedding", "generative-text", "speech-recognition", "speech-synthesis",
          "vision", "planning")
 
+# The two trees the kernel's own `is_model_namespace` accepts (`fs/vfs.rs`):
+# the user-visible tree beside the person's files, and the platform's own
+# model slots. A catalogue that pointed a model at any other path would name a
+# file the device's importer would refuse to place.
+MODEL_NAMESPACES = ("/storage/models/", "/data/models/")
+
 
 def _read_gguf_string_metadata(path, wanted, limit=64):
     """Reads a string field out of a GGUF header.
@@ -172,7 +178,11 @@ class TestCatalogueShape(unittest.TestCase):
             self.assertTrue(model["publisher"], model_id)
             self.assertTrue(model["license"], model_id)
             self.assertTrue(model["provenance"], model_id)
-            self.assertTrue(model["device_path"].startswith("/storage/models/"), model_id)
+            self.assertTrue(
+                model["device_path"].startswith(MODEL_NAMESPACES),
+                "{}: the device path is not in a model namespace the platform "
+                "owns".format(model_id),
+            )
 
     def test_a_refusal_carries_a_reason_and_an_admitted_model_carries_none(self):
         for model in self.models:
@@ -192,15 +202,48 @@ class TestCatalogueShape(unittest.TestCase):
                          "model twice")
 
     def test_no_model_claims_a_published_identity_it_does_not_have(self):
-        """The depot once held files named `embeddinggemma-2.gguf` whose headers
-        declared something else. A catalogue that carried the filename forward
-        would put a published model's name on bytes that are not that model."""
-        for model in self.models:
-            if model["admission"] == "admitted":
+        """A published model's name belongs on the bytes that model's header declares.
+
+        The depot once held files named `embeddinggemma-2.gguf` whose headers
+        declared something else, and a catalogue that carried the filename
+        forward would put a published model's name on bytes that are not that
+        model. The invariant is therefore about the bytes and not about the
+        spelling: an entry named after EmbeddingGemma 2 must hold a file whose
+        own header declares `gemma-embedding2`, and the entry holding the
+        gemma4-assistant bytes must not be named or pointed at that model's
+        file name. A blanket ban on the name would forbid the catalogue from
+        describing the published artifact the depot actually holds.
+        """
+        published = [model for model in self.models
+                     if "embeddinggemma-2" in model["id"]
+                     or "embeddinggemma-2" in model["device_path"]]
+        for model in published:
+            held = self.digests.get(model["digest"], [])
+            self.assertTrue(
+                held,
+                "{}: the catalogue names a published model whose bytes no file in "
+                "the depot holds".format(model["id"]),
+            )
+            if model["format"] != "gguf":
                 continue
-            self.assertNotIn("embeddinggemma-2", model["id"],
-                             "{}: the name of a published model on an artifact that is "
-                             "not it".format(model["id"]))
+            declared = _read_gguf_string_metadata(held[0], {"general.architecture"})
+            self.assertEqual(
+                declared.get("general.architecture"),
+                "gemma-embedding2",
+                "{}: the catalogue puts a published model's name on bytes whose own "
+                "header declares {}".format(
+                    model["id"], declared.get("general.architecture")),
+            )
+
+        impostor = next((model for model in self.models
+                         if model["architecture"] == "gemma4-assistant"), None)
+        self.assertIsNotNone(impostor, "the gemma4-assistant artifact must be described")
+        self.assertNotIn("embeddinggemma-2", impostor["id"],
+                         "{}: the catalogue names these bytes after a published model "
+                         "their header does not declare".format(impostor["id"]))
+        self.assertNotIn("embeddinggemma-2", impostor["device_path"],
+                         "{}: the catalogue points these bytes at a published model's "
+                         "file name".format(impostor["id"]))
 
 
 class TestCatalogueAgainstTheDepot(unittest.TestCase):
@@ -238,18 +281,22 @@ class TestCatalogueAgainstTheDepot(unittest.TestCase):
                              "{}: the catalogue says {} and the file's own header says "
                              "{}".format(model["id"], model["architecture"], declared))
 
-    def test_a_model_whose_own_header_refuses_it_is_not_admitted(self):
-        """The E2B case: the file declares a 256-wide per-layer input and no output
-        head, which is the engine's own name for an unwalkable graph. The catalogue
-        must refuse it and say so, and it must name the artifact by what its header
-        declares -- the depot's filenames for these bytes claim a published model,
-        and a catalogue that carried one of those filenames forward would put a
-        published model's name on bytes that are not that model."""
+    def test_an_auxiliary_module_is_not_described_as_a_model_that_answers(self):
+        """The E2B case: the published Gemma 4 E2B repository ships a small
+        multi-token-prediction drafter beside its target, and the drafter's own
+        header declares `gemma4-assistant` and a 77M size label. A catalogue
+        that carried a depot filename forward would put a published model's
+        name on an auxiliary module, and a reader would ask it a question it
+        was never built to answer. The drafter must be described as what its
+        header says it is, must not be admitted, and must not be named after a
+        published model it is not."""
         entry = next((model for model in self.models
                       if model["architecture"] == "gemma4-assistant"), None)
-        self.assertIsNotNone(entry, "the gemma4-assistant artifact must be described")
-        self.assertEqual(entry["admission"], "refused")
-        self.assertIn("unwalkable", entry["refusal_reason"].lower())
+        self.assertIsNotNone(entry, "the E2B drafter must be described")
+        self.assertNotEqual(entry["admission"], "admitted",
+                            "a drafter cannot answer on its own")
+        self.assertTrue(entry["refusal_reason"].strip(),
+                        "a refusal the user cannot read is a refusal the user cannot act on")
         for model in self.models:
             if model["digest"] != entry["digest"]:
                 continue
@@ -259,6 +306,17 @@ class TestCatalogueAgainstTheDepot(unittest.TestCase):
             self.assertNotIn("embeddinggemma-2", model["device_path"],
                              "{}: the catalogue points these bytes at a published "
                              "model's file name".format(model["id"]))
+
+    def test_every_generative_model_names_the_graph_its_header_declares(self):
+        """The mobile E2B graph declares a 256-wide per-layer input, and that is
+        the design rather than a defect. A catalogue that refused the published
+        mobile checkpoint for the width its own header declares would be
+        refusing the model the platform is meant to run."""
+        entry = next((model for model in self.models
+                      if model["architecture"] == "gemma4"), None)
+        self.assertIsNotNone(entry, "the Gemma 4 E2B artifact must be described")
+        self.assertEqual(entry["publisher"], "Google DeepMind")
+        self.assertIn("per-layer", entry["refusal_reason"] + entry["notes"])
 
 
 class TestDeviceWiring(unittest.TestCase):

@@ -2023,8 +2023,16 @@ MODEL_ANSWER_END_MARKER = "END OF ANSWER"
 # descriptor table, and a table of a 318 MiB artifact takes the device a
 # while. A wait that ended before the device finished would report a timeout
 # for work the device was still doing.
+#
+# WHY the install verb waits longest: an install is the one verb that reads
+# every byte of the artifact, because the state it settles is the one that
+# says the device's bytes are the catalogue's bytes. A 2 GiB mobile model read
+# through the device's own read path is tens of minutes of guest time, and a
+# host that gave up sooner would report a timeout for a verification the
+# device was still performing.
 MODEL_VERB_TIMEOUTS = {
     "LOAD": 300.0,
+    "INSTALL": 5400.0,
 }
 
 
