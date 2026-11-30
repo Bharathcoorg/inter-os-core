@@ -160,6 +160,48 @@ pub const MSG_TYPE_INSTALL: u32 = 0x494E_534C;
 /// paint "installed" as though the model said so.
 pub const MSG_TYPE_INSTALL_CHUNK: u32 = 0x494E_5343;
 
+/// IPC message type asking the inference service for the device's model registry:
+/// `0x4D44_4C53` (ASCII `b"MDLS"`).
+///
+/// WHY a listing is a service operation and not a file read: the record that
+/// says which models this device holds is the platform's own comparison of the
+/// published catalogue against the bytes on the device. An app that read the
+/// model tree itself would be counting files, and a file count cannot say
+/// whether the file is the one the platform published or whether the platform
+/// will run it.
+pub const MSG_TYPE_MODEL_LIST: u32 = 0x4D44_4C53;
+
+/// IPC message type asking the inference service to install one named model:
+/// `0x4D44_494E` (ASCII `b"MDIN"`).
+///
+/// WHY installing is a request and not a path: the model namespace is the
+/// platform's, and a caller that could name a path there could put any file
+/// into it. The request names a model the catalogue published, and the service
+/// resolves that name to the path the catalogue gave it.
+pub const MSG_TYPE_MODEL_INSTALL: u32 = 0x4D44_494E;
+
+/// IPC message type asking the inference service to remove one named model:
+/// `0x4D44_554E` (ASCII `b"MDUN"`).
+pub const MSG_TYPE_MODEL_UNINSTALL: u32 = 0x4D44_554E;
+
+/// IPC message type asking the inference service to make one named model
+/// resident: `0x4D44_4C44` (ASCII `b"MDLD"`).
+pub const MSG_TYPE_MODEL_LOAD: u32 = 0x4D44_4C44;
+
+/// IPC message type asking the inference service to release one resident model:
+/// `0x4D44_554C` (ASCII `b"MDUL"`).
+pub const MSG_TYPE_MODEL_UNLOAD: u32 = 0x4D44_554C;
+
+/// IPC message type naming a model-management answer waiting on a shared-memory
+/// channel: `0x4D44_434B` (ASCII `b"MDCK"`).
+///
+/// WHY the answer travels on a channel of its own: the registry record names
+/// every model this device holds, and a record for four models is far past the
+/// forty bytes an inline mailbox reply keeps. The bytes go over the channel and
+/// only this pointer travels by mailbox, so a reader that cannot tell a model
+/// record from a model's words never mistakes one for the other.
+pub const MSG_TYPE_MODEL_NOTICE: u32 = 0x4D44_434B;
+
 /// IPC message type for cancelling active streaming generation: `0x4341_4E43` (ASCII `b"CANC"`).
 pub const MSG_TYPE_CANCEL: u32 = 0x4341_4E43;
 
@@ -519,6 +561,72 @@ pub fn compute_text_embedding_q7(text: &[u8], out: &mut [i8]) {
     quantize_f32_to_q7(&temp[..dim], &mut out[..dim]);
 }
 
+/// The most bytes of a model identifier a management request may carry.
+///
+/// WHY the window is here and not in the service: a mailbox message carries
+/// sixty-four bytes, and the identifier has to fit inside one. A catalogue
+/// identifier is at most forty bytes, so a request naming a longer one is not
+/// naming a model this platform published.
+pub const MODEL_REQUEST_ID_BYTES: usize = 56;
+
+/// A model-management request: the identifier of one model, or nothing for a
+/// listing.
+///
+/// WHY the payload is the identifier and nothing else: a request that could
+/// carry a path would let the caller choose which file the platform acts on,
+/// and the catalogue's own `device_path` is the only path the platform acts on.
+#[derive(Clone, Copy)]
+pub struct ModelRequest {
+    /// The identifier's bytes.
+    pub id: [u8; MODEL_REQUEST_ID_BYTES],
+    /// How much of `id` is text.
+    pub id_len: u16,
+}
+
+impl ModelRequest {
+    /// A request that names no model, for a listing.
+    pub const fn for_list() -> Self {
+        ModelRequest {
+            id: [0; MODEL_REQUEST_ID_BYTES],
+            id_len: 0,
+        }
+    }
+
+    /// A request that names one model.
+    ///
+    /// Returns `None` when the identifier does not fit the window: a request
+    /// carrying a cut identifier would name a model the catalogue does not
+    /// have, and the service would answer about a model nobody published.
+    pub fn for_id(id: &str) -> Option<Self> {
+        let bytes = id.as_bytes();
+        if bytes.len() > MODEL_REQUEST_ID_BYTES {
+            return None;
+        }
+        let mut request = Self::for_list();
+        request.id[..bytes.len()].copy_from_slice(bytes);
+        request.id_len = bytes.len() as u16;
+        Some(request)
+    }
+
+    /// The identifier as text.
+    pub fn id_str(&self) -> &str {
+        core::str::from_utf8(&self.id[..self.id_len as usize]).unwrap_or("")
+    }
+
+    /// Writes the request's payload and reports how many bytes it took.
+    ///
+    /// Returns zero when the buffer cannot hold the identifier: a half-written
+    /// request would name a model the service cannot resolve.
+    pub fn to_bytes(&self, out: &mut [u8]) -> usize {
+        let len = self.id_len as usize;
+        if out.len() < len {
+            return 0;
+        }
+        out[..len].copy_from_slice(&self.id[..len]);
+        len
+    }
+}
+
 /// Zero-copy wire descriptor for sending inference requests to Ring-3 `aid`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -621,6 +729,49 @@ impl AiStreamNotice {
     }
 }
 
+/// The notice that names a model-management answer waiting on a channel.
+///
+/// WHY the verb travels with the notice: the five model verbs share one
+/// answer type, and a caller that had two requests outstanding could not tell
+/// which one this answer belonged to. The verb is four bytes, and the notice
+/// stays inside the forty bytes an inline mailbox reply keeps.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelAnswerNotice {
+    /// Where the answer is waiting and how long it is.
+    pub notice: AiStreamNotice,
+    /// The verb this answer answers.
+    pub verb: u32,
+}
+
+impl ModelAnswerNotice {
+    /// The notice's length on the wire.
+    pub const WIRE_LEN: usize = AiStreamNotice::WIRE_LEN + 4;
+
+    /// Writes the notice into `out` and reports how many bytes it took.
+    pub fn to_bytes(&self, out: &mut [u8]) -> usize {
+        if out.len() < Self::WIRE_LEN {
+            return 0;
+        }
+        if self.notice.to_bytes(out) == 0 {
+            return 0;
+        }
+        out[16..20].copy_from_slice(&self.verb.to_le_bytes());
+        Self::WIRE_LEN
+    }
+
+    /// Reads a notice, or reports that the bytes are not one.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < Self::WIRE_LEN {
+            return None;
+        }
+        Some(Self {
+            notice: AiStreamNotice::from_bytes(bytes)?,
+            verb: u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
+        })
+    }
+}
+
 /// Zero-copy wire descriptor for sending semantic search & RAG queries to Ring-3 `aid`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -692,6 +843,70 @@ mod tests {
         // would then claim an answer arrived when it cannot know that one did.
         assert_eq!(AiStreamNotice::from_bytes(&short), None);
         assert_eq!(AiStreamNotice::from_bytes(&[0u8; 8]), None);
+    }
+
+    #[test]
+    fn a_model_request_names_a_model_or_names_nothing() {
+        let list = ModelRequest::for_list();
+        assert_eq!(list.id_len, 0);
+        assert_eq!(list.id_str(), "");
+
+        let request = ModelRequest::for_id("embeddinggemma-300m-q8").expect("the id fits");
+        assert_eq!(request.id_str(), "embeddinggemma-300m-q8");
+
+        let mut wire = [0u8; 64];
+        let len = request.to_bytes(&mut wire);
+        assert_eq!(len, request.id_len as usize);
+        assert_eq!(&wire[..len], b"embeddinggemma-300m-q8");
+    }
+
+    #[test]
+    fn a_model_request_that_cannot_carry_its_identifier_is_refused() {
+        // WHY this matters: a cut identifier names a model the catalogue does
+        // not have, and the service would answer about a model nobody
+        // published.
+        let long = "x".repeat(MODEL_REQUEST_ID_BYTES + 1);
+        assert!(ModelRequest::for_id(&long).is_none());
+
+        let mut short = [0u8; 4];
+        let request = ModelRequest::for_id("embeddinggemma").expect("the id fits");
+        assert_eq!(request.to_bytes(&mut short), 0);
+    }
+
+    #[test]
+    fn the_model_management_tags_are_the_ones_the_kernel_reserves() {
+        // WHY this is worth naming: the kernel reserves these kinds for the
+        // inference service by their bytes, so a tag that drifted here would
+        // leave the service's own requests unroutable.
+        assert_eq!(&MSG_TYPE_MODEL_LIST.to_be_bytes(), b"MDLS");
+        assert_eq!(&MSG_TYPE_MODEL_INSTALL.to_be_bytes(), b"MDIN");
+        assert_eq!(&MSG_TYPE_MODEL_UNINSTALL.to_be_bytes(), b"MDUN");
+        assert_eq!(&MSG_TYPE_MODEL_LOAD.to_be_bytes(), b"MDLD");
+        assert_eq!(&MSG_TYPE_MODEL_UNLOAD.to_be_bytes(), b"MDUL");
+        assert_eq!(&MSG_TYPE_MODEL_NOTICE.to_be_bytes(), b"MDCK");
+    }
+
+    #[test]
+    fn a_model_answer_notice_carries_the_verb_it_answers() {
+        // WHY the verb travels with the notice: the five model verbs share one
+        // answer type, and a caller with two requests outstanding has to be
+        // able to tell which one this answer belongs to.
+        let answer = ModelAnswerNotice {
+            notice: AiStreamNotice {
+                status: STATUS_SUCCESS,
+                pipe_id: ANSWER_PIPE_FIRST,
+                streamed_len: 512,
+                total_len: 512,
+            },
+            verb: MSG_TYPE_MODEL_INSTALL,
+        };
+        let mut wire = [0u8; ModelAnswerNotice::WIRE_LEN];
+        assert_eq!(answer.to_bytes(&mut wire), ModelAnswerNotice::WIRE_LEN);
+        assert_eq!(ModelAnswerNotice::from_bytes(&wire), Some(answer));
+        assert_eq!(
+            ModelAnswerNotice::from_bytes(&wire[..ModelAnswerNotice::WIRE_LEN - 1]),
+            None
+        );
     }
 
     #[test]

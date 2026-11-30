@@ -911,7 +911,8 @@ fn registered_service_task(sid: crate::services::ServiceId) -> Option<TaskId> {
 fn inference_ipc_allowed(msg_type: u32, sender: TaskId, receiver: TaskId) -> bool {
     match &msg_type.to_be_bytes() {
         b"EMBD" | b"EMCK" | b"GGUF" | b"GENR" | b"GENE" | b"GENC" | b"SRCH"
-        | b"SRCK" | b"INSL" | b"INSC" | b"CANC" => {
+        | b"SRCK" | b"INSL" | b"INSC" | b"CANC" | b"MDLS" | b"MDIN" | b"MDUN"
+        | b"MDLD" | b"MDUL" | b"MDCK" => {
             registered_service_task(crate::services::ServiceId::Inference)
                 .is_some_and(|service| service == sender || service == receiver)
         }
@@ -944,6 +945,21 @@ fn authorize_inference_operation(
             ) && table.authorize_capability(CapabilityType::ContentIndexRead, Rights::READ)
         }
         b"INSL" => table.authorize_capability(CapabilityType::FileSystemWrite, Rights::WRITE),
+        // WHY the model verbs are gated apart from the inference capability:
+        // `ai.inference` permits a model to be asked a question. It is not
+        // authority over the model namespace, and it is not authority to decide
+        // which model this device runs. The resource-discovery grant is the
+        // platform's own authority for registering and requesting model
+        // resources, so a caller that wants to install, remove, make resident
+        // or release a model has to hold it by name.
+        //
+        // WHY the listing is not gated this way: reading which models the
+        // device holds changes nothing on the device, and it is the question
+        // every authorised app asks first.
+        b"MDIN" | b"MDUN" | b"MDLD" | b"MDUL" => table.authorize_capability(
+            CapabilityType::AiResourceDiscovery,
+            Rights::READ | Rights::INVOKE,
+        ),
         _ => true,
     }
 }
@@ -11112,6 +11128,48 @@ fn inference_operations_require_and_recheck_narrow_capabilities() {
     assert!(
         !authorize_inference_operation(&table, u32::from_be_bytes(*b"SRCH")),
         "revocation must stop the next retrieval operation"
+    );
+}
+
+#[test]
+fn the_model_management_verbs_need_the_resource_discovery_grant() {
+    use crate::capability::{Capability, CapabilityId, CapabilityType, Rights};
+    let task = TaskId(9120);
+    let mut table = crate::capability::CapabilityTable::new_for_task(task, 8);
+
+    // WHY the listing is open to an inference holder: reading which models the
+    // device holds changes nothing on the device, and it is the first question
+    // every authorised app asks.
+    assert!(authorize_inference_operation(&table, u32::from_be_bytes(*b"MDLS")));
+
+    // WHY the four mutating verbs are refused without the discovery grant:
+    // `ai.inference` permits a question to be asked of a model, and it is not
+    // authority over which models this device holds or runs.
+    for verb in [b"MDIN", b"MDUN", b"MDLD", b"MDUL"] {
+        assert!(
+            !authorize_inference_operation(&table, u32::from_be_bytes(*verb)),
+            "a model verb must be refused without the discovery grant"
+        );
+    }
+
+    table.insert(Capability {
+        id: CapabilityId(9121),
+        cap_type: CapabilityType::AiResourceDiscovery,
+        rights: Rights::READ | Rights::INVOKE,
+        object_id: 0,
+    }).unwrap();
+
+    for verb in [b"MDIN", b"MDUN", b"MDLD", b"MDUL"] {
+        assert!(
+            authorize_inference_operation(&table, u32::from_be_bytes(*verb)),
+            "the discovery grant must let the model verbs through"
+        );
+    }
+
+    assert!(table.revoke_by_id(CapabilityId(9121)));
+    assert!(
+        !authorize_inference_operation(&table, u32::from_be_bytes(*b"MDIN")),
+        "revocation must stop the next model operation"
     );
 }
 

@@ -1,0 +1,455 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Bharath B R <https://github.com/Bharathcoorg>
+
+//! The device's model management verbs.
+//!
+//! WHAT THIS MODULE IS FOR: the platform publishes a catalogue of the models
+//! it may run, and the device holds some of them. This module answers the five
+//! questions a caller may ask about that pair -- what this device holds, and
+//! how one named model is installed, removed, made resident or released -- and
+//! every answer it gives is a measurement of the device rather than a claim
+//! about what should have happened.
+//!
+//! WHY the verbs live in the inference service and not in the app: the model
+//! namespace is the platform's and the catalogue is the platform's. An app that
+//! counted files or resolved paths on its own would be answering a different
+//! question from the one that was asked, and its answer would change the
+//! moment the platform's own view of the model changed.
+//!
+//! WHY an install is a trust decision and not a copy: the bytes of a model
+//! arrive on the device by an offline import, and the file the device holds is
+//! already the file the catalogue described. What an install adds is the
+//! person's decision that this device may run it, and the platform records that
+//! decision against the bytes the filesystem reports for the file.
+//!
+//! Strictly `#![no_std]`, zero heap allocation: every buffer is a fixed
+//! window, and an answer that does not fit its window is cut rather than
+//! truncated in the middle of a number.
+
+use crate::catalogue;
+use crate::gguf;
+use crate::weights;
+use interos_std as std;
+
+/// How many times a removal is measured before the service says it did not
+/// happen.
+///
+/// WHY the budget is bounded: the storage service acts on its own task, and a
+/// wait without a bound is a service that has stopped answering. A removal
+/// that has not landed within the budget is reported as not removed, which is
+/// the truth at that moment.
+const REMOVAL_WAIT_PASSES: usize = 512;
+
+/// Whether a message kind is one of this module's verbs.
+pub fn is_model_verb(msg_type: u32) -> bool {
+    matches!(
+        msg_type,
+        std::ai::MSG_TYPE_MODEL_LIST
+            | std::ai::MSG_TYPE_MODEL_INSTALL
+            | std::ai::MSG_TYPE_MODEL_UNINSTALL
+            | std::ai::MSG_TYPE_MODEL_LOAD
+            | std::ai::MSG_TYPE_MODEL_UNLOAD
+    )
+}
+
+/// Answers a model-management request.
+///
+/// Returns whether the kind was one of this module's verbs, so the caller can
+/// stop before the inference routes read the request as a prompt.
+pub fn handle(sender_task_id: u64, msg_type: u32, payload: &[u8]) -> bool {
+    match msg_type {
+        std::ai::MSG_TYPE_MODEL_LIST => {
+            list(sender_task_id);
+            true
+        }
+        std::ai::MSG_TYPE_MODEL_INSTALL => {
+            install(sender_task_id, msg_type, payload);
+            true
+        }
+        std::ai::MSG_TYPE_MODEL_UNINSTALL => {
+            uninstall(sender_task_id, msg_type, payload);
+            true
+        }
+        std::ai::MSG_TYPE_MODEL_LOAD => {
+            load(sender_task_id, msg_type, payload);
+            true
+        }
+        std::ai::MSG_TYPE_MODEL_UNLOAD => {
+            unload(sender_task_id, msg_type, payload);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Answers with one sentence, over the channel when there is one.
+///
+/// WHY the answer carries the verb: the five verbs share one answer type, and
+/// a caller that had two requests outstanding could not tell which one this
+/// answer belonged to. The verb travels in the notice that names the channel.
+fn reply(sender_task_id: u64, verb: u32, status: u32, message: &[u8]) {
+    let mut tx_buf = [0u8; 1024];
+    if !crate::stream_model_answer(sender_task_id, verb, status, message) {
+        crate::emit_response_as(sender_task_id, status, verb, message, &mut tx_buf);
+    }
+}
+
+/// The catalogue entry the request names, or the reason the request cannot be
+/// answered about a model at all.
+fn entry_or_refusal<'a>(
+    payload: &[u8],
+    out: &'a mut [u8; 320],
+) -> Result<catalogue::ModelEntry, (u32, &'a [u8])> {
+    let id = match core::str::from_utf8(payload) {
+        Ok(id) if !id.is_empty() => id,
+        _ => {
+            let mut notice = crate::Notice::new(out);
+            notice.word(b"No model was named: the request carried no identifier.");
+            return Err((std::ai::STATUS_UNAVAILABLE, notice.finish()));
+        }
+    };
+    let mut entries = [catalogue::ModelEntry::EMPTY; catalogue::MAX_MODELS];
+    let count = catalogue::load(&mut entries);
+    let found = entries[..count]
+        .iter()
+        .find(|entry| entry.id_str() == id)
+        .copied();
+    match found {
+        Some(entry) => Ok(entry),
+        None => {
+            let mut notice = crate::Notice::new(out);
+            notice.word(b"The catalogue names no model with that identifier.");
+            notice.word(b" The catalogue lists ");
+            notice.number(count as u32);
+            notice.word(b" model(s).");
+            Err((std::ai::STATUS_UNAVAILABLE, notice.finish()))
+        }
+    }
+}
+
+/// The refusal the platform's own admission decision carries.
+fn admission_refusal<'a>(
+    entry: &catalogue::ModelEntry,
+    out: &'a mut [u8; 320],
+) -> Option<(u32, &'a [u8])> {
+    if entry.admission != catalogue::ADMISSION_REFUSED {
+        return None;
+    }
+    let mut notice = crate::Notice::new(out);
+    notice.word(b"The platform will not run this model: ");
+    notice.word(entry.refusal_reason_str().as_bytes());
+    Some((std::ai::STATUS_UNAVAILABLE, notice.finish()))
+}
+
+/// Lists the models this device holds.
+///
+/// WHY the record is the platform's own comparison and not a directory
+/// listing: a listing says which files are on the device and nothing else. It
+/// cannot say whether the file is the one the platform published, whether the
+/// platform will run it, or why it will not.
+fn list(sender_task_id: u64) {
+    let mut entries = [catalogue::ModelEntry::EMPTY; catalogue::MAX_MODELS];
+    let count = catalogue::load_and_observe(&mut entries);
+    if count == 0 {
+        reply(
+            sender_task_id,
+            std::ai::MSG_TYPE_MODEL_LIST,
+            std::ai::STATUS_UNAVAILABLE,
+            b"This device read no model catalogue, so it can say nothing about the models it holds.",
+        );
+        return;
+    }
+    let mut buf = [0u8; catalogue::MAX_STATE_BYTES];
+    let len = catalogue::render_state(&entries[..count], count, &mut buf);
+    if len == 0 {
+        reply(
+            sender_task_id,
+            std::ai::MSG_TYPE_MODEL_LIST,
+            std::ai::STATUS_ERROR,
+            b"The model registry could not be rendered for this device.",
+        );
+        return;
+    }
+    reply(
+        sender_task_id,
+        std::ai::MSG_TYPE_MODEL_LIST,
+        std::ai::STATUS_SUCCESS,
+        &buf[..len],
+    );
+}
+
+/// Installs one named model on this device.
+///
+/// WHY the request names a model and not a file: the catalogue's own
+/// `device_path` is the only path the platform acts on, and a request that
+/// could name a path could put any file into the model namespace.
+fn install(sender_task_id: u64, verb: u32, payload: &[u8]) {
+    let mut text = [0u8; 320];
+    let entry = match entry_or_refusal(payload, &mut text) {
+        Ok(entry) => entry,
+        Err((status, message)) => {
+            reply(sender_task_id, verb, status, message);
+            return;
+        }
+    };
+    if let Some((status, message)) = admission_refusal(&entry, &mut text) {
+        reply(sender_task_id, verb, status, message);
+        return;
+    }
+    let path = entry.device_path_str();
+    let mut stat_buf = [0u8; std::FILE_STAT_BYTES];
+    let size = match std::fs_stat(path, &mut stat_buf) {
+        Ok(_) => std::FileStatRecord::parse(&stat_buf).map(|record| record.size),
+        Err(_) => None,
+    };
+    let size = match size {
+        Some(size) => size,
+        None => {
+            let mut notice = crate::Notice::new(&mut text);
+            notice.word(b"The device holds no file at ");
+            notice.word(path.as_bytes());
+            notice.word(b"; a model has to be imported onto the device before it can be installed.");
+            reply(sender_task_id, verb, std::ai::STATUS_UNAVAILABLE, notice.finish());
+            return;
+        }
+    };
+    if size != entry.size_bytes {
+        let mut notice = crate::Notice::new(&mut text);
+        notice.word(b"The file on the device is not the catalogue's length: it holds ");
+        notice.byte_count(size);
+        notice.word(b" bytes where the catalogue states ");
+        notice.byte_count(entry.size_bytes);
+        notice.word(b".");
+        reply(sender_task_id, verb, std::ai::STATUS_ERROR, notice.finish());
+        return;
+    }
+    // The trust decision: the bytes the filesystem reports for this file are
+    // the bytes the decision is made about.
+    match crate::trust_installed_model_file(path) {
+        Some(bytes) => {
+            crate::note_model_namespace_changed();
+            let mut notice = crate::Notice::new(&mut text);
+            notice.word(b"Model installed: ");
+            notice.word(entry.id_str().as_bytes());
+            notice.word(b", ");
+            notice.byte_count(bytes);
+            notice.word(b" bytes at ");
+            notice.word(path.as_bytes());
+            notice.word(b".");
+            reply(sender_task_id, verb, std::ai::STATUS_SUCCESS, notice.finish());
+        }
+        None => {
+            let mut notice = crate::Notice::new(&mut text);
+            notice.word(b"The model's bytes could not be read for the trust decision, so no decision was recorded.");
+            reply(sender_task_id, verb, std::ai::STATUS_ERROR, notice.finish());
+        }
+    }
+}
+
+/// Removes one named model from this device.
+///
+/// WHY the storage service does the removal: it holds filesystem write
+/// authority over the model namespace, and an inference service given that
+/// authority would put a write door in front of everything a model is fed.
+fn uninstall(sender_task_id: u64, verb: u32, payload: &[u8]) {
+    let mut text = [0u8; 320];
+    let entry = match entry_or_refusal(payload, &mut text) {
+        Ok(entry) => entry,
+        Err((status, message)) => {
+            reply(sender_task_id, verb, status, message);
+            return;
+        }
+    };
+    let path = entry.device_path_str();
+    if std::ipc_send(std::ai::SERVICE_STORAGE_TASK_ID, verb, payload).is_err() {
+        reply(
+            sender_task_id,
+            verb,
+            std::ai::STATUS_ERROR,
+            b"The storage service would not take the removal request.",
+        );
+        return;
+    }
+    // The answer is a measurement: nothing comes back from the storage
+    // service, so the only fact available is whether the file is still there.
+    let mut stat_buf = [0u8; std::FILE_STAT_BYTES];
+    let mut removed = false;
+    for _ in 0..REMOVAL_WAIT_PASSES {
+        if std::fs_stat(path, &mut stat_buf).is_err() {
+            removed = true;
+            break;
+        }
+        std::yield_now();
+    }
+    if removed {
+        let mut notice = crate::Notice::new(&mut text);
+        notice.word(b"Model removed: ");
+        notice.word(entry.id_str().as_bytes());
+        notice.word(b" is no longer on the device.");
+        reply(sender_task_id, verb, std::ai::STATUS_SUCCESS, notice.finish());
+    } else {
+        let mut notice = crate::Notice::new(&mut text);
+        notice.word(b"The model is still on the device: the storage service did not remove ");
+        notice.word(path.as_bytes());
+        notice.word(b".");
+        reply(sender_task_id, verb, std::ai::STATUS_ERROR, notice.finish());
+    }
+}
+
+/// Makes one named model resident.
+///
+/// WHY resident means "its own geometry is held and the next run does not
+/// re-read it": the device keeps one model's tensor table at a time, and the
+/// table is the file's own declaration of what it holds. Nothing here reads a
+/// tensor, and the answer says so.
+fn load(sender_task_id: u64, verb: u32, payload: &[u8]) {
+    let mut text = [0u8; 320];
+    let entry = match entry_or_refusal(payload, &mut text) {
+        Ok(entry) => entry,
+        Err((status, message)) => {
+            reply(sender_task_id, verb, status, message);
+            return;
+        }
+    };
+    if let Some((status, message)) = admission_refusal(&entry, &mut text) {
+        reply(sender_task_id, verb, status, message);
+        return;
+    }
+    let path = entry.device_path_str();
+    // The trust record is the record of the install decision: a model that was
+    // never installed on this device has no bytes this device may run.
+    if !crate::is_model_trusted(path) {
+        let mut notice = crate::Notice::new(&mut text);
+        notice.word(b"The model is not installed on this device: install it before it can be made resident.");
+        reply(sender_task_id, verb, std::ai::STATUS_UNAVAILABLE, notice.finish());
+        return;
+    }
+    let fd = match std::fs_open(path, std::FS_READ) {
+        Ok(fd) => fd,
+        Err(_) => {
+            reply(
+                sender_task_id,
+                verb,
+                std::ai::STATUS_UNAVAILABLE,
+                b"The model's file could not be opened for reading.",
+            );
+            return;
+        }
+    };
+    let table = {
+        let mut stream = gguf::GgufStream::buffered_from_file(fd);
+        weights::TensorTable::walk(&mut stream)
+    };
+    let table = match table {
+        Ok(table) => table,
+        Err(_) => {
+            let _ = std::fs_close(fd);
+            let mut notice = crate::Notice::new(&mut text);
+            notice.word(b"The model's file could not be walked: its header, metadata or tensor table did not read.");
+            reply(sender_task_id, verb, std::ai::STATUS_UNAVAILABLE, notice.finish());
+            return;
+        }
+    };
+    let info = {
+        let mut stream = gguf::GgufStream::buffered_from_file(fd);
+        gguf::read_model_info_stream(&mut stream)
+    };
+    let _ = std::fs_close(fd);
+    let info = match info {
+        Ok(info) => info,
+        Err(_) => {
+            let mut notice = crate::Notice::new(&mut text);
+            notice.word(b"The model's file states no geometry this platform can read.");
+            reply(sender_task_id, verb, std::ai::STATUS_UNAVAILABLE, notice.finish());
+            return;
+        }
+    };
+    let tensors = table.count();
+    let held = table.held_bytes();
+    crate::set_resident_model_cache(path, &table, &info);
+    let mut notice = crate::Notice::new(&mut text);
+    notice.word(b"Model resident: ");
+    notice.word(entry.id_str().as_bytes());
+    notice.word(b", ");
+    notice.number(tensors as u32);
+    notice.word(b" tensor(s) held, ");
+    notice.byte_count(held as u64);
+    notice.word(b" bytes of the table. No tensor of the model was read.");
+    reply(sender_task_id, verb, std::ai::STATUS_SUCCESS, notice.finish());
+}
+
+/// Releases the resident model.
+///
+/// WHY the answer names what was released: the device holds one model's table
+/// at a time, and releasing a model that was not resident changes nothing.
+fn unload(sender_task_id: u64, verb: u32, payload: &[u8]) {
+    let mut text = [0u8; 320];
+    let entry = match entry_or_refusal(payload, &mut text) {
+        Ok(entry) => entry,
+        Err((status, message)) => {
+            reply(sender_task_id, verb, status, message);
+            return;
+        }
+    };
+    let path = entry.device_path_str();
+    let resident = crate::get_resident_model_cache(path).is_some();
+    if !resident {
+        let mut notice = crate::Notice::new(&mut text);
+        notice.word(b"The model was not resident, so nothing was released.");
+        reply(sender_task_id, verb, std::ai::STATUS_UNAVAILABLE, notice.finish());
+        return;
+    }
+    crate::invalidate_resident_model_cache();
+    let mut notice = crate::Notice::new(&mut text);
+    notice.word(b"Model released: ");
+    notice.word(entry.id_str().as_bytes());
+    notice.word(b" is no longer resident.");
+    reply(sender_task_id, verb, std::ai::STATUS_SUCCESS, notice.finish());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_model_verbs_are_the_ones_the_sdk_names() {
+        assert!(is_model_verb(std::ai::MSG_TYPE_MODEL_LIST));
+        assert!(is_model_verb(std::ai::MSG_TYPE_MODEL_INSTALL));
+        assert!(is_model_verb(std::ai::MSG_TYPE_MODEL_UNINSTALL));
+        assert!(is_model_verb(std::ai::MSG_TYPE_MODEL_LOAD));
+        assert!(is_model_verb(std::ai::MSG_TYPE_MODEL_UNLOAD));
+        assert!(!is_model_verb(std::ai::MSG_TYPE_EMBED));
+        assert!(!is_model_verb(std::ai::MSG_TYPE_GENERATE));
+    }
+
+    #[test]
+    fn a_request_that_names_no_model_is_refused_rather_than_answered_about_one() {
+        let mut text = [0u8; 320];
+        let (status, message) = entry_or_refusal(b"", &mut text).err().expect("no model named");
+        assert_eq!(status, std::ai::STATUS_UNAVAILABLE);
+        assert!(core::str::from_utf8(message).unwrap_or("").contains("No model was named"));
+    }
+
+    #[test]
+    fn a_request_that_names_a_model_the_catalogue_does_not_hold_is_refused() {
+        let mut text = [0u8; 320];
+        let (status, message) =
+            entry_or_refusal(b"no-such-model", &mut text).err().expect("no such model");
+        assert_eq!(status, std::ai::STATUS_UNAVAILABLE);
+        let sentence = core::str::from_utf8(message).unwrap_or("");
+        assert!(sentence.contains("names no model with that identifier"));
+    }
+
+    #[test]
+    fn a_refused_model_carries_the_platform_s_own_reason() {
+        let mut entry = catalogue::ModelEntry::EMPTY;
+        entry.admission = catalogue::ADMISSION_REFUSED;
+        catalogue::set_reason(&mut entry, "the graph is unwalkable");
+        let mut text = [0u8; 320];
+        let (status, message) = admission_refusal(&entry, &mut text).expect("refused");
+        assert_eq!(status, std::ai::STATUS_UNAVAILABLE);
+        let sentence = core::str::from_utf8(message).unwrap_or("");
+        assert!(sentence.contains("The platform will not run this model"), "{sentence:?}");
+        assert!(sentence.contains("the graph is unwalkable"));
+    }
+}

@@ -34,6 +34,7 @@ pub mod catalogue;
 pub mod litertlm;
 pub mod gguf;
 pub mod inference;
+pub mod model_ops;
 pub mod rag;
 pub mod tokenizer;
 pub mod weights;
@@ -91,9 +92,11 @@ pub use tokenizer::{
 pub use std::ai::{
     MSG_TYPE_AGENT_PLAN, MSG_TYPE_CANCEL, MSG_TYPE_COMPANION_QUERY, MSG_TYPE_EMBED,
     MSG_TYPE_EMBED_CHUNK, MSG_TYPE_GENERATE, MSG_TYPE_GENERATE_ALT, MSG_TYPE_GENERATE_CHUNK,
-    MSG_TYPE_GGUF, MSG_TYPE_INSTALL, MSG_TYPE_INSTALL_CHUNK, MSG_TYPE_ROLE_RESOLVE, MSG_TYPE_SEARCH,
-    MSG_TYPE_SEARCH_CHUNK, MSG_TYPE_TOOL_EXEC, STATUS_BASELINE_LEXICAL, STATUS_CANCELLED,
-    STATUS_ERROR, STATUS_SUCCESS, STATUS_UNAVAILABLE, STATUS_UNSUPPORTED,
+    MSG_TYPE_GGUF, MSG_TYPE_INSTALL, MSG_TYPE_INSTALL_CHUNK, MSG_TYPE_MODEL_INSTALL,
+    MSG_TYPE_MODEL_LIST, MSG_TYPE_MODEL_LOAD, MSG_TYPE_MODEL_NOTICE, MSG_TYPE_MODEL_UNINSTALL,
+    MSG_TYPE_MODEL_UNLOAD, MSG_TYPE_ROLE_RESOLVE, MSG_TYPE_SEARCH, MSG_TYPE_SEARCH_CHUNK,
+    MSG_TYPE_TOOL_EXEC, STATUS_BASELINE_LEXICAL, STATUS_CANCELLED, STATUS_ERROR, STATUS_SUCCESS,
+    STATUS_UNAVAILABLE, STATUS_UNSUPPORTED,
 };
 
 pub fn run(service_id: u8, name: &str) -> ! {
@@ -362,6 +365,46 @@ pub fn install_local_model() -> Option<u64> {
     Some(copied)
 }
 
+/// Removes the file the catalogue gave one named model.
+///
+/// WHY the path comes from the catalogue and not from the request: the request
+/// names a model, and the catalogue says where that model belongs on the
+/// device. A request that could name a path could ask the storage service to
+/// remove any file it can write.
+///
+/// WHY the namespace is checked as well: the catalogue is published data, and a
+/// catalogue that named a file outside the model trees would turn a removal
+/// request into a removal of something that is not a model.
+pub fn remove_catalogue_model(model_id: &[u8]) -> bool {
+    let id = match core::str::from_utf8(model_id) {
+        Ok(id) if !id.is_empty() => id,
+        _ => return false,
+    };
+    let mut entries = [catalogue::ModelEntry::EMPTY; catalogue::MAX_MODELS];
+    let count = catalogue::load(&mut entries);
+    let path = match entries[..count].iter().find(|entry| entry.id_str() == id) {
+        Some(entry) => entry.device_path_str(),
+        None => {
+            let _ = std::log("[storaged] the removal named a model the catalogue does not hold.");
+            return false;
+        }
+    };
+    if !path.starts_with("/storage/models/") && !path.starts_with("/data/models/") {
+        let _ = std::log("[storaged] the catalogue named a path outside the model trees; the removal was refused.");
+        return false;
+    }
+    match std::fs_unlink(path) {
+        Ok(()) => {
+            let _ = std::log("[storaged] removed the model file the catalogue named.");
+            true
+        }
+        Err(_) => {
+            let _ = std::log("[storaged] the model file could not be removed.");
+            false
+        }
+    }
+}
+
 /// Writes the device's model registry record and says what it found.
 ///
 /// WHY the record names every catalogue entry and not only the installed
@@ -483,6 +526,16 @@ pub fn run_storage() -> ! {
                     // changed what the device holds, and a record that still
                     // describes the device as it was before the copy is a
                     // record about a device that no longer exists.
+                    publish_model_registry();
+                }
+                if msg_type == std::ai::MSG_TYPE_MODEL_UNINSTALL
+                    && std::service_peer_matches(std::ai::SERVICE_INFERENCE, sender)
+                {
+                    remove_catalogue_model(&request[..len]);
+                    // WHY the registry is written again after a removal: the
+                    // device no longer holds what it held a moment ago, and a
+                    // record that says otherwise is a record about a device
+                    // that no longer exists.
                     publish_model_registry();
                 }
             }
@@ -2967,7 +3020,7 @@ fn emit_inference_response(
 ///
 /// WHY the type is a parameter: a reader that cannot tell an install report from
 /// a model's words would paint "installed" as though the model said so.
-fn emit_response_as(
+pub(crate) fn emit_response_as(
     sender_task_id: u64,
     status: u32,
     msg_type: u32,
@@ -3040,6 +3093,53 @@ fn stream_answer(sender_task_id: u64, status: u32, notice_type: u32, message: &[
     }
     if streamed != message.len() {
         let _ = std::log("[aid] answer channel filled before the whole answer streamed.");
+    }
+    true
+}
+
+/// Streams a model-management answer and names the verb it answers.
+///
+/// WHY the verb travels with the notice: the five model verbs share one
+/// answer type, and a caller that had two requests outstanding could not tell
+/// which one this answer belonged to. The verb is four bytes, and the notice
+/// stays inside the forty bytes an inline mailbox reply keeps.
+///
+/// Returns false when there is no app to answer, no channel to claim, or the
+/// notice itself was refused; the caller then replies inline as it always did.
+pub(crate) fn stream_model_answer(
+    sender_task_id: u64,
+    verb: u32,
+    status: u32,
+    message: &[u8],
+) -> bool {
+    if sender_task_id == 0 {
+        return false;
+    }
+    let pipe_id = match claim_answer_pipe(sender_task_id as u32) {
+        Some(pipe_id) => pipe_id,
+        None => return false,
+    };
+    let streamed = stream_in_slots(message, std::ai::ANSWER_SLOT_BYTES, |chunk| {
+        std::shm_pipe_transfer(pipe_id, chunk, 0).is_ok()
+    });
+    let answer = std::ai::ModelAnswerNotice {
+        notice: std::ai::AiStreamNotice {
+            status,
+            pipe_id,
+            streamed_len: streamed as u32,
+            total_len: message.len() as u32,
+        },
+        verb,
+    };
+    let mut wire = [0u8; std::ai::ModelAnswerNotice::WIRE_LEN];
+    if answer.to_bytes(&mut wire) == 0 {
+        return false;
+    }
+    if std::ipc_send(sender_task_id, std::ai::MSG_TYPE_MODEL_NOTICE, &wire).is_err() {
+        return false;
+    }
+    if streamed != message.len() {
+        let _ = std::log("[aid] answer channel filled before the whole model answer streamed.");
     }
     true
 }
@@ -3121,17 +3221,17 @@ fn claim_answer_pipe(consumer_task_id: u32) -> Option<u32> {
 /// WHY it exists: an honest notice names numbers -- the dimensions a model file
 /// states and the bounds the engine is compiled to -- and formatting those by
 /// hand at each call site is one chance per site to get a unit wrong.
-struct Notice<'a> {
+pub(crate) struct Notice<'a> {
     buf: &'a mut [u8],
     len: usize,
 }
 
 impl<'a> Notice<'a> {
-    fn new(buf: &'a mut [u8]) -> Self {
+    pub(crate) fn new(buf: &'a mut [u8]) -> Self {
         Self { buf, len: 0 }
     }
 
-    fn word(&mut self, text: &[u8]) {
+    pub(crate) fn word(&mut self, text: &[u8]) {
         let take = text
             .len()
             .min(self.buf.len().saturating_sub(self.len));
@@ -3139,7 +3239,7 @@ impl<'a> Notice<'a> {
         self.len += take;
     }
 
-    fn number(&mut self, value: u32) {
+    pub(crate) fn number(&mut self, value: u32) {
         let mut digits = [0u8; 10];
         let written = rag::format_u32(value, &mut digits);
         self.word(&digits[..written]);
@@ -3150,7 +3250,7 @@ impl<'a> Notice<'a> {
     /// WHY a second width: a model file is measured in the millions of bytes and
     /// a number that overflowed its digits would report a smaller install than
     /// the device actually holds.
-    fn byte_count(&mut self, value: u64) {
+    pub(crate) fn byte_count(&mut self, value: u64) {
         let mut digits = [0u8; 20];
         let mut filled = digits.len();
         let mut remaining = value;
@@ -3166,7 +3266,7 @@ impl<'a> Notice<'a> {
     }
 
     /// Hands the buffer back with its lifetime, not the writer's.
-    fn finish(self) -> &'a [u8] {
+    pub(crate) fn finish(self) -> &'a [u8] {
         let Notice { buf, len } = self;
         &buf[..len]
     }
@@ -3656,7 +3756,7 @@ pub fn trust_installed_model(source: &str) -> bool {
 /// WHY the size comes back: the notice a caller reads has to state the bytes
 /// the decision was made about, and the only measurement of them is the one
 /// this function took while it hashed them.
-fn trust_installed_model_file(path: &str) -> Option<u64> {
+pub(crate) fn trust_installed_model_file(path: &str) -> Option<u64> {
     let mut stat_buf = [0u8; std::FILE_STAT_BYTES];
     let observed = match std::fs_stat(path, &mut stat_buf) {
         Ok(_) => std::FileStatRecord::parse(&stat_buf).map(|r| (r.size, r.sha256)),
@@ -3920,6 +4020,19 @@ pub fn clear_deferred_ipc() {
 /// between the screen saying "no weights" about a file it installed a moment ago.
 static MODEL_NAMESPACE_CHANGED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+
+/// Records that the model namespace holds something different from what it
+/// held a moment ago.
+///
+/// WHY a flag and not a re-probe inside the answer: the probe parses a header at
+/// each candidate path, and the answer to a model request is a measurement of
+/// the namespace, not of an engine. The service loop re-probes on its next
+/// pass, so an install takes effect without the service being restarted --
+/// which is the difference between the screen saying "no weights" about a file
+/// it installed a moment ago.
+pub(crate) fn note_model_namespace_changed() {
+    MODEL_NAMESPACE_CHANGED.store(true, core::sync::atomic::Ordering::Relaxed);
+}
 
 /// How many times an install answer re-reads the model namespace before it
 /// reports what it found.
@@ -5771,6 +5884,14 @@ pub fn handle_ipc_inference_query(
     probed_models: &gguf::ProbedModels,
     tx_buf: &mut [u8; 1024],
 ) {
+    // WHY the model verbs are answered before anything is read as a prompt:
+    // a request names a model or asks for the device's registry, and a reader
+    // that fell through to the query paths would answer it with a model notice
+    // about an empty prompt.
+    if model_ops::is_model_verb(msg_type) {
+        model_ops::handle(sender_task_id, msg_type, payload);
+        return;
+    }
     // WHY the install is answered before anything is read as a prompt: the
     // request is four bytes long, and a reader that fell through to the query
     // paths would answer it with a model notice about an empty prompt.
@@ -5883,7 +6004,28 @@ pub fn handle_ipc_inference_query(
         let role_opt = std::ai::ModelRole::from_u32(requested_role);
         let mut resolved = false;
 
-        if loaded_defaults {
+        // WHY the device's own registry answers first: the catalogue says which
+        // model serves a role, and the device's own comparison says whether
+        // this device holds it. A binding file that names a model this device
+        // does not hold would answer with a model the caller cannot run.
+        let mut entries = [catalogue::ModelEntry::EMPTY; catalogue::MAX_MODELS];
+        let count = catalogue::load_and_observe(&mut entries);
+        if let Some(entry) = entries[..count].iter().find(|entry| {
+            entry.role as u32 == requested_role
+                && (entry.state == catalogue::STATE_INSTALLED
+                    || entry.state == catalogue::STATE_PRESENT)
+        }) {
+            let mut resp = [0u8; 64];
+            resp[0..4].copy_from_slice(&STATUS_SUCCESS.to_le_bytes());
+            resp[4..8].copy_from_slice(&requested_role.to_le_bytes());
+            let id_bytes = entry.id_str().as_bytes();
+            let copy_len = id_bytes.len().min(56);
+            resp[8..8 + copy_len].copy_from_slice(&id_bytes[..copy_len]);
+            let _ = std::ipc_send(sender_task_id, MSG_TYPE_ROLE_RESOLVE, &resp[..8 + copy_len]);
+            resolved = true;
+        }
+
+        if !resolved && loaded_defaults {
             if let Some(role) = role_opt {
                 if let Some(binding) = defaults.get_binding(role) {
                     let mut resp = [0u8; 64];

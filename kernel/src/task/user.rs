@@ -2547,6 +2547,18 @@ pub fn spawn_app_agent_manager(id_security: TaskId) -> TaskId {
         rights: Rights::READ.union(Rights::INVOKE),
         object_id: 0,
     }).ok();
+    // WHY the app may manage the model namespace: this app is the platform's
+    // model surface, and the verbs it sends -- install, remove, make resident,
+    // release -- are the platform's operations on the models this device
+    // holds. The grant is the resource-discovery authority, not the inference
+    // authority: it says this app may decide which model the device runs, and
+    // it says nothing about answering a model's question.
+    caps.insert(Capability {
+        id: CapabilityId(2941),
+        cap_type: CapabilityType::AiResourceDiscovery,
+        rights: Rights::READ.union(Rights::INVOKE),
+        object_id: 0,
+    }).ok();
     caps.insert(Capability {
         id: CapabilityId(2923),
         cap_type: CapabilityType::SearchService,
