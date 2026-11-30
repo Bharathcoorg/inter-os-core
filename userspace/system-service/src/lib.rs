@@ -3276,6 +3276,7 @@ impl<'a> Notice<'a> {
     }
 }
 /// Why the generative path reached the model file and still ran nothing.
+#[derive(Debug)]
 enum ModelGap {
     /// The file configured the engine, and this reply read no tensor of it.
     ///
@@ -5118,9 +5119,21 @@ fn run_installed_generation(
         reply_with_answer(sender_task_id, status, notice, tx_buf);
         return true;
     }
+    // WHY the open names its error: the route's caller reads the console, and a
+    // bare "could not read the weights" is the same sentence for a file that is
+    // absent, a file the device will not open, and a file whose bytes are
+    // unreadable. The three need three different repairs, so the device says
+    // which one it found.
     let fd = match std::fs_open(path, std::FS_READ) {
         Ok(fd) => fd,
-        Err(_) => return false,
+        Err(err) => {
+            let _ = std::log(&alloc::format!(
+                "[aid] generative route could not open {}: {:?}.",
+                path,
+                err
+            ));
+            return false;
+        }
     };
     let source = weights::ModelFileDescriptor { fd };
 
@@ -6186,6 +6199,17 @@ pub fn handle_ipc_inference_query(
                                     // guess. The measurement is in
                                     // `test_the_longest_notice_still_fits_the_window_it_is_written_in`.
                                     let mut scratch = [0u8; NOTICE_WINDOW_BYTES];
+                                    // WHY the gap is also logged: the notice goes
+                                    // to the caller's screen, and a reader of the
+                                    // console is the one who has to decide what to
+                                    // change. The gap names the declaration and
+                                    // both numbers, which is the whole of that
+                                    // decision. It is logged before the notice
+                                    // takes it, because the notice owns it.
+                                    let _ = std::log(&alloc::format!(
+                                        "[aid] generative route stopped at {:?}.",
+                                        gap
+                                    ));
                                     let notice = model_gap_notice(
                                         &info,
                                         gap,
