@@ -202,6 +202,16 @@ pub const MSG_TYPE_MODEL_UNLOAD: u32 = 0x4D44_554C;
 /// record from a model's words never mistakes one for the other.
 pub const MSG_TYPE_MODEL_NOTICE: u32 = 0x4D44_434B;
 
+/// IPC message type by which the platform asks an app to perform one model
+/// verb: `0x4D44_4354` (ASCII `b"MDCT"`).
+///
+/// WHY a command of its own and not one of the five verbs: the verbs are the
+/// platform's own message types and are routed to the inference service, so a
+/// message carrying one of them would be answered by the service and not by the
+/// app the platform asked. This type names the request the platform makes of an
+/// app, and the payload carries the verb and the model it names.
+pub const MSG_TYPE_MODEL_COMMAND: u32 = 0x4D44_4354;
+
 /// IPC message type for cancelling active streaming generation: `0x4341_4E43` (ASCII `b"CANC"`).
 pub const MSG_TYPE_CANCEL: u32 = 0x4341_4E43;
 
@@ -772,6 +782,92 @@ impl ModelAnswerNotice {
     }
 }
 
+/// A request from the platform to an app: perform one model verb.
+///
+/// WHY the payload is variable and not a fixed struct: the mailbox carries
+/// sixty-four bytes and a catalogue identifier is at most forty, so a fixed
+/// struct would spend the rest of the window on zeroes the platform never
+/// needed. The wire is the verb's code, the identifier's length, and then the
+/// identifier itself.
+///
+/// WHY the verb travels as a code and not as a message type: the five verbs
+/// are message types of their own, and naming one of them here would make a
+/// command and an answer indistinguishable to a reader that saw the type first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModelCommand {
+    /// The code of the verb to perform.
+    pub verb: u8,
+    /// The identifier's length.
+    pub id_len: u8,
+    /// The identifier's bytes.
+    pub id: [u8; MODEL_REQUEST_ID_BYTES],
+}
+
+impl ModelCommand {
+    /// A command that names no model, for a listing.
+    pub const fn for_list(verb: u8) -> Self {
+        ModelCommand {
+            verb,
+            id_len: 0,
+            id: [0; MODEL_REQUEST_ID_BYTES],
+        }
+    }
+
+    /// A command that names one model.
+    ///
+    /// Returns `None` when the identifier does not fit the window: a command
+    /// carrying a cut identifier would name a model the catalogue does not
+    /// have.
+    pub fn for_id(verb: u8, id: &str) -> Option<Self> {
+        let bytes = id.as_bytes();
+        if bytes.len() > MODEL_REQUEST_ID_BYTES {
+            return None;
+        }
+        let mut command = Self::for_list(verb);
+        command.id[..bytes.len()].copy_from_slice(bytes);
+        command.id_len = bytes.len() as u8;
+        Some(command)
+    }
+
+    /// The identifier as text.
+    pub fn id_str(&self) -> &str {
+        core::str::from_utf8(&self.id[..self.id_len as usize]).unwrap_or("")
+    }
+
+    /// Writes the command into `out` and reports how many bytes it took.
+    ///
+    /// Returns zero when the buffer cannot hold the command: a half-written
+    /// command would name a model the reader could only guess at.
+    pub fn to_bytes(&self, out: &mut [u8]) -> usize {
+        let id_len = self.id_len as usize;
+        if out.len() < 2 + id_len {
+            return 0;
+        }
+        out[0] = self.verb;
+        out[1] = self.id_len;
+        out[2..2 + id_len].copy_from_slice(&self.id[..id_len]);
+        2 + id_len
+    }
+
+    /// Reads a command, or reports that the bytes are not one.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 2 {
+            return None;
+        }
+        let id_len = bytes[1] as usize;
+        if id_len > MODEL_REQUEST_ID_BYTES || bytes.len() < 2 + id_len {
+            return None;
+        }
+        let mut command = ModelCommand {
+            verb: bytes[0],
+            id_len: bytes[1],
+            id: [0; MODEL_REQUEST_ID_BYTES],
+        };
+        command.id[..id_len].copy_from_slice(&bytes[2..2 + id_len]);
+        Some(command)
+    }
+}
+
 /// Zero-copy wire descriptor for sending semantic search & RAG queries to Ring-3 `aid`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -907,6 +1003,51 @@ mod tests {
             ModelAnswerNotice::from_bytes(&wire[..ModelAnswerNotice::WIRE_LEN - 1]),
             None
         );
+    }
+
+    #[test]
+    fn a_model_command_carries_the_verb_and_the_model_it_names() {
+        // WHY the command names the verb as a code: a reader that saw the
+        // message type first could not tell a command from an answer.
+        let command = ModelCommand::for_id(2, "embeddinggemma-300m-q8").expect("the id fits");
+        let mut wire = [0u8; 64];
+        let len = command.to_bytes(&mut wire);
+        assert_eq!(len, 2 + "embeddinggemma-300m-q8".len());
+        assert_eq!(wire[0], 2);
+        assert_eq!(wire[1] as usize, "embeddinggemma-300m-q8".len());
+
+        let read = ModelCommand::from_bytes(&wire[..len]).expect("the command reads");
+        assert_eq!(read.verb, 2);
+        assert_eq!(read.id_str(), "embeddinggemma-300m-q8");
+    }
+
+    #[test]
+    fn a_model_command_that_names_no_model_is_a_listing() {
+        let command = ModelCommand::for_list(1);
+        let mut wire = [0u8; 8];
+        let len = command.to_bytes(&mut wire);
+        assert_eq!(len, 2);
+        let read = ModelCommand::from_bytes(&wire[..len]).expect("the command reads");
+        assert_eq!(read.verb, 1);
+        assert_eq!(read.id_str(), "");
+    }
+
+    #[test]
+    fn a_model_command_that_cannot_carry_its_identifier_is_refused() {
+        let long = "x".repeat(MODEL_REQUEST_ID_BYTES + 1);
+        assert!(ModelCommand::for_id(2, &long).is_none());
+
+        let mut short = [0u8; 4];
+        let command = ModelCommand::for_id(2, "embeddinggemma").expect("the id fits");
+        assert_eq!(command.to_bytes(&mut short), 0);
+
+        assert_eq!(ModelCommand::from_bytes(&[2]), None);
+        assert_eq!(ModelCommand::from_bytes(&[2, 40, b'a']), None);
+    }
+
+    #[test]
+    fn the_model_command_tag_is_the_one_the_kernel_sends() {
+        assert_eq!(&MSG_TYPE_MODEL_COMMAND.to_be_bytes(), b"MDCT");
     }
 
     #[test]

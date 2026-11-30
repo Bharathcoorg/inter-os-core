@@ -60,7 +60,8 @@ use agent_manager::{
     CHAT_TEXT_MAX, EMBED_NOTICE_TEXT_MAX, MAILBOX_PAYLOAD_MAX, MATRYOSHKA_DEFAULT_DIM,
     MAX_RESULTS_DEFAULT, MODEL_DIRECTORIES, MODEL_DIRECTORY_COUNT, PROBE_REQUEST_TEXT_MAX,
     REQUEST_HEADER_BYTES, SELF_TEST_DETAIL_MAX, SERVICE_ABI_MAX_ID, SIMILARITY_DEFAULT_Q15,
-    TOOL_LABEL_MAX, keyboard::{AgentKeyboard, KB_Y0, KB_Y1},
+    TOOL_LABEL_MAX,     keyboard::{AgentKeyboard, KB_Y0, KB_Y1},
+    model_client::{self, Verb},
     registry::{ModelRegistry, RegistryState, RegistryStatus},
 };
 
@@ -769,6 +770,12 @@ const VALUE_MAX: usize = 44;
 const WIDE_MAX: usize = CHAT_TEXT_MAX;
 /// The longest action result the app keeps.
 const ACTION_LOG_MAX: usize = 120;
+/// The longest platform answer about a model the card keeps.
+///
+/// WHY a window and not the transcript's own: the card holds one answer at a
+/// time, and a card that grew with every answer would be a card that pushed
+/// the rest of the surface off the screen.
+const MODEL_ANSWER_MAX: usize = 512;
 /// The longest card title.
 const TITLE_MAX: usize = 30;
 /// How long the app waits for the platform's answer before it says none came.
@@ -1228,6 +1235,32 @@ pub struct AgentManagerApp {
     /// reader that took it as the model's reply would paint "installed" in the
     /// assistant's bubble.
     pub install_deadline: u64,
+    /// The verb this app is waiting for the platform to answer.
+    ///
+    /// WHY it is separate from the prompt's deadline and the install's: the
+    /// five model verbs answer about a file, and an answer that landed in the
+    /// prompt's reader would be painted as though the model had said it.
+    pub model_verb: Option<Verb>,
+    /// The tick by which the platform must have answered that verb.
+    pub model_deadline: u64,
+    /// The request that verb was asked with.
+    ///
+    /// WHY the request is kept and not the identifier: the answer is logged
+    /// with the name it was asked about, and the platform's own words are the
+    /// only sentence that may go with it.
+    pub model_request: std::ai::ModelRequest,
+    /// Which row of the registry card the person selected.
+    pub selected_model: usize,
+    /// The platform's last answer about a model, in its own words.
+    ///
+    /// WHY it is kept beside the card and not only in the transcript: the
+    /// person asked on the Models surface, and a sentence that only existed on
+    /// another surface was a sentence they had to go and find.
+    pub model_answer: [u8; MODEL_ANSWER_MAX],
+    /// How much of that answer is text.
+    pub model_answer_len: usize,
+    /// The verb that answer answers.
+    pub model_answer_verb: Option<Verb>,
     /// The platform band's clock lane, as the RTC answered it.
     ///
     /// WHY it is cached on the app: the read is a syscall and the band is
@@ -1311,6 +1344,13 @@ impl AgentManagerApp {
             ipc_latency_ticks: 0,
             answer_deadline: 0,
             install_deadline: 0,
+            model_verb: None,
+            model_deadline: 0,
+            model_request: std::ai::ModelRequest::for_list(),
+            selected_model: 0,
+            model_answer: [0; MODEL_ANSWER_MAX],
+            model_answer_len: 0,
+            model_answer_verb: None,
             clock: [b' '; CLOCK_LEN],
             clock_ok: false,
             probe: EmbedProbe::new(),
@@ -1770,6 +1810,283 @@ impl AgentManagerApp {
         self.device = DeviceState::measure();
         self.rebuild();
         true
+    }
+
+    /// The identifier of the model the person selected, if one is selected.
+    ///
+    /// WHY the identifier is copied out and not returned by reference: the
+    /// caller asks the platform while it holds this app mutably, and a borrow
+    /// of the registry would stand in the way of that.
+    pub fn selected_model_id(&self, out: &mut [u8; std::ai::MODEL_REQUEST_ID_BYTES]) -> Option<usize> {
+        let index = self.selected_model;
+        if index >= self.registry.count {
+            return None;
+        }
+        let model = self.registry.models[index];
+        let id = model.id_str().as_bytes();
+        let take = id.len().min(out.len());
+        out[..take].copy_from_slice(&id[..take]);
+        Some(take)
+    }
+
+    /// Selects a row of the registry card.
+    pub fn select_registry_model(&mut self, index: usize) {
+        if index >= self.registry.count {
+            return;
+        }
+        self.selected_model = index;
+        let model = self.registry.models[index];
+        let mut message = [0u8; ACTION_LOG_MAX];
+        let mut n = 0;
+        put(&mut message, &mut n, b"Selected model: ");
+        let id = model.id_str().as_bytes();
+        let take = id.len().min(ACTION_LOG_MAX.saturating_sub(n));
+        message[n..n + take].copy_from_slice(&id[..take]);
+        n += take;
+        self.set_action(&message[..n], Tone::Accent);
+        self.rebuild();
+    }
+
+    /// Asks the platform to perform the verb the tapped row carries.
+    pub fn run_model_verb(&mut self, index: i8) {
+        let Some(verb) = Verb::ALL.get(index as usize).copied() else {
+            return;
+        };
+        let mut id_buf = [0u8; std::ai::MODEL_REQUEST_ID_BYTES];
+        let id = if verb.names_model() {
+            match self.selected_model_id(&mut id_buf) {
+                Some(len) => core::str::from_utf8(&id_buf[..len]).ok(),
+                None => {
+                    self.set_action(
+                        b"MODEL: no model is selected, so the request named none.",
+                        Tone::Unavailable,
+                    );
+                    self.rebuild();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        self.request_model_verb(verb, id);
+    }
+
+    /// Asks the platform to perform one model verb on one model.
+    ///
+    /// WHY the platform's own verbs and not the app's own file handling: the
+    /// model namespace is the platform's, and a file this app moved would be a
+    /// file the platform never published.
+    pub fn request_model_verb(&mut self, verb: Verb, id: Option<&str>) {
+        let request = match model_client::request(verb, id) {
+            Some(request) => request,
+            None => {
+                self.set_action(
+                    b"MODEL: the request could not name a model.",
+                    Tone::Unavailable,
+                );
+                self.rebuild();
+                return;
+            }
+        };
+        if model_client::send(verb, id).is_err() {
+            self.set_action(
+                b"MODEL: the inference service would not take the request.",
+                Tone::Unavailable,
+            );
+            self.rebuild();
+            return;
+        }
+        self.model_request = request;
+        self.model_verb = Some(verb);
+        self.model_deadline =
+            std::get_ticks().unwrap_or(0).saturating_add(ANSWER_TIMEOUT_TICKS);
+        self.set_action(
+            b"Model request sent: waiting for the platform's answer.",
+            Tone::Muted,
+        );
+        self.rebuild();
+    }
+
+    /// Takes a command the platform sent this app, if one has arrived.
+    ///
+    /// WHY the app performs the verb itself: the platform's console asks this
+    /// app because this app is the surface that knows how to ask the inference
+    /// service and how to read the answer. A console that asked the service
+    /// itself would need a second reader of the answer channel, and two
+    /// readers of one channel is a channel that loses answers.
+    pub fn step_model_command(&mut self) -> bool {
+        let mut rx = [0u8; 64];
+        match std::ipc::receive_any(&mut rx) {
+            Ok((_, std::ai::MSG_TYPE_MODEL_COMMAND, len)) => {
+                let Some((verb, command)) = model_client::parse_command(&rx[..len]) else {
+                    self.set_action(
+                        b"MODEL: the platform's command could not be read.",
+                        Tone::Unavailable,
+                    );
+                    self.rebuild();
+                    return true;
+                };
+                let mut line = [0u8; 128];
+                let mut n = 0;
+                put(&mut line, &mut n, b"[AGENT_MGR] MODEL COMMAND ");
+                put(&mut line, &mut n, verb.label().as_bytes());
+                let id = command.id_str();
+                if !id.is_empty() {
+                    put(&mut line, &mut n, b" ");
+                    put(&mut line, &mut n, id.as_bytes());
+                }
+                if let Ok(text) = core::str::from_utf8(&line[..n]) {
+                    std::log(text).ok();
+                }
+                let id = if id.is_empty() { None } else { Some(id) };
+                self.request_model_verb(verb, id);
+                true
+            }
+            Ok(_) => false,
+            Err(_) => false,
+        }
+    }
+
+    /// Reads the answer the platform sent for the model verb this app asked.
+    ///
+    /// WHY the message type is read before the body: the mailbox also holds the
+    /// kernel's copy of every input event dispatched to this window, and a touch
+    /// read as an answer would paint a coordinate as the platform's statement
+    /// about a model.
+    pub fn step_model_reply(&mut self) -> bool {
+        let mut rx = [0u8; 64];
+        match std::ipc::receive_any(&mut rx) {
+            Err(_) => {
+                if std::get_ticks().unwrap_or(0) >= self.model_deadline {
+                    self.model_deadline = 0;
+                    self.model_verb = None;
+                    self.chat.push(
+                        ChatRole::Notice,
+                        b"The platform sent no answer to the model request.",
+                    );
+                    self.persist_chat();
+                    self.set_action(b"No answer to the model request.", Tone::Unavailable);
+                    self.rebuild();
+                    return true;
+                }
+                let _ = std::event_poll(
+                    std::EVENT_IPC_MSG | std::EVENT_SHM_READABLE | std::EVENT_TOUCH_INPUT,
+                    ANSWER_POLL_TICKS,
+                );
+                false
+            }
+            Ok((_, std::ai::MSG_TYPE_MODEL_NOTICE, len)) => self.take_model_notice(&rx[..len]),
+            Ok((_, msg_type, len)) => {
+                if Some(msg_type) == self.model_verb.map(|verb| verb.msg_type()) {
+                    self.take_model_inline(msg_type, &rx[..len])
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    /// Takes the answer off the channel the platform named.
+    fn take_model_notice(&mut self, bytes: &[u8]) -> bool {
+        let Some(answer) = model_client::parse_notice(bytes) else {
+            self.report_unreadable_model_answer();
+            return true;
+        };
+        if Some(answer.verb) != self.model_verb.map(|verb| verb.msg_type()) {
+            return false;
+        }
+        let mut buf = [0u8; std::ai::ANSWER_SLOT_BYTES];
+        let read = model_client::drain(&answer, &mut buf);
+        self.take_model_answer(answer.status, &buf[..read], answer.total_len)
+    }
+
+    /// Reads an answer that travelled by mailbox because no channel was free.
+    fn take_model_inline(&mut self, verb: u32, bytes: &[u8]) -> bool {
+        let Some(answer) = model_client::parse_inline(verb, bytes) else {
+            self.report_unreadable_model_answer();
+            return true;
+        };
+        let header = core::mem::size_of::<std::ai::AiInferenceResponse>();
+        let payload = &bytes[header..];
+        self.take_model_answer(answer.status, payload, answer.total_len)
+    }
+
+    /// Paints the platform's answer as the platform's own words.
+    ///
+    /// WHY the sentence is shown as a notice and not as the model's reply: the
+    /// words are the platform's measurement of a file or a registry, and a
+    /// sentence in the model's voice would read as though the model had said
+    /// it.
+    fn take_model_answer(&mut self, status: u32, text: &[u8], offered: u32) -> bool {
+        self.model_deadline = 0;
+        let verb = self.model_verb.take();
+        // WHY the answer is kept for the card: the person asked on this
+        // surface, and the platform's words belong where the question was
+        // asked rather than only in another surface's transcript.
+        let kept = text.len().min(MODEL_ANSWER_MAX);
+        self.model_answer[..kept].copy_from_slice(&text[..kept]);
+        self.model_answer_len = kept;
+        self.model_answer_verb = verb;
+        self.chat.push(ChatRole::Notice, text);
+        self.persist_chat();
+        let arrived = text.len() as u32;
+        if arrived < offered {
+            let mut line = [0u8; 96];
+            let mut n = 0;
+            put(&mut line, &mut n, b"Answer cut in transit: ");
+            n += format_u32(arrived, &mut line[n..]);
+            put(&mut line, &mut n, b" of ");
+            n += format_u32(offered, &mut line[n..]);
+            put(&mut line, &mut n, b" bytes reached the app.");
+            self.set_action(&line[..n], Tone::Unavailable);
+        } else if status == std::ai::STATUS_SUCCESS {
+            self.set_action(b"The platform answered the model request.", Tone::Good);
+        } else {
+            self.set_action(b"The platform refused the model request.", Tone::Unavailable);
+        }
+        self.log_model_answer(verb, text);
+        self.registry = ModelRegistry::measure();
+        self.rebuild();
+        true
+    }
+
+    /// Writes the platform's answer to the console.
+    ///
+    /// WHY the platform's words and not the app's summary of them: a journey
+    /// driven from the host's console has to see what the platform said about
+    /// the model, and an app-written sentence about it would be a second
+    /// opinion about the same file.
+    fn log_model_answer(&self, verb: Option<Verb>, text: &[u8]) {
+        let mut line = [0u8; 1024];
+        let mut n = 0;
+        put(&mut line, &mut n, b"[AGENT_MGR] MODEL ");
+        put(&mut line, &mut n, verb.map(|verb| verb.label()).unwrap_or("ANSWER").as_bytes());
+        put(&mut line, &mut n, b" ");
+        put(&mut line, &mut n, self.model_request.id_str().as_bytes());
+        put(&mut line, &mut n, b": ");
+        let room = line.len().saturating_sub(n);
+        let kept = text.len().min(room);
+        put(&mut line, &mut n, &text[..kept]);
+        if kept < text.len() {
+            put(&mut line, &mut n, b" [CUT]");
+        }
+        if let Ok(text) = core::str::from_utf8(&line[..n]) {
+            std::log(text).ok();
+        }
+    }
+
+    /// Reports an answer this app could not read.
+    fn report_unreadable_model_answer(&mut self) {
+        self.model_deadline = 0;
+        self.model_verb = None;
+        self.chat
+            .push(ChatRole::Notice, b"A reply arrived that this app cannot read.");
+        self.persist_chat();
+        self.set_action(
+            b"Unreadable answer from the inference service.",
+            Tone::Unavailable,
+        );
+        self.rebuild();
     }
 
     /// Asks the platform to remove the selected provider's package.
@@ -2309,10 +2626,13 @@ impl AgentManagerApp {
         } else {
             for index in 0..self.registry.count {
                 let model = self.registry.models[index];
-                self.add_line(
+                // WHY the row is selectable: the verbs below act on one model,
+                // and the row is how the person says which one.
+                self.add_selectable_chip(
                     model.id_str().as_bytes(),
                     model.state.as_str().as_bytes(),
                     registry_state_tone(model.state),
+                    model_client::MODEL_ROW_ACTION_BASE + index as i8,
                 );
                 let reason = model.reason_str();
                 if !reason.is_empty() {
@@ -2324,6 +2644,50 @@ impl AgentManagerApp {
             b"The registry compares the published catalogue against the bytes on this device.",
             Tone::Muted,
         );
+
+        self.begin_card(b"Model management", Tone::Plain);
+        let mut id_buf = [0u8; std::ai::MODEL_REQUEST_ID_BYTES];
+        match self.selected_model_id(&mut id_buf) {
+            Some(len) => {
+                self.add_line(b"Model", &id_buf[..len], Tone::Accent);
+                let state = self.registry.models[self.selected_model].state;
+                self.add_chip(
+                    b"Device state",
+                    state.as_str().as_bytes(),
+                    registry_state_tone(state),
+                );
+            }
+            None => self.add_wide(
+                b"No model is selected: tap a row of the registry above.",
+                Tone::Muted,
+            ),
+        }
+        for (index, verb) in Verb::ALL.iter().enumerate() {
+            self.add_selectable_chip(
+                verb.label().as_bytes(),
+                b"ASK",
+                Tone::Plain,
+                model_client::MODEL_VERB_ACTION_BASE + index as i8,
+            );
+        }
+        self.add_wide(
+            b"Each row asks the platform to perform that verb and shows the platform's own answer.",
+            Tone::Muted,
+        );
+        if self.model_answer_len > 0 {
+            self.add_chip(
+                b"Platform's answer",
+                self.model_answer_verb
+                    .map(|verb| verb.label())
+                    .unwrap_or("MODEL")
+                    .as_bytes(),
+                Tone::Accent,
+            );
+            let answer_len = self.model_answer_len;
+            let mut answer = [0u8; MODEL_ANSWER_MAX];
+            answer[..answer_len].copy_from_slice(&self.model_answer[..answer_len]);
+            self.add_wide(&answer[..answer_len], Tone::Plain);
+        }
 
         self.begin_card(b"Provider catalogue", Tone::Accent);
         for (index, provider) in providers().iter().enumerate() {
@@ -3316,6 +3680,15 @@ impl AgentManagerApp {
                 self.take_streamed_answer(&rx[..len])
             }
             Ok((_, std::ai::MSG_TYPE_GENERATE, len)) => self.take_inline_answer(&rx[..len]),
+            // WHY a model answer is taken here too: the mailbox holds one
+            // queue, and an answer that arrived while a prompt was streaming
+            // would be read as the model's words if this arm dropped it.
+            Ok((_, std::ai::MSG_TYPE_MODEL_NOTICE, len)) => self.take_model_notice(&rx[..len]),
+            Ok((_, msg_type, len))
+                if Some(msg_type) == self.model_verb.map(|verb| verb.msg_type()) =>
+            {
+                self.take_model_inline(msg_type, &rx[..len])
+            }
             Ok(_) => false,
         }
     }
@@ -5513,7 +5886,18 @@ fn handle_tap(app: &mut AgentManagerApp, x: u32, y: u32) -> Tap {
     if uy >= body_top() && uy < app.body_bottom() {
         if let Some(action) = hit_body(app, ux, uy) {
             if app.surface == Surface::Models {
-                app.select_provider(action as usize);
+                // WHY the ranges are checked in this order: the verb rows sit
+                // above the registry rows and the provider rows sit below both,
+                // so a tap is answered by the range it falls in.
+                if action >= model_client::MODEL_VERB_ACTION_BASE {
+                    app.run_model_verb(action - model_client::MODEL_VERB_ACTION_BASE);
+                } else if action >= model_client::MODEL_ROW_ACTION_BASE {
+                    app.select_registry_model(
+                        (action - model_client::MODEL_ROW_ACTION_BASE) as usize,
+                    );
+                } else {
+                    app.select_provider(action as usize);
+                }
             } else if app.surface == Surface::Test {
                 app.run_single_tool(action as usize);
             } else if app.surface == Surface::Access && action == 0 {
@@ -5692,6 +6076,14 @@ pub extern "C" fn _start() -> ! {
             if app.step_install_reply() {
                 dirty = Dirty::All;
             }
+        } else if app.model_deadline != 0 {
+            // WHY the model wait sits beside the install wait: the platform
+            // answers a model verb when the model namespace or the resident
+            // cache has changed, and a screen that slept through the wait would
+            // keep showing the state the request was about to change.
+            if app.step_model_reply() {
+                dirty = Dirty::All;
+            }
         } else if app.probe.state == ProbeState::Awaiting {
             // WHY the probe waits in the same place: the embedding answer is the
             // platform's, and an app that painted its card before the reply landed
@@ -5700,8 +6092,16 @@ pub extern "C" fn _start() -> ! {
                 dirty = Dirty::All;
             }
         } else if !handled {
-            // Nothing was waiting: sleep until something arrives.
-            let _ = std::event_poll(std::EVENT_TOUCH_INPUT, 100);
+            // WHY the platform's command is looked for here and not only when
+            // the app is asked: a console that asks this app to perform a model
+            // verb arrives as a message, and an app that slept on touch events
+            // alone would never see it.
+            if app.step_model_command() {
+                dirty = Dirty::All;
+            } else {
+                // Nothing was waiting: sleep until something arrives.
+                let _ = std::event_poll(std::EVENT_IPC_MSG | std::EVENT_TOUCH_INPUT, 100);
+            }
         }
         // WHY the clock is read here and not in the rasteriser: the band is a
         // few glyphs, the read is a syscall, and the screen is 720x1440 pixels.

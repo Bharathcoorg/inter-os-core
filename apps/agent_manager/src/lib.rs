@@ -25,6 +25,7 @@
 pub use interos_std::ai::MatryoshkaDim;
 
 pub mod keyboard;
+pub mod model_client;
 pub mod registry;
 
 /// The vector dimension the agent manager uses when the platform holds none.
