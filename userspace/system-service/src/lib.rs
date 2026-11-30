@@ -5146,8 +5146,13 @@ fn run_installed_generation(
         };
         let table = match walked {
             Ok(table) => table,
-            Err(_) => {
+            Err(err) => {
                 let _ = std::fs_close(fd);
+                let _ = std::log(&alloc::format!(
+                    "[aid] generative route could not walk the tensor table of {}: {:?}.",
+                    path,
+                    err
+                ));
                 return false;
             }
         };
@@ -5158,8 +5163,13 @@ fn run_installed_generation(
         };
         let info = match read {
             Ok(info) => info,
-            Err(_) => {
+            Err(err) => {
                 let _ = std::fs_close(fd);
+                let _ = std::log(&alloc::format!(
+                    "[aid] generative route could not read the metadata of {}: {:?}.",
+                    path,
+                    err
+                ));
                 return false;
             }
         };
@@ -5169,8 +5179,17 @@ fn run_installed_generation(
 
     let config = match ModelConfig::from_gguf(&info) {
         Ok(config) => config,
-        Err(_) => {
+        Err(err) => {
+            // WHY the geometry error is named here: this arm is the route's
+            // last silent exit, and its caller can only report that the weights
+            // were unreadable. The error says which declaration the engine
+            // could not size, which is the fact a reader has to act on.
             let _ = std::fs_close(fd);
+            let _ = std::log(&alloc::format!(
+                "[aid] generative route could not size {}: {:?}.",
+                path,
+                err
+            ));
             return false;
         }
     };
@@ -5183,6 +5202,9 @@ fn run_installed_generation(
         Ok(telemetry) => telemetry,
         Err(_) => {
             let _ = std::fs_close(fd);
+            let _ = std::log(
+                "[aid] generative route stopped: the platform gave no physical-memory reading.",
+            );
             reply_with_answer(
                 sender_task_id,
                 std::ai::STATUS_UNAVAILABLE,
@@ -5196,6 +5218,9 @@ fn run_installed_generation(
         Ok(estimate) => estimate,
         Err(_) => {
             let _ = std::fs_close(fd);
+            let _ = std::log(
+                "[aid] generative route stopped: the backend could not price this geometry.",
+            );
             reply_with_answer(
                 sender_task_id,
                 std::ai::STATUS_UNSUPPORTED,

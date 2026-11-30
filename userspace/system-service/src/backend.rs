@@ -487,6 +487,15 @@ impl ProvisionedRegistry {
 
     /// Records the trusted digest for a source path, replacing any prior entry.
     /// Returns false if the registry is full.
+    ///
+    /// WHY a re-provision does not lower trust: the trusted state is the user's
+    /// decision about a digest, and a later provisioning of the *same* digest is
+    /// the platform re-observing the bytes that decision was made about. When
+    /// this arm lowered trust to `UserImported` on every call, a namespace
+    /// re-probe after an install silently discarded the decision, and the next
+    /// request was refused as a model the user had merely imported. The state is
+    /// lowered only when the digest actually changes, because then the bytes are
+    /// not the ones the user trusted.
     pub fn provision(&mut self, source: &str, sha256: [u8; 32], artifact_bytes: u64) -> bool {
         let bytes = source.as_bytes();
         let len = bytes.len().min(128);
@@ -497,9 +506,12 @@ impl ProvisionedRegistry {
             .iter_mut()
             .find(|e| e.active && &e.source[..e.source_len] == bytes)
         {
+            let changed = slot.sha256 != sha256;
             slot.sha256 = sha256;
             slot.artifact_bytes = artifact_bytes;
-            slot.trust = TrustState::UserImported;
+            if changed {
+                slot.trust = TrustState::UserImported;
+            }
             return true;
         }
         let slot = self.entries.iter_mut().find(|e| !e.active);
@@ -2007,6 +2019,44 @@ impl InferenceBackend for NativeLiteRtLmBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The user's trust decision is about a digest, and re-observing the same
+    /// digest must not undo it.
+    ///
+    /// WHY this case exists: a namespace re-probe after an install calls
+    /// `provision` again for the same path. When that call lowered trust to
+    /// `UserImported`, the next generative request was refused as a model the
+    /// user had merely imported, and the model the person had just trusted could
+    /// not run. The decision survives a re-provision of the same bytes and is
+    /// dropped when the bytes change.
+    #[test]
+    fn a_reprovision_of_the_same_bytes_keeps_the_users_trust() {
+        let mut registry = ProvisionedRegistry::new();
+        let digest = [7u8; 32];
+        assert!(registry.provision("/data/models/model.gguf", digest, 4096));
+        assert!(registry.mark_trusted("/data/models/model.gguf"));
+        assert_eq!(
+            registry.trust_state("/data/models/model.gguf"),
+            Some(TrustState::Trusted)
+        );
+
+        // The platform re-observes the same file.
+        assert!(registry.provision("/data/models/model.gguf", digest, 4096));
+        assert_eq!(
+            registry.trust_state("/data/models/model.gguf"),
+            Some(TrustState::Trusted),
+            "a re-provision of the same digest discarded the user's trust"
+        );
+
+        // A different digest is a different artifact, and the old decision does
+        // not cover it.
+        assert!(registry.provision("/data/models/model.gguf", [9u8; 32], 8192));
+        assert_eq!(
+            registry.trust_state("/data/models/model.gguf"),
+            Some(TrustState::UserImported),
+            "a changed digest kept a trust decision made about other bytes"
+        );
+    }
 
     #[test]
     fn installed_manifest_binds_identity_to_real_artifact() {
