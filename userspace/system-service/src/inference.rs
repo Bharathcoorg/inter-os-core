@@ -16,7 +16,9 @@
 //! - Dequantization (F32, F16, Q4_0, Q8_0, Q4_K to F32); any other type id is refused by number
 //! - Matrix-vector multiplication (GEMV) with on-the-fly row dequantization
 //! - RMSNorm (Root Mean Square Layer Normalization)
-//! - RoPE (Rotary Positional Embeddings)
+//! - RoPE (Rotary Positional Embeddings), in the pairing the file's own
+//!   architecture uses: the Gemma family splits the head in half, the llama
+//!   family pairs neighbouring values
 //! - SwiGLU non-linear activation
 //! - Multi-Head Attention dot-product & softmax over the one key/value head
 //! - Autoregressive token generation loop with timeout / cancellation checks
@@ -1114,8 +1116,54 @@ pub fn rms_norm(x: &mut [f32], w: &[f32], eps: f32) {
     }
 }
 
+/// Which two numbers of a head the rotation pairs together.
+///
+/// WHY the engine asks the file's family instead of picking one: the two
+/// pairings are not interchangeable, and each is one reference's own.
+/// `Adjacent` pairs `x[2j]` with `x[2j + 1]`; `SplitHalf` pairs `x[j]` with
+/// `x[j + head_dim / 2]`. The Gemma family's rotation splits the head in half
+/// -- the pairing this repository's own LiteRT-LM path already implements in
+/// `litertlm.rs::kernel_rope_split_half`, and the pairing the Gemma
+/// reference's attention code performs on the head it was handed -- while the
+/// llama family's rotation pairs neighbouring values. Rotating a Gemma head
+/// with the llama pairing produces numbers, not the model's answer, and no
+/// amount of downstream arithmetic recovers the difference.
+///
+/// WHAT IT DOES NOT CLAIM: that one pairing fits every architecture. The
+/// field is carried per file because the pairing is a property of the
+/// architecture the file declares, and an architecture this engine does not
+/// know keeps the pairing the llama family uses rather than being guessed at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RopePairing {
+    /// `x[2j]` rotated with `x[2j + 1]`.
+    Adjacent,
+    /// `x[j]` rotated with `x[j + head_dim / 2]`.
+    SplitHalf,
+}
+
+/// The pairing the architecture a file declares uses.
+///
+/// WHY the family decides: the pairing is not a tuning knob and it is not
+/// derivable from the file's shapes -- two architectures with identical
+/// geometry rotate their heads differently. The architecture string the file
+/// declares is the only place the difference is written down, so it is read
+/// from there and nowhere else.
+pub fn rope_pairing_for_architecture(architecture: Option<&str>) -> RopePairing {
+    match architecture {
+        // `gemma`, `gemma2`, `gemma3`, `gemma4`, `gemma-embedding` and
+        // `gemma-embedding2` all split the head in half.
+        Some(arch) if arch.starts_with("gemma") => RopePairing::SplitHalf,
+        _ => RopePairing::Adjacent,
+    }
+}
+
 /// Applies Rotary Positional Embeddings (RoPE) in-place to query or key components.
-pub fn apply_rope(vec: &mut [f32], pos: usize, head_dim: usize, base: f32) {
+///
+/// The pair each rotation acts on is the one `pairing` names; the angle of
+/// pair `j` is `pos * base^(-2j / head_dim)` in both pairings, because the
+/// pair index and the exponent index are the same number in either
+/// convention.
+pub fn apply_rope(vec: &mut [f32], pos: usize, head_dim: usize, base: f32, pairing: RopePairing) {
     if head_dim == 0 || !base.is_finite() || base <= 0.0 {
         return;
     }
@@ -1126,8 +1174,10 @@ pub fn apply_rope(vec: &mut [f32], pos: usize, head_dim: usize, base: f32) {
         let theta = (pos as f32) * freq;
         let c = f32_cos(theta);
         let s = f32_sin(theta);
-        let i0 = j * 2;
-        let i1 = j * 2 + 1;
+        let (i0, i1) = match pairing {
+            RopePairing::Adjacent => (j * 2, j * 2 + 1),
+            RopePairing::SplitHalf => (j, j + half_dim),
+        };
         if i1 < vec.len() {
             let v0 = vec[i0];
             let v1 = vec[i1];
@@ -1489,6 +1539,15 @@ pub struct ModelConfig {
     pub rms_norm_eps: f32,
     pub rope_theta: f32,
     pub activation: ActivationType,
+    /// Which two numbers of a head the rotation pairs together.
+    ///
+    /// WHY the file's architecture decides this and not the engine: the Gemma
+    /// family's rotation splits the head in half and the llama family's pairs
+    /// neighbouring values, and the two produce different numbers from the
+    /// same weights. The architecture string the file declares is the only
+    /// place the difference is written down, so
+    /// `rope_pairing_for_architecture` reads it from there.
+    pub rope_pairing: RopePairing,
     /// `<arch>.attention.head_count_kv` per layer, exactly as the file declared
     /// it. EmbeddingGemma 2 states 24 values (1 at every sixth layer, 2 elsewhere);
     /// a scalar declaration is held as one element and an absent key as none, in
@@ -1583,6 +1642,10 @@ impl ModelConfig {
             rms_norm_eps: 1e-6,
             rope_theta: 10000.0,
             activation: ActivationType::SwiGLU,
+            // The fixture is written against the Gemma 2 graph (see the block
+            // fixture's note about the absent QK norms), so it rotates its
+            // heads the way that family does.
+            rope_pairing: RopePairing::SplitHalf,
             kv_heads_per_layer: crate::gguf::PerLayerCounts::empty(),
             ffn_per_layer: crate::gguf::PerLayerCounts::empty(),
             sliding_window_pattern: crate::gguf::PerLayerFlags::empty(),
@@ -2622,6 +2685,12 @@ impl ModelConfig {
             _ => ActivationType::SwiGLU,
         };
 
+        // The pairing the rotation uses is the architecture's own: the Gemma
+        // family splits the head in half, the llama family pairs neighbouring
+        // values, and the file's declared architecture string is the only place
+        // that difference is written down.
+        let rope_pairing = rope_pairing_for_architecture(info.architecture());
+
         // The per-layer input table is a separate vocabulary-sized tensor in
         // the Gemma 4 family's published descriptor list; EmbeddingGemma 2
         // projects the shared token table instead and ships no such tensor.
@@ -2648,6 +2717,7 @@ impl ModelConfig {
             rms_norm_eps: info.rms_norm_eps.unwrap_or(1e-6),
             rope_theta: info.rope_theta.unwrap_or(10000.0),
             activation,
+            rope_pairing,
             kv_heads_per_layer: info.kv_heads_per_layer,
             ffn_per_layer: info.ffn_per_layer,
             sliding_window_pattern: info.sliding_window_pattern,
@@ -3562,14 +3632,16 @@ pub fn run_block(
     // 4. RoPE, per query head and per key head. The two counts differ exactly when
     // the file declares grouped-query attention, and the base is the one this
     // layer stated -- the sliding layers' `rope.freq_base_swa` where the file's
-    // pattern marks them sliding.
+    // pattern marks them sliding. The pairing is the one the file's architecture
+    // uses: the Gemma family splits the head in half, the llama family pairs
+    // neighbouring values.
     for head in 0..config.num_heads {
         let at = head * hd;
-        apply_rope(&mut q[at..at + hd], pos, hd, rope_theta);
+        apply_rope(&mut q[at..at + hd], pos, hd, rope_theta, config.rope_pairing);
     }
     for head in 0..kv_heads {
         let at = head * hd;
-        apply_rope(&mut k[at..at + hd], pos, hd, rope_theta);
+        apply_rope(&mut k[at..at + hd], pos, hd, rope_theta, config.rope_pairing);
     }
 
     // 5. Cache the key/value heads the model declared. `KvCache::write`
@@ -6191,10 +6263,92 @@ pub mod tests {
 
         // apply_rope resilience to non-finite or invalid base
         let mut vec = [1.0f32, 2.0, 3.0, 4.0];
-        apply_rope(&mut vec, 1, 4, -10000.0);
+        apply_rope(&mut vec, 1, 4, -10000.0, RopePairing::SplitHalf);
         assert_eq!(vec, [1.0, 2.0, 3.0, 4.0], "Negative base must leave vector unmodified");
-        apply_rope(&mut vec, 1, 0, 10000.0);
+        apply_rope(&mut vec, 1, 0, 10000.0, RopePairing::SplitHalf);
         assert_eq!(vec, [1.0, 2.0, 3.0, 4.0], "Zero head_dim must leave vector unmodified");
+    }
+
+    /// The Gemma family's rotation splits the head in half, and the llama
+    /// family's pairs neighbouring values. The two are not the same function,
+    /// so the engine asks the file's architecture which one to use.
+    #[test]
+    fn test_rope_pairing_follows_the_declared_architecture() {
+        assert_eq!(
+            rope_pairing_for_architecture(Some("gemma2")),
+            RopePairing::SplitHalf
+        );
+        assert_eq!(
+            rope_pairing_for_architecture(Some("gemma3")),
+            RopePairing::SplitHalf
+        );
+        assert_eq!(
+            rope_pairing_for_architecture(Some("gemma4")),
+            RopePairing::SplitHalf
+        );
+        assert_eq!(
+            rope_pairing_for_architecture(Some("gemma-embedding")),
+            RopePairing::SplitHalf
+        );
+        assert_eq!(
+            rope_pairing_for_architecture(Some("gemma-embedding2")),
+            RopePairing::SplitHalf
+        );
+        assert_eq!(
+            rope_pairing_for_architecture(Some("llama")),
+            RopePairing::Adjacent
+        );
+        assert_eq!(rope_pairing_for_architecture(None), RopePairing::Adjacent);
+    }
+
+    /// The two pairings move different numbers, and the split-half one is the
+    /// pairing this repository's own LiteRT-LM path already implements. The
+    /// expected values are computed from the same angles the kernel uses, so
+    /// what this pins is which two values are rotated together.
+    #[test]
+    fn test_split_half_rope_rotates_the_halves_and_adjacent_rope_the_neighbours() {
+        let base = 10000.0f32;
+        let pos = 3usize;
+        let head_dim = 4usize;
+
+        let mut split = [1.0f32, 2.0, 3.0, 4.0];
+        apply_rope(&mut split, pos, head_dim, base, RopePairing::SplitHalf);
+
+        let mut adjacent = [1.0f32, 2.0, 3.0, 4.0];
+        apply_rope(&mut adjacent, pos, head_dim, base, RopePairing::Adjacent);
+
+        // Pair 0 rotates (1, 3) under the split-half pairing and (1, 2) under
+        // the adjacent one, so the two answers differ in every slot.
+        assert_ne!(split, adjacent);
+
+        for j in 0..head_dim / 2 {
+            let exponent = (2 * j) as f32 / (head_dim as f32);
+            let theta = (pos as f32) * f32_pow_approx(base, -exponent);
+            let c = f32_cos(theta);
+            let s = f32_sin(theta);
+            // Split-half pair j is (x[j], x[j + head_dim / 2]).
+            let (b0, b1) = (1.0 + j as f32, 3.0 + j as f32);
+            let (a0, a1) = (split[j], split[j + head_dim / 2]);
+            assert!(
+                (a0 - (b0 * c - b1 * s)).abs() < 1e-3 && (a1 - (b0 * s + b1 * c)).abs() < 1e-3,
+                "split-half pair {j} did not rotate ({b0}, {b1}): {split:?}"
+            );
+        }
+
+        // The adjacent pairing is the llama family's own and stays in place
+        // for a file that declares that architecture.
+        for j in 0..head_dim / 2 {
+            let exponent = (2 * j) as f32 / (head_dim as f32);
+            let theta = (pos as f32) * f32_pow_approx(base, -exponent);
+            let c = f32_cos(theta);
+            let s = f32_sin(theta);
+            let (a0, a1) = (adjacent[2 * j], adjacent[2 * j + 1]);
+            let (b0, b1) = if j == 0 { (1.0, 2.0) } else { (3.0, 4.0) };
+            assert!(
+                (a0 - (b0 * c - b1 * s)).abs() < 1e-3 && (a1 - (b0 * s + b1 * c)).abs() < 1e-3,
+                "adjacent pair {j} did not rotate its neighbours: {adjacent:?}"
+            );
+        }
     }
 
     #[test]
