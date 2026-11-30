@@ -427,10 +427,13 @@ class SectorDevice:
             if total_sectors is None:
                 raise ProvisioningError("a new image needs a sector count")
             self.total = total_sectors
-            # Extend without writing: untouched sectors read back as zero, which is
-            # what the kernel's own staging builder did (`set_len`).
-            self.handle.seek(bytes_for_sectors(total_sectors) - 1)
-            self.handle.write(b"\x00")
+            # WHY the size is set with truncate and not by seeking to the end and
+            # writing: a seek past the end and a one-byte write makes the host
+            # filesystem allocate and zero every sector between the old end and
+            # the write, so a staged model cost the whole multi-gigabyte region
+            # on disk. truncate extends the file without defining its contents,
+            # and the sectors nobody writes read back as zero.
+            self.handle.truncate(bytes_for_sectors(total_sectors))
             self.handle.flush()
             self.total = total_sectors
             return

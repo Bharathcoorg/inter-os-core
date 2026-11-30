@@ -1694,6 +1694,31 @@ def _data_disk_source(arch):
     return None
 
 
+def _data_disk_base_identity(path):
+    """Describe a backing image well enough to notice that it changed.
+
+    WHY the identity covers the bytes and not only the path: a session overlay
+    is keyed by the image it was created from, and an operator who replaces the
+    contents of a base image at the same path (the model provisioning tool
+    writes a fresh disk at a fixed path) has handed the device a different
+    base. Keying the overlay on the path alone would let the previous
+    session's filesystem state shadow the new base, and the device would never
+    see the file the new base holds.
+
+    WHY the ends of the image and not the whole of it: the base is a sparse
+    multi-gigabyte disk and hashing all of it on every launch would cost more
+    than the launch itself. The superblock region and the tail catch the
+    format and the payload writes that decide what a device mounts.
+    """
+    stat = os.stat(path)
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        digest.update(handle.read(1024 * 1024))
+        handle.seek(max(0, stat.st_size - 1024 * 1024))
+        digest.update(handle.read(1024 * 1024))
+    return "{}:{}:{}".format(stat.st_size, stat.st_mtime_ns, digest.hexdigest())
+
+
 def prepare_studio_data_disk(arch="x86_64", explicit_path=None):
     """Return a writable Studio disk without modifying its backing image."""
     source = os.path.abspath(explicit_path) if explicit_path else _data_disk_source(arch)
@@ -1717,7 +1742,13 @@ def prepare_studio_data_disk(arch="x86_64", explicit_path=None):
 
     os.makedirs(STUDIO_DATA_DIR, exist_ok=True)
     source_key = hashlib.sha256(source.encode("utf-8")).hexdigest()[:12]
-    overlay = os.path.join(STUDIO_DATA_DIR, f"inter-os-data-{arch}-{source_key}.qcow2")
+    # WHY the base identity is part of the overlay's name: an overlay carries
+    # the filesystem state of one session on top of one base image. Reusing it
+    # for a different base would show the device the old state and hide the
+    # new base's contents, so the two are named together and a changed base
+    # gets its own overlay.
+    base_key = hashlib.sha256(_data_disk_base_identity(source).encode("utf-8")).hexdigest()[:12]
+    overlay = os.path.join(STUDIO_DATA_DIR, f"inter-os-data-{arch}-{source_key}-{base_key}.qcow2")
     qemu_img = shutil.which("qemu-img")
     if qemu_img:
         if not os.path.exists(overlay):
