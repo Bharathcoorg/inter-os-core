@@ -553,6 +553,125 @@ fn guest_path_is_safe(path: &str, writable: bool) -> bool {
     true
 }
 
+/// The message type the platform sends an app to ask it to perform one model
+/// verb: `0x4D44_4354` (ASCII `b"MDCT"`).
+///
+/// WHY the kernel names the type here and not through the SDK: the kernel does
+/// not depend on the SDK, and a type that drifted between the two would leave
+/// the command unroutable. The SDK's `ai::MSG_TYPE_MODEL_COMMAND` is the same
+/// number, and the SDK's own test pins the bytes.
+#[cfg(feature = "debug-control-plane")]
+const MODEL_COMMAND_TYPE: u32 = 0x4D44_4354;
+
+/// The code the platform's command carries for a listing.
+#[cfg(feature = "debug-control-plane")]
+const MODEL_VERB_LIST: u8 = 1;
+/// The code the platform's command carries for an install.
+#[cfg(feature = "debug-control-plane")]
+const MODEL_VERB_INSTALL: u8 = 2;
+/// The code the platform's command carries for a removal.
+#[cfg(feature = "debug-control-plane")]
+const MODEL_VERB_UNINSTALL: u8 = 3;
+/// The code the platform's command carries for making a model resident.
+#[cfg(feature = "debug-control-plane")]
+const MODEL_VERB_LOAD: u8 = 4;
+/// The code the platform's command carries for releasing a resident model.
+#[cfg(feature = "debug-control-plane")]
+const MODEL_VERB_UNLOAD: u8 = 5;
+
+/// The longest model identifier one command may carry.
+///
+/// WHY the same window the SDK's request uses: the identifier has to fit
+/// inside a mailbox message, and an identifier that does not fit names a model
+/// the catalogue does not have.
+#[cfg(feature = "debug-control-plane")]
+const MODEL_COMMAND_ID_MAX: usize = 56;
+
+/// The guest's side of the platform's model-management console channel.
+///
+/// WHY the console asks the app and not the inference service: the app holds
+/// the capability the service checks, and it is the reader of the answer
+/// channel. A console that asked the service itself would need a second reader
+/// of that channel, and two readers of one channel is a channel that loses
+/// answers.
+///
+/// WHY the reply says only that the command was delivered: the answer to a
+/// model verb is the inference service's measurement of the device, and it
+/// arrives on the app's own line. A console line that claimed the outcome
+/// would be the kernel claiming a measurement it never made.
+#[cfg(feature = "debug-control-plane")]
+fn handle_model_command(parts: &mut core::str::SplitAsciiWhitespace<'_>) -> bool {
+    let Some(verb) = parts.next() else { return false };
+    if !verb.eq_ignore_ascii_case("MODEL") {
+        return false;
+    }
+    let Some(action) = parts.next() else {
+        serial_println!("[MODELS] ERROR reason=missing_verb");
+        return true;
+    };
+    let code = if action.eq_ignore_ascii_case("LIST") {
+        MODEL_VERB_LIST
+    } else if action.eq_ignore_ascii_case("INSTALL") {
+        MODEL_VERB_INSTALL
+    } else if action.eq_ignore_ascii_case("UNINSTALL") {
+        MODEL_VERB_UNINSTALL
+    } else if action.eq_ignore_ascii_case("LOAD") {
+        MODEL_VERB_LOAD
+    } else if action.eq_ignore_ascii_case("UNLOAD") {
+        MODEL_VERB_UNLOAD
+    } else {
+        serial_println!("[MODELS] ERROR reason=unknown_verb");
+        return true;
+    };
+    let id = parts.next().unwrap_or("");
+    if code != MODEL_VERB_LIST && id.is_empty() {
+        serial_println!("[MODELS] ERROR reason=missing_model");
+        return true;
+    }
+    if id.len() > MODEL_COMMAND_ID_MAX {
+        serial_println!("[MODELS] ERROR reason=identifier_too_long");
+        return true;
+    }
+    // The app is asked to do this, so it has to be running.
+    let running = {
+        let sched = crate::task::SCHEDULER.lock();
+        sched.find_live_task_named("app_agent_manager")
+    };
+    let task = match running {
+        Some(task) => task,
+        // WHY the console launches the app rather than refusing: the model
+        // surface is the app, and a host that asked the device to manage a
+        // model should not have to know that the surface was closed first.
+        None => match crate::syscall::dev_launch_app("agentmanager") {
+            Ok(task) => task,
+            Err(_) => {
+                serial_println!("[MODELS] REFUSED reason=agent_manager_not_running");
+                return true;
+            }
+        },
+    };
+    let mut payload = [0u8; 2 + MODEL_COMMAND_ID_MAX];
+    payload[0] = code;
+    payload[1] = id.len() as u8;
+    payload[2..2 + id.len()].copy_from_slice(id.as_bytes());
+    let len = 2 + id.len();
+    let delivered = crate::ipc::IPC_ROUTER.lock().send_direct(
+        crate::task::TaskId(0),
+        task,
+        MODEL_COMMAND_TYPE,
+        &payload[..len],
+    );
+    match delivered {
+        Ok(()) => serial_println!(
+            "[MODELS] REQUESTED verb={} id={}",
+            action.to_ascii_lowercase(),
+            id
+        ),
+        Err(_) => serial_println!("[MODELS] REFUSED reason=command_not_delivered"),
+    }
+    true
+}
+
 /// The guest's side of the Studio's filesystem channel.
 ///
 /// WHY this exists: the Studio could install packages and read the
@@ -1891,6 +2010,10 @@ fn handle_serial_command(cmd: &[u8]) {
         if handle_guest_fs_command(&mut guest_parts) {
             return;
         }
+        let mut model_parts = s.split_ascii_whitespace();
+        if handle_model_command(&mut model_parts) {
+            return;
+        }
     }
 
     let mut parts = s.split_ascii_whitespace();
@@ -1898,6 +2021,15 @@ fn handle_serial_command(cmd: &[u8]) {
         Some(v) => v,
         None => return,
     };
+
+    // WHY the refusal names the feature: the console carries no CapHandle and
+    // no caller identity, so a production image keeps the models it was given
+    // and cannot install or remove one over COM1.
+    #[cfg(not(feature = "debug-control-plane"))]
+    if verb.eq_ignore_ascii_case("MODEL") {
+        serial_println!("[MODELS] err=REFUSED current=production model control requires the debug-control-plane feature");
+        return;
+    }
 
     if verb.eq_ignore_ascii_case("SURFACES") {
         // WHY this verb exists: a screen that shows the wrong thing is
@@ -3088,6 +3220,69 @@ mod tests {
         assert!(
             !lines.iter().any(|l| l.contains("ERROR unsafe path")),
             "STUDIO_FS_READ wrongly refused a legitimate /data document path: {:?}",
+            lines
+        );
+    }
+
+    /// The model console channel refuses a verb it does not hold, and a verb
+    /// that needs a model when no model was named.
+    ///
+    /// WHY these are checked before anything is sent: a command that named a
+    /// verb the platform does not have would be answered about a model nobody
+    /// asked about.
+    #[cfg(feature = "debug-control-plane")]
+    #[test]
+    fn the_model_console_verb_refuses_what_it_cannot_name() {
+        capture_clear();
+        handle_serial_command(b"MODEL FROBNICATE");
+        let lines = capture_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("[MODELS] ERROR reason=unknown_verb")),
+            "MODEL FROBNICATE was not refused: {:?}",
+            lines
+        );
+
+        capture_clear();
+        handle_serial_command(b"MODEL INSTALL");
+        let lines = capture_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("[MODELS] ERROR reason=missing_model")),
+            "MODEL INSTALL without a model was not refused: {:?}",
+            lines
+        );
+
+        capture_clear();
+        handle_serial_command(b"MODEL LOAD");
+        let lines = capture_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("[MODELS] ERROR reason=missing_model")),
+            "MODEL LOAD without a model was not refused: {:?}",
+            lines
+        );
+    }
+
+    /// In production builds without `debug-control-plane`, the model console
+    /// channel refuses the verb by name.
+    ///
+    /// WHY the refusal is by name and not silence: a host that asked the
+    /// device to manage a model has to be told that the device will not, and
+    /// a console that said nothing would leave the host waiting for an answer
+    /// that was never coming.
+    #[cfg(not(feature = "debug-control-plane"))]
+    #[test]
+    fn production_build_refuses_model_control() {
+        capture_clear();
+        handle_serial_command(b"MODEL INSTALL embeddinggemma-300m-q8");
+        let lines = capture_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("[MODELS] err=REFUSED")
+                && l.contains("debug-control-plane")),
+            "MODEL was not refused by name in a production build: {:?}",
+            lines
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains("[MODELS] REQUESTED")),
+            "a production build accepted a model command: {:?}",
             lines
         );
     }

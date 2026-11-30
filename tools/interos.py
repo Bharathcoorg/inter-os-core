@@ -1959,8 +1959,18 @@ def cmd_models(args):
         return _models_print_catalogue()
     if action == "verify":
         return _models_verify_file(getattr(args, "file", None))
+    if action in MODEL_VERB_ACTIONS:
+        return _models_run_verb(
+            action,
+            getattr(args, "model", None),
+            getattr(args, "port", 4300),
+        )
     if action != "list":
-        log_error(f"Unknown models action: '{action}'. Valid actions: list, catalogue, verify.")
+        log_error(
+            f"Unknown models action: '{action}'. Valid actions: list, catalogue, verify, "
+            + ", ".join(sorted(MODEL_VERB_ACTIONS))
+            + "."
+        )
         return 1
 
     port = getattr(args, "port", 4300)
@@ -1984,6 +1994,160 @@ def cmd_models(args):
 
 MODEL_REGISTRY_STATE_PATH = "/data/models/registry.state"
 MODEL_CATALOGUE_PATH = REPO_ROOT / "models" / "registry.json"
+
+# The model verbs the device's own model manager answers, and the console verb
+# each one travels as.
+#
+# WHY the device performs the verb and not this tool: the model namespace and
+# the catalogue are the platform's, and a tool that moved the bytes itself
+# would be doing the platform's work without the platform's authority. The
+# device's Agent Manager asks the inference service, and the answer that comes
+# back is the platform's own words.
+MODEL_VERB_ACTIONS = {
+    "install": "INSTALL",
+    "uninstall": "UNINSTALL",
+    "load": "LOAD",
+    "unload": "UNLOAD",
+    "ask": "LIST",
+}
+
+# The line the device writes when the platform's answer is over.
+#
+# WHY the device says so: the answer to a listing is a list, and a reader that
+# stopped at the first line would report a list whose tail it never read.
+MODEL_ANSWER_END_MARKER = "END OF ANSWER"
+
+# How long each verb's answer is waited for.
+#
+# WHY the loading verb waits longer: making a model resident means walking its
+# descriptor table, and a table of a 318 MiB artifact takes the device a
+# while. A wait that ended before the device finished would report a timeout
+# for work the device was still doing.
+MODEL_VERB_TIMEOUTS = {
+    "LOAD": 300.0,
+}
+
+
+def _models_run_verb(action, model_id, port):
+    """Asks the device to perform one model verb and reports what it answered."""
+    verb = MODEL_VERB_ACTIONS[action]
+    model_id = (model_id or "").strip()
+    if verb != "LIST" and not model_id:
+        log_error(f"{action} needs a model: interos models {action} <model-id>")
+        return 1
+    if model_id and (len(model_id) > 56 or not all(ch.isalnum() or ch in "-_." for ch in model_id)):
+        # WHY the identifier is checked here: it is carried into the device as
+        # a name the catalogue published, and a name holding spaces or
+        # punctuation is a name no catalogue identifier holds.
+        log_error("The model identifier holds characters a catalogue identifier never holds.")
+        return 1
+    command = f"MODEL {verb}"
+    if model_id:
+        command += f" {model_id}"
+    answer, error = _guest_console_command(
+        port,
+        command,
+        expect=f"[AGENT_MGR] MODEL {verb}",
+        timeout=MODEL_VERB_TIMEOUTS.get(verb, 60.0),
+    )
+    if error:
+        log_error(error)
+        return 1
+    # WHY the answer is printed as it arrived: the sentence is the platform's
+    # measurement, and a summary of it here would be this tool's opinion about
+    # a file it never read.
+    for line in answer:
+        print(line)
+    return 0
+
+
+def _guest_serial_cursor(port):
+    """Returns how many console lines the device has already printed."""
+    lines, error = _guest_serial_lines(port, 0)
+    if error:
+        return None, error
+    return len(lines), None
+
+
+def _guest_serial_lines(port, after):
+    """Reads the device's console output from the given line onwards."""
+    url = f"http://127.0.0.1:{port}/api/serial?after={after}"
+    try:
+        with urllib.request.urlopen(url, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        try:
+            detail = json.loads(e.read().decode("utf-8"))
+        except Exception:
+            detail = {}
+        return None, detail.get("error") or f"The device refused the console read: {e}"
+    except Exception as e:
+        return None, f"Failed to read the device's console: {e}"
+    return data.get("lines") or [], None
+
+
+def _guest_console_command(port, command, expect=None, timeout=60.0):
+    """Sends one line to the device's console and waits for the device's answer.
+
+    WHY the wait is on the device's own output: the answer to a model verb is
+    the inference service's measurement of the device, and it reaches the
+    console as the Agent Manager's own line. A tool that reported its own
+    summary of what it asked for would be reporting a request, not an answer.
+    """
+    cursor, error = _guest_serial_cursor(port)
+    if error:
+        return None, error
+    body = json.dumps({"command": command}).encode("utf-8")
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/serial/write", data=body, method="POST"
+        )
+        req.add_header("Content-Type", "application/json")
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        try:
+            detail = json.loads(e.read().decode("utf-8"))
+        except Exception:
+            detail = {}
+        return None, detail.get("error") or f"The device refused the console write: {e}"
+    except Exception as e:
+        return None, f"Failed to reach the device's console: {e}"
+    if not data.get("success"):
+        return None, data.get("error") or "The device did not confirm the console write."
+
+    deadline = time.time() + timeout
+    seen = 0
+    collected = []
+    while time.time() < deadline:
+        lines, error = _guest_serial_lines(port, cursor)
+        if error:
+            return None, error
+        while seen < len(lines):
+            line = lines[seen]
+            seen += 1
+            # WHY a refusal ends the wait: the device has said it will not do
+            # this, and waiting for an answer to a request that was refused
+            # would turn a refusal into a timeout.
+            #
+            # WHY the match is a containment and not a prefix: the device
+            # prints a task's own lines behind the task's log prefix, so the
+            # answer this tool is waiting for is inside the line and not at
+            # the start of it.
+            if "[MODELS] ERROR" in line or "[MODELS] REFUSED" in line or "[MODELS] err=REFUSED" in line:
+                return None, line
+            if expect and expect in line:
+                collected.append(line)
+                # WHY the wait ends on the device's own end marker: the
+                # platform's answer can be a list, and a reader that stopped
+                # at the first line would report a list whose tail it never
+                # read.
+                if MODEL_ANSWER_END_MARKER in line:
+                    return collected, None
+        time.sleep(0.25)
+    if collected:
+        return None, "The device began an answer but did not finish it before the wait ended."
+    return None, "The device did not answer the request in time."
 
 
 def _guest_fs_read(port, path):
@@ -2521,8 +2685,11 @@ def main():
         help="Report the models the device knows about, the ones it holds, and the published catalogue")
     p_models.add_argument(
         "action", nargs="?", default="list",
-        help="list (the device's own registry), catalogue (what the platform published), verify (a local file)")
+        help=("list (the device's own registry), catalogue (what the platform published), "
+              "verify (a local file), ask (the device's own answer), install, uninstall, "
+              "load, unload (the device performs the verb)"))
     p_models.add_argument("--file", default=None, help="The model file to check against the catalogue")
+    p_models.add_argument("--model", default=None, help="The model identifier the verb names")
     p_models.add_argument("--port", type=int, default=4300, help="Studio port")
     p_models.set_defaults(func=cmd_models)
 

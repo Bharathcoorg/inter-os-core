@@ -2945,7 +2945,11 @@ pub fn run_ai() -> ! {
         // Non-allocating IPC listener for AI inference and embedding status requests
         if let Some(_) = ipc_slot {
             if let Ok((sender_task_id, msg_type, len)) = std::ipc::receive_any(&mut rx_buf) {
-                if len > 0 {
+                // WHY a model verb is answered even when it carries no bytes: a
+                // listing names no model, so its payload is empty, and a
+                // reader that dropped every empty message would drop the one
+                // request that asks what the device holds.
+                if len > 0 || model_ops::is_model_verb(msg_type) {
                     if sender_task_id == 0 {
                         let _ = std::log("[aid] rejected anonymous AI query: sender=0 violates authenticated identity requirement");
                         continue;
@@ -4675,23 +4679,31 @@ pub(crate) fn get_resident_model_cache(path: &str) -> Option<(weights::TensorTab
 /// WHY the EmbeddingGemma claim is gated on `general.architecture`: the probe
 /// only reads a GGUF header, and the install slot is a candidate for both model
 /// families, so any file written there would otherwise be announced as
-/// EmbeddingGemma 2. The published artifact declares `gemma-embedding`;
-/// `gemma-embedding2` is the family's other spelling. A file declaring anything
-/// else is reported as what it says it is, and a file whose architecture the
-/// walk could not read is reported as unestablished.
+/// EmbeddingGemma 2. The published artifact declares `gemma-embedding2`;
+/// `gemma-embedding` is the family's other spelling, and the file that
+/// declares it is the predecessor this platform's own catalogue names
+/// separately. A file declaring anything else is reported as what it says it
+/// is, and a file whose architecture the walk could not read is reported as
+/// unestablished.
+///
+/// WHY the announcement names the architecture and not the model: the header
+/// says which architecture the file was written for, and two artifacts of this
+/// family share one architecture string. The catalogue says which published
+/// artifact this platform accepts, and a claim the header cannot make would
+/// be the platform making it for the file.
 fn log_declared_model_identity(info: &gguf::GgufModelInfo) {
     let mut buf = [0u8; 256];
     let mut notice = Notice::new(&mut buf);
     match info.architecture() {
         Some(arch) if arch == "gemma-embedding" || arch == "gemma-embedding2" => {
-            notice.word(b"[aid] verified EmbeddingGemma 2 weights: the file declares general.architecture ");
+            notice.word(b"[aid] model file declares general.architecture ");
             notice.word(arch.as_bytes());
-            notice.word(b".");
+            notice.word(b"; the catalogue names which published artifact this file is.");
         }
         Some(arch) => {
             notice.word(b"[aid] model file declares general.architecture ");
             notice.word(arch.as_bytes());
-            notice.word(b"; it is not EmbeddingGemma 2.");
+            notice.word(b"; it is not an embedding model.");
         }
         None => {
             notice.word(b"[aid] model file identity unestablished: no readable general.architecture declaration.");

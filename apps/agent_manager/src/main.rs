@@ -776,6 +776,20 @@ const ACTION_LOG_MAX: usize = 120;
 /// time, and a card that grew with every answer would be a card that pushed
 /// the rest of the surface off the screen.
 const MODEL_ANSWER_MAX: usize = 512;
+/// How many lines of the platform's answer the app writes to the console.
+///
+/// WHY a bound and not the whole answer: the console is a channel for a
+/// person reading a journey, and an answer with no end would leave the reader
+/// waiting for a line that never comes. The bound says plainly that the
+/// answer continued past what was written.
+const MODEL_ANSWER_LOG_LINES: usize = 16;
+/// How many bytes of the platform's answer the app reads at once.
+///
+/// WHY this is wider than one channel slot: the answer the device publishes
+/// about its models is a list, and the list is longer than a single slot of
+/// the answer channel. A reader that stopped at the slot boundary would write
+/// a list whose tail had gone missing without saying so.
+const MODEL_ANSWER_WINDOW: usize = 4096;
 /// The longest card title.
 const TITLE_MAX: usize = 30;
 /// How long the app waits for the platform's answer before it says none came.
@@ -1995,7 +2009,11 @@ impl AgentManagerApp {
         if Some(answer.verb) != self.model_verb.map(|verb| verb.msg_type()) {
             return false;
         }
-        let mut buf = [0u8; std::ai::ANSWER_SLOT_BYTES];
+        // WHY a window wider than one channel slot: the platform's answer to a
+        // listing is a list, and a reader that took only the first slot would
+        // write a list whose tail had gone missing without saying so. What
+        // does not fit is reported as a cut, by the answer's own length.
+        let mut buf = [0u8; MODEL_ANSWER_WINDOW];
         let read = model_client::drain(&answer, &mut buf);
         self.take_model_answer(answer.status, &buf[..read], answer.total_len)
     }
@@ -2056,18 +2074,49 @@ impl AgentManagerApp {
     /// driven from the host's console has to see what the platform said about
     /// the model, and an app-written sentence about it would be a second
     /// opinion about the same file.
+    ///
+    /// WHY one console line per line of the answer: the registry the device
+    /// publishes is a list, and a console that carried only the first window
+    /// of it would show the person a list whose tail had gone missing without
+    /// saying so. Every line carries the same prefix, and the last one says
+    /// the answer is over, so the reader knows where it ends.
     fn log_model_answer(&self, verb: Option<Verb>, text: &[u8]) {
+        let label = verb.map(|verb| verb.label()).unwrap_or("ANSWER");
+        let mut start = 0usize;
+        let mut written = 0usize;
+        loop {
+            let line_end = text[start..]
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map(|offset| start + offset)
+                .unwrap_or(text.len());
+            self.log_model_answer_line(label, &text[start..line_end]);
+            written += 1;
+            if line_end >= text.len() {
+                break;
+            }
+            start = line_end + 1;
+            if written >= MODEL_ANSWER_LOG_LINES {
+                self.log_model_answer_line(label, b"[CUT] the answer continued past this line");
+                break;
+            }
+        }
+        self.log_model_answer_line(label, b"END OF ANSWER");
+    }
+
+    /// Writes one line of the platform's answer behind the answer's prefix.
+    fn log_model_answer_line(&self, label: &str, piece: &[u8]) {
         let mut line = [0u8; 1024];
         let mut n = 0;
         put(&mut line, &mut n, b"[AGENT_MGR] MODEL ");
-        put(&mut line, &mut n, verb.map(|verb| verb.label()).unwrap_or("ANSWER").as_bytes());
+        put(&mut line, &mut n, label.as_bytes());
         put(&mut line, &mut n, b" ");
         put(&mut line, &mut n, self.model_request.id_str().as_bytes());
         put(&mut line, &mut n, b": ");
         let room = line.len().saturating_sub(n);
-        let kept = text.len().min(room);
-        put(&mut line, &mut n, &text[..kept]);
-        if kept < text.len() {
+        let kept = piece.len().min(room);
+        put(&mut line, &mut n, &piece[..kept]);
+        if kept < piece.len() {
             put(&mut line, &mut n, b" [CUT]");
         }
         if let Ok(text) = core::str::from_utf8(&line[..n]) {

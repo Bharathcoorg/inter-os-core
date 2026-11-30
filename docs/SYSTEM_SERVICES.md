@@ -133,6 +133,41 @@ independent reader and reports the payload's digest on the disk beside the
 host file's, and it refuses an output that is one of the repository's guest
 data disks.
 
+### Model management verbs
+
+Five verbs drive the catalogue from outside the device: `LIST`, `INSTALL`,
+`UNINSTALL`, `LOAD` and `UNLOAD`. They reach the device over the kernel's
+console channel (`MODEL <VERB> <identifier>`), are forwarded to the Agent
+Manager as an IPC command, and are answered by the inference service, which is
+the only component that measures the device's own storage.
+
+| Verb | What it does | What the answer says |
+| :--- | :--- | :--- |
+| `LIST` | reports every catalogue entry with this device's state | the state, the digest, the path and the reason |
+| `INSTALL` | registers a file the device already holds as this model's payload | the byte count and the path it was read from |
+| `UNINSTALL` | removes the model's payload and its registry entry | that the file is no longer on the device |
+| `LOAD` | makes the model resident and holds its tensor table | the tensor count and the bytes of the table |
+| `UNLOAD` | releases the resident model | that it is no longer resident |
+
+`LOAD` reports a tensor table, not a computed result: the reader walks the
+file's descriptor table and holds it, and the answer says how many bytes of
+that table it read. It never claims that a tensor's values were decoded.
+
+The console channel is part of the kernel's `debug-control-plane` feature and
+is compiled out of production images; a production image refuses the command
+by name rather than answering it. The host side is
+`python tools/interos.py models <verb> --model <identifier> --port <studio>`,
+which waits for the answer's end marker rather than for a fixed delay, and
+waits longer for `LOAD` because making a model resident means walking its
+descriptor table on the device.
+
+The verbs were exercised on the x86_64 QEMU profile against a staged
+`EmbeddingGemma` file: the listing reported the file as `present`, the
+install and removal reported the byte count and the path, and the load
+reported the tensor count the device read. The guest transcript is a local
+audit artefact; the repository keeps the contract that the wiring holds
+(`tests/test_model_verb_contract.py`) rather than a captured log.
+
 ### System-wide AI path
 
 Launcher global search and authorized applications send the versioned AI IPC protocol to the service alias resolved to the registered `aid` task. The kernel verifies the peer and checks authority on every operation: inference requires `InferenceService`, retrieval additionally requires `SearchService` plus `ContentIndexRead`, and installation additionally requires `FileSystemWrite`. Revocation therefore affects the next request. The broker treats model output and indexed content as untrusted, uses bounded frames and buffers, and gives the model no shell, root, arbitrary VFS or hardware access.
