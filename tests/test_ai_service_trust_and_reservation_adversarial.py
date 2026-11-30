@@ -27,7 +27,8 @@ the fault. The rules are:
     that was probed is the file that is trusted, and the sentence says the
     bytes were not copied;
   * no user-visible string claims the platform answers from the device itself,
-    and the platform's generative provider is reported as host-backed.
+    and no user-visible string names a generative provider the platform does
+    not run.
 """
 
 import re
@@ -293,7 +294,7 @@ def _install_trust_faults(lib: str) -> list:
 
 
 def _provider_label_faults(lib: str) -> list:
-    """Every way a user-visible string can claim the platform runs on the device."""
+    """Every way a user-visible string can claim a provider the platform lacks."""
     faults = []
     sources = {
         path.name: production_text(path.read_text(encoding="utf-8"))
@@ -307,10 +308,16 @@ def _provider_label_faults(lib: str) -> list:
             lowered = literal.lower()
             if "on-device" in lowered or "on device" in lowered:
                 faults.append(f"{name} claims the device answers by itself: {literal}")
-    if not any("host-backed" in literal.lower() for literal in byte_literals(sources["lib.rs"])):
-        faults.append(
-            "no user-visible string reports the platform's generative provider as host-backed"
-        )
+    # WHY this is a prohibition and not a requirement: this platform runs no
+    # inference service outside the device it runs on, so a user-visible string
+    # naming one would describe a component that does not exist. The rule the
+    # platform can still keep is that it names nothing it cannot serve.
+    for literal in byte_literals(sources["lib.rs"]):
+        lowered = literal.lower()
+        if "host-backed" in lowered or "host bridge" in lowered:
+            faults.append(
+                f"lib.rs names a generative provider the platform does not run: {literal}"
+            )
     return faults
 
 
@@ -347,8 +354,8 @@ def test_an_install_is_the_users_trust_decision():
     assert not faults, faults
 
 
-def test_no_user_visible_string_claims_the_device_answers_by_itself():
-    """The platform's generative provider is the host-backed development bridge."""
+def test_no_user_visible_string_names_a_provider_the_platform_does_not_run():
+    """The platform serves what it holds, and it holds no outside provider."""
     faults = _provider_label_faults(lib_source())
     assert not faults, faults
 
@@ -470,3 +477,15 @@ def test_the_trust_and_reservation_contract_can_fail():
         "claims the device answers by itself" in fault
         for fault in _provider_label_faults(claiming)
     ), "a string claiming the device answers by itself passed"
+
+    # 9. The user-visible string that names a provider the platform does not run.
+    outside = lib.replace(
+        "Generative stream unavailable:",
+        "Generative stream unavailable: the platform's provider is a host bridge.",
+        1,
+    )
+    assert outside != lib, "the provider sentence the detector watches moved; this fixture is stale"
+    assert any(
+        "names a generative provider the platform does not run" in fault
+        for fault in _provider_label_faults(outside)
+    ), "a string naming a provider the platform does not run passed"

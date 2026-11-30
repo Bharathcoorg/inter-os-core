@@ -41,6 +41,7 @@ pub static APP_AGENT_MANAGER_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MAN
 pub static APP_VIDEO_PLAYER_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/x86_64-unknown-none/debug/video_player"));
 pub static APP_WEBVIEW_DEMO_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/x86_64-unknown-none/debug/webview_demo"));
 pub static AID_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/x86_64-unknown-none/debug/aid"));
+pub static KEYSTORED_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/x86_64-unknown-none/debug/keystored"));
 pub static SEARCHD_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/x86_64-unknown-none/debug/searchd"));
 pub static AGENTD_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/x86_64-unknown-none/debug/agentd"));
 pub static ACRD_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/x86_64-unknown-none/debug/acrd"));
@@ -68,6 +69,7 @@ pub fn service_image(service_id: u8) -> Option<UserImage> {
         12 => UserImage { name: "aid", elf: AID_ELF },
         13 => UserImage { name: "searchd", elf: SEARCHD_ELF },
         14 => UserImage { name: "agentd", elf: AGENTD_ELF },
+        16 => UserImage { name: "keystored", elf: KEYSTORED_ELF },
         _ => return None,
     })
 }
@@ -101,6 +103,7 @@ pub static ALL_USER_IMAGES: &[UserImage] = &[
     UserImage { name: "video_player", elf: APP_VIDEO_PLAYER_ELF },
     UserImage { name: "webview_demo", elf: APP_WEBVIEW_DEMO_ELF },
     UserImage { name: "aid", elf: AID_ELF },
+    UserImage { name: "keystored", elf: KEYSTORED_ELF },
     UserImage { name: "searchd", elf: SEARCHD_ELF },
     UserImage { name: "agentd", elf: AGENTD_ELF },
     UserImage { name: "acrd", elf: ACRD_ELF },

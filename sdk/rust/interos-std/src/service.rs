@@ -11,7 +11,13 @@ pub const VERSION: u16 = 1;
 pub const HEADER_SIZE: usize = 16;
 pub const MAX_PAYLOAD: u16 = 4096;
 pub const SERVICE_ID_MIN: u8 = 1;
-pub const SERVICE_ID_MAX: u8 = 15;
+/// The highest service id the ABI carries.
+///
+/// WHY 16 and not 15: the keystore service took id 16 so that it does not
+/// share the voice service's number. This bound has to match the kernel's
+/// `SERVICE_ID_MAX`, because a service that the kernel accepts and this
+/// decoder refuses is a service that registers on one side and not the other.
+pub const SERVICE_ID_MAX: u8 = 16;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +37,7 @@ pub enum ServiceId {
     Search = 13,
     Agent = 14,
     Voice = 15,
+    Keystore = 16,
 }
 
 impl ServiceId {
@@ -51,6 +58,7 @@ impl ServiceId {
             13 => Some(ServiceId::Search),
             14 => Some(ServiceId::Agent),
             15 => Some(ServiceId::Voice),
+            16 => Some(ServiceId::Keystore),
             _ => None,
         }
     }
@@ -186,8 +194,8 @@ mod tests {
         buf[8] = 0;
         assert_eq!(Message::decode(&buf), None);
 
-        // ID 16 rejected
-        buf[8] = 16;
+        // ID 17 rejected
+        buf[8] = 17;
         assert_eq!(Message::decode(&buf), None);
 
         // ID 255 rejected

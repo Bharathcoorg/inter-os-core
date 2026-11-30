@@ -948,6 +948,7 @@ pub fn spawn_userspace_service(service_id: u8, parent_id: TaskId) -> Result<Task
         13 => crate::services::ServiceId::Search,
         14 => crate::services::ServiceId::Agent,
         15 => crate::services::ServiceId::Voice,
+        16 => crate::services::ServiceId::Keystore,
         _ => return Err("unknown userspace service"),
     };
     let image = service_image(service_id).ok_or("unknown userspace service image")?;
@@ -961,14 +962,33 @@ pub fn spawn_userspace_service(service_id: u8, parent_id: TaskId) -> Result<Task
             object_id: spec.object_id,
         }).map_err(|_| "service capability table full")?;
     }
-    spawn_user_process_with_limits(
+    let tid = spawn_user_process_with_limits(
         image.name,
         image.elf,
         caps,
         5,
         parent_id,
         crate::services::resource_limits(service),
-    )
+    )?;
+
+    // WHY the identity is stamped here and not left to the package registry:
+    // a platform service is not an application, so the registry knows no
+    // package for it and the task would carry the identity of an ordinary
+    // program. A service that cannot be recognised as a service cannot
+    // authenticate another service -- the key custodian refused every
+    // request from the search and companion daemons because it could not
+    // tell who was asking, and both of them ran without a key.
+    if let Some(package_id) = crate::service_abi::service_package_id(service_id) {
+        let code_digest = crate::crypto::Sha256::digest(image.elf);
+        if let Some(tcb) = crate::task::SCHEDULER.lock().get_task_mut(tid) {
+            tcb.security_identity = Some(crate::task::SecurityIdentity {
+                package_id,
+                code_digest,
+                is_system: true,
+            });
+        }
+    }
+    Ok(tid)
 }
 
 /// Legacy packaged-process launcher retained for source compatibility. It no

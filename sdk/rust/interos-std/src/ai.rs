@@ -77,10 +77,16 @@ pub const SERVICE_AGENT: u8 = 14;
 pub const SERVICE_AGENT_TASK_ID: u64 = 0xFFFF_000E;
 
 /// The service id the platform's dedicated keystore and key custody service answers to.
-pub const SERVICE_KEYSTORE: u8 = 15;
+///
+/// WHY 16 and not 15: the voice service holds id 15 in the platform's
+/// service registry, and two services sharing one id meant the keystore's
+/// alias resolved to whichever service the registry happened to hold under
+/// that number. The keystore therefore takes the next free id, and the
+/// voice service keeps the one it was declared with.
+pub const SERVICE_KEYSTORE: u8 = 16;
 
-/// Virtual TaskId used to route IPC directly to the keystore service (Service #15).
-pub const SERVICE_KEYSTORE_TASK_ID: u64 = 0xFFFF_000F;
+/// Virtual TaskId used to route IPC directly to the keystore service (Service #16).
+pub const SERVICE_KEYSTORE_TASK_ID: u64 = 0xFFFF_0010;
 
 /// Virtual TaskId used to route IPC directly to the storage service (Service #3).
 ///

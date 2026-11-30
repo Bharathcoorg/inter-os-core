@@ -22,8 +22,14 @@ InterOS Core isolates platform policy outside the microkernel. System services e
 | **10** | `launcher` | Package catalog, shell UI, gesture navigation| Restart on failure | Present | **QEMU-verified** |
 | **11** | `sensord` | Accelerometer, gyroscope, light sensor | Restart on failure | Present | **Unit-tested (emulated)** |
 | **12** | `aid` | Capability-gated AI requests from Launcher search and authorized apps, with a lexical search fallback | Restart on failure | Present in the `agents` boot profile | **QEMU-verified** startup. Product model execution in the guest remains unverified |
+| **13** | `searchd` | Encrypted semantic index over the content index; derives its index key from the keystore | Restart on failure | Present in the `agents` boot profile | **QEMU-verified** startup. End-to-end semantic retrieval in the guest remains unverified |
+| **14** | `agentd` | Companion orchestration: plan proposal, approval, cancellation and the encrypted companion journal | Restart on failure | Present in the `agents` boot profile | **QEMU-verified** startup. End-to-end companion journeys in the guest remain unverified |
+| **15** | `voiced` | Voice service: speech capture transport and role-routed synthesis | Restart on failure | Not implemented — no service image, no capture transport | Not verified |
+| **16** | `keystored` | Sole custody of the device secret root; opaque key derivation, AEAD encryption/decryption, HMAC signing/verification | Restart on failure | Present in the `agents` boot profile | **QEMU-verified** startup. Key derivation journeys in the guest remain unverified |
 
-> *Note: Daemons 1–8, 11, and 12 are built from `userspace/system-service/`. Compositor (9) and Launcher (10) are standalone userspace applications in `apps/` with system service registration.*
+> *Note: Daemons 1–8, 11, 12, 13, 14 and 16 are built from `userspace/system-service/`. Compositor (9) and Launcher (10) are standalone userspace applications in `apps/` with system service registration.*
+>
+> *The `agents` boot profile starts services 12, 13, 14 and 16. The search and companion services declare the keystore as a dependency, so the key custody service is started before them and both can derive the keys their stores need.*
 
 ---
 
@@ -34,6 +40,7 @@ Services do not receive unrestricted hardware authority by default:
 - **Storage Partitioning**: The storage service (`storaged`) holds dedicated `FileSystemRead` and `FileSystemWrite` capabilities. Unsandboxed raw-block storage operations require explicit `StorageRawBlock` rights held by the vault controller.
 - **Network Boundaries**: Network access is split between socket creation (`NetworkSocket`), datagram transmit (`NetworkTransmit`), and packet reception (`NetworkReceive`).
 - **Display Boundary**: Direct framebuffer flipping is restricted to `displayd` and `compositor` holding `FrameBufferDirect` tokens.
+- **Key Custody**: The keystore (`keystored`) is the only service that holds the device secret root. Callers derive opaque `KeyHandle`s through it and never receive raw key material; the search and companion domains are additionally gated on the caller's authenticated service identity.
 
 ---
 

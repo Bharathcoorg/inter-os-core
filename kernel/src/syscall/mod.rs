@@ -891,7 +891,7 @@ fn require_package_or_delegated(pkg: &str) -> Result<(), SyscallResult> {
 /// id the supervisor happened to allocate for it; the alias is resolved to the
 /// registered task before anything is authorised or delivered.
 const SERVICE_ALIAS_BASE: u64 = 0xFFFF_0000;
-const SERVICE_ALIAS_LAST: u64 = 0xFFFF_000F;
+const SERVICE_ALIAS_LAST: u64 = 0xFFFF_0010;
 const INFERENCE_SERVICE_ALIAS: u64 = 0xFFFF_000C;
 const SEARCH_SERVICE_ALIAS: u64 = 0xFFFF_000D;
 
@@ -919,6 +919,15 @@ fn inference_ipc_allowed(msg_type: u32, sender: TaskId, receiver: TaskId) -> boo
     }
 }
 
+/// Whether a message is one of the search service's own operations.
+///
+/// WHY these kinds and not the destination: a service that answers queries is
+/// also reached by the services it depends on, and a reply to a service is
+/// not a query against it. Search authority is required to search.
+fn search_operation_message(msg_type: u32) -> bool {
+    matches!(&msg_type.to_be_bytes(), b"SRCH" | b"SRCK")
+}
+
 /// Authorizes operations multiplexed through the inference service.
 ///
 /// The ordinary inference capability is checked by `sys_ipc_send`; this helper
@@ -943,7 +952,7 @@ fn authorize_inference_operation(
 /// for it, leaving every other destination untouched.
 fn resolve_ipc_destination(dest: TaskId) -> TaskId {
     if dest.0 >= SERVICE_ALIAS_BASE && dest.0 <= SERVICE_ALIAS_LAST {
-        let service_id = (dest.0 & 0xF) as u8;
+        let service_id = (dest.0 & 0x1F) as u8;
         if let Some(sid) = crate::services::ServiceId::from_u8(service_id) {
             // An unstarted service keeps its alias, which no mailbox owns: the
             // send fails honestly with TargetNotFound instead of being routed
@@ -983,8 +992,17 @@ pub fn sys_ipc_send(
         // message is not authority over the task that receives it.
         let is_inference = dest.0 == INFERENCE_SERVICE_ALIAS
             || registered_service_task(crate::services::ServiceId::Inference) == Some(target_dest);
-        let is_search = dest.0 == SEARCH_SERVICE_ALIAS
+        let is_search_peer = dest.0 == SEARCH_SERVICE_ALIAS
             || registered_service_task(crate::services::ServiceId::Search) == Some(target_dest);
+        // WHY the kind of the message is part of the decision: the search
+        // service is also a client of other services, so a message addressed
+        // to it is not always a request to search. The keystore's answer to a
+        // search client's key request travels *to* the search service, and a
+        // rule that demanded search authority for every message to it would
+        // forbid the key custodian from answering at all -- the client's index
+        // would silently stay empty. The authority is required for the
+        // operations the service answers, and for nothing else.
+        let is_search = is_search_peer && search_operation_message(msg_type);
 
         // Zero ambient authority: Access to inference requires explicit InferenceService capability
         if is_inference && !current.cap_table.holds_capability_type(CapabilityType::InferenceService, Rights::READ)
@@ -8806,7 +8824,7 @@ pub fn sys_service_start(service_id: u8) -> Result<crate::task::TaskId, SyscallR
         5 => crate::services::ServiceId::Power, 6 => crate::services::ServiceId::Modem,
         7 => crate::services::ServiceId::Audio, 8 => crate::services::ServiceId::Camera,
         9 => crate::services::ServiceId::Compositor, 10 => crate::services::ServiceId::Launcher, 11 => crate::services::ServiceId::Sensor,
-        12 => crate::services::ServiceId::Inference, 13 => crate::services::ServiceId::Search, 14 => crate::services::ServiceId::Agent, 15 => crate::services::ServiceId::Voice,
+        12 => crate::services::ServiceId::Inference, 13 => crate::services::ServiceId::Search, 14 => crate::services::ServiceId::Agent, 15 => crate::services::ServiceId::Voice, 16 => crate::services::ServiceId::Keystore,
         _ => return Err(SyscallResult::InvalidArguments),
     };
     let parent_id = SCHEDULER.lock().current_task_id().ok_or(SyscallResult::PermissionDenied)?;
@@ -8924,6 +8942,7 @@ pub fn sys_service_package_launch(cap_slot: usize, path: &str) -> Result<crate::
         13 => crate::services::ServiceId::Search,
         14 => crate::services::ServiceId::Agent,
         15 => crate::services::ServiceId::Voice,
+        16 => crate::services::ServiceId::Keystore,
         _ => return Err(SyscallResult::PermissionDenied),
     };
     let task_id = crate::services::launch_verified_package(service, parent_id, &verified, payload)
@@ -8941,7 +8960,7 @@ pub fn sys_service_heartbeat(service_id: u8) -> Result<(), SyscallResult> {
         5 => crate::services::ServiceId::Power, 6 => crate::services::ServiceId::Modem,
         7 => crate::services::ServiceId::Audio, 8 => crate::services::ServiceId::Camera,
         9 => crate::services::ServiceId::Compositor, 10 => crate::services::ServiceId::Launcher, 11 => crate::services::ServiceId::Sensor,
-        12 => crate::services::ServiceId::Inference, 13 => crate::services::ServiceId::Search, 14 => crate::services::ServiceId::Agent, 15 => crate::services::ServiceId::Voice,
+        12 => crate::services::ServiceId::Inference, 13 => crate::services::ServiceId::Search, 14 => crate::services::ServiceId::Agent, 15 => crate::services::ServiceId::Voice, 16 => crate::services::ServiceId::Keystore,
         _ => return Err(SyscallResult::InvalidArguments),
     };
     crate::services::heartbeat_for_task(id, task_id).map_err(|e| {
@@ -8958,7 +8977,7 @@ pub fn sys_service_recover_failed(service_id: u8) -> Result<u64, SyscallResult> 
         5 => crate::services::ServiceId::Power, 6 => crate::services::ServiceId::Modem,
         7 => crate::services::ServiceId::Audio, 8 => crate::services::ServiceId::Camera,
         9 => crate::services::ServiceId::Compositor, 10 => crate::services::ServiceId::Launcher, 11 => crate::services::ServiceId::Sensor,
-        12 => crate::services::ServiceId::Inference, 13 => crate::services::ServiceId::Search, 14 => crate::services::ServiceId::Agent, 15 => crate::services::ServiceId::Voice,
+        12 => crate::services::ServiceId::Inference, 13 => crate::services::ServiceId::Search, 14 => crate::services::ServiceId::Agent, 15 => crate::services::ServiceId::Voice, 16 => crate::services::ServiceId::Keystore,
         _ => return Err(SyscallResult::InvalidArguments),
     };
     let parent_id = SCHEDULER.lock().current_task_id().ok_or(SyscallResult::PermissionDenied)?;
@@ -8973,7 +8992,7 @@ pub fn sys_service_stop(service_id: u8) -> Result<(), SyscallResult> {
         5 => crate::services::ServiceId::Power, 6 => crate::services::ServiceId::Modem,
         7 => crate::services::ServiceId::Audio, 8 => crate::services::ServiceId::Camera,
         9 => crate::services::ServiceId::Compositor, 10 => crate::services::ServiceId::Launcher, 11 => crate::services::ServiceId::Sensor,
-        12 => crate::services::ServiceId::Inference, 13 => crate::services::ServiceId::Search, 14 => crate::services::ServiceId::Agent, 15 => crate::services::ServiceId::Voice,
+        12 => crate::services::ServiceId::Inference, 13 => crate::services::ServiceId::Search, 14 => crate::services::ServiceId::Agent, 15 => crate::services::ServiceId::Voice, 16 => crate::services::ServiceId::Keystore,
         _ => return Err(SyscallResult::InvalidArguments),
     };
     let parent_id = SCHEDULER.lock().current_task_id().ok_or(SyscallResult::PermissionDenied)?;

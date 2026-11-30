@@ -28,6 +28,8 @@ InterOS Core is a research prototype of a smartphone operating system written in
 |   - Block Storage & Records (storaged)          - Network Stack (netd)   |
 |   - Power Controller (powerd)                   - Sensor Service (sensord)|
 |   - Service Coordinator (init, PID 1)           - Camera Service (camerad)|
+|   - AI Broker (aid)  - Semantic Search (searchd)                        |
+|   - Companion Runtime (agentd)  - Key Custody (keystored)               |
 +-------------------------------------------------------------------------+
 |                 Capability-Based Shared-Memory IPC Bus                  |
 |       Shared-Memory Ring Buffers + Atomic Futex Synchronization         |

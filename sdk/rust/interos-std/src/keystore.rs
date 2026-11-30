@@ -56,6 +56,14 @@ pub enum KeystoreError {
     CryptoFailure,
     TableFull,
     InvalidArguments,
+    /// The service is running but cannot serve the request yet: the device
+    /// secret root it derives from is not available.
+    ///
+    /// WHY this is its own state: a caller that cannot tell "the keystore
+    /// refused me" from "the keystore has no device secret yet" reports the
+    /// first as a permission problem and the second as a broken platform, and
+    /// both are wrong.
+    Unavailable,
 }
 
 /// Opaque Key Handle held by user applications.
@@ -395,6 +403,50 @@ impl<const SLOTS: usize> KeystoreTable<SLOTS> {
     }
 }
 
+/// Whether an IPC reply came from the keystore service.
+///
+/// WHY the alias alone is not enough: the platform resolves a service alias
+/// to the task the supervisor registered for that service before the message
+/// is delivered, so an honest answer carries the keystore's real task id and
+/// not the alias the caller wrote. A check that demanded the alias refused
+/// every real answer from a keystore that was actually running, and the
+/// caller could not tell that refusal apart from a keystore that was not.
+///
+/// WHY the peer check is not enough alone: it asks the kernel about the
+/// sender's service identity, which is the authority that matters, but it
+/// answers only for a task the kernel currently has registered -- so the
+/// alias comparison stays as the path that works before any registration
+/// has happened.
+fn reply_is_from_keystore(sender: u64, keystored_task: u64) -> bool {
+    sender == keystored_task || crate::service_peer_matches(crate::ai::SERVICE_KEYSTORE, sender)
+}
+
+/// The kernel's "the mailbox is empty" status.
+const ERR_MAILBOX_EMPTY: i64 = -4;
+
+/// How many scheduler turns a keystore client waits for its answer.
+const KEYSTORE_REPLY_ATTEMPTS: usize = 64;
+
+/// Waits for the keystore's answer to a request that was just sent.
+///
+/// WHY a wait and not a single receive: the request is handed to another
+/// task, and that task runs when the scheduler next gives it the CPU. A
+/// single non-blocking receive read an empty mailbox and reported the
+/// exchange as failed even though the keystore was running and about to
+/// answer, so a service that asked for a key at startup lost it.
+fn receive_keystore_reply(
+    out_buf: &mut [u8],
+) -> Result<(u64, u32, usize), KeystoreError> {
+    for _ in 0..KEYSTORE_REPLY_ATTEMPTS {
+        match crate::ipc::receive_any(out_buf) {
+            Ok(reply) => return Ok(reply),
+            Err(code) if code == ERR_MAILBOX_EMPTY => crate::yield_now(),
+            Err(_) => return Err(KeystoreError::CryptoFailure),
+        }
+    }
+    Err(KeystoreError::CryptoFailure)
+}
+
 /// Derives an opaque key handle from `keystored` via IPC.
 pub fn keystore_derive_key(
     keystored_task: u64,
@@ -414,16 +466,34 @@ pub fn keystore_derive_key(
         .map_err(|_| KeystoreError::CryptoFailure)?;
 
     let mut resp = [0u8; 32];
-    let (sender, msg_type, len) = crate::ipc::receive_any(&mut resp)
-        .map_err(|_| KeystoreError::CryptoFailure)?;
+    let (sender, msg_type, len) = receive_keystore_reply(&mut resp)?;
 
-    if sender != keystored_task || msg_type != SERVICE_KEYSTORE_MSG || len < 13 {
+    if !reply_is_from_keystore(sender, keystored_task) || msg_type != SERVICE_KEYSTORE_MSG {
         return Err(KeystoreError::CryptoFailure);
     }
     if resp[0] != 0 {
-        return Err(KeystoreError::PermissionDenied);
+        return Err(derive_error_from_code(if len >= 2 { resp[1] } else { 0x22 }));
+    }
+    if len < 13 {
+        return Err(KeystoreError::CryptoFailure);
     }
     KeyHandle::from_bytes(&resp[1..13]).ok_or(KeystoreError::CryptoFailure)
+}
+
+/// The failure a derive refusal names.
+///
+/// WHY the code is read instead of collapsed into "denied": a caller that
+/// cannot tell an unauthorized domain from an unavailable device secret
+/// root cannot report what is actually wrong, and the two need different
+/// fixes from the person who owns the device.
+fn derive_error_from_code(code: u8) -> KeystoreError {
+    match code {
+        0x10 => KeystoreError::CryptoFailure,
+        0x20 => KeystoreError::UnauthorizedDomain,
+        0x21 => KeystoreError::InvalidRights,
+        0x03 => KeystoreError::Unavailable,
+        _ => KeystoreError::PermissionDenied,
+    }
 }
 
 /// Encrypts plaintext in-place using `keystored` via IPC.
@@ -453,10 +523,9 @@ pub fn keystore_encrypt(
         .map_err(|_| KeystoreError::CryptoFailure)?;
 
     let mut resp = [0u8; 2048];
-    let (sender, msg_type, len) = crate::ipc::receive_any(&mut resp)
-        .map_err(|_| KeystoreError::CryptoFailure)?;
+    let (sender, msg_type, len) = receive_keystore_reply(&mut resp)?;
 
-    if sender != keystored_task || msg_type != SERVICE_KEYSTORE_MSG || len < 17 {
+    if !reply_is_from_keystore(sender, keystored_task) || msg_type != SERVICE_KEYSTORE_MSG || len < 17 {
         return Err(KeystoreError::CryptoFailure);
     }
     if resp[0] != 0 {
@@ -498,10 +567,9 @@ pub fn keystore_decrypt(
         .map_err(|_| KeystoreError::CryptoFailure)?;
 
     let mut resp = [0u8; 2048];
-    let (sender, msg_type, len) = crate::ipc::receive_any(&mut resp)
-        .map_err(|_| KeystoreError::CryptoFailure)?;
+    let (sender, msg_type, len) = receive_keystore_reply(&mut resp)?;
 
-    if sender != keystored_task || msg_type != SERVICE_KEYSTORE_MSG || len < 1 {
+    if !reply_is_from_keystore(sender, keystored_task) || msg_type != SERVICE_KEYSTORE_MSG || len < 1 {
         return Err(KeystoreError::CryptoFailure);
     }
     if resp[0] != 0 {
@@ -532,10 +600,9 @@ pub fn keystore_derive_service_key(
         .map_err(|_| KeystoreError::CryptoFailure)?;
 
     let mut resp = [0u8; 64];
-    let (sender, msg_type, len) = crate::ipc::receive_any(&mut resp)
-        .map_err(|_| KeystoreError::CryptoFailure)?;
+    let (sender, msg_type, len) = receive_keystore_reply(&mut resp)?;
 
-    if sender != keystored_task || msg_type != SERVICE_KEYSTORE_MSG || len < 33 {
+    if !reply_is_from_keystore(sender, keystored_task) || msg_type != SERVICE_KEYSTORE_MSG || len < 33 {
         return Err(KeystoreError::CryptoFailure);
     }
     if resp[0] != 0 {

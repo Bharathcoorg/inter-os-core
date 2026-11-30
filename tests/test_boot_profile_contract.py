@@ -17,7 +17,16 @@ SERVICES = ROOT / "kernel/src/services.rs"
 MAIN = ROOT / "kernel/src/main.rs"
 
 AI_SERVICES = {"ServiceId::Inference", "ServiceId::Search", "ServiceId::Agent",
-               "ServiceId::Voice"}
+               "ServiceId::Voice", "ServiceId::Keystore"}
+
+# The AI service set the agents tier is supposed to add to the OS tier.
+#
+# WHY this is the whole set and not the inference daemon alone: the semantic
+# search, companion and key-custody daemons are declared by the same tier that
+# declares the inference daemon, and a tier that starts one without the others
+# leaves a request with no peer to answer it.
+EXPECTED_AI_SERVICES = {"ServiceId::Inference", "ServiceId::Search",
+                        "ServiceId::Agent", "ServiceId::Keystore"}
 
 
 def _fn_body(source: str, signature: str) -> str:
@@ -80,9 +89,10 @@ def _boot_profile_defects(services: str, main: str) -> list:
             f"{agents_name} no longer copies {base_name} and AI_SERVICES, so the two profiles "
             "can drift apart by someone editing one list")
     extra = _const_array(services, "AI_SERVICES")
-    if extra != {"ServiceId::Inference"}:
+    if extra != EXPECTED_AI_SERVICES:
         defects.append(
-            f"the agents profile adds {sorted(extra)} rather than the inference daemon alone")
+            f"the agents profile adds {sorted(extra)} rather than the platform's AI service set "
+            f"{sorted(EXPECTED_AI_SERVICES)}")
     if "BootProfile::Agents" not in services or "BootProfile::OsOnly" not in services:
         defects.append("BootProfile lost one of its two variants")
 

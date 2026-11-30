@@ -2,7 +2,7 @@
 
 InterOS Core is an open-source research prototype of a smartphone operating system, running in QEMU only. It is not a commercial product. External contributions are not accepted at this stage and will open after the first stable release.
 
-InterOS Core implements a zero-ambient-authority, capability-enforced microkernel architecture for mobile systems. Security is foundational to the design, from virtual privilege separation to userspace isolation and host-backed AI runtime boundaries.
+InterOS Core implements a zero-ambient-authority, capability-enforced microkernel architecture for mobile systems. Security is foundational to the design, from virtual privilege separation to userspace isolation and capability-gated AI runtime boundaries.
 
 ## Supported Versions
 
@@ -53,8 +53,8 @@ InterOS Core enforces the following architectural security invariants:
    All userspace pointers passed across syscall boundaries undergo strict range validation, alignment verification, and bounds enforcement before dereferencing.
 4. **Untrusted Model Content:**
    AI inference outputs, embeddings, and retrieved context from local open models are treated as untrusted inputs. AI services (`aid`) execute in unprivileged userspace without ambient filesystem or networking authority.
-5. **Host-Guest Boundary:**
-   In development emulation, host-backed inference services connect over isolated virtio-serial channels with typed JSON-RPC framing and rate limiting.
+5. **No Inference Service Outside The Device:**
+   The platform runs no inference service on the development host: model execution happens inside the guest, in unprivileged userspace, under the same capability rules as every other service. Development tooling on the workstation is a build and inspection tool, not part of the device's trust boundary.
 
 ### Out of Scope
 

@@ -31,6 +31,7 @@ pub enum ServiceId {
     Search = 13,
     Agent = 14,
     Voice = 15,
+    Keystore = 16,
 }
 
 impl ServiceId {
@@ -52,6 +53,7 @@ impl ServiceId {
             13 => Some(ServiceId::Search),
             14 => Some(ServiceId::Agent),
             15 => Some(ServiceId::Voice),
+            16 => Some(ServiceId::Keystore),
             _ => None,
         }
     }
@@ -87,8 +89,19 @@ const BASE_SERVICES: [ServiceId; 11] = [
     ServiceId::Compositor, ServiceId::Launcher,
 ];
 
-/// The inference daemon, which is the whole difference between the profiles.
-const AI_SERVICES: [ServiceId; 1] = [ServiceId::Inference];
+/// The AI daemons, which are the whole difference between the profiles.
+///
+/// WHY the keystore is here and not in the base set: the semantic search
+/// service and the companion service both derive their keys from the
+/// keystore, so a profile that starts them without the key custody service
+/// would start two daemons that can never open their own stores. The set is
+/// therefore closed under the dependency edges the descriptors declare.
+const AI_SERVICES: [ServiceId; 4] = [
+    ServiceId::Inference,
+    ServiceId::Keystore,
+    ServiceId::Search,
+    ServiceId::Agent,
+];
 
 /// The service set a profile registers, derived rather than restated so the
 /// two profiles cannot drift apart by someone editing one list.
@@ -261,6 +274,11 @@ const NO_DEPS: &[ServiceId] = &[];
 const POWER_DEP: &[ServiceId] = &[ServiceId::Power];
 const UI_DEPS: &[ServiceId] = &[ServiceId::Display, ServiceId::Input];
 const LAUNCHER_DEPS: &[ServiceId] = &[ServiceId::Compositor];
+/// WHY the keystore comes first in the dependency lists: it holds the only
+/// custody of the device secret root, so a search or companion daemon that
+/// started before it could never derive a key and would silently run with an
+/// empty index or an unreadable journal.
+const KEYSTORE_DEP: &[ServiceId] = &[ServiceId::Keystore];
 
 pub fn descriptor(id: ServiceId) -> ServiceDescriptor {
     match id {
@@ -272,8 +290,11 @@ pub fn descriptor(id: ServiceId) -> ServiceDescriptor {
         ServiceId::Compositor => ServiceDescriptor { id, abi_version: SERVICE_ABI_VERSION, restart: RestartPolicy::OnFailure, critical: true, dependencies: UI_DEPS },
         ServiceId::Launcher => ServiceDescriptor { id, abi_version: SERVICE_ABI_VERSION, restart: RestartPolicy::OnFailure, critical: true, dependencies: LAUNCHER_DEPS },
         ServiceId::Sensor => ServiceDescriptor { id, abi_version: SERVICE_ABI_VERSION, restart: RestartPolicy::OnFailure, critical: false, dependencies: &[ServiceId::Power] },
-        ServiceId::Inference | ServiceId::Search | ServiceId::Agent | ServiceId::Voice => {
+        ServiceId::Inference | ServiceId::Keystore | ServiceId::Voice => {
             ServiceDescriptor { id, abi_version: SERVICE_ABI_VERSION, restart: RestartPolicy::OnFailure, critical: false, dependencies: NO_DEPS }
+        }
+        ServiceId::Search | ServiceId::Agent => {
+            ServiceDescriptor { id, abi_version: SERVICE_ABI_VERSION, restart: RestartPolicy::OnFailure, critical: false, dependencies: KEYSTORE_DEP }
         }
     }
 }
@@ -413,6 +434,17 @@ pub fn capability_policy(id: ServiceId, parent_id: TaskId) -> Result<Vec<Service
             policy.push(ServiceCapabilitySpec { cap_type: CapabilityType::IpcSend, rights: Rights::WRITE, object_id: 0 });
             policy.push(ServiceCapabilitySpec { cap_type: CapabilityType::VoiceService, rights: Rights::READ | Rights::WRITE | Rights::INVOKE, object_id: 0 });
         }
+        // WHY the keystore holds storage and entropy authority: it is the one
+        // service that owns the device secret root, so it must be able to read
+        // the root it already wrote, write a fresh one the first time the
+        // device boots, and draw the randomness that makes it unguessable. It
+        // holds no network authority, and the keys it derives never leave it.
+        ServiceId::Keystore => {
+            policy.push(ServiceCapabilitySpec { cap_type: CapabilityType::FileSystemRead, rights: Rights::READ, object_id: 0 });
+            policy.push(ServiceCapabilitySpec { cap_type: CapabilityType::FileSystemWrite, rights: Rights::WRITE, object_id: 0 });
+            policy.push(ServiceCapabilitySpec { cap_type: CapabilityType::IpcSend, rights: Rights::WRITE, object_id: 0 });
+            policy.push(ServiceCapabilitySpec { cap_type: CapabilityType::CryptoEntropyRead, rights: Rights::READ, object_id: 0 });
+        }
         ServiceId::Input => {}
         ServiceId::Init => return Err("init does not use userspace service capability policy"),
     }
@@ -430,7 +462,16 @@ pub struct ServiceInfo { pub id: ServiceId, pub abi_version: u16, pub state: Ser
 #[derive(Debug, Clone, Copy)]
 pub struct ServiceRecord { pub id: ServiceId, pub task: TaskId, pub state: ServiceState, pub generation: u32 }
 
-pub static SERVICE_RECORDS: crate::sync::Mutex<[Option<ServiceRecord>; 16]> = crate::sync::Mutex::new([None; 16]);
+/// The number of service slots the registry holds.
+///
+/// WHY it is a named constant: the service ids are dense and small, and the
+/// registry arrays below are indexed by id. Adding a service without growing
+/// these arrays would make the new service's record land on another
+/// service's slot, so the count lives in one place and every array reads it.
+pub const SERVICE_SLOTS: usize = 17;
+
+pub static SERVICE_RECORDS: crate::sync::Mutex<[Option<ServiceRecord>; SERVICE_SLOTS]> =
+    crate::sync::Mutex::new([None; SERVICE_SLOTS]);
 
 /// Locking convention for this registry (read before adding a blocking call).
 ///
@@ -457,21 +498,21 @@ pub fn is_contention(reason: &'static str) -> bool {
     )
 }
 const SERVICE_RESTART_BACKOFF_TICKS: u64 = 1000;
-static SERVICE_HEARTBEATS: [core::sync::atomic::AtomicU64; 16] = [
+static SERVICE_HEARTBEATS: [core::sync::atomic::AtomicU64; SERVICE_SLOTS] = [
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
-    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
 ];
-static SERVICE_FAILURES: [core::sync::atomic::AtomicU64; 16] = [
+static SERVICE_FAILURES: [core::sync::atomic::AtomicU64; SERVICE_SLOTS] = [
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
-    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
 ];
 static SERVICES_INITIALIZED: AtomicBool = AtomicBool::new(false);
 // Serializes lifecycle transitions so start/stop/recovery cannot observe and mutate
@@ -479,21 +520,21 @@ static SERVICES_INITIALIZED: AtomicBool = AtomicBool::new(false);
 // boundary; callers never hold the lifecycle lock across context switches.
 static SERVICE_LIFECYCLE_LOCK: crate::sync::Mutex<()> = crate::sync::Mutex::new(());
 // Restart backoff prevents a failed service from consuming the scheduler in a crash loop.
-static SERVICE_STARTED_AT: [core::sync::atomic::AtomicU64; 16] = [
+static SERVICE_STARTED_AT: [core::sync::atomic::AtomicU64; SERVICE_SLOTS] = [
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
-    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
 ];
-static SERVICE_RETRY_AFTER: [core::sync::atomic::AtomicU64; 16] = [
+static SERVICE_RETRY_AFTER: [core::sync::atomic::AtomicU64; SERVICE_SLOTS] = [
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
-    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
 ];
 
 /// Registers the system-service set. PID1 owns process creation and lifecycle.
@@ -629,7 +670,7 @@ fn start_locked(id: ServiceId, parent_id: TaskId) -> Result<TaskId, &'static str
         if !matches!(record.state, ServiceState::Declared | ServiceState::Stopped | ServiceState::Failed) {
             bail!("service is not startable");
         }
-    } else if matches!(id, ServiceId::Search | ServiceId::Agent | ServiceId::Voice) {
+    } else if matches!(id, ServiceId::Search | ServiceId::Agent | ServiceId::Voice | ServiceId::Keystore) {
         let generation = 0;
         SERVICE_RECORDS.try_lock().ok_or("service registry busy")?[id as usize] = Some(ServiceRecord {
             id,
@@ -817,6 +858,7 @@ pub fn lookup(service_id: u8) -> Option<ServiceInfo> {
         13 => ServiceId::Search,
         14 => ServiceId::Agent,
         15 => ServiceId::Voice,
+        16 => ServiceId::Keystore,
         _ => return None,
     };
     info(id)
@@ -883,7 +925,7 @@ pub fn supervise() {
         None => return,
     };
     sched.reap_orphans();
-    let mut states = [None; 16];
+    let mut states = [None; SERVICE_SLOTS];
     let records = match SERVICE_RECORDS.try_lock() {
         Some(guard) => *guard,
         None => return,
@@ -957,7 +999,7 @@ pub fn snapshot(out: &mut [u8]) -> usize {
         }
     }
     let mut w = W { b: out, n: 0 };
-    for id in 0u8..=15u8 {
+    for id in 0u8..=(SERVICE_SLOTS as u8 - 1) {
         if let Some(info) = lookup(id) {
             let state = match info.state { ServiceState::Declared => "declared", ServiceState::Starting => "starting", ServiceState::Running => "running", ServiceState::Stopped => "stopped", ServiceState::Failed => "failed" };
             let age = crate::interrupts::get_system_ticks().saturating_sub(last_heartbeat(info.id));
@@ -1254,13 +1296,30 @@ mod tests {
 
         assert!(
             base.iter().all(|id| agents.contains(id)),
-            "the agent tier must be the OS tier plus the AI service, never a different OS"
+            "the agent tier must be the OS tier plus the AI services, never a different OS"
         );
         assert_eq!(
             agents.len(),
-            base.len() + 1,
-            "the two profiles must differ by exactly the inference service"
+            base.len() + AI_SERVICES.len(),
+            "the two profiles must differ by exactly the AI service set"
         );
+        // WHY each AI service is named: a tier that declared the inference
+        // daemon alone left the semantic search, companion and key-custody
+        // daemons unbooted, so a search or a companion request had no peer to
+        // answer it. The set is the platform's, and a service that is missing
+        // from it is a service that never runs.
+        for service in AI_SERVICES {
+            assert!(
+                agents.contains(&service),
+                "the agent tier must declare {:?}",
+                service
+            );
+            assert!(
+                !base.contains(&service),
+                "the OS-only tier must not declare {:?}",
+                service
+            );
+        }
     }
 
     /// A profile token is only ever the two words this device boots.

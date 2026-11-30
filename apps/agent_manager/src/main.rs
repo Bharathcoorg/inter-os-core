@@ -9,7 +9,7 @@
 //! a query the kernel answered, and every screen that could not get an answer
 //! says which of the three things happened instead.
 //!
-//! THE SHAPE: one column, a status bar, a segmented control of five surfaces,
+//! THE SHAPE: one column, a status bar, a segmented control of six surfaces,
 //! a scrollable body, and a bottom action bar. That is the shape the platform's
 //! other apps use on a 720x1440 logical screen, and the metrics come from
 //! the platform's own design system -- `interos_std::design::theme` for the
@@ -22,11 +22,14 @@
 //! be able to see (allowed, denied, unavailable).
 //!
 //! WHAT THIS APP DOES NOT CLAIM:
-//! - It does not claim a system-wide integration. The launcher-to-service
-//!   path, the authorisation and the retrieval are not wired up, and the
-//!   Runtime surface says so in the platform's own terms.
+//! - It does not claim a system-wide integration *of its own*. This app
+//!   measures the platform's service registry and its own grants; the
+//!   launcher's own path to the same services is another app's business, and
+//!   the Runtime surface says what this app could measure.
 //! - It does not claim a model is installed because a vendor sells one. The
 //!   catalogue's install state is a measurement.
+//! - It does not name a provider the device does not run. The catalogue lists
+//!   what this platform can execute, and nothing else.
 //! - It does not print a passing self-test it did not run. Every row of the
 //!   self-test holds the value the platform's own function returned.
 
@@ -2494,22 +2497,21 @@ impl AgentManagerApp {
         self.add_line(b"Highest service id", &highest[..n], Tone::Plain);
         // WHY the range is printed from `SERVICE_ABI_MAX_ID`: the row used to
         // carry `1..=11`, which is the kernel's private service-registration
-        // bound, while the registry this app reads answers with ids up to 15
-        // and the table beside it names all sixteen. A constant copied from a
+        // bound, while the registry this app reads answers with ids up to 16
+        // and the table beside it names all seventeen. A constant copied from a
         // different layer of the platform described a set the app never sees.
         let mut abi = [0u8; 16];
         let mut an = 0;
         put(&mut abi, &mut an, b"0..=");
         an += format_u32(SERVICE_ABI_MAX_ID as u32, &mut abi[an..]);
         self.add_line(b"Service ids this app names", &abi[..an], Tone::Plain);
-        // WHY this is one sentence about a path and not three about a state:
-        // the app cannot measure the launcher-to-service path, the grant that
-        // would authorise it, or the retrieval behind it. When another team's
-        // wire lands this stays true until a measurement is added here, which
-        // is the property the constant it replaced did not have -- that one
-        // would still print its denial on a device that had grown the path.
+        // WHY this is one sentence about this app's own measurements and not
+        // three about a state: the app cannot measure the launcher's own path
+        // to the same services, the grant that would authorise it, or the
+        // retrieval behind it. The platform's services are named by the
+        // registry table above; what this app did not measure is what it says.
         self.add_wide(
-            b"This app measures no launcher-to-service path, no authorisation for one, and no retrieval behind it, so it claims no system-wide integration.",
+            b"This app measures no launcher-to-service path, no authorisation for one, and no retrieval behind it, so it claims no system-wide integration of its own.",
             Tone::Muted,
         );
 

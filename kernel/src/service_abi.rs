@@ -14,7 +14,13 @@ pub const SERVICE_ABI_VERSION: u16 = 1;
 pub const SERVICE_ABI_HEADER_SIZE: usize = 16;
 pub const SERVICE_ABI_MAX_PAYLOAD: u16 = 4096;
 pub const SERVICE_ID_MIN: u8 = 1;
-pub const SERVICE_ID_MAX: u8 = 15;
+/// The highest service id the ABI carries.
+///
+/// WHY 16 and not 15: the keystore service took id 16 so that it does not
+/// share the voice service's number, and an id that the decoder refuses is an
+/// id that no service can register under. The bound therefore names every id
+/// the registry defines.
+pub const SERVICE_ID_MAX: u8 = 16;
 
 #[repr(u16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +111,7 @@ pub fn service_capability_allowed(service_id: u8, capability: u16) -> bool {
         13 => matches!(capability, 1 | 3 | 6 | 9 | 10 | 17),
         14 => matches!(capability, 1 | 3 | 6 | 9 | 10 | 17),
         15 => matches!(capability, 1 | 3 | 6 | 9 | 10 | 17),
+        16 => matches!(capability, 1 | 3 | 6 | 9 | 10 | 17),
         _ => false,
     }
 }
@@ -126,13 +133,52 @@ pub fn service_id_from_package_id(package_id: &str) -> Option<u8> {
         "org.interos.service.searchd" => Some(13),
         "org.interos.service.agentd" => Some(14),
         "org.interos.service.voiced" => Some(15),
+        "org.interos.service.keystored" => Some(16),
         _ => None,
     }
+}
+
+/// The package identity the platform gives a service.
+///
+/// WHY a name the platform owns and not the process name: a service is not an
+/// application, and the identity a caller is shown has to name the service
+/// that answered. The kernel stamps this identity on every task the service
+/// manager starts, which is what lets one platform service authenticate
+/// another -- the key custodian cannot tell who is asking without it, and
+/// without a key no service can open its own store.
+pub fn service_package_id(service_id: u8) -> Option<&'static str> {
+    Some(match service_id {
+        1 => "org.interos.service.displayd",
+        2 => "org.interos.service.inputd",
+        3 => "org.interos.service.storaged",
+        4 => "org.interos.service.netd",
+        5 => "org.interos.service.powerd",
+        6 => "org.interos.service.modemd",
+        7 => "org.interos.service.audiod",
+        8 => "org.interos.service.camerad",
+        9 => "org.interos.service.compositor",
+        10 => "org.interos.service.launcher",
+        11 => "org.interos.service.sensord",
+        12 => "org.interos.service.aid",
+        13 => "org.interos.service.searchd",
+        14 => "org.interos.service.agentd",
+        15 => "org.interos.service.voiced",
+        16 => "org.interos.service.keystored",
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_service_package_id_names_a_service_id() {
+        for service_id in SERVICE_ID_MIN..=SERVICE_ID_MAX {
+            let package_id = service_package_id(service_id).expect("every service id has a package identity");
+            assert_eq!(service_id_from_package_id(package_id), Some(service_id));
+        }
+    }
 
     #[test]
     fn service_abi_encodes_and_decodes_lowest_valid_id() {
@@ -199,8 +245,8 @@ mod tests {
         buf[8] = 0;
         assert_eq!(ServiceMessage::decode(&buf), None);
 
-        // ID 16 is beyond SERVICE_ID_MAX
-        buf[8] = 16;
+        // ID 17 is beyond SERVICE_ID_MAX
+        buf[8] = 17;
         assert_eq!(ServiceMessage::decode(&buf), None);
 
         // ID 255 is invalid

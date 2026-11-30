@@ -898,8 +898,6 @@ pub struct ProviderCapabilities {
     pub embeds: bool,
     /// The provider produces conversational text.
     pub generates: bool,
-    /// The provider's execution happens off the device.
-    pub host_backed: bool,
 }
 
 impl ProviderCapabilities {
@@ -908,13 +906,16 @@ impl ProviderCapabilities {
     /// WHY the role is spelled out rather than shown as two ticks: a reader
     /// has to know what the model is *for*, and "embeds, does not generate"
     /// is only meaningful as a sentence.
+    ///
+    /// WHY no provider is described as running somewhere else: this platform
+    /// has no inference service outside the device it runs on, so a catalogue
+    /// entry naming one would describe a component that does not exist.
     pub const fn role(self) -> &'static str {
-        match (self.embeds, self.generates, self.host_backed) {
-            (true, false, _) => "vector embeddings only",
-            (false, true, true) => "conversational, host-backed",
-            (false, true, false) => "conversational, on-device",
-            (false, false, _) => "no model capability",
-            (true, true, _) => "embeddings and generation",
+        match (self.embeds, self.generates) {
+            (true, false) => "vector embeddings only",
+            (false, true) => "conversational, local model",
+            (false, false) => "no model capability",
+            (true, true) => "embeddings and generation",
         }
     }
 }
@@ -1043,7 +1044,6 @@ impl Provider for EmbeddingGemma2 {
         ProviderCapabilities {
             embeds: true,
             generates: false,
-            host_backed: false,
         }
     }
 
@@ -1081,57 +1081,6 @@ impl Provider for EmbeddingGemma2 {
     }
 }
 
-/// The development host bridge: an external workstation, reached over IPC.
-///
-/// WHY it is in the catalogue at all: it is the provider the platform's own
-/// documentation names, and a supervisor that cannot say "the host bridge is
-/// not bound" cannot say anything useful about the device. Its install state
-/// is therefore the state of the runtime that would serve it, which the
-/// platform's own registry answers.
-pub struct HostBridge;
-
-impl Provider for HostBridge {
-    fn id(&self) -> &'static str {
-        "host-bridge"
-    }
-
-    fn display_name(&self) -> &'static str {
-        "Host bridge"
-    }
-
-    fn capabilities(&self) -> ProviderCapabilities {
-        ProviderCapabilities {
-            embeds: false,
-            generates: true,
-            host_backed: true,
-        }
-    }
-
-    fn package_id(&self) -> Option<&'static str> {
-        // WHY none: the bridge is not delivered to the device as a package.
-        // It runs on a development workstation, and the guest has no package
-        // for it to install.
-        None
-    }
-
-    fn install_state(&self, device: &DeviceState) -> InstallState {
-        match device.services.status {
-            ProbeStatus::Listed => {
-                if device.services.contains_inference_runtime() {
-                    InstallState::Installed
-                } else {
-                    InstallState::NotInstalled
-                }
-            }
-            ProbeStatus::Refused => InstallState::Unavailable,
-        }
-    }
-
-    fn runtime_binding(&self, device: &DeviceState) -> RuntimeBinding {
-        device.services.inference_runtime_binding()
-    }
-}
-
 /// An incremental chunk produced by streaming inference or its unavailability.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamChunk {
@@ -1143,16 +1092,9 @@ pub enum StreamChunk {
     Done,
 }
 
-impl HostBridge {
-    /// Queries the host bridge for the next incremental token chunk.
-    pub fn stream_chunk(&self, _prompt: &[u8], _step: usize) -> StreamChunk {
-        StreamChunk::Unavailable("Host bridge stream unavailable: host inference runtime unbound.")
-    }
-}
-
-/// A future on-device generative model.
+/// A generative model the user installs on this device.
 ///
-/// WHY it is here even though the device holds nothing for it: the point of
+/// WHY it is here even though the device may hold nothing for it: the point of
 /// a provider interface is that the next model arrives without an edit
 /// through the app, and the catalogue has to be able to say "not installed"
 /// about a model it knows about. What it must never do is say "ready".
@@ -1164,14 +1106,13 @@ impl Provider for LocalGenerative {
     }
 
     fn display_name(&self) -> &'static str {
-        "On-device generative"
+        "Local generative model"
     }
 
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
             embeds: false,
             generates: true,
-            host_backed: false,
         }
     }
 
@@ -1220,13 +1161,12 @@ impl LocalGenerative {
     /// Queries the local generative model for the next incremental token chunk.
     pub fn stream_chunk(&self, _prompt: &[u8], _step: usize) -> StreamChunk {
         StreamChunk::Unavailable(
-            "On-device generative stream unavailable: no local model weights loaded.",
+            "Local generative stream unavailable: no local model weights loaded.",
         )
     }
 }
 
 static EMBEDDING_GEMMA2: EmbeddingGemma2 = EmbeddingGemma2;
-pub static HOST_BRIDGE: HostBridge = HostBridge;
 pub static LOCAL_GENERATIVE: LocalGenerative = LocalGenerative;
 
 #[allow(dead_code)]
@@ -1247,7 +1187,7 @@ fn contains_slice(haystack: &[u8], needle: &[u8]) -> bool {
 /// WHY a fixed array and not a heap-allocated list: the app has no heap, and
 /// a catalogue that grows at run time is a catalogue whose contents depend
 /// on when you looked at it.
-static PROVIDERS: [&'static dyn Provider; 3] = [&EMBEDDING_GEMMA2, &HOST_BRIDGE, &LOCAL_GENERATIVE];
+static PROVIDERS: [&'static dyn Provider; 2] = [&EMBEDDING_GEMMA2, &LOCAL_GENERATIVE];
 
 /// Every provider the catalogue knows.
 pub fn providers() -> &'static [&'static dyn Provider] {
@@ -1983,7 +1923,7 @@ pub enum PackageRemoveOutcome {
     ModelFileFailed(i64),
     /// Platform permission denied.
     PermissionDenied,
-    /// Provider is not removable (e.g. host-bridge has no package or local files).
+    /// Provider is not removable (e.g. a provider delivered as a package with no local file).
     NotRemovable,
     /// Uninstall failed.
     Failed(i64),
@@ -2073,14 +2013,14 @@ where
 /// The highest service id the platform's service ABI defines.
 ///
 /// WHY this bound matters: the service ABI numbers the platform's own
-/// services from 0 (init) to 15 (voice), and the inference, search, agent and
-/// voice services sit at 12 to 15. A registry that stays inside the defined
-/// range therefore holds nothing the platform has not defined, and one that
-/// does not is reported as a change in the platform's service set.
-pub const SERVICE_ABI_MAX_ID: u8 = 15;
+/// services from 0 (init) to 16 (keystore), and the inference, search, agent,
+/// voice and keystore services sit at 12 to 16. A registry that stays inside
+/// the defined range therefore holds nothing the platform has not defined, and
+/// one that does not is reported as a change in the platform's service set.
+pub const SERVICE_ABI_MAX_ID: u8 = 16;
 
 /// How many services the registry measurement keeps.
-pub const MAX_SERVICES: usize = 16;
+pub const MAX_SERVICES: usize = 17;
 
 /// The state the platform's registry reports for a service.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -4874,14 +4814,24 @@ mod tests {
     }
 
     #[test]
-    fn a_host_backed_provider_says_so() {
-        let bridge = provider_by_id("host-bridge").expect("the catalogue has it");
-        assert!(bridge.capabilities().host_backed);
-        assert!(bridge.capabilities().generates);
-        assert_eq!(bridge.capabilities().role(), "conversational, host-backed");
-        // A bridge is not delivered to the device as a package, so it has no
-        // package to install.
-        assert!(bridge.package_id().is_none());
+    fn the_catalogue_names_no_provider_that_runs_off_the_device() {
+        // WHY this matters: the catalogue once listed a provider that ran on a
+        // workstation over IPC, and this platform has no such component. A
+        // supervisor that lists one shows the user a service the device does
+        // not have, so the catalogue may only name what the device can run.
+        assert!(provider_by_id("host-bridge").is_none());
+        for provider in providers() {
+            assert!(!provider.id().contains("host"));
+            assert!(!provider.display_name().contains("host"));
+            assert!(!provider.capabilities().role().contains("host"));
+        }
+        assert_eq!(
+            provider_by_id("local-generative")
+                .expect("the catalogue has it")
+                .capabilities()
+                .role(),
+            "conversational, local model"
+        );
     }
 
     /// WHY only one provider asks for a file move: the model namespace is written
@@ -4895,12 +4845,6 @@ mod tests {
         assert!(!provider_by_id("embeddinggemma2")
             .unwrap()
             .installs_from_device());
-        assert!(
-            !provider_by_id("host-bridge")
-                .unwrap()
-                .installs_from_device(),
-            "a provider that runs elsewhere has no file for this device to move"
-        );
     }
 
     #[test]
@@ -4908,7 +4852,7 @@ mod tests {
         // WHY this matters: the point of the trait is that adding a model
         // does not mean editing the screens. The registry is the only list,
         // and the screens read the registry.
-        assert_eq!(providers().len(), 3);
+        assert_eq!(providers().len(), 2);
         for provider in providers() {
             assert!(!provider.id().is_empty());
             assert!(!provider.display_name().is_empty());
@@ -5021,12 +4965,6 @@ mod tests {
         };
         assert_eq!(
             provider_by_id("embeddinggemma2")
-                .unwrap()
-                .install_state(&device),
-            InstallState::Unavailable
-        );
-        assert_eq!(
-            provider_by_id("host-bridge")
                 .unwrap()
                 .install_state(&device),
             InstallState::Unavailable
@@ -5445,11 +5383,11 @@ mod tests {
     }
 
     #[test]
-    fn the_host_bridge_streams_tokens_for_different_prompts() {
-        let chunk = HOST_BRIDGE.stream_chunk(b"query model catalog", 0);
+    fn the_local_provider_reports_an_unavailable_stream_instead_of_tokens() {
+        let chunk = LOCAL_GENERATIVE.stream_chunk(b"query model catalog", 0);
         match chunk {
             StreamChunk::Unavailable(reason) => {
-                assert!(reason.contains("Host bridge stream unavailable"));
+                assert!(reason.contains("no local model weights loaded"));
             }
             _ => panic!("expected unavailable stream chunk"),
         }

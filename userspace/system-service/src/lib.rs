@@ -1124,17 +1124,22 @@ pub fn run_search() -> ! {
 
     let uid = std::user_get_current();
     // Sole custody of master secret root belongs to keystored. Ordinary services query keystored.
-    let search_handle = if uid > 0 {
+    //
+    // WHY the refusal is kept instead of dropped into `.ok()`: the daemon's
+    // only honest report about its index is the reason the key is missing, and
+    // "unavailable" without a cause cannot be acted on by the person who
+    // owns the device.
+    let derive = if uid > 0 {
         std::keystore::keystore_derive_key(
             std::ai::SERVICE_KEYSTORE_TASK_ID,
             std::keystore::DOMAIN_SEMANTIC_SEARCH,
             std::keystore::RIGHT_ENCRYPT | std::keystore::RIGHT_DECRYPT,
             b"rag_index",
-        ).ok()
+        )
     } else {
-        None
+        Err(std::keystore::KeystoreError::PermissionDenied)
     };
-
+    let search_handle = derive.ok();
     let mut index = rag::RagIndex::new(false);
     // Section 40: Zero Plaintext Fallback. If a valid user search key cannot be obtained,
     // the daemon MUST run in-memory only. It MUST NOT fall back to writing or reading unencrypted vector indices.
@@ -1152,8 +1157,10 @@ pub fn run_search() -> ! {
             let _ = std::log("[searchd] initialized encrypted vector index.");
         } else {
             let _ = std::log("[searchd] search key unavailable: running in-memory index only (zero plaintext disk fallback).");
-        }
-    } else {
+            let _ = std::log(keystore_failure_line(
+                derive.err().unwrap_or(std::keystore::KeystoreError::CryptoFailure),
+            ));
+        }    } else {
         let _ = std::log("[searchd] loaded existing encrypted vector index from persistent storage.");
     }
 
@@ -1184,6 +1191,46 @@ pub fn run_search() -> ! {
             let _ = std::event_poll(std::EVENT_IPC_MSG | std::EVENT_TIMER_TICK, 50);
         } else {
             std::yield_now();
+        }
+    }
+}
+
+/// The log line that names why the keystore did not issue a key.
+///
+/// WHY a sentence and not a code: a service log is read by whoever owns the
+/// device, and "0x20" tells them nothing they can act on. The sentence says
+/// which of the platform's own reasons applied, and names no secret material.
+fn keystore_failure_line(error: std::keystore::KeystoreError) -> &'static str {
+    match error {
+        std::keystore::KeystoreError::PermissionDenied => {
+            "[keystore] the request was refused: this caller is not permitted to use this domain."
+        }
+        std::keystore::KeystoreError::UnauthorizedDomain => {
+            "[keystore] the request was refused: this caller is not the service that owns this domain."
+        }
+        std::keystore::KeystoreError::InvalidRights => {
+            "[keystore] the request was refused: the requested key rights are not allowed here."
+        }
+        std::keystore::KeystoreError::SlotNotFound => {
+            "[keystore] the request was refused: the key handle names no slot this service holds."
+        }
+        std::keystore::KeystoreError::GenerationMismatch => {
+            "[keystore] the request was refused: the key handle is from an older generation."
+        }
+        std::keystore::KeystoreError::AuthenticationFailed => {
+            "[keystore] the request was refused: the authenticated exchange did not verify."
+        }
+        std::keystore::KeystoreError::TableFull => {
+            "[keystore] the request was refused: the key table has no free slot."
+        }
+        std::keystore::KeystoreError::InvalidArguments => {
+            "[keystore] the request was refused: the request shape was not accepted."
+        }
+        std::keystore::KeystoreError::Unavailable => {
+            "[keystore] no key was issued: the device secret root is not available yet."
+        }
+        std::keystore::KeystoreError::CryptoFailure => {
+            "[keystore] no key was issued: the exchange did not complete."
         }
     }
 }
@@ -2288,12 +2335,13 @@ pub fn run_keystore() -> ! {
     let mut last_tick = 0u64;
 
     let secret_root = std::companion::load_or_generate_device_secret().ok();
+    let _ = std::log("[keystored] the device secret root is in custody.");
     let mut table = std::keystore::KeystoreTable::<64>::new();
     let mut rx_buf = [0u8; 2048];
     let mut tx_buf = [0u8; 2048];
 
     loop {
-        let _ = std::service_heartbeat(15);
+        let _ = std::service_heartbeat(std::ai::SERVICE_KEYSTORE);
 
         if ipc_slot.is_some() {
             while let Ok((sender, msg_type, len)) = std::ipc::receive_any(&mut rx_buf) {
@@ -2383,6 +2431,25 @@ pub fn authorize_keystore_derive_policy(
     Ok(())
 }
 
+/// Sends a keystore reply and names the failure when it cannot be delivered.
+///
+/// WHY the failure is named: a request that is answered with silence looks
+/// identical to a caller that never asked, so the only way to tell a
+/// refused reply from a lost one is to say which one happened.
+fn keystore_reply(sender: u64, payload: &[u8]) {
+    if let Err(code) = std::ipc_send(sender, std::keystore::SERVICE_KEYSTORE_MSG, payload) {
+        let reason = match code {
+            -1 => "[keystored] a reply was refused: the caller holds no authority to receive it.",
+            -3 => "[keystored] a reply was refused: the message shape was not accepted.",
+            -5 => "[keystored] a reply was refused: the caller's mailbox is full.",
+            -6 => "[keystored] a reply was refused: the caller's task is not known to the platform.",
+            -30 => "[keystored] a reply was refused: the caller is not ready to receive one.",
+            _ => "[keystored] a reply was refused: the kernel did not accept the message.",
+        };
+        let _ = std::log(reason);
+    }
+}
+
 fn handle_keystore_ipc<const N: usize>(
     table: &mut std::keystore::KeystoreTable<N>,
     secret_root: &Option<[u8; 32]>,
@@ -2400,7 +2467,7 @@ fn handle_keystore_ipc<const N: usize>(
     let caller_identity = match std::task_identity_query(sender) {
         Ok(id) => id,
         Err(_) => {
-            let _ = std::ipc_send(sender, std::keystore::SERVICE_KEYSTORE_MSG, &[0xFF, 0x10]);
+            keystore_reply(sender, &[0xFF, 0x10]);
             return;
         }
     };
@@ -2413,21 +2480,21 @@ fn handle_keystore_ipc<const N: usize>(
     };
 
     if caller_uid == 0 && caller_identity.is_system == 0 {
-        let _ = std::ipc_send(sender, std::keystore::SERVICE_KEYSTORE_MSG, &[0xFF, 0x11]);
+        keystore_reply(sender, &[0xFF, 0x11]);
         return;
     }
 
     match opcode {
         std::keystore::KEYSTORE_OP_DERIVE => {
             if req.len() < 10 {
-                let _ = std::ipc_send(sender, std::keystore::SERVICE_KEYSTORE_MSG, &[0xFF, 1]);
+                keystore_reply(sender, &[0xFF, 1]);
                 return;
             }
             let domain = u32::from_le_bytes([req[1], req[2], req[3], req[4]]);
             let rights = u32::from_le_bytes([req[5], req[6], req[7], req[8]]);
             let label_len = req[9] as usize;
             if req.len() < 10 + label_len {
-                let _ = std::ipc_send(sender, std::keystore::SERVICE_KEYSTORE_MSG, &[0xFF, 2]);
+                keystore_reply(sender, &[0xFF, 2]);
                 return;
             }
             let label = &req[10..10 + label_len];
@@ -2439,14 +2506,14 @@ fn handle_keystore_ipc<const N: usize>(
                     std::keystore::KeystoreError::InvalidRights => 0x21,
                     _ => 0x22,
                 };
-                let _ = std::ipc_send(sender, std::keystore::SERVICE_KEYSTORE_MSG, &[0xFF, err_code]);
+                keystore_reply(sender, &[0xFF, err_code]);
                 return;
             }
 
             let root = match secret_root {
                 Some(r) => r,
                 None => {
-                    let _ = std::ipc_send(sender, std::keystore::SERVICE_KEYSTORE_MSG, &[0xFF, 3]);
+                    keystore_reply(sender, &[0xFF, 3]);
                     return;
                 }
             };
@@ -2457,22 +2524,22 @@ fn handle_keystore_ipc<const N: usize>(
                     let mut resp = [0u8; 13];
                     resp[0] = 0x00;
                     resp[1..13].copy_from_slice(&handle.to_bytes());
-                    let _ = std::ipc_send(sender, std::keystore::SERVICE_KEYSTORE_MSG, &resp);
+                    keystore_reply(sender, &resp);
                 }
                 Err(_) => {
-                    let _ = std::ipc_send(sender, std::keystore::SERVICE_KEYSTORE_MSG, &[0xFF, 4]);
+                    keystore_reply(sender, &[0xFF, 4]);
                 }
             }
         }
         std::keystore::KEYSTORE_OP_ENCRYPT => {
             if req.len() < 29 {
-                let _ = std::ipc_send(sender, std::keystore::SERVICE_KEYSTORE_MSG, &[0xFF, 1]);
+                keystore_reply(sender, &[0xFF, 1]);
                 return;
             }
             let handle = match std::keystore::KeyHandle::from_bytes(&req[1..13]) {
                 Some(h) => h,
                 None => {
-                    let _ = std::ipc_send(sender, std::keystore::SERVICE_KEYSTORE_MSG, &[0xFF, 2]);
+                    keystore_reply(sender, &[0xFF, 2]);
                     return;
                 }
             };
@@ -2481,14 +2548,14 @@ fn handle_keystore_ipc<const N: usize>(
             let aad_len = u16::from_le_bytes([req[25], req[26]]) as usize;
             let plain_len = u16::from_le_bytes([req[27], req[28]]) as usize;
             if req.len() < 29 + aad_len + plain_len {
-                let _ = std::ipc_send(sender, std::keystore::SERVICE_KEYSTORE_MSG, &[0xFF, 3]);
+                keystore_reply(sender, &[0xFF, 3]);
                 return;
             }
             let aad = &req[29..29 + aad_len];
             let plain = &req[29 + aad_len..29 + aad_len + plain_len];
 
             if 17 + plain_len > tx_buf.len() {
-                let _ = std::ipc_send(sender, std::keystore::SERVICE_KEYSTORE_MSG, &[0xFF, 4]);
+                keystore_reply(sender, &[0xFF, 4]);
                 return;
             }
 
@@ -2504,26 +2571,25 @@ fn handle_keystore_ipc<const N: usize>(
                 Ok(tag) => {
                     tx_buf[0] = 0x00;
                     tx_buf[1..17].copy_from_slice(&tag);
-                    let _ = std::ipc_send(
+                    keystore_reply(
                         sender,
-                        std::keystore::SERVICE_KEYSTORE_MSG,
                         &tx_buf[..17 + plain_len],
                     );
                 }
                 Err(_) => {
-                    let _ = std::ipc_send(sender, std::keystore::SERVICE_KEYSTORE_MSG, &[0xFF, 5]);
+                    keystore_reply(sender, &[0xFF, 5]);
                 }
             }
         }
         std::keystore::KEYSTORE_OP_DECRYPT => {
             if req.len() < 45 {
-                let _ = std::ipc_send(sender, std::keystore::SERVICE_KEYSTORE_MSG, &[0xFF, 1]);
+                keystore_reply(sender, &[0xFF, 1]);
                 return;
             }
             let handle = match std::keystore::KeyHandle::from_bytes(&req[1..13]) {
                 Some(h) => h,
                 None => {
-                    let _ = std::ipc_send(sender, std::keystore::SERVICE_KEYSTORE_MSG, &[0xFF, 2]);
+                    keystore_reply(sender, &[0xFF, 2]);
                     return;
                 }
             };
@@ -2534,14 +2600,14 @@ fn handle_keystore_ipc<const N: usize>(
             let aad_len = u16::from_le_bytes([req[41], req[42]]) as usize;
             let ct_len = u16::from_le_bytes([req[43], req[44]]) as usize;
             if req.len() < 45 + aad_len + ct_len {
-                let _ = std::ipc_send(sender, std::keystore::SERVICE_KEYSTORE_MSG, &[0xFF, 3]);
+                keystore_reply(sender, &[0xFF, 3]);
                 return;
             }
             let aad = &req[45..45 + aad_len];
             let ct = &req[45 + aad_len..45 + aad_len + ct_len];
 
             if 1 + ct_len > tx_buf.len() {
-                let _ = std::ipc_send(sender, std::keystore::SERVICE_KEYSTORE_MSG, &[0xFF, 4]);
+                keystore_reply(sender, &[0xFF, 4]);
                 return;
             }
 
@@ -2557,26 +2623,25 @@ fn handle_keystore_ipc<const N: usize>(
             ) {
                 Ok(()) => {
                     tx_buf[0] = 0x00;
-                    let _ = std::ipc_send(
+                    keystore_reply(
                         sender,
-                        std::keystore::SERVICE_KEYSTORE_MSG,
                         &tx_buf[..1 + ct_len],
                     );
                 }
                 Err(_) => {
-                    let _ = std::ipc_send(sender, std::keystore::SERVICE_KEYSTORE_MSG, &[0xFF, 5]);
+                    keystore_reply(sender, &[0xFF, 5]);
                 }
             }
         }
         std::keystore::KEYSTORE_OP_SIGN => {
             if req.len() < 13 {
-                let _ = std::ipc_send(sender, std::keystore::SERVICE_KEYSTORE_MSG, &[0xFF, 1]);
+                keystore_reply(sender, &[0xFF, 1]);
                 return;
             }
             let handle = match std::keystore::KeyHandle::from_bytes(&req[1..13]) {
                 Some(h) => h,
                 None => {
-                    let _ = std::ipc_send(sender, std::keystore::SERVICE_KEYSTORE_MSG, &[0xFF, 2]);
+                    keystore_reply(sender, &[0xFF, 2]);
                     return;
                 }
             };
@@ -2586,22 +2651,22 @@ fn handle_keystore_ipc<const N: usize>(
                     let mut resp = [0u8; 33];
                     resp[0] = 0x00;
                     resp[1..33].copy_from_slice(&sig);
-                    let _ = std::ipc_send(sender, std::keystore::SERVICE_KEYSTORE_MSG, &resp);
+                    keystore_reply(sender, &resp);
                 }
                 Err(_) => {
-                    let _ = std::ipc_send(sender, std::keystore::SERVICE_KEYSTORE_MSG, &[0xFF, 3]);
+                    keystore_reply(sender, &[0xFF, 3]);
                 }
             }
         }
         std::keystore::KEYSTORE_OP_VERIFY => {
             if req.len() < 45 {
-                let _ = std::ipc_send(sender, std::keystore::SERVICE_KEYSTORE_MSG, &[0xFF, 1]);
+                keystore_reply(sender, &[0xFF, 1]);
                 return;
             }
             let handle = match std::keystore::KeyHandle::from_bytes(&req[1..13]) {
                 Some(h) => h,
                 None => {
-                    let _ = std::ipc_send(sender, std::keystore::SERVICE_KEYSTORE_MSG, &[0xFF, 2]);
+                    keystore_reply(sender, &[0xFF, 2]);
                     return;
                 }
             };
@@ -2611,31 +2676,31 @@ fn handle_keystore_ipc<const N: usize>(
             match table.verify(handle, caller_uid, sender, msg, &tag) {
                 Ok(valid) => {
                     let resp = [0x00, if valid { 1 } else { 0 }];
-                    let _ = std::ipc_send(sender, std::keystore::SERVICE_KEYSTORE_MSG, &resp);
+                    keystore_reply(sender, &resp);
                 }
                 Err(_) => {
-                    let _ = std::ipc_send(sender, std::keystore::SERVICE_KEYSTORE_MSG, &[0xFF, 3]);
+                    keystore_reply(sender, &[0xFF, 3]);
                 }
             }
         }
         std::keystore::KEYSTORE_OP_DESTROY => {
             if req.len() < 13 {
-                let _ = std::ipc_send(sender, std::keystore::SERVICE_KEYSTORE_MSG, &[0xFF, 1]);
+                keystore_reply(sender, &[0xFF, 1]);
                 return;
             }
             let handle = match std::keystore::KeyHandle::from_bytes(&req[1..13]) {
                 Some(h) => h,
                 None => {
-                    let _ = std::ipc_send(sender, std::keystore::SERVICE_KEYSTORE_MSG, &[0xFF, 2]);
+                    keystore_reply(sender, &[0xFF, 2]);
                     return;
                 }
             };
             match table.destroy_key(handle, caller_uid, sender) {
                 Ok(()) => {
-                    let _ = std::ipc_send(sender, std::keystore::SERVICE_KEYSTORE_MSG, &[0x00]);
+                    keystore_reply(sender, &[0x00]);
                 }
                 Err(_) => {
-                    let _ = std::ipc_send(sender, std::keystore::SERVICE_KEYSTORE_MSG, &[0xFF, 3]);
+                    keystore_reply(sender, &[0xFF, 3]);
                 }
             }
         }
@@ -2643,10 +2708,10 @@ fn handle_keystore_ipc<const N: usize>(
             // Opaque Key Custody Policy: Raw master or derived cryptographic keys
             // must NEVER leave keystored into any userspace process. All callers
             // (including system services) must interact exclusively via opaque KeyHandles.
-            let _ = std::ipc_send(sender, std::keystore::SERVICE_KEYSTORE_MSG, &[0xFF, 0x12]);
+            keystore_reply(sender, &[0xFF, 0x12]);
         }
         _ => {
-            let _ = std::ipc_send(sender, std::keystore::SERVICE_KEYSTORE_MSG, &[0xFF, 0xEE]);
+            keystore_reply(sender, &[0xFF, 0xEE]);
         }
     }
 }
@@ -3590,13 +3655,13 @@ fn trust_refusal_notice<'a>(
 
 /// The sentence the generative route sends when the device has no weights to run.
 ///
-/// WHY the provider is named: the platform's generative provider is the
-/// host-backed development bridge, and a reply that called this route
-/// on-device would describe an architecture the platform does not have. The
-/// platform's answer comes from the host-backed bridge, which this route does
-/// not serve; what this route runs is the model file the user installed.
+/// WHY the platform names no other provider: this platform has no inference
+/// service outside the device it runs on, so a sentence that pointed at one
+/// would name something that does not exist. The route's own truth is the
+/// model file the user installed, and until there is one, the answer says
+/// that.
 fn generative_unavailable_notice() -> &'static [u8] {
-    b"Generative stream unavailable: no model weights are loaded to run on this device. The platform's generative provider is the host-backed development bridge, which this route does not serve."
+    b"Generative stream unavailable: no model weights are installed on this device. Install a local model and grant it trust to generate here."
 }
 
 pub fn with_broker_ledger<F, R>(f: F) -> R
@@ -9396,10 +9461,12 @@ mod tests {
     }
 
     #[test]
-    fn the_service_never_claims_on_device_inference_and_names_the_host_backed_provider() {
-        // The needle is built from two halves so this test's own source does
-        // not carry the phrase it forbids.
+    fn the_service_never_names_a_generative_provider_the_platform_does_not_have() {
+        // The needles are built from two halves each so this test's own source
+        // does not carry the phrases it forbids.
         let forbidden: alloc::vec::Vec<u8> = [b"on".as_slice(), b"-device".as_slice()].concat();
+        let bridge: alloc::vec::Vec<u8> = [b"host".as_slice(), b"-backed".as_slice()].concat();
+        let external: alloc::vec::Vec<u8> = [b"host".as_slice(), b" bridge".as_slice()].concat();
         let src = rust_std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files = alloc::vec::Vec::new();
         collect_sources(&src, &mut files);
@@ -9409,10 +9476,15 @@ mod tests {
             src.display()
         );
         let mut claims = alloc::vec::Vec::new();
-        let mut provider_reports = 0usize;
+        let mut providers = alloc::vec::Vec::new();
         for file in &files {
             let text = rust_std::fs::read_to_string(file)
                 .expect("the service's own source is readable");
+            // WHY only the service's own strings are checked for the provider
+            // claim: the crate's host-side tests print their own provenance
+            // (they run on a workstation, not in the guest), and a test that
+            // says where it ran is not a claim the device makes.
+            let is_service_surface = file.ends_with("src/lib.rs");
             for literal in byte_literals(&text) {
                 let lower = literal.to_ascii_lowercase();
                 if lower
@@ -9422,8 +9494,17 @@ mod tests {
                 {
                     claims.push(alloc::format!("{}: {}", file.display(), literal));
                 }
-                if lower.contains("host-backed") {
-                    provider_reports += 1;
+                if is_service_surface
+                    && (lower
+                        .as_bytes()
+                        .windows(bridge.len())
+                        .any(|window| window == bridge.as_slice())
+                        || lower
+                            .as_bytes()
+                            .windows(external.len())
+                            .any(|window| window == external.as_slice()))
+                {
+                    providers.push(alloc::format!("{}: {}", file.display(), literal));
                 }
             }
         }
@@ -9433,8 +9514,9 @@ mod tests {
             claims
         );
         assert!(
-            provider_reports > 0,
-            "no user-visible string reports the platform's generative provider as host-backed"
+            providers.is_empty(),
+            "a user-visible string names a generative provider the platform does not run: {:?}",
+            providers
         );
     }
 

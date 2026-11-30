@@ -13,7 +13,7 @@
 ![Build: Reproducible](https://img.shields.io/badge/Build-Reproducible-blue.svg)
 ![Verification: QEMU Verified](https://img.shields.io/badge/Verification-QEMU%20Verified-success.svg)
 
-### **InterOS — Research prototype of a mobile operating system written in bare-metal Rust (#![no_std]), running in QEMU only, featuring a host-backed AI inference bridge, native UI, and an isolated Android compatibility boundary.**
+### **InterOS — Research prototype of a mobile operating system written in bare-metal Rust (#![no_std]), running in QEMU only, featuring a capability-gated local AI runtime, native UI, and an isolated Android compatibility boundary.**
 
 **[🌐 Official Website](https://interos.tech)** • **[🚀 Live Demo](https://demo.interos.tech)** • **[💖 Sponsor InterOS](https://interos.tech/sponsors)**
 

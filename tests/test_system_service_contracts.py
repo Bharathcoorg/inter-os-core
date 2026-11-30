@@ -25,7 +25,8 @@ def main():
     must(services,"set_limits(process, resource_limits(id))","resource-limit enforcement")
     must(services,"service has running dependents","dependency-aware shutdown")
     must(services,"SERVICE_FAILURES","service failure diagnostics")
-    assert "let mut states = [None; 16]" in services or "let mut states = [None; 12]" in services, "full service supervision state table"
+    must(services,"pub const SERVICE_SLOTS: usize = 17","full service supervision state table")
+    assert "let mut states = [None; SERVICE_SLOTS]" in services, "full service supervision state table"
     must(services,"11 => ServiceId::Sensor","sensor service lookup")
     must(process,"open_file_count","process file accounting")
     must(process,"reserve_open_file","file budget reservation")
@@ -39,7 +40,8 @@ def main():
     must(user,"11 => crate::services::ServiceId::Sensor","sensor userspace mapping")
     for cap in ("19 => (CapabilityType::SystemControl","20 => (CapabilityType::SystemControl","21 => (CapabilityType::SystemControl","22 => (CapabilityType::SystemControl","23 => (CapabilityType::SystemControl"):
         must(user,cap,f"RAPP scoped capability {cap}")
-    must(abi,"SERVICE_ID_MAX: u8 = 15","ABI service range")
+    must(abi,"SERVICE_ID_MAX: u8 = 16","ABI service range")
+    must(abi,'"org.interos.service.keystored" => Some(16)',"keystore package identity")
     must(abi,'"org.interos.service.sensord" => Some(11)',"sensor package identity")
     must(images,"debug/sensord","sensor image embedding")
     must(manifest,'"name": "sensord"',"QEMU sensor service manifest")
