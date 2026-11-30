@@ -30,6 +30,7 @@ use interos_std as std;
 
 pub mod embedding;
 pub mod backend;
+pub mod catalogue;
 pub mod litertlm;
 pub mod gguf;
 pub mod inference;
@@ -361,6 +362,93 @@ pub fn install_local_model() -> Option<u64> {
     Some(copied)
 }
 
+/// Writes the device's model registry record and says what it found.
+///
+/// WHY the record names every catalogue entry and not only the installed
+/// ones: a list that showed only what the device held would be silent about
+/// the models it does not have, and silence is read as "there are none".
+pub fn publish_model_registry() {
+    let mut entries = [catalogue::ModelEntry::EMPTY; catalogue::MAX_MODELS];
+    let (count, dropped) = catalogue::publish_state(&mut entries);
+    if count == 0 {
+        let _ = std::log("[storaged] the model registry could not be written; the catalogue was not read.");
+        return;
+    }
+    // WHY the bytes are not hashed here: the kernel keeps no digest for a
+    // payload whose bytes live on the device, so settling the state means
+    // reading the whole file. A 318 MiB model read through the device's own
+    // read path did not finish within six minutes of guest CPU time on the
+    // QEMU x86_64 profile, and a storage service that cannot answer its
+    // callers for that long is a service that has stopped serving. The bytes
+    // are hashed where they are already read: the inference service verifies
+    // an artifact against its manifest as it loads it
+    // (`backend.rs::verify_artifact`) and refuses a mismatch there.
+    let mut installed = 0usize;
+    let mut refused = 0usize;
+    let mut present = 0usize;
+    for entry in entries[..count].iter() {
+        match entry.state {
+            catalogue::STATE_INSTALLED => installed += 1,
+            catalogue::STATE_REFUSED => refused += 1,
+            catalogue::STATE_PRESENT => present += 1,
+            _ => {}
+        }
+    }
+    let _ = std::log("[storaged] model registry written: ");
+    log_number("", count as u64, " model(s) described, ");
+    log_number("", installed as u64, " present with the catalogue's digest, ");
+    log_number("", refused as u64, " refused by the platform, ");
+    log_number("", present as u64, " present but not hashed.");
+    // WHY the unread count is said out loud: a catalogue entry this device
+    // could not read is a model the registry does not list, and a model that
+    // is not on the list is a model the screen cannot say is absent.
+    if dropped > 0 {
+        let _ = std::log("[storaged] the catalogue had entries this device could not read: ");
+        log_number("", dropped as u64, ".");
+    }
+}
+
+/// Writes a count to the service console.
+///
+/// WHY a number is rendered here rather than logged as one: the console takes
+/// text, and a number formatted into a stack buffer is the only way this
+/// service can say how many models it found without an allocator.
+fn log_number(prefix: &str, value: u64, suffix: &str) {
+    let mut buf = [0u8; 192];
+    let mut at = 0usize;
+    let prefix_len = prefix.len().min(buf.len());
+    buf[..prefix_len].copy_from_slice(&prefix.as_bytes()[..prefix_len]);
+    at += prefix_len;
+
+    let mut digits = [0u8; 24];
+    let mut digit_count = 0usize;
+    let mut remaining = value;
+    if remaining == 0 {
+        digits[0] = b'0';
+        digit_count = 1;
+    }
+    while remaining > 0 && digit_count < digits.len() {
+        digits[digit_count] = b'0' + (remaining % 10) as u8;
+        remaining /= 10;
+        digit_count += 1;
+    }
+    while digit_count > 0 {
+        digit_count -= 1;
+        if at < buf.len() {
+            buf[at] = digits[digit_count];
+            at += 1;
+        }
+    }
+
+    let suffix_len = suffix.len().min(buf.len().saturating_sub(at));
+    buf[at..at + suffix_len].copy_from_slice(&suffix.as_bytes()[..suffix_len]);
+    at += suffix_len;
+
+    if let Ok(text) = core::str::from_utf8(&buf[..at]) {
+        let _ = std::log(text);
+    }
+}
+
 pub fn run_storage() -> ! {
     let _ = std::log("[storaged] userspace storage manager online.");
     let timer_slot = std::cap_lookup(std::cap_type::TIMER_TICK_READ, 0).ok();
@@ -370,6 +458,12 @@ pub fn run_storage() -> ! {
     let mut last_tick = 0u64;
     let mut health = [0u8; 48];
     let mut request = [0u8; 64];
+
+    // WHY the registry is written at startup: the record is what the host and
+    // the apps read to learn which models this device holds, and a device that
+    // only publishes it after the next install would have nothing to show for
+    // the models it was given at build time.
+    publish_model_registry();
 
     loop {
         let _ = std::service_heartbeat(3);
@@ -385,6 +479,11 @@ pub fn run_storage() -> ! {
                     && std::service_peer_matches(std::ai::SERVICE_INFERENCE, sender)
                 {
                     let _ = install_local_model();
+                    // WHY the registry is written again after a copy: the copy
+                    // changed what the device holds, and a record that still
+                    // describes the device as it was before the copy is a
+                    // record about a device that no longer exists.
+                    publish_model_registry();
                 }
             }
         }

@@ -4162,7 +4162,12 @@ def is_safe_guest_path(path, writable=False):
     # a host-delivered download is a document the guest's Gallery and File
     # Manager are supposed to list. Confining host writes to /data/ would put
     # those files where no media app looks.
-    writable_roots = ("/data/", "/storage/photos/", "/storage/pictures/", "/storage/videos/")
+    #
+    # WHY /storage/models is in the list: an offline model import lands there,
+    # and the File Manager lists it beside the photos it took. The guest makes
+    # the same decision on its side; this list is the host's convenience, not
+    # its authority.
+    writable_roots = ("/data/", "/storage/photos/", "/storage/pictures/", "/storage/videos/", "/storage/models/")
     if writable and not path.startswith(writable_roots):
         return False
     return all(part and part not in (".", "..") for part in path.split("/") if part)

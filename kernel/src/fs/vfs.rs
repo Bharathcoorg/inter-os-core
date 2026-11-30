@@ -73,6 +73,24 @@ const SPILL_PREFIX: &str = "/data/.vfs.s.";
 /// inference service looks for models here, so these are the files the device
 /// has to be able to hold without the kernel holding them.
 pub const MODEL_NAMESPACE: &str = "/data/models/";
+/// The user-visible model tree, where an offline import lands.
+///
+/// WHY a second namespace and not one: the files in `/data/models` are the
+/// platform's own model slots, and their names are the platform's contract
+/// with its own inference service. The files in `/storage/models` are the
+/// person's models, listed by the File Manager beside their photos and notes,
+/// and their names are whatever the import gave them. Keeping the two apart
+/// means a user-visible tree can grow without a name in it becoming a name
+/// the inference service starts probing for.
+pub const MODEL_STORAGE_NAMESPACE: &str = "/storage/models/";
+/// The model catalogue the platform publishes to its own services.
+///
+/// WHY it is embedded from the repository rather than written here: the
+/// catalogue is data about files, and the device has to read the same
+/// description the host authored. A catalogue written by hand in the kernel
+/// would be a second copy of the truth, free to drift from the depot.
+pub const MODEL_CATALOGUE_BYTES: &[u8] =
+    include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../models/registry.json"));
 pub const DEFAULT_FILE_MODE: u16 = 0o644;
 pub const DEFAULT_DIR_MODE: u16 = 0o755;
 pub const ROOT_UID: u32 = 0;
@@ -3599,7 +3617,7 @@ fn spill_path_for(vfs_path: &str) -> String {
 
 /// Whether a path names a file the device holds and the kernel never does.
 fn is_model_namespace(path: &str) -> bool {
-    path.starts_with(MODEL_NAMESPACE)
+    path.starts_with(MODEL_NAMESPACE) || path.starts_with(MODEL_STORAGE_NAMESPACE)
 }
 
 /// Reads the byte count a provisioning entry claims for its payload.
@@ -3744,7 +3762,30 @@ pub fn init() {
     vfs.mkdir("/storage/downloads");
     vfs.mkdir("/storage/music");
     vfs.mkdir("/storage/music/generated");
+    // WHY the person's model tree exists on a fresh device: an offline import
+    // lands here, and the File Manager lists it beside the photos it took. A
+    // directory nothing ever creates is a place no import can put a file.
+    vfs.mkdir("/storage/models");
     vfs.mkdir("/system/models");
+
+    // The model catalogue the platform publishes to its own services.
+    //
+    // WHY the catalogue is a file and not a compiled-in table: the catalogue
+    // describes files, and a file's identity, size and digest are facts about
+    // the file, not about the program that knows about it. Shipping it as data
+    // means the device reads the same description the host authored, and a
+    // catalogue that claimed a model this platform cannot run is visible in
+    // one place instead of hidden in a match arm.
+    //
+    // WHY it is read-only: the catalogue is the platform's own statement about
+    // which models exist. The device's own record of what it has installed
+    // lives in writable state under `/data/models`, so the catalogue cannot be
+    // edited into saying something the platform did not author.
+    vfs.create_file(
+        "/system/models/registry.json",
+        crate::fs::vfs::MODEL_CATALOGUE_BYTES,
+        true,
+    );
 
     // Sovereign Storage Sample Media Files (Real PPM & WAV assets)
     let mountain = generate_ppm_p6(40, 80, 160, 4, 3, 2);

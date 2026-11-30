@@ -71,7 +71,9 @@ THE PROVISIONING CONTRACT THE GUEST READS:
     manifest line      `path|bytes\n` (`vfs.rs:2662` `apply_provisioned_manifest`):
                        UTF-8, exactly one `|`, the path equal to its own normalised
                        form (`normalize_path`, `vfs.rs:2949`), inside
-                       `/data/models/` (`MODEL_NAMESPACE`, `vfs.rs:75`), at most 256
+                       `/data/models/` (`MODEL_NAMESPACE`, `vfs.rs:75`) or inside the
+                       user-visible `/storage/models/` tree (`MODEL_STORAGE_NAMESPACE`,
+                       `vfs.rs:85`; `is_model_namespace`, `vfs.rs:3619`), at most 256
                        bytes (`MAX_PATH_LEN`, `vfs.rs:24`), and a length of decimal
                        digits only -- no sign, space, unit or hex prefix
                        (`parse_provisioned_size`, `vfs.rs:2933`).
@@ -157,6 +159,12 @@ PROVISION_MANIFEST_PATH = "/provision/models.list"   # storage/filesystem.rs:491
 PROVISION_MANIFEST_WINDOW = 1024                     # storage/filesystem.rs:501
 
 MODEL_NAMESPACE = "/data/models/"                    # fs/vfs.rs:75
+# The user-visible model tree an offline import lands in, beside the person's own
+# files (`fs/vfs.rs:85` `MODEL_STORAGE_NAMESPACE`). The kernel's importer accepts a
+# manifest path in either namespace (`fs/vfs.rs:3619` `is_model_namespace`), so the
+# host half has to accept the same two and refuse the same everything else.
+MODEL_STORAGE_NAMESPACE = "/storage/models/"
+MODEL_NAMESPACES = (MODEL_NAMESPACE, MODEL_STORAGE_NAMESPACE)
 MAX_VFS_PATH_LEN = 256                               # fs/vfs.rs:24
 SPILL_PREFIX = "/data/.vfs.s."                       # fs/vfs.rs:67
 
@@ -381,9 +389,9 @@ def parse_manifest(text):
             rejected.append({"line": entry,
                              "reason": "{} is not a file path as the tree holds one; it is skipped".format(path)})
             continue
-        if not path.startswith(MODEL_NAMESPACE):
+        if not path.startswith(MODEL_NAMESPACES):
             rejected.append({"line": entry,
-                             "reason": "{} is outside {}; only model payloads are provisioned".format(path, MODEL_NAMESPACE)})
+                             "reason": "{} is outside {}; only model payloads are provisioned".format(path, " and ".join(MODEL_NAMESPACES))})
             continue
         if len(path.encode("utf-8")) > MAX_VFS_PATH_LEN:
             rejected.append({"line": entry,
@@ -1356,7 +1364,9 @@ def main(argv=None):
     p_prov.add_argument("--model", action="append", required=True,
                         help="host GGUF path; repeatable, pairs with --vfs-path by order")
     p_prov.add_argument("--vfs-path", action="append", default=[],
-                        help="the /data/models/ path the guest should show it at")
+                        help="the path the guest should show it at: /data/models/ for the "
+                             "platform's own model slots, or /storage/models/ for the "
+                             "user-visible tree beside the person's own files")
     p_prov.add_argument("--output", required=True,
                         help="image to create; must be under target/verify/ unless "
                              "--allow-any-location, and is never a guest data disk")

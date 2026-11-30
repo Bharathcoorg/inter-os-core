@@ -78,6 +78,61 @@ The current generation path checks free-RAM telemetry against an estimated worki
 
 Run `python tools/download_official_gemma4.py --verify-only --with-embedding` to verify both pinned LiteRT-LM packages by exact length and SHA-256. A normal download also writes a small `.modelmanifest` beside each artifact. `userspace/system-service/src/litertlm.rs` validates the official 32-byte envelope, FlatBuffer section inventory, 16 KiB alignment and payload bounds without allocation or an external FlatBuffers crate. That inspection is not inference. A pure-Rust LiteRT-LM backend still requires TFLite graph parsing, metadata and tokenizer parsing, supported operators, quantized kernels, dynamic tensor/KV-cache handling, scheduling and numerical conformance tests.
 
+### The model catalogue and the device's model registry
+
+`models/registry.json` is the platform's published model catalogue: for every
+model this platform knows about, the file's own identity (format, architecture,
+quantization, digest, byte count, role, modality) and the platform's decision
+about running it (`admitted`, `refused`, or `artifact-only` -- may be listed,
+cannot be used yet). The kernel embeds that file and publishes it read-only as
+`/system/models/registry.json`, so the device's services read the catalogue
+that was built into the image rather than one the device chose.
+
+Two trees hold model files, and they are deliberately apart:
+
+| Tree | Owner | What lands there |
+| :--- | :--- | :--- |
+| `/system/models/` | the platform | the catalogue itself; read-only |
+| `/storage/models/` | the person | models imported offline, listed by the File Manager beside their photos and notes |
+| `/data/models/` | the platform | the platform's own model slots and the registry record the services publish |
+
+The storage service compares the catalogue against what the device actually
+holds and writes the result to `/data/models/registry.state`, a tab-separated
+record naming **every** catalogue entry, with the state this device found:
+
+| State | What it means |
+| :--- | :--- |
+| `absent` | the catalogue names it; this device does not hold it |
+| `present` | a file with the catalogue's length is at the catalogue's path; its bytes have not been hashed |
+| `installed` | the bytes were hashed and they are the catalogue's bytes |
+| `mismatched` | the file on the device is not the catalogue's file |
+| `refused` | the platform will not run this model however many bytes are here |
+
+`present` is not `installed`. The kernel keeps no SHA-256 for a payload whose
+bytes live on the device, so settling the state means reading the whole file.
+A 318 MiB model read through the device's own read path did not finish within
+six minutes of guest CPU time on the QEMU x86_64 profile, so the storage
+service does not hash at startup: a service that cannot answer its callers for
+that long has stopped serving. The bytes are hashed where they are already
+read -- the inference service verifies an artifact against its manifest as it
+loads it (`userspace/system-service/src/backend.rs`, `verify_artifact`) and
+refuses a mismatch there.
+
+The Agent Manager's Models screen reads that record and says the same words,
+and `python tools/interos.py models list` prints it from the device. The host
+command reads the record over the Studio's console filesystem channel, which
+the kernel compiles **out of production images** (`debug-control-plane`); on a
+production image the command says so rather than reporting an empty registry.
+
+An offline import lands in the user-visible tree with
+`python tools/model_provisioning.py provision --model <file.gguf> --vfs-path
+/storage/models/<name>.gguf --output target/verify/<disk>.img --full-data-disk`,
+which writes an InterFS image carrying the payload and the manifest the guest's
+own importer reads at boot. The tool re-reads the image it wrote with an
+independent reader and reports the payload's digest on the disk beside the
+host file's, and it refuses an output that is one of the repository's guest
+data disks.
+
 ### System-wide AI path
 
 Launcher global search and authorized applications send the versioned AI IPC protocol to the service alias resolved to the registered `aid` task. The kernel verifies the peer and checks authority on every operation: inference requires `InferenceService`, retrieval additionally requires `SearchService` plus `ContentIndexRead`, and installation additionally requires `FileSystemWrite`. Revocation therefore affects the next request. The broker treats model output and indexed content as untrusted, uses bounded frames and buffers, and gives the model no shell, root, arbitrary VFS or hardware access.

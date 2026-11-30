@@ -53,6 +53,7 @@ APPS_DIR = WORKSPACE_ROOT / "apps"
 DIST_DIR = WORKSPACE_ROOT / "dist"
 PACKAGES_DIR = WORKSPACE_ROOT / "packages"
 TARGET_DIR = WORKSPACE_ROOT / "target"
+REPO_ROOT = WORKSPACE_ROOT
 
 SDK_MANIFEST = WORKSPACE_ROOT / "sdk" / "rust" / "interos-std" / "Cargo.toml"
 
@@ -1944,6 +1945,164 @@ def cmd_list(args):
     return 0
 
 
+def cmd_models(args):
+    """Reports the models this device knows about and the ones it holds.
+
+    WHY the device is asked rather than the repository: the catalogue says
+    which models the platform published, and only the device can say which of
+    them its own storage holds. Reading the catalogue from the host and
+    printing it as the device's inventory would report every model on every
+    machine, which is a list of possibilities rather than a list of facts.
+    """
+    action = getattr(args, "action", "list").lower()
+    if action == "catalogue":
+        return _models_print_catalogue()
+    if action == "verify":
+        return _models_verify_file(getattr(args, "file", None))
+    if action != "list":
+        log_error(f"Unknown models action: '{action}'. Valid actions: list, catalogue, verify.")
+        return 1
+
+    port = getattr(args, "port", 4300)
+    path = MODEL_REGISTRY_STATE_PATH
+    content, error = _guest_fs_read(port, path)
+    if content is None:
+        log_error(error or "The device did not answer the model registry query.")
+        # WHY this is spelled out: the Studio reads guest files over the COM1
+        # STUDIO_FS channel, and the kernel compiles that channel out of a
+        # production image. A production guest therefore cannot answer this
+        # query at all -- that is the build talking, not a broken device.
+        log_error(
+            "The Studio filesystem channel is compiled out of production images; "
+            "build a development image with INTEROS_DEBUG_CONTROL_PLANE=1 to read "
+            "the device's registry over the console, or read the Agent Manager's "
+            "Model registry card on the phone itself."
+        )
+        return 1
+    return _models_print_registry(content)
+
+
+MODEL_REGISTRY_STATE_PATH = "/data/models/registry.state"
+MODEL_CATALOGUE_PATH = REPO_ROOT / "models" / "registry.json"
+
+
+def _guest_fs_read(port, path):
+    """Reads a file out of the running guest through the Studio's FS channel."""
+    url = f"http://127.0.0.1:{port}/api/fs/read"
+    body = json.dumps({"path": path}).encode("utf-8")
+    try:
+        req = urllib.request.Request(url, data=body, method="POST")
+        req.add_header("Content-Type", "application/json")
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        try:
+            detail = json.loads(e.read().decode("utf-8"))
+        except Exception:
+            detail = {}
+        return None, detail.get("error") or f"The device refused the read: {e}"
+    except Exception as e:
+        return None, f"Failed to query the device: {e}"
+    if not data.get("success"):
+        return None, data.get("error") or "The device did not confirm the read."
+    content = data.get("content")
+    if content is None:
+        return None, "The device answered without a file."
+    return content, None
+
+
+def _models_print_registry(content):
+    """Prints the device's own model registry record."""
+    lines = [line for line in content.splitlines() if line.strip()]
+    if not lines:
+        log_error("The device's model registry record is empty.")
+        return 1
+    header = lines[0].split("\t")
+    if len(header) < 2 or header[0] != "interos-model-registry":
+        log_error("The device's model registry record is not in the expected form.")
+        return 1
+    print(f"\nModel registry (record version {header[1]}):")
+    rows = []
+    for line in lines[1:]:
+        fields = line.split("\t")
+        if len(fields) < 6:
+            continue
+        model_id, state, admission, size, digest, path = fields[:6]
+        reason = fields[6] if len(fields) > 6 else ""
+        rows.append((model_id, state, admission, size, digest, path, reason))
+    if not rows:
+        log_error("The device's model registry record names no models.")
+        return 1
+    for model_id, state, admission, size, digest, path, reason in rows:
+        try:
+            size_mb = int(size) / (1024 * 1024)
+        except ValueError:
+            size_mb = 0.0
+        print(f"  • {model_id}  [{state}/{admission}]  {size_mb:.1f} MiB  {path}")
+        print(f"      digest {digest}")
+        if reason:
+            print(f"      reason: {reason}")
+    print()
+    return 0
+
+
+def _models_print_catalogue():
+    """Prints the catalogue the platform published, from the repository."""
+    if not MODEL_CATALOGUE_PATH.exists():
+        log_error(f"No model catalogue at {MODEL_CATALOGUE_PATH}")
+        return 1
+    try:
+        catalogue = json.loads(MODEL_CATALOGUE_PATH.read_text(encoding="utf-8"))
+    except Exception as e:
+        log_error(f"The model catalogue could not be read: {e}")
+        return 1
+    models = catalogue.get("models") or []
+    print(f"\nPublished model catalogue (version {catalogue.get('version', 'unknown')}):")
+    for model in models:
+        print(f"  • {model.get('id')}  [{model.get('admission')}]  {model.get('architecture')}"
+              f"  {model.get('size_bytes')} bytes")
+        print(f"      digest {model.get('digest')}")
+        print(f"      device path {model.get('device_path')}")
+        if model.get("refusal_reason"):
+            print(f"      reason: {model.get('refusal_reason')}")
+    print()
+    return 0
+
+
+def _models_verify_file(path):
+    """Checks a local model file against the catalogue's own statement of it."""
+    if not path:
+        log_error("verify needs a file: interos models verify --file <path>")
+        return 1
+    candidate = Path(path)
+    if not candidate.exists():
+        log_error(f"File not found: {candidate}")
+        return 1
+    if not MODEL_CATALOGUE_PATH.exists():
+        log_error(f"No model catalogue at {MODEL_CATALOGUE_PATH}")
+        return 1
+    catalogue = json.loads(MODEL_CATALOGUE_PATH.read_text(encoding="utf-8"))
+    digest = hashlib.sha256(candidate.read_bytes()).hexdigest()
+    size = candidate.stat().st_size
+    print(f"\n{candidate}  {size} bytes")
+    print(f"  sha256 {digest}")
+    matched = False
+    for model in catalogue.get("models") or []:
+        if model.get("digest") == digest:
+            matched = True
+            print(f"  the catalogue describes these bytes as {model.get('id')}"
+                  f" [{model.get('admission')}]")
+            if model.get("refusal_reason"):
+                print(f"  reason: {model.get('refusal_reason')}")
+    if not matched:
+        # WHY this is not an error: a file the catalogue does not describe is
+        # a file this platform has no statement about, and saying so is the
+        # honest answer. The caller decides whether that is a problem.
+        print("  the catalogue describes no model with these bytes")
+    print()
+    return 0
+
+
 def cmd_uninstall(args):
     target = args.name
     port = getattr(args, "port", 4300)
@@ -2355,6 +2514,17 @@ def main():
     p_lst = subparsers.add_parser("list", help="List installed packages on emulator")
     p_lst.add_argument("--port", type=int, default=4300, help="Studio port")
     p_lst.set_defaults(func=cmd_list)
+
+    # models
+    p_models = subparsers.add_parser(
+        "models",
+        help="Report the models the device knows about, the ones it holds, and the published catalogue")
+    p_models.add_argument(
+        "action", nargs="?", default="list",
+        help="list (the device's own registry), catalogue (what the platform published), verify (a local file)")
+    p_models.add_argument("--file", default=None, help="The model file to check against the catalogue")
+    p_models.add_argument("--port", type=int, default=4300, help="Studio port")
+    p_models.set_defaults(func=cmd_models)
 
     # trust
     p_trust = subparsers.add_parser("trust", help="Explicitly provision an RAPP publisher key into the live QEMU developer guest")

@@ -61,6 +61,7 @@ use agent_manager::{
     MAX_RESULTS_DEFAULT, MODEL_DIRECTORIES, MODEL_DIRECTORY_COUNT, PROBE_REQUEST_TEXT_MAX,
     REQUEST_HEADER_BYTES, SELF_TEST_DETAIL_MAX, SERVICE_ABI_MAX_ID, SIMILARITY_DEFAULT_Q15,
     TOOL_LABEL_MAX, keyboard::{AgentKeyboard, KB_Y0, KB_Y1},
+    registry::{ModelRegistry, RegistryState, RegistryStatus},
 };
 
 // -----------------------------------------------------------------------------
@@ -1160,6 +1161,14 @@ pub struct AgentManagerApp {
     pub surface: Surface,
     /// What was measured about the device.
     pub device: DeviceState,
+    /// The device's own model registry: what the platform published, compared
+    /// against the bytes the device holds.
+    ///
+    /// WHY this is kept beside `device` and not inside it: the registry is a
+    /// record the storage service publishes, and reading it is a separate
+    /// question from measuring the device's directories. Keeping them apart
+    /// lets the screen say which of the two answered.
+    pub registry: ModelRegistry,
     /// The capability grants the platform reported.
     pub grants: [CapabilityGrant; CAPABILITY_COUNT],
     /// The search configuration the platform holds.
@@ -1271,6 +1280,7 @@ impl AgentManagerApp {
         let mut app = Self {
             surface: Surface::Models,
             device: DeviceState::measure(),
+            registry: ModelRegistry::measure(),
             grants: probe_capability_grants(),
             search: SearchConfiguration::measure(),
             self_test: SelfTest::run(),
@@ -1353,6 +1363,7 @@ impl AgentManagerApp {
     /// Re-measures everything the app reports and rebuilds the body.
     pub fn refresh(&mut self) {
         self.device = DeviceState::measure();
+        self.registry = ModelRegistry::measure();
         self.storage_bytes = std::storage_query().ok();
         self.grants = probe_capability_grants();
         self.search = SearchConfiguration::measure();
@@ -2264,6 +2275,55 @@ impl AgentManagerApp {
                 Tone::Unavailable,
             );
         }
+
+        self.begin_card(b"Model registry", Tone::Accent);
+        self.add_chip(
+            b"Registry",
+            self.registry.status.as_str().as_bytes(),
+            registry_tone(self.registry.status),
+        );
+        if self.registry.count == 0 {
+            // WHY each empty registry gets its own sentence: "the device
+            // published no registry", "the platform refused the read" and
+            // "this app may not read it" are three different facts, and one
+            // sentence covering all three would tell the person their device
+            // holds nothing when the truth is that nobody answered.
+            match self.registry.status {
+                RegistryStatus::Absent => self.add_wide(
+                    b"The device published no model registry, so it holds no model this platform describes.",
+                    Tone::Muted,
+                ),
+                RegistryStatus::Refused => self.add_wide(
+                    b"The platform refused the registry record, so this app cannot say which models the device holds.",
+                    Tone::Unavailable,
+                ),
+                RegistryStatus::NoAuthority => self.add_wide(
+                    b"This app holds no filesystem-read capability, so it cannot read the model registry.",
+                    Tone::Unavailable,
+                ),
+                _ => self.add_wide(
+                    b"The registry record names no model.",
+                    Tone::Muted,
+                ),
+            }
+        } else {
+            for index in 0..self.registry.count {
+                let model = self.registry.models[index];
+                self.add_line(
+                    model.id_str().as_bytes(),
+                    model.state.as_str().as_bytes(),
+                    registry_state_tone(model.state),
+                );
+                let reason = model.reason_str();
+                if !reason.is_empty() {
+                    self.add_wide(reason.as_bytes(), Tone::Muted);
+                }
+            }
+        }
+        self.add_wide(
+            b"The registry compares the published catalogue against the bytes on this device.",
+            Tone::Muted,
+        );
 
         self.begin_card(b"Provider catalogue", Tone::Accent);
         for (index, provider) in providers().iter().enumerate() {
@@ -4066,6 +4126,35 @@ fn model_tone(status: ModelProbeStatus) -> Tone {
         ModelProbeStatus::Listed => Tone::Good,
         ModelProbeStatus::Absent => Tone::Muted,
         ModelProbeStatus::Refused | ModelProbeStatus::NoAuthority => Tone::Unavailable,
+    }
+}
+
+/// The tone for a registry read.
+///
+/// WHY a refused read is unavailable ink and an absent one is quiet: an absent
+/// record is a fact about the device, and a refused read is a fact about this
+/// app's authority to look.
+fn registry_tone(status: agent_manager::registry::RegistryStatus) -> Tone {
+    use agent_manager::registry::RegistryStatus;
+    match status {
+        RegistryStatus::Listed => Tone::Good,
+        RegistryStatus::Absent | RegistryStatus::Empty => Tone::Muted,
+        RegistryStatus::Refused | RegistryStatus::NoAuthority => Tone::Unavailable,
+    }
+}
+
+/// The tone for one model's registry state.
+///
+/// WHY a mismatched file is unavailable ink and a refused model is muted: the
+/// first is a problem the person can fix by re-importing, and the second is
+/// the platform's own standing decision.
+fn registry_state_tone(state: RegistryState) -> Tone {
+    match state {
+        RegistryState::Installed => Tone::Good,
+        RegistryState::Absent => Tone::Muted,
+        RegistryState::Refused => Tone::Muted,
+        RegistryState::Present => Tone::Muted,
+        RegistryState::Mismatched => Tone::Unavailable,
     }
 }
 

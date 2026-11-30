@@ -522,24 +522,29 @@ fn guest_path_is_safe(path: &str, writable: bool) -> bool {
     }
     // WHY these roots: a Studio screenshot or a host-delivered download belongs
     // where the Gallery and File Manager list documents. /data is the platform's
-    // own scratch area; media storage is the user's. Anything else -- /user,
-    // /system, the keystore -- is refused for reads and writes alike, so the
-    // console can neither place a file among the platform's packages nor read
-    // back the account secrets it guards.
+    // own scratch area; media storage is the user's. /storage/models is where
+    // an offline model import lands: it is a user-visible tree like the media
+    // directories, and it holds files the platform does not write itself.
+    // Anything else -- /user, /system, the keystore -- is refused for reads and
+    // writes alike, so the console can neither place a file among the
+    // platform's packages nor read back the account secrets it guards.
     if writable {
         if !path.starts_with("/data/")
             && !path.starts_with("/storage/photos/")
             && !path.starts_with("/storage/pictures/")
             && !path.starts_with("/storage/videos/")
+            && !path.starts_with("/storage/models/")
         {
             return false;
         }
     } else {
         if !path.starts_with("/data/")
             && path != "/storage"
+            && path != "/storage/models"
             && !path.starts_with("/storage/photos/")
             && !path.starts_with("/storage/pictures/")
             && !path.starts_with("/storage/videos/")
+            && !path.starts_with("/storage/models/")
             && !(path.starts_with("/storage/note-") && path.ends_with(".note"))
         {
             return false;

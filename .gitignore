@@ -69,7 +69,8 @@ audit-evidence/
 rustc-ice-*.txt
 
 # Machine learning model artifacts (multi-GB binaries; never commit to Git)
-models/
+models/*
+!models/registry.json
 *.gguf
 *.safetensors
 *.litertlm
