@@ -2284,16 +2284,24 @@ impl ModelConfig {
                 LARGEST_SINGLE_BUFFER_BYTES / FLOAT_BYTES,
             ));
         }
-        if self.pooling_type.is_none()
-            && self.embedding_length_out.is_none()
-            && widest_span > self.hidden_dim
-        {
-            return Err(InferenceError::ModelDeclaration(
-                "<arch>.attention.head_count x key_length",
-                u32::try_from(widest_span).ok(),
-                self.hidden_dim,
-            ));
-        }
+        // WHY a generative model's attention span need not equal the hidden
+        // width: the span is `head_count x key_length`, and a file may project
+        // the hidden width up to that span and back down again -- the same shape
+        // the reference implementations use when a model declares an explicit
+        // key length. The published Gemma 4 E2B mobile checkpoint does exactly
+        // that: 1536 wide, eight heads of 512, so the query projection is
+        // 1536 -> 4096 and the output projection 4096 -> 1536. Requiring the two
+        // to be equal refused the model the platform is meant to run, on the
+        // strength of an assumption rather than a declaration.
+        //
+        // WHY this is safe without that equality: the run's head buffers are cut
+        // for `max_heads_span()` and not for the residual width (`Scratch::new`),
+        // and `forward_step` refuses a config whose span overruns the buffers it
+        // was handed rather than indexing past them. What the file still has to
+        // satisfy is that its own rotary dimension matches the head width and
+        // that the span fits the single buffer a run can hold, both checked
+        // above, and that the tensors the span implies are the tensors the file
+        // names, which the table walk and the identity binding establish.
         Ok(())
     }
 
@@ -4617,7 +4625,10 @@ pub mod tests {
         );
 
         // Four heads of 32 do not tile a 64-wide stream, so the fourth would read
-        // past the projection that filled it.
+        // past the projection that filled it. On buffers cut for the base config
+        // the span is what runs out first, and the run refuses rather than
+        // indexing past the buffer it was handed -- which is the property this
+        // case is about.
         assert_eq!(
             forward_step(
                 crate::tokenizer::TOKEN_BOS,
@@ -4630,11 +4641,7 @@ pub mod tests {
                 &mut kv_cache,
                 &mut scratch,
             ),
-            Err(InferenceError::ModelDeclaration(
-                "<arch>.attention.head_count x key_length",
-                Some(128),
-                64
-            ))
+            Err(InferenceError::BufferTooSmall)
         );
 
         // Every refusal above ran before the graph did, so the cache still holds
@@ -5863,35 +5870,30 @@ pub mod tests {
 
     #[test]
     fn test_model_config_refuses_heads_that_overrun_the_residual_stream() {
-        // The head loop walks num_heads slices of head_dim out of a buffer that is
-        // hidden_dim long, so four heads of 32 do not fit inside 64. One key/value
-        // head, because a file with four of those is refused for the kernel's own
-        // reason first -- `test_model_config_refuses_more_than_one_key_value_head`
-        // covers that, and this one is about the span.
+        // A model that declares an explicit key length projects the residual
+        // width up to `head_count x key_length` and back down again, so the span
+        // is allowed to exceed the residual width. What is not allowed is a span
+        // the run's buffers cannot hold, and that is refused at run time by
+        // `test_forward_step_refuses_a_shape_wider_than_its_buffers` rather than
+        // by an assumption here.
+        //
+        // WHY the two cases below are accepted: four heads of 32 inside a 64-wide
+        // residual, and one head of 128 inside the same residual, are both
+        // projections the file's own tensors declare. The published Gemma 4 E2B
+        // mobile checkpoint is the one-head-of-512 case at 1536 wide.
         let mut overhanging_heads = declared(64, 128, 1, 4, 32, 290);
         overhanging_heads.num_kv_heads = Some(1);
         assert_eq!(
-            ModelConfig::from_gguf(&overhanging_heads),
-            Err(InferenceError::ModelDeclaration(
-                "<arch>.attention.head_count x key_length",
-                Some(128),
-                64
-            ))
+            ModelConfig::from_gguf(&overhanging_heads).map(|c| c.max_heads_span()),
+            Ok(128)
         );
 
-        // A single head wider than the stream it lives in is the same arithmetic:
-        // 256 declared as one head inside a 64-wide residual. What is no longer
-        // refused is a head of 64 in a stream of 64, which is a model whose heads
-        // do tile their own stream and whose cache the budget can price.
         let overhanging = declared(64, 128, 1, 1, 128, 290);
         assert_eq!(
-            ModelConfig::from_gguf(&overhanging),
-            Err(InferenceError::ModelDeclaration(
-                "<arch>.attention.head_count x key_length",
-                Some(128),
-                64
-            ))
+            ModelConfig::from_gguf(&overhanging).map(|c| c.max_heads_span()),
+            Ok(128)
         );
+
         let matching = declared(64, 128, 1, 1, 64, 290);
         assert_eq!(
             ModelConfig::from_gguf(&matching).map(|c| c.head_dim),
