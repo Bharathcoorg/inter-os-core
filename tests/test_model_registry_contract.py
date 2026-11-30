@@ -217,8 +217,12 @@ class TestCatalogueShape(unittest.TestCase):
         published = [model for model in self.models
                      if "embeddinggemma-2" in model["id"]
                      or "embeddinggemma-2" in model["device_path"]]
+        depot = {}
+        for path in DEPOT.iterdir():
+            if path.is_file() and path.name != "registry.json":
+                depot.setdefault(hashlib.sha256(path.read_bytes()).hexdigest(), []).append(path)
         for model in published:
-            held = self.digests.get(model["digest"], [])
+            held = depot.get(model["digest"], [])
             self.assertTrue(
                 held,
                 "{}: the catalogue names a published model whose bytes no file in "

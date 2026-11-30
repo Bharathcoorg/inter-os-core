@@ -57,7 +57,14 @@ pub const MAX_PATH_LEN: usize = 96;
 /// bound on the sentence.
 pub const MAX_REASON_LEN: usize = 320;
 /// The widest catalogue the reader takes.
-pub const MAX_CATALOGUE_BYTES: usize = 8192;
+///
+/// WHY the window is 16 KiB and not 8: the bound exists so a corrupt or hostile
+/// file cannot make the service hold an unbounded buffer, not to forbid a
+/// catalogue the platform actually publishes. Seven models with a measured
+/// provenance sentence each runs past 8 KiB, and a reader that refused the
+/// whole file at that point would report no catalogue at all rather than the
+/// seven models it holds.
+pub const MAX_CATALOGUE_BYTES: usize = 16384;
 /// The widest registry record the reader writes.
 pub const MAX_STATE_BYTES: usize = 8192;
 
