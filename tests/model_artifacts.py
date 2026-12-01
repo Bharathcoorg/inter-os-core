@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-FileCopyrightText: 2026 Bharath B R <https://github.com/Bharathcoorg>
+
 """Where a measured model artifact lives on this host, and how its identity is checked.
 
 WHY this module exists: the acceptance suites measure the genuine published
@@ -44,6 +47,35 @@ REGISTRY = ROOT / "models" / "registry.json"
 _DIGESTS = {}
 
 
+def roots_for(base: Path) -> tuple:
+    """The roots a measured artifact may live in, under `base`.
+
+    WHY the roots are a parameter: the harness is also run against a tree that
+    is not this repository -- the truthfulness cases copy it into a temporary
+    directory and run it there -- and a report that described this
+    repository's depot while running against another tree would be a statement
+    about a different tree than the one under test.
+    """
+    return (base / "target" / "verify" / "models", base / "models")
+
+
+def tree_root(cwd: Path) -> Path:
+    """The tree the caller is running against.
+
+    WHY this is not always the repository: the harness runs against the tree it
+    is started in, so a run started inside this repository measures this
+    repository, and a run started anywhere else measures that other tree. The
+    repository is used when the caller is inside it, so a run started from one
+    of its subdirectories still measures the repository it belongs to.
+    """
+    resolved = cwd.resolve()
+    try:
+        resolved.relative_to(ROOT)
+    except ValueError:
+        return resolved
+    return ROOT
+
+
 class ArtifactMissing(FileNotFoundError):
     """Raised when a measured artifact is not on this host at all."""
 
@@ -72,7 +104,7 @@ def sha256_of(path: Path) -> str:
     return digest.hexdigest()
 
 
-def resolve(name: str) -> Path:
+def resolve(name: str, roots=None) -> Path:
     """The path of the named artifact on this host.
 
     WHY the case-insensitive second pass: the depot's copy of the Gemma 4 E2B
@@ -81,18 +113,19 @@ def resolve(name: str) -> Path:
     A name that differs only in case is the same artifact; a name that differs
     in any other way is not, and is not resolved.
     """
-    for root in MODEL_ROOTS:
+    roots = tuple(roots) if roots else MODEL_ROOTS
+    for root in roots:
         candidate = root / name
         if candidate.exists():
             return candidate
     lowered = name.lower()
-    for root in MODEL_ROOTS:
+    for root in roots:
         if not root.is_dir():
             continue
         for entry in sorted(root.iterdir()):
             if entry.is_file() and entry.name.lower() == lowered:
                 return entry
-    searched = ", ".join(str(root) for root in MODEL_ROOTS)
+    searched = ", ".join(str(root) for root in roots)
     raise ArtifactMissing(
         f"{name} is not on this host. Searched: {searched}. The published "
         "artifacts are not committed; place the file in the depot under "
@@ -100,7 +133,7 @@ def resolve(name: str) -> Path:
     )
 
 
-def verify_against_registry(path: Path) -> str:
+def verify_against_registry(path: Path, roots=None) -> str:
     """Check a depot file against the digest the catalogue measured from it.
 
     WHY the check is by digest and not by name: the catalogue's entries are
@@ -109,7 +142,8 @@ def verify_against_registry(path: Path) -> str:
     simply not described, and the caller measures it against its own pinned
     values instead.
     """
-    if path.parent == MODEL_ROOTS[-1]:
+    roots = tuple(roots) if roots else MODEL_ROOTS
+    if path.parent == roots[-1]:
         known = _DIGESTS.get(path)
         if known is None:
             known = sha256_of(path)
@@ -126,8 +160,8 @@ def verify_against_registry(path: Path) -> str:
     return ""
 
 
-def measured_artifact(name: str) -> Path:
+def measured_artifact(name: str, roots=None) -> Path:
     """The artifact's path, with its identity checked against the catalogue."""
-    path = resolve(name)
-    verify_against_registry(path)
+    path = resolve(name, roots=roots)
+    verify_against_registry(path, roots=roots)
     return path

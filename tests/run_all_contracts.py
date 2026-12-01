@@ -8,9 +8,18 @@ import subprocess
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
+from pathlib import Path
 
 sys.path.insert(0, str(os.path.dirname(os.path.abspath(__file__))))
-import model_artifacts  # noqa: E402 - the resolver sits beside this runner
+try:
+    import model_artifacts  # noqa: E402 - the resolver sits beside this runner
+except ModuleNotFoundError:
+    # WHY this is not fatal: the runner is also run from a copy, by the
+    # truthfulness cases that mutate it to prove the fabrication detector can
+    # fail, and a runner that cannot start cannot be read for the behaviour it
+    # was copied to prove. Without the resolver every artifact is reported
+    # unavailable, which is the truth about a runner that cannot see them.
+    model_artifacts = None
 
 
 # Explicit, auditable skip list for genuinely runtime-dependent tests
@@ -388,6 +397,18 @@ def has_verifiable_assertions(path: str) -> bool:
         return False
 
 
+def artifact_roots():
+    """The roots the artifacts are searched under, for the tree under test.
+
+    WHY the tree and not this repository: the runner measures the tree it is
+    started in, so a run started against another tree reports that tree's
+    artifacts and not this repository's.
+    """
+    if model_artifacts is None:
+        return ()
+    return model_artifacts.roots_for(model_artifacts.tree_root(Path.cwd()))
+
+
 def report_model_fixtures():
     """Reports the model artifacts the contracts read; never creates them.
 
@@ -400,11 +421,17 @@ def report_model_fixtures():
     are a prerequisite, not a fixture. When they are absent, model-dependent
     gates must report the absence, never a synthesized pass.
     """
+    roots = artifact_roots()
     for name in ("embeddinggemma-300M-Q8_0.gguf",
                  "embeddinggemma-2-UD-Q4_K_XL.gguf",
                  "gemma-4-E2B-it-qat-UD-Q2_K_XL.gguf"):
+        if model_artifacts is None:
+            print(f"Model artifacts: UNAVAILABLE - {name} could not be looked up: "
+                  "this runner cannot import the artifact resolver, so it claims "
+                  "no artifact at all.")
+            continue
         try:
-            path = model_artifacts.resolve(name)
+            path = model_artifacts.resolve(name, roots=roots)
         except model_artifacts.ArtifactMissing:
             print(f"Model artifacts: UNAVAILABLE - {name} is not on this host. "
                   "The harness does not synthesize a substitute; model-dependent "
@@ -444,9 +471,13 @@ def artifact_dependent_suites():
 def missing_artifacts(names):
     """The named artifacts this host does not hold."""
     missing = []
+    roots = artifact_roots()
     for name in names:
+        if model_artifacts is None:
+            missing.append(name)
+            continue
         try:
-            model_artifacts.resolve(name)
+            model_artifacts.resolve(name, roots=roots)
         except model_artifacts.ArtifactMissing:
             missing.append(name)
     return missing
