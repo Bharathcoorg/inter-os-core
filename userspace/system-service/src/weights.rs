@@ -463,6 +463,16 @@ pub struct TensorTable {
     pub data_start: u64,
     /// The placement the file asked for, or the format's default.
     pub alignment: u64,
+    /// The identity the file stated while the walk crossed its metadata: the
+    /// name it calls itself, the type its tensors were written with, and the
+    /// quantisation version it names.
+    ///
+    /// WHY the table carries it: the walk is already crossing every megabyte of
+    /// a published file's metadata to reach the descriptor table, so the keys
+    /// the file states on the way -- and a real Gemma 4 file states its type
+    /// after its 262,144-token vocabulary -- are read there rather than in a
+    /// second crossing of the same bytes.
+    pub identity: crate::gguf::GgufFileIdentity,
     /// How many times the metadata window touched its source during the walk.
     pub window_pulls: usize,
 }
@@ -487,7 +497,8 @@ impl TensorTable {
     /// slower version of the same path; the guest never gets to the table.
     pub fn walk(stream: &mut crate::gguf::GgufStream<'_>) -> Result<Self, LoadError> {
         let header = crate::gguf::GgufHeader::parse_stream(stream)?;
-        let alignment = crate::gguf::read_alignment_stream(stream, header.kv_count)?;
+        let (alignment, identity) =
+            crate::gguf::read_alignment_stream(stream, header.kv_count)?;
         if !alignment.is_power_of_two() || alignment > crate::gguf::MAX_TENSOR_ALIGNMENT {
             return Err(LoadError::BadAlignment(alignment));
         }
@@ -541,6 +552,7 @@ impl TensorTable {
             entries,
             data_start,
             alignment,
+            identity,
             window_pulls: stream.pulls(),
         })
     }
@@ -592,6 +604,11 @@ impl TensorTable {
             entries,
             data_start: cache.data_start,
             alignment: cache.alignment,
+            // WHY the identity is empty here: the resident cache holds the
+            // descriptors and their placement, not the file's name and type.
+            // The description the platform keeps of the file carries those, and
+            // it is the description the run is configured from.
+            identity: crate::gguf::GgufFileIdentity::empty(),
             window_pulls: 0,
         }
     }
@@ -2867,6 +2884,7 @@ pub mod tests {
                 entries: Vec::new(),
                 data_start: 0,
                 alignment: 32,
+                identity: crate::gguf::GgufFileIdentity::empty(),
                 window_pulls: 0,
             },
             BoundedImage::new(&image),
@@ -2958,6 +2976,7 @@ pub mod tests {
                 entries: Vec::new(),
                 data_start: 0,
                 alignment: 32,
+                identity: crate::gguf::GgufFileIdentity::empty(),
                 window_pulls: 0,
             },
             BoundedImage::new(&image),
@@ -3765,6 +3784,7 @@ pub mod tests {
             entries,
             data_start: 0,
             alignment: 32,
+            identity: crate::gguf::GgufFileIdentity::empty(),
             window_pulls: 0,
         };
 
@@ -3924,6 +3944,7 @@ pub mod tests {
             entries,
             data_start: 0,
             alignment: 32,
+            identity: crate::gguf::GgufFileIdentity::empty(),
             window_pulls: 0,
         };
 

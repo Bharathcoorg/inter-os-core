@@ -1297,6 +1297,37 @@ impl GgufModelInfo {
         }
     }
 
+    /// Takes the identity a second pass found, for the fields this reading left
+    /// empty.
+    ///
+    /// WHY only the empty fields: the configuration walk may have read the name
+    /// before the vocabulary, and when both readings hold the file's own words
+    /// they are the same words -- so the one already in hand is the one kept.
+    pub fn merge_identity(&mut self, identity: &GgufFileIdentity) {
+        if self.name_reading == StringReading::Absent
+            && identity.name_reading != StringReading::Absent
+        {
+            self.name = identity.name;
+            self.name_reading = identity.name_reading;
+        }
+        if self.file_type.is_none() {
+            self.file_type = identity.file_type;
+        }
+        if self.quantization_version.is_none() {
+            self.quantization_version = identity.quantization_version;
+        }
+    }
+
+    /// The identity this description holds, for a reading that has none of its own.
+    pub fn identity(&self) -> GgufFileIdentity {
+        GgufFileIdentity {
+            name: self.name,
+            name_reading: self.name_reading,
+            file_type: self.file_type,
+            quantization_version: self.quantization_version,
+        }
+    }
+
     /// `general.name`, when the file declared one the reader could hold.
     pub fn name(&self) -> Option<&str> {
         match self.name_reading.bytes() {
@@ -1723,6 +1754,109 @@ pub fn read_model_info(path: &str) -> Result<GgufModelInfo, GgufError> {
     let res = read_model_info_stream(&mut stream);
     let _ = std::fs_close(fd);
     res
+}
+
+/// The identity a model file states about itself after its own vocabulary: the
+/// name it calls itself, the file type its tensors were written with, and the
+/// quantisation version it names.
+///
+/// WHY this is carried apart from the geometry the configuration walk reads: a
+/// GGUF writer is free to order the metadata block as it likes, and real files
+/// put `general.name`, `general.file_type` and `general.quantization_version`
+/// after the vocabulary -- which is exactly where the configuration walk stops,
+/// because the vocabulary is the one value in the block that costs the file's
+/// bytes to pass. A file that names its own quantisation after its vocabulary
+/// is a file the platform can run, not one it has to refuse for not saying what
+/// it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GgufFileIdentity {
+    /// The bytes the file gave for `general.name`, held in the reader's window.
+    pub name: [u8; MAX_MODEL_NAME_LEN],
+    /// What the walk made of that name: held whole, absent, or refused for width.
+    pub name_reading: StringReading,
+    /// `general.file_type` -- the type the file's tensors were written with.
+    pub file_type: Option<u32>,
+    /// `general.quantization_version` -- the version of the quantisation the
+    /// file names, when the file names one.
+    pub quantization_version: Option<u32>,
+}
+
+impl GgufFileIdentity {
+    pub const fn empty() -> Self {
+        Self {
+            name: [0u8; MAX_MODEL_NAME_LEN],
+            name_reading: StringReading::Absent,
+            file_type: None,
+            quantization_version: None,
+        }
+    }
+
+    /// Whether the walk has read every identity key it was asked for.
+    fn is_complete(&self) -> bool {
+        self.name_reading != StringReading::Absent
+            && self.file_type.is_some()
+            && self.quantization_version.is_some()
+    }
+
+    /// `general.name`, when the file declared one the reader could hold.
+    pub fn name(&self) -> Option<&str> {
+        match self.name_reading.bytes() {
+            Some(len) => core::str::from_utf8(&self.name[..len]).ok(),
+            None => None,
+        }
+    }
+}
+
+/// Walks a model file's metadata block for the identity keys a file may state
+/// after its vocabulary.
+///
+/// WHY the walk goes on where the configuration walk stops: the identity keys
+/// are the ones a writer most often puts last, and the platform needs them
+/// before it can say what a file is. Every value this walk does not want is
+/// stepped over by its own size -- the vocabulary's length prefixes and nothing
+/// else -- so the pass costs the length of the block and no more.
+pub fn read_model_identity_stream(
+    stream: &mut GgufStream,
+) -> Result<GgufFileIdentity, GgufError> {
+    let header = GgufHeader::parse_stream(stream)?;
+    let mut identity = GgufFileIdentity::empty();
+
+    for _ in 0..header.kv_count {
+        let key_len = stream.read_u64()? as usize;
+        if key_len == 0 || key_len > MAX_METADATA_KEY_LEN {
+            stream.skip(key_len)?;
+            let val_type = stream.read_u32()?;
+            skip_metadata_value_stream(stream, val_type)?;
+            continue;
+        }
+
+        let mut key_buf = [0u8; MAX_METADATA_KEY_LEN];
+        stream.read_exact(&mut key_buf[..key_len])?;
+        let key = &key_buf[..key_len];
+        let val_type = stream.read_u32()?;
+
+        read_identity_value(key, val_type, stream, &mut identity)?;
+
+        if identity.is_complete() {
+            break;
+        }
+    }
+
+    Ok(identity)
+}
+/// Folds the identity the file behind `fd` states after its vocabulary into the
+/// description the platform holds of that file.
+///
+/// WHY it is not the way the platform reads a file's identity: crossing the
+/// metadata a second time costs the whole block again, and on a published
+/// model's 262,144-token vocabulary that is the difference between a walk and a
+/// wait. The walk that reaches the tensor table carries the identity instead.
+#[cfg(test)]
+pub fn read_file_identity(fd: u32, info: &mut GgufModelInfo) {
+    let mut stream = GgufStream::buffered_from_file(fd);
+    if let Ok(identity) = read_model_identity_stream(&mut stream) {
+        info.merge_identity(&identity);
+    }
 }
 
 /// The keys the tokenizer walk names, matched whole.
@@ -2263,20 +2397,54 @@ pub fn align_up(position: u64, alignment: u64) -> Result<u64, GgufError> {
         .ok_or(GgufError::ArithmeticOverflow)
 }
 
-/// Walks the metadata block for the one key that says where the data starts.
+/// Reads one metadata value when its key is one the identity carries, and steps
+/// over it when it is not.
+///
+/// WHY one reader for both: the walk that crosses a file's metadata to find
+/// where its data starts already passes every key the file states, so the
+/// identity it states on the way is read there rather than in a second crossing
+/// of the same megabytes.
+fn read_identity_value(
+    key: &[u8],
+    val_type: u32,
+    stream: &mut GgufStream,
+    identity: &mut GgufFileIdentity,
+) -> Result<(), GgufError> {
+    match key {
+        b"general.name" => {
+            identity.name_reading = read_bounded_string(stream, val_type, &mut identity.name)?;
+        }
+        b"general.file_type" => {
+            identity.file_type = Some(read_count(stream, val_type)?);
+        }
+        b"general.quantization_version" => {
+            identity.quantization_version = Some(read_count(stream, val_type)?);
+        }
+        _ => skip_metadata_value_stream(stream, val_type)?,
+    }
+    Ok(())
+}
+
+/// Walks the metadata block for the one key that says where the data starts,
+/// and for the identity the file states after its vocabulary.
 ///
 /// WHY it reads rather than skips the whole block: `general.alignment` changes
 /// where every tensor in the file is, and a walk that passed the key by without
 /// consulting it would place all of them at the default -- silently, and wrong for
 /// any file that declared otherwise.
 ///
-/// WHY it is public: the weight loader walks the descriptor table in one pass and
-/// has to resolve the same `data_start` `locate_tensor_stream` resolves for a single
-/// name, and a second rounding rule in the loader is how two readers start
-/// disagreeing about where a tensor's bytes are.
-pub fn read_alignment_stream(stream: &mut GgufStream, kv_count: u64) -> Result<u64, GgufError> {
+/// WHY the identity rides along: the walk is already crossing every megabyte of
+/// the file's metadata to reach the tensor table, and the file's own name, type
+/// and quantisation version are keys it passes on the way. Reading them here
+/// costs three values; a second crossing to find them again would cost the
+/// whole block a second time.
+pub fn read_alignment_stream(
+    stream: &mut GgufStream,
+    kv_count: u64,
+) -> Result<(u64, GgufFileIdentity), GgufError> {
     let mut alignment = DEFAULT_ALIGNMENT;
     let mut declared = false;
+    let mut identity = GgufFileIdentity::empty();
 
     for _ in 0..kv_count {
         let key_len = stream.read_u64()? as usize;
@@ -2296,11 +2464,16 @@ pub fn read_alignment_stream(stream: &mut GgufStream, kv_count: u64) -> Result<u
             alignment = u64::from(read_count(stream, val_type)?);
             declared = true;
         } else {
-            skip_metadata_value_stream(stream, val_type)?;
+            let key = if key_len == 0 || key_len > MAX_METADATA_KEY_LEN {
+                &[][..]
+            } else {
+                &key_buf[..key_len]
+            };
+            read_identity_value(key, val_type, stream, &mut identity)?;
         }
     }
 
-    Ok(alignment)
+    Ok((alignment, identity))
 }
 
 /// Resolves a tensor's name to the file position its bytes are at.
@@ -2316,7 +2489,7 @@ pub fn locate_tensor_stream(
     target_name: &[u8],
 ) -> Result<Option<TensorLocation>, GgufError> {
     let header = GgufHeader::parse_stream(stream)?;
-    let alignment = read_alignment_stream(stream, header.kv_count)?;
+    let (alignment, _) = read_alignment_stream(stream, header.kv_count)?;
     if !alignment.is_power_of_two() || alignment > MAX_TENSOR_ALIGNMENT {
         return Err(GgufError::InvalidAlignment(alignment));
     }
@@ -3694,6 +3867,66 @@ pub(crate) mod tests {
         assert_eq!(partial.kv_pair_count, Some(4));
     }
 
+    /// A file that names its own type after its vocabulary is still named.
+    ///
+    /// WHY this matters: the published Gemma 4 E2B file writes
+    /// `general.file_type`, `general.name` and `general.quantization_version`
+    /// after its 262,144-token vocabulary, and the configuration walk stops at
+    /// the vocabulary -- so without a walk of its own the platform cannot say
+    /// what the file is, and the backend cannot price it.
+    #[test]
+    fn test_the_identity_walk_reaches_the_keys_a_file_states_after_its_vocabulary() {
+        let mut buf = [0u8; 1024];
+        let mut off = begin_file(&mut buf, 10);
+        put_string(&mut buf, &mut off, b"general.architecture", b"gemma4");
+        put_count(&mut buf, &mut off, b"gemma4.embedding_length", 64);
+        put_count(&mut buf, &mut off, b"gemma4.feed_forward_length", 128);
+        put_count(&mut buf, &mut off, b"gemma4.block_count", 2);
+        put_count(&mut buf, &mut off, b"gemma4.attention.head_count", 2);
+        put_count(&mut buf, &mut off, b"gemma4.attention.key_length", 32);
+        put_vocab(&mut buf, &mut off, b"tokenizer.ggml.tokens", 2, &[b"a", b"b"]);
+        put_count(&mut buf, &mut off, b"general.file_type", 2);
+        put_string(
+            &mut buf,
+            &mut off,
+            b"general.name",
+            b"Named After The Vocabulary",
+        );
+        put_count(&mut buf, &mut off, b"general.quantization_version", 2);
+
+        // The configuration walk is complete at the vocabulary and stops there,
+        // so it never sees the identity the file states after it.
+        let config = read_model_info_stream(&mut GgufStream::from_slice(&buf[..off]))
+            .expect("the file declares every dimension the engine is built from");
+        assert_eq!(config.file_type, None);
+        assert_eq!(config.name(), None);
+
+        let identity = read_model_identity_stream(&mut GgufStream::from_slice(&buf[..off]))
+            .expect("the identity walk reads the whole block");
+        assert_eq!(identity.file_type, Some(2));
+        assert_eq!(identity.quantization_version, Some(2));
+        assert_eq!(identity.name(), Some("Named After The Vocabulary"));
+    }
+
+    /// The merge takes what the configuration walk left out, and leaves what it
+    /// already held alone.
+    #[test]
+    fn test_the_merge_takes_the_identity_the_configuration_walk_left_out() {
+        let mut info = GgufModelInfo::empty();
+        info.file_type = Some(2);
+        let mut identity = GgufFileIdentity::empty();
+        identity.file_type = Some(19);
+        identity.quantization_version = Some(2);
+        identity.name_reading = StringReading::Read(5);
+        identity.name[..5].copy_from_slice(b"gemma");
+
+        info.merge_identity(&identity);
+        // The file's own number already in hand is the one kept.
+        assert_eq!(info.file_type, Some(2));
+        assert_eq!(info.quantization_version, Some(2));
+        assert_eq!(info.name(), Some("gemma"));
+    }
+
     #[test]
     fn test_read_model_info_rejects_a_vocabulary_that_is_not_strings() {
         let mut buf = [0u8; 256];
@@ -4854,7 +5087,6 @@ pub(crate) mod tests {
         // published EmbeddingGemma 300M file names the "llama" tokenizer -- so
         // one assertion for the whole family would refuse a file the reader
         // read correctly.
-
         match info.architecture() {
             Some("gemma-embedding2") => {
                 host_std::println!(
@@ -5012,5 +5244,69 @@ pub(crate) mod tests {
                  target artifact (gemma-embedding / gemma-embedding2 / gemma4)"
             ),
         }
+    }
+
+    /// The identity a real artifact states after its own vocabulary, read from
+    /// the file's own bytes.
+    ///
+    /// WHY it matters: the published Gemma 4 E2B file writes `general.file_type`,
+    /// `general.name` and `general.quantization_version` after its 262,144-token
+    /// vocabulary, and the configuration walk stops at the vocabulary -- so
+    /// without a walk of its own the platform never learns what the file is, and
+    /// the backend refuses it for a quantisation it was never told.
+    #[test]
+    fn test_the_real_artifact_names_its_own_type_after_its_vocabulary() {
+        use host_std::io::Read;
+
+        let path = match host_std::env::var("INTEROS_REAL_GGUF_PATH")
+            .ok()
+            .or_else(|| {
+                let candidate = "../../target/verify/models/embeddinggemma-2-UD-Q4_K_XL.gguf";
+                if host_std::path::Path::new(candidate).exists() {
+                    Some(host_std::string::String::from(candidate))
+                } else {
+                    None
+                }
+            }) {
+            Some(p) => p,
+            None => {
+                host_std::println!(
+                    "SKIP: test_the_real_artifact_names_its_own_type_after_its_vocabulary \
+                     (no real GGUF artifact present on host)"
+                );
+                return;
+            }
+        };
+
+        // The metadata block of a real file is megabytes long -- the vocabulary
+        // and the merges alone -- so the walk is given the head of the file and
+        // steps over those arrays by their own length prefixes.
+        const HEAD: usize = 32 * 1024 * 1024;
+        let mut bytes = host_std::vec![0u8; HEAD];
+        let mut file = host_std::fs::File::open(&path)
+            .unwrap_or_else(|error| panic!("the real file at {path} could not be opened: {error}"));
+        let mut filled = 0usize;
+        while filled < HEAD {
+            match file.read(&mut bytes[filled..]) {
+                Ok(0) => break,
+                Ok(got) => filled += got,
+                Err(error) => panic!("the real file at {path} could not be read: {error}"),
+            }
+        }
+        let head = &bytes[..filled];
+
+        let mut stream = GgufStream::from_slice(head);
+        let identity = read_model_identity_stream(&mut stream)
+            .unwrap_or_else(|error| panic!("the real file at {path} did not parse: {error:?}"));
+        assert!(
+            identity.file_type.is_some(),
+            "the real file states the type its tensors were written with"
+        );
+        assert!(identity.name().is_some(), "the real file names itself");
+        host_std::println!(
+            "REAL FILE {path}: identity read after the vocabulary -- file_type {:?}, name {:?}",
+            identity.file_type,
+            identity.name()
+        );
     }
 }

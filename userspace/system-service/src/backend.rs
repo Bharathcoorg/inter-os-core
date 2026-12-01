@@ -1371,13 +1371,18 @@ impl InferenceBackend for NativeGgufBackend {
                     }
                 };
                 let mut stream = crate::gguf::GgufStream::buffered_from_file(fd);
-                let info = match crate::gguf::read_model_info_stream(&mut stream) {
+                let mut info = match crate::gguf::read_model_info_stream(&mut stream) {
                     Ok(i) => i,
                     Err(_) => {
                         let _ = std::fs_close(fd);
                         return Err(BackendError::InvalidModel);
                     }
                 };
+                // WHY the identity is folded in here: the walk that reached the
+                // tensor table already passed the keys the file states after its
+                // vocabulary, and the resident description of the file is what
+                // the platform knows about it.
+                info.merge_identity(&table.identity);
                 crate::set_resident_model_cache(source_path, &table, &info);
                 (table, info)
             }

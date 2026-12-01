@@ -354,16 +354,25 @@ fn load(sender_task_id: u64, verb: u32, payload: &[u8]) {
         let mut stream = gguf::GgufStream::buffered_from_file(fd);
         gguf::read_model_info_stream(&mut stream)
     };
-    let _ = std::fs_close(fd);
-    let info = match info {
+    // WHY the identity is read before the descriptor is closed: the
+    // configuration walk stops at the vocabulary, and the resident description
+    // of a file is what the platform knows about it -- a file that names its own
+    // type after its vocabulary has not been named yet.
+    let mut info = match info {
         Ok(info) => info,
         Err(_) => {
+            let _ = std::fs_close(fd);
             let mut notice = crate::Notice::new(&mut text);
             notice.word(b"The model's file states no geometry this platform can read.");
             reply(sender_task_id, verb, std::ai::STATUS_UNAVAILABLE, notice.finish());
             return;
         }
     };
+    // WHY the identity is folded in here: the walk that reached the tensor
+    // table already passed the keys the file states after its vocabulary, and
+    // the resident description of a file is what the platform knows about it.
+    info.merge_identity(&table.identity);
+    let _ = std::fs_close(fd);
     let tensors = table.count();
     let held = table.held_bytes();
     crate::set_resident_model_cache(path, &table, &info);

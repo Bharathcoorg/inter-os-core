@@ -4822,13 +4822,18 @@ pub(crate) fn run_installed_embedding(
             let mut stream = GgufStream::buffered_from_file(fd);
             gguf::read_model_info_stream(&mut stream)
         };
-        let info = match read {
+        let mut info = match read {
             Ok(info) => info,
             Err(error) => {
                 let _ = std::fs_close(fd);
                 return Err(FileEmbedError::Load(weights::LoadError::Reader(error)));
             }
         };
+        // WHY the identity is folded in here: the walk that reached the tensor
+        // table already passed the keys the file states after its vocabulary,
+        // and the resident description of a file is what the platform knows
+        // about it.
+        info.merge_identity(&table.identity);
         set_resident_model_cache(path, &table, &info);
         (table, info)
     };
@@ -5177,7 +5182,7 @@ fn run_installed_generation(
             let mut stream = GgufStream::buffered_from_file(fd);
             gguf::read_model_info_stream(&mut stream)
         };
-        let info = match read {
+        let mut info = match read {
             Ok(info) => info,
             Err(err) => {
                 let _ = std::fs_close(fd);
@@ -5189,6 +5194,12 @@ fn run_installed_generation(
                 return false;
             }
         };
+        // WHY the identity is folded in here: the walk that reached the tensor
+        // table already passed the keys the file states after its vocabulary,
+        // and a file that names its own type after its vocabulary is a file
+        // whose quantisation the backend has to know before it can say whether
+        // it can run it.
+        info.merge_identity(&table.identity);
         set_resident_model_cache(path, &table, &info);
         (table, info)
     };
@@ -6231,6 +6242,17 @@ pub fn handle_ipc_inference_query(
                             let prompt_text = extract_prompt_text(payload);
                             match gguf::read_model_info(path) {
                                 Ok(info) => {
+                                    // WHY the identity is folded in here: the
+                                    // configuration walk stops at the vocabulary,
+                                    // and a file that names its own type after its
+                                    // vocabulary is a file the notice has to be
+                                    // able to name. The resident description
+                                    // carries it, because the walk that reached
+                                    // the tensor table read it on the way.
+                                    let mut info = info;
+                                    if let Some((_, cached)) = get_resident_model_cache(path) {
+                                        info.merge_identity(&cached.identity());
+                                    }
                                     let gap = match inference::ModelConfig::from_gguf(&info) {
                                         Ok(_) => ModelGap::Configured,
                                         Err(inference::InferenceError::ModelDeclaration(
@@ -6333,6 +6355,17 @@ pub fn handle_ipc_inference_query(
                             let prompt_text = extract_prompt_text(payload);
                             match gguf::read_model_info(path) {
                                 Ok(info) => {
+                                    // WHY the identity is folded in here: the
+                                    // configuration walk stops at the vocabulary,
+                                    // and a file that names its own type after its
+                                    // vocabulary is a file the notice has to be
+                                    // able to name. The resident description
+                                    // carries it, because the walk that reached
+                                    // the tensor table read it on the way.
+                                    let mut info = info;
+                                    if let Some((_, cached)) = get_resident_model_cache(path) {
+                                        info.merge_identity(&cached.identity());
+                                    }
                                     let tokenizer = gguf::read_tokenizer_info(path).ok();
                                     let mut scratch = [0u8; NOTICE_WINDOW_BYTES];
                                     let notice = model_gap_notice(
