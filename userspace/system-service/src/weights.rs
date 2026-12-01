@@ -686,6 +686,22 @@ pub const TENSOR_DENSE_3: &str = "dense_3.weight";
 pub const TENSOR_DENSE_2_BIAS: &str = "dense_2.bias";
 pub const TENSOR_DENSE_3_BIAS: &str = "dense_3.bias";
 
+/// Where the projection back to the vocabulary comes from.
+///
+/// WHY the two are named: a file that ships no `output.weight` either ties the
+/// head to its token embedding table -- as the published Gemma checkpoints do
+/// -- or has no vocabulary projection at all, as the embedding models do. The
+/// reference runner reads the token embedding as the head in the first case and
+/// has nothing to project in the second, so the loader has to say which of the
+/// two it is reading rather than reach for whichever tensor is present.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputHeadSource {
+    /// `output.weight`, the file's own projection.
+    Own,
+    /// `token_embd.weight`, the shared table the architecture ties to the head.
+    Tied,
+}
+
 /// The widest head-hidden layer this loader will map.
 ///
 /// WHY a bound at all when the scratch budget is the engine's only size limit:
@@ -1234,6 +1250,24 @@ impl<S: PositionRead> WeightReader<S> {
         self.table.find(TENSOR_OUTPUT_HEAD.as_bytes()).is_some()
     }
 
+    /// Where the projection back to the vocabulary comes from.
+    ///
+    /// WHY this is a question and not a fallback: a file that ships no
+    /// `output.weight` either ties the head to its token embedding table -- as
+    /// the published Gemma checkpoints do -- or has no vocabulary projection at
+    /// all, as the embedding models do. The reference runner reads the token
+    /// embedding as the head in the first case and has nothing to project in
+    /// the second, and the two are not interchangeable.
+    pub fn output_head_source(&self, config: &ModelConfig) -> Option<OutputHeadSource> {
+        if self.table.find(TENSOR_OUTPUT_HEAD.as_bytes()).is_some() {
+            return Some(OutputHeadSource::Own);
+        }
+        if config.tied_output_head && self.table.find(TENSOR_TOKEN_EMBD.as_bytes()).is_some() {
+            return Some(OutputHeadSource::Tied);
+        }
+        None
+    }
+
     /// Reads `output.weight`, the projection from the residual stream back to logits.
     pub fn load_output_head(&mut self) -> Result<(Vec<u8>, u32), LoadError> {
         let handle = self
@@ -1286,6 +1320,71 @@ impl<S: PositionRead> WeightReader<S> {
         self.bytes_read += row_bytes as u64;
         self.tensors_read += 1;
         Ok((entry.dtype, row_bytes as u64))
+    }
+
+    /// Reads a run of vocabulary rows from the head, and says which tensor they
+    /// came from.
+    ///
+    /// WHY a run and not one row at a time: a published vocabulary is 262,144
+    /// rows, and one positioned read per row is 262,144 reads for a single
+    /// token -- the read path, not the arithmetic, would decide how long a
+    /// token takes. A run is still bounded: the buffer holds a whole number of
+    /// rows and never more than the platform's per-request read bound, which
+    /// `read_at` splits internally.
+    ///
+    /// WHY the tied source reads the same rows: the token embedding table is
+    /// stored as `[hidden, vocab]`, so vocabulary row `r` is the same
+    /// contiguous block of `hidden` weights in either tensor.
+    pub fn load_head_rows(
+        &mut self,
+        source: OutputHeadSource,
+        first_row: u32,
+        rows: u32,
+        hidden_dim: usize,
+        buffer: &mut Vec<u8>,
+    ) -> Result<(u32, usize), LoadError> {
+        let (name, entry) = match source {
+            OutputHeadSource::Own => {
+                let entry = self
+                    .table
+                    .locate(TENSOR_OUTPUT_HEAD.as_bytes())
+                    .ok_or(LoadError::TensorAbsent(TENSOR_OUTPUT_HEAD, None))?;
+                (TENSOR_OUTPUT_HEAD, entry)
+            }
+            OutputHeadSource::Tied => {
+                let entry = self
+                    .table
+                    .locate(TENSOR_TOKEN_EMBD.as_bytes())
+                    .ok_or(LoadError::TensorAbsent(TENSOR_TOKEN_EMBD, None))?;
+                (TENSOR_TOKEN_EMBD, entry)
+            }
+        };
+        let row_bytes =
+            quantised_row_bytes(entry.dtype, hidden_dim).ok_or(LoadError::UnsupportedDtype(name, entry.dtype))?;
+        if entry.cols as usize != hidden_dim {
+            return Err(LoadError::BadShape(name, entry.cols, hidden_dim as u64));
+        }
+        let last_row = first_row as u64 + rows as u64;
+        if last_row > entry.rows {
+            return Err(LoadError::BadShape(name, last_row, entry.rows));
+        }
+        let wanted = rows as u64 * row_bytes as u64;
+        if wanted > crate::inference::LARGEST_SINGLE_BUFFER_BYTES as u64 {
+            return Err(LoadError::BadShape(name, wanted, crate::inference::LARGEST_SINGLE_BUFFER_BYTES as u64));
+        }
+        let start = entry
+            .position
+            .checked_add(first_row as u64 * row_bytes as u64)
+            .ok_or(LoadError::Arithmetic)?;
+        buffer.clear();
+        buffer
+            .try_reserve_exact(wanted as usize)
+            .map_err(|_| LoadError::Arithmetic)?;
+        buffer.resize(wanted as usize, 0u8);
+        self.source.read_at(start, buffer)?;
+        self.bytes_read += wanted;
+        self.tensors_read += 1;
+        Ok((entry.dtype, row_bytes))
     }
 
     /// Reads the full `token_embd.weight` table into an owned buffer.
@@ -1769,9 +1868,9 @@ pub fn run_generative_model<S: PositionRead>(
     is_cancelled: &impl Fn() -> bool,
     mut on_token: impl FnMut(u32) -> bool,
 ) -> Result<usize, LoadError> {
-    if !reader.has_output_head() {
-        return Err(InferenceError::ModelDeclaration("output.weight", None, 0).into());
-    }
+    let head_source = reader
+        .output_head_source(config)
+        .ok_or(InferenceError::ModelDeclaration("output.weight", None, 0))?;
     if prompt_tokens.is_empty() {
         return Ok(0);
     }
@@ -1786,14 +1885,29 @@ pub fn run_generative_model<S: PositionRead>(
     // thing the transformer finished.
     #[cfg(not(test))]
     let _ = interos_std::log("[aid] transformer: the final norm is loaded.");
-    let head = reader
-        .table()
-        .locate(TENSOR_OUTPUT_HEAD.as_bytes())
-        .ok_or(LoadError::TensorAbsent(TENSOR_OUTPUT_HEAD, None))?;
     // The head's row layout is checked once, before the loop, so a dtype the engine
     // cannot read is refused by number before a single logit row is asked for.
-    quantised_row_bytes(head.dtype, h_dim)
-        .ok_or(LoadError::UnsupportedDtype(TENSOR_OUTPUT_HEAD, head.dtype))?;
+    let (head_dtype, head_row_bytes) = {
+        let name = match head_source {
+            OutputHeadSource::Own => TENSOR_OUTPUT_HEAD,
+            OutputHeadSource::Tied => TENSOR_TOKEN_EMBD,
+        };
+        let entry = reader
+            .table()
+            .locate(name.as_bytes())
+            .ok_or(LoadError::TensorAbsent(name, None))?;
+        let row_bytes = quantised_row_bytes(entry.dtype, h_dim)
+            .ok_or(LoadError::UnsupportedDtype(name, entry.dtype))?;
+        (entry.dtype, row_bytes)
+    };
+    // The rows one read carries: as many as fit the platform's per-request
+    // read bound, so a 262,144-row vocabulary is a few thousand reads rather
+    // than a quarter of a million.
+    let head_rows_per_read = {
+        let bound = MAX_POSITIONED_READ_BYTES;
+        let per_row = head_row_bytes.max(1);
+        (bound / per_row).clamp(1, 1024) as u32
+    };
     let mut scratch = Scratch::new(config)?;
     let mut kv_cache = KvCache::new(config)?;
     #[cfg(not(test))]
@@ -1811,7 +1925,8 @@ pub fn run_generative_model<S: PositionRead>(
         }
         streamed_step(
             reader, config, prompt_tokens[pos], pos, &mut scratch, &mut kv_cache,
-            &final_norm, &mut row, scale,
+            &final_norm, &mut row, scale, head_source, head_dtype, head_row_bytes,
+            head_rows_per_read,
         )?;
     }
     #[cfg(not(test))]
@@ -1835,7 +1950,8 @@ pub fn run_generative_model<S: PositionRead>(
         }
         streamed_step(
             reader, config, next_token, cur_pos, &mut scratch, &mut kv_cache,
-            &final_norm, &mut row, scale,
+            &final_norm, &mut row, scale, head_source, head_dtype, head_row_bytes,
+            head_rows_per_read,
         )?;
         cur_pos += 1;
         next_token = inference::sample_token(&scratch.logits[..config.vocab_size], temperature);
@@ -1859,6 +1975,10 @@ fn streamed_step<S: PositionRead>(
     final_norm: &[f32],
     row: &mut Vec<u8>,
     scale: f32,
+    head_source: OutputHeadSource,
+    head_dtype: u32,
+    head_row_bytes: usize,
+    head_rows_per_read: u32,
 ) -> Result<(), LoadError> {
     let h_dim = config.hidden_dim;
     if pos >= kv_cache.seq_len {
@@ -1888,19 +2008,30 @@ fn streamed_step<S: PositionRead>(
     inference::rms_norm(&mut scratch.x[..h_dim], final_norm, config.rms_norm_eps);
     scratch.hidden[..h_dim].copy_from_slice(&scratch.x[..h_dim]);
 
-    // Logits one vocabulary row at a time: the head is never held whole. Each row is
-    // read at its own position and projected against the normalised stream, so the
-    // peak is one row of `output.weight` rather than the full `[hidden, vocab]`.
-    for r in 0..config.vocab_size {
-        let (head_dtype, head_rb) = reader.load_output_head_row(r as u32, h_dim, row)?;
-        inference::gemv(
-            &row[..head_rb as usize],
-            head_dtype,
-            &scratch.x[..h_dim],
-            &mut scratch.logits[r..r + 1],
-            1,
-            h_dim,
-        )?;
+    // Logits a run of vocabulary rows at a time: the head is never held whole.
+    // Each row is projected against the normalised stream, so the peak is one
+    // run of rows of the head rather than the full `[hidden, vocab]`.
+    let mut first_row = 0u32;
+    while first_row < config.vocab_size as u32 {
+        let rows = head_rows_per_read.min(config.vocab_size as u32 - first_row);
+        let (dtype, row_bytes) =
+            reader.load_head_rows(head_source, first_row, rows, h_dim, row)?;
+        if dtype != head_dtype || row_bytes != head_row_bytes {
+            return Err(InferenceError::CorruptedWeights.into());
+        }
+        let row_bytes = row_bytes;
+        for r in 0..rows as usize {
+            let at = r * row_bytes;
+            inference::gemv(
+                &row[at..at + row_bytes],
+                dtype,
+                &scratch.x[..h_dim],
+                &mut scratch.logits[first_row as usize + r..first_row as usize + r + 1],
+                1,
+                h_dim,
+            )?;
+        }
+        first_row += rows;
     }
     kv_cache.len = pos + 1;
     Ok(())

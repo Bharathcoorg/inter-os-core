@@ -1180,6 +1180,25 @@ pub fn rope_pairing_for_architecture(architecture: Option<&str>) -> RopePairing 
     }
 }
 
+/// Whether the architecture shares its token embedding with the output head.
+///
+/// WHY the family decides: a file that declares no `output.weight` does not
+/// always lack a head. The published Gemma checkpoints share the token
+/// embedding table with the projection back to the vocabulary, and the
+/// reference runner reads that table as the head when the file states no
+/// other; the embedding models of the same family (`gemma-embedding`,
+/// `gemma-embedding2`) are pooling models with no vocabulary projection at
+/// all. The architecture string the file declares is where that difference is
+/// written down.
+pub fn architecture_ties_output_head(architecture: Option<&str>) -> bool {
+    match architecture {
+        Some(arch) if arch.starts_with("gemma-embedding") => false,
+        Some(arch) if arch.starts_with("gemma") => true,
+        Some(arch) if arch.starts_with("llama") => true,
+        _ => false,
+    }
+}
+
 /// Applies Rotary Positional Embeddings (RoPE) in-place to query or key components.
 ///
 /// The pair each rotation acts on is the one `pairing` names; the angle of
@@ -1570,6 +1589,15 @@ pub struct ModelConfig {
     /// whose reference attention scales nothing before the softmax. The
     /// number belongs to the architecture, and `attention_scale` reads it.
     pub attention_score_scale: Option<f32>,
+    /// Whether the architecture shares its token embedding with the output head.
+    ///
+    /// WHY the family decides: the published Gemma checkpoints ship no
+    /// `output.weight` at all -- the projection back to the vocabulary is the
+    /// token embedding table -- while the embedding models of the same family
+    /// (`gemma-embedding`, `gemma-embedding2`) are pooling models with no
+    /// vocabulary projection to tie. The architecture string the file declares
+    /// is where that difference is written down.
+    pub tied_output_head: bool,
     /// Whether the value heads are normalised before they are cached.
     ///
     /// WHY this is a field: Gemma 4 normalises every value head with a plain
@@ -1689,6 +1717,7 @@ impl ModelConfig {
             rope_pairing: RopePairing::SplitHalf,
             attention_score_scale: None,
             value_rms_norm: false,
+            tied_output_head: false,
             kv_heads_per_layer: crate::gguf::PerLayerCounts::empty(),
             ffn_per_layer: crate::gguf::PerLayerCounts::empty(),
             sliding_window_pattern: crate::gguf::PerLayerFlags::empty(),
@@ -2756,6 +2785,12 @@ impl ModelConfig {
             _ => (None, false),
         };
 
+        // Whether the head may be the token embedding table: the published
+        // Gemma checkpoints ship no output tensor of their own, and the
+        // embedding models of the same family have no vocabulary projection to
+        // tie.
+        let tied_output_head = architecture_ties_output_head(info.architecture());
+
         // The per-layer input table is a separate vocabulary-sized tensor in
         // the Gemma 4 family's published descriptor list; EmbeddingGemma 2
         // projects the shared token table instead and ships no such tensor.
@@ -2785,6 +2820,7 @@ impl ModelConfig {
             rope_pairing,
             attention_score_scale,
             value_rms_norm,
+            tied_output_head,
             kv_heads_per_layer: info.kv_heads_per_layer,
             ffn_per_layer: info.ffn_per_layer,
             sliding_window_pattern: info.sliding_window_pattern,
@@ -3961,6 +3997,44 @@ pub fn forward_step(
             config.vocab_size,
             h_dim,
         )?;
+    } else if config.tied_output_head {
+        // The head is the token embedding table the file already holds: row `r`
+        // of that table is the projection for vocabulary row `r`, and the
+        // reference runner reads it exactly so when the file ships no output
+        // tensor of its own.
+        //
+        // WHY the row form cannot serve: one row is one vocabulary entry's
+        // projection, and the head is the whole vocabulary.
+        let (bytes, rows, dtype) = match model.token_embd {
+            TokenEmbedding::Table { bytes, rows, dtype } => (bytes, rows, dtype),
+            TokenEmbedding::Row { .. } => {
+                return Err(InferenceError::CorruptedWeights);
+            }
+        };
+        let row_bytes =
+            quantised_row_bytes(dtype, h_dim).ok_or(InferenceError::UnsupportedQuantization(dtype))?;
+        if rows < config.vocab_size {
+            return Err(InferenceError::CorruptedWeights);
+        }
+        for r in 0..config.vocab_size {
+            let offset = r
+                .checked_mul(row_bytes)
+                .ok_or(InferenceError::CorruptedWeights)?;
+            let end = offset
+                .checked_add(row_bytes)
+                .ok_or(InferenceError::CorruptedWeights)?;
+            if bytes.len() < end {
+                return Err(InferenceError::CorruptedWeights);
+            }
+            gemv(
+                &bytes[offset..end],
+                dtype,
+                &scratch.x[..h_dim],
+                &mut scratch.logits[r..r + 1],
+                1,
+                h_dim,
+            )?;
+        }
     }
 
     kv_cache.len = pos + 1;
@@ -3991,7 +4065,13 @@ pub fn generate(
     // `embeddinggemma-300M-Q8_0.gguf` is exactly that file -- 316 tensors, none of
     // them a projection back to the vocabulary. The pooling path it does have is
     // `extract_embedding`.
-    if model.output_weight.is_none() {
+    //
+    // WHY the tied head counts as a head: a file whose architecture shares the
+    // token embedding with the vocabulary projection has a head -- the token
+    // embedding table -- and the step above projected the logits from it.
+    if model.output_weight.is_none()
+        && !(config.tied_output_head && matches!(model.token_embd, TokenEmbedding::Table { .. }))
+    {
         return Err(InferenceError::ModelDeclaration("output.weight", None, 0));
     }
     // The budget is the first thing the run pays for: a model that does not fit
@@ -6388,10 +6468,93 @@ pub mod tests {
         assert_eq!(rope_pairing_for_architecture(None), RopePairing::Adjacent);
     }
 
-    /// Gemma 4's attention is its own: its scores carry no scale and its value
-    /// heads are normalised before they are cached. Every other architecture
-    /// this engine walks scales its scores by `1 / sqrt(head_dim)` and leaves
-    /// the value alone.
+    /// The published Gemma checkpoints ship no output tensor of their own: the
+    /// projection back to the vocabulary is the token embedding table. The
+    /// embedding models of the same family have no vocabulary projection at
+    /// all, so tying is a property of the architecture and not of the file's
+    /// silence.
+    #[test]
+    fn test_only_the_generative_families_tie_the_head_to_the_token_embedding() {
+        assert!(architecture_ties_output_head(Some("gemma2")));
+        assert!(architecture_ties_output_head(Some("gemma3")));
+        assert!(architecture_ties_output_head(Some("gemma4")));
+        assert!(architecture_ties_output_head(Some("llama")));
+        assert!(!architecture_ties_output_head(Some("gemma-embedding")));
+        assert!(!architecture_ties_output_head(Some("gemma-embedding2")));
+        assert!(!architecture_ties_output_head(Some("bert")));
+        assert!(!architecture_ties_output_head(None));
+    }
+
+    /// A file whose architecture ties the head to the token embedding projects
+    /// its logits from that table, so it answers without an `output.weight` of
+    /// its own -- and a file whose architecture does not tie one still refuses
+    /// rather than answering from an untouched buffer.
+    #[test]
+    fn test_a_tied_head_projects_the_logits_from_the_token_embedding_table() {
+        let fixture = LittleModel::new();
+        let mut config = LittleModel::config();
+        config.tied_output_head = true;
+        let blocks = [Some(fixture.layer())];
+        let tied = ModelWeights {
+            token_embd: TokenEmbedding::Table {
+                bytes: &fixture.embd,
+                rows: 290,
+                dtype: 0,
+            },
+            layers: &blocks,
+            final_norm: &fixture.ones[..64],
+            output_weight: None,
+            output_weight_type: 0,
+        };
+
+        let (mut scratch, mut kv_cache) = fit(&config);
+        forward_step(
+            crate::tokenizer::TOKEN_BOS,
+            0,
+            &tied,
+            &config,
+            &mut kv_cache,
+            &mut scratch,
+        )
+        .expect("the tied head projects from the table the file holds");
+
+        // Vocabulary row 0 is the first row of the table, projected against the
+        // normalised stream the step left behind.
+        let row0: [f32; 64] = core::array::from_fn(|d| {
+            let at = d * 4;
+            f32::from_le_bytes([
+                fixture.embd[at],
+                fixture.embd[at + 1],
+                fixture.embd[at + 2],
+                fixture.embd[at + 3],
+            ])
+        });
+        let expected: f32 = row0
+            .iter()
+            .zip(scratch.x[..64].iter())
+            .map(|(w, x)| w * x)
+            .sum();
+        assert!(
+            (scratch.logits[0] - expected).abs() < 1e-3,
+            "the tied head did not project row 0: {} against {}",
+            scratch.logits[0],
+            expected
+        );
+
+        // The same weights under an architecture that ties nothing cannot
+        // answer: the refusal names the missing tensor.
+        let mut untied = config;
+        untied.tied_output_head = false;
+        assert_eq!(
+            generate(&[crate::tokenizer::TOKEN_BOS], &tied, &untied, 1, 0.0, &|| false, |_| true),
+            Err(InferenceError::ModelDeclaration("output.weight", None, 0))
+        );
+    }
+
+    /// The Gemma 4 attention semantics are its own: its scores carry no scale
+    /// and its value heads are normalised before they are cached. Every other
+    /// architecture this engine walks scales its scores by
+    /// `1 / sqrt(head_dim)` and leaves the value alone.
     #[test]
     fn test_gemma4_scales_no_scores_and_normalises_its_value_heads() {
         let mut gemma4 = declared(64, 128, 1, 2, 32, 290);

@@ -5263,13 +5263,18 @@ fn run_installed_generation(
     // A generative model must hold an output head before it is admitted. Refuse
     // here, before any model slot or session is created, so a headless GGUF is
     // never loaded as an active generative model.
+    //
+    // WHY the head may be the token embedding table: the published Gemma
+    // checkpoints ship no `output.weight` of their own and share the token
+    // embedding with the projection back to the vocabulary, so a file with no
+    // output tensor is not headless when its architecture says it ties one.
     let mut reader = weights::WeightReader::new(table, source);
-    if !reader.has_output_head() {
+    if reader.output_head_source(&config).is_none() {
         let _ = std::fs_close(fd);
         reply_with_answer(
             sender_task_id,
             std::ai::STATUS_UNSUPPORTED,
-            b"Generation refused: the installed model declares no output tensor, so it cannot generate tokens.",
+            b"Generation refused: the installed model declares no output tensor and its architecture does not tie one to the token embedding, so it cannot generate tokens.",
             tx_buf,
         );
         return false;
