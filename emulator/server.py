@@ -1795,13 +1795,17 @@ SUPPORTED_PROFILES = {
         "arch": "x86_64",
         "machine": "q35",
         "cpu": "qemu64",
-        # WHY 4 GiB and not 1: the platform's generative model is the published
+        # WHY 8 GiB and not 1: the platform's generative model is the published
         # Gemma 4 E2B mobile checkpoint, whose weights alone are 2.08 GB. A
         # guest given 1 GiB can hold no resident copy of it, so the model could
-        # be verified and listed but never run. This is the machine's memory,
-        # not the operating system's: idle consumption is measured and reported
-        # separately, and a configured RAM size is never quoted as the OS's.
-        "ram": 4096,
+        # be verified and listed but never run. 8 GiB is the memory class the
+        # phones this platform is going to carry: the run is priced against the
+        # device's own free RAM, so a device sized below the model class refuses
+        # the model for want of memory the phone it is modelled on has. This is
+        # the machine's memory, not the operating system's: idle consumption is
+        # measured and reported separately, and a configured RAM size is never
+        # quoted as the OS's.
+        "ram": 8192,
         "boot_type": "BIOS/MBR Bootloader",
         "image": os.environ.get("INTEROS_KERNEL_IMAGE") or os.path.join(WORKSPACE_ROOT, "target", "inter-os-bios.img"),
         "status": "Primary QEMU Phone contract",

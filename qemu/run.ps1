@@ -40,7 +40,11 @@ $qemuArgs = @(
     "-device", "ide-hd,bus=ide.0,unit=0,drive=bootd,bootindex=1",
     "-drive", "format=raw,file=$dataPath,if=none,id=datad",
     "-device", "ide-hd,bus=ide.0,unit=1,drive=datad",
-    "-m", "4096M",
+    # WHY 8 GiB: the memory class of the phones this platform is going to carry.
+    # The generative model's weights are 2.08 GB and the run is priced against
+    # the device's own free RAM, so a device sized below the model class refuses
+    # the model for want of memory the phone it is modelled on has.
+    "-m", "8192M",
     "-serial", "stdio",
     "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"
 )
