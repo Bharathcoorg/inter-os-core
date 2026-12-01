@@ -2033,6 +2033,14 @@ fn streamed_step<S: PositionRead>(
         }
         first_row += rows;
     }
+    // The cap the file declares on its own logits, applied to the whole
+    // vocabulary once every row is projected. The cap is a property of the
+    // logits, not of the run of rows that projected them, so it is applied
+    // where the vocabulary is complete.
+    inference::softcap_logits(
+        &mut scratch.logits[..config.vocab_size],
+        config.final_logit_softcapping,
+    );
     kv_cache.len = pos + 1;
     Ok(())
 }

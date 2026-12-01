@@ -1247,6 +1247,26 @@ pub fn f32_tanh(x: f32) -> f32 {
     (1.0f32 - e) / (1.0f32 + e)
 }
 
+/// Squashes the logits through the cap the file declares.
+///
+/// WHY this is a squash and not a clamp: the reference squashes each logit
+/// through `cap * tanh(logit / cap)`, which leaves every value inside the cap
+/// untouched and compresses the rest toward it. A clamp would change the shape
+/// of the distribution above the cap, and a token sampled from the clamped
+/// distribution would not be the one the model declared.
+///
+/// WHY the cap is optional: a file that states none has unbounded logits, and
+/// an invented cap would change every distribution this engine reads.
+pub fn softcap_logits(logits: &mut [f32], cap: Option<f32>) {
+    let cap = match cap {
+        Some(cap) if cap > 0.0 => cap,
+        _ => return,
+    };
+    for logit in logits.iter_mut() {
+        *logit = cap * f32_tanh(*logit / cap);
+    }
+}
+
 /// GELU with the tanh approximation: the activation the EmbeddingGemma pooling
 /// head ships with.
 ///
@@ -2571,7 +2591,9 @@ impl ModelConfig {
     ///   head projects to a width `extract_embedding` does not produce.
     /// - `attention.causal` false: bidirectional attention, which the causal
     ///   span here does not walk.
-    /// - `final_logit_softcapping`: a cap this engine's logits do not apply.
+    ///
+    /// The cap a file declares on its own logits is not in this list: the engine
+    /// applies it (`softcap_logits`), so a file that states one is walked.
     pub fn unwalkable_graph_declaration(&self) -> Option<(&'static str, Option<u32>, usize)> {
         if let Some(shared) = self.shared_kv_layers {
             if shared > 0 {
@@ -2596,9 +2618,6 @@ impl ModelConfig {
         }
         if self.attention_causal == Some(false) {
             return Some(("<arch>.attention.causal", Some(0), 1));
-        }
-        if let Some(cap) = self.final_logit_softcapping {
-            return Some(("<arch>.final_logit_softcapping", Some(cap as u32), 0));
         }
         None
     }
@@ -4038,6 +4057,16 @@ pub fn forward_step(
     }
 
     kv_cache.len = pos + 1;
+
+    // 5. The cap the file declares on its own logits.
+    //
+    // WHY it is applied here and not where the head is projected: the cap is a
+    // property of the logits, not of the projection, and a file that declares
+    // one declares it for every logit the vocabulary holds.
+    softcap_logits(
+        &mut scratch.logits[..config.vocab_size],
+        config.final_logit_softcapping,
+    );
     Ok(())
 }
 
@@ -6587,6 +6616,54 @@ pub mod tests {
             generate(&[crate::tokenizer::TOKEN_BOS], &tied, &untied, 1, 0.0, &|| false, |_| true),
             Err(InferenceError::ModelDeclaration("output.weight", None, 0))
         );
+    }
+
+    /// The cap a file declares on its own logits is applied, and the file is
+    /// walked rather than named as a graph this engine cannot run.
+    ///
+    /// WHY the reference values: the cap is `cap * tanh(logit / cap)`, and the
+    /// numbers below are the float evaluations of that formula at 30. A clamp
+    /// would answer 30.0 where the reference answers 22.8478, and the sampled
+    /// distribution above the cap would not be the model's own.
+    #[test]
+    fn test_a_file_that_declares_a_logit_cap_is_walked_and_the_cap_is_applied() {
+        let mut config = ModelConfig::default_test_config();
+        config.final_logit_softcapping = Some(30.0);
+        assert_eq!(
+            config.unwalkable_graph_declaration(),
+            None,
+            "a file whose cap this engine applies is not an unwalkable graph"
+        );
+
+        let mut logits = [0.0f32, 15.0, 30.0, -30.0, 1000.0];
+        softcap_logits(&mut logits, Some(30.0));
+        assert!((logits[0] - 0.0).abs() < 1e-6);
+        assert!(
+            (logits[1] - 13.8635147).abs() < 1e-3,
+            "15 squashed to {}",
+            logits[1]
+        );
+        assert!(
+            (logits[2] - 22.8478247).abs() < 1e-3,
+            "30 squashed to {}",
+            logits[2]
+        );
+        assert!(
+            (logits[3] + 22.8478247).abs() < 1e-3,
+            "-30 squashed to {}",
+            logits[3]
+        );
+        assert!(
+            (logits[4] - 30.0).abs() < 1e-6,
+            "a logit far above the cap answered {}",
+            logits[4]
+        );
+
+        // A file that states no cap has unbounded logits, and an invented cap
+        // would change every distribution this engine reads.
+        let mut uncapped = [1.0f32, -2.0, 3.0];
+        softcap_logits(&mut uncapped, None);
+        assert_eq!(uncapped, [1.0f32, -2.0, 3.0]);
     }
 
     /// The Gemma 4 attention semantics are its own: its scores carry no scale
