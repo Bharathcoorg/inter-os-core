@@ -1116,6 +1116,29 @@ pub fn rms_norm(x: &mut [f32], w: &[f32], eps: f32) {
     }
 }
 
+/// Root Mean Square normalisation without a weight.
+///
+/// WHY a second function and not `rms_norm` with an empty weight: `rms_norm`
+/// multiplies by the weight it is handed, so an empty weight would leave the
+/// vector untouched -- the normalisation would be silently absent. The Gemma 4
+/// family's value heads are normalised by a plain RMS norm with no weight, and
+/// the reference attention scores the normalised value.
+pub fn rms_norm_plain(x: &mut [f32], eps: f32) {
+    let dim = x.len();
+    if dim == 0 {
+        return;
+    }
+    let mut sum_sq = 0.0f32;
+    for &v in x.iter() {
+        sum_sq += v * v;
+    }
+    let mean_sq = sum_sq / (dim as f32);
+    let scale = 1.0f32 / f32_sqrt(mean_sq + eps);
+    for v in x.iter_mut() {
+        *v *= scale;
+    }
+}
+
 /// Which two numbers of a head the rotation pairs together.
 ///
 /// WHY the engine asks the file's family instead of picking one: the two
@@ -1539,6 +1562,22 @@ pub struct ModelConfig {
     pub rms_norm_eps: f32,
     pub rope_theta: f32,
     pub activation: ActivationType,
+    /// The factor the attention scores carry, when the architecture states one
+    /// that is not the default.
+    ///
+    /// WHY this is a field: `1 / sqrt(head_dim)` is the llama family's and the
+    /// Gemma 2/3 family's own score scale, and exactly `1` is Gemma 4's,
+    /// whose reference attention scales nothing before the softmax. The
+    /// number belongs to the architecture, and `attention_scale` reads it.
+    pub attention_score_scale: Option<f32>,
+    /// Whether the value heads are normalised before they are cached.
+    ///
+    /// WHY this is a field: Gemma 4 normalises every value head with a plain
+    /// RMS norm -- no weight -- before the value is written to the cache, and
+    /// the llama and Gemma 2/3 families do not normalise the value at all.
+    /// The file's declared architecture is where that difference is written
+    /// down.
+    pub value_rms_norm: bool,
     /// Which two numbers of a head the rotation pairs together.
     ///
     /// WHY the file's architecture decides this and not the engine: the Gemma
@@ -1644,8 +1683,12 @@ impl ModelConfig {
             activation: ActivationType::SwiGLU,
             // The fixture is written against the Gemma 2 graph (see the block
             // fixture's note about the absent QK norms), so it rotates its
-            // heads the way that family does.
+            // heads the way that family does, scales its scores the way that
+            // family does, and leaves its values unnormalised the way that
+            // family does.
             rope_pairing: RopePairing::SplitHalf,
+            attention_score_scale: None,
+            value_rms_norm: false,
             kv_heads_per_layer: crate::gguf::PerLayerCounts::empty(),
             ffn_per_layer: crate::gguf::PerLayerCounts::empty(),
             sliding_window_pattern: crate::gguf::PerLayerFlags::empty(),
@@ -1673,6 +1716,18 @@ impl ModelConfig {
             self.num_layers
         } else {
             crate::gguf::MAX_PER_LAYER_GEOMETRY
+        }
+    }
+
+    /// The factor the attention scores carry.
+    ///
+    /// WHY the default is `1 / sqrt(head_dim)`: that is the llama family's and
+    /// the Gemma 2/3 family's own score scale, and an architecture that states
+    /// no other one runs the reference's rule rather than the engine's.
+    pub fn attention_scale(&self, head_dim: usize) -> f32 {
+        match self.attention_score_scale {
+            Some(scale) => scale,
+            None => 1.0f32 / f32_sqrt(head_dim as f32),
         }
     }
 
@@ -2691,6 +2746,16 @@ impl ModelConfig {
         // that difference is written down.
         let rope_pairing = rope_pairing_for_architecture(info.architecture());
 
+        // Gemma 4's attention is its own: its scores carry no scale at all
+        // (the reference attention scales nothing before the softmax) and its
+        // value heads are normalised by a plain RMS norm before they are
+        // cached. Every other architecture this engine walks scales its scores
+        // by `1 / sqrt(head_dim)` and leaves the value alone.
+        let (attention_score_scale, value_rms_norm) = match info.architecture() {
+            Some(arch) if arch == "gemma4" => (Some(1.0f32), true),
+            _ => (None, false),
+        };
+
         // The per-layer input table is a separate vocabulary-sized tensor in
         // the Gemma 4 family's published descriptor list; EmbeddingGemma 2
         // projects the shared token table instead and ships no such tensor.
@@ -2718,6 +2783,8 @@ impl ModelConfig {
             rope_theta: info.rope_theta.unwrap_or(10000.0),
             activation,
             rope_pairing,
+            attention_score_scale,
+            value_rms_norm,
             kv_heads_per_layer: info.kv_heads_per_layer,
             ffn_per_layer: info.ffn_per_layer,
             sliding_window_pattern: info.sliding_window_pattern,
@@ -3629,6 +3696,23 @@ pub fn run_block(
         }
     }
 
+    // 3b. The value head norm, where the architecture has one. Gemma 4
+    // normalises every value head with a plain RMS norm -- no weight -- before
+    // the value is cached, and the reference attention scores the normalised
+    // value. The llama and Gemma 2/3 families leave the value alone.
+    //
+    // WHY per head and not over the whole key/value vector: the reference
+    // attention normalises each value head on its own, and the file's key/value
+    // head count decides how many vectors that is. For the published Gemma 4
+    // E2B file, which declares one key/value head, the two readings are the
+    // same arithmetic.
+    if config.value_rms_norm {
+        for head in 0..kv_heads {
+            let at = head * hd;
+            rms_norm_plain(&mut v_vec[at..at + hd], config.rms_norm_eps);
+        }
+    }
+
     // 4. RoPE, per query head and per key head. The two counts differ exactly when
     // the file declares grouped-query attention, and the base is the one this
     // layer stated -- the sliding layers' `rope.freq_base_swa` where the file's
@@ -3665,7 +3749,10 @@ pub fn run_block(
     // is a graph difference and not a rounding one: past position 511 the old
     // span handed probability mass to keys the model says this query does not
     // see.
-    let scale_att = 1.0f32 / f32_sqrt(hd as f32);
+    // The score scale is the architecture's own: `1 / sqrt(head_dim)` for the
+    // llama and Gemma 2/3 families, and exactly 1 for Gemma 4, whose reference
+    // attention scales nothing before the softmax.
+    let scale_att = config.attention_scale(hd);
     let span_start = config.layer_attention_span_start(block, pos);
     let span_end = pos + 1;
     debug_assert!(span_start < span_end, "the window never excludes the query itself");
@@ -6299,6 +6386,56 @@ pub mod tests {
             RopePairing::Adjacent
         );
         assert_eq!(rope_pairing_for_architecture(None), RopePairing::Adjacent);
+    }
+
+    /// Gemma 4's attention is its own: its scores carry no scale and its value
+    /// heads are normalised before they are cached. Every other architecture
+    /// this engine walks scales its scores by `1 / sqrt(head_dim)` and leaves
+    /// the value alone.
+    #[test]
+    fn test_gemma4_scales_no_scores_and_normalises_its_value_heads() {
+        let mut gemma4 = declared(64, 128, 1, 2, 32, 290);
+        let arch = b"gemma4";
+        gemma4.architecture[..arch.len()].copy_from_slice(arch);
+        gemma4.architecture_reading = crate::gguf::StringReading::Read(arch.len());
+
+        let config = ModelConfig::from_gguf(&gemma4).expect("the fixture declares a graph");
+        assert_eq!(config.attention_score_scale, Some(1.0));
+        assert_eq!(config.attention_scale(32), 1.0);
+        assert!(config.value_rms_norm);
+
+        // The Gemma 2 family keeps the scale and the unnormalised value.
+        let gemma2 = ModelConfig::from_gguf(&declared(64, 128, 1, 2, 32, 290))
+            .expect("the fixture declares a graph");
+        assert_eq!(gemma2.attention_score_scale, None);
+        assert!(
+            (gemma2.attention_scale(32) - 1.0 / f32_sqrt(32.0)).abs() < 1e-6,
+            "the default score scale is 1 / sqrt(head_dim): {}",
+            gemma2.attention_scale(32)
+        );
+        assert!(!gemma2.value_rms_norm);
+    }
+
+    /// The weightless normalisation normalises; the weighted one multiplies by
+    /// the weight it is handed. The Gemma 4 value head is normalised by the
+    /// first, so the second's empty-weight case would leave the vector
+    /// untouched -- which is why there are two functions.
+    #[test]
+    fn test_the_weightless_rms_norm_normalises_and_does_not_multiply() {
+        let mut values = [3.0f32, 4.0];
+        rms_norm_plain(&mut values, 0.0);
+        // The RMS of (3, 4) is sqrt((9 + 16) / 2) = sqrt(12.5), so each value
+        // is divided by it.
+        let rms = f32_sqrt(12.5f32);
+        assert!((values[0] - 3.0 / rms).abs() < 1e-5);
+        assert!((values[1] - 4.0 / rms).abs() < 1e-5);
+
+        // The same numbers through the weighted form with an empty weight are
+        // left exactly as they arrived, which is the case the second function
+        // exists for.
+        let mut untouched = [3.0f32, 4.0];
+        rms_norm(&mut untouched, &[], 0.0);
+        assert_eq!(untouched, [3.0, 4.0]);
     }
 
     /// The two pairings move different numbers, and the split-half one is the
