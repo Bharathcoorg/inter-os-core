@@ -2393,15 +2393,32 @@ impl ModelConfig {
         file_type: Option<u32>,
         budget: usize,
     ) -> Result<(), InferenceError> {
+        self.check_admission_against_budgets(file_type, budget, dynamic_scratch_byte_budget())
+    }
+
+    /// Checks admission against an address space budget and a scratch budget the
+    /// caller states.
+    ///
+    /// WHY two budgets: the address space is what a process may hold in total,
+    /// and the scratch is what the machine may hand one run at once. A run that
+    /// fits the first and not the second is refused for the reason that applies
+    /// to it, and a machine that states its own numbers is measured against
+    /// those numbers rather than against a floor compiled into the build.
+    pub fn check_admission_against_budgets(
+        &self,
+        file_type: Option<u32>,
+        address_budget: usize,
+        scratch_budget: usize,
+    ) -> Result<(), InferenceError> {
         self.check_attention_shape()?;
         if let Some(ft) = file_type {
             let weights = self.weight_bytes(ft)?;
             let total_working_set = weights.saturating_add(self.scratch_bytes());
-            if total_working_set > budget {
-                return Err(InferenceError::ScratchTooLarge(total_working_set, budget));
+            if total_working_set > address_budget {
+                return Err(InferenceError::ScratchTooLarge(total_working_set, address_budget));
             }
         }
-        self.check_scratch_budget()?;
+        self.check_scratch_against(scratch_budget)?;
         Ok(())
     }
 
@@ -2796,6 +2813,60 @@ impl ModelConfig {
     /// the file states neither, which is what the format specifies for an absent
     /// key; every dimension comes from the file or the engine does not run.
     pub fn from_gguf(info: &crate::gguf::GgufModelInfo) -> Result<Self, InferenceError> {
+        let mut config = Self::geometry_from_gguf(info)?;
+        // WHY the depth is cut before the check: the check measures the run at
+        // the depth this config holds, and a file that declares a context
+        // longer than the device can carry has to be measured at the depth the
+        // device can serve. The file's own number stays beside the cut in
+        // `declared_seq_len`, so the cut is reported rather than presented as
+        // the model's context. The budget here is the one the check below
+        // measures against, so the shape the cut makes affordable is the shape
+        // the check admits.
+        config.clamp_seq_len_to_budget(dynamic_user_address_space_budget())?;
+        // Checked in the order the graph is built: the head geometry first, since
+        // a file whose heads do not tile their own residual stream is a malformed
+        // declaration rather than a big one, then the byte budget the whole run
+        // is measured against, and the declared weights against the address space budget.
+        config.check_admission(info.file_type)?;
+        Ok(config)
+    }
+
+    /// The same parameters, measured against budgets the caller states and a
+    /// depth the caller chooses.
+    ///
+    /// WHY the budgets are stated rather than read: the device's own budgets
+    /// come from the platform's memory telemetry, and a measurement taken on
+    /// another machine -- the host that runs the acceptance suite -- has no such
+    /// telemetry and would otherwise be refused against a floor that says
+    /// nothing about the machine it is running on.
+    ///
+    /// WHY the depth is the caller's: the depth is how many positions one run
+    /// holds, and a run that measures the graph does not need the file's whole
+    /// declared context to do it. The file's own number stays in
+    /// `declared_seq_len`, so the depth a run holds and the depth the file
+    /// declared are two numbers and not one.
+    pub fn from_gguf_against(
+        info: &crate::gguf::GgufModelInfo,
+        depth: usize,
+        address_budget: usize,
+        scratch_budget: usize,
+    ) -> Result<Self, InferenceError> {
+        let mut config = Self::geometry_from_gguf(info)?;
+        config.clamp_seq_len_to_budget(address_budget)?;
+        if depth < config.seq_len {
+            config.seq_len = depth;
+        }
+        config.check_admission_against_budgets(info.file_type, address_budget, scratch_budget)?;
+        Ok(config)
+    }
+
+    /// The geometry the file declares, before any budget is applied to it.
+    ///
+    /// WHY this is separate from the two readers above: the file's own
+    /// declarations are one thing, and what a machine can carry is another, and
+    /// a reader that mixed them would price the same file differently on every
+    /// machine it was read on.
+    fn geometry_from_gguf(info: &crate::gguf::GgufModelInfo) -> Result<Self, InferenceError> {
         // One bound left for a declared dimension: the file has to state it, and
         // state it as something this machine can hold. Every published width fits
         // that, so this refuses nothing a real model would trip -- the size answer
@@ -2993,7 +3064,7 @@ impl ModelConfig {
                 None => false,
             };
 
-        let mut config = Self {
+        Ok(Self {
             hidden_dim,
             intermediate_dim,
             num_layers,
@@ -3024,23 +3095,7 @@ impl ModelConfig {
             pooling_type: info.pooling_type,
             final_logit_softcapping: info.final_logit_softcapping,
             declared_file_type: info.file_type,
-        };
-
-        // WHY the depth is cut before the check: the check measures the run at
-        // the depth this config holds, and a file that declares a context
-        // longer than the device can carry has to be measured at the depth the
-        // device can serve. The file's own number stays beside the cut in
-        // `declared_seq_len`, so the cut is reported rather than presented as
-        // the model's context. The budget here is the one the check below
-        // measures against, so the shape the cut makes affordable is the shape
-        // the check admits.
-        config.clamp_seq_len_to_budget(dynamic_user_address_space_budget())?;
-        // Checked in the order the graph is built: the head geometry first, since
-        // a file whose heads do not tile their own residual stream is a malformed
-        // declaration rather than a big one, then the byte budget the whole run
-        // is measured against, and the declared weights against the address space budget.
-        config.check_admission(info.file_type)?;
-        Ok(config)
+        })
     }
 }
 

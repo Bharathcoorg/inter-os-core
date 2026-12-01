@@ -468,7 +468,11 @@ impl FileTokenizer {
     /// The seam exists for the host suite, which cannot make a syscall answer 20 MiB
     /// free, and it is where the clamp in `compute_dynamic_tokenizer_budget` is
     /// watched biting rather than asserted about.
-    fn build_from_stream_under(
+    ///
+    /// WHY it is visible to the crate and not to the world: the ceiling is the
+    /// host suite's own statement about the machine it runs on, and a caller
+    /// outside this crate has no honest ceiling to state.
+    pub(crate) fn build_from_stream_under(
         stream: &mut GgufStream<'_>,
         budget: usize,
     ) -> Result<Self, TokenizerError> {

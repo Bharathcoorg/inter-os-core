@@ -400,14 +400,25 @@ def test_a_declaration_beyond_the_engine_is_refused_not_clamped():
         inference,
         "pub fn from_gguf(info: &crate::gguf::GgufModelInfo) -> Result<Self, InferenceError>",
     )
-    assert "hidden_dim" in body, "the guard is reading a function that prices no dimensions"
+    # WHY a second body: reading the file's dimensions and measuring them are two
+    # functions now -- the geometry reader takes the dimensions, and the reader
+    # above measures them against a budget -- and a guard that read only one of
+    # them would check a clamp in the half that has none and miss one in the half
+    # that has. Both are read here.
+    geometry = function_body(inference, "fn geometry_from_gguf(")
+    assert "hidden_dim" in geometry, "the guard is reading a function that prices no dimensions"
     for clamp in (".min(", ".max(", "unwrap_or(MAX_"):
         assert clamp not in body, f"from_gguf clamps a dimension with {clamp!r}"
+        assert clamp not in geometry, f"the geometry reader clamps a dimension with {clamp!r}"
     # The size answer is one computed byte budget, not a per-dimension ceiling:
     # the six compile-time maxima refused every published model, because every one
     # of them exceeds at least one of those ceilings while the device has room for
     # the shape. What bounds a run now is what it costs.
-    assert "check_scratch_budget" in body, "from_gguf no longer prices the declared shape"
+    assert "check_admission" in body, "from_gguf no longer prices the declared shape"
+    admission = function_body(inference, "pub fn check_admission(")
+    assert "check_admission_against" in admission, (
+        "the admission check no longer measures the run against a budget"
+    )
     # WHY these pins name the code and not a bare string in the file: this gate
     # used to look for `ScratchTooLarge(needed, SCRATCH_BYTE_BUDGET)` anywhere in
     # `inference.rs`, and it kept passing after production started refusing

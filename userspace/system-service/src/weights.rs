@@ -3587,6 +3587,131 @@ pub mod tests {
         }
     }
 
+    /// The published generative file, run on this host, over its own bytes.
+    ///
+    /// WHY this case exists: the device's own run of a two-gigabyte file reads
+    /// every block from the device's own storage once per token, which takes
+    /// tens of minutes there and makes the graph impossible to iterate on. The
+    /// host reads the same bytes through the same loader and the same graph,
+    /// and it does it in seconds. A graph that has never produced a token
+    /// cannot be shown to produce one, and this is the case that shows it.
+    ///
+    /// WHY the file is named by its own variable: the embedding artifact and
+    /// the generative artifact are different files with different graphs, and a
+    /// case that measured the embedding file would be measuring something else.
+    ///
+    /// WHY the depth is stated: a measurement of the graph does not need the
+    /// file's whole declared context, and the file's declared context is a
+    /// hundred thousand positions of cache this host would have to hold for a
+    /// number no case here reads.
+    #[test]
+    fn the_published_generative_file_runs_on_this_host_and_samples_a_token() {
+        let Some(path) = rust_std::env::var("INTEROS_REAL_GENERATIVE_GGUF_PATH").ok() else {
+            panic!(
+                "NOT VERIFIED against a real model file: INTEROS_REAL_GENERATIVE_GGUF_PATH is \
+                 unset. The generative graph has to be measured against the file it is meant to \
+                 run, and no other file has this architecture."
+            );
+        };
+
+        let (table, prefix, prefix_bytes) = walk_the_installed_table(&path)
+            .unwrap_or_else(|why| panic!("the descriptor table of {path} never walked: {why}"));
+        let mut info_stream = crate::gguf::GgufStream::from_slice(&prefix);
+        let mut info = crate::gguf::read_model_info_stream(&mut info_stream)
+            .unwrap_or_else(|error| panic!("the metadata of {path} did not read: {error:?}"));
+        info.merge_identity(&table.identity);
+
+        let depth = 8usize;
+        let address_budget = 8 * 1024 * 1024 * 1024usize;
+        let scratch_budget = 2 * 1024 * 1024 * 1024usize;
+        let config = ModelConfig::from_gguf_against(&info, depth, address_budget, scratch_budget)
+            .unwrap_or_else(|error| {
+                panic!("the engine could not be built from {path}: {error:?}")
+            });
+        rust_std::println!(
+            "GENERATIVE FILE: {} descriptors over {} prefix bytes, {} layers, {} wide, {} \
+             vocab, depth {} of the {} the file declares",
+            table.count(),
+            prefix_bytes,
+            config.num_layers,
+            config.hidden_dim,
+            config.vocab_size,
+            config.seq_len,
+            config.declared_seq_len,
+        );
+
+        let source = HostFileSource {
+            file: rust_std::fs::File::open(&path)
+                .unwrap_or_else(|error| panic!("{path} could not be opened: {error}")),
+        };
+        let mut reader = WeightReader::new(table, source);
+
+        // The prompt is the file's own text, segmented by the file's own
+        // vocabulary: the ids are what the graph consumes, and a prompt the
+        // file's tokenizer did not produce would be a prompt the model was
+        // never trained to read.
+        let mut tokenizer_stream = crate::gguf::GgufStream::from_slice(&prefix);
+        let tokenizer = crate::tokenizer::FileTokenizer::build_from_stream_under(
+            &mut tokenizer_stream,
+            512 * 1024 * 1024,
+        )
+        .unwrap_or_else(|error| panic!("the vocabulary of {path} did not read: {error:?}"));
+        let mut prompt_ids = [0u32; 64];
+        let prompt_len = tokenizer
+            .encode(b"Hi", &mut prompt_ids)
+            .unwrap_or_else(|error| panic!("the prompt did not segment: {error:?}"));
+        let prompt = &prompt_ids[..prompt_len];
+        rust_std::println!(
+            "PROMPT: \"Hi\" segmented into {} ids by the file's own vocabulary: {:?}",
+            prompt_len, prompt
+        );
+
+        let mut sampled: Vec<u32> = Vec::new();
+        let started = rust_std::time::Instant::now();
+        let ran = run_generative_model(
+            &mut reader,
+            &config,
+            prompt,
+            8,
+            0.0,
+            &|| false,
+            |token| {
+                sampled.push(token);
+                true
+            },
+        );
+        let count = ran.unwrap_or_else(|error| {
+            panic!("the generative run over {path} stopped: {error:?}")
+        });
+        let mut text = [0u8; crate::tokenizer::MAX_PIECE_BYTES];
+        let written = tokenizer.decode_sequence(&sampled, &mut text);
+        rust_std::println!(
+            "HOST-BACKED GENERATION (this is the development host running the engine, not the \
+             device): {} token(s) in {:?}, ids {:?}, text {:?}",
+            count,
+            started.elapsed(),
+            sampled,
+            core::str::from_utf8(&text[..written]).unwrap_or("<not utf-8>"),
+        );
+        assert!(
+            count >= 1,
+            "the run sampled no token, so the graph produced nothing"
+        );
+        assert_eq!(sampled.len(), count);
+        for &id in sampled.iter() {
+            assert!(
+                (id as usize) < config.vocab_size,
+                "the sampled id {} lies outside the vocabulary of {} the file declares",
+                id,
+                config.vocab_size
+            );
+        }
+        assert!(
+            written > 0,
+            "the run sampled ids the file's own vocabulary decoded to no text at all"
+        );
+    }
+
     /// A block the file quantises in a type the engine has no layout for is refused
     /// by that type's number, and a block split across two types is refused as the
     /// mixed block it is. Neither refusal is allowed to read the bytes with a
