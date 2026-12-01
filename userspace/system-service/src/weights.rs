@@ -3693,6 +3693,15 @@ pub mod tests {
             sampled,
             core::str::from_utf8(&text[..written]).unwrap_or("<not utf-8>"),
         );
+        // WHY a second, machine-readable line: the acceptance suite reads this run
+        // instead of a transcript, so the measurement it certifies is the one the
+        // engine just made and not a number somebody typed into a report.
+        rust_std::println!(
+            "GENERATION MEASURED: tokens={} ids={:?} text={:?}",
+            count,
+            sampled,
+            core::str::from_utf8(&text[..written]).unwrap_or("<not utf-8>"),
+        );
         assert!(
             count >= 1,
             "the run sampled no token, so the graph produced nothing"

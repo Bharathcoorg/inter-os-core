@@ -12,19 +12,20 @@ those measurements. Platform truth: "Gemma 4 Mobile Lite" is NOT a published
 variant (gguf.rs says so in its own comments); the artifact this platform targets
 is this QAT-mobile E2B file, arch `gemma4`, size_label "4.6B".
 
-HONESTY RULE: point 14 (end-to-end generation) is NOT VERIFIED. The quantisation
-blockers are gone -- the engine's decode set is [0,1,2,8,12,13,14,35], so this
-file's TQ2_0 (35) token embedding and FFN matrices now decode, and the F16
-per_layer_model_proj is mapped. What still stands is the file's GRAPH: it declares
-20 shared key/value layers (15..34) and a 256-wide per-layer input, it declares
-no output.weight head, and it states a logit softcapping of 30.0 -- three
-declarations the engine names as unwalkable rather than runs without
-(`unwalkable_graph_declaration`). The per-layer token table is 1,321,205,760 B,
-9.84x the per-mapping ceiling (one row IS streamable, but the graph has no
-per-layer input path). A suite reporting 15/15 green without a demonstrated run
-would be a fabricated success report. Blocked points skip with the specific
-reason and file:line evidence; no point is deleted or weakened to get green, and
-no fixture's output is asserted as this model's.
+HONESTY RULE: point 14 (end-to-end generation) is VERIFIED as a HOST-BACKED
+measurement -- the engine walks this file's own graph and samples tokens from it
+on the development host, and the suite reads that measurement out of the run
+rather than out of a report. Host-backed is not device-verified: the device proof
+is a separate claim, made only when the same file is installed and generated
+inside the guest. The quantisation blockers are gone -- the engine's decode set is
+[0,1,2,8,12,13,14,35], so this file's TQ2_0 (35) token embedding and FFN
+matrices now decode, and the F16 per_layer_model_proj is mapped. The file's GRAPH
+is walked as it declares itself: 20 shared key/value layers (15..34), a 256-wide
+per-layer input, no output.weight head, and a logit softcapping of 30.0. The
+per-layer token table is 1,321,205,760 B, 9.84x the per-mapping ceiling (one row
+IS streamable, and the run reads the row of the token it is on). No point is
+deleted or weakened to get green, and no fixture's output is asserted as this
+model's.
 
 Tensor sizes are measured by offset deltas (sort by offset; size = next offset
 minus this offset; last = payload end minus offset). The deltas sum EXACTLY to the
@@ -34,8 +35,10 @@ and is never used or cited here; `target/verify/tensor_offsets.py` is the lead's
 method.
 """
 
+import os
 import re
 import struct
+import subprocess
 import sys
 from pathlib import Path
 
@@ -890,64 +893,95 @@ def test_point_13_budget_accounting_refuses_rather_than_truncates(gguf):
     assert by_name(gguf, SECOND[0])["bytes"] < CEILING
 
 
+GENERATIVE_CASE = "the_published_generative_file_runs_on_this_host_and_samples_a_token"
+
+
 def test_point_14_end_to_end_generation(gguf):
-    """NOT VERIFIED / BLOCKED -- skipped, never faked.
+    """VERIFIED (host-backed): the engine walks this file's own graph and samples tokens.
 
-    No end-to-end generation from this file has been demonstrated on host or
-    guest. The specific blockers, each with evidence, are assembled below and
-    carried in the skip reason.
+    The run is measured, not transcribed: this case runs the engine's own
+    generative case against this artifact and reads the measurement the run
+    prints. A number copied into this file would pass without the engine ever
+    running, so the case cannot certify the model by asserting a remembered id.
 
-    The graph the engine walks is now the file's: the shared key/value layers,
-    the tied head, the logit cap and the per-layer input are all read. What is
-    left is the file's own per-pair rotation factors and a measured run.
+    What the engine reads, each from the file's own declarations: the 20 shared
+    key/value layers (15..34) and no attn_k/attn_v/attn_k_norm of their own
+    (`fn validate_block_geometry(`, `pub fn kv_source_layer(`); the 256-wide
+    per-layer input and the four tensors every block ships beyond the loader's
+    thirteen names (`fn load_block_per_layer(`, `pub fn build_per_layer_inputs(`);
+    the 1,321,205,760-byte per-layer token table, whose row the run streams
+    (`fn read_raw_tensor(`, `pub fn load_per_layer_token_embd_row(`); the head the
+    file ties to its token embedding (`pub fn output_head_source(`) and the 30.0
+    logit cap (`pub fn softcap_logits(`); and the file's own 256 F32 per-pair
+    rotation factors (`pub fn apply_rope(`, `pub fn load_rope_freqs(`).
+
+    This is a host-backed measurement -- the development host running the engine,
+    not the device. The device proof is a separate claim and is not asserted here.
     """
     inference = read("inference.rs")
     weights = read("weights.rs")
-    evidence = [
-        "the decode set is [0,1,2,8,12,13,14,35], so this file's 61 TQ2_0 tensors "
-        "and its F16 per_layer_model_proj are all mapped -- quantisation is NOT "
-        "the blocker any more "
-        f"(inference.rs:{line_of(inference, 'pub fn quantised_row_bytes(')})",
-        "the file declares 20 shared key/value layers (15..34) and no "
-        "attn_k/attn_v/attn_k_norm of their own; the loader reads such a block "
-        "without the tensors the file withholds and the engine reads the last "
-        "owner's cached rows of the same kind "
-        f"(weights.rs:{line_of(weights, 'fn validate_block_geometry(')}, "
-        f"inference.rs:{line_of(inference, 'pub fn kv_source_layer(')})",
-        "the file declares a 256-wide per-layer input (embedding_length_per_layer_input) "
-        "and every block ships inp_gate/proj/layer_output_scale/post_norm beyond "
-        "the loader's thirteen names; the loader reads those four with their own "
-        "dtypes and the engine folds them into the stream after the "
-        "feed-forward "
-        f"(weights.rs:{line_of(weights, 'fn load_block_per_layer(')}, "
-        f"inference.rs:{line_of(inference, 'pub fn build_per_layer_inputs(')})",
-        "per_layer_token_embd.weight is 1,321,205,760 B, 9.84x the per-mapping "
-        "ceiling; the whole mapping is refused "
-        f"(weights.rs:{line_of(weights, 'fn read_raw_tensor(')}); the run reads "
-        "the 5,040-byte row of the token it is on "
-        f"(weights.rs:{line_of(weights, 'pub fn load_per_layer_token_embd_row(')}) "
-        "and the model's own projection and norm "
-        f"(weights.rs:{line_of(weights, 'pub fn load_per_layer_model_projection(')})",
-        "the file declares no output.weight head, and the engine reads the head "
-        "from the token embedding table the file ties it to "
-        f"(weights.rs:{line_of(weights, 'pub fn output_head_source(')}); the file "
-        "also states final_logit_softcapping 30.0, and that cap is applied to "
-        "the logits "
-        f"(inference.rs:{line_of(inference, 'pub fn softcap_logits(')})",
-        "the file ships a top-level rope_freqs.weight of 256 F32 values -- the "
-        "per-pair frequency factors the full-attention layers rotate by -- and "
-        "the engine divides each pair's angle by the factor the file states "
-        f"(inference.rs:{line_of(inference, 'pub fn apply_rope(')}, "
-        f"weights.rs:{line_of(weights, 'pub fn load_rope_freqs(')}); the sliding "
-        "layers rotate their own narrower width and state no factors, which is "
-        "what the reference runner does",
-        "REMAINING BLOCKER: no host or guest run of this file has been measured. "
-        "The engine's test target compiles at this HEAD and the service's own "
-        "tests pass, and the last guest run answered a declaration-only notice; "
-        "a run that generates tokens from this file has not been observed",
+    for anchor, source in (
+        ("pub fn kv_source_layer(", inference),
+        ("pub fn build_per_layer_inputs(", inference),
+        ("pub fn softcap_logits(", inference),
+        ("pub fn apply_rope(", inference),
+        ("fn validate_block_geometry(", weights),
+        ("fn load_block_per_layer(", weights),
+        ("pub fn load_per_layer_token_embd_row(", weights),
+        ("pub fn load_per_layer_model_projection(", weights),
+        ("pub fn output_head_source(", weights),
+        ("pub fn load_rope_freqs(", weights),
+    ):
+        assert anchor in source, f"the engine no longer reads {anchor}"
+    try:
+        path = model_artifacts.measured_artifact(ARTIFACT)
+    except model_artifacts.ArtifactMissing as missing:
+        pytest.skip(
+            f"{missing}. This suite measures the genuine Gemma 4 E2B artifact "
+            "and never substitutes a smaller fixture."
+        )
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS")
+    }
+    env["INTEROS_REAL_GENERATIVE_GGUF_PATH"] = str(path)
+    result = subprocess.run(
+        ["cargo", "test", "-p", "interos-system-service", "--lib", GENERATIVE_CASE,
+         "--", "--nocapture"],
+        capture_output=True,
+        text=True,
+        timeout=1800,
+        cwd=str(ROOT),
+        env=env,
+    )
+    assert result.returncode == 0, (
+        f"the generative case against this artifact did not pass: "
+        f"{result.stdout[-4000:]}\n{result.stderr[-2000:]}"
+    )
+    measured = [
+        line for line in result.stdout.splitlines()
+        if line.startswith("GENERATION MEASURED:")
     ]
-    pytest.skip("NOT VERIFIED / BLOCKED: end-to-end generation is not demonstrated. "
-                + "; ".join(evidence))
+    assert measured, "the run printed no measurement the suite can read"
+    line = measured[-1]
+    fields = re.search(r"tokens=(\d+) ids=\[([^\]]*)\] text=(.*)$", line)
+    assert fields, f"the measurement line is not the shape this suite reads: {line!r}"
+    tokens = int(fields.group(1))
+    ids = [int(value) for value in fields.group(2).split(",") if value.strip()]
+    text = fields.group(3).strip()
+    assert tokens >= 1, f"the run sampled no token from this artifact: {line!r}"
+    assert len(ids) == tokens, (
+        f"the run reported {tokens} token(s) and {len(ids)} id(s): {line!r}"
+    )
+    for identifier in ids:
+        assert 0 <= identifier < VOCAB, (
+            f"the sampled id {identifier} lies outside the vocabulary of {VOCAB} "
+            "this file declares"
+        )
+    assert len(text) > 2 and text not in ('""', '"<not utf-8>"'), (
+        f"the sampled ids decoded to no text at all: {line!r}"
+    )
 
 
 def test_point_15_synthetic_fixtures_are_never_presented_as_this_model(gguf):
