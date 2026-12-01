@@ -672,7 +672,13 @@ pub const NATIVE_GGUF_INFO: BackendInfo = BackendInfo {
         .union(CapabilitySet::TEXT_EMBEDDING)
         .union(CapabilitySet::STREAMING_GENERATION),
     hardware: HardwareBackend::Cpu,
-    architectures: &["gemma2", "gemma-embedding"],
+    // WHY "gemma4" is here: the engine walks that family's graph -- its own
+    // attention scale and value normalisation, its shared key/value layers,
+    // its per-layer input and its tied vocabulary head -- so a file that
+    // declares that architecture is one this backend can run rather than one
+    // it must refuse. The name is the file's own `general.architecture`
+    // string, not a label this platform invented for it.
+    architectures: &["gemma2", "gemma4", "gemma-embedding"],
     quantizations: &[
         Quantization::F32,
         Quantization::F16,
