@@ -779,9 +779,11 @@ def test_point_14_end_to_end_embedding_generation(gguf):
         f"(inference.rs:{line_of(inference, 'pub fn quantised_row_bytes(')})",
         "the file declares a 512-wide per-layer input (embedding_length_per_layer_input) "
         "and every block declares inp_gate/proj/layer_output_scale/post_norm beyond "
-        "the loader's thirteen-tensor block (weights.rs BLOCK_QUANTISED/BLOCK_NORMS at "
-        f"weights.rs:{line_of(weights, 'pub const BLOCK_QUANTISED')}); the engine names "
-        "that declaration as unwalkable "
+        "the loader's thirteen-tensor block "
+        f"(weights.rs:{line_of(weights, 'pub const BLOCK_QUANTISED')}); the engine "
+        "walks the per-layer input for the Gemma 4 family, whose blocks read it, "
+        "and this family -- which the reference runner walks without it -- is not "
+        "read as a per-layer graph "
         f"(inference.rs:{line_of(inference, 'pub fn unwalkable_graph_declaration(')})",
         "the file declares embedding_length_out 768 over a 512-wide stream, a width "
         "the embedding head produces and this engine's extractor does not "

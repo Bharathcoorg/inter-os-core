@@ -675,6 +675,12 @@ pub const TENSOR_OUTPUT_HEAD: &str = "output.weight";
 /// Read one row at a time by `load_per_layer_token_embd_row`; the whole tensor is
 /// 1,321,205,760 bytes on the published file, over the per-mapping ceiling.
 pub const TENSOR_PER_LAYER_TOKEN_EMBD: &str = "per_layer_token_embd.weight";
+/// The model's own projection of the token embedding into the per-layer
+/// inputs: `[hidden, layers x per_layer_input]`.
+pub const TENSOR_PER_LAYER_MODEL_PROJ: &str = "per_layer_model_proj.weight";
+/// The norm the projected per-layer input passes through,
+/// `per_layer_input` wide.
+pub const TENSOR_PER_LAYER_PROJ_NORM: &str = "per_layer_proj_norm.weight";
 /// The published embedding model's pooling head, read and applied between the
 /// mean pool and the L2 step by `run_streamed_embedding`.
 pub const TENSOR_DENSE_2: &str = "dense_2.weight";
@@ -734,6 +740,17 @@ pub const BLOCK_NORMS: &[&str] = &[
     "post_ffw_norm.weight",
 ];
 
+/// The per-layer input's own quantised tensors, one per block.
+///
+/// WHY they are not in the thirteen: the file states them in their own
+/// quantisation, and the block's own thirteen are read as one quantised
+/// family. A mixed family would refuse the published file for a fact about
+/// its per-layer input rather than about its attention.
+pub const BLOCK_PER_LAYER_QUANTISED: &[&str] = &["inp_gate.weight", "proj.weight"];
+
+/// The per-layer input's own norm and scale.
+pub const BLOCK_PER_LAYER_NORMS: &[&str] = &["layer_output_scale.weight", "post_norm.weight"];
+
 /// One block's tensors, owned, refilled per block.
 ///
 /// The slot is the peak this loader reports: at the published file's Q8_0 geometry
@@ -757,6 +774,16 @@ pub struct BlockSlot {
     /// The dtype every quantised matrix in this block declared, taken from the
     /// descriptors and never from a guess.
     weight_type: u32,
+    /// The per-layer input's own gate, `hidden -> per_layer_input` wide.
+    ple_inp_gate: Vec<u8>,
+    ple_inp_gate_type: u32,
+    /// The per-layer input's own projection, `per_layer_input -> hidden` wide.
+    ple_proj: Vec<u8>,
+    ple_proj_type: u32,
+    /// The norm the projected per-layer input passes through.
+    ple_post_norm: Vec<f32>,
+    /// The block's own output scale, a single number the file states.
+    ple_output_scale: f32,
     /// Bytes the slot held at its fullest for this block.
     held: usize,
 }
@@ -787,9 +814,15 @@ impl BlockSlot {
             &mut self.ffn_gate,
             &mut self.ffn_up,
             &mut self.ffn_down,
+            &mut self.ple_inp_gate,
+            &mut self.ple_proj,
         ] {
             buffer.clear();
         }
+        for buffer in [&mut self.ple_post_norm] {
+            buffer.clear();
+        }
+        self.ple_output_scale = 1.0;
         self.held = 0;
     }
 
@@ -816,6 +849,25 @@ impl BlockSlot {
             ffn_down: &self.ffn_down,
             post_ffn_norm: &self.post_ffn_norm,
             weight_type: self.weight_type,
+        }
+    }
+
+    /// The block's per-layer input, with the token's own slice of the per-layer
+    /// input beside it.
+    ///
+    /// WHY the token's slice is an argument: the per-layer input of a token is
+    /// the model's own arithmetic, computed once for the token and read by
+    /// every block from its own slice of it. The block's own tensors are the
+    /// slot's; the slice is the caller's.
+    pub fn per_layer_weights<'b>(&'b self, input: &'b [f32]) -> crate::inference::PerLayerWeights<'b> {
+        crate::inference::PerLayerWeights {
+            inp_gate: &self.ple_inp_gate,
+            inp_gate_type: self.ple_inp_gate_type,
+            proj: &self.ple_proj,
+            proj_type: self.ple_proj_type,
+            post_norm: &self.ple_post_norm,
+            output_scale: self.ple_output_scale,
+            input,
         }
     }
 }
@@ -869,6 +921,13 @@ pub struct WeightReader<S: PositionRead> {
     /// declaration and not a missing tensor. `None` keeps the reader's own
     /// reading: every block has a key and a value of its own.
     shared_kv_owning_layers: Option<usize>,
+    /// The width of the per-layer input the file declares, when it declares
+    /// one.
+    ///
+    /// WHY the loader is told: a file that declares a per-layer input ships
+    /// four more tensors per block, and reading a block without them would
+    /// leave the block's own narrow input out of the answer.
+    per_layer_input_width: Option<usize>,
 }
 
 impl<S: PositionRead> WeightReader<S> {
@@ -890,6 +949,7 @@ impl<S: PositionRead> WeightReader<S> {
             peak_slot_bytes: 0,
             geometry: None,
             shared_kv_owning_layers: None,
+            per_layer_input_width: None,
         }
     }
 
@@ -914,6 +974,12 @@ impl<S: PositionRead> WeightReader<S> {
     /// same number.
     pub fn set_shared_kv_layers(&mut self, owning_layers: usize) {
         self.shared_kv_owning_layers = Some(owning_layers);
+    }
+
+    /// Tells the loader the width of the per-layer input the file declares, so
+    /// each block is read with the four tensors that carry it.
+    pub fn set_per_layer_input(&mut self, width: usize) {
+        self.per_layer_input_width = Some(width);
     }
 
     /// Whether the file declares this block as sharing another block's key and
@@ -1073,6 +1139,14 @@ impl<S: PositionRead> WeightReader<S> {
             Some(index),
         ))?;
 
+        // The block's per-layer input, where the file declares one. The gate
+        // and the projection carry their own quantisation, which is why they
+        // are read apart from the block's own thirteen: a file that mixes
+        // them is describing two families, not one.
+        if self.per_layer_input_width.is_some() {
+            self.load_block_per_layer(index)?;
+        }
+
         self.slot.held = self.slot.attn_norm.len() * size_of::<f32>()
             + self.slot.attn_q_norm.len() * size_of::<f32>()
             + self.slot.attn_k_norm.len() * size_of::<f32>()
@@ -1085,7 +1159,10 @@ impl<S: PositionRead> WeightReader<S> {
             + self.slot.attn_o.len()
             + self.slot.ffn_gate.len()
             + self.slot.ffn_up.len()
-            + self.slot.ffn_down.len();
+            + self.slot.ffn_down.len()
+            + self.slot.ple_inp_gate.len()
+            + self.slot.ple_proj.len()
+            + self.slot.ple_post_norm.len() * size_of::<f32>();
         if self.slot.held > self.peak_slot_bytes {
             self.peak_slot_bytes = self.slot.held;
         }
@@ -1096,9 +1173,76 @@ impl<S: PositionRead> WeightReader<S> {
         })
     }
 
+    /// Reads the four tensors a block's own per-layer input is made of.
+    ///
+    /// WHY they are read apart from the block's own thirteen: the gate and the
+    /// projection carry their own quantisation, and a file that mixes them with
+    /// the block's tensors is describing two families, not one. A file that
+    /// declares no per-layer input never reaches this method.
+    ///
+    /// WHY the method is its own: the block's thirteen tensors are one family
+    /// with one quantisation, and the loader refuses a block that mixes two.
+    /// These four are the other family's, and each carries its own.
+    fn load_block_per_layer(&mut self, index: usize) -> Result<(), LoadError> {
+        for suffix in BLOCK_PER_LAYER_QUANTISED {
+            let name = block_tensor_name(index, suffix, &mut [0u8; MAX_NAME_BYTES])
+                .ok_or(LoadError::BadShape(suffix, 0, MAX_NAME_BYTES as u64))?
+                .to_vec();
+            let handle = self
+                .table
+                .locate(&name)
+                .ok_or(LoadError::TensorAbsent(suffix, Some(index)))?;
+            if quantised_row_bytes(handle.dtype, handle.cols as usize).is_none() {
+                return Err(LoadError::UnsupportedDtype(suffix, handle.dtype));
+            }
+            let raw = self.read_raw_tensor(suffix, handle)?;
+            match *suffix {
+                "inp_gate.weight" => {
+                    self.slot.ple_inp_gate_type = handle.dtype;
+                    self.slot.ple_inp_gate = raw;
+                }
+                "proj.weight" => {
+                    self.slot.ple_proj_type = handle.dtype;
+                    self.slot.ple_proj = raw;
+                }
+                _ => return Err(LoadError::TensorAbsent(suffix, Some(index))),
+            }
+        }
+        for suffix in BLOCK_PER_LAYER_NORMS {
+            let name = block_tensor_name(index, suffix, &mut [0u8; MAX_NAME_BYTES])
+                .ok_or(LoadError::BadShape(suffix, 0, MAX_NAME_BYTES as u64))?
+                .to_vec();
+            let handle = self
+                .table
+                .locate(&name)
+                .ok_or(LoadError::TensorAbsent(suffix, Some(index)))?;
+            match *suffix {
+                "post_norm.weight" => {
+                    self.slot.ple_post_norm = self.read_f32_tensor(suffix, handle)?;
+                }
+                "layer_output_scale.weight" => {
+                    let scale = self.read_f32_tensor(suffix, handle)?;
+                    self.slot.ple_output_scale =
+                        *scale.first().ok_or(LoadError::BadShape(suffix, 0, 1))?;
+                }
+                _ => return Err(LoadError::TensorAbsent(suffix, Some(index))),
+            }
+        }
+        Ok(())
+    }
+
     /// The block the slot holds now, borrowed.
     pub fn block(&self) -> LayerWeights<'_> {
         self.slot.weights()
+    }
+
+    /// The block's own per-layer input tensors, with the token's slice of the
+    /// per-layer input beside them.
+    pub fn per_layer_weights<'b>(
+        &'b self,
+        input: &'b [f32],
+    ) -> crate::inference::PerLayerWeights<'b> {
+        self.slot.per_layer_weights(input)
     }
 
     /// Checks one block's descriptors against the layer's OWN declared geometry.
@@ -1272,6 +1416,57 @@ impl<S: PositionRead> WeightReader<S> {
         self.bytes_read += row_bytes as u64;
         self.tensors_read += 1;
         Ok((entry.dtype, row_bytes as u64))
+    }
+
+    /// Reads the model's own projection of the token embedding into the
+    /// per-layer inputs.
+    ///
+    /// WHY the whole matrix and not a layer's rows: the matrix is one tensor of
+    /// the file, and the run projects it against one token at a time. The
+    /// published file states it at 27,526,880 bytes of F16, inside the
+    /// per-mapping ceiling, so it is read whole and projected once per token.
+    pub fn load_per_layer_model_projection(
+        &mut self,
+        buffer: &mut Vec<u8>,
+    ) -> Result<(u32, usize), LoadError> {
+        let entry = self
+            .table
+            .locate(TENSOR_PER_LAYER_MODEL_PROJ.as_bytes())
+            .ok_or(LoadError::TensorAbsent(TENSOR_PER_LAYER_MODEL_PROJ, None))?;
+        let row_bytes = quantised_row_bytes(entry.dtype, entry.cols as usize)
+            .ok_or(LoadError::UnsupportedDtype(TENSOR_PER_LAYER_MODEL_PROJ, entry.dtype))?;
+        let rows = entry.rows as usize;
+        // The tensor is read through the loader's own bounded read, so the
+        // per-mapping ceiling, the data-section floor and the file's extent
+        // are all checked before a byte is asked for.
+        let raw = self.read_raw_tensor(TENSOR_PER_LAYER_MODEL_PROJ, entry)?;
+        if raw.len() != rows.saturating_mul(row_bytes) {
+            return Err(LoadError::BadShape(
+                TENSOR_PER_LAYER_MODEL_PROJ,
+                raw.len() as u64,
+                rows.saturating_mul(row_bytes) as u64,
+            ));
+        }
+        buffer.clear();
+        *buffer = raw;
+        Ok((entry.dtype, rows))
+    }
+
+    /// Reads the norm the projected per-layer input passes through.
+    pub fn load_per_layer_proj_norm(&mut self, width: usize) -> Result<Vec<f32>, LoadError> {
+        let handle = self
+            .table
+            .locate(TENSOR_PER_LAYER_PROJ_NORM.as_bytes())
+            .ok_or(LoadError::TensorAbsent(TENSOR_PER_LAYER_PROJ_NORM, None))?;
+        let floats = self.read_f32_tensor(TENSOR_PER_LAYER_PROJ_NORM, handle)?;
+        if floats.len() < width {
+            return Err(LoadError::BadShape(
+                TENSOR_PER_LAYER_PROJ_NORM,
+                floats.len() as u64,
+                width as u64,
+            ));
+        }
+        Ok(floats)
     }
 
     /// Reads `output_norm.weight`, the final norm the graph applies after the blocks.
@@ -1726,6 +1921,124 @@ pub struct StreamedRun {
     pub peak_held_bytes: u64,
 }
 
+/// The model's own per-layer input tensors, read once for the run.
+///
+/// WHY the model owns them and the blocks do not: the file states one
+/// projection of the token embedding for the whole model, one norm that
+/// projection passes through and one table of token identities. Every block
+/// reads its own slice of their sum, but the sum is the model's arithmetic, so
+/// the three tensors are held once here and the blocks are read one at a time.
+struct PerLayerModel {
+    /// The width of the narrow input every block reads.
+    width: usize,
+    /// The projection of the token embedding, as the file's bytes.
+    projection: Vec<u8>,
+    /// The quantisation the file declares for the projection.
+    projection_dtype: u32,
+    /// The norm the projected value passes through.
+    projection_norm: Vec<f32>,
+}
+
+impl PerLayerModel {
+    /// Reads the model's own per-layer tensors and tells the loader the width,
+    /// so every block is read with the four tensors that carry its own slice.
+    ///
+    /// `expected_rows` is the number of blocks times the width of one block's
+    /// slice. A file that states another number is describing a graph this
+    /// engine cannot line up with its blocks.
+    fn load<S: PositionRead>(
+        reader: &mut WeightReader<S>,
+        width: usize,
+        expected_rows: usize,
+    ) -> Result<Self, LoadError> {
+        reader.set_per_layer_input(width);
+        let mut projection = Vec::new();
+        let (projection_dtype, rows) = reader.load_per_layer_model_projection(&mut projection)?;
+        let projection_norm = reader.load_per_layer_proj_norm(width)?;
+        if rows != expected_rows {
+            return Err(LoadError::BadShape(
+                TENSOR_PER_LAYER_MODEL_PROJ,
+                rows as u64,
+                expected_rows as u64,
+            ));
+        }
+        Ok(Self {
+            width,
+            projection,
+            projection_dtype,
+            projection_norm,
+        })
+    }
+
+    /// The number of floats one token's per-layer inputs occupy: every block's
+    /// own slice, side by side.
+    fn stride(&self, config: &ModelConfig) -> usize {
+        config.num_layers.saturating_mul(self.width)
+    }
+
+    /// Builds the per-layer inputs of one token.
+    ///
+    /// The order is the file's: the context part is the model's projection of
+    /// the token's embedding, scaled and normalised; the identity part is the
+    /// token's own row of the table; the sum of the two is scaled last.
+    fn build_token<S: PositionRead>(
+        &self,
+        reader: &mut WeightReader<S>,
+        config: &ModelConfig,
+        token: u32,
+        embedding: &[f32],
+        token_bytes: &mut Vec<u8>,
+        token_values: &mut [f32],
+        projection_values: &mut [f32],
+        out: &mut [f32],
+    ) -> Result<(), LoadError> {
+        let stride = self.stride(config);
+        if embedding.len() < config.hidden_dim
+            || token_values.len() < stride
+            || projection_values.len() < stride
+            || out.len() < stride
+        {
+            return Err(InferenceError::CorruptedWeights.into());
+        }
+        // The context part: the model's own projection of the token's embedding.
+        inference::gemv(
+            &self.projection,
+            self.projection_dtype,
+            &embedding[..config.hidden_dim],
+            &mut projection_values[..stride],
+            stride,
+            config.hidden_dim,
+        )?;
+        // The identity part: the token's own row of the table.
+        let (dtype, row_bytes) = reader.load_per_layer_token_embd_row(token, stride, token_bytes)?;
+        embedding_row_into(
+            &token_bytes[..row_bytes as usize],
+            dtype,
+            1.0,
+            &mut token_values[..stride],
+        )?;
+        inference::build_per_layer_inputs(
+            &projection_values[..stride],
+            &self.projection_norm,
+            &token_values[..stride],
+            config,
+            &mut out[..stride],
+        )?;
+        Ok(())
+    }
+}
+
+/// A zeroed buffer of floats, allocated without aborting the process when the
+/// allocation fails.
+fn zeroed_floats(count: usize) -> Result<Vec<f32>, LoadError> {
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(count)
+        .map_err(|_| LoadError::Arithmetic)?;
+    buffer.resize(count, 0.0f32);
+    Ok(buffer)
+}
+
 /// Runs the installed file's graph over a prompt and pools it into a vector.
 ///
 /// This is the hop `extract_embedding` could not take: it is handed a
@@ -1838,7 +2151,7 @@ pub fn run_streamed_embedding<S: PositionRead>(
         for pos in 0..positions {
             let start = pos * h_dim;
             scratch.x[..h_dim].copy_from_slice(&stream_buf[start..start + h_dim]);
-            run_block(block, &lw, pos, config, kv_cache, scratch)?;
+            run_block(block, &lw, None, pos, config, kv_cache, scratch)?;
             stream_buf[start..start + h_dim].copy_from_slice(&scratch.x[..h_dim]);
             kv_cache.len = pos + 1;
         }
@@ -1892,6 +2205,19 @@ pub fn run_streamed_embedding<S: PositionRead>(
 /// A widening that cannot silently become a smaller number in a report.
 fn bytes_read_saturating(value: usize) -> u64 {
     u64::try_from(value).unwrap_or(u64::MAX)
+}
+
+/// The buffers one run keeps for the per-layer inputs, so a run does not
+/// allocate once per token.
+struct PerLayerBuffers {
+    /// The model's projection of the token's embedding, before the norm.
+    projection_values: Vec<f32>,
+    /// The token's own row of the identity table.
+    token_values: Vec<f32>,
+    /// The sum the blocks read.
+    inputs: Vec<f32>,
+    /// The raw bytes of the token's row of the identity table.
+    token_bytes: Vec<u8>,
 }
 
 /// Runs autoregressive generative inference on the installed model weights,
@@ -1966,6 +2292,28 @@ pub fn run_generative_model<S: PositionRead>(
     let mut row: Vec<u8> = Vec::new();
     let scale = f32_sqrt(h_dim as f32);
 
+    // The per-layer input the file declares, where it declares one. The
+    // model's own tensors are read once here; every block then reads its own
+    // slice of the per-token sum.
+    let mut per_layer = match config.per_layer_input {
+        Some(width) => {
+            let stride = config.num_layers.saturating_mul(width);
+            let model = PerLayerModel::load(reader, width, stride)?;
+            let buffers = PerLayerBuffers {
+                projection_values: zeroed_floats(stride)?,
+                token_values: zeroed_floats(stride)?,
+                inputs: zeroed_floats(stride)?,
+                token_bytes: Vec::new(),
+            };
+            #[cfg(not(test))]
+            let _ = interos_std::log(
+                "[aid] transformer: the model's own per-layer input is loaded; every block reads its own slice of it.",
+            );
+            Some((model, buffers))
+        }
+        None => None,
+    };
+
     // Pre-fill: each prompt position steps the whole graph, reading and releasing
     // one block at a time. A prompt longer than the declared sequence is cut to it
     // by the model's own limit, exactly as `inference::generate` cuts it.
@@ -1974,10 +2322,14 @@ pub fn run_generative_model<S: PositionRead>(
         if is_cancelled() {
             return Err(InferenceError::Cancelled.into());
         }
+        let per_layer = match per_layer.as_mut() {
+            Some((model, buffers)) => Some((&*model, &mut *buffers)),
+            None => None,
+        };
         streamed_step(
             reader, config, prompt_tokens[pos], pos, &mut scratch, &mut kv_cache,
             &final_norm, &mut row, scale, head_source, head_dtype, head_row_bytes,
-            head_rows_per_read,
+            head_rows_per_read, per_layer,
         )?;
     }
     #[cfg(not(test))]
@@ -1999,10 +2351,14 @@ pub fn run_generative_model<S: PositionRead>(
         if !keep_going || next_token == crate::tokenizer::TOKEN_EOS {
             break;
         }
+        let per_layer = match per_layer.as_mut() {
+            Some((model, buffers)) => Some((&*model, &mut *buffers)),
+            None => None,
+        };
         streamed_step(
             reader, config, next_token, cur_pos, &mut scratch, &mut kv_cache,
             &final_norm, &mut row, scale, head_source, head_dtype, head_row_bytes,
-            head_rows_per_read,
+            head_rows_per_read, per_layer,
         )?;
         cur_pos += 1;
         next_token = inference::sample_token(&scratch.logits[..config.vocab_size], temperature);
@@ -2030,6 +2386,7 @@ fn streamed_step<S: PositionRead>(
     head_dtype: u32,
     head_row_bytes: usize,
     head_rows_per_read: u32,
+    per_layer: Option<(&PerLayerModel, &mut PerLayerBuffers)>,
 ) -> Result<(), LoadError> {
     let h_dim = config.hidden_dim;
     if pos >= kv_cache.seq_len {
@@ -2052,6 +2409,26 @@ fn streamed_step<S: PositionRead>(
     let (dtype, row_bytes) = reader.load_embedding_row(token, h_dim, row)?;
     embedding_row_into(&row[..row_bytes as usize], dtype, scale, &mut scratch.x[..h_dim])?;
 
+    // The per-layer input the file declares, where it declares one. The
+    // context part is the model's projection of the embedding that was just
+    // read, so it is built here rather than before the embedding.
+    let per_layer_inputs: Option<&[f32]> = match per_layer {
+        Some((model, buffers)) => {
+            model.build_token(
+                reader,
+                config,
+                token,
+                &scratch.x[..h_dim],
+                &mut buffers.token_bytes,
+                &mut buffers.token_values,
+                &mut buffers.projection_values,
+                &mut buffers.inputs,
+            )?;
+            Some(buffers.inputs.as_slice())
+        }
+        None => None,
+    };
+
     // The loader is told how many blocks hold a key/value projection of their
     // own, so a block the file declares as shared is read without the key and
     // value it does not ship.
@@ -2059,7 +2436,28 @@ fn streamed_step<S: PositionRead>(
     for block in 0..config.num_layers {
         reader.load_block(block)?;
         let lw = reader.block();
-        run_block(block, &lw, pos, config, kv_cache, scratch)?;
+        // The block's own slice of the token's per-layer input, where the file
+        // declares one.
+        let block_per_layer = match per_layer_inputs {
+            Some(inputs) => {
+                let width = config.per_layer_input.unwrap_or(0);
+                let at = block.saturating_mul(width);
+                if width == 0 || inputs.len() < at.saturating_add(width) {
+                    return Err(InferenceError::CorruptedWeights.into());
+                }
+                Some(reader.per_layer_weights(&inputs[at..at + width]))
+            }
+            None => None,
+        };
+        run_block(
+            block,
+            &lw,
+            block_per_layer.as_ref(),
+            pos,
+            config,
+            kv_cache,
+            scratch,
+        )?;
     }
 
     inference::rms_norm(&mut scratch.x[..h_dim], final_norm, config.rms_norm_eps);

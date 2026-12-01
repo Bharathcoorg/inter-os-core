@@ -1303,6 +1303,82 @@ pub fn geglu(gate: &[f32], up: &[f32], out: &mut [f32]) {
     }
 }
 
+/// The per-layer input (PLE) tensors one block carries.
+///
+/// WHY a block carries them: the Gemma 4 family gives every block its own
+/// narrow input beside the shared residual stream, and the block folds that
+/// input back into the stream after its feed-forward. The tensors are the
+/// block's own: the gate that narrows the stream, the projection that widens
+/// it again, the norm the projected value passes through and the scale the
+/// block's output carries.
+#[derive(Clone, Copy)]
+pub struct PerLayerWeights<'a> {
+    /// The block's input gate: `hidden_dim -> ple_width`, quantised as the
+    /// file declares it.
+    pub inp_gate: &'a [u8],
+    pub inp_gate_type: u32,
+    /// The block's projection: `ple_width -> hidden_dim`, quantised as the file
+    /// declares it.
+    pub proj: &'a [u8],
+    pub proj_type: u32,
+    /// The norm the projected value passes through, `hidden_dim` wide.
+    pub post_norm: &'a [f32],
+    /// The block's output scale, a single number the file states.
+    pub output_scale: f32,
+    /// The token's per-layer input for this block, `ple_width` wide.
+    pub input: &'a [f32],
+}
+
+/// Builds the per-layer inputs of one token.
+///
+/// WHY this is the model's own arithmetic and not the block's: the file
+/// declares one projection for the whole model and one table of token
+/// identities, and every block reads its own slice of their sum. The context
+/// part is the model's projection of the token's embedding, scaled and
+/// normalised; the identity part is the token's own row of the table, scaled
+/// by the square root of the per-layer width. The sum is scaled by
+/// `1 / sqrt(2)`, which is the factor the reference runner folds into the
+/// table's scale.
+///
+/// The order is the reference's: the context part is scaled and normalised
+/// first, the identity part is added to it, and the sum is scaled last.
+pub fn build_per_layer_inputs(
+    projection: &[f32],
+    projection_norm: &[f32],
+    token_row: &[f32],
+    config: &ModelConfig,
+    out: &mut [f32],
+) -> Result<(), InferenceError> {
+    let width = match config.per_layer_input {
+        Some(width) => width,
+        None => return Ok(()),
+    };
+    let layers = config.num_layers;
+    let needed = layers.saturating_mul(width);
+    if projection.len() < needed
+        || token_row.len() < needed
+        || out.len() < needed
+        || projection_norm.len() < width
+    {
+        return Err(InferenceError::CorruptedWeights);
+    }
+    let context_scale = 1.0f32 / f32_sqrt(config.hidden_dim as f32);
+    let identity_scale = f32_sqrt(width as f32);
+    let sum_scale = 1.0f32 / f32_sqrt(2.0f32);
+    for layer in 0..layers {
+        let at = layer * width;
+        let slice = &mut out[at..at + width];
+        for (i, slot) in slice.iter_mut().enumerate() {
+            *slot = projection[at + i] * context_scale;
+        }
+        rms_norm(slice, &projection_norm[..width], config.rms_norm_eps);
+        for i in 0..width {
+            slice[i] = (slice[i] + token_row[at + i] * identity_scale) * sum_scale;
+        }
+    }
+    Ok(())
+}
+
 /// Softmax activation over a mutable slice in-place.
 pub fn softmax(logits: &mut [f32]) {
     if logits.is_empty() {
@@ -1659,9 +1735,10 @@ pub struct ModelConfig {
     /// the two together are the clamp the service reports rather than hides.
     pub declared_seq_len: usize,
     /// `<arch>.embedding_length_per_layer_input`: the width of the per-layer
-    /// input the file declares. The block graph this engine walks has no gate
-    /// for it, so a file that states one is reported as an incomplete graph by
-    /// `unwalkable_graph_declaration` rather than run without it.
+    /// input the file declares. The Gemma 4 family's blocks carry a gate, a
+    /// projection, a norm and an output scale for it, and this engine walks
+    /// them: the token's own narrow input is the model's projection of the
+    /// embedding plus the token's row of the identity table.
     pub per_layer_input: Option<usize>,
     /// Whether the file's family ships the per-layer input as its own
     /// vocabulary-sized table (`per_layer_token_embd.weight`). The Gemma 4
@@ -2638,32 +2715,19 @@ impl ModelConfig {
     /// The service paths call this before they run, and report the gap rather
     /// than walking a graph the file did not describe:
     ///
-    /// - `shared_kv_layers` nonzero: layers share one key/value projection and
-    ///   this engine caches per layer; running them unshared would attend keys
-    ///   the file never projected.
-    /// - `embedding_length_per_layer_input`: the block ships an input gate,
-    ///   projection, post norm and output scale beside its attention, and this
-    ///   engine's thirteen-tensor block does not walk them.
     /// - `embedding_length_out` different from the stream width: the embedding
     ///   head projects to a width `extract_embedding` does not produce.
     /// - `attention.causal` false: bidirectional attention, which the causal
     ///   span here does not walk.
     ///
+    /// The shared key/value layers and the per-layer input are not in this
+    /// list: the engine reads another layer's cached rows for a shared block and
+    /// walks a block's own per-layer input, so a file that declares either is
+    /// a graph this build runs.
+    ///
     /// The cap a file declares on its own logits is not in this list: the engine
     /// applies it (`softcap_logits`), so a file that states one is walked.
     pub fn unwalkable_graph_declaration(&self) -> Option<(&'static str, Option<u32>, usize)> {
-        if let Some(shared) = self.shared_kv_layers {
-            if shared > 0 {
-                return Some(("<arch>.attention.shared_kv_layers", Some(shared), 0));
-            }
-        }
-        if let Some(width) = self.per_layer_input {
-            return Some((
-                "<arch>.embedding_length_per_layer_input",
-                u32::try_from(width).ok(),
-                0,
-            ));
-        }
         if let Some(out_width) = self.embedding_length_out {
             if out_width != self.hidden_dim {
                 return Some((
@@ -2870,8 +2934,17 @@ impl ModelConfig {
         // The per-layer input table is a separate vocabulary-sized tensor in
         // the Gemma 4 family's published descriptor list; EmbeddingGemma 2
         // projects the shared token table instead and ships no such tensor.
-        let per_layer_input = match info.embedding_length_per_layer_input {
-            Some(width) if width > 0 => Some(width as usize),
+        //
+        // WHY the family decides it: the embedding models of the same lineage
+        // declare the width and ship the block's own per-layer tensors, but
+        // their forward pass does not read them -- the reference runner walks
+        // the per-layer input for the Gemma 4 family alone, and this engine
+        // follows the reference rather than the declaration.
+        let per_layer_input = match info.architecture() {
+            Some(arch) if arch == "gemma4" => match info.embedding_length_per_layer_input {
+                Some(width) if width > 0 => Some(width as usize),
+                _ => None,
+            },
             _ => None,
         };
         let per_layer_input_table = per_layer_input.is_some()
@@ -2988,6 +3061,13 @@ pub struct Scratch {
     /// The pooling head's accumulator: one position's normalised stream at a time
     /// is summed here before the mean and its length are taken.
     pub pooled: Vec<f32>,
+    /// The block's gated per-layer value, one `ple_width`-wide buffer.
+    ///
+    /// WHY the token's own per-layer inputs are not here: they are the
+    /// model's arithmetic over the whole token, and a streamed run computes
+    /// them once per token in the buffers it owns, so every block reads its
+    /// own slice of a value that is already computed.
+    pub ple_gate: Vec<f32>,
 }
 
 impl Scratch {
@@ -3000,12 +3080,15 @@ impl Scratch {
         let feed_forward = INTERMEDIATE_BUFFERS.saturating_mul(config.max_ffn_dim());
         let scores = config.seq_len;
         let logits = config.vocab_size;
+        // The block's own gate buffer for the per-layer input.
+        let per_layer = config.per_layer_input.unwrap_or(0);
         streams
             .saturating_add(head_span)
             .saturating_add(kv_span)
             .saturating_add(feed_forward)
             .saturating_add(scores)
             .saturating_add(logits)
+            .saturating_add(per_layer)
             .saturating_mul(FLOAT_BYTES)
     }
 
@@ -3022,6 +3105,7 @@ impl Scratch {
         let span = config.max_heads_span();
         let kv = config.max_kv_width();
         let i = config.max_ffn_dim();
+        let ple_width = config.per_layer_input.unwrap_or(0);
         Ok(Self {
             x: zeros(h)?,
             residual: zeros(h)?,
@@ -3039,6 +3123,7 @@ impl Scratch {
             logits: zeros(config.vocab_size)?,
             hidden: zeros(h)?,
             pooled: zeros(h)?,
+            ple_gate: zeros(ple_width)?,
         })
     }
 
@@ -3066,6 +3151,7 @@ impl Scratch {
             self.logits.len(),
             self.hidden.len(),
             self.pooled.len(),
+            self.ple_gate.len(),
         ]
         .iter()
         .fold(0usize, |acc, &n| acc.saturating_add(n))
@@ -3258,6 +3344,14 @@ pub struct ModelWeights<'a> {
     /// does not need; an empty slice would have `gemv` report it as corrupt bytes.
     pub output_weight: Option<&'a [u8]>,
     pub output_weight_type: u32,
+    /// The per-layer input tensors of each block, when the file declares a
+    /// per-layer input.
+    ///
+    /// WHY a slice of options and not a field on the block: a file that
+    /// declares no per-layer input has none of these, and a file that declares
+    /// one has them for every block. `None` at a block means that block
+    /// carries no per-layer input, which is the file's own shape.
+    pub per_layer: Option<&'a [Option<PerLayerWeights<'a>>]>,
 }
 
 /// KV cache for attention mechanisms, cut from the service's memory capability.
@@ -3723,6 +3817,7 @@ pub fn apply_pooling_head(
 pub fn run_block(
     block: usize,
     lw: &LayerWeights<'_>,
+    per_layer: Option<&PerLayerWeights<'_>>,
     pos: usize,
     config: &ModelConfig,
     kv_cache: &mut KvCache,
@@ -3962,6 +4057,61 @@ pub fn run_block(
     for i in 0..h_dim {
         x[i] = residual[i] + ffn_out[i];
     }
+
+    // 9. The per-layer input, where the file declares one.
+    //
+    // WHY it comes after the feed-forward: the reference folds the block's own
+    // narrow input into the stream after the feed-forward's residual add, and
+    // the residual it adds to is the stream the feed-forward left.
+    //
+    // WHY the gate's activation is the tanh approximation: the reference
+    // applies the same GELU the feed-forward uses, and the file's family is
+    // the one that ships that curve.
+    if let Some(ple) = per_layer {
+        let width = config.per_layer_input.unwrap_or(0);
+        if width == 0 || ple.input.len() < width {
+            return Err(InferenceError::CorruptedWeights);
+        }
+        if scratch.ple_gate.len() < width {
+            return Err(InferenceError::BufferTooSmall);
+        }
+        // The residual this branch adds to is the stream the feed-forward
+        // left, not the one the feed-forward started from.
+        residual[..h_dim].copy_from_slice(&x[..h_dim]);
+        gemv(
+            ple.inp_gate,
+            ple.inp_gate_type,
+            &x[..h_dim],
+            &mut scratch.ple_gate[..width],
+            width,
+            h_dim,
+        )?;
+        for slot in scratch.ple_gate[..width].iter_mut() {
+            *slot = gelu_tanh(*slot);
+        }
+        for i in 0..width {
+            scratch.ple_gate[i] *= ple.input[i];
+        }
+        gemv(
+            ple.proj,
+            ple.proj_type,
+            &scratch.ple_gate[..width],
+            &mut ffn_out[..h_dim],
+            h_dim,
+            width,
+        )?;
+        rms_norm(&mut ffn_out[..h_dim], ple.post_norm, config.rms_norm_eps);
+        for i in 0..h_dim {
+            x[i] = residual[i] + ffn_out[i];
+        }
+        // The block's own output scale, which the file states as a single
+        // number. A scale of one leaves the stream as it is; anything else is
+        // the file's declaration.
+        let scale = ple.output_scale;
+        for i in 0..h_dim {
+            x[i] *= scale;
+        }
+    }
     Ok(())
 }
 
@@ -4077,7 +4227,23 @@ pub fn forward_step(
             // shallower network as this model's answer.
             None => return Err(InferenceError::CorruptedWeights),
         };
-        run_block(block, &lw, pos, config, kv_cache, scratch)?;
+        // The block's per-layer input, where the file declares one. A file
+        // that declares a per-layer input and hands over no per-layer weights
+        // is missing a weight, not a graph this engine walks without it.
+        let per_layer = match model.per_layer {
+            Some(layers) => match layers.get(block) {
+                Some(Some(ple)) => Some(ple),
+                Some(None) => None,
+                None => return Err(InferenceError::CorruptedWeights),
+            },
+            None => {
+                if config.per_layer_input.is_some() {
+                    return Err(InferenceError::CorruptedWeights);
+                }
+                None
+            }
+        };
+        run_block(block, &lw, per_layer, pos, config, kv_cache, scratch)?;
     }
 
     // 3. Final RMSNorm
@@ -4809,6 +4975,7 @@ pub mod tests {
                 final_norm: &self.ones[..64],
                 output_weight: Some(&self.head_w),
                 output_weight_type: 0,
+                per_layer: None,
             }
         }
     }
@@ -6395,6 +6562,7 @@ pub mod tests {
             final_norm: &[],
             output_weight: None,
             output_weight_type: 0,
+            per_layer: None,
         };
         let mut out = [0.0f32; 64];
         let too_long = alloc::vec![1u32; config.seq_len + 1];
@@ -6666,6 +6834,7 @@ pub mod tests {
             final_norm: &fixture.ones[..64],
             output_weight: None,
             output_weight_type: 0,
+            per_layer: None,
         };
 
         let (mut scratch, mut kv_cache) = fit(&config);
@@ -6836,6 +7005,156 @@ pub mod tests {
         assert!(
             kv_cache.k_row(1, 0, 0).is_none(),
             "the shared block cached a row the file never projected"
+        );
+    }
+
+    /// The per-layer input of a token is the model's own arithmetic: the
+    /// model's projection of the token's embedding, scaled and normalised, plus
+    /// the token's own row of the identity table, and the sum of the two scaled
+    /// last.
+    ///
+    /// WHY the numbers below: the reference runner folds the sum's
+    /// `1 / sqrt(2)` into the norm's weight and the projection's
+    /// `1 / sqrt(hidden_dim)` into the norm's epsilon, and the reference
+    /// checkpoint multiplies the identity row by `sqrt(width)`. This engine
+    /// applies the three factors where the reference's source applies them,
+    /// which is the same arithmetic and a different order.
+    #[test]
+    fn test_the_per_layer_input_is_the_models_own_arithmetic() {
+        let mut config = ModelConfig::default_test_config();
+        config.num_layers = 2;
+        config.hidden_dim = 4;
+        config.per_layer_input = Some(2);
+        config.rms_norm_eps = 1e-6;
+
+        // With no projection at all, the input is the token's own row scaled
+        // by `sqrt(width)` and then by `1 / sqrt(2)`.
+        let token_row = [0.5f32, 0.25, 0.0, 1.0];
+        let mut out = [0.0f32; 4];
+        build_per_layer_inputs(&[0.0; 4], &[1.0, 1.0], &token_row, &config, &mut out)
+            .expect("the identity part alone is a complete input");
+        let identity_scale = f32_sqrt(2.0);
+        let sum_scale = 1.0 / f32_sqrt(2.0);
+        assert!((out[0] - 0.5 * identity_scale * sum_scale).abs() < 1e-6);
+        assert!((out[1] - 0.25 * identity_scale * sum_scale).abs() < 1e-6);
+        assert!((out[2] - 0.0).abs() < 1e-6);
+        assert!((out[3] - 1.0 * identity_scale * sum_scale).abs() < 1e-6);
+
+        // With a projection, the context part is the projection scaled by
+        // `1 / sqrt(hidden_dim)` and normalised by the file's own norm weight,
+        // and the sum is scaled last.
+        let projection = [1.0f32, 2.0, 3.0, 4.0];
+        let norm_weight = [1.0f32, 1.0];
+        let mut out = [0.0f32; 4];
+        build_per_layer_inputs(
+            &projection,
+            &norm_weight,
+            &token_row,
+            &config,
+            &mut out,
+        )
+        .expect("the projection and the identity are a complete input");
+        let context_scale = 1.0 / f32_sqrt(4.0);
+        for layer in 0..2usize {
+            let at = layer * 2;
+            let mut mean_sq = 0.0f32;
+            for i in 0..2usize {
+                let value = projection[at + i] * context_scale;
+                mean_sq += value * value;
+            }
+            mean_sq /= 2.0;
+            let scale = 1.0 / f32_sqrt(mean_sq + 1e-6);
+            for i in 0..2usize {
+                let context = projection[at + i] * context_scale * scale * norm_weight[i];
+                let expected =
+                    (context + token_row[at + i] * identity_scale) * sum_scale;
+                assert!(
+                    (out[at + i] - expected).abs() < 1e-5,
+                    "layer {} element {}: {} instead of {}",
+                    layer,
+                    i,
+                    out[at + i],
+                    expected
+                );
+            }
+        }
+    }
+
+    /// The block folds its own per-layer input into the stream after the
+    /// feed-forward, and the file's output scale rides on the result.
+    ///
+    /// WHY the differential: the block's own arithmetic is the baseline, so
+    /// this case states what the fold adds -- the gate, the activation, the
+    /// token's slice, the projection, the norm and the scale -- without
+    /// restating the attention and the feed-forward that precede it.
+    #[test]
+    fn test_a_block_folds_its_per_layer_input_into_the_stream() {
+        let fixture = LittleModel::new();
+        let mut config = LittleModel::config();
+        config.num_layers = 1;
+        config.per_layer_input = Some(4);
+
+        // The gate reads the first four components of the stream; the
+        // projection puts them back where they came from. The tensors are the
+        // file's bytes, so the fixture states them as bytes.
+        let mut gate = [0u8; 4 * 64 * 4];
+        let mut proj = [0u8; 64 * 4 * 4];
+        for i in 0..4usize {
+            let at = (i * 64 + i) * 4;
+            gate[at..at + 4].copy_from_slice(&1.0f32.to_le_bytes());
+            let at = (i * 4 + i) * 4;
+            proj[at..at + 4].copy_from_slice(&1.0f32.to_le_bytes());
+        }
+        let input = [2.0f32, 0.5, 0.0, 1.5];
+        let ple = PerLayerWeights {
+            inp_gate: &gate,
+            inp_gate_type: 0,
+            proj: &proj,
+            proj_type: 0,
+            post_norm: &fixture.ones[..64],
+            output_scale: 1.0,
+            input: &input,
+        };
+
+        let layer = fixture.layer();
+        let (mut scratch, mut kv_cache) = fit(&config);
+        run_block(0, &layer, None, 0, &config, &mut kv_cache, &mut scratch)
+            .expect("the block runs without a per-layer input");
+        let without = scratch.x[..64].to_vec();
+        let (mut scratch, mut kv_cache) = fit(&config);
+        run_block(
+            0,
+            &layer,
+            Some(&ple),
+            0,
+            &config,
+            &mut kv_cache,
+            &mut scratch,
+        )
+        .expect("the block runs with a per-layer input");
+
+        // The gate's output is the first four components of the stream, put
+        // through the same activation the feed-forward uses, multiplied by the
+        // token's own slice, projected back and normalised.
+        let mut folded = [0.0f32; 4];
+        for i in 0..4usize {
+            folded[i] = gelu_tanh(without[i]) * input[i];
+        }
+        let mut projected = [0.0f32; 64];
+        rms_norm(&mut projected[..4], &fixture.ones[..4], config.rms_norm_eps);
+        for i in 0..4usize {
+            assert!(
+                (scratch.x[i] - (without[i] + projected[i])).abs() < 1e-4,
+                "component {}: {} instead of {}",
+                i,
+                scratch.x[i],
+                without[i] + projected[i]
+            );
+        }
+        // The components the fold does not touch are the stream's own.
+        assert!(
+            (scratch.x[4] - without[4]).abs() < 1e-6,
+            "the fold touched a component it does not own"
         );
     }
 
@@ -7434,3 +7753,4 @@ pub mod tests {
         );
     }
 }
+

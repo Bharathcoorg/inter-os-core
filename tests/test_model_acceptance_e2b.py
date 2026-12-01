@@ -896,6 +896,10 @@ def test_point_14_end_to_end_generation(gguf):
     No end-to-end generation from this file has been demonstrated on host or
     guest. The specific blockers, each with evidence, are assembled below and
     carried in the skip reason.
+
+    The graph the engine walks is now the file's: the shared key/value layers,
+    the tied head, the logit cap and the per-layer input are all read. What is
+    left is the file's own per-pair rotation factors and a measured run.
     """
     inference = read("inference.rs")
     weights = read("weights.rs")
@@ -905,30 +909,40 @@ def test_point_14_end_to_end_generation(gguf):
         "the blocker any more "
         f"(inference.rs:{line_of(inference, 'pub fn quantised_row_bytes(')})",
         "the file declares 20 shared key/value layers (15..34) and no "
-        "attn_k/attn_v/attn_k_norm of their own; the loader refuses a shared-KV "
-        "layer by the count the file stated "
-        f"(weights.rs:{line_of(weights, 'fn validate_block_geometry(')}) and the "
-        "engine names the declaration as unwalkable "
-        f"(inference.rs:{line_of(inference, 'pub fn unwalkable_graph_declaration(')})",
+        "attn_k/attn_v/attn_k_norm of their own; the loader reads such a block "
+        "without the tensors the file withholds and the engine reads the last "
+        "owner's cached rows of the same kind "
+        f"(weights.rs:{line_of(weights, 'fn validate_block_geometry(')}, "
+        f"inference.rs:{line_of(inference, 'pub fn kv_source_layer(')})",
         "the file declares a 256-wide per-layer input (embedding_length_per_layer_input) "
         "and every block ships inp_gate/proj/layer_output_scale/post_norm beyond "
-        "the loader's thirteen names "
-        f"(weights.rs:{line_of(weights, 'pub const BLOCK_QUANTISED')}); the engine "
-        "names that declaration as unwalkable too",
+        "the loader's thirteen names; the loader reads those four with their own "
+        "dtypes and the engine folds them into the stream after the "
+        "feed-forward "
+        f"(weights.rs:{line_of(weights, 'fn load_block_per_layer(')}, "
+        f"inference.rs:{line_of(inference, 'pub fn build_per_layer_inputs(')})",
         "per_layer_token_embd.weight is 1,321,205,760 B, 9.84x the per-mapping "
         "ceiling; the whole mapping is refused "
-        f"(weights.rs:{line_of(weights, 'fn read_raw_tensor(')}); a 5,040-byte row "
-        "loader exists "
+        f"(weights.rs:{line_of(weights, 'fn read_raw_tensor(')}); the run reads "
+        "the 5,040-byte row of the token it is on "
         f"(weights.rs:{line_of(weights, 'pub fn load_per_layer_token_embd_row(')}) "
-        "but the graph has no per-layer input path to consume it with",
-        "the file declares no output.weight head, so the generative path refuses "
-        "before it reads a tensor "
-        f"(weights.rs:{line_of(weights, 'fn run_generative_model')}); the file "
-        "also states final_logit_softcapping 30.0, a cap this engine's logits do "
-        "not apply",
-        "the engine's test target compiles at this HEAD and the service's own tests "
-        "pass; no guest or host run of this file has been measured, and host-backed "
-        "would still be host-backed",
+        "and the model's own projection and norm "
+        f"(weights.rs:{line_of(weights, 'pub fn load_per_layer_model_projection(')})",
+        "the file declares no output.weight head, and the engine reads the head "
+        "from the token embedding table the file ties it to "
+        f"(weights.rs:{line_of(weights, 'pub fn output_head_source(')}); the file "
+        "also states final_logit_softcapping 30.0, and that cap is applied to "
+        "the logits "
+        f"(inference.rs:{line_of(inference, 'pub fn softcap_logits(')})",
+        "REMAINING BLOCKER: the file ships a top-level rope_freqs.weight of 256 "
+        "F32 values -- the per-pair frequency factors the full-attention layers "
+        "rotate by -- and this engine's rotary positions do not read them yet "
+        f"(inference.rs:{line_of(inference, 'pub fn apply_rope(')}); the "
+        "positions the engine computes are therefore not yet the model's own",
+        "REMAINING BLOCKER: no host or guest run of this file has been measured. "
+        "The engine's test target compiles at this HEAD and the service's own "
+        "tests pass, and the last guest run answered a declaration-only notice; "
+        "a run that generates tokens from this file has not been observed",
     ]
     pytest.skip("NOT VERIFIED / BLOCKED: end-to-end generation is not demonstrated. "
                 + "; ".join(evidence))
