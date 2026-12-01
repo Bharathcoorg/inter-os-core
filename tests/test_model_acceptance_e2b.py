@@ -36,9 +36,13 @@ method.
 
 import re
 import struct
+import sys
 from pathlib import Path
 
 import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import model_artifacts  # noqa: E402 - the resolver sits beside this suite
 
 ROOT = Path(__file__).resolve().parents[1]
 SERVICE = ROOT / "userspace" / "system-service" / "src"
@@ -500,11 +504,23 @@ def row_defects(parsed: dict, weights: str) -> list:
 
 @pytest.fixture(scope="module")
 def gguf():
-    path = MODELS / ARTIFACT
-    if not path.exists():
+    """The genuine Gemma 4 E2B artifact, wherever this host keeps it.
+
+    WHY the resolver and not a fixed path: the published weights are not
+    committed to the repository. They live in the depot under `models/`, and a
+    suite that looked only under `target/verify/models/` reported the measured
+    artifact as absent on a host that holds it -- and a skipped case is a failed
+    case in this repository's contract runner. The resolver finds the file by
+    name in either root and checks a depot file against the digest the
+    catalogue measured from it; the suite's own pinned size, architecture and
+    tensor count are checked below.
+    """
+    try:
+        path = model_artifacts.measured_artifact(ARTIFACT)
+    except model_artifacts.ArtifactMissing as missing:
         pytest.skip(
-            f"{ARTIFACT} is absent at {path}. This suite measures the genuine "
-            "Gemma 4 E2B artifact and never substitutes a smaller fixture."
+            f"{missing}. This suite measures the genuine Gemma 4 E2B artifact "
+            "and never substitutes a smaller fixture."
         )
     return parse_gguf(path)
 
@@ -926,10 +942,11 @@ def test_point_15_synthetic_fixtures_are_never_presented_as_this_model(gguf):
     D7 test pins that). The EG2 artifact is a different model this suite's
     identity gate rejects (proved in the meta-test).
     """
-    tiny_path = MODELS / TINY_FIXTURE
-    if not tiny_path.exists():
-        pytest.skip(f"{TINY_FIXTURE} absent at {tiny_path}; the on-disk synthetic "
-                    "label cannot be measured. No substitute is used.")
+    try:
+        tiny_path = model_artifacts.resolve(TINY_FIXTURE)
+    except model_artifacts.ArtifactMissing as missing:
+        pytest.skip(f"{missing}; the on-disk synthetic label cannot be measured. "
+                    "No substitute is used.")
     tiny = parse_gguf(tiny_path)
     assert tiny["size"] == 521_536
     assert tiny["meta"]["general.name"] == "InterOS synthetic Gemma fixture"

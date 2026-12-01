@@ -23,10 +23,30 @@ into a copy and shows the detector parts; a gate nobody has seen fail is a comme
 
 import re
 import struct
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import model_artifacts  # noqa: E402 - the resolver sits beside this suite
 
 ROOT = Path(__file__).resolve().parents[1]
 SERVICE = ROOT / "userspace" / "system-service" / "src"
+
+
+def _published_300m_path() -> Path:
+    """The published EmbeddingGemma 300M file's path on this host.
+
+    WHY the resolver and not a fixed path: the published weights live in the
+    depot under `models/` and are not committed to the repository, while
+    `target/verify/models/` holds only the synthetic parser fixtures. An
+    artifact that is absent everywhere is still a defect here -- this suite
+    fails closed rather than skipping -- but the depot is searched before the
+    artifact is declared missing.
+    """
+    try:
+        return model_artifacts.resolve("embeddinggemma-300M-Q8_0.gguf")
+    except model_artifacts.ArtifactMissing:
+        return ROOT / "target" / "verify" / "models" / "embeddinggemma-300M-Q8_0.gguf"
 
 # The eight GGML dtype ids `quantised_row_bytes` gives a row layout to. 0, 8, 12
 # and 35 are the ones the published files use; 1, 2, 13 and 14 are read because
@@ -749,7 +769,7 @@ def _gemma_declared_architecture_defects(inference: str, weights: str, lib: str,
         defects.append("ModelConfig::from_gguf does not consult check_admission with declared file_type")
 
     # Binary GGUF assertions: fail loudly if model artifact is missing
-    real_path = model_path if model_path is not None else Path("target/verify/models/embeddinggemma-300M-Q8_0.gguf")
+    real_path = model_path if model_path is not None else _published_300m_path()
     if not real_path.exists():
         defects.append(f"Model file {real_path} not found: binary GGUF header verification requires declared artifact")
     else:

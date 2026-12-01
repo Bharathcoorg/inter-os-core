@@ -35,9 +35,13 @@ never used or cited here; `target/verify/tensor_offsets.py` is the lead's method
 
 import re
 import struct
+import sys
 from pathlib import Path
 
 import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import model_artifacts  # noqa: E402 - the resolver sits beside this suite
 
 ROOT = Path(__file__).resolve().parents[1]
 SERVICE = ROOT / "userspace" / "system-service" / "src"
@@ -431,11 +435,23 @@ def refusal_defects(inference: str, weights: str) -> list:
 
 @pytest.fixture(scope="module")
 def gguf():
-    path = MODELS / ARTIFACT
-    if not path.exists():
+    """The genuine EmbeddingGemma 2 artifact, wherever this host keeps it.
+
+    WHY the resolver and not a fixed path: the published weights are not
+    committed to the repository. They live in the depot under `models/`, and a
+    suite that looked only under `target/verify/models/` reported the measured
+    artifact as absent on a host that holds it -- and a skipped case is a failed
+    case in this repository's contract runner. The resolver finds the file by
+    name in either root and checks a depot file against the digest the
+    catalogue measured from it; the suite's own pinned size, architecture and
+    tensor count are checked below.
+    """
+    try:
+        path = model_artifacts.measured_artifact(ARTIFACT)
+    except model_artifacts.ArtifactMissing as missing:
         pytest.skip(
-            f"{ARTIFACT} is absent at {path}. This suite measures the genuine "
-            "EmbeddingGemma 2 artifact and never substitutes a smaller fixture."
+            f"{missing}. This suite measures the genuine EmbeddingGemma 2 "
+            "artifact and never substitutes a smaller fixture."
         )
     return parse_gguf(path)
 
@@ -803,8 +819,12 @@ def test_point_15_synthetic_fixtures_are_never_presented_as_this_model(gguf):
     candidates = string_list(gguf_src, "pub const MODEL_CANDIDATE_PATHS: &[&str] = &[")
     assert not any("gemma-tiny" in path for path in candidates)
     assert 'PATH_EMBEDDING_MODEL_DATA: &str = "/data/models/embeddinggemma-2.gguf"' in gguf_src
-    pred_path = MODELS / PREDECESSOR
-    if pred_path.exists():
+    pred_path = None
+    try:
+        pred_path = model_artifacts.measured_artifact(PREDECESSOR)
+    except model_artifacts.ArtifactMissing:
+        pred_path = None
+    if pred_path is not None:
         pred = parse_gguf(pred_path)
         assert pred["size"] == 333_590_944
         assert pred["meta"]["general.architecture"] == "gemma-embedding"

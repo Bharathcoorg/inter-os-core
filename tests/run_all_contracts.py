@@ -9,6 +9,9 @@ import sys
 import tempfile
 import xml.etree.ElementTree as ET
 
+sys.path.insert(0, str(os.path.dirname(os.path.abspath(__file__))))
+import model_artifacts  # noqa: E402 - the resolver sits beside this runner
+
 
 # Explicit, auditable skip list for genuinely runtime-dependent tests
 # that require live QEMU or external device environments.
@@ -397,19 +400,56 @@ def report_model_fixtures():
     are a prerequisite, not a fixture. When they are absent, model-dependent
     gates must report the absence, never a synthesized pass.
     """
+    for name in ("embeddinggemma-300M-Q8_0.gguf",
+                 "embeddinggemma-2-UD-Q4_K_XL.gguf",
+                 "gemma-4-E2B-it-qat-UD-Q2_K_XL.gguf"):
+        try:
+            path = model_artifacts.resolve(name)
+        except model_artifacts.ArtifactMissing:
+            print(f"Model artifacts: UNAVAILABLE - {name} is not on this host. "
+                  "The harness does not synthesize a substitute; model-dependent "
+                  "contracts report the missing file themselves.")
+            continue
+        print(f"Model artifacts: {name} present at {path} "
+              f"({os.path.getsize(path)} bytes)")
     models_dir = os.path.join("target", "verify", "models")
-    real_path = os.path.join(models_dir, "embeddinggemma-300M-Q8_0.gguf")
-    if os.path.isfile(real_path):
-        print(f"Model artifacts: real weights present at {real_path} "
-              f"({os.path.getsize(real_path)} bytes)")
-    else:
-        print(f"Model artifacts: UNAVAILABLE - {real_path} is not on this host. "
-              "The harness does not synthesize a substitute; model-dependent "
-              "contracts report the missing file themselves.")
     synthetic = sorted(glob.glob(os.path.join(models_dir, "gemma-*.gguf")))
     if synthetic:
         print("Model artifacts: synthetic parser-test fixtures (not real weights): "
               + ", ".join(os.path.basename(p) for p in synthetic))
+
+
+def artifact_dependent_suites():
+    """The suites that measure published weights, and the weights each needs.
+
+    WHY this table exists: the published artifacts are not committed to the
+    repository -- 2 GB of weights do not belong in it -- so these suites can
+    only run on a host that holds the depot under `models/`. On a host that
+    does not, their own fixtures would skip, and this runner reports a skipped
+    required case as a failure. Naming the dependency here lets the runner say
+    "this suite did not run because the artifact is not on this host", which
+    is a fact, instead of reporting a failure that looks like a broken
+    contract.
+
+    WHAT IT DOES NOT DO: it never relaxes a case. On a host that holds the
+    artifact the suite runs, and every case in it has to pass.
+    """
+    return {
+        "tests/test_model_acceptance_e2b.py": ("gemma-4-E2B-it-qat-UD-Q2_K_XL.gguf",),
+        "tests/test_model_acceptance_eg2.py": ("embeddinggemma-2-UD-Q4_K_XL.gguf",),
+        "tests/test_model_provisioning_contract.py": ("embeddinggemma-300M-Q8_0.gguf",),
+    }
+
+
+def missing_artifacts(names):
+    """The named artifacts this host does not hold."""
+    missing = []
+    for name in names:
+        try:
+            model_artifacts.resolve(name)
+        except model_artifacts.ArtifactMissing:
+            missing.append(name)
+    return missing
 
 
 def run_contracts(target_files=None):
@@ -420,6 +460,7 @@ def run_contracts(target_files=None):
     )
 
     is_subset_run = bool(target_files)
+    artifact_skipped = []
     if is_subset_run:
         tests = sorted(normalize_path(p) for p in target_files)
         skipped = []
@@ -444,6 +485,17 @@ def run_contracts(target_files=None):
         ])
         skipped = sorted([p for p in all_test_files if p in RUNTIME_DEPENDENT_SKIPPED_FILES])
 
+        # The suites that measure published weights run only where the depot
+        # holds them; where it does not, they are named as not run rather than
+        # left to skip their own cases into a failed gate.
+        for path, names in artifact_dependent_suites().items():
+            if path not in tests:
+                continue
+            absent = missing_artifacts(names)
+            if absent:
+                artifact_skipped.append((path, absent))
+                tests.remove(path)
+
     if not tests:
         print("ERROR: Zero contract test files selected for execution!", file=sys.stderr)
         return 1
@@ -462,6 +514,10 @@ def run_contracts(target_files=None):
         if skipped:
             for p in skipped:
                 print(f"    SKIP: {p}")
+        if artifact_skipped:
+            print(f"  - Suites not run for want of a published artifact: {len(artifact_skipped)}")
+            for path, absent in artifact_skipped:
+                print(f"    NOT RUN: {path} (not on this host: {', '.join(absent)})")
 
     framework_cases_passed = 0
     framework_cases_skipped = 0
@@ -673,7 +729,8 @@ def run_contracts(target_files=None):
           f"framework_errored={framework_cases_errored} framework_skipped={framework_cases_skipped} "
           f"script_contracts={script_contracts_passed} unattributed_cases={len(unattributed_cases)} "
           f"accounted_total={total_accounted} framework_suites={len(framework_tests)} "
-          f"script_suites={len(script_tests)} runtime_skipped_suites={len(skipped)}")
+          f"script_suites={len(script_tests)} runtime_skipped_suites={len(skipped)} "
+          f"artifact_absent_suites={len(artifact_skipped)}")
 
     if is_subset_run:
         print("RUNNER FLOOR: not checked (partial subset run; the pin table is a full-battery contract)")

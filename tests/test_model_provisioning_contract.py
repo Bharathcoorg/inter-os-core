@@ -66,7 +66,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import model_artifacts  # noqa: E402 - the resolver sits beside this suite
 import model_provisioning as mp  # noqa: E402
 
 STAGING_DIR = ROOT / "target" / "verify" / "provisioning"
@@ -76,7 +78,13 @@ STAGING_DIR = ROOT / "target" / "verify" / "provisioning"
 MASTER_DATA_DISK = "inter-os-data-master.img"
 
 # The published weights, and the size the whole repository quotes.
-REAL_MODEL_PATH = ROOT / "target" / "verify" / "models" / "embeddinggemma-300M-Q8_0.gguf"
+#
+# WHY the path is resolved rather than fixed: the published weights are not
+# committed to the repository. They live in the depot under `models/`, and the
+# build's own directory holds only the synthetic parser fixtures, so a fixed
+# path under `target/verify/models/` reported the artifact as absent on a host
+# that holds it.
+REAL_MODEL_NAME = "embeddinggemma-300M-Q8_0.gguf"
 REAL_MODEL_BYTES = 333_590_944
 
 # A device small enough to write on every run and still hold a 300 KiB payload plus
@@ -685,19 +693,25 @@ class TestGateIsRegistered(_ProvisioningCase):
 
 
 class TestRealPublishedWeights(_ProvisioningCase):
-    """The 333 MB artifact itself, opt-in because of what it costs the host."""
+    """The 333 MB artifact itself, on the host that holds it.
+
+    WHY the artifact is the gate and not an environment variable: the case
+    writes the published weights to a real disk image and reads them back, and
+    a host that holds the artifact has the disk to do it on. A host that does
+    not hold the artifact cannot run the case at all, and that is stated
+    rather than hidden behind a flag that silently skips the evidence.
+    """
 
     def test_real_model_round_trips_onto_a_provisioned_disk(self):
-        if os.environ.get("INTEROS_PROVISIONING_REAL_MODEL") != "1":
-            self.skipTest(
-                "writes the published 333,590,944-byte model to a real disk; run with "
-                "INTEROS_PROVISIONING_REAL_MODEL=1")
-        if not REAL_MODEL_PATH.is_file():
-            self.skipTest("{} is not on this host".format(REAL_MODEL_PATH))
-        size = REAL_MODEL_PATH.stat().st_size
+        try:
+            real_model_path = model_artifacts.measured_artifact(REAL_MODEL_NAME)
+        except model_artifacts.ArtifactMissing as missing:
+            self.skipTest("{}; the published weights are not committed to the "
+                          "repository".format(missing))
+        size = real_model_path.stat().st_size
         self.assertEqual(size, REAL_MODEL_BYTES,
                          "the published weights this repository quotes")
-        with open(REAL_MODEL_PATH, "rb") as handle:
+        with open(real_model_path, "rb") as handle:
             self.assertEqual(handle.read(4), b"GGUF")
 
         image = self.staged("real-weights.img")
@@ -708,7 +722,7 @@ class TestRealPublishedWeights(_ProvisioningCase):
             mp.fit_total_sectors(size, 64 * 1024 * 1024))
         self.assertGreater(free, needed + (256 * 1024 * 1024),
                            "{} bytes free and the image needs {}".format(free, needed))
-        report = mp.provision([(str(REAL_MODEL_PATH), "/data/models/embeddinggemma-2.gguf")],
+        report = mp.provision([(str(real_model_path), "/data/models/embeddinggemma-2.gguf")],
                               str(image), headroom_mib=64, log=lambda message: None)
         try:
             self.assertTrue(report["ok"], report["problems"])
