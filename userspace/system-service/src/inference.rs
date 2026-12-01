@@ -3273,10 +3273,21 @@ pub struct LayerWeights<'a> {
     pub ffn_up: &'a [u8],
     pub ffn_down: &'a [u8],
     pub post_ffn_norm: &'a [f32],
-    /// The GGML type every quantised tensor in this block declares. The loader
-    /// reads it from the file's own tensor descriptors and refuses a block whose
-    /// matrices disagree with it, so this is never a number the engine picked.
-    pub weight_type: u32,
+    /// The GGML type the attention family's quantised tensors declare. The
+    /// loader reads it from the file's own tensor descriptors and refuses a
+    /// family whose members disagree with it, so this is never a number the
+    /// engine picked.
+    ///
+    /// WHY the block carries two types and not one: a published file may
+    /// quantise its attention matrices one way and its feed-forward matrices
+    /// another. The Gemma 4 E2B file declares its attention in Q4_0 and its
+    /// second half's feed-forward in TQ2_0, so a block that insists on one
+    /// type for all seven matrices refuses a file the engine can read. What
+    /// must not happen is a tensor being dequantised with a neighbour's
+    /// layout, so the rule is per family and not per block.
+    pub attn_weight_type: u32,
+    /// The GGML type the feed-forward family's quantised tensors declare.
+    pub ffn_weight_type: u32,
 }
 
 impl<'a> LayerWeights<'a> {
@@ -3329,11 +3340,15 @@ impl<'a> LayerWeights<'a> {
     /// a block no key/value tensor of its own, because it reads another block's
     /// cached rows. A check that demanded them would refuse every shared block
     /// the published Gemma 4 checkpoints declare.
+    ///
+    /// WHY the attention family's type is the one counted here: the four
+    /// projections are one family, and the loader refuses a family whose members
+    /// disagree -- so a single type describes all four of them.
     fn projections_hold(&self, span: usize, kv_dim: usize, hidden_dim: usize, shares_kv: bool) -> bool {
-        let Some(stream_row_bytes) = quantised_row_bytes(self.weight_type, hidden_dim) else {
+        let Some(stream_row_bytes) = quantised_row_bytes(self.attn_weight_type, hidden_dim) else {
             return false;
         };
-        let Some(span_row_bytes) = quantised_row_bytes(self.weight_type, span) else {
+        let Some(span_row_bytes) = quantised_row_bytes(self.attn_weight_type, span) else {
             return false;
         };
         let holds = |bytes: &[u8], rows: usize, row_bytes: usize| {
@@ -3957,12 +3972,12 @@ pub fn run_block(
     // file's `head_count x key_length`, which is not the stream width when the
     // heads are decoupled from it; K and V span only the rows this layer's
     // declared key/value heads take.
-    gemv(lw.attn_q, lw.weight_type, &x_norm[..h_dim], &mut q[..span], span, h_dim)?;
+    gemv(lw.attn_q, lw.attn_weight_type, &x_norm[..h_dim], &mut q[..span], span, h_dim)?;
     // A shared block projects no key or value of its own: the file ships it
     // neither, and the rows it reads were written by the block that owns them.
     if !shares_kv {
-        gemv(lw.attn_k, lw.weight_type, &x_norm[..h_dim], &mut k[..kv_dim], kv_dim, h_dim)?;
-        gemv(lw.attn_v, lw.weight_type, &x_norm[..h_dim], &mut v_vec[..kv_dim], kv_dim, h_dim)?;
+        gemv(lw.attn_k, lw.attn_weight_type, &x_norm[..h_dim], &mut k[..kv_dim], kv_dim, h_dim)?;
+        gemv(lw.attn_v, lw.attn_weight_type, &x_norm[..h_dim], &mut v_vec[..kv_dim], kv_dim, h_dim)?;
     }
 
     // 3. Per-head QK norm, when the file declares one. Gemma 3 and the published
@@ -4099,7 +4114,7 @@ pub fn run_block(
     // 7. Output projection, post-attention norm, residual add. The projection
     // consumes the whole query span -- `head_count x key_length` weights per
     // row, which is the width `attn_out` holds -- and returns the stream width.
-    gemv(lw.attn_o, lw.weight_type, &attn_out[..span], &mut attn_proj[..h_dim], h_dim, span)?;
+    gemv(lw.attn_o, lw.attn_weight_type, &attn_out[..span], &mut attn_proj[..h_dim], h_dim, span)?;
     rms_norm(&mut attn_proj[..h_dim], lw.post_attn_norm, config.rms_norm_eps);
     for i in 0..h_dim {
         x[i] = residual[i] + attn_proj[i];
@@ -4109,8 +4124,8 @@ pub fn run_block(
     residual[..h_dim].copy_from_slice(&x[..h_dim]);
     x_norm[..h_dim].copy_from_slice(&x[..h_dim]);
     rms_norm(&mut x_norm[..h_dim], lw.ffn_norm, config.rms_norm_eps);
-    gemv(lw.ffn_gate, lw.weight_type, &x_norm[..h_dim], &mut gate[..inter_dim], inter_dim, h_dim)?;
-    gemv(lw.ffn_up, lw.weight_type, &x_norm[..h_dim], &mut up[..inter_dim], inter_dim, h_dim)?;
+    gemv(lw.ffn_gate, lw.ffn_weight_type, &x_norm[..h_dim], &mut gate[..inter_dim], inter_dim, h_dim)?;
+    gemv(lw.ffn_up, lw.ffn_weight_type, &x_norm[..h_dim], &mut up[..inter_dim], inter_dim, h_dim)?;
     match config.activation {
         ActivationType::SwiGLU => {
             swiglu(&gate[..inter_dim], &up[..inter_dim], &mut ffn_hidden[..inter_dim]);
@@ -4119,7 +4134,7 @@ pub fn run_block(
             geglu(&gate[..inter_dim], &up[..inter_dim], &mut ffn_hidden[..inter_dim]);
         }
     }
-    gemv(lw.ffn_down, lw.weight_type, &ffn_hidden[..inter_dim], &mut ffn_out[..h_dim], h_dim, inter_dim)?;
+    gemv(lw.ffn_down, lw.ffn_weight_type, &ffn_hidden[..inter_dim], &mut ffn_out[..h_dim], h_dim, inter_dim)?;
     rms_norm(&mut ffn_out[..h_dim], lw.post_ffn_norm, config.rms_norm_eps);
     for i in 0..h_dim {
         x[i] = residual[i] + ffn_out[i];
@@ -5030,7 +5045,8 @@ pub mod tests {
                 ffn_up: &self.ffn_gate_w,
                 ffn_down: &self.ffn_down_w,
                 post_ffn_norm: &self.ones[..64],
-                weight_type: 0, // F32
+                attn_weight_type: 0, // F32
+                ffn_weight_type: 0, // F32
             }
         }
 

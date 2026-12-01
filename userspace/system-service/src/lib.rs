@@ -4946,13 +4946,13 @@ fn file_embed_notice<'a>(error: &FileEmbedError, buf: &'a mut [u8]) -> (u32, &'a
             STATUS_UNSUPPORTED
         }
         FileEmbedError::Load(weights::LoadError::MixedBlockDtype(name, a, b)) => {
-            notice.word(b"Embedding refused: the block at ");
+            notice.word(b"Embedding refused: the tensor at ");
             notice.word(name.as_bytes());
-            notice.word(b" splits across quantisations ");
+            notice.word(b" splits its own family across quantisations ");
             notice.number(*a);
             notice.word(b" and ");
             notice.number(*b);
-            notice.word(b", and one block runs with one type.");
+            notice.word(b", and one family is read with one type.");
             STATUS_UNSUPPORTED
         }
         FileEmbedError::Load(weights::LoadError::TensorAbsent(name, _)) => {
@@ -7164,7 +7164,8 @@ mod tests {
             ffn_up: &ffn_gate_w,
             ffn_down: &ffn_down_w,
             post_ffn_norm: &ones,
-            weight_type: 0,
+            attn_weight_type: 0,
+            ffn_weight_type: 0,
         };
         // A slice and not a fixed array: the block count belongs to the config,
         // and an array literal could only ever describe the model it was written

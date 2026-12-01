@@ -22,9 +22,16 @@
 //! tensor's `tensor_type` is what the file states for it, and it is passed through
 //! to `gemv` and `embedding_row_into` unchanged. A dtype this engine has no row
 //! layout for is refused by its number rather than read as a neighbour's type, and
-//! a block whose matrices declare two different types is refused outright -- a
-//! `LayerWeights` carries one `weight_type` precisely so that a mixed block cannot
-//! be answered with the wrong dequantiser.
+//! a family of tensors that declares two different types is refused outright --
+//! `LayerWeights` carries one `weight_type` per family precisely so that a mixed
+//! family cannot be answered with the wrong dequantiser.
+//!
+//! WHY a family and not a single type for the whole block: the published Gemma 4
+//! E2B file declares its attention matrices in Q4_0 and the feed-forward matrices
+//! of its second half in TQ2_0, so a block that insisted on one type for all seven
+//! matrices would refuse a file the engine can read. The rule that must not
+//! break is that no tensor is ever dequantised with a neighbour's layout, so the
+//! attention family and the feed-forward family are each checked on their own.
 //!
 //! Strictly `#![no_std]` with `alloc`: the per-block buffers are heap, the
 //! descriptor table is heap, and neither is on a 256 KiB service stack.
@@ -112,10 +119,16 @@ pub enum LoadError {
     /// The name is the tensor's, so the answer says which one the file quantised
     /// in a way this build cannot read.
     UnsupportedDtype(&'static str, u32),
-    /// A block's matrices do not all declare the same dtype. `LayerWeights` carries
-    /// one `weight_type`, so a file that split a block across two quantisations is
-    /// not a block this engine can run, and guessing one of them would dequantise
-    /// the other with the wrong scale.
+    /// A family of the block's matrices does not all declare the same dtype.
+    /// `LayerWeights` carries one `weight_type` per family, so a file that split
+    /// a family across two quantisations is not a block this engine can run, and
+    /// guessing one of them would dequantise the other with the wrong scale.
+    ///
+    /// WHY a family and not the whole block: the published Gemma 4 E2B file
+    /// quantises its attention matrices in Q4_0 and the feed-forward matrices of
+    /// its second half in TQ2_0. Those are two families that each agree, so the
+    /// file is read; a family that disagreed with itself would still be refused
+    /// here, because the two numbers are the ones the report needs.
     MixedBlockDtype(&'static str, u32, u32),
     /// The file declared `general.alignment` as something no GGUF file can have.
     /// Carries the number the file stated.
@@ -791,9 +804,11 @@ pub struct BlockSlot {
     ffn_gate: Vec<u8>,
     ffn_up: Vec<u8>,
     ffn_down: Vec<u8>,
-    /// The dtype every quantised matrix in this block declared, taken from the
-    /// descriptors and never from a guess.
-    weight_type: u32,
+    /// The dtype the attention family's quantised matrices declared, taken from
+    /// the descriptors and never from a guess.
+    attn_weight_type: u32,
+    /// The dtype the feed-forward family's quantised matrices declared.
+    ffn_weight_type: u32,
     /// The per-layer input's own gate, `hidden -> per_layer_input` wide.
     ple_inp_gate: Vec<u8>,
     ple_inp_gate_type: u32,
@@ -868,7 +883,8 @@ impl BlockSlot {
             ffn_up: &self.ffn_up,
             ffn_down: &self.ffn_down,
             post_ffn_norm: &self.post_ffn_norm,
-            weight_type: self.weight_type,
+            attn_weight_type: self.attn_weight_type,
+            ffn_weight_type: self.ffn_weight_type,
         }
     }
 
@@ -1116,7 +1132,15 @@ impl<S: PositionRead> WeightReader<S> {
             }
         }
 
-        let mut declared: Option<u32> = None;
+        // The block's quantised matrices are read as two families: the four
+        // attention projections and the three feed-forward matrices. Each
+        // family must declare one dtype of its own, because a tensor is
+        // dequantised with its family's layout and never with a neighbour's.
+        // The published Gemma 4 E2B file declares its attention in Q4_0 and
+        // the feed-forward of its second half in TQ2_0 -- two families that each
+        // agree, so the file is read rather than refused.
+        let mut attn_declared: Option<u32> = None;
+        let mut ffn_declared: Option<u32> = None;
         for suffix in BLOCK_QUANTISED {
             let name = block_tensor_name(index, suffix, &mut [0u8; MAX_NAME_BYTES])
                 .ok_or(LoadError::BadShape(suffix, 0, MAX_NAME_BYTES as u64))?
@@ -1135,12 +1159,20 @@ impl<S: PositionRead> WeightReader<S> {
             if quantised_row_bytes(handle.dtype, handle.cols as usize).is_none() {
                 return Err(LoadError::UnsupportedDtype(suffix, handle.dtype));
             }
-            if let Some(existing) = declared {
+            // The family is the tensor's own name: `attn_*` is the attention
+            // family and `ffn_*` is the feed-forward family. A family that
+            // disagrees with itself is refused by the two numbers.
+            let family = if suffix.starts_with("attn_") {
+                &mut attn_declared
+            } else {
+                &mut ffn_declared
+            };
+            if let Some(existing) = *family {
                 if existing != handle.dtype {
                     return Err(LoadError::MixedBlockDtype(suffix, handle.dtype, existing));
                 }
             } else {
-                declared = Some(handle.dtype);
+                *family = Some(handle.dtype);
             }
             let raw = self.read_raw_tensor(suffix, handle)?;
             match *suffix {
@@ -1154,8 +1186,12 @@ impl<S: PositionRead> WeightReader<S> {
                 _ => return Err(LoadError::TensorAbsent(suffix, Some(index))),
             }
         }
-        self.slot.weight_type = declared.ok_or(LoadError::TensorAbsent(
+        self.slot.attn_weight_type = attn_declared.ok_or(LoadError::TensorAbsent(
             BLOCK_QUANTISED[0],
+            Some(index),
+        ))?;
+        self.slot.ffn_weight_type = ffn_declared.ok_or(LoadError::TensorAbsent(
+            "ffn_gate.weight",
             Some(index),
         ))?;
 
@@ -3131,10 +3167,11 @@ pub mod tests {
         let first = reader.load_block(0).expect("block 0 reads");
         rust_std::println!(
             "BLOCK 0: {} tensors, {} bytes into the slot (dtype the file declares: {})",
-            first.tensors_read, first.bytes_read, reader.block().weight_type
+            first.tensors_read, first.bytes_read, reader.block().attn_weight_type
         );
         assert_eq!(first.tensors_read, 13);
-        assert_eq!(reader.block().weight_type, 8);
+        assert_eq!(reader.block().attn_weight_type, 8);
+        assert_eq!(reader.block().ffn_weight_type, 8);
         assert_eq!(reader.block().attn_k.len(), 256 * 816, "K is 256 rows of Q8_0 768");
         assert_eq!(reader.block().attn_q_norm.len(), 256, "one head of q-norm");
         assert_eq!(reader.block().attn_k_norm.len(), 256, "one head of k-norm");
