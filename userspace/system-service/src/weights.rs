@@ -861,6 +861,14 @@ pub struct WeightReader<S: PositionRead> {
     /// against the layer's OWN declared ffn width, key/value head counts and sliding
     /// flag, and refuse a shared-key/value layer the engine's cache cannot honour.
     geometry: Option<crate::gguf::GgufModelInfo>,
+    /// The layers that hold a key/value projection of their own, when the file
+    /// declares that the rest share another layer's.
+    ///
+    /// WHY the loader is told: a shared block ships no `attn_k`/`attn_v`
+    /// tensor, so the loader has to know that their absence is the file's
+    /// declaration and not a missing tensor. `None` keeps the reader's own
+    /// reading: every block has a key and a value of its own.
+    shared_kv_owning_layers: Option<usize>,
 }
 
 impl<S: PositionRead> WeightReader<S> {
@@ -881,6 +889,7 @@ impl<S: PositionRead> WeightReader<S> {
             tensors_read: 0,
             peak_slot_bytes: 0,
             geometry: None,
+            shared_kv_owning_layers: None,
         }
     }
 
@@ -894,6 +903,26 @@ impl<S: PositionRead> WeightReader<S> {
     /// walk the vocabulary a second time.
     pub fn set_layer_geometry(&mut self, info: &crate::gguf::GgufModelInfo) {
         self.geometry = Some(*info);
+    }
+
+    /// Tells the loader how many of the file's blocks hold a key/value
+    /// projection of their own; the rest read another block's cached rows.
+    ///
+    /// WHY the count comes from the caller: the caller already built the
+    /// engine's configuration from the file's own declaration, and the loader
+    /// would otherwise have to walk the metadata a second time to learn the
+    /// same number.
+    pub fn set_shared_kv_layers(&mut self, owning_layers: usize) {
+        self.shared_kv_owning_layers = Some(owning_layers);
+    }
+
+    /// Whether the file declares this block as sharing another block's key and
+    /// value.
+    fn block_shares_kv(&self, index: usize) -> bool {
+        match self.shared_kv_owning_layers {
+            Some(owning) => index >= owning,
+            None => false,
+        }
     }
 
     pub fn table(&self) -> &TensorTable {
@@ -956,6 +985,9 @@ impl<S: PositionRead> WeightReader<S> {
     pub fn load_block(&mut self, index: usize) -> Result<BlockRead, LoadError> {
         self.slot.release();
         let before = self.tensors_read;
+        // A shared block ships no key/value tensor of its own: the file states
+        // that it reads another block's cached rows.
+        let shares_kv = self.block_shares_kv(index);
 
         // When the caller handed over the file's per-layer declaration, this block is
         // checked against its OWN geometry before a byte is read: a shared-key/value
@@ -1003,10 +1035,17 @@ impl<S: PositionRead> WeightReader<S> {
             let name = block_tensor_name(index, suffix, &mut [0u8; MAX_NAME_BYTES])
                 .ok_or(LoadError::BadShape(suffix, 0, MAX_NAME_BYTES as u64))?
                 .to_vec();
-            let handle = self
-                .table
-                .locate(&name)
-                .ok_or(LoadError::TensorAbsent(suffix, Some(index)))?;
+            let handle = match self.table.locate(&name) {
+                Some(handle) => handle,
+                // A shared block declares no key or value of its own: the file
+                // states that this block reads another block's cached rows.
+                // Reading it as a missing tensor would refuse the published
+                // Gemma 4 checkpoints for a graph the file describes.
+                None if shares_kv && (*suffix == "attn_k.weight" || *suffix == "attn_v.weight") => {
+                    continue;
+                }
+                None => return Err(LoadError::TensorAbsent(suffix, Some(index))),
+            };
             if quantised_row_bytes(handle.dtype, handle.cols as usize).is_none() {
                 return Err(LoadError::UnsupportedDtype(suffix, handle.dtype));
             }
@@ -1094,21 +1133,14 @@ impl<S: PositionRead> WeightReader<S> {
                 .ok_or(LoadError::TensorAbsent(suffix, Some(index)))
         };
 
-        // Shared key/value: the file declares shared layers and this layer states no
-        // K/V of its own, so it consumes another layer's cache -- a path this engine
-        // does not have. Refused by the count the file stated and the layer index.
-        let shared = info.shared_kv_layers.unwrap_or(0);
-        let mut kbuf = [0u8; MAX_NAME_BYTES];
-        let kname = block_tensor_name(index, "attn_k.weight", &mut kbuf)
-            .ok_or(LoadError::BadShape("attn_k.weight", 0, MAX_NAME_BYTES as u64))?;
-        if shared > 0 && self.table.find(kname).is_none() {
-            return Err(InferenceError::ModelDeclaration(
-                "shared_kv_layers",
-                Some(shared),
-                index,
-            )
-            .into());
-        }
+        // Shared key/value: the file declares that some of its layers read
+        // another layer's cached rows, and those layers ship no key or value
+        // tensor of their own. The engine walks that graph -- the shared block
+        // reads the owner's rows -- so the absence is the file's declaration
+        // and not a missing tensor.
+        let shared = info.shared_kv_layers.unwrap_or(0) as usize;
+        let declared_layers = info.num_layers.unwrap_or(0) as usize;
+        let shares_kv = shared > 0 && index >= declared_layers.saturating_sub(shared);
 
         let ffn = info.ffn_per_layer.as_slice();
         let ffn_width = if index < ffn.len() {
@@ -1146,16 +1178,12 @@ impl<S: PositionRead> WeightReader<S> {
 
         // (suffix, declared cols, expected cols, declared rows, expected rows)
         let q = get("attn_q.weight")?;
-        let k = get("attn_k.weight")?;
-        let v = get("attn_v.weight")?;
         let o = get("attn_output.weight")?;
         let gate = get("ffn_gate.weight")?;
         let up = get("ffn_up.weight")?;
         let down = get("ffn_down.weight")?;
         for (suffix, handle, cols, rows) in [
             ("attn_q.weight", q, hidden, q_span),
-            ("attn_k.weight", k, hidden, k_span),
-            ("attn_v.weight", v, hidden, v_span),
             ("attn_output.weight", o, o_span, hidden),
             ("ffn_gate.weight", gate, hidden, ffn_width),
             ("ffn_up.weight", up, hidden, ffn_width),
@@ -1166,6 +1194,25 @@ impl<S: PositionRead> WeightReader<S> {
             }
             if handle.rows != rows {
                 return Err(LoadError::BadShape(suffix, handle.rows, rows));
+            }
+        }
+        // The key and the value of an owning block are the file's own tensors
+        // and are checked at the widths that block declared. A shared block
+        // ships neither, and the rows it reads were checked at their owner's
+        // own widths.
+        if !shares_kv {
+            let k = get("attn_k.weight")?;
+            let v = get("attn_v.weight")?;
+            for (suffix, handle, cols, rows) in [
+                ("attn_k.weight", k, hidden, k_span),
+                ("attn_v.weight", v, hidden, v_span),
+            ] {
+                if handle.cols != cols {
+                    return Err(LoadError::BadShape(suffix, handle.cols, cols));
+                }
+                if handle.rows != rows {
+                    return Err(LoadError::BadShape(suffix, handle.rows, rows));
+                }
             }
         }
         Ok(())
@@ -1775,6 +1822,10 @@ pub fn run_streamed_embedding<S: PositionRead>(
         )?;
     }
 
+    // The loader is told how many blocks hold a key/value projection of their
+    // own, so a block the file declares as shared is read without the key and
+    // value it does not ship.
+    reader.set_shared_kv_layers(config.kv_owning_layers());
     // Hoisted block loop: load each layer once, running all token positions through it.
     // This cuts `load_block` operations from (positions * layers) to (1 * layers).
     // One operation reads the block's thirteen tensors, and `read_in_bounded_chunks`
@@ -1985,9 +2036,11 @@ fn streamed_step<S: PositionRead>(
         return Err(InferenceError::ContextLengthExceeded.into());
     }
     config.check_attention_shape()?;
+    // The cache holds a row for the blocks that own one; a shared block reads
+    // its owner's rows, so the cache is cut for the owners only.
     if kv_cache.head_dim != config.head_dim
         || kv_cache.num_kv_heads != config.num_kv_heads
-        || kv_cache.num_layers < config.num_layers
+        || kv_cache.num_layers < config.kv_owning_layers()
         || kv_cache.seq_len < config.seq_len
     {
         return Err(InferenceError::BufferTooSmall.into());
@@ -1999,6 +2052,10 @@ fn streamed_step<S: PositionRead>(
     let (dtype, row_bytes) = reader.load_embedding_row(token, h_dim, row)?;
     embedding_row_into(&row[..row_bytes as usize], dtype, scale, &mut scratch.x[..h_dim])?;
 
+    // The loader is told how many blocks hold a key/value projection of their
+    // own, so a block the file declares as shared is read without the key and
+    // value it does not ship.
+    reader.set_shared_kv_layers(config.kv_owning_layers());
     for block in 0..config.num_layers {
         reader.load_block(block)?;
         let lw = reader.block();

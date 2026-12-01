@@ -1671,8 +1671,8 @@ pub struct ModelConfig {
     /// for the families whose tensor lists were measured to carry one.
     pub per_layer_input_table: bool,
     /// `<arch>.attention.shared_kv_layers`: how many layers share one key/value
-    /// projection. This engine caches per layer and has no sharing graph, so a
-    /// nonzero declaration is named as unimplemented, never silently unshared.
+    /// projection. The layers past the owning ones read another layer's cached
+    /// rows, the way the reference runner reads them.
     pub shared_kv_layers: Option<u32>,
     /// `<arch>.embedding_length_out`: the width of the embedding output head,
     /// when the file states one separately from the residual stream.
@@ -1683,8 +1683,9 @@ pub struct ModelConfig {
     /// `<arch>.pooling_type`, carried for the report; the pooling comment in
     /// `extract_embedding` says what reads it and what does not.
     pub pooling_type: Option<u32>,
-    /// `<arch>.final_logit_softcapping`. This engine's logits are unbounded; a
-    /// file that states a cap is named as an incomplete graph, not run uncapped.
+    /// `<arch>.final_logit_softcapping`. The cap the file declares is applied to
+    /// the logits (`softcap_logits`); a file that states none has unbounded
+    /// logits.
     pub final_logit_softcapping: Option<f32>,
     /// `general.file_type` as the walk reached it. The metadata walk stops at the
     /// vocabulary and this key sits past it in every published file measured, so
@@ -1789,6 +1790,55 @@ impl ModelConfig {
             return false;
         }
         self.sliding_window_pattern.values[layer]
+    }
+
+    /// The layers that hold a key/value row of their own: the file's block
+    /// count less the layers it declares as sharing another block's projection.
+    ///
+    /// WHY this is derived and not carried: the cache is cut for the owning
+    /// layers only, and a shared layer's row is the owner's row, so a cache cut
+    /// for every layer would hold two thirds of what the run needs and answer
+    /// from rows the file never wrote. Deriving it from the two declarations
+    /// the file states keeps a hand-built configuration consistent with itself.
+    pub fn kv_owning_layers(&self) -> usize {
+        self.num_layers
+            .saturating_sub(self.shared_kv_layers.unwrap_or(0) as usize)
+    }
+
+    /// Whether a block reads another block's cached keys and values.
+    ///
+    /// WHY the file's count decides it: `<arch>.attention.shared_kv_layers` says
+    /// how many of the file's blocks share another block's projection, and the
+    /// reference runner cuts its cache for the blocks that remain. A block past
+    /// the owning ones has no key/value tensors of its own -- the published
+    /// Gemma 4 E2B file ships none for blocks 15 to 34 -- and reads the rows
+    /// of the block that owns them.
+    pub fn layer_shares_kv(&self, block: usize) -> bool {
+        self.shared_kv_layers.unwrap_or(0) > 0 && block >= self.kv_owning_layers()
+    }
+
+    /// The block whose cached keys and values block `block` reads.
+    ///
+    /// WHY the last owner of the same kind: a sliding block reads the last
+    /// sliding owner and a global block the last global owner, which is what
+    /// the reference runner does -- its source is
+    /// `owning_layers - (is_swa ? 2 : 1)`, and the owners end with one sliding
+    /// layer and one global layer. A block whose kind has no owner has no rows
+    /// to read, and `None` refuses it rather than pointing it at a neighbour's
+    /// rows.
+    pub fn kv_source_layer(&self, block: usize) -> Option<usize> {
+        if !self.layer_shares_kv(block) {
+            return Some(block);
+        }
+        let sliding = self.layer_is_sliding(block);
+        let mut owner = self.kv_owning_layers();
+        while owner > 0 {
+            owner -= 1;
+            if self.layer_is_sliding(owner) == sliding {
+                return Some(owner);
+            }
+        }
+        None
     }
 
     /// One head's width in layer `layer`: `head_dim_swa` where the pattern marks
@@ -1914,7 +1964,13 @@ impl ModelConfig {
     }
 
     /// Bytes the KV cache needs: K and V, one row of that layer's head width per
-    /// (layer, position, key/value head), summed over the layers' own geometry.
+    /// (layer, position, key/value head), summed over the layers that hold a row
+    /// of their own.
+    ///
+    /// WHY the shared layers are not priced: they read another layer's rows, so
+    /// a cache cut for them would hold rows the file never wrote. The published
+    /// Gemma 4 E2B file declares twenty shared layers, and pricing them would
+    /// ask for two thirds more cache than the run uses.
     ///
     /// WHY it saturates instead of failing: a shape whose product overflows a
     /// `usize` needs more memory than the device can count, and the refusal that
@@ -1923,17 +1979,18 @@ impl ModelConfig {
     /// person can act on, and the arithmetic is exact for anything a real file
     /// declares (every dimension arrives as a `u32`).
     pub fn kv_cache_bytes(&self) -> usize {
+        let owning = self.kv_owning_layers().min(self.num_layers);
         let mut floats_per_position = 0usize;
         let mut layer = 0usize;
-        while layer < self.detailed_layers() {
+        while layer < owning {
             floats_per_position = floats_per_position.saturating_add(
                 self.layer_kv_heads(layer)
                     .saturating_mul(self.layer_head_dim(layer)),
             );
             layer += 1;
         }
-        if self.num_layers > self.detailed_layers() {
-            let tail = self.num_layers - self.detailed_layers();
+        if owning > self.detailed_layers() {
+            let tail = owning - self.detailed_layers();
             floats_per_position = floats_per_position.saturating_add(
                 tail.saturating_mul(self.num_kv_heads.saturating_mul(self.head_dim)),
             );
@@ -3132,7 +3189,12 @@ impl<'a> LayerWeights<'a> {
     /// weights long. A file with decoupled heads (EmbeddingGemma 2's 2048-wide
     /// span from a 512-wide stream) holds an O tensor four times the stream
     /// width, and checking it at the stream width would pass a truncated tensor.
-    fn projections_hold(&self, span: usize, kv_dim: usize, hidden_dim: usize) -> bool {
+    ///
+    /// WHY the key and value are skipped for a shared block: the file ships such
+    /// a block no key/value tensor of its own, because it reads another block's
+    /// cached rows. A check that demanded them would refuse every shared block
+    /// the published Gemma 4 checkpoints declare.
+    fn projections_hold(&self, span: usize, kv_dim: usize, hidden_dim: usize, shares_kv: bool) -> bool {
         let Some(stream_row_bytes) = quantised_row_bytes(self.weight_type, hidden_dim) else {
             return false;
         };
@@ -3143,9 +3205,10 @@ impl<'a> LayerWeights<'a> {
             bytes.len() >= rows.saturating_mul(row_bytes)
         };
         holds(self.attn_q, span, stream_row_bytes)
-            && holds(self.attn_k, kv_dim, stream_row_bytes)
-            && holds(self.attn_v, kv_dim, stream_row_bytes)
             && holds(self.attn_o, hidden_dim, span_row_bytes)
+            && (shares_kv
+                || (holds(self.attn_k, kv_dim, stream_row_bytes)
+                    && holds(self.attn_v, kv_dim, stream_row_bytes)))
     }
 }
 
@@ -3249,7 +3312,7 @@ impl KvCache {
         let mut layer = 0usize;
         while layer < crate::gguf::MAX_PER_LAYER_GEOMETRY {
             layer_base[layer] = acc;
-            if layer < config.num_layers {
+            if layer < config.kv_owning_layers() {
                 acc = acc.saturating_add(
                     config
                         .seq_len
@@ -3264,7 +3327,9 @@ impl KvCache {
             k: zeros(floats)?,
             v: zeros(floats)?,
             seq_len: config.seq_len,
-            num_layers: config.num_layers,
+            // The cache holds a row for the layers that own one; a shared layer
+            // reads its owner's row, so the cache is cut for the owners only.
+            num_layers: config.kv_owning_layers().min(config.num_layers),
             num_kv_heads: config.num_kv_heads,
             head_dim: config.head_dim,
             len: 0,
@@ -3676,6 +3741,15 @@ pub fn run_block(
     let span = config.num_heads.saturating_mul(hd);
     let rope_theta = config.layer_rope_theta(block);
 
+    // A shared block reads another block's cached keys and values: the file
+    // ships it no key/value tensors of its own, and the reference runner reads
+    // the owner's rows -- the last owner of the same kind, so a sliding block
+    // reads a sliding owner's rows and a global block a global owner's.
+    let kv_layer = config
+        .kv_source_layer(block)
+        .ok_or(InferenceError::CorruptedWeights)?;
+    let shares_kv = kv_layer != block;
+
     if pos >= kv_cache.seq_len {
         return Err(InferenceError::ContextLengthExceeded);
     }
@@ -3698,7 +3772,7 @@ pub fn run_block(
     if !lw.norms_hold(h_dim) || !lw.head_norms_hold(hd) {
         return Err(InferenceError::CorruptedWeights);
     }
-    if !lw.projections_hold(span, kv_dim, h_dim) {
+    if !lw.projections_hold(span, kv_dim, h_dim, shares_kv) {
         return Err(InferenceError::CorruptedWeights);
     }
 
@@ -3732,8 +3806,12 @@ pub fn run_block(
     // heads are decoupled from it; K and V span only the rows this layer's
     // declared key/value heads take.
     gemv(lw.attn_q, lw.weight_type, &x_norm[..h_dim], &mut q[..span], span, h_dim)?;
-    gemv(lw.attn_k, lw.weight_type, &x_norm[..h_dim], &mut k[..kv_dim], kv_dim, h_dim)?;
-    gemv(lw.attn_v, lw.weight_type, &x_norm[..h_dim], &mut v_vec[..kv_dim], kv_dim, h_dim)?;
+    // A shared block projects no key or value of its own: the file ships it
+    // neither, and the rows it reads were written by the block that owns them.
+    if !shares_kv {
+        gemv(lw.attn_k, lw.weight_type, &x_norm[..h_dim], &mut k[..kv_dim], kv_dim, h_dim)?;
+        gemv(lw.attn_v, lw.weight_type, &x_norm[..h_dim], &mut v_vec[..kv_dim], kv_dim, h_dim)?;
+    }
 
     // 3. Per-head QK norm, when the file declares one. Gemma 3 and the published
     // embedding file each ship `attn_q_norm` / `attn_k_norm` one head wide; a file
@@ -3761,7 +3839,7 @@ pub fn run_block(
     // head count decides how many vectors that is. For the published Gemma 4
     // E2B file, which declares one key/value head, the two readings are the
     // same arithmetic.
-    if config.value_rms_norm {
+    if config.value_rms_norm && !shares_kv {
         for head in 0..kv_heads {
             let at = head * hd;
             rms_norm_plain(&mut v_vec[at..at + hd], config.rms_norm_eps);
@@ -3780,16 +3858,24 @@ pub fn run_block(
     }
     for head in 0..kv_heads {
         let at = head * hd;
-        apply_rope(&mut k[at..at + hd], pos, hd, rope_theta, config.rope_pairing);
+        if !shares_kv {
+            apply_rope(&mut k[at..at + hd], pos, hd, rope_theta, config.rope_pairing);
+        }
     }
 
     // 5. Cache the key/value heads the model declared. `KvCache::write`
     // refuses a slice that is not exactly this layer's head width, so the row is
     // the whole declared head: nothing is dropped and nothing is zero-padded to
     // reach it.
-    for kv_head in 0..kv_heads {
-        let at = kv_head * hd;
-        kv_cache.write(block, pos, kv_head, &k[at..at + hd], &v_vec[at..at + hd])?;
+    //
+    // WHY a shared block writes nothing: its rows are the owner's rows, and
+    // writing its own would leave a second copy of a projection the file does
+    // not hold.
+    if !shares_kv {
+        for kv_head in 0..kv_heads {
+            let at = kv_head * hd;
+            kv_cache.write(block, pos, kv_head, &k[at..at + hd], &v_vec[at..at + hd])?;
+        }
     }
 
     // 6. Attention scores and softmax, then the weighted sum of values.
@@ -3820,8 +3906,13 @@ pub fn run_block(
         let h_base = head * hd;
         for t in span_start..span_end {
             let key_row = kv_cache
-                .k_row(block, t, kv_head)
+                .k_row(kv_layer, t, kv_head)
                 .ok_or(InferenceError::ContextLengthExceeded)?;
+            if key_row.len() != hd {
+                // The owner's row is a different width from this block's head,
+                // which the file's own geometry does not describe.
+                return Err(InferenceError::CorruptedWeights);
+            }
             let mut dot = 0.0f32;
             for d in 0..hd {
                 dot += q[h_base + d] * key_row[d];
@@ -3831,8 +3922,11 @@ pub fn run_block(
         softmax(&mut scores[span_start..span_end]);
         for t in span_start..span_end {
             let value_row = kv_cache
-                .v_row(block, t, kv_head)
+                .v_row(kv_layer, t, kv_head)
                 .ok_or(InferenceError::ContextLengthExceeded)?;
+            if value_row.len() != hd {
+                return Err(InferenceError::CorruptedWeights);
+            }
             let weight = scores[t];
             for d in 0..hd {
                 attn_out[h_base + d] += weight * value_row[d];
@@ -3907,7 +4001,7 @@ pub fn forward_step(
     scratch.fits(config)?;
     if kv_cache.head_dim != config.head_dim
         || kv_cache.num_kv_heads != config.num_kv_heads
-        || kv_cache.num_layers < config.num_layers
+        || kv_cache.num_layers < config.kv_owning_layers()
         || kv_cache.seq_len < config.seq_len
     {
         return Err(InferenceError::BufferTooSmall);
@@ -6664,6 +6758,85 @@ pub mod tests {
         let mut uncapped = [1.0f32, -2.0, 3.0];
         softcap_logits(&mut uncapped, None);
         assert_eq!(uncapped, [1.0f32, -2.0, 3.0]);
+    }
+
+    /// A shared block reads another block's cached keys and values: the file
+    /// ships it no key/value tensor of its own, and the reference runner reads
+    /// the owner's rows.
+    ///
+    /// WHY the last owner of the same kind: a sliding block reads the last
+    /// sliding owner and a global block the last global owner, which is what
+    /// the reference runner does -- its source is
+    /// `owning_layers - (is_swa ? 2 : 1)`, and the owners end with one sliding
+    /// layer and one global layer.
+    #[test]
+    fn test_a_shared_block_reads_the_last_owner_of_its_own_kind() {
+        let mut config = ModelConfig::default_test_config();
+        config.num_layers = 8;
+        // The published Gemma 4 E2B shape: fifteen blocks hold a key/value
+        // projection of their own and the rest share one.
+        config.shared_kv_layers = Some(5);
+        // Block 2 is the last global owner; blocks 0 and 1 are sliding.
+        let mut pattern = crate::gguf::PerLayerFlags::empty();
+        pattern.len = 8;
+        pattern.values[0] = true;
+        pattern.values[1] = true;
+        pattern.values[2] = false;
+        pattern.values[3] = true;
+        pattern.values[4] = false;
+        pattern.values[5] = true;
+        config.sliding_window_pattern = pattern;
+
+        assert!(!config.layer_shares_kv(2));
+        assert!(config.layer_shares_kv(3));
+        assert_eq!(config.kv_source_layer(2), Some(2));
+        // A sliding shared block reads the last sliding owner.
+        assert_eq!(config.kv_source_layer(3), Some(1));
+        assert_eq!(config.kv_source_layer(5), Some(1));
+        // A global shared block reads the last global owner.
+        assert_eq!(config.kv_source_layer(4), Some(2));
+        assert_eq!(config.kv_source_layer(6), Some(2));
+    }
+
+    /// A shared block walks, and the cache holds the owner's rows only: the
+    /// shared block wrote none of its own, because the file ships it no key or
+    /// value to write.
+    #[test]
+    fn test_a_shared_block_walks_and_caches_none_of_its_own_rows() {
+        let fixture = LittleModel::new();
+        let mut config = LittleModel::config();
+        config.num_layers = 2;
+        config.shared_kv_layers = Some(1);
+
+        let owner = fixture.layer();
+        // The shared block ships no key, no value and no key norm.
+        let mut shared = fixture.layer();
+        shared.attn_k = &[];
+        shared.attn_v = &[];
+        shared.attn_k_norm = &[];
+        let blocks = [Some(owner), Some(shared)];
+        let model = fixture.weights(&blocks);
+
+        let (mut scratch, mut kv_cache) = fit(&config);
+        forward_step(
+            crate::tokenizer::TOKEN_BOS,
+            0,
+            &model,
+            &config,
+            &mut kv_cache,
+            &mut scratch,
+        )
+        .expect("a shared block walks the owner's rows");
+
+        assert_eq!(kv_cache.num_layers, 1, "the cache was cut for every block");
+        assert!(
+            kv_cache.k_row(0, 0, 0).is_some(),
+            "the owner wrote no row of its own"
+        );
+        assert!(
+            kv_cache.k_row(1, 0, 0).is_none(),
+            "the shared block cached a row the file never projected"
+        );
     }
 
     /// The Gemma 4 attention semantics are its own: its scores carry no scale
