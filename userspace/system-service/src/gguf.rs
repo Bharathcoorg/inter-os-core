@@ -4847,7 +4847,13 @@ pub(crate) mod tests {
             "the walk must report that it stopped before every pair was reached"
         );
         assert!(stream.position() <= filled);
-        assert_eq!(info.tokenizer_model(), Some("gemma4"));
+
+        // WHY the tokenizer model is asserted inside each architecture's own
+        // branch: it is a property of the file, not of the family. The
+        // published Gemma 4 files name the "gemma4" tokenizer, while the
+        // published EmbeddingGemma 300M file names the "llama" tokenizer -- so
+        // one assertion for the whole family would refuse a file the reader
+        // read correctly.
 
         match info.architecture() {
             Some("gemma-embedding2") => {
@@ -4855,6 +4861,7 @@ pub(crate) mod tests {
                     "REAL FILE {path}: EmbeddingGemma 2 geometry read from a {filled}-byte window \
                      (vocabulary elements, merges and chat template NOT reached)"
                 );
+                assert_eq!(info.tokenizer_model(), Some("gemma4"));
                 assert_eq!(info.kv_pair_count, Some(52));
                 assert_eq!(info.tensor_count, Some(413));
                 assert_eq!(info.name(), Some("Embeddinggemma 2"));
@@ -4908,6 +4915,7 @@ pub(crate) mod tests {
                     "REAL FILE {path}: Gemma 4 E2B geometry read from a {filled}-byte window \
                      (vocabulary elements, merges and chat template NOT reached)"
                 );
+                assert_eq!(info.tokenizer_model(), Some("gemma4"));
                 assert_eq!(info.kv_pair_count, Some(47));
                 assert_eq!(info.tensor_count, Some(541));
                 assert_eq!(info.hidden_dim, Some(1536));
@@ -4954,9 +4962,54 @@ pub(crate) mod tests {
                 assert_eq!(info.attention_causal, None);
                 assert_eq!(info.pooling_type, None);
             }
+            Some("gemma-embedding") => {
+                host_std::println!(
+                    "REAL FILE {path}: EmbeddingGemma 300M geometry read from a {filled}-byte window \
+                     (vocabulary elements, scores and token types NOT reached)"
+                );
+                // The 300M file states the "llama" tokenizer, not "gemma4": the
+                // tokenizer model is the file's own declaration, so it is read
+                // from the file and not assumed from the family.
+                assert_eq!(info.tokenizer_model(), Some("llama"));
+                assert_eq!(info.kv_pair_count, Some(41));
+                assert_eq!(info.tensor_count, Some(316));
+                assert_eq!(info.name(), Some("Embeddinggemma 300m"));
+                assert_eq!(info.hidden_dim, Some(768));
+                assert_eq!(info.intermediate_dim, Some(1152));
+                assert_eq!(info.ffn_per_layer.as_slice(), &[1152]);
+                assert_eq!(info.num_layers, Some(24));
+                assert_eq!(info.num_heads, Some(3));
+                assert_eq!(info.num_kv_heads, Some(1));
+                assert_eq!(info.kv_heads_per_layer.as_slice(), &[1]);
+                assert_eq!(info.head_dim, Some(256));
+                assert_eq!(info.value_length, Some(256));
+                assert_eq!(info.context_length, Some(2048));
+                assert_eq!(info.sliding_window, Some(512));
+                assert_eq!(info.rms_norm_eps, Some(9.999999974752427e-07));
+                assert_eq!(info.rope_theta, Some(1_000_000.0));
+                assert_eq!(info.rope_theta_swa, Some(10_000.0));
+                assert_eq!(info.pooling_type, Some(1));
+                assert_eq!(info.sampling_top_k, Some(64));
+                assert_eq!(info.sampling_top_p, Some(0.949999988079071));
+                assert_eq!(info.sampling_temp, None);
+                // WHY the type and the quantisation version are absent here:
+                // this file states both AFTER its vocabulary -- at pair 40 of
+                // 41 -- so a walk that stops at the vocabulary cannot have read
+                // them. The walk that reaches the tensor table carries them.
+                assert_eq!(info.file_type, None);
+                assert_eq!(info.quantization_version, None);
+                // The 300M file declares no per-layer input, no shared key/value
+                // layers, no sliding-window pattern, no causal flag and no
+                // embedding-output width.
+                assert_eq!(info.embedding_length_per_layer_input, None);
+                assert_eq!(info.embedding_length_out, None);
+                assert_eq!(info.shared_kv_layers, None);
+                assert_eq!(info.sliding_window_pattern.as_slice(), &[] as &[bool]);
+                assert_eq!(info.attention_causal, None);
+            }
             other => panic!(
                 "NOT VERIFIED: {path} declares architecture {other:?}, which is neither \
-                 target artifact (gemma-embedding2 / gemma4)"
+                 target artifact (gemma-embedding / gemma-embedding2 / gemma4)"
             ),
         }
     }
