@@ -2695,10 +2695,18 @@ impl ModelConfig {
     /// own number beside the built one so the service reports the cut instead
     /// of presenting the shorter cache as the model's context.
     ///
-    /// WHY it lives outside `from_gguf`: the clamp is the one place a declared
-    /// number is cut to a bound, and it is cut against computed bytes, never
-    /// against a compile-time ceiling. A file whose geometry cannot hold even
-    /// one position is refused with the bytes it would need.
+    /// WHY the geometry reader calls it: the admission check this cut precedes
+    /// measures the run at the depth the config holds, so a file that declares
+    /// a context longer than the device can carry has to be measured at the
+    /// depth the device can serve. Measured at the declared depth instead, the
+    /// Gemma 4 E2B file's 131072 positions price a 4.8 GiB cache, and the
+    /// refusal that follows says "this device cannot run this model" where the
+    /// truth is "this device cannot run it at that depth".
+    ///
+    /// WHY it is cut against computed bytes and never against a compile-time
+    /// ceiling: the clamp is the one place a declared number is cut to a bound,
+    /// and the bound is the device's own budget. A file whose geometry cannot
+    /// hold even one position is refused with the bytes it would need.
     pub fn clamp_seq_len_to_budget(&mut self, budget: usize) -> Result<(), InferenceError> {
         let declared = self.seq_len;
         self.seq_len = 1;
@@ -2985,7 +2993,7 @@ impl ModelConfig {
                 None => false,
             };
 
-        let config = Self {
+        let mut config = Self {
             hidden_dim,
             intermediate_dim,
             num_layers,
@@ -3018,6 +3026,15 @@ impl ModelConfig {
             declared_file_type: info.file_type,
         };
 
+        // WHY the depth is cut before the check: the check measures the run at
+        // the depth this config holds, and a file that declares a context
+        // longer than the device can carry has to be measured at the depth the
+        // device can serve. The file's own number stays beside the cut in
+        // `declared_seq_len`, so the cut is reported rather than presented as
+        // the model's context. The budget here is the one the check below
+        // measures against, so the shape the cut makes affordable is the shape
+        // the check admits.
+        config.clamp_seq_len_to_budget(dynamic_user_address_space_budget())?;
         // Checked in the order the graph is built: the head geometry first, since
         // a file whose heads do not tile their own residual stream is a malformed
         // declaration rather than a big one, then the byte budget the whole run
@@ -5801,18 +5818,35 @@ pub mod tests {
     /// The one size limit the engine has: the scratch a declared shape needs,
     /// against the bytes the device offers. Tested from both ends, because a
     /// budget that only ever refuses is indistinguishable from a ceiling.
+    ///
+    /// WHY the deep shape is cut rather than refused: a file's declared context
+    /// is what it was trained to address, and the depth a device holds is what
+    /// its budget can carry. The shape is measured at the depth the budget buys
+    /// and the file's own number is kept beside it, so the cut is reported
+    /// rather than presented as the model's context. A shape whose own weights
+    /// do not fit is still refused, because no depth makes those weights fit.
     #[test]
     fn test_a_shape_is_refused_by_the_bytes_it_needs_and_accepted_by_the_bytes_it_needs() {
         // Gemma 2B published at its own 8192-position context: the cache alone is
-        // 2 x 26 x 8192 x 1 x 256 x 4 = 436,207,616 bytes, so the shape is over
-        // budget by a factor of three and no dimension of it is individually odd.
+        // 2 x 26 x 8192 x 1 x 256 x 4 = 436,207,616 bytes, so the declared depth is
+        // over budget by a factor of three and no dimension of it is individually odd.
         let mut huge = declared(2304, 4608, 26, 8, 256, 256_000);
         huge.num_kv_heads = Some(1);
         huge.context_length = Some(8192);
-        assert_eq!(
-            ModelConfig::from_gguf(&huge),
-            Err(InferenceError::ScratchTooLarge(437_402_624, SCRATCH_BYTE_BUDGET))
+
+        // The same file, measured at the depth this device's budget carries, is
+        // admitted -- with the file's own number kept beside the cut.
+        let cut = ModelConfig::from_gguf(&huge).expect("the shape fits at the depth the budget holds");
+        assert!(
+            cut.seq_len > 0 && cut.seq_len < 8192,
+            "the deep shape was not cut to what the budget holds: {}",
+            cut.seq_len
         );
+        assert_eq!(
+            cut.declared_seq_len, 8192,
+            "the file's own number was lost in the cut"
+        );
+        assert_eq!(cut.check_scratch_budget(), Ok(()));
 
         // The same file at the shortest context anything of this family ships with
         // is 28,445,696 bytes: the engine accepts it, because the memory really is
@@ -5827,15 +5861,19 @@ pub mod tests {
 
         // Refusing on bytes is not the same as refusing on a dimension, and the
         // difference is what the person acting on the message needs: the number
-        // that was wanted and the number that was given, both of them.
+        // that was wanted and the number that was given, both of them. The
+        // weights are the part no depth makes fit.
+        let mut heavy = declared(2304, 4608, 26, 8, 256, 256_000);
+        heavy.num_kv_heads = Some(1);
+        heavy.context_length = Some(8192);
+        heavy.file_type = Some(2);
         let Err(InferenceError::ScratchTooLarge(wanted, budget)) =
-            ModelConfig::from_gguf(&huge).map(|_| ())
+            ModelConfig::from_gguf(&heavy).map(|_| ())
         else {
-            panic!("a 416 MiB cache was not refused for its bytes");
+            panic!("a shape whose own weights do not fit was not refused for its bytes");
         };
         assert!(wanted > budget);
-        assert_eq!(budget, SCRATCH_BYTE_BUDGET);
-        assert_eq!(wanted, huge_priced().scratch_bytes());
+        assert_eq!(budget, FALLBACK_USER_ADDRESS_SPACE_LIMIT);
     }
 
     #[test]
@@ -5857,16 +5895,21 @@ pub mod tests {
         let two_gib = 2048 * 1024 * 1024u64;
         assert_eq!(compute_dynamic_scratch_budget(two_gib), 1536 * 1024 * 1024);
 
-        // Huge model needing ~437 MiB is refused against standard budget naming exact numbers
+        // A shape whose declared depth prices a 437 MiB cache is measured at the
+        // depth the budget buys, not at the depth the file asked for: the cut is
+        // what the budget carries, and the file's own number stays beside it.
         let mut huge = declared(2304, 4608, 26, 8, 256, 256_000);
         huge.num_kv_heads = Some(1);
         huge.context_length = Some(8192);
-        let needed = huge_priced().scratch_bytes();
+        let cut = ModelConfig::from_gguf(&huge).expect("the shape fits at the depth the budget holds");
+        assert_eq!(cut.declared_seq_len, 8192);
+        assert!(cut.seq_len < 8192, "the deep shape was not cut");
+        assert_eq!(cut.check_scratch_budget(), Ok(()));
         assert_eq!(
-            ModelConfig::from_gguf(&huge),
-            Err(InferenceError::ScratchTooLarge(needed, SCRATCH_BYTE_BUDGET))
+            huge_priced().scratch_bytes(),
+            437_402_624,
+            "the declared depth still prices what it always did"
         );
-        assert_eq!(needed, 437_402_624);
     }
 
     /// The refused shape, priced directly from its declared dimensions.
