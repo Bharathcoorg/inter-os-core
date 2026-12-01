@@ -7149,6 +7149,7 @@ mod tests {
             output_weight: Some(&head_w),
             output_weight_type: 0,
             per_layer: None,
+            rope_freqs: None,
         };
 
         let mut gen_tokens = [0u32; 4];

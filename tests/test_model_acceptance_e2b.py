@@ -934,11 +934,13 @@ def test_point_14_end_to_end_generation(gguf):
         "also states final_logit_softcapping 30.0, and that cap is applied to "
         "the logits "
         f"(inference.rs:{line_of(inference, 'pub fn softcap_logits(')})",
-        "REMAINING BLOCKER: the file ships a top-level rope_freqs.weight of 256 "
-        "F32 values -- the per-pair frequency factors the full-attention layers "
-        "rotate by -- and this engine's rotary positions do not read them yet "
-        f"(inference.rs:{line_of(inference, 'pub fn apply_rope(')}); the "
-        "positions the engine computes are therefore not yet the model's own",
+        "the file ships a top-level rope_freqs.weight of 256 F32 values -- the "
+        "per-pair frequency factors the full-attention layers rotate by -- and "
+        "the engine divides each pair's angle by the factor the file states "
+        f"(inference.rs:{line_of(inference, 'pub fn apply_rope(')}, "
+        f"weights.rs:{line_of(weights, 'pub fn load_rope_freqs(')}); the sliding "
+        "layers rotate their own narrower width and state no factors, which is "
+        "what the reference runner does",
         "REMAINING BLOCKER: no host or guest run of this file has been measured. "
         "The engine's test target compiles at this HEAD and the service's own "
         "tests pass, and the last guest run answered a declaration-only notice; "

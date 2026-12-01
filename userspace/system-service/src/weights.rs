@@ -681,6 +681,9 @@ pub const TENSOR_PER_LAYER_MODEL_PROJ: &str = "per_layer_model_proj.weight";
 /// The norm the projected per-layer input passes through,
 /// `per_layer_input` wide.
 pub const TENSOR_PER_LAYER_PROJ_NORM: &str = "per_layer_proj_norm.weight";
+/// The file's own per-pair rotation factors, one per pair of the rotated
+/// width. A file that ships none has every factor at one.
+pub const TENSOR_ROPE_FREQS: &str = "rope_freqs.weight";
 /// The published embedding model's pooling head, read and applied between the
 /// mean pool and the L2 step by `run_streamed_embedding`.
 pub const TENSOR_DENSE_2: &str = "dense_2.weight";
@@ -1469,6 +1472,32 @@ impl<S: PositionRead> WeightReader<S> {
         Ok(floats)
     }
 
+    /// Reads the file's own per-pair rotation factors, when it ships them.
+    ///
+    /// WHY the file owns them: a file that ships `rope_freqs.weight` states,
+    /// for every pair of the rotated width, the factor that pair's angle is
+    /// divided by. A file that ships none has every factor at one, which is
+    /// the same rotation, so the absence is `None` and not an invented table.
+    pub fn load_rope_freqs(&mut self) -> Result<Option<Vec<f32>>, LoadError> {
+        let Some(entry) = self.table.locate(TENSOR_ROPE_FREQS.as_bytes()) else {
+            return Ok(None);
+        };
+        let factors = self.read_f32_tensor(TENSOR_ROPE_FREQS, entry)?;
+        if factors.is_empty() {
+            return Err(LoadError::BadShape(TENSOR_ROPE_FREQS, 0, 1));
+        }
+        for factor in factors.iter() {
+            if !factor.is_finite() || *factor == 0.0 {
+                return Err(LoadError::BadShape(
+                    TENSOR_ROPE_FREQS,
+                    0,
+                    factors.len() as u64,
+                ));
+            }
+        }
+        Ok(Some(factors))
+    }
+
     /// Reads `output_norm.weight`, the final norm the graph applies after the blocks.
     pub fn load_final_norm(&mut self, hidden_dim: usize) -> Result<Vec<f32>, LoadError> {
         let handle = self
@@ -2139,6 +2168,8 @@ pub fn run_streamed_embedding<S: PositionRead>(
     // own, so a block the file declares as shared is read without the key and
     // value it does not ship.
     reader.set_shared_kv_layers(config.kv_owning_layers());
+    // The file's own per-pair rotation factors, where it ships them.
+    let rope_freqs = reader.load_rope_freqs()?;
     // Hoisted block loop: load each layer once, running all token positions through it.
     // This cuts `load_block` operations from (positions * layers) to (1 * layers).
     // One operation reads the block's thirteen tensors, and `read_in_bounded_chunks`
@@ -2151,7 +2182,16 @@ pub fn run_streamed_embedding<S: PositionRead>(
         for pos in 0..positions {
             let start = pos * h_dim;
             scratch.x[..h_dim].copy_from_slice(&stream_buf[start..start + h_dim]);
-            run_block(block, &lw, None, pos, config, kv_cache, scratch)?;
+            run_block(
+                block,
+                &lw,
+                None,
+                rope_freqs.as_deref(),
+                pos,
+                config,
+                kv_cache,
+                scratch,
+            )?;
             stream_buf[start..start + h_dim].copy_from_slice(&scratch.x[..h_dim]);
             kv_cache.len = pos + 1;
         }
@@ -2292,6 +2332,21 @@ pub fn run_generative_model<S: PositionRead>(
     let mut row: Vec<u8> = Vec::new();
     let scale = f32_sqrt(h_dim as f32);
 
+    // The file's own per-pair rotation factors, where it ships them. They are
+    // read once for the run: the full-attention layers rotate by them and the
+    // sliding layers rotate their own narrower width without them.
+    let rope_freqs = reader.load_rope_freqs()?;
+    if let Some(factors) = rope_freqs.as_ref() {
+        let wanted = config.layer_head_dim(0) / 2;
+        if factors.len() < wanted {
+            return Err(LoadError::BadShape(
+                TENSOR_ROPE_FREQS,
+                factors.len() as u64,
+                wanted as u64,
+            ));
+        }
+    }
+
     // The per-layer input the file declares, where it declares one. The
     // model's own tensors are read once here; every block then reads its own
     // slice of the per-token sum.
@@ -2329,7 +2384,7 @@ pub fn run_generative_model<S: PositionRead>(
         streamed_step(
             reader, config, prompt_tokens[pos], pos, &mut scratch, &mut kv_cache,
             &final_norm, &mut row, scale, head_source, head_dtype, head_row_bytes,
-            head_rows_per_read, per_layer,
+            head_rows_per_read, rope_freqs.as_deref(), per_layer,
         )?;
     }
     #[cfg(not(test))]
@@ -2358,7 +2413,7 @@ pub fn run_generative_model<S: PositionRead>(
         streamed_step(
             reader, config, next_token, cur_pos, &mut scratch, &mut kv_cache,
             &final_norm, &mut row, scale, head_source, head_dtype, head_row_bytes,
-            head_rows_per_read, per_layer,
+            head_rows_per_read, rope_freqs.as_deref(), per_layer,
         )?;
         cur_pos += 1;
         next_token = inference::sample_token(&scratch.logits[..config.vocab_size], temperature);
@@ -2386,6 +2441,7 @@ fn streamed_step<S: PositionRead>(
     head_dtype: u32,
     head_row_bytes: usize,
     head_rows_per_read: u32,
+    rope_freqs: Option<&[f32]>,
     per_layer: Option<(&PerLayerModel, &mut PerLayerBuffers)>,
 ) -> Result<(), LoadError> {
     let h_dim = config.hidden_dim;
@@ -2453,6 +2509,7 @@ fn streamed_step<S: PositionRead>(
             block,
             &lw,
             block_per_layer.as_ref(),
+            rope_freqs,
             pos,
             config,
             kv_cache,

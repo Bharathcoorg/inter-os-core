@@ -1205,15 +1205,46 @@ pub fn architecture_ties_output_head(architecture: Option<&str>) -> bool {
 /// pair `j` is `pos * base^(-2j / head_dim)` in both pairings, because the
 /// pair index and the exponent index are the same number in either
 /// convention.
-pub fn apply_rope(vec: &mut [f32], pos: usize, head_dim: usize, base: f32, pairing: RopePairing) {
+///
+/// WHY the factors: a file that ships `rope_freqs.weight` states, for every
+/// pair of the rotated width, the factor that pair's angle is divided by --
+/// the reference runner's "proportional rope". The angle of pair `j` is then
+/// `pos * base^(-2j / head_dim) / factors[j]`. A file that ships none has
+/// every factor at one, which is the same rotation.
+///
+/// A factor that is not a number, or is zero, is refused rather than read as
+/// one: an angle divided by a zero is not the model's rotation, and a silent
+/// one would answer with numbers the file never stated.
+pub fn apply_rope(
+    vec: &mut [f32],
+    pos: usize,
+    head_dim: usize,
+    base: f32,
+    pairing: RopePairing,
+    factors: Option<&[f32]>,
+) -> Result<(), InferenceError> {
     if head_dim == 0 || !base.is_finite() || base <= 0.0 {
-        return;
+        return Ok(());
     }
     let half_dim = head_dim / 2;
+    if let Some(factors) = factors {
+        if factors.len() < half_dim {
+            return Err(InferenceError::CorruptedWeights);
+        }
+        for factor in factors.iter().take(half_dim) {
+            if !factor.is_finite() || *factor == 0.0 {
+                return Err(InferenceError::CorruptedWeights);
+            }
+        }
+    }
     for j in 0..half_dim {
         let exponent = (2 * j) as f32 / (head_dim as f32);
         let freq = 1.0f32 / f32_pow_approx(base, exponent);
-        let theta = (pos as f32) * freq;
+        let scale = match factors {
+            Some(factors) => factors[j],
+            None => 1.0,
+        };
+        let theta = (pos as f32) * freq / scale;
         let c = f32_cos(theta);
         let s = f32_sin(theta);
         let (i0, i1) = match pairing {
@@ -1227,6 +1258,7 @@ pub fn apply_rope(vec: &mut [f32], pos: usize, head_dim: usize, base: f32, pairi
             vec[i1] = v0 * s + v1 * c;
         }
     }
+    Ok(())
 }
 
 /// Software hyperbolic tangent for the pooling head's GELU approximation.
@@ -3352,6 +3384,13 @@ pub struct ModelWeights<'a> {
     /// one has them for every block. `None` at a block means that block
     /// carries no per-layer input, which is the file's own shape.
     pub per_layer: Option<&'a [Option<PerLayerWeights<'a>>]>,
+    /// The file's own per-pair rotation factors, when it ships them.
+    ///
+    /// WHY they are the file's and not the engine's: a file that ships
+    /// `rope_freqs.weight` states, for every pair of the rotated width, the
+    /// factor that pair's angle is divided by. A file that ships none has
+    /// every factor at one, which is the same rotation without the tensor.
+    pub rope_freqs: Option<&'a [f32]>,
 }
 
 /// KV cache for attention mechanisms, cut from the service's memory capability.
@@ -3818,6 +3857,7 @@ pub fn run_block(
     block: usize,
     lw: &LayerWeights<'_>,
     per_layer: Option<&PerLayerWeights<'_>>,
+    rope_factors: Option<&[f32]>,
     pos: usize,
     config: &ModelConfig,
     kv_cache: &mut KvCache,
@@ -3947,14 +3987,24 @@ pub fn run_block(
     // pattern marks them sliding. The pairing is the one the file's architecture
     // uses: the Gemma family splits the head in half, the llama family pairs
     // neighbouring values.
+    //
+    // WHY the factors ride with the full-attention layers only: the file's own
+    // `rope_freqs.weight` states the factor of every pair of the full width,
+    // and the reference runner reads it for the layers that rotate that width.
+    // A sliding layer rotates its own narrower width and states no factors.
+    let rope_factors = if config.layer_is_sliding(block) {
+        None
+    } else {
+        rope_factors
+    };
     for head in 0..config.num_heads {
         let at = head * hd;
-        apply_rope(&mut q[at..at + hd], pos, hd, rope_theta, config.rope_pairing);
+        apply_rope(&mut q[at..at + hd], pos, hd, rope_theta, config.rope_pairing, rope_factors)?;
     }
     for head in 0..kv_heads {
         let at = head * hd;
         if !shares_kv {
-            apply_rope(&mut k[at..at + hd], pos, hd, rope_theta, config.rope_pairing);
+            apply_rope(&mut k[at..at + hd], pos, hd, rope_theta, config.rope_pairing, rope_factors)?;
         }
     }
 
@@ -4243,7 +4293,16 @@ pub fn forward_step(
                 None
             }
         };
-        run_block(block, &lw, per_layer, pos, config, kv_cache, scratch)?;
+        run_block(
+            block,
+            &lw,
+            per_layer,
+            model.rope_freqs,
+            pos,
+            config,
+            kv_cache,
+            scratch,
+        )?;
     }
 
     // 3. Final RMSNorm
@@ -4976,6 +5035,7 @@ pub mod tests {
                 output_weight: Some(&self.head_w),
                 output_weight_type: 0,
                 per_layer: None,
+            rope_freqs: None,
             }
         }
     }
@@ -6563,6 +6623,7 @@ pub mod tests {
             output_weight: None,
             output_weight_type: 0,
             per_layer: None,
+        rope_freqs: None,
         };
         let mut out = [0.0f32; 64];
         let too_long = alloc::vec![1u32; config.seq_len + 1];
@@ -6759,10 +6820,101 @@ pub mod tests {
 
         // apply_rope resilience to non-finite or invalid base
         let mut vec = [1.0f32, 2.0, 3.0, 4.0];
-        apply_rope(&mut vec, 1, 4, -10000.0, RopePairing::SplitHalf);
+        apply_rope(&mut vec, 1, 4, -10000.0, RopePairing::SplitHalf, None)
+            .expect("a base the file could not state leaves the vector alone");
         assert_eq!(vec, [1.0, 2.0, 3.0, 4.0], "Negative base must leave vector unmodified");
-        apply_rope(&mut vec, 1, 0, 10000.0, RopePairing::SplitHalf);
+        apply_rope(&mut vec, 1, 0, 10000.0, RopePairing::SplitHalf, None)
+            .expect("a head width of zero leaves the vector alone");
         assert_eq!(vec, [1.0, 2.0, 3.0, 4.0], "Zero head_dim must leave vector unmodified");
+    }
+
+    /// The file's own rotation factors divide the angle of each pair: a file
+    /// that ships `rope_freqs.weight` states the factor of every pair of the
+    /// rotated width, and the reference runner divides that pair's angle by it.
+    ///
+    /// WHY the numbers below: pair `j`'s angle is
+    /// `pos * base^(-2j / head_dim)`, so with a width of four and a position of
+    /// three the first pair's angle is 3 and the second's is `3 / sqrt(base)`.
+    /// A factor of two on the first pair halves its angle and leaves the
+    /// second pair where it was.
+    #[test]
+    fn test_the_files_own_rotation_factors_divide_each_pairs_angle() {
+        let base = 10000.0f32;
+        let pos = 3usize;
+        let head_dim = 4usize;
+
+        let mut plain = [1.0f32, 2.0, 3.0, 4.0];
+        apply_rope(&mut plain, pos, head_dim, base, RopePairing::SplitHalf, None)
+            .expect("the rotation runs");
+        let mut factored = [1.0f32, 2.0, 3.0, 4.0];
+        apply_rope(
+            &mut factored,
+            pos,
+            head_dim,
+            base,
+            RopePairing::SplitHalf,
+            Some(&[2.0, 1.0]),
+        )
+        .expect("the rotation runs");
+
+        let first = pos as f32;
+        let halved = pos as f32 / 2.0;
+        assert!(
+            (plain[0] - (1.0 * f32_cos(first) - 3.0 * f32_sin(first))).abs() < 1e-5,
+            "the first pair answered {}",
+            plain[0]
+        );
+        assert!(
+            (factored[0] - (1.0 * f32_cos(halved) - 3.0 * f32_sin(halved))).abs() < 1e-5,
+            "the factor did not divide the angle: {}",
+            factored[0]
+        );
+        // The second pair's factor is one, so the two answers agree there.
+        assert!(
+            (plain[1] - factored[1]).abs() < 1e-6,
+            "a factor of one changed the second pair"
+        );
+
+        // A factors table that does not cover the rotated width, or one that
+        // states a factor of zero or of no number, is refused rather than read
+        // as one: an angle divided by a zero is not the model's rotation.
+        let mut refused = [1.0f32, 2.0, 3.0, 4.0];
+        assert!(
+            apply_rope(
+                &mut refused,
+                pos,
+                head_dim,
+                base,
+                RopePairing::SplitHalf,
+                Some(&[1.0])
+            )
+            .is_err(),
+            "a factors table too short for the width was read as one"
+        );
+        assert!(
+            apply_rope(
+                &mut refused,
+                pos,
+                head_dim,
+                base,
+                RopePairing::SplitHalf,
+                Some(&[0.0, 1.0])
+            )
+            .is_err(),
+            "a factor of zero was read as one"
+        );
+        assert!(
+            apply_rope(
+                &mut refused,
+                pos,
+                head_dim,
+                base,
+                RopePairing::SplitHalf,
+                Some(&[f32::NAN, 1.0])
+            )
+            .is_err(),
+            "a factor that is not a number was read as one"
+        );
     }
 
     /// The Gemma family's rotation splits the head in half, and the llama
@@ -6835,6 +6987,7 @@ pub mod tests {
             output_weight: None,
             output_weight_type: 0,
             per_layer: None,
+        rope_freqs: None,
         };
 
         let (mut scratch, mut kv_cache) = fit(&config);
@@ -7118,7 +7271,7 @@ pub mod tests {
 
         let layer = fixture.layer();
         let (mut scratch, mut kv_cache) = fit(&config);
-        run_block(0, &layer, None, 0, &config, &mut kv_cache, &mut scratch)
+        run_block(0, &layer, None, None, 0, &config, &mut kv_cache, &mut scratch)
             .expect("the block runs without a per-layer input");
         let without = scratch.x[..64].to_vec();
         let (mut scratch, mut kv_cache) = fit(&config);
@@ -7126,6 +7279,7 @@ pub mod tests {
             0,
             &layer,
             Some(&ple),
+            None,
             0,
             &config,
             &mut kv_cache,
@@ -7219,10 +7373,12 @@ pub mod tests {
         let head_dim = 4usize;
 
         let mut split = [1.0f32, 2.0, 3.0, 4.0];
-        apply_rope(&mut split, pos, head_dim, base, RopePairing::SplitHalf);
+        apply_rope(&mut split, pos, head_dim, base, RopePairing::SplitHalf, None)
+            .expect("the rotation runs");
 
         let mut adjacent = [1.0f32, 2.0, 3.0, 4.0];
-        apply_rope(&mut adjacent, pos, head_dim, base, RopePairing::Adjacent);
+        apply_rope(&mut adjacent, pos, head_dim, base, RopePairing::Adjacent, None)
+            .expect("the rotation runs");
 
         // Pair 0 rotates (1, 3) under the split-half pairing and (1, 2) under
         // the adjacent one, so the two answers differ in every slot.
