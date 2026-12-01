@@ -5071,6 +5071,182 @@ fn file_embed_notice<'a>(error: &FileEmbedError, buf: &'a mut [u8]) -> (u32, &'a
     (status, notice.finish())
 }
 
+/// Why a generative run stopped, in the words the caller reads.
+///
+/// WHY the generative route maps its own refusals instead of borrowing the
+/// embedding route's: the two routes answer different readers with different
+/// next moves -- an embedding that cannot be read is re-installed, while a
+/// generation that cannot be read may be the engine's own limit rather than
+/// the file's -- and the embedding route's arms are pinned where they stand.
+///
+/// WHY the status and the sentence are written together: a code chosen apart
+/// from the fact that earns it is a second mapping for the same refusal, and
+/// the two drift apart as the engine changes.
+fn generation_load_notice<'a>(error: &weights::LoadError, buf: &'a mut [u8]) -> (u32, &'a [u8]) {
+    let mut notice = Notice::new(buf);
+    let status = match error {
+        weights::LoadError::UnsupportedDtype(name, dtype) => {
+            notice.word(b"Generation refused: the file's tensor ");
+            notice.word(name.as_bytes());
+            notice.word(b" declares quantisation ");
+            notice.number(*dtype);
+            notice.word(b", a dtype this engine has no row layout for.");
+            STATUS_UNSUPPORTED
+        }
+        weights::LoadError::MixedBlockDtype(name, a, b) => {
+            notice.word(b"Generation refused: the tensor at ");
+            notice.word(name.as_bytes());
+            notice.word(b" splits its own family across quantisations ");
+            notice.number(*a);
+            notice.word(b" and ");
+            notice.number(*b);
+            notice.word(b", and one family is read with one type.");
+            STATUS_UNSUPPORTED
+        }
+        weights::LoadError::TensorAbsent(name, _) => {
+            notice.word(b"Generation refused: the file holds no tensor named ");
+            notice.word(name.as_bytes());
+            notice.word(b", so this is not a graph the loader can build.");
+            STATUS_UNSUPPORTED
+        }
+        weights::LoadError::BadShape(name, stated, wanted) => {
+            notice.word(b"Generation refused: the tensor ");
+            notice.word(name.as_bytes());
+            notice.word(b" declares ");
+            notice.byte_count(*stated);
+            notice.word(b" where the graph needs ");
+            notice.byte_count(*wanted);
+            notice.word(b".");
+            STATUS_UNSUPPORTED
+        }
+        weights::LoadError::BadAlignment(value) => {
+            notice.word(b"Generation refused: the file states alignment ");
+            notice.byte_count(*value);
+            notice.word(b", which no GGUF file can place tensors with.");
+            STATUS_UNSUPPORTED
+        }
+        weights::LoadError::ShortRead(position, asked, got) => {
+            notice.word(b"Generation refused: a positioned read at byte ");
+            notice.byte_count(*position);
+            notice.word(b" came back with ");
+            notice.number(*got as u32);
+            notice.word(b" of the ");
+            notice.number(*asked as u32);
+            notice.word(b" bytes the descriptor states -- an install that stopped part-way.");
+            STATUS_ERROR
+        }
+        weights::LoadError::ReadRefused(position, asked, errno) => {
+            notice.word(b"Generation refused: the platform refused a read of ");
+            notice.byte_count(*asked as u64);
+            notice.word(b" bytes at byte ");
+            notice.byte_count(*position);
+            notice.word(b" with code ");
+            if *errno < 0 {
+                notice.word(b"-");
+            }
+            notice.number(u32::try_from(errno.unsigned_abs()).unwrap_or(u32::MAX));
+            notice.word(b", which is the call saying no to a bounded request and not a");
+            notice.word(b" file that ran short -- re-install is the wrong next move.");
+            STATUS_ERROR
+        }
+        weights::LoadError::OverDeliveredChunk(position, window, claimed) => {
+            notice.word(b"Generation refused: a read at byte ");
+            notice.byte_count(*position);
+            notice.word(b" answered with ");
+            notice.byte_count(*claimed as u64);
+            notice.word(b" bytes for a ");
+            notice.byte_count(*window as u64);
+            notice.word(b"-byte window, so the loader stopped rather than trust the");
+            notice.word(b" count and leave the rest of the tensor as it found it.");
+            STATUS_ERROR
+        }
+        weights::LoadError::Reader(error) => {
+            notice.word(b"Generation refused: the file's descriptors did not parse (");
+            notice.word(gguf_error_word(error));
+            notice.word(b").");
+            STATUS_ERROR
+        }
+        weights::LoadError::Arithmetic => {
+            notice.word(
+                b"Generation refused: a tensor's size did not fit this device's address width.",
+            );
+            STATUS_ERROR
+        }
+        weights::LoadError::Graph(InferenceError::ScratchTooLarge(needed, budget)) => {
+            notice.word(b"Generation unavailable: this model needs ");
+            notice.byte_count(*needed as u64);
+            notice.word(b" bytes of scratch against a budget of ");
+            notice.byte_count(*budget as u64);
+            notice.word(b".");
+            STATUS_UNAVAILABLE
+        }
+        weights::LoadError::Graph(InferenceError::ScratchUnavailable) => {
+            notice.word(
+                b"Generation unavailable: the service heap refused the scratch this shape prices.",
+            );
+            STATUS_UNAVAILABLE
+        }
+        weights::LoadError::Graph(InferenceError::ModelUnavailable) => {
+            notice.word(
+                b"Generation unavailable: the model itself was not available to the run.",
+            );
+            STATUS_UNAVAILABLE
+        }
+        weights::LoadError::Graph(InferenceError::ModelDeclaration(key, stated, limit)) => {
+            notice.word(b"Generation refused: the file declares ");
+            notice.word(key.as_bytes());
+            notice.word(b" as ");
+            match stated {
+                Some(value) => notice.byte_count(*value as u64),
+                None => notice.word(b"nothing"),
+            }
+            notice.word(b" where the engine is bounded at ");
+            notice.byte_count(*limit as u64);
+            notice.word(b".");
+            STATUS_UNSUPPORTED
+        }
+        weights::LoadError::Graph(InferenceError::UnsupportedQuantization(dtype)) => {
+            notice.word(b"Generation refused: the file declares quantisation ");
+            notice.number(*dtype);
+            notice.word(b", which this engine does not decode.");
+            STATUS_UNSUPPORTED
+        }
+        weights::LoadError::Graph(InferenceError::ContextLengthExceeded) => {
+            notice.word(
+                b"Generation refused: the prompt reached past the context this model holds.",
+            );
+            STATUS_UNSUPPORTED
+        }
+        weights::LoadError::Graph(InferenceError::TokenOutOfVocabulary(token, vocab)) => {
+            notice.word(b"Generation refused: token id ");
+            notice.number(*token);
+            notice.word(b" lies outside the vocabulary of ");
+            notice.number(*vocab as u32);
+            notice.word(b" the file declares.");
+            STATUS_ERROR
+        }
+        weights::LoadError::Graph(InferenceError::Cancelled) => {
+            notice.word(
+                b"Generation unavailable: the run was cancelled before it produced a token.",
+            );
+            STATUS_UNAVAILABLE
+        }
+        weights::LoadError::Graph(InferenceError::CorruptedWeights) => {
+            notice.word(
+                b"Generation refused: the weights did not match the shape the graph read.",
+            );
+            STATUS_ERROR
+        }
+        weights::LoadError::Graph(InferenceError::BufferTooSmall) => {
+            notice.word(
+                b"Generation refused: a buffer was too small for the shape the graph read.",
+            );
+            STATUS_ERROR
+        }
+    };
+    (status, notice.finish())
+}
+
 /// A short name for an engine failure the loader surfaced whole.
 fn inference_error_word(error: &InferenceError) -> &'static [u8] {
     match error {
@@ -5331,7 +5507,11 @@ fn run_installed_generation(
             b"Generation refused: the installed model declares no output tensor and its architecture does not tie one to the token embedding, so it cannot generate tokens.",
             tx_buf,
         );
-        return false;
+        // WHY the route stops here and does not fall through: the answer above
+        // is the caller's answer, and the declaration-only report below would
+        // be a second answer to the same request -- one that claims the reply
+        // read none of the file's tensors, which is not what happened.
+        return true;
     }
 
     // Resolve the artifact's observed identity (size + digest) from the
@@ -5353,7 +5533,7 @@ fn run_installed_generation(
                 b"Generation unavailable: the installed model file could not be stat'd, so its bytes cannot be verified.",
                 tx_buf,
             );
-            return false;
+            return true;
         }
     };
     let architecture = info.architecture();
@@ -5382,7 +5562,7 @@ fn run_installed_generation(
                 b"Generation refused: the installed model's bytes do not match the provisioned digest; the artifact is not the model that was authorized.",
                 tx_buf,
             );
-            return false;
+            return true;
         }
     }
 
@@ -5443,7 +5623,7 @@ fn run_installed_generation(
                 b"Generation refused: the installed model file changed since it was loaded; it must be re-verified before use.",
                 tx_buf,
             );
-            return false;
+            return true;
         }
         ModelLoad::Unsupported => {
             let _ = std::fs_close(fd);
@@ -5453,7 +5633,7 @@ fn run_installed_generation(
                 b"Generation refused: the installed model is not a supported generative GGUF (architecture, quantization or tokenizer unsupported).",
                 tx_buf,
             );
-            return false;
+            return true;
         }
     };
 
@@ -5609,7 +5789,7 @@ fn run_installed_generation(
                 b"Generation unavailable: a session could not be created for the installed model.",
                 tx_buf,
             );
-            return false;
+            return true;
         }
     }
 
@@ -5784,11 +5964,36 @@ fn run_installed_generation(
             }
             true
         }
+        Ok(_) => {
+            // WHY this is an arm of its own: a run that finished without a token
+            // is not a run that could not read the weights, and answering it with
+            // the file's own declaration would claim the reply read none of the
+            // file's tensors when the run had already read them.
+            let mut scratch = [0u8; NOTICE_WINDOW_BYTES];
+            let mut notice = Notice::new(&mut scratch);
+            notice.word(b"Generation unavailable: the model sampled no token to decode, so no answer was authored to stand in for one.");
+            reply_with_answer(sender_task_id, std::ai::STATUS_UNAVAILABLE, notice.finish(), tx_buf);
+            true
+        }
         Err(weights::LoadError::Graph(crate::inference::InferenceError::Cancelled)) => {
             let _ = std::log("[aid] generation cancelled; resources reclaimed.");
             true
         }
-        _ => false,
+        Err(error) => {
+            // WHY the concrete error is named here: this refusal used to be
+            // answered with the file's own declaration, which says the reply
+            // read none of the file's tensors -- but the run had already read
+            // them and stopped on one of them. The reader has to be told which
+            // tensor, and which number, stopped the run.
+            let _ = std::log(&alloc::format!(
+                "[aid] generative route: the run stopped with {:?}.",
+                error
+            ));
+            let mut scratch = [0u8; NOTICE_WINDOW_BYTES];
+            let (status, notice) = generation_load_notice(&error, &mut scratch);
+            reply_with_answer(sender_task_id, status, notice, tx_buf);
+            true
+        }
     }
 }
 
@@ -6223,9 +6428,12 @@ pub fn handle_ipc_inference_query(
             }
 
             // WHY the fallback announces itself: the route returns false only
-            // when the weights could not be opened or read, and a reader of the
-            // console would otherwise see the request arrive and nothing else.
-            let _ = std::log("[aid] the generative route could not read the weights; the declaration-only report follows.");
+            // when the file's own declarations could not be opened or read, and
+            // a reader of the console would otherwise see the request arrive
+            // and nothing else. A route that answered the caller -- with a
+            // refusal or with the model's own tokens -- never reaches here, so
+            // this report is never a second answer to the same request.
+            let _ = std::log("[aid] the generative route could not read the installed file's own declarations; the declaration-only report follows.");
 
             // Physical weights exist: execute real inference or report honest error if unreadable/unsupported
             let fd_res = std::fs_open(path, std::FS_READ);
@@ -8427,6 +8635,56 @@ mod tests {
             "the loader read a block of {} bytes from the file the notice names",
             block.bytes_read
         );
+    }
+
+    /// A run that stops on a tensor has to say which tensor and which numbers,
+    /// and it has to say it in the reader's own vocabulary: "the weights could
+    /// not be read" is one sentence for a file that declares a dtype this
+    /// engine has no layout for, a truncated install and a heap that refused
+    /// the scratch, and the three need three different repairs.
+    #[test]
+    fn test_the_generation_refusal_names_the_fact_that_stopped_the_run() {
+        let mut out = [0u8; NOTICE_WINDOW_BYTES];
+        let (status, notice) = generation_load_notice(
+            &weights::LoadError::MixedBlockDtype("ffn_down.weight", 2, 35),
+            &mut out,
+        );
+        assert_eq!(status, std::ai::STATUS_UNSUPPORTED);
+        let text = core::str::from_utf8(notice).expect("the notice is text");
+        assert!(text.contains("ffn_down.weight"), "{text}");
+        assert!(text.contains("quantisations 2 and 35"), "{text}");
+    }
+
+    /// The same for the run that stops because the device could not hold the
+    /// work: both numbers are the decision the reader has to make, and the
+    /// status has to say the device was short rather than the file being
+    /// wrong.
+    #[test]
+    fn test_the_generation_refusal_reports_the_scratch_budget_it_was_refused_against() {
+        let mut out = [0u8; NOTICE_WINDOW_BYTES];
+        let (status, notice) = generation_load_notice(
+            &weights::LoadError::Graph(InferenceError::ScratchTooLarge(4096, 1024)),
+            &mut out,
+        );
+        assert_eq!(status, std::ai::STATUS_UNAVAILABLE);
+        let text = core::str::from_utf8(notice).expect("the notice is text");
+        assert!(text.contains("4096"), "{text}");
+        assert!(text.contains("1024"), "{text}");
+    }
+
+    /// The refusal of a file that does not hold the tensor the graph needs has
+    /// to name that tensor: a reader who is told only "unsupported" cannot
+    /// tell a missing tensor from a dtype this build has no layout for.
+    #[test]
+    fn test_the_generation_refusal_names_a_tensor_the_file_does_not_hold() {
+        let mut out = [0u8; NOTICE_WINDOW_BYTES];
+        let (status, notice) = generation_load_notice(
+            &weights::LoadError::TensorAbsent("attn_v.weight", Some(15)),
+            &mut out,
+        );
+        assert_eq!(status, std::ai::STATUS_UNSUPPORTED);
+        let text = core::str::from_utf8(notice).expect("the notice is text");
+        assert!(text.contains("attn_v.weight"), "{text}");
     }
 
     #[test]

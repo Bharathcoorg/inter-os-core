@@ -631,6 +631,53 @@ pub enum BackendError {
     Crashed,
 }
 
+/// The backend's own name for a load failure.
+///
+/// WHY a mapping and not one flat error: a dtype the engine cannot decode, a
+/// tensor the file does not hold and a heap that refused the scratch are three
+/// different facts with three different next moves -- change the file, re-
+/// install it, resize the run -- and `Crashed` is none of them, because
+/// nothing crashed. A reader handed `Crashed` has no way to tell a bad file
+/// from a busy device.
+fn backend_error_for_load(error: crate::weights::LoadError) -> BackendError {
+    use crate::weights::LoadError as E;
+    match error {
+        // A quantisation this engine has no layout for, and a file that splits
+        // one family of a block across two quantisations, are both files this
+        // build cannot run.
+        E::UnsupportedDtype(..) | E::MixedBlockDtype(..) => BackendError::Unsupported,
+        E::Graph(crate::inference::InferenceError::UnsupportedQuantization(_))
+        | E::Graph(crate::inference::InferenceError::ModelDeclaration(..)) => {
+            BackendError::Unsupported
+        }
+        // The heap refused the scratch or the cache this shape prices.
+        E::Graph(crate::inference::InferenceError::ScratchTooLarge(..))
+        | E::Graph(crate::inference::InferenceError::ScratchUnavailable) => {
+            BackendError::InsufficientResources
+        }
+        // The platform said no to a bounded request, and the model was not
+        // there to be run.
+        E::ReadRefused(..) | E::Graph(crate::inference::InferenceError::ModelUnavailable) => {
+            BackendError::Unavailable
+        }
+        // The file's own bytes do not describe a graph this engine can run.
+        E::TensorAbsent(..)
+        | E::BadShape(..)
+        | E::BadAlignment(..)
+        | E::ShortRead(..)
+        | E::OverDeliveredChunk(..)
+        | E::Reader(..)
+        | E::Arithmetic
+        | E::Graph(crate::inference::InferenceError::CorruptedWeights)
+        | E::Graph(crate::inference::InferenceError::BufferTooSmall)
+        | E::Graph(crate::inference::InferenceError::ContextLengthExceeded)
+        | E::Graph(crate::inference::InferenceError::TokenOutOfVocabulary(..)) => {
+            BackendError::InvalidModel
+        }
+        E::Graph(crate::inference::InferenceError::Cancelled) => BackendError::Cancelled,
+    }
+}
+
 pub enum StreamControl {
     Continue,
     Cancel,
@@ -1477,7 +1524,10 @@ impl InferenceBackend for NativeGgufBackend {
                 self.sessions[sess_idx].cancelled = true;
                 Err(BackendError::Cancelled)
             }
-            Err(_) => Err(BackendError::Crashed),
+            // WHY the error is named rather than flattened: the caller decides
+            // what to do next from the code it is handed, and "crashed" is not a
+            // fact about a file that declares a dtype this engine cannot read.
+            Err(error) => Err(backend_error_for_load(error)),
         }
     }
 
@@ -1521,7 +1571,18 @@ impl InferenceBackend for NativeGgufBackend {
         match crate::run_installed_embedding(source_path, tokens_slice, output) {
             Ok(report) => Ok(report.hidden_dim),
             Err(crate::FileEmbedError::Open) => Err(BackendError::Unavailable),
-            Err(_) => Err(BackendError::Crashed),
+            Err(crate::FileEmbedError::Load(error)) => Err(backend_error_for_load(error)),
+            // WHY the configuration refusals are named too: "crashed" is not a
+            // fact about a file whose declaration this engine cannot size.
+            Err(crate::FileEmbedError::Config(
+                crate::inference::InferenceError::ScratchTooLarge(..)
+                | crate::inference::InferenceError::ScratchUnavailable,
+            )) => Err(BackendError::InsufficientResources),
+            Err(crate::FileEmbedError::Config(
+                crate::inference::InferenceError::ModelDeclaration(..)
+                | crate::inference::InferenceError::UnsupportedQuantization(_),
+            )) => Err(BackendError::Unsupported),
+            Err(crate::FileEmbedError::Config(_)) => Err(BackendError::InvalidModel),
         }
     }
 
