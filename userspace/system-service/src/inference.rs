@@ -6221,6 +6221,44 @@ pub mod tests {
 
     /// Untrusted input sequence exceeding declared context length is refused,
     /// never silently truncated.
+    /// The depth a device holds is the depth its budget can carry, and the
+    /// file's own number stays beside it, so the cut is reported rather than
+    /// presented as the model's context. The cut changes the depth and nothing
+    /// else: the widths, the head counts and the block count are the file's
+    /// own.
+    #[test]
+    fn test_the_context_is_cut_to_the_budget_and_the_declared_number_is_kept() {
+        let mut config = ModelConfig::default_test_config();
+        config.seq_len = 1_000_000;
+        config.declared_seq_len = 1_000_000;
+        let hidden = config.hidden_dim;
+        let blocks = config.num_layers;
+
+        let budget = 1024 * 1024;
+        config
+            .clamp_seq_len_to_budget(budget)
+            .expect("a shape that holds one position fits a budget of a megabyte");
+        assert!(
+            config.seq_len > 0 && config.seq_len < 1_000_000,
+            "the depth was not cut to what the budget holds: {}",
+            config.seq_len
+        );
+        assert_eq!(
+            config.declared_seq_len, 1_000_000,
+            "the file's own number was lost in the cut"
+        );
+        assert_eq!(config.hidden_dim, hidden, "the cut changed a width");
+        assert_eq!(config.num_layers, blocks, "the cut changed a block count");
+
+        // A geometry that cannot hold a single position is refused with both
+        // numbers rather than cut to zero.
+        let mut refused = ModelConfig::default_test_config();
+        assert!(matches!(
+            refused.clamp_seq_len_to_budget(1),
+            Err(InferenceError::ScratchTooLarge(_, 1))
+        ));
+    }
+
     #[test]
     fn test_extract_embedding_refuses_tokens_exceeding_declared_seq_len() {
         let config = ModelConfig::default_test_config();

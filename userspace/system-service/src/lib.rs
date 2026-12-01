@@ -4832,13 +4832,29 @@ pub(crate) fn run_installed_embedding(
         set_resident_model_cache(path, &table, &info);
         (table, info)
     };
-    let config = match ModelConfig::from_gguf(&info) {
+    let mut config = match ModelConfig::from_gguf(&info) {
         Ok(config) => config,
         Err(error) => {
             let _ = std::fs_close(fd);
             return Err(FileEmbedError::Config(error));
         }
     };
+    // WHY the depth is cut here and not in the geometry reader: the context a
+    // file declares is what it was trained to address, and the depth a device
+    // holds is what its budget can carry. The embedding models declare a
+    // context far past what any device holds, and a cache cut to the file's
+    // own number is a refusal for a model this device can run at a shorter
+    // depth. The cut changes no other dimension.
+    if let Err(error) = config.clamp_seq_len_to_budget(inference::dynamic_scratch_byte_budget()) {
+        let _ = std::fs_close(fd);
+        return Err(FileEmbedError::Config(error));
+    }
+    if config.seq_len < config.declared_seq_len {
+        let _ = std::log(&alloc::format!(
+            "[aid] embedding route: the context was cut to {} positions of the {} the file declared.",
+            config.seq_len, config.declared_seq_len
+        ));
+    }
     if config.hidden_dim > out.len() {
         let _ = std::fs_close(fd);
         return Err(FileEmbedError::Config(InferenceError::BufferTooSmall));
@@ -5177,7 +5193,7 @@ fn run_installed_generation(
         (table, info)
     };
 
-    let config = match ModelConfig::from_gguf(&info) {
+    let mut config = match ModelConfig::from_gguf(&info) {
         Ok(config) => config,
         Err(err) => {
             // WHY the geometry error is named here: this arm is the route's
@@ -5193,6 +5209,33 @@ fn run_installed_generation(
             return false;
         }
     };
+    // WHY the depth is cut here and not in the geometry reader: the context a
+    // file declares is what it was trained to address, and the depth a device
+    // holds is what its budget can carry. The two are different facts, and the
+    // service keeps the file's own number beside the one it built so the cut is
+    // reported rather than presented as the model's context. The cut changes
+    // no other dimension: the widths, the head counts and the block count are
+    // the file's own.
+    if let Err(err) = config.clamp_seq_len_to_budget(inference::dynamic_scratch_byte_budget()) {
+        let _ = std::fs_close(fd);
+        let _ = std::log(&alloc::format!(
+            "[aid] generative route could not hold {}: {:?}.",
+            path, err
+        ));
+        reply_with_answer(
+            sender_task_id,
+            std::ai::STATUS_UNAVAILABLE,
+            b"Generation unavailable: this model's geometry does not fit the device's run budget at a single position.",
+            tx_buf,
+        );
+        return true;
+    }
+    if config.seq_len < config.declared_seq_len {
+        let _ = std::log(&alloc::format!(
+            "[aid] generative route: the context was cut to {} positions of the {} the file declared.",
+            config.seq_len, config.declared_seq_len
+        ));
+    }
     stage("the model file is open and its geometry is known");
 
     // Admission is based on memory available now, not total RAM and not a
