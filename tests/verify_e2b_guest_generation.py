@@ -100,6 +100,29 @@ class Studio:
             handle.write(data)
         return path
 
+    def composer_region(self):
+        """The pixels of the composer's own band, with the keyboard up.
+
+        WHY a pixel comparison and not a reading of the transcript: the app
+        does not print what the composer holds, and the screenshot is the only
+        record of it. The band is compared before and after typing, so a prompt
+        that never reached the device is caught rather than sent empty.
+        """
+        try:
+            from io import BytesIO
+
+            from PIL import Image
+        except ImportError:
+            return None
+        try:
+            data = self._get("/api/screen/frame?format=png")
+            image = Image.open(BytesIO(data)).convert("L")
+        except (urllib.error.URLError, OSError):
+            return None
+        if image.height < 1010:
+            return None
+        return image.crop((0, 938, image.width, 1010)).tobytes()
+
 
 def wait_for(studio, markers, timeout, poll_interval=0.5):
     """Waits for the guest to print one of the markers, and returns that line."""
@@ -108,6 +131,11 @@ def wait_for(studio, markers, timeout, poll_interval=0.5):
     deadline = time.time() + timeout
     while time.time() < deadline:
         for line in studio.poll():
+            # WHY the echo: a token takes minutes on an emulated phone, and a
+            # wait that prints nothing until it ends says nothing about how
+            # far the device has come. The words are the guest's own.
+            if "[aid] transformer: token" in line:
+                print(f"[E2B GUEST] guest: {line}")
             for marker in markers:
                 if marker in line:
                     return line
@@ -183,20 +211,33 @@ def main():
     time.sleep(1.0)
     studio.write("TAP 300 1248")
     stage(studio, "[AGENT_MGR] Composer field focused.", 20.0, "focusing the composer")
+    # WHY the pause: the keyboard is drawn on the frame after the composer is
+    # focused, and a key tapped before it is drawn lands on the chat body
+    # instead of on the key. The guest draws at its own pace, so the wait is
+    # the drawing's, not a guess.
+    time.sleep(3.0)
     capture(studio, "03_composer.png")
+    before = studio.composer_region()
     print("[E2B GUEST] typing 'Hi' on the on-screen keyboard...")
-    time.sleep(0.8)
-    studio.write("TAP 430 1224")   # 'h'
-    time.sleep(0.8)
-    studio.write("TAP 535 1142")   # 'i'
     time.sleep(1.0)
+    studio.write("TAP 430 1224")   # 'h'
+    time.sleep(2.5)
+    studio.write("TAP 535 1142")   # 'i'
+    time.sleep(2.5)
     capture(studio, "04_prompt_typed.png")
+    after = studio.composer_region()
+    if before is not None and after is not None and before == after:
+        raise AssertionError(
+            "the composer is unchanged after typing, so the prompt never reached the "
+            "device; the screenshot is the evidence"
+        )
 
     # 3. Send it, and watch the guest's own console for the run.
     print("[E2B GUEST] sending the prompt...")
-    time.sleep(0.8)
+    time.sleep(1.0)
     studio.write("TAP 645 1388")   # Enter
-    stage(studio, "[aid] received inference / embedding query over IPC", 60.0, "sending the prompt")
+    stage(studio, "[aid] received inference / embedding query over IPC", 120.0,
+          "sending the prompt")
     started = time.time()
     generated = wait_for(
         studio,
