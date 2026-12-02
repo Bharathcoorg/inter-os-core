@@ -4718,7 +4718,7 @@ fn log_declared_model_identity(info: &gguf::GgufModelInfo) {
 pub(crate) fn set_resident_model_cache(path: &str, table: &weights::TensorTable, info: &crate::gguf::GgufModelInfo) -> bool {
     let p_bytes = path.as_bytes();
     let len = p_bytes.len().min(128);
-    let mut whole = false;
+    let whole;
     unsafe {
         let state = &mut *RESIDENT_EMBEDDING_CACHE.state.get();
         whole = table.populate_resident_cache(&mut state.cache);
