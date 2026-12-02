@@ -3816,7 +3816,19 @@ fn unload_model_everywhere(model_handle: u64) -> bool {
 /// trusted must not have its bytes read at all, so the decision is made from
 /// the recorded trust state before any file is opened.
 pub fn model_trust_refusal(source: &str) -> Option<backend::TrustRefusal> {
+    // WHY the gate says it is asking: the registry is shared with the install
+    // path, and a request that stops here is a request waiting on a lock held
+    // elsewhere. The line before the lock and the line after it are the only
+    // thing that tells the two apart.
+    let _ = std::log(&alloc::format!(
+        "[aid] trust gate: asking the registry about {}.",
+        source
+    ));
     let state = PROVISIONED_MODELS.lock().trust_state(source);
+    let _ = std::log(&alloc::format!(
+        "[aid] trust gate: the registry answered {:?}.",
+        state
+    ));
     backend::trust_refusal(state)
 }
 
@@ -5571,7 +5583,14 @@ fn run_installed_generation(
     };
     let architecture = info.architecture();
     // Enforce a trusted provisioned digest when one exists for this path.
-    if let Some((expected_sha, expected_len)) = PROVISIONED_MODELS.lock().expected_for(path) {
+    //
+    // WHY the guard is bound to its own statement: `if let Some(..) = LOCK.lock()
+    // ..` keeps the guard alive for the whole body, and the body verifies the
+    // artifact -- work that reads the file. The route that runs after this arm
+    // asks the same registry for its trust state, so a guard held across the
+    // verify is the same thread waiting on a lock it already holds.
+    let expected = PROVISIONED_MODELS.lock().expected_for(path);
+    if let Some((expected_sha, expected_len)) = expected {
         let manifest = backend::installed_generative_manifest(
             architecture,
             info.file_type,
