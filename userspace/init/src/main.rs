@@ -15,6 +15,13 @@ use interos_std as std;
 
 const SERVICE_BUFFER: usize = 1024;
 const POLL_INTERVAL_TICKS: u64 = 100;
+/// How often the lifecycle loop repeats its observation when nothing changed.
+///
+/// WHY a minute: the line is the loop's heartbeat, and a heartbeat that fires
+/// ten times a second is not a heartbeat but a flood. A minute is long enough
+/// to leave the console to the services that have something to say and short
+/// enough that a wedged loop is still noticed.
+const OBSERVATION_INTERVAL_TICKS: u64 = 60_000;
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
@@ -68,6 +75,16 @@ pub extern "C" fn _start() -> ! {
     }
 
     let mut last_poll = 0u64;
+    // WHY the observation is reported on change and not on every poll: the loop
+    // polls ten times a second, and a line per poll put ten lines a second on
+    // the console -- enough to push the inference service's own account of a
+    // run out of the log before it could be read. The first observation is
+    // always reported, and after that the line is written when the registry's
+    // shape changes or once a minute, so the loop stays visible without
+    // drowning the device's record.
+    let mut last_observation = 0u64;
+    let mut last_shape = 0u64;
+    let mut observed_once = false;
     let mut ipc_buf = [0u8; 64];
 
     loop {
@@ -76,9 +93,18 @@ pub extern "C" fn _start() -> ! {
         if now.saturating_sub(last_poll) >= POLL_INTERVAL_TICKS || last_poll == 0 {
             if let Ok(len) = std::service_list(&mut service_buf) {
                 if len > 0 {
-                    std::log("[PID1] Service registry observed; userspace lifecycle loop active.",
-                    )
-                    .ok();
+                    let shape = registry_shape(&service_buf[..len]);
+                    let changed = shape != last_shape;
+                    let due = last_observation == 0
+                        || now.saturating_sub(last_observation) >= OBSERVATION_INTERVAL_TICKS;
+                    if !observed_once || changed || due {
+                        std::log("[PID1] Service registry observed; userspace lifecycle loop active.",
+                        )
+                        .ok();
+                        observed_once = true;
+                        last_observation = now;
+                        last_shape = shape;
+                    }
                 } else {
                     std::log("[PID1] Service registry returned no active services.").ok();
                 }
@@ -212,6 +238,37 @@ fn registry_has_all_running_services(buf: &[u8]) -> bool {
         running += 1;
     }
     declared > 0 && running == declared
+}
+
+/// A cheap fingerprint of the registry's shape: which services it lists and the
+/// state each one is in.
+///
+/// WHY a fingerprint and not the whole listing: the loop only needs to know
+/// whether the registry changed, and a sum over the ids and their states says
+/// that without keeping a second copy of the listing. A collision would cost
+/// one repeated line, never a missed change that mattered.
+fn registry_shape(buf: &[u8]) -> u64 {
+    let mut shape = 0u64;
+    for line in buf.split(|b| *b == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let mut fields = line.split(|b| *b == b'|');
+        let Some(id_bytes) = fields.next() else {
+            continue;
+        };
+        let Some(id) = parse_service_id(id_bytes) else {
+            continue;
+        };
+        // The record is `id|abi|state`; the abi is stepped over so the state
+        // the fingerprint reads is the state the registry printed.
+        let _abi = fields.next();
+        let state = fields.next().unwrap_or(b"");
+        shape = shape
+            .wrapping_add((id as u64).wrapping_mul(31))
+            .wrapping_add(state.len() as u64);
+    }
+    shape
 }
 
 #[panic_handler]
