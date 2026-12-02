@@ -5892,6 +5892,12 @@ fn run_installed_generation(
     }
     let temperature = DETERMINISTIC_DECODE_TEMPERATURE;
     let mut generated_bytes = alloc::vec::Vec::new();
+    // WHY the token count is kept here and not in the engine: the engine counts
+    // the tokens it sampled, and this route counts the tokens it decoded. The
+    // two are the same only while the file's vocabulary can read every token,
+    // and the progress line below is the one that says which of the two it is
+    // reporting.
+    let mut tokens_decoded = 0usize;
     // WHY the reader's piece bound and not a narrower guess: `decode_token`
     // cuts silently at the buffer's edge, and the reader refuses any piece
     // wider than this bound, so it is the widest piece the file can declare.
@@ -5965,6 +5971,18 @@ fn run_installed_generation(
                 let n = tokenizer.decode_token(token_id, &mut decode_buf);
                 if n > 0 {
                     generated_bytes.extend_from_slice(&decode_buf[..n]);
+                    tokens_decoded += 1;
+                    // WHY each token is announced as it is produced: on a phone
+                    // the model's own bytes cost minutes per token, and a
+                    // console that reports only the first token leaves the run
+                    // unreadable while it is still going. The line carries the
+                    // text the file's own vocabulary decoded, so what the
+                    // device produced can be read off the device.
+                    let _ = std::log(&alloc::format!(
+                        "[aid] transformer: token {} is generated: {}",
+                        tokens_decoded,
+                        alloc::string::String::from_utf8_lossy(&decode_buf[..n])
+                    ));
                 }
             }
             true
