@@ -42,6 +42,14 @@ STUDIO_URL = os.environ.get("GUEST_STUDIO_URL", "http://127.0.0.1:4300").rstrip(
 # CPU. A wait that ended before the device finished would report the device as
 # broken when it is merely slow.
 GENERATION_TIMEOUT = float(os.environ.get("GUEST_GENERATION_TIMEOUT", "10800"))
+# WHY two markers and not one: the app says it is online when its event loop
+# starts and says a frame reached the scanout when it presents one, and a guest
+# that is slow to draw has said the first without the second yet. Either line is
+# the app's own word that it is running, so either one opens the run.
+AGENT_MANAGER_MARKERS = (
+    "[AGENT_MGR] Frame presented to scanout.",
+    "[AGENT_MGR (Ring 3)] Agent Manager online.",
+)
 EVIDENCE_DIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "target", "verify", "e2b_guest"
 )
@@ -77,8 +85,14 @@ class Studio:
         self.cursor = int(payload.get("cursor", 0))
 
     def history_has(self, marker):
-        """Whether the guest has already printed the marker."""
-        return any(marker in line for line in self.seen)
+        """Whether the guest has already printed the marker.
+
+        WHY a tuple is accepted: a run that is slow to draw has said the app is
+        online without having presented a frame yet, and either line is the
+        app's own word that it is running.
+        """
+        markers = (marker,) if isinstance(marker, str) else marker
+        return any(m in line for line in self.seen for m in markers)
 
     def poll(self):
         """Returns the console lines the guest has printed since the last poll."""
@@ -177,7 +191,7 @@ def main():
     # 1. The Agent Manager, which is the surface a person asks the model on.
     #    The guest may already be sitting in it, because the model's own verbs
     #    were run from it; the script starts where the device already is.
-    if not studio.history_has("[AGENT_MGR] Frame presented to scanout."):
+    if not studio.history_has(AGENT_MANAGER_MARKERS):
         print("[E2B GUEST] unlocking the device...")
         time.sleep(1.0)
         studio.write("SWIPE 360 1350 360 300 5")
@@ -196,8 +210,7 @@ def main():
                   "opening the drawer")
         time.sleep(1.0)
         studio.write("TAP 146 988")
-        stage(studio, "[AGENT_MGR] Frame presented to scanout.", 30.0,
-              "opening the Agent Manager")
+        stage(studio, AGENT_MANAGER_MARKERS, 30.0, "opening the Agent Manager")
         capture(studio, "02_agent_manager.png")
     else:
         print("[E2B GUEST] the guest is already in the Agent Manager.")
