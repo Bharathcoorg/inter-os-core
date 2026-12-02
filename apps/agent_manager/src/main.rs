@@ -792,10 +792,16 @@ const MODEL_ANSWER_LOG_LINES: usize = 16;
 const MODEL_ANSWER_WINDOW: usize = 4096;
 /// The longest card title.
 const TITLE_MAX: usize = 30;
-/// How long the app waits for the platform's answer before it says none came.
+/// How long the app waits before it reports that the platform has not answered yet.
 ///
-/// WHY a deadline: the person pressed send, and a transcript that stays quiet
-/// while the app waits forever reports nothing about what it is waiting for.
+/// WHY this is a report and not an ending: the model's run is the device's own
+/// work, and its length is the device's business, not the app's. A phone
+/// carrying a two-gigabyte checkpoint answers in seconds; the same checkpoint
+/// on an emulated phone answers in minutes. The app used to stop waiting after
+/// thirty seconds and tell the person the service had said nothing, while the
+/// service was still working and the answer it did produce was thrown away.
+/// The band now says what is true -- the model is still running on this device
+/// -- and the wait continues, so an answer that arrives late is still read.
 const ANSWER_TIMEOUT_TICKS: u64 = 30_000;
 /// How long one wait on the event reactor lasts before the app looks again.
 const ANSWER_POLL_TICKS: u32 = 50;
@@ -3744,7 +3750,8 @@ impl AgentManagerApp {
 
     /// Sleeps until the platform has something to say, or the wait runs out.
     fn wait_for_answer(&mut self) -> bool {
-        if std::get_ticks().unwrap_or(0) < self.answer_deadline {
+        let now = std::get_ticks().unwrap_or(0);
+        if now < self.answer_deadline {
             // WHY the touch bit is in the interest mask: the wait is the longest
             // the app can be out of the loop, and a screen that ignored a tap for
             // the length of its own wait would look frozen.
@@ -3754,14 +3761,18 @@ impl AgentManagerApp {
             );
             return false;
         }
-        self.answer_deadline = 0;
-        self.chat.finish_stream();
-        self.chat.push(
-            ChatRole::Notice,
-            b"The inference service sent no answer. Your prompt is still here.",
+        // WHY the wait does not end here: the run is the device's own work, and
+        // the device is the only party that knows how long it will take. The
+        // app says what it can see -- the model is still running on this device
+        // and has not answered yet -- and keeps the request open, so an answer
+        // that arrives after the device's own work is read rather than dropped.
+        // The person can stop waiting at any time: the surface's STOP button
+        // and the keyboard's enter key both cancel it.
+        self.answer_deadline = now.saturating_add(ANSWER_TIMEOUT_TICKS);
+        self.set_action(
+            b"The model is still running on this device. It has not answered yet.",
+            Tone::Accent,
         );
-        self.persist_chat();
-        self.set_action(b"No answer received within the wait.", Tone::Unavailable);
         self.rebuild();
         true
     }
