@@ -1319,14 +1319,35 @@ fn parse_i64(raw: &[u8]) -> Option<i64> {
     Some(if negative { -value } else { value })
 }
 
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let year = year - if month <= 2 { 1 } else { 0 };
-    let era = if year >= 0 { year } else { year - 399 } / 400;
-    let year_of_era = year - era * 400;
+fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
+    // WHY every step is checked: the year is attacker-controlled (a Set-Cookie
+    // the page reached), and the era is multiplied by 146_097 below. A year
+    // large enough to overflow that multiply must stop the conversion, not
+    // panic the browser or wrap to a garbage expiry. `None` is the same answer
+    // an unreadable date gives, and the caller keeps the cookie as a session
+    // cookie.
+    let year = year.checked_sub(if month <= 2 { 1 } else { 0 })?;
+    let era = if year >= 0 {
+        year
+    } else {
+        year.checked_sub(399)?
+    } / 400;
+    let year_of_era = year.checked_sub(era.checked_mul(400)?)?;
     let adjusted_month = month + if month > 2 { -3 } else { 9 };
-    let day_of_year = (153 * adjusted_month + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * 146_097 + day_of_era - 719_468
+    let day_of_year = adjusted_month
+        .checked_mul(153)?
+        .checked_add(2)?
+        .checked_div(5)?
+        .checked_add(day)?
+        .checked_sub(1)?;
+    let day_of_era = year_of_era
+        .checked_mul(365)?
+        .checked_add(year_of_era.checked_div(4)?)?
+        .checked_sub(year_of_era.checked_div(100)?)?
+        .checked_add(day_of_year)?;
+    era.checked_mul(146_097)?
+        .checked_add(day_of_era)?
+        .checked_sub(719_468)
 }
 
 /// Parses the IMF-fixdate form (`Sun, 06 Nov 1994 08:49:37 GMT`).
@@ -1383,8 +1404,12 @@ pub fn parse_http_date(raw: &[u8]) -> Option<u64> {
     {
         return None;
     }
-    let days = days_from_civil(year, month, day);
-    let seconds = days * 86_400 + hour * 3_600 + minute * 60 + second;
+    let days = days_from_civil(year, month, day)?;
+    let seconds = days
+        .checked_mul(86_400)?
+        .checked_add(hour.checked_mul(3_600)?)?
+        .checked_add(minute.checked_mul(60)?)?
+        .checked_add(second)?;
     if seconds < 0 {
         None
     } else {
@@ -2664,6 +2689,24 @@ mod tests {
             Some(1_445_412_480)
         );
         assert_eq!(parse_http_date(b"not a date"), None);
+    }
+
+    #[test]
+    fn an_expiry_year_too_large_to_represent_is_refused_not_overflowed() {
+        // WHY this is a regression: the year in an `Expires` attribute comes
+        // from a Set-Cookie the page reached (main.rs hands the jar the raw
+        // field with now == 0), and the civil-date conversion multiplies the
+        // era by 146_097. A year of ~1e18 overflowed that multiply -- a panic
+        // in an overflow-checked build, a garbage expiry in a release one. A
+        // date the browser cannot represent is not a date: it is refused, and
+        // the cookie is kept as a session cookie, the same way an unreadable
+        // date is.
+        assert_eq!(
+            parse_http_date(b"Sun, 06 Nov 999999999999999999 08:49:37 GMT"),
+            None
+        );
+        // The far but representable end of the calendar still parses.
+        assert!(parse_http_date(b"Sun, 06 Nov 9999 08:49:37 GMT").is_some());
     }
 
     #[test]
