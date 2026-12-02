@@ -43,14 +43,128 @@ from tests.test_interactive_lifecycle import (
 from tools.model_provisioning import sha256_file, verify_image
 
 
-MODEL_VFS_PATH = "/data/models/gemma4-mobile-lite.gguf"
-FIXTURE_BYTES = 521_536
+WORKSPACE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+# The model the guest is asked to run, and where it sits in the guest's tree.
+#
+# WHY they are environment variables: the same journey has to run against the
+# synthetic fixture and against a real published model, and the difference
+# between the two runs is the file the device holds -- not the journey. A suite
+# that can only ever drive the fixture cannot measure the device on the model
+# the device is meant to run.
+MODEL_VFS_PATH = os.environ.get(
+    "INTEROS_ACCEPTANCE_VFS_PATH", "/data/models/gemma4-mobile-lite.gguf"
+)
+MODEL_HOST_FILE = os.environ.get(
+    "INTEROS_ACCEPTANCE_MODEL",
+    os.path.join(WORKSPACE, "target", "verify", "models", "gemma-tiny-f32.gguf"),
+)
+MODEL_DISK = os.environ.get(
+    "INTEROS_ACCEPTANCE_MODEL_DISK",
+    os.path.join(WORKSPACE, "target", "verify", "provisioned_model_disk.img"),
+)
+# The byte count the guest's own line has to agree with. It is the size of the
+# file the suite provisions, so the guest cannot be asked for a length the
+# device does not hold.
+FIXTURE_BYTES = os.path.getsize(MODEL_HOST_FILE) if os.path.isfile(MODEL_HOST_FILE) else 521_536
+
+
+def on_device_provider_name() -> str:
+    """The catalogue's own display name for the on-device generative provider.
+
+    WHY it is read from the app's source instead of written here: a suite that
+    carries its own copy of a name the catalogue owns breaks the moment the
+    catalogue is renamed, and the failure it reports -- "the on-device
+    generative provider was never selected" -- names a string the suite itself
+    invented. The catalogue owns the name; the suite follows it.
+    """
+    source_path = os.path.join(WORKSPACE, "apps", "agent_manager", "src", "lib.rs")
+    with open(source_path, "r", encoding="utf-8") as fh:
+        source = fh.read()
+    block = source.split("impl Provider for LocalGenerative", 1)
+    assert len(block) == 2, "the Agent Manager no longer names the on-device generative provider"
+    display = block[1].split("fn display_name(&self) -> &'static str {", 1)
+    assert len(display) == 2, "the on-device generative provider no longer has a display name"
+    quoted = re.search(r'"([^"]+)"', display[1])
+    assert quoted, "the on-device generative provider's display name is not a literal"
+    return quoted.group(1)
+
 
 # The provider whose weights are a document on the device rather than a package
 # the platform ships. It is the one provider whose install route asks the
 # inference service to move a file, so it is the one the suite has to select
 # before the floating action button can ask for the trust decision.
-ON_DEVICE_PROVIDER = "On-device generative"
+ON_DEVICE_PROVIDER = on_device_provider_name()
+
+# How long a generation may take before the suite calls the device broken.
+#
+# WHY it is an environment variable: the same journey runs against the
+# synthetic fixture and against a real published model, and the real model's
+# first token costs the device a whole pass over its own weights. A budget
+# that fits the fixture would report the real model as broken, and a budget
+# that fits the real model would let a fixture that never answers pass.
+GENERATION_TIMEOUT = float(os.environ.get("INTEROS_ACCEPTANCE_GENERATION_TIMEOUT", "180"))
+
+# How many tokens the measurement run waits for before it ends the run.
+#
+# WHY it is bounded: the device's own measurement is printed when the run
+# ends, and a model whose context lets it generate for hours would keep the
+# device busy long after the numbers are known.
+MEASURE_TOKENS = int(os.environ.get("INTEROS_ACCEPTANCE_MEASURE_TOKENS", "0"))
+
+
+def device_token_timings(reader):
+    """The guest's own clock for every token it reported.
+
+    WHY the guest's clock and not the host's: the host's clock measures the
+    serial line, the emulator and the host scheduler as well as the device,
+    and a number that includes all of those is not the device's number. The
+    guest's own timestamps are what the device saw.
+    """
+    stamps = []
+    for index, log in enumerate(reader.captured_logs):
+        if "[aid] transformer: token " in log and "is generated:" in log:
+            stamp = reader.log_times[index] if index < len(reader.log_times) else None
+            stamps.append(stamp)
+    return stamps
+
+
+def report_device_measurement(reader):
+    """Prints the device's own measurement and what the host measured beside it.
+
+    WHY both: the device's line is the measurement; the intervals between the
+    device's own token reports are what say what a token costs on this device,
+    and a report that carried only the first number would leave the reader to
+    guess the rest.
+    """
+    line = None
+    for log in reader.captured_logs:
+        if "[aid] device measurement:" in log:
+            line = log.strip()
+    print("[ACCEPTANCE TEST] The device's own measurement:")
+    print(f"[ACCEPTANCE TEST] {line}")
+
+    stamps = [stamp for stamp in device_token_timings(reader) if stamp is not None]
+    if len(stamps) >= 2:
+        intervals = [stamps[i + 1] - stamps[i] for i in range(len(stamps) - 1)]
+        mean = sum(intervals) / len(intervals)
+        ordered = sorted(intervals)
+        median = ordered[len(ordered) // 2]
+        print(
+            f"[ACCEPTANCE TEST] {len(stamps)} tokens in {stamps[-1] - stamps[0]:.2f}s "
+            f"of guest time; mean {mean * 1000:.0f} ms per token, median {median * 1000:.0f} ms "
+            f"per token, {1.0 / mean:.3f} tokens per second."
+        )
+        bytes_match = re.search(r"(\d+) bytes read", line or "")
+        if bytes_match:
+            read_bytes = int(bytes_match.group(1))
+            print(
+                f"[ACCEPTANCE TEST] The run read {read_bytes:,} bytes from storage; at the "
+                f"measured rate that is {read_bytes / (stamps[-1] - stamps[0]):,.0f} bytes "
+                f"per second of guest time."
+            )
+    else:
+        print("[ACCEPTANCE TEST] Fewer than two tokens were reported, so no per-token cost.")
 
 
 def latest_provider_selection(reader):
@@ -117,14 +231,14 @@ def ensure_provisioned_model_disk(workspace: str, model_disk: str, fixture: str)
 def run_inference_acceptance_test():
     workspace = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     boot_img = os.path.join(workspace, "target", "inter-os-bios.img")
-    model_disk = os.path.join(workspace, "target", "verify", "provisioned_model_disk.img")
+    model_disk = MODEL_DISK
 
     if not os.path.exists(boot_img):
         print(f"[ACCEPTANCE TEST] Boot image not found at {boot_img}. Building demo image...")
         subprocess.run(["python", "tools/interos.py", "build", "demo"], check=True)
 
     assert os.path.exists(boot_img), f"Boot image missing: {boot_img}"
-    fixture = os.path.join(workspace, "target", "verify", "models", "gemma-tiny-f32.gguf")
+    fixture = MODEL_HOST_FILE
     ensure_provisioned_model_disk(workspace, model_disk, fixture)
     assert os.path.exists(model_disk), f"Provisioned model disk missing: {model_disk}"
     disk_report = verify_image(model_disk)
@@ -132,12 +246,12 @@ def run_inference_acceptance_test():
     record = next((record for record in disk_report["files"] if record["vfs_path"] == MODEL_VFS_PATH), None)
     assert record is not None, f"Fixture missing on disk: {MODEL_VFS_PATH}"
     assert record["read_back_bytes"] == FIXTURE_BYTES, (
-        f"Synthetic fixture must be {FIXTURE_BYTES:,} bytes, but the disk contains "
+        f"The provisioned model must be {FIXTURE_BYTES:,} bytes, but the disk contains "
         f"{record['read_back_bytes']:,} bytes ({record['payload_sha256_on_disk']})"
     )
-    assert os.path.isfile(fixture), f"Reference fixture missing: {fixture}"
+    assert os.path.isfile(fixture), f"Reference model missing: {fixture}"
     assert sha256_file(fixture) == (record["payload_sha256_on_disk"], FIXTURE_BYTES), (
-        "Provisioned GGUF does not match the reference fixture"
+        "Provisioned GGUF does not match the reference model"
     )
 
     qemu_exe = find_qemu()
@@ -156,7 +270,7 @@ def run_inference_acceptance_test():
         "-device", "ide-hd,bus=ide.0,unit=0,drive=bootd,bootindex=1",
         "-drive", f"file={model_disk},format=raw,if=none,id=datad,snapshot=on",
         "-device", "ide-hd,bus=ide.0,unit=1,drive=datad",
-        "-m", "1024M",
+        "-m", os.environ.get("INTEROS_ACCEPTANCE_MEMORY", "1024M"),
         "-vga", "none",
         "-device", "VGA,edid=on,xres=720,yres=1440,vgamem_mb=32",
         "-display", "none",
@@ -448,10 +562,40 @@ def run_inference_acceptance_test():
         assert gen_started, "aid did not receive generation query over IPC"
         print("[ACCEPTANCE TEST] [OK] aid received inference generation query over IPC.")
 
+        if MEASURE_TOKENS > 0:
+            # WHY the suite stops the run itself: the device's own numbers are
+            # what the measurement is for, and a model whose context lets it
+            # generate for hours would keep the device busy long after the
+            # numbers are known. The run is ended by the same key the person
+            # uses, so the device reports its own end-of-run measurement.
+            print(
+                f"[ACCEPTANCE TEST] Measuring: waiting for {MEASURE_TOKENS} token(s) "
+                f"from the device..."
+            )
+            for token_number in range(1, MEASURE_TOKENS + 1):
+                token_seen = reader.wait_for(
+                    f"[aid] transformer: token {token_number} is generated:",
+                    timeout=GENERATION_TIMEOUT,
+                    print_keywords=["aid", "transformer", "token"],
+                )
+                assert token_seen, (
+                    f"the device did not report token {token_number} within "
+                    f"{GENERATION_TIMEOUT:.0f}s"
+                )
+            reader.send(b"TAP 645 1388\n")  # Enter cancels an active generation
+            measurement_seen = reader.wait_for(
+                "[aid] device measurement:",
+                timeout=120.0,
+                print_keywords=["aid", "measurement"],
+            )
+            assert measurement_seen, "the device did not report its own measurement"
+            report_device_measurement(reader)
+            return True
+
         # Require real autoregressive transformer execution in the guest
         trans_exec_ok = reader.wait_for(
             "[aid] native transformer execution generated new tokens.",
-            timeout=180.0,
+            timeout=GENERATION_TIMEOUT,
             print_keywords=["aid", "transformer", "tokens", "generated"],
         )
         assert trans_exec_ok, "aid failed to execute real transformer blocks or generate tokens in guest"
@@ -554,7 +698,7 @@ def run_inference_acceptance_test():
             # WHY the same budget the first generation gets: a generation that
             # follows a cancellation does the same work the first one did, and
             # a shorter budget would call a slow device a broken one.
-            timeout=180.0,
+            timeout=GENERATION_TIMEOUT,
             print_keywords=["aid", "transformer", "tokens", "generated"],
         )
         assert subseq_exec_ok, "aid failed to execute transformer on subsequent generation"
