@@ -2446,6 +2446,18 @@ pub fn run_generative_model<S: PositionRead>(
         if is_cancelled() {
             return Err(InferenceError::Cancelled.into());
         }
+        // WHY the pre-fill counts its positions: each position steps the whole
+        // graph over the file's own bytes, and on an emulated phone that is
+        // minutes per position. The count is the only thing that says how far
+        // the run has come while it is still going.
+        #[cfg(not(test))]
+        if pos % 8 == 0 {
+            let _ = interos_std::log(&alloc::format!(
+                "[aid] transformer: the pre-fill is on position {} of {}.",
+                pos,
+                prefill_len
+            ));
+        }
         let per_layer = match per_layer.as_mut() {
             Some((model, buffers)) => Some((&*model, &mut *buffers)),
             None => None,

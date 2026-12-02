@@ -5331,6 +5331,7 @@ fn run_installed_generation(
         reply_with_answer(sender_task_id, status, notice, tx_buf);
         return true;
     }
+    stage("the trust gate is passed");
     // WHY the open names its error: the route's caller reads the console, and a
     // bare "could not read the weights" is the same sentence for a file that is
     // absent, a file the device will not open, and a file whose bytes are
@@ -5347,11 +5348,17 @@ fn run_installed_generation(
             return false;
         }
     };
+    stage("the model file is open");
     let source = weights::ModelFileDescriptor { fd };
 
     let (table, info) = if let Some((cached_table, cached_info)) = get_resident_model_cache(path) {
         (cached_table, cached_info)
     } else {
+        // WHY the walk names itself: the table is read through the device's own
+        // file path, and on an emulated phone that read is minutes long. A
+        // console that says nothing until it ends cannot tell a slow read from
+        // a stuck one, so the walk is announced before it and after it.
+        stage("the tensor table is being walked");
         let walked = {
             let mut stream = GgufStream::buffered_from_file(fd);
             weights::TensorTable::walk(&mut stream)
@@ -5368,7 +5375,9 @@ fn run_installed_generation(
                 return false;
             }
         };
+        stage("the tensor table is walked");
 
+        stage("the file's metadata is being read");
         let read = {
             let mut stream = GgufStream::buffered_from_file(fd);
             gguf::read_model_info_stream(&mut stream)
@@ -5385,6 +5394,7 @@ fn run_installed_generation(
                 return false;
             }
         };
+        stage("the file's metadata is read");
         // WHY the identity is folded in here: the walk that reached the tensor
         // table already passed the keys the file states after its vocabulary,
         // and a file that names its own type after its vocabulary is a file
