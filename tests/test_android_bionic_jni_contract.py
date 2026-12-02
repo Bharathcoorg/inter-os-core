@@ -30,6 +30,28 @@ def test_bionic_elf_loader_and_wx_enforcement_invariants():
     assert "pub fn parse_and_load(elf_bytes: &[u8]) -> Result<Self, ElfError>" in source
 
 
+def test_bionic_elf_loader_bounds_attacker_declared_memsz():
+    """The ELF loader must bound `p_memsz` against the input length.
+
+    WHY: `p_memsz` is an attacker-declared u64 in the program header. Without
+    an input-derived budget a tiny .so can force an arbitrary allocation
+    (`vec![0u8; p_memsz]`) and OOM the kernel. This mirrors the apk.rs/dex.rs
+    amplification budgets; the ELF loader had none.
+    """
+    source = read_source("kernel/src/compat/android/bionic.rs")
+    assert "pub const MAX_SEGMENT_MEM_BYTES: usize = 8 * 1024 * 1024;" in source
+    assert "pub const MAX_SEGMENT_MEM_RATIO: usize = 100;" in source
+    assert "pub const SEGMENT_MEM_SLACK_BYTES: usize = 64 * 1024;" in source
+    assert "pub fn segment_mem_limit(input_len: usize) -> usize" in source
+    assert "checked_mul(MAX_SEGMENT_MEM_RATIO)" in source
+    # The budget must gate the allocation, and the cumulative image is bounded.
+    assert "if p_memsz > mem_limit" in source
+    assert "return Err(ElfError::MemoryExhaustion)" in source
+    assert "total_mem > mem_limit" in source
+    # The unbounded allocation must not be reachable without the guard.
+    assert "let mut data = alloc::vec![0u8; p_memsz];" in source
+
+
 def test_bionic_mediator_system_properties_and_memory():
     source = read_source("kernel/src/compat/android/bionic.rs")
     assert "pub struct BionicMediator" in source

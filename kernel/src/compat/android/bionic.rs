@@ -40,6 +40,28 @@ pub const PF_X: u32 = 1;
 pub const PF_W: u32 = 2;
 pub const PF_R: u32 = 4;
 
+/// Absolute ceiling on the in-memory size one `PT_LOAD` segment may declare.
+pub const MAX_SEGMENT_MEM_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum accepted ratio of declared in-memory bytes to the ELF input length.
+pub const MAX_SEGMENT_MEM_RATIO: usize = 100;
+/// Additive slack so small legitimate segments are not refused by the ratio alone.
+pub const SEGMENT_MEM_SLACK_BYTES: usize = 64 * 1024;
+
+/// Output budget for one segment's in-memory image, derived only from the ELF
+/// input length: `min(MAX_SEGMENT_MEM_BYTES, input_len *
+/// MAX_SEGMENT_MEM_RATIO + SEGMENT_MEM_SLACK_BYTES)`.
+/// WHY: `p_memsz` is an attacker-declared u64 in the program header and must
+/// never size an allocation on its own; the budget is measured against the
+/// bytes the ELF actually carries, so a tiny object that claims a huge image
+/// is refused by number before any allocation is attempted.
+pub fn segment_mem_limit(input_len: usize) -> usize {
+    let ratio_bound = input_len
+        .checked_mul(MAX_SEGMENT_MEM_RATIO)
+        .and_then(|v| v.checked_add(SEGMENT_MEM_SLACK_BYTES))
+        .unwrap_or(MAX_SEGMENT_MEM_BYTES);
+    core::cmp::min(MAX_SEGMENT_MEM_BYTES, ratio_bound)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryProtection {
     None,
@@ -132,6 +154,14 @@ impl LoadedElf {
 
         let mut segments = Vec::new();
 
+        // Input-derived budget for the in-memory image. Every declared
+        // `p_memsz` is measured against this, and the cumulative image across
+        // all segments is bounded by it too, so neither a single oversized
+        // segment nor many modest ones can amplify a small ELF into an
+        // arbitrary allocation.
+        let mem_limit = segment_mem_limit(elf_bytes.len());
+        let mut total_mem = 0usize;
+
         // Pass 1: Load segments into memory in RW mode (for relocations/initialization)
         for i in 0..phnum {
             let cur = phoff + i * phentsize;
@@ -160,6 +190,21 @@ impl LoadedElf {
             if p_type == PT_LOAD && p_memsz > 0 {
                 if p_offset + p_filesz > elf_bytes.len() || p_filesz > p_memsz {
                     return Err(ElfError::InvalidProgramHeaders);
+                }
+
+                // WHY this precedes the allocation: `p_memsz` is attacker
+                // declared. Refuse a segment whose in-memory image exceeds the
+                // input-derived budget before `vec![0u8; p_memsz]` runs, and
+                // bound the cumulative image so many segments cannot amplify
+                // a small ELF into an arbitrary allocation.
+                if p_memsz > mem_limit {
+                    return Err(ElfError::MemoryExhaustion);
+                }
+                total_mem = total_mem
+                    .checked_add(p_memsz)
+                    .ok_or(ElfError::MemoryExhaustion)?;
+                if total_mem > mem_limit {
+                    return Err(ElfError::MemoryExhaustion);
                 }
 
                 // Check W^X invariant: segment MUST NOT declare both W and X
@@ -284,6 +329,104 @@ mod tests {
     fn test_elf_parser_error_handling() {
         assert_eq!(LoadedElf::parse_and_load(&[]).unwrap_err(), ElfError::TooSmall);
         assert_eq!(LoadedElf::parse_and_load(&[0u8; 60]).unwrap_err(), ElfError::InvalidMagic);
+    }
+
+    /// Builds a minimal 64-bit little-endian ELF with one `PT_LOAD` per tuple
+    /// in `segments` (`filesz`, attacker-declared `memsz`, `p_flags`). Payloads
+    /// are laid out consecutively after the ELF header and program headers.
+    fn build_elf(segments: &[(usize, u64, u32)]) -> Vec<u8> {
+        let phnum = segments.len();
+        let mut elf = Vec::new();
+        // ELF header (64 bytes)
+        elf.extend_from_slice(&[0x7f, b'E', b'L', b'F']);
+        elf.push(ELFCLASS64);
+        elf.push(ELFDATA2LSB);
+        elf.extend_from_slice(&[0u8; 10]); // e_ident padding to 16 bytes
+        elf.extend_from_slice(&ET_DYN.to_le_bytes()); // e_type
+        elf.extend_from_slice(&EM_X86_64.to_le_bytes()); // e_machine
+        elf.extend_from_slice(&1u32.to_le_bytes()); // e_version
+        elf.extend_from_slice(&0u64.to_le_bytes()); // e_entry
+        elf.extend_from_slice(&64u64.to_le_bytes()); // e_phoff
+        elf.extend_from_slice(&0u64.to_le_bytes()); // e_shoff
+        elf.extend_from_slice(&0u32.to_le_bytes()); // e_flags
+        elf.extend_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        elf.extend_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        elf.extend_from_slice(&(phnum as u16).to_le_bytes()); // e_phnum
+        elf.extend_from_slice(&0u16.to_le_bytes()); // e_shentsize
+        elf.extend_from_slice(&0u16.to_le_bytes()); // e_shnum
+        elf.extend_from_slice(&0u16.to_le_bytes()); // e_shstrndx
+
+        // Program headers (56 bytes each); payloads follow all headers.
+        let mut payload_offset = 64u64 + phnum as u64 * 56u64;
+        for &(filesz, memsz, flags) in segments {
+            elf.extend_from_slice(&PT_LOAD.to_le_bytes()); // p_type
+            elf.extend_from_slice(&flags.to_le_bytes()); // p_flags
+            elf.extend_from_slice(&payload_offset.to_le_bytes()); // p_offset
+            elf.extend_from_slice(&0x1000u64.to_le_bytes()); // p_vaddr
+            elf.extend_from_slice(&0x1000u64.to_le_bytes()); // p_paddr
+            elf.extend_from_slice(&(filesz as u64).to_le_bytes()); // p_filesz
+            elf.extend_from_slice(&memsz.to_le_bytes()); // p_memsz
+            elf.extend_from_slice(&0x1000u64.to_le_bytes()); // p_align
+            payload_offset += filesz as u64;
+        }
+        for &(filesz, _, _) in segments {
+            elf.extend(core::iter::repeat(0u8).take(filesz));
+        }
+        elf
+    }
+
+    /// A tiny ELF that declares a huge `p_memsz` must be refused by the
+    /// input-derived budget before any large allocation is attempted.
+    #[test]
+    fn elf_bounds_segment_memsz_budget_refuses_by_number() {
+        let declared = 64u64 * 1024 * 1024;
+        let elf = build_elf(&[(16, declared, PF_R)]);
+        let limit = segment_mem_limit(elf.len());
+        assert!(
+            limit < 1024 * 1024,
+            "a ~{}-byte ELF must not earn a MiB-scale budget",
+            elf.len()
+        );
+        let err = LoadedElf::parse_and_load(&elf).unwrap_err();
+        assert_eq!(err, ElfError::MemoryExhaustion);
+        std::println!(
+            "[ELF-BOUNDS] oversized memsz: input={} declared_memsz={} limit={}",
+            elf.len(),
+            declared,
+            limit
+        );
+    }
+
+    /// Many modest segments whose sum exceeds the budget must be refused even
+    /// though each one is under the per-segment cap: the cumulative image is
+    /// bounded, not just each segment.
+    #[test]
+    fn elf_bounds_cumulative_memsz_budget_refuses_many_segments() {
+        let per = 48u64 * 1024;
+        let elf = build_elf(&[(16, per, PF_R), (16, per, PF_R)]);
+        let limit = segment_mem_limit(elf.len());
+        assert!(per as usize <= limit, "each segment is under the per-segment cap");
+        assert!((per * 2) as usize > limit, "the sum exceeds the budget");
+        let err = LoadedElf::parse_and_load(&elf).unwrap_err();
+        assert_eq!(err, ElfError::MemoryExhaustion);
+        std::println!(
+            "[ELF-BOUNDS] cumulative bomb: input={} per_segment={} total={} limit={}",
+            elf.len(),
+            per,
+            per * 2,
+            limit
+        );
+    }
+
+    /// A legitimate small segment within budget must still load, with its
+    /// W^X protection applied.
+    #[test]
+    fn elf_bounds_legitimate_segment_still_loads() {
+        let elf = build_elf(&[(16, 16, PF_R)]);
+        let loaded = LoadedElf::parse_and_load(&elf).expect("a small legitimate segment must load");
+        assert_eq!(loaded.segments.len(), 1);
+        assert_eq!(loaded.segments[0].protection, MemoryProtection::ReadOnly);
+        assert_eq!(loaded.segments[0].memsz, 16);
     }
 }
 
