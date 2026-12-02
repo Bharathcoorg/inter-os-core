@@ -627,8 +627,23 @@ impl TensorTable {
     }
 
     /// Populates a resident tensor cache from this table.
-    pub fn populate_resident_cache(&self, cache: &mut crate::inference::ResidentTensorCache) {
-        let count = self.entries.len().min(crate::inference::RESIDENT_TENSOR_CAP);
+    ///
+    /// WHY it reports whether the whole table fit: a cache that holds the
+    /// first few hundred descriptors of a file that states more is a table the
+    /// device answers for and the file never wrote. The run that reads it stops
+    /// at the first descriptor past the cap, so the cache takes the file's
+    /// whole table or none of it, and says which it took.
+    pub fn populate_resident_cache(&self, cache: &mut crate::inference::ResidentTensorCache) -> bool {
+        if self.entries.len() > crate::inference::RESIDENT_TENSOR_CAP {
+            // WHY the cache is emptied rather than half filled: a cache that
+            // holds a prefix of the table is indistinguishable from a file
+            // that states that prefix, and the run that reads it cannot tell
+            // the two apart.
+            cache.count = 0;
+            cache.initialized = false;
+            return false;
+        }
+        let count = self.entries.len();
         cache.count = count;
         cache.data_start = self.data_start;
         cache.alignment = self.alignment;
@@ -650,6 +665,7 @@ impl TensorTable {
             };
         }
         cache.initialized = true;
+        true
     }
 }
 

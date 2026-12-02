@@ -1589,7 +1589,15 @@ pub fn sample_token_calibrated(
 }
 
 /// Maximum number of tensor entries cached in resident memory.
-pub const RESIDENT_TENSOR_CAP: usize = 384;
+///
+/// WHY this number is the published mobile checkpoint's own count: the Gemma 4
+/// E2B QAT mobile file states 541 descriptors, and a cache that holds fewer
+/// than the file states answers for a table the file never wrote. The run
+/// that reads such a table stops at the first tensor past the cap, on the
+/// device, while the host that walks the file itself never sees the cap at
+/// all. The ceiling is therefore the device's room for a whole table, and the
+/// loader refuses a table longer than it rather than truncating one.
+pub const RESIDENT_TENSOR_CAP: usize = 1024;
 
 /// Resident representation of a GGUF tensor descriptor for offset caching.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

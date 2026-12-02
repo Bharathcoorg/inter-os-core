@@ -375,7 +375,21 @@ fn load(sender_task_id: u64, verb: u32, payload: &[u8]) {
     let _ = std::fs_close(fd);
     let tensors = table.count();
     let held = table.held_bytes();
-    crate::set_resident_model_cache(path, &table, &info);
+    // WHY the refusal is reported rather than swallowed: "resident" is the
+    // device's promise that the next run does not walk the table again, and a
+    // table longer than the resident cache holds cannot make that promise. The
+    // file is still installed and still runnable; it is the cache that cannot
+    // hold it, and the answer says so with both numbers.
+    if !crate::set_resident_model_cache(path, &table, &info) {
+        let mut notice = crate::Notice::new(&mut text);
+        notice.word(b"The model's file states ");
+        notice.number(tensors as u32);
+        notice.word(b" tensors and this device's resident cache holds ");
+        notice.number(crate::inference::RESIDENT_TENSOR_CAP as u32);
+        notice.word(b": the table is not resident, and every run walks it again.");
+        reply(sender_task_id, verb, std::ai::STATUS_UNAVAILABLE, notice.finish());
+        return;
+    }
     let mut notice = crate::Notice::new(&mut text);
     notice.word(b"Model resident: ");
     notice.word(entry.id_str().as_bytes());

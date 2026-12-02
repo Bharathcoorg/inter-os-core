@@ -892,3 +892,135 @@ def test_the_untrusted_input_bounds_gate_can_fail():
     assert any("authored integer constant" in d for d in _untrusted_input_bound_defects(weights, authored_infer))
 
 
+# The published Gemma 4 E2B QAT mobile file states 541 descriptors. The device's
+# resident cache once held 384 of them, so a run on the device stopped at the
+# first descriptor past the cap -- `blk.23.post_ffw_norm.weight`, the 385th --
+# while the host, which walks the file itself, never saw the cap at all.
+PUBLISHED_E2B_TENSOR_COUNT = 541
+
+
+def _resident_cache_defects(inference: str, weights: str, lib: str, model_ops: str) -> list[str]:
+    defects = []
+    cap = re.search(r"pub const RESIDENT_TENSOR_CAP: usize = (\d+);", inference)
+    if cap is None:
+        defects.append("the resident cache no longer states its ceiling")
+        return defects
+    ceiling = int(cap.group(1))
+    if ceiling < PUBLISHED_E2B_TENSOR_COUNT:
+        defects.append(
+            f"the resident cache holds {ceiling} descriptors and the published mobile "
+            f"checkpoint states {PUBLISHED_E2B_TENSOR_COUNT}, so the device's table "
+            "stops short of the file's own"
+        )
+
+    body = without_comments(function_body(weights, "pub fn populate_resident_cache("))
+    if "-> bool" not in function_body(weights, "pub fn populate_resident_cache("):
+        defects.append("populate_resident_cache does not report whether the whole table fit")
+    if ".min(crate::inference::RESIDENT_TENSOR_CAP)" in body or ".min(RESIDENT_TENSOR_CAP)" in body:
+        defects.append(
+            "populate_resident_cache truncates the table to the cache's ceiling, so the "
+            "device answers for a prefix of the file's own descriptors"
+        )
+    if "self.entries.len() > crate::inference::RESIDENT_TENSOR_CAP" not in body:
+        defects.append(
+            "populate_resident_cache does not compare the table's own length against the "
+            "cache's ceiling, so a table longer than the cache is not refused"
+        )
+    if "cache.initialized = false;" not in body:
+        defects.append(
+            "populate_resident_cache does not leave the cache uninitialized when the table "
+            "does not fit, so a prefix of the table can be read as the file's"
+        )
+
+    setter = without_comments(function_body(lib, "pub(crate) fn set_resident_model_cache("))
+    if "-> bool" not in function_body(lib, "pub(crate) fn set_resident_model_cache("):
+        defects.append("set_resident_model_cache does not report whether the table was resident")
+    if "populate_resident_cache" not in setter:
+        defects.append("set_resident_model_cache no longer fills the cache from the walked table")
+
+    for runner in ("fn run_installed_embedding(", "fn run_installed_generation("):
+        route = without_comments(function_body(lib, runner))
+        if "if !set_resident_model_cache(path, &table, &info)" not in route:
+            defects.append(
+                f"{runner} does not act on the cache's refusal, so a table that does not "
+                "fit is left to be read as the file's own"
+            )
+
+    load = without_comments(function_body(model_ops, "fn load("))
+    if "if !crate::set_resident_model_cache(path, &table, &info)" not in load:
+        defects.append(
+            "the load verb does not act on the cache's refusal, so it reports a model "
+            "resident that the device cannot hold resident"
+        )
+    if "STATUS_UNAVAILABLE" not in load:
+        defects.append("the load verb does not report the cache's refusal as unavailable")
+
+    return defects
+
+
+def test_the_resident_cache_holds_a_whole_tensor_table_or_none_of_it():
+    """The device's resident cache must not answer for a prefix of the file's table.
+
+    WHY this case exists: the published Gemma 4 E2B QAT mobile file states 541
+    descriptors, and the cache once held 384. The device's run then stopped at
+    `blk.23.post_ffw_norm.weight` -- the 385th descriptor -- and reported the
+    file as missing a tensor the file states, while the host, which walks the
+    file itself, generated tokens from the same bytes. A table the device
+    answers for has to be the file's whole table.
+    """
+    defects = _resident_cache_defects(
+        read("inference.rs"), read("weights.rs"), read("lib.rs"), read("model_ops.rs")
+    )
+    assert defects == [], "; ".join(defects)
+
+
+def test_the_resident_cache_gate_can_fail():
+    """Each detector above trips when the cache truncates or hides a refusal."""
+    inference = read("inference.rs")
+    weights = read("weights.rs")
+    lib = read("lib.rs")
+    model_ops = read("model_ops.rs")
+    assert _resident_cache_defects(inference, weights, lib, model_ops) == []
+
+    # 1. A ceiling below the published file's own descriptor count.
+    small = inference.replace(
+        "pub const RESIDENT_TENSOR_CAP: usize = 1024;",
+        "pub const RESIDENT_TENSOR_CAP: usize = 384;",
+        1,
+    )
+    assert any("stops short of the file's own" in d for d in _resident_cache_defects(small, weights, lib, model_ops))
+
+    # 2. A cache that truncates the table to its ceiling.
+    truncated = weights.replace(
+        "if self.entries.len() > crate::inference::RESIDENT_TENSOR_CAP {",
+        "if false {",
+        1,
+    ).replace(
+        "let count = self.entries.len();",
+        "let count = self.entries.len().min(crate::inference::RESIDENT_TENSOR_CAP);",
+        1,
+    )
+    assert any("truncates the table" in d for d in _resident_cache_defects(inference, truncated, lib, model_ops))
+
+    # 3. A setter that drops the refusal on the floor.
+    quiet = lib.replace(
+        "if !set_resident_model_cache(path, &table, &info) {",
+        "set_resident_model_cache(path, &table, &info);",
+    )
+    assert any(
+        "does not act on the cache's refusal" in d
+        for d in _resident_cache_defects(inference, weights, quiet, model_ops)
+    )
+
+    # 4. A load verb that reports a model resident the device cannot hold.
+    loud_load = model_ops.replace(
+        "if !crate::set_resident_model_cache(path, &table, &info) {",
+        "if false {",
+        1,
+    )
+    assert any(
+        "does not act on the cache's refusal" in d
+        for d in _resident_cache_defects(inference, weights, lib, loud_load)
+    )
+
+

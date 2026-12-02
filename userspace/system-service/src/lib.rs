@@ -4715,17 +4715,24 @@ fn log_declared_model_identity(info: &gguf::GgufModelInfo) {
     }
 }
 
-pub(crate) fn set_resident_model_cache(path: &str, table: &weights::TensorTable, info: &crate::gguf::GgufModelInfo) {
+pub(crate) fn set_resident_model_cache(path: &str, table: &weights::TensorTable, info: &crate::gguf::GgufModelInfo) -> bool {
     let p_bytes = path.as_bytes();
     let len = p_bytes.len().min(128);
+    let mut whole = false;
     unsafe {
         let state = &mut *RESIDENT_EMBEDDING_CACHE.state.get();
-        table.populate_resident_cache(&mut state.cache);
-        state.info = Some(*info);
-        state.path[..len].copy_from_slice(&p_bytes[..len]);
-        state.path_len = len;
+        whole = table.populate_resident_cache(&mut state.cache);
+        // WHY the path and the identity are written only for a whole table: the
+        // cache is the device's answer to "which file is this table for", and a
+        // table that is a prefix of the file's is no answer at all.
+        if whole {
+            state.info = Some(*info);
+            state.path[..len].copy_from_slice(&p_bytes[..len]);
+            state.path_len = len;
+        }
     }
     log_declared_model_identity(info);
+    whole
 }
 
 struct ResidentTokenizerState {
@@ -4834,7 +4841,15 @@ pub(crate) fn run_installed_embedding(
         // and the resident description of a file is what the platform knows
         // about it.
         info.merge_identity(&table.identity);
-        set_resident_model_cache(path, &table, &info);
+        // WHY the cache's refusal does not stop the run: the table this route
+        // walked is the file's whole table, and the cache is the device's fast
+        // path to it. A file whose table is longer than the cache holds is
+        // walked again on the next request, which is slower and not wrong.
+        if !set_resident_model_cache(path, &table, &info) {
+            let _ = std::log(
+                "[aid] the model's tensor table is longer than the device's resident cache holds; this run uses the table it walked.",
+            );
+        }
         (table, info)
     };
     let mut config = match ModelConfig::from_gguf(&info) {
@@ -5376,7 +5391,15 @@ fn run_installed_generation(
         // whose quantisation the backend has to know before it can say whether
         // it can run it.
         info.merge_identity(&table.identity);
-        set_resident_model_cache(path, &table, &info);
+        // WHY the cache's refusal does not stop the run: the table this route
+        // walked is the file's whole table, and the cache is the device's fast
+        // path to it. A file whose table is longer than the cache holds is
+        // walked again on the next request, which is slower and not wrong.
+        if !set_resident_model_cache(path, &table, &info) {
+            let _ = std::log(
+                "[aid] the model's tensor table is longer than the device's resident cache holds; this run uses the table it walked.",
+            );
+        }
         (table, info)
     };
 
