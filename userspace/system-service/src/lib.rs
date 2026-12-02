@@ -5344,6 +5344,11 @@ fn run_installed_generation(
         return true;
     }
     stage("the trust gate is passed");
+    // WHY the open is announced before it as well as after it: the open is the
+    // one call between the gate and the walk, and a run that stops with the
+    // gate passed and no stage after it is a run stopped inside the open. The
+    // line before it says the open began; the line after it says it returned.
+    stage("the model file is being opened");
     // WHY the open names its error: the route's caller reads the console, and a
     // bare "could not read the weights" is the same sentence for a file that is
     // absent, a file the device will not open, and a file whose bytes are
