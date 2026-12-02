@@ -335,6 +335,187 @@ impl SpillStore {
     }
 }
 
+/// The unit a block-backed payload is cached in.
+///
+/// WHY 64 KiB and not a disk sector: a transformer step reads a tensor that is
+/// many sectors long, and a cache keyed by 512-byte sectors would need a lookup
+/// per sector for every read. 64 KiB is the same unit the spill path already
+/// streams a payload in ([`SPILL_CHUNK_SIZE`]), so one cached page is exactly
+/// one chunk the device would otherwise be asked for again on the next step.
+pub const PAGE_CACHE_PAGE_SIZE: usize = 64 * 1024;
+
+/// The most page slots the cache may ever hold.
+///
+/// WHY it is a compile-time figure: the cache lives inside the kernel's global
+/// VFS, and a `no_std` static cannot read the runtime RAM telemetry while it
+/// is being built. The hard ceiling is therefore the kernel heap's own eighth
+/// -- eight MiB of a fixed 64 MiB heap -- and the runtime telemetry may only
+/// lower that ceiling, never raise it.
+const PAGE_CACHE_MAX_SLOTS: usize = {
+    let slots = crate::allocator::HEAP_SIZE / 8 / PAGE_CACHE_PAGE_SIZE;
+    if slots == 0 { 1 } else { slots }
+};
+
+/// The number of page slots the cache may hold right now.
+///
+/// WHY the telemetry decides this: the cache is kernel memory, and the
+/// kernel's share of RAM is the quarter the userspace address-space budget
+/// reserves for it. The cache may hold an eighth of that share, never more
+/// than the heap's ceiling, and never less than one page -- so a device whose
+/// RAM was never detected still caches a page.
+fn page_cache_slot_cap() -> usize {
+    let ram = crate::memory::total_physical_ram_bytes() as usize;
+    let reserve = ram / 4;
+    let budget = (reserve / 8)
+        .min(crate::allocator::HEAP_SIZE / 8)
+        .max(PAGE_CACHE_PAGE_SIZE);
+    (budget / PAGE_CACHE_PAGE_SIZE).max(1).min(PAGE_CACHE_MAX_SLOTS)
+}
+
+/// One cached page of a block-backed file.
+struct CachePage {
+    /// The inode whose bytes these are.
+    ///
+    /// WHY the inode id and not the block-store name: inode ids are handed out
+    /// monotonically and never reused, so a stale entry can never be served to a
+    /// different file that happens to reuse a name.
+    inode: u64,
+    /// The page's index within that inode's payload.
+    page_index: u64,
+    /// How many leading bytes of `data` are backed by the device.
+    ///
+    /// WHY a length and not a flag: the last page of a file whose length is not
+    /// a page multiple is only partly backed, and the tail bytes of the buffer
+    /// are not the file's.
+    valid: usize,
+    /// Whether this slot holds a page at all.
+    present: bool,
+    /// The page bytes.
+    data: Vec<u8>,
+}
+
+/// A bounded, round-robin page cache for block-backed regular files.
+///
+/// WHY a fixed slot array with round-robin eviction and not an LRU map: the
+/// cache lives in the kernel's `no_std` heap, and the guarantee that matters is
+/// a hard byte ceiling with no per-read allocation after warm-up. A slot vector
+/// that grows once to `cap` and then recycles gives exactly that, and the
+/// eviction order is deterministic -- the next slot round the ring -- which is
+/// what lets a test pin it.
+struct PageCache {
+    slots: Vec<CachePage>,
+    /// The most slots the cache may hold, fixed at construction.
+    max_slots: usize,
+    /// Whether the slot count is pinned by the caller rather than by the
+    /// runtime RAM telemetry.
+    pinned: bool,
+    /// The slot the next eviction takes, advanced round-robin.
+    next_victim: usize,
+}
+
+impl PageCache {
+    const fn new(max_slots: usize) -> Self {
+        Self {
+            slots: Vec::new(),
+            max_slots: if max_slots == 0 { 1 } else { max_slots },
+            pinned: false,
+            next_victim: 0,
+        }
+    }
+
+    /// A cache whose slot count the caller pins. Test-only.
+    #[cfg(test)]
+    const fn pinned(max_slots: usize) -> Self {
+        Self {
+            slots: Vec::new(),
+            max_slots: if max_slots == 0 { 1 } else { max_slots },
+            pinned: true,
+            next_victim: 0,
+        }
+    }
+
+    /// How many slots the cache may hold right now.
+    fn cap(&self) -> usize {
+        if self.pinned {
+            return self.max_slots;
+        }
+        page_cache_slot_cap().min(self.max_slots)
+    }
+
+    /// The page for `(inode, page_index)`, if it is cached and present.
+    fn get(&self, inode: u64, page_index: u64) -> Option<&CachePage> {
+        let cap = self.cap();
+        self.slots
+            .iter()
+            .take(cap)
+            .find(|slot| slot.present && slot.inode == inode && slot.page_index == page_index)
+    }
+
+    /// Inserts `bytes` as the page at `(inode, page_index)`, evicting
+    /// round-robin once the cache is full.
+    ///
+    /// WHY it copies into a slot the cache already owns: a slot's buffer is
+    /// allocated once, when the slot is first pushed, so an insert into a full
+    /// cache overwrites the victim's bytes in place and allocates nothing.
+    fn insert(&mut self, inode: u64, page_index: u64, bytes: &[u8]) {
+        let valid = bytes.len().min(PAGE_CACHE_PAGE_SIZE);
+        let cap = self.cap();
+        // WHY the slots past the cap are dropped: the RAM telemetry may lower
+        // the cap after the cache was built, and a slot the cache may no
+        // longer hold must not be served.
+        for slot in self.slots.iter_mut().skip(cap) {
+            slot.present = false;
+        }
+        if self.slots.len() < cap {
+            let mut data = alloc::vec![0u8; PAGE_CACHE_PAGE_SIZE];
+            data[..valid].copy_from_slice(&bytes[..valid]);
+            self.slots.push(CachePage { inode, page_index, valid, present: true, data });
+            return;
+        }
+        let victim = self.next_victim % cap;
+        let slot = &mut self.slots[victim];
+        slot.inode = inode;
+        slot.page_index = page_index;
+        slot.valid = valid;
+        slot.present = true;
+        slot.data[..valid].copy_from_slice(&bytes[..valid]);
+        self.next_victim = (victim + 1) % cap;
+    }
+
+    /// Drops every cached page of `inode`.
+    fn invalidate(&mut self, inode: u64) {
+        for slot in &mut self.slots {
+            if slot.present && slot.inode == inode {
+                slot.present = false;
+            }
+        }
+    }
+
+    /// Drops the cached pages of `inode` that overlap `[offset, offset + len)`.
+    fn invalidate_range(&mut self, inode: u64, offset: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let start_page = (offset / PAGE_CACHE_PAGE_SIZE) as u64;
+        let end_page = ((offset + len - 1) / PAGE_CACHE_PAGE_SIZE) as u64;
+        for slot in &mut self.slots {
+            if slot.present
+                && slot.inode == inode
+                && slot.page_index >= start_page
+                && slot.page_index <= end_page
+            {
+                slot.present = false;
+            }
+        }
+    }
+
+    /// How many slots currently hold a page. Test-only.
+    #[cfg(test)]
+    fn present(&self) -> usize {
+        self.slots.iter().filter(|slot| slot.present).count()
+    }
+}
+
 /// Virtual Filesystem Controller.
 pub struct Vfs {
     inodes: BTreeMap<InodeId, Inode>,
@@ -381,6 +562,16 @@ pub struct Vfs {
     /// the real device is asked, which is what every other case gets.
     #[cfg(test)]
     test_backing_device: core::cell::Cell<Option<bool>>,
+    /// A bounded cache of block-backed file pages.
+    ///
+    /// WHY interior mutability and not a field the read path mutates through
+    /// `&mut self`: every block-backed read is reached through `stream_read`,
+    /// which takes `&self` because it is reached from `read_file_range`,
+    /// `walk_files` and the whole-file readers as well as from the descriptor
+    /// path. The VFS is already serialised by its own `Mutex`, so a `RefCell`
+    /// gives the cache the same single-threaded exclusivity the `Cell` fields
+    /// beside it rely on, without widening every reader to `&mut self`.
+    page_cache: core::cell::RefCell<PageCache>,
 }
 
 /// The refusal a filesystem operation gives when the caller holds no usable
@@ -560,6 +751,7 @@ impl Vfs {
             persisted_metadata_generation: core::cell::Cell::new(0),
             #[cfg(test)]
             test_backing_device: core::cell::Cell::new(None),
+            page_cache: core::cell::RefCell::new(PageCache::new(PAGE_CACHE_MAX_SLOTS)),
         };
 
         // Create root directory "/"
@@ -584,6 +776,7 @@ impl Vfs {
             persisted_metadata_generation: core::cell::Cell::new(0),
             #[cfg(test)]
             test_backing_device: core::cell::Cell::new(None),
+            page_cache: core::cell::RefCell::new(PageCache::new(PAGE_CACHE_MAX_SLOTS)),
         }
     }
 
@@ -619,9 +812,27 @@ impl Vfs {
             persisted_metadata_generation: core::cell::Cell::new(0),
             #[cfg(test)]
             test_backing_device: core::cell::Cell::new(None),
+            page_cache: core::cell::RefCell::new(PageCache::new(PAGE_CACHE_MAX_SLOTS)),
         };
         vfs.mkdir("/");
         vfs
+    }
+
+    /// Shrinks the page cache to `slots` pages for a test.
+    ///
+    /// WHY a test-only override: the production slot count is derived from RAM
+    /// telemetry and is 128 pages on a host with no detected RAM, so a test that
+    /// pinned eviction would have to stream eight MiB to fill it. A two-slot
+    /// cache pins the same round-robin rule in two pages.
+    #[cfg(test)]
+    fn set_page_cache_slots_for_test(&mut self, slots: usize) {
+        self.page_cache = core::cell::RefCell::new(PageCache::pinned(slots));
+    }
+
+    /// How many page slots currently hold a page. Test-only.
+    #[cfg(test)]
+    fn page_cache_present_for_test(&self) -> usize {
+        self.page_cache.borrow().present()
     }
 
     /// Allocates a new InodeId.
@@ -790,6 +1001,12 @@ impl Vfs {
         // from the device.
         if block_backed {
             if handle.offset > length { handle.offset = length; }
+            // WHY the whole inode's cache is dropped, not just a range: a
+            // truncate moves the file's length, so every page at or past the new
+            // end is gone and a shrink-then-grow re-reads zeroes the device now
+            // publishes. Dropping the whole inode is the simple, always-correct
+            // answer for a resize.
+            self.page_cache.borrow_mut().invalidate(inode_id.0);
             let path = self.inodes.get(&inode_id).map(|i| i.path.clone()).unwrap_or_default();
             let name = spill_path_for(&path);
             if length == 0 {
@@ -934,7 +1151,7 @@ impl Vfs {
         if inode.block_backed {
             let name = spill_path_for(&inode.path);
             let size = inode.size;
-            return self.stream_read(&name, offset, size, out);
+            return self.stream_read(inode_id, &name, offset, size, out);
         }
         if offset >= inode.data.as_slice().len() { return Ok(0); }
         let data = inode.data.as_slice();
@@ -951,7 +1168,7 @@ impl Vfs {
         if inode.block_backed {
             let name = spill_path_for(&inode.path);
             let size = inode.size;
-            return self.stream_read(&name, 0, size, out);
+            return self.stream_read(inode_id, &name, 0, size, out);
         }
         let slice = inode.data.as_slice();
         protected_read_check(inode, slice)?;
@@ -1024,6 +1241,11 @@ impl Vfs {
             if was_backed {
                 (self.spill.remove)(&spill_path_for(&norm_path));
             }
+            // WHY the cache is dropped for the whole inode: the path now holds
+            // bytes the kernel itself owns, so any page cached from the old
+            // device-held payload is stale. Dropping it keeps a later re-declare
+            // of the path as device-held from serving the previous contents.
+            self.page_cache.borrow_mut().invalidate(existing_id.0);
             self.bump_data_generation();
             self.bump_metadata_generation();
             return existing_id;
@@ -1101,6 +1323,10 @@ impl Vfs {
                 inode.size = 0;
                 inode.block_backed = true;
                 inode.sha256_digest = [0u8; 32];
+                // WHY the cache is dropped here: the path is now device-held
+                // again with length zero, and a page cached from the resident
+                // bytes it used to hold must not be served once chunks arrive.
+                self.page_cache.borrow_mut().invalidate(existing_id.0);
                 self.bump_data_generation();
                 self.bump_metadata_generation();
                 return existing_id;
@@ -1197,6 +1423,12 @@ impl Vfs {
             );
             return Err(FsError::ReadOnlyFileSystem);
         }
+        // WHY the cache is invalidated for the written range: a page written
+        // through this descriptor is now the device's bytes, and a page cached
+        // from before the write would hand a later reader the old contents.
+        self.page_cache
+            .borrow_mut()
+            .invalidate_range(inode_id.0, offset, buf.len());
         let end = offset.checked_add(buf.len()).ok_or(FsError::FileTooLarge)?;
         let stored = (self.spill.file_len)(&name).unwrap_or(end as u64) as usize;
         if let Some(inode) = self.inodes.get_mut(&inode_id) {
@@ -1219,11 +1451,119 @@ impl Vfs {
     /// gives those bytes back, the file is not what the tree says it is, and
     /// handing over zeroes would let a model loader read a silently corrupt
     /// weight instead of being told the payload is not there.
-    fn stream_read(&self, name: &str, offset: usize, size: usize, buf: &mut [u8]) -> Result<usize, FsError> {
+    ///
+    /// WHY this is the only block-backed read path that touches the cache: every
+    /// caller that streams a device-held payload -- the descriptor path, the
+    /// by-path readers, the content walk and the whole-file reader -- funnels
+    /// through here, and a `ReadOnlySystem` inode is never `block_backed`, so a
+    /// protected read never reaches this function and is never cached. The
+    /// Merkle-verified resident path is untouched.
+    fn stream_read(
+        &self,
+        inode: InodeId,
+        name: &str,
+        offset: usize,
+        size: usize,
+        buf: &mut [u8],
+    ) -> Result<usize, FsError> {
         if offset >= size || buf.is_empty() {
             return Ok(0);
         }
         let want = core::cmp::min(size - offset, buf.len());
+
+        // WHY one scratch page and not a read straight into the caller's buffer:
+        // a read may begin and end mid-page, and the cache holds whole pages, so
+        // the bytes of the first and last page the caller did not ask for still
+        // have to be read to fill the page. The scratch is one page, reused for
+        // every miss in this call.
+        //
+        // WHY the device read is done without the cache borrowed: the device read
+        // is the slow part, and holding the cache borrow across it would make the
+        // borrow span the very I/O the VFS lock already spans. The borrow is held
+        // only across the two short sections that touch the slot array.
+        let mut scratch: Vec<u8> = Vec::new();
+        if scratch.try_reserve(PAGE_CACHE_PAGE_SIZE).is_err() {
+            // The heap could not spare one page: fall back to an uncached read
+            // rather than fail the read. Correctness is unchanged; only the cache
+            // is skipped for this call.
+            return self.stream_read_uncached(name, offset, want, buf);
+        }
+        scratch.resize(PAGE_CACHE_PAGE_SIZE, 0);
+
+        let mut done = 0usize;
+        while done < want {
+            let position = offset + done;
+            let page_index = (position / PAGE_CACHE_PAGE_SIZE) as u64;
+            let page_start = page_index as usize * PAGE_CACHE_PAGE_SIZE;
+            let in_page = position - page_start;
+            let take = core::cmp::min(PAGE_CACHE_PAGE_SIZE - in_page, want - done);
+
+            // A cached, present page answers this slice without touching the
+            // device. The borrow ends before the miss path's device read.
+            let mut served = false;
+            {
+                let cache = self.page_cache.borrow();
+                if let Some(slot) = cache.get(inode.0, page_index) {
+                    let avail = slot.valid.saturating_sub(in_page);
+                    let n = core::cmp::min(take, avail);
+                    if n == take {
+                        buf[done..done + take]
+                            .copy_from_slice(&slot.data[in_page..in_page + take]);
+                        done += take;
+                        served = true;
+                    }
+                }
+            }
+            if served {
+                continue;
+            }
+
+            // Miss: fill the whole page from the device, cache it, then copy out
+            // the slice this read asked for.
+            let page_bytes = core::cmp::min(PAGE_CACHE_PAGE_SIZE, size - page_start);
+            match (self.spill.read_at)(name, page_start as u64, &mut scratch[..page_bytes]) {
+                Some(read) if read == page_bytes => {}
+                Some(read) => {
+                    crate::serial_println!(
+                        "[VFS STREAM] {} gave {} of the {} bytes it is recorded to hold at {}",
+                        name,
+                        read,
+                        page_bytes,
+                        page_start
+                    );
+                    return Err(FsError::IntegrityViolation);
+                }
+                None => {
+                    crate::serial_println!(
+                        "[VFS STREAM] {} holds no payload at {}; the file is not intact",
+                        name,
+                        page_start
+                    );
+                    return Err(FsError::IntegrityViolation);
+                }
+            }
+            self.page_cache
+                .borrow_mut()
+                .insert(inode.0, page_index, &scratch[..page_bytes]);
+            let n = core::cmp::min(take, page_bytes.saturating_sub(in_page));
+            buf[done..done + n].copy_from_slice(&scratch[in_page..in_page + n]);
+            done += n;
+        }
+        Ok(want)
+    }
+
+    /// The uncached read, used when the heap cannot spare a scratch page.
+    ///
+    /// WHY it keeps the original single-call shape and messages: it is the exact
+    /// path the VFS took before the cache existed, so a failed scratch
+    /// allocation degrades to the old behaviour rather than to a different one.
+    fn stream_read_uncached(
+        &self,
+        name: &str,
+        offset: usize,
+        want: usize,
+        buf: &mut [u8],
+    ) -> Result<usize, FsError> {
         match (self.spill.read_at)(name, offset as u64, &mut buf[..want]) {
             Some(read) if read == want => Ok(read),
             Some(read) => {
@@ -1429,7 +1769,7 @@ impl Vfs {
                 // to take, so the head is streamed from the device.
                 let mut head = alloc::vec![0u8; head_len];
                 let name = spill_path_for(&inode.path);
-                let read = self.stream_read(&name, 0, inode.size, &mut head).unwrap_or(0);
+                let read = self.stream_read(inode.id, &name, 0, inode.size, &mut head).unwrap_or(0);
                 head.truncate(read);
                 head
             } else {
@@ -1587,6 +1927,10 @@ impl Vfs {
             if self.inodes.get(&inode_id).map(|i| i.nlink == 0).unwrap_or(false) {
                 if let Some(inode) = self.inodes.remove(&inode_id) {
                     (self.spill.remove)(&spill_path_for(&inode.path));
+                    // WHY the cache is dropped with the inode: the id is never
+                    // reused, so this only reclaims slots; it keeps a removed
+                    // file's pages from occupying the fixed budget.
+                    self.page_cache.borrow_mut().invalidate(inode_id.0);
                 }
             }
             self.rebuild_children();
@@ -1616,6 +1960,10 @@ impl Vfs {
                 // A payload that no path names must not outlive the path: leaving it
                 // would hold disk blocks no file can reach.
                 (self.spill.remove)(&spill_path_for(&inode.path));
+                // WHY the cache is dropped with the inode: the id is never
+                // reused, so this only reclaims slots; it keeps a removed
+                // file's pages from occupying the fixed budget.
+                self.page_cache.borrow_mut().invalidate(inode_id.0);
             }
         }
 
@@ -2243,7 +2591,7 @@ pub fn read_file_for_task(
         let mut buf = alloc::vec![0u8; size];
         let mut offset = 0usize;
         while offset < size {
-            let read = self.stream_read(&name, offset, size, &mut buf[offset..])?;
+            let read = self.stream_read(inode_id, &name, offset, size, &mut buf[offset..])?;
             if read == 0 {
                 return Err(FsError::IntegrityViolation);
             }
@@ -2404,7 +2752,7 @@ pub fn read_file_for_task(
             // The inode borrow above has to be over before this call: streaming
             // from the device is a call on the filesystem, not on one field of
             // it.
-            let count = self.stream_read(&name, offset, size, buf)?;
+            let count = self.stream_read(inode.id, &name, offset, size, buf)?;
             if at.is_some() {
                 return Ok(count);
             }
@@ -3688,6 +4036,7 @@ pub static VFS: Mutex<Vfs> = Mutex::new(Vfs {
     persisted_metadata_generation: core::cell::Cell::new(0),
     #[cfg(test)]
     test_backing_device: core::cell::Cell::new(None),
+    page_cache: core::cell::RefCell::new(PageCache::new(PAGE_CACHE_MAX_SLOTS)),
 });
 
 fn generate_ppm_p6(r_base: u8, g_base: u8, b_base: u8, r_step: i8, g_step: i8, b_step: i8) -> alloc::vec::Vec<u8> {
@@ -3933,6 +4282,18 @@ mod tests {
     /// tests touch the same file.
     static MEMORY_STORE: Mutex<BTreeMap<String, StoredFile>> = Mutex::new(BTreeMap::new());
 
+    /// How many times each file was read from the in-memory store.
+    ///
+    /// WHY it is counted per file and not globally: the host test binary runs
+    /// its cases in parallel over one shared store, so a global counter would
+    /// report another test's reads.
+    static MEMORY_READS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+
+    /// The number of device reads the store served for one file.
+    fn memory_read_count(name: &str) -> u64 {
+        MEMORY_READS.lock().get(name).copied().unwrap_or(0)
+    }
+
     /// Writes a whole payload into the in-memory store.
     ///
     /// WHY the whole file at once: the block store publishes a file's bytes
@@ -3949,6 +4310,10 @@ mod tests {
 
     /// Reads bytes at an offset from the in-memory store.
     fn memory_read_at(name: &str, offset: u64, out: &mut [u8]) -> Option<usize> {
+        {
+            let mut reads = MEMORY_READS.lock();
+            *reads.entry(String::from(name)).or_insert(0) += 1;
+        }
         let files = MEMORY_STORE.lock();
         let file = files.get(name)?;
         if offset >= file.published || out.is_empty() { return Some(0); }
@@ -4792,6 +5157,117 @@ mod tests {
             vfs.read(task_id, &caps, 0, fd, &mut buf).err(),
             Some(FsError::IntegrityViolation),
             "a missing payload is reported, not filled with zeroes"
+        );
+    }
+
+    /// The page cache is what keeps a model file from being read from the
+    /// device once per token.
+    #[test]
+    fn vfs_a_device_held_page_is_read_from_the_device_once_and_served_from_the_cache_afterwards() {
+        let mut vfs = Vfs::with_spill_store(memory_store());
+        vfs.set_page_cache_slots_for_test(4);
+        vfs.mkdir("/data");
+        vfs.mkdir("/data/models");
+        let path = "/data/models/cached.gguf";
+        let id = vfs.create_block_backed_file(path);
+        let task_id = TaskId(1401);
+        let caps = stream_caps(task_id);
+        let fd = vfs.allocate_fd(task_id, id, Rights::READ | Rights::WRITE).expect("fd");
+        let payload: Vec<u8> = (0..PAGE_CACHE_PAGE_SIZE * 2).map(|i| (i % 251) as u8).collect();
+        vfs.write(task_id, &caps, 0, fd, &payload).expect("payload");
+        let name = spill_path_for(path);
+
+        let mut first = alloc::vec![0u8; payload.len()];
+        assert_eq!(vfs.read_file_range(path, 0, &mut first).expect("first read"), payload.len());
+        assert_eq!(&first[..], &payload[..], "the bytes come back unchanged");
+        let reads = memory_read_count(&name);
+        assert_eq!(reads, 2, "one device read per 64 KiB page");
+
+        let mut second = alloc::vec![0u8; payload.len()];
+        assert_eq!(vfs.read_file_range(path, 0, &mut second).expect("second read"), payload.len());
+        assert_eq!(&second[..], &payload[..], "the cached bytes are the file's bytes");
+        assert_eq!(
+            memory_read_count(&name),
+            reads,
+            "the second read asked the device for nothing"
+        );
+    }
+
+    /// The eviction order is the ring, not the least recently used page.
+    #[test]
+    fn vfs_the_page_cache_evicts_in_round_robin_order() {
+        let mut vfs = Vfs::with_spill_store(memory_store());
+        vfs.set_page_cache_slots_for_test(2);
+        vfs.mkdir("/data");
+        vfs.mkdir("/data/models");
+        let path = "/data/models/ring.gguf";
+        let id = vfs.create_block_backed_file(path);
+        let task_id = TaskId(1402);
+        let caps = stream_caps(task_id);
+        let fd = vfs.allocate_fd(task_id, id, Rights::READ | Rights::WRITE).expect("fd");
+        let payload: Vec<u8> = (0..PAGE_CACHE_PAGE_SIZE * 3).map(|i| (i % 247) as u8).collect();
+        vfs.write(task_id, &caps, 0, fd, &payload).expect("payload");
+        let name = spill_path_for(path);
+
+        let mut page = alloc::vec![0u8; PAGE_CACHE_PAGE_SIZE];
+        vfs.read_file_range(path, 0, &mut page).expect("page 0");
+        vfs.read_file_range(path, PAGE_CACHE_PAGE_SIZE, &mut page).expect("page 1");
+        assert_eq!(memory_read_count(&name), 2, "two pages were read from the device");
+        vfs.read_file_range(path, 0, &mut page).expect("page 0 again");
+        assert_eq!(memory_read_count(&name), 2, "a cached page is served from the cache");
+
+        vfs.read_file_range(path, PAGE_CACHE_PAGE_SIZE * 2, &mut page).expect("page 2");
+        assert_eq!(memory_read_count(&name), 3, "the third page was not cached yet");
+        vfs.read_file_range(path, 0, &mut page).expect("page 0 after the eviction");
+        assert_eq!(
+            memory_read_count(&name),
+            4,
+            "the ring evicted the page the cache had just served"
+        );
+    }
+
+    /// A page the device no longer holds must not be served from the cache.
+    #[test]
+    fn vfs_writing_over_a_cached_page_drops_it() {
+        let mut vfs = Vfs::with_spill_store(memory_store());
+        vfs.mkdir("/data");
+        vfs.mkdir("/data/models");
+        let path = "/data/models/rewritten.gguf";
+        let id = vfs.create_block_backed_file(path);
+        let task_id = TaskId(1403);
+        let caps = stream_caps(task_id);
+        let fd = vfs.allocate_fd(task_id, id, Rights::READ | Rights::WRITE).expect("fd");
+        vfs.write(task_id, &caps, 0, fd, &alloc::vec![0xAAu8; PAGE_CACHE_PAGE_SIZE])
+            .expect("first payload");
+
+        let mut buf = alloc::vec![0u8; PAGE_CACHE_PAGE_SIZE];
+        vfs.read_file_range(path, 0, &mut buf).expect("first read");
+        assert_eq!(buf[0], 0xAA, "the page is cached with the bytes the device held");
+
+        let table = vfs.task_file_tables.get_mut(&task_id).expect("table");
+        table[fd.0 as usize].as_mut().expect("handle").offset = 0;
+        vfs.write(task_id, &caps, 0, fd, &alloc::vec![0xBBu8; PAGE_CACHE_PAGE_SIZE])
+            .expect("second payload");
+
+        let mut again = alloc::vec![0u8; PAGE_CACHE_PAGE_SIZE];
+        vfs.read_file_range(path, 0, &mut again).expect("second read");
+        assert_eq!(again[0], 0xBB, "the reader sees what the device now holds");
+        assert_eq!(again[PAGE_CACHE_PAGE_SIZE - 1], 0xBB, "and so does the last byte of the page");
+    }
+
+    /// A protected file is re-checked on every read, so it is never cached.
+    #[test]
+    fn vfs_a_protected_file_is_never_cached() {
+        let mut vfs = Vfs::with_spill_store(memory_store());
+        vfs.mkdir("/system");
+        vfs.create_file("/system/protected.bin", b"protected bytes", true);
+        let mut buf = [0u8; 16];
+        vfs.read_file_range("/system/protected.bin", 0, &mut buf).expect("read");
+        assert_eq!(&buf[..15], b"protected bytes", "the protected bytes come back unchanged");
+        assert_eq!(
+            vfs.page_cache_present_for_test(),
+            0,
+            "a protected file is verified on every read and is not cached"
         );
     }
 
