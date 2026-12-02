@@ -5993,6 +5993,13 @@ fn run_installed_generation(
     };
 
     stage("the transformer is running");
+    // WHY the device measures its own run: a speed claim about a phone is only
+    // worth what the phone measured. The host's number comes from the
+    // development machine's memory and cores; these are the device's own
+    // ticks, its own bytes read from its own storage, and its own session
+    // footprint.
+    let run_started_ms = std::get_ticks().unwrap_or(0);
+    let mut first_token_ms: Option<u64> = None;
     let ran = weights::run_generative_model(
         &mut reader,
         &config,
@@ -6006,6 +6013,9 @@ fn run_installed_generation(
                 if n > 0 {
                     generated_bytes.extend_from_slice(&decode_buf[..n]);
                     tokens_decoded += 1;
+                    if first_token_ms.is_none() {
+                        first_token_ms = Some(std::get_ticks().unwrap_or(run_started_ms));
+                    }
                     // WHY each token is announced as it is produced: on a phone
                     // the model's own bytes cost minutes per token, and a
                     // console that reports only the first token leaves the run
@@ -6023,6 +6033,25 @@ fn run_installed_generation(
         },
     );
     let _ = std::fs_close(fd);
+
+    // WHY the measurement is printed even when the run failed: a run that read
+    // the model and produced nothing is still a measurement of this device's
+    // read path, and the bytes it read are the evidence of what the run cost.
+    let run_ended_ms = std::get_ticks().unwrap_or(run_started_ms);
+    let first_token_after = first_token_ms
+        .map(|at| at.saturating_sub(run_started_ms))
+        .unwrap_or(0);
+    let (bytes_read, peak_slot_bytes, tensors_read) = reader.measured();
+    let _ = std::log(&alloc::format!(
+        "[aid] device measurement: first token after {} ms; the run took {} ms; {} token(s) decoded; {} bytes read across {} tensor(s); the widest block slot held {} bytes; the session reserved {} bytes of key/value cache.",
+        first_token_after,
+        run_ended_ms.saturating_sub(run_started_ms),
+        tokens_decoded,
+        bytes_read,
+        tensors_read,
+        peak_slot_bytes,
+        config.kv_cache_bytes(),
+    ));
 
     match ran {
         Ok(count) if count > 0 => {
