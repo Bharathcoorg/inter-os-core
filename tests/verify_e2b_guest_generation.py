@@ -42,6 +42,15 @@ STUDIO_URL = os.environ.get("GUEST_STUDIO_URL", "http://127.0.0.1:4300").rstrip(
 # CPU. A wait that ended before the device finished would report the device as
 # broken when it is merely slow.
 GENERATION_TIMEOUT = float(os.environ.get("GUEST_GENERATION_TIMEOUT", "10800"))
+# The host reference for the prompt "Hi" on the published E2B file, measured by
+# `cargo test -p interos-system-service --lib the_published_generative_file_runs_on_this_host_and_samples_a_token`:
+# 6 tokens, ids [236888, 2088, 659, 611, 3490, 3124], first token 10.17 s.
+#
+# WHY a constant: the engine is deterministic and greedy, so the same prompt on
+# the same bytes has one right answer. A device that produces a different
+# sentence is running a different graph, and a test that only checked "some
+# token appeared" would pass on a wrong one.
+HOST_REFERENCE_TEXT = "! How are you doing today"
 # WHY two markers and not one: the app says it is online when its event loop
 # starts and says a frame reached the scanout when it presents one, and a guest
 # that is slow to draw has said the first without the second yet. Either line is
@@ -138,7 +147,7 @@ class Studio:
         return image.crop((0, 938, image.width, 1010)).tobytes()
 
 
-def wait_for(studio, markers, timeout, poll_interval=0.5):
+def wait_for(studio, markers, timeout, poll_interval=0.5, on_token=None):
     """Waits for the guest to print one of the markers, and returns that line."""
     if isinstance(markers, str):
         markers = [markers]
@@ -150,6 +159,8 @@ def wait_for(studio, markers, timeout, poll_interval=0.5):
             # far the device has come. The words are the guest's own.
             if "[aid] transformer: token" in line:
                 print(f"[E2B GUEST] guest: {line}")
+                if on_token is not None:
+                    on_token(line)
             for marker in markers:
                 if marker in line:
                     return line
@@ -222,7 +233,7 @@ def main():
     if wait_for(studio, "[AGENT_MGR] Tab switched to Chat.", 20.0) is None:
         print("[E2B GUEST] the chat surface was already open; the composer is the gate.")
     time.sleep(1.0)
-    studio.write("TAP 300 1248")
+    studio.write("TAP 300 1000")
     stage(studio, "[AGENT_MGR] Composer field focused.", 20.0, "focusing the composer")
     # WHY the pause: the keyboard is drawn on the frame after the composer is
     # focused, and a key tapped before it is drawn lands on the chat body
@@ -252,10 +263,22 @@ def main():
     stage(studio, "[aid] received inference / embedding query over IPC", 120.0,
           "sending the prompt")
     started = time.time()
+    # WHY the device's words are collected: a token is not a correct token. The
+    # engine is deterministic and greedy, so the same prompt on the same bytes
+    # must produce the same text the host reference produced, and a device that
+    # decodes a different sentence is running a different graph.
+    device_words = []
+
+    def collect(line):
+        marker = "is generated: "
+        if marker in line:
+            device_words.append(line.split(marker, 1)[1].strip())
+
     generated = wait_for(
         studio,
         "[aid] native transformer execution generated new tokens.",
         GENERATION_TIMEOUT,
+        on_token=collect,
     )
     elapsed = time.time() - started
     capture(studio, "05_after_generation.png")
@@ -269,7 +292,20 @@ def main():
     for line in studio.seen:
         if "[aid]" in line and ("token" in line or "transformer" in line or "context" in line):
             print(f"[E2B GUEST] guest: {line}")
-    print("[E2B GUEST] PASS: the device generated tokens from the model it holds.")
+    # WHY the reference is a constant and not a second run: the host run is the
+    # trusted implementation, and its answer for this prompt is measured, not
+    # guessed. A device answer that differs is a defect in the device's graph,
+    # not a different opinion.
+    device_text = "".join(device_words)
+    if device_text != HOST_REFERENCE_TEXT:
+        raise AssertionError(
+            "the device's answer differs from the host reference: "
+            f"device {device_text!r} != reference {HOST_REFERENCE_TEXT!r}"
+        )
+    print(
+        "[E2B GUEST] PASS: the device generated tokens from the model it holds, "
+        f"and its answer matches the host reference {HOST_REFERENCE_TEXT!r}."
+    )
     return 0
 
 
