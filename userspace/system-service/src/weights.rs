@@ -3695,6 +3695,11 @@ pub mod tests {
         );
 
         let mut sampled: Vec<u32> = Vec::new();
+        // WHY the first token is timed on its own: a run's average says nothing
+        // about what a person waits for. The first token carries the whole
+        // pre-fill, and a phone that answers in a minute has a first-token
+        // latency of a minute even if its later tokens are quick.
+        let mut first_token_at: Option<rust_std::time::Duration> = None;
         let started = rust_std::time::Instant::now();
         let ran = run_generative_model(
             &mut reader,
@@ -3704,6 +3709,9 @@ pub mod tests {
             0.0,
             &|| false,
             |token| {
+                if first_token_at.is_none() {
+                    first_token_at = Some(started.elapsed());
+                }
                 sampled.push(token);
                 true
             },
@@ -3729,6 +3737,23 @@ pub mod tests {
             count,
             sampled,
             core::str::from_utf8(&text[..written]).unwrap_or("<not utf-8>"),
+        );
+        // WHY a second, machine-readable line for the timing: speed is a claim
+        // the platform makes about a device, and a claim with no measurement
+        // behind it is the exact failure the truth contract exists to prevent.
+        // The line names the first token, the whole run and the rate the two
+        // imply, so a reader can tell a slow first token from a slow run.
+        let elapsed = started.elapsed();
+        let rate = if elapsed.as_secs_f64() > 0.0 {
+            count as f64 / elapsed.as_secs_f64()
+        } else {
+            0.0
+        };
+        rust_std::println!(
+            "GENERATION TIMING: first_token={:?} total={:?} tokens_per_s={:.3}",
+            first_token_at.unwrap_or(elapsed),
+            elapsed,
+            rate
         );
         assert!(
             count >= 1,
