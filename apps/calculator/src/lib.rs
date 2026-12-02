@@ -1346,7 +1346,31 @@ impl CalculatorState {
             self.clear();
         }
         if self.active_operation.is_some() && !self.result_mode {
-            self.evaluate();
+            // WHY the decimal parser and not the legacy integer engine: a
+            // pending operation is finalised when the next operator is
+            // pressed, and the integer `evaluate` truncated the intermediate
+            // result -- `1 / 2 x 4` became `0 x 4` because `1 / 2` was held
+            // as `0`. The `=` key already used the decimal parser; the
+            // chaining path has to keep the same fraction, or the display and
+            // the next operand start from a number the person never typed.
+            //
+            // WHY an unfinished expression is left as it is: a trailing
+            // operator is the replace-an-operator gesture (`1 + -` becomes
+            // `1 - `), and an open parenthesis means the expression is still
+            // being typed. Finalising either one would report a number the
+            // person did not type -- the first folds the fraction into the
+            // integer accumulator, the second throws the parenthesis away
+            // and answers for an expression nobody wrote.
+            let last = self.trimmed_expr_len();
+            let ends_in_operator = last > 0
+                && matches!(
+                    self.expr_buf[last - 1],
+                    b'+' | b'-' | b'*' | b'/' | b'%' | b'^'
+                )
+                && !Self::percent_is_postfix(&self.expr_buf[..last], last - 1);
+            if !ends_in_operator && self.parentheses_are_balanced() {
+                let _ = self.evaluate_decimal();
+            }
         } else {
             self.accumulator = self.current_operand;
         }
@@ -1527,6 +1551,23 @@ impl CalculatorState {
     /// an operator would rewrite the tail of the number itself.
     const fn percent_is_postfix(expr: &[u8], i: usize) -> bool {
         i > 0 && expr[i] == b'%' && matches!(expr[i - 1], b'0'..=b'9' | b'.' | b')')
+    }
+
+    /// Whether every parenthesis the expression opened has been closed.
+    ///
+    /// WHY the chaining path asks: an expression with an open parenthesis is
+    /// still being typed, and the parser cannot read it yet. Finalising it
+    /// would answer for an expression the person did not write.
+    fn parentheses_are_balanced(&self) -> bool {
+        let mut depth = 0usize;
+        for &b in &self.expr_buf[..self.expr_len] {
+            if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth = depth.saturating_sub(1);
+            }
+        }
+        depth == 0
     }
 
     pub fn backspace(&mut self) {
@@ -1983,6 +2024,55 @@ mod tests {
         calc.push_digit(0);
         assert_eq!(calc.evaluate(), 0);
         assert!(calc.error);
+    }
+
+    /// A chained operation must keep the fraction the integer accumulator drops.
+    ///
+    /// WHY: `1 / 2 x 4` is `2`, but the pending-operation path evaluated the
+    /// intermediate `1 / 2` with the legacy integer engine, which truncated it
+    /// to `0`, so the keypad answered `0`. The `=` key already evaluated the
+    /// typed expression with the decimal parser; the operator-chaining path did
+    /// not, so a fraction typed before the next operator was silently dropped.
+    #[test]
+    fn test_a_chained_operation_keeps_the_fraction() {
+        let mut calc = CalculatorState::new();
+        for key in ['1', '/', '2', '*', '4', '='] {
+            assert!(calc.press_key(key), "key {key} was refused");
+        }
+        assert!(!calc.error, "the chained expression reported an error");
+        assert_eq!(calc.displayed_value(), 2);
+        assert_eq!(&calc.display_buf[..calc.display_len], b"2");
+    }
+
+    /// Replacing the pending operator must not throw the fraction away.
+    ///
+    /// WHY: `1 / 2 + - 3` is `-2.5`. The replace gesture finalised the
+    /// pending operation through the integer accumulator, which held `0` for
+    /// `0.5`, so the keypad answered `-3` for an expression it had already
+    /// lost, and the history carried a `0 + 0` row nobody typed.
+    #[test]
+    fn test_a_chained_operator_replace_keeps_the_fraction() {
+        let mut calc = CalculatorState::new();
+        for key in ['1', '/', '2', '+', '-', '3', '='] {
+            assert!(calc.press_key(key), "key {key} was refused");
+        }
+        assert!(!calc.error, "the replaced expression reported an error");
+        assert_eq!(calc.display_str(), "-2.5");
+    }
+
+    /// An expression that is still being typed is not finalised.
+    ///
+    /// WHY: `1 + (2 * 3)` is `7`. The chaining path finalised the pending
+    /// operation while the parenthesis was still open, which dropped the
+    /// parenthesis and answered for an expression the person never wrote.
+    #[test]
+    fn test_a_chained_expression_waits_for_its_parenthesis() {
+        let mut calc = CalculatorState::new();
+        for key in ['1', '+', '(', '2', '*', '3', ')', '='] {
+            assert!(calc.press_key(key), "key {key} was refused");
+        }
+        assert!(!calc.error, "the parenthesised expression reported an error");
+        assert_eq!(calc.display_str(), "7");
     }
 
     #[test]

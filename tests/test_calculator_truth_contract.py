@@ -5,7 +5,7 @@
 
 A live-device review found the calculator's taps laggy. The screen's answer to a
 digit is dominated by how many pixels the app re-inks and by what it rebuilds
-while inking them -- not by the flip. These gates therefore measure the two
+while inking them -- not by the flip. These gates therefore measure the
 quantities that decide a tap's cost, rather than reading a comment that says the
 work was done:
 
@@ -18,6 +18,11 @@ work was done:
      geometry constants the classifier reads -- `apps/calculator/src/chrome.rs`
      and `apps/calculator/src/lib.rs` -- so a region that was widened, narrowed
      or simply typed in cannot pass.
+
+One gate here is not about paint at all: the keypad's arithmetic. It is read out
+of the calculator's own state-machine tests, because a chained operation that
+answers for an expression it has already lost is the same defect class -- a
+screen that reports a state it does not hold.
 
 A gate that only quoted the size of the panel would pass whether the app walked
 the panel or the rows it moved, which is exactly the mistake these replace.
@@ -395,6 +400,45 @@ def test_the_host_tests_that_measure_the_regions_are_run_by_the_suite():
     )
 
 
+def run_calculator_tests(name_filter: str) -> str:
+    """Runs the calculator's own host tests and returns what they printed.
+
+    WHY a subprocess and not a copy of the arithmetic: a second implementation
+    of the calculator in Python would certify itself, the way the measurement
+    above warns against. The crate's cases ask the state machine the person
+    drives, so a regression in the keypad path fails here by name.
+    """
+    res = subprocess.run(
+        ["cargo", "test", "-p", "calculator", "--lib", name_filter, "--", "--nocapture"],
+        capture_output=True, text=True, timeout=600, cwd=str(ROOT),
+    )
+    assert res.returncode == 0, (
+        f"the calculator's own {name_filter} test did not pass:\n{res.stdout}\n{res.stderr}"
+    )
+    return res.stdout
+
+
+def test_a_chained_operation_keeps_the_fraction():
+    """`1 / 2 x 4` is 2, not 0.
+
+    A pending operation is finalised when the next operator is pressed. The
+    integer `evaluate` truncated the intermediate `1 / 2` to `0`, so the keypad
+    answered `0 x 4 = 0` -- a fraction typed before the next operator was
+    silently dropped. The `=` key already evaluated the typed expression with
+    the decimal parser; the chaining path has to keep the same fraction.
+
+    The replace-an-operator gesture (`1 + - 3`) and an expression that is
+    still open (`1 + (2 * 3)`) are held to the same rule: the keypad may not
+    answer for an expression it has already lost.
+    """
+    out = run_calculator_tests("chained")
+    passed = re.search(r"(\d+) passed", out)
+    assert passed and int(passed.group(1)) >= 3, (
+        "the calculator's chained-operation cases did not run -- a gate that "
+        f"measured nothing is not a gate\n{out}"
+    )
+
+
 if __name__ == "__main__":
     measured = measure_dirty_regions()
     test_the_measurement_reports_its_own_areas()
@@ -409,4 +453,5 @@ if __name__ == "__main__":
     test_the_repaint_walks_regions_and_not_two_hardcoded_walks()
     test_no_keypad_press_falls_back_to_the_whole_panel()
     test_the_host_tests_that_measure_the_regions_are_run_by_the_suite()
-    print("Calculator paint-cost truth contract: PASS")
+    test_a_chained_operation_keeps_the_fraction()
+    print("Calculator truth contract: PASS")
