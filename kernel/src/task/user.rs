@@ -1292,7 +1292,14 @@ pub fn spawn_user_init(id_security: TaskId) -> TaskId {
         "user_init",
         USER_INIT_ELF,
         user_caps,
-        1, // Normal priority
+        // WHY the service priority and not a lower one: PID 1 is the service
+        // manager -- the same kind of task as the daemons it starts -- and it
+        // must not be below them, or the tasks it is bootstrapping would take
+        // the CPU from it while it is still bringing them up. It must not be
+        // real-time either: the real-time class outranks the display pipeline
+        // on every tick, and a service manager that is merely Ready would then
+        // starve the launcher and the compositor.
+        crate::task::scheduler::PRIORITY_SERVICE,
         TaskId(0),
     ).expect("Failed to spawn userspace init process");
 

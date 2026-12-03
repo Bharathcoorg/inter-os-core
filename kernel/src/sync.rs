@@ -122,6 +122,10 @@ mod context_state {
         PREEMPT.load(Ordering::Relaxed) != 0
     }
 
+    pub fn preempt_depth() -> u32 {
+        PREEMPT.load(Ordering::Relaxed)
+    }
+
     pub fn irq_enter() {
         IRQ.fetch_add(1, Ordering::Relaxed);
     }
@@ -176,6 +180,10 @@ mod context_state {
 
     pub fn preempt_held() -> bool {
         PREEMPT.with(|c| c.get()) != 0
+    }
+
+    pub fn preempt_depth() -> u32 {
+        PREEMPT.with(|c| c.get())
     }
 
     pub fn irq_enter() {
@@ -233,6 +241,18 @@ impl Drop for PreemptGuard {
 #[inline]
 pub fn preemption_disabled() -> bool {
     context_state::preempt_held()
+}
+
+/// How deep the current context's preemption gate is.
+///
+/// WHY this exists next to the predicate: "preemption is off" is not a useful
+/// diagnosis on its own -- a depth of one is a live lock guard, a depth of two
+/// is a guard taken inside another guard. The scheduler's tick telemetry
+/// reports the depth it observed, so a frozen device can say whether the gate
+/// was raised by the tick's own scheduler lock or by the task it interrupted.
+#[inline]
+pub fn preemption_depth() -> u32 {
+    context_state::preempt_depth()
 }
 
 /// Marks the running context as an interrupt handler for as long as the guard

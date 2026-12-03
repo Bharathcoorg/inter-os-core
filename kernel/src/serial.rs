@@ -2116,12 +2116,20 @@ fn handle_serial_command(cmd: &[u8]) {
                 (0, 0, 0)
             }
         };
+        // The timer-preemption counters, so a frozen device can say from the
+        // guest's own accounting whether the timer stopped preempting
+        // (`tick_switches` stuck while `tick_deliveries` grows) or the task it
+        // should have preempted never yielded. `tick_gate_depth` is the depth
+        // the last delivery observed.
+        let (tick_deliveries, tick_switches, tick_deferrals, tick_no_scheduler, tick_kernel_mode, tick_gate_depth) =
+            crate::task::scheduler::preemption_telemetry();
         crate::serial_println!(
-            "[DIAG_STATE] tasks_total={} tasks_active={} surfaces={} mailboxes={} endpoints={} shm_pipes={} heap_used={} heap_free={} last_flip={} last_flip_compose_cycles={} last_flip_present_cycles={} input_queue_wait_last_ms={} input_queue_wait_max_ms={} input_lines={} present_samples={} present_total_cycles={} present_worst_cycles={} input_answered_last_ms={} input_answered_max_ms={} input_answered_samples={}",
+            "[DIAG_STATE] tasks_total={} tasks_active={} surfaces={} mailboxes={} endpoints={} shm_pipes={} heap_used={} heap_free={} last_flip={} last_flip_compose_cycles={} last_flip_present_cycles={} input_queue_wait_last_ms={} input_queue_wait_max_ms={} input_lines={} present_samples={} present_total_cycles={} present_worst_cycles={} input_answered_last_ms={} input_answered_max_ms={} input_answered_samples={} tick_deliveries={} tick_switches={} tick_deferrals={} tick_no_scheduler={} tick_kernel_mode={} tick_gate_depth={}",
             tasks_tot, tasks_act, surfaces, mailboxes, endpoints, shm_pipes, heap_used, heap_free,
             last_flip, comp_cyc, pres_cyc, q_wait_last, q_wait_max, q_lines,
             present_samples, present_total_cycles, present_worst_cycles,
-            input_answered_last_ms, input_answered_max_ms, input_answered_samples
+            input_answered_last_ms, input_answered_max_ms, input_answered_samples,
+            tick_deliveries, tick_switches, tick_deferrals, tick_no_scheduler, tick_kernel_mode, tick_gate_depth
         );
         return;
     }

@@ -936,7 +936,16 @@ extern "x86-interrupt" fn timer_interrupt_handler(_stack_frame: InterruptStackFr
     crate::event::on_timer_tick(ticks);
 
     // Preemptive multitasking time slice accounting & rescheduling
-    crate::task::on_timer_tick(elapsed);
+    //
+    // WHY the ring of the interrupted code decides whether the tick may switch:
+    // a task that is inside the kernel can hold a lock the preemption gate
+    // does not cover -- the input pipeline and the touch engine are plain
+    // spinlocks, not gated mutexes -- and switching it out there would let
+    // another task spin for a lock whose holder can no longer be scheduled to
+    // release it. The timer may therefore preempt a task only while it is
+    // running user code, where it holds no kernel lock at all.
+    let user_mode = _stack_frame.code_segment.rpl() == x86_64::PrivilegeLevel::Ring3;
+    crate::task::on_timer_tick(elapsed, user_mode);
 
     // Cooperative task termination gate on timer return to userspace:
     // If the interrupted execution context is Ring 3 and the task has a pending kill,
@@ -2282,6 +2291,26 @@ mod irq_path_structure_tests {
         assert!(
             body.contains("recover_and_terminate_current()"),
             "the tick's pending-kill gate must recover before it switches away"
+        );
+    }
+
+    /// WHY the tick must be told which ring it interrupted: a task inside the
+    /// kernel can hold a lock the preemption gate does not cover -- the input
+    /// pipeline and the touch engine are plain spinlocks -- and switching it
+    /// out there would leave another task spinning for a lock whose holder
+    /// cannot be scheduled to release it. The tick may only preempt a task
+    /// that is running user code.
+    #[test]
+    fn the_switching_timer_handler_tells_the_tick_which_ring_it_interrupted() {
+        let body = without_comments(fn_body(production_source(), "timer_interrupt_handler"));
+        assert!(
+            body.contains("user_mode"),
+            "the timer handler must tell the scheduler whether the interrupted \
+             context was running user code.\n{body}"
+        );
+        assert!(
+            body.contains("on_timer_tick(elapsed, user_mode)"),
+            "the ring must reach the scheduler's switch decision.\n{body}"
         );
     }
 

@@ -10,7 +10,7 @@
 //! guaranteeing zero lock contention or deadlocks across tasks.
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use crate::sync::Mutex;
 
 use super::{switch_context, TaskContext, TaskControlBlock, TaskId, TaskState};
@@ -47,6 +47,38 @@ pub const VSYNC_BUDGET_60HZ_NS: u64 = 16_666_666;
 
 /// Global system multitasking scheduler.
 pub static SCHEDULER: Mutex<Scheduler> = Mutex::new(Scheduler::new());
+
+// Timer-preemption telemetry.
+//
+// WHY these counters exist: a device whose UI stops responding looks the same
+// from the outside whether the timer stopped preempting or the task it should
+// have preempted never yielded. These counters answer that question from the
+// guest's own accounting: `deliveries` counts the timer deliveries, `switches`
+// counts the preemptive context switches they produced, and `deferrals` counts
+// the deliveries whose slice had expired but could not switch because the
+// preemption gate was raised. `gate_depth` is the depth the last delivery
+// observed, so a deferral caused by the tick's own scheduler guard is
+// distinguishable from one caused by a lock the interrupted task held.
+static TICK_DELIVERIES: AtomicU64 = AtomicU64::new(0);
+static TICK_SWITCHES: AtomicU64 = AtomicU64::new(0);
+static TICK_DEFERRALS: AtomicU64 = AtomicU64::new(0);
+static TICK_NO_SCHEDULER: AtomicU64 = AtomicU64::new(0);
+static TICK_KERNEL_MODE: AtomicU64 = AtomicU64::new(0);
+static TICK_GATE_DEPTH: AtomicU32 = AtomicU32::new(0);
+
+/// The timer-preemption counters, in the order the telemetry reports them.
+///
+/// `(deliveries, switches, deferrals, ticks_without_the_scheduler, kernel_mode, gate_depth)`
+pub fn preemption_telemetry() -> (u64, u64, u64, u64, u64, u32) {
+    (
+        TICK_DELIVERIES.load(Ordering::Relaxed),
+        TICK_SWITCHES.load(Ordering::Relaxed),
+        TICK_DEFERRALS.load(Ordering::Relaxed),
+        TICK_NO_SCHEDULER.load(Ordering::Relaxed),
+        TICK_KERNEL_MODE.load(Ordering::Relaxed),
+        TICK_GATE_DEPTH.load(Ordering::Relaxed),
+    )
+}
 
 /// One departing task whose cross-subsystem state still needs reclaiming.
 #[derive(Clone, Copy)]
@@ -317,15 +349,22 @@ impl Scheduler {
     }
 
     /// Automatically configures UI pipeline services to Real-Time EDF scheduling.
+    ///
+    /// WHY the pipeline is named and not numbered: the real-time class is a
+    /// starvation class. A task in it wins every timer tick against every
+    /// normal task, and among real-time tasks the one that comes first in the
+    /// task table wins. The id band this used to name (2, 3 and 10) was a
+    /// proxy for "the UI services" from a boot where `displayd` and `inputd`
+    /// took those ids. Today task 3 is `user_init`, the service manager, and
+    /// task 10 is `modemd`: neither draws a frame, and classifying them as
+    /// real-time let a service that is merely Ready starve the launcher and
+    /// the compositor -- an observed boot that took 185 s instead of 21 s.
+    ///
+    /// The names are the authority: `displayd`, `inputd` and `compositor` are
+    /// the deterministic VSync pipeline.
     fn configure_task_ui_pipeline(&mut self, id: TaskId) {
         if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
-            if task.name == "displayd"
-                || task.name == "inputd"
-                || task.name == "compositor"
-                || task.id == TaskId(2)
-                || task.id == TaskId(3)
-                || task.id == TaskId(10)
-            {
+            if task.name == "displayd" || task.name == "inputd" || task.name == "compositor" {
                 task.sched_class = super::SchedulingClass::RealTime;
                 task.priority = PRIORITY_REALTIME;
                 task.frame_budget_ns = VSYNC_BUDGET_60HZ_NS;
@@ -625,14 +664,16 @@ impl Scheduler {
     }
 
     /// Returns true if `task` belongs to the deterministic Real-Time UI/VSync pipeline.
+    ///
+    /// WHY the same names the pipeline is configured with: a real-time task
+    /// outranks every normal task on every tick, so what is admitted to this
+    /// class decides who starves. The pipeline is the display services and the
+    /// foreground surface -- see `configure_task_ui_pipeline`.
     pub fn is_realtime_ui_task(&self, task: &TaskControlBlock) -> bool {
         task.sched_class == super::SchedulingClass::RealTime
             || task.name == "displayd"
             || task.name == "inputd"
             || task.name == "compositor"
-            || task.id == TaskId(2)
-            || task.id == TaskId(3)
-            || task.id == TaskId(10)
             || Some(task.id) == self.active_foreground_task
     }
 
@@ -944,9 +985,22 @@ impl Scheduler {
     /// rather than by one per delivery, or the slice a task gets before its
     /// blocked neighbour is scheduled is set by the host's timer resolution
     /// instead of by the device.
+    ///
+    /// `preemptible` is the preemption gate's state as it was when the tick
+    /// LANDED, captured by the caller before it took the scheduler lock.
+    ///
+    /// WHY the caller has to capture it and this function cannot read it:
+    /// `SCHEDULER` is a gated mutex, so the guard the caller holds while it
+    /// calls this function has already raised the very gate the switch decision
+    /// consults. Reading the gate here answered "the scheduler lock is held" --
+    /// always true -- instead of "the interrupted task held a kernel lock", and
+    /// the timer could never preempt a running task. The guest ran
+    /// cooperative-only: a compute task that never yielded kept the CPU for as
+    /// long as it wanted and the UI never ran again.
     pub fn check_timer_tick(
         &mut self,
         elapsed_ms: u64,
+        preemptible: bool,
     ) -> (Option<*mut TaskContext>, Option<*const TaskContext>) {
         if !self.initialized || self.tasks.is_empty() {
             return (None, None);
@@ -980,7 +1034,15 @@ impl Scheduler {
         // single CPU with no other core to release it. The lock wrappers in
         // `crate::sync` raise this gate for their critical sections; the tick
         // keeps accounting, waking and rescheduling once the gate drops.
-        if self.ticks_in_slice >= slice_limit && !crate::sync::preemption_disabled() {
+        //
+        // `preemptible` is the gate's state from the moment the tick landed --
+        // see the note on the parameter. A deferral is counted, because a
+        // device that defers every delivery is a device that cannot preempt.
+        if self.ticks_in_slice >= slice_limit {
+            if !preemptible {
+                TICK_DEFERRALS.fetch_add(1, Ordering::Relaxed);
+                return (None, None);
+            }
             let suspended = crate::task::process::enforce_background_budget();
             if suspended > 0 {
                 crate::serial_println!("[LIFECYCLE] Suspended {} background application(s) after budget exhaustion.", suspended);
@@ -1245,7 +1307,36 @@ pub fn yield_now() -> bool {
 }
 
 /// Invoked from the timer interrupt handler (IRQ 32) to perform preemptive time slicing.
-pub fn on_timer_tick(elapsed_ms: u64) {
+///
+/// `user_mode` says whether the interrupted context was running user code.
+///
+/// WHY that decides the switch: a task that is inside the kernel can hold a
+/// lock the preemption gate does not cover -- the input pipeline and the
+/// touch engine are plain spinlocks -- and switching it out there would let
+/// another task spin for a lock whose holder can no longer be scheduled to
+/// release it. A task running user code holds no kernel lock, so it is the
+/// only place a preemptive switch is safe on this one-CPU kernel.
+pub fn on_timer_tick(elapsed_ms: u64, user_mode: bool) {
+    // WHY the gate is read HERE, before any lock is taken: `SCHEDULER` is a
+    // gated mutex, so the guard taken below raises the very gate the switch
+    // decision consults. Reading it under that guard answered "the scheduler
+    // lock is held" -- always true -- instead of "the interrupted task held a
+    // kernel lock", and the timer could never preempt a running task. The
+    // device ran cooperative-only, so a compute task that never yielded kept
+    // the CPU for as long as it wanted and the UI never ran again.
+    //
+    // The depth is recorded as well as the predicate: a depth of zero means
+    // the tick landed on a task that held no kernel lock and could have been
+    // preempted, and a depth above zero names the critical section that
+    // forbade it.
+    let gate_depth = crate::sync::preemption_depth();
+    let preemptible = gate_depth == 0 && user_mode;
+    TICK_DELIVERIES.fetch_add(1, Ordering::Relaxed);
+    TICK_GATE_DEPTH.store(gate_depth, Ordering::Relaxed);
+    if !user_mode {
+        TICK_KERNEL_MODE.fetch_add(1, Ordering::Relaxed);
+    }
+
     let ticks = crate::interrupts::get_system_ticks();
     if let Some(mut fm) = crate::task::futex::FUTEX_MANAGER.try_lock() {
         let expired = fm.take_timeouts(ticks);
@@ -1255,13 +1346,15 @@ pub fn on_timer_tick(elapsed_ms: u64) {
 
     let (prev, next) = {
         if let Some(mut sched) = SCHEDULER.try_lock() {
-            sched.check_timer_tick(elapsed_ms)
+            sched.check_timer_tick(elapsed_ms, preemptible)
         } else {
+            TICK_NO_SCHEDULER.fetch_add(1, Ordering::Relaxed);
             (None, None)
         }
     };
 
     if let (Some(prev_ptr), Some(next_ptr)) = (prev, next) {
+        TICK_SWITCHES.fetch_add(1, Ordering::Relaxed);
         unsafe {
             switch_context(prev_ptr, next_ptr);
         }
@@ -2754,6 +2847,171 @@ mod tests {
         for tid in dummy_ids {
             let _ = crate::task::process::reap(tid);
         }
+    }
+
+    /// The source of this file, for the pins that need the shape of the code.
+    fn production_source() -> &'static str {
+        include_str!("scheduler.rs")
+    }
+
+    /// The body of `fn <name>` in the given source.
+    fn fn_body<'a>(source: &'a str, name: &str) -> &'a str {
+        let needle = alloc::format!("fn {name}");
+        let start = source
+            .find(&needle)
+            .unwrap_or_else(|| panic!("no fn {name} in the scanned source"));
+        let open = source[start..].find('{').map(|i| start + i).expect("fn body");
+        let mut depth = 0usize;
+        for (offset, byte) in source[open..].bytes().enumerate() {
+            match byte {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &source[open + 1..open + offset];
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("unbalanced braces in fn {name}");
+    }
+
+    /// WHY the source is pinned and not only the behaviour: the defect was an
+    /// ORDERING inside the tick -- the gate was read while the tick's own
+    /// scheduler guard was held -- and no behavioural test of the scheduler
+    /// alone can see which lock the answer came from.
+    #[test]
+    fn the_tick_reads_the_preemption_gate_before_it_takes_the_scheduler_lock() {
+        let source = production_source();
+        let body = fn_body(source, "on_timer_tick");
+        let gate = body
+            .find("preemption_depth()")
+            .expect("the tick must read the preemption gate");
+        let lock = body
+            .find("SCHEDULER.try_lock()")
+            .expect("the tick must take the scheduler");
+        assert!(
+            gate < lock,
+            "the gate must be read before the scheduler lock is taken: the scheduler's \
+             own guard raises that gate, so a gate read under the guard answers \
+             'the scheduler lock is held' and the timer can never preempt"
+        );
+    }
+
+    /// The tick's decision must come from the gate state the caller captured
+    /// when the timer landed, not from the gate state of the tick's own lock.
+    #[test]
+    fn the_tick_does_not_read_the_gate_itself() {
+        let source = production_source();
+        let body = fn_body(source, "check_timer_tick");
+        assert!(
+            !body.contains("preemption_disabled()"),
+            "check_timer_tick runs under the gated scheduler lock, so a gate read \
+             there is always 'preemption disabled' and the timer never preempts"
+        );
+    }
+
+    /// WHY the ring is part of the decision: a task inside the kernel can hold
+    /// a lock the preemption gate does not cover, and switching it out there
+    /// would leave another task spinning for a lock whose holder cannot be
+    /// scheduled to release it.
+    #[test]
+    fn the_tick_only_preempts_a_task_that_is_running_user_code() {
+        let source = production_source();
+        let body = fn_body(source, "on_timer_tick");
+        assert!(
+            body.contains("gate_depth == 0 && user_mode"),
+            "the switch decision must require both an ungated context and user \
+             code.\n{body}"
+        );
+    }
+
+    /// WHY the pipeline is named and not numbered: the real-time class is a
+    /// starvation class, so what is admitted to it decides who starves. The id
+    /// band this used to name now holds the service manager and the modem
+    /// daemon, neither of which draws a frame.
+    #[test]
+    fn the_real_time_pipeline_is_named_and_not_numbered() {
+        let source = production_source();
+        for (name, body) in [
+            ("configure_task_ui_pipeline", fn_body(source, "configure_task_ui_pipeline")),
+            ("is_realtime_ui_task", fn_body(source, "is_realtime_ui_task")),
+        ] {
+            for id in ["TaskId(2)", "TaskId(3)", "TaskId(10)"] {
+                assert!(
+                    !body.contains(id),
+                    "{name} must classify the display pipeline by name, not by task \
+                     id: {id} is a boot service that does not draw a frame, and a \
+                     real-time task outranks the display pipeline on every tick"
+                );
+            }
+        }
+    }
+
+    /// A service that is not part of the display pipeline is not real-time.
+    #[test]
+    fn a_service_outside_the_display_pipeline_is_not_real_time() {
+        let _process = crate::task::process::PROCESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sched = Scheduler::new();
+        sched.init(CapabilityTable::new_for_task(TaskId(0), 16));
+
+        let init_id = sched.spawn(
+            "user_init",
+            dummy_test_entry,
+            CapabilityTable::new_for_task(TaskId::new(), 16),
+            PRIORITY_SERVICE,
+        );
+        let init_task = sched.get_task(init_id).unwrap();
+        assert_eq!(init_task.sched_class, crate::task::SchedulingClass::Normal);
+        assert_ne!(init_task.priority, PRIORITY_REALTIME);
+        assert!(
+            !sched.is_realtime_ui_task(init_task),
+            "the service manager must not outrank the display pipeline"
+        );
+    }
+
+    /// A tick defers only when the gate was already raised when it landed.
+    ///
+    /// WHY the peer task is blocked: with nothing Ready, `prepare_switch`
+    /// returns before it would read CR3, which a user-mode host test cannot
+    /// do. The deferral counter is what tells the two outcomes apart.
+    ///
+    /// WHY the test holds a gated lock of its own: that lock stands in for the
+    /// scheduler guard the tick is really taken under. The guard raises the
+    /// very gate the switch decision consults, so a decision read under it
+    /// always says "do not preempt" -- the defect this pins.
+    #[test]
+    fn a_tick_defers_only_when_the_gate_was_raised_when_it_landed() {
+        let _process = crate::task::process::PROCESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sched = Scheduler::new();
+        sched.init(CapabilityTable::new_for_task(TaskId(0), 16));
+        let peer = sched.spawn(
+            "tick_gate_peer",
+            dummy_test_entry,
+            CapabilityTable::new_for_task(TaskId::new(), 16),
+            PRIORITY_APP,
+        );
+        sched.block_task(peer);
+
+        let before = TICK_DEFERRALS.load(Ordering::Relaxed);
+
+        let caller_lock = Mutex::new(());
+        let _guard = caller_lock.lock();
+        let _ = sched.check_timer_tick(TIME_SLICE_TICKS, true);
+        assert_eq!(
+            TICK_DEFERRALS.load(Ordering::Relaxed),
+            before,
+            "the caller's own scheduler guard must not defer the tick: the gate \
+             was read when the tick landed, and it was down then"
+        );
+
+        let _ = sched.check_timer_tick(TIME_SLICE_TICKS, false);
+        assert_eq!(
+            TICK_DEFERRALS.load(Ordering::Relaxed),
+            before + 1,
+            "a tick that found the gate raised must count as a deferral"
+        );
     }
 }
 
