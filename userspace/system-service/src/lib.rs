@@ -69,6 +69,12 @@ pub(crate) mod real_model_paths {
         ])
     }
 
+    /// The published generative artifact: the mobile model the device is meant
+    /// to run, which is a different graph from the embedding files.
+    pub(crate) fn generative_artifact() -> Option<host_std::string::String> {
+        resolve(&["gemma-4-e2b-it-qat-UD-Q2_K_XL.gguf"])
+    }
+
     /// The directories the depot keeps published artifacts in, relative to the
     /// package root a test binary runs in and to the repository root.
     const DIRECTORIES: [&str; 4] = [

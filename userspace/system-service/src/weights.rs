@@ -3656,11 +3656,13 @@ pub mod tests {
     /// number no case here reads.
     #[test]
     fn the_published_generative_file_runs_on_this_host_and_samples_a_token() {
-        let Some(path) = rust_std::env::var("INTEROS_REAL_GENERATIVE_GGUF_PATH").ok() else {
+        let named = rust_std::env::var("INTEROS_REAL_GENERATIVE_GGUF_PATH").ok();
+        let Some(path) = named.or_else(crate::real_model_paths::generative_artifact) else {
             panic!(
                 "NOT VERIFIED against a real model file: INTEROS_REAL_GENERATIVE_GGUF_PATH is \
-                 unset. The generative graph has to be measured against the file it is meant to \
-                 run, and no other file has this architecture."
+                 unset and no published generative artifact is present under models/ or \
+                 target/verify/models. The generative graph has to be measured against the file \
+                 it is meant to run, and no other file has this architecture."
             );
         };
 
