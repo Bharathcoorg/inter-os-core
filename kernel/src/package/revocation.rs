@@ -113,8 +113,42 @@ impl RevocationRegistry {
         }
     }
 
+    /// Journals the revocation list.
+    ///
+    /// WHY the image is built first and refused before anything is written: a
+    /// journal that holds fewer records than the registry does is a registry
+    /// whose revocations are lost at the next reboot, and a lost revocation is
+    /// a publisher key that is trusted again -- which is the one outcome this
+    /// list exists to prevent. The refusal has to arrive before the commit, so
+    /// the caller's rollback runs and the revocation is reported as the failure
+    /// it is.
     fn persist(&self) -> Result<(), ()> {
         let mut buf = [0u8; 4096];
+        let len = self.journal_image(&mut buf)?;
+        crate::storage::persistent::commit_kind(&buf[..len], 2).map(|_| ()).map_err(|_| ())
+    }
+
+    /// The journal image of the revocation list, or the refusal that keeps a
+    /// revocation from being dropped on the way to the journal.
+    ///
+    /// WHY the two kinds of record share one budget: the journal holds
+    /// `MAX_PERSISTED_RECORDS` records in all, packages first and keys in
+    /// what is left. A registry that counted each kind against that budget
+    /// separately would hold twice as many records as the journal can carry,
+    /// and the ones past the journal's end would be reported as persisted and
+    /// then be gone at the next reboot.
+    ///
+    /// WHY the count is compared with what was written and not only against
+    /// the budget: a record that did not reach the journal is a revocation that
+    /// did not happen, whatever the budget said.
+    fn journal_image(&self, buf: &mut [u8; 4096]) -> Result<usize, ()> {
+        let total = self
+            .revoked_packages
+            .len()
+            .saturating_add(self.revoked_keys.len());
+        if total > MAX_PERSISTED_RECORDS {
+            return Err(());
+        }
         buf[0..4].copy_from_slice(REVOCATION_MAGIC);
         let mut pos = 5usize;
         let mut count = 0usize;
@@ -152,8 +186,16 @@ impl RevocationRegistry {
             count += 1;
         }
 
+        if count != total {
+            // WHY this is a refusal and not a shorter journal: a record that did
+            // not reach the journal is a revocation that did not happen, and a
+            // revocation that is reported as done and is gone at the next reboot
+            // is a publisher key that is trusted again.
+            return Err(());
+        }
+
         buf[4] = count as u8;
-        crate::storage::persistent::commit_kind(&buf[..pos], 2).map(|_| ()).map_err(|_| ())
+        Ok(pos)
     }
 
     pub fn restore(&mut self) -> bool {
@@ -390,8 +432,14 @@ impl RevocationRegistry {
     }
 
     /// Places a package on the CRL in memory.
+    ///
+    /// WHY the budget is shared with the key revocations and not counted per
+    /// kind: the journal carries `MAX_PERSISTED_RECORDS` records in all, so a
+    /// registry that counted each kind against that budget separately could
+    /// hold twice as many as the journal can carry, and the ones past its end
+    /// would be reported as persisted and be gone at the next reboot.
     pub(crate) fn place_package_on_crl(&mut self, package_id: &str, reason: RevocationReason, epoch: u64, issuer: &str) -> Result<(), &'static str> {
-        if !self.revoked_packages.contains_key(package_id) && self.revoked_packages.len() >= MAX_PERSISTED_RECORDS {
+        if !self.revoked_packages.contains_key(package_id) && self.crl_is_full() {
             return Err("package revocation registry is full");
         }
         self.revoked_packages.insert(package_id.to_string(), RevocationRecord {
@@ -426,7 +474,7 @@ impl RevocationRegistry {
     /// transition here lets the decision rule in `is_key_trusted` be checked
     /// directly instead of only through an unreachable durability path.
     pub(crate) fn place_key_on_crl(&mut self, key: &[u8; 32], reason: RevocationReason, epoch: u64, issuer: &str) -> Result<(), &'static str> {
-        if !self.revoked_keys.contains_key(key) && self.revoked_keys.len() >= MAX_PERSISTED_RECORDS {
+        if !self.revoked_keys.contains_key(key) && self.crl_is_full() {
             return Err("key revocation registry is full");
         }
         self.revoked_keys.insert(*key, RevocationRecord {
@@ -434,6 +482,22 @@ impl RevocationRegistry {
             revoked_at_epoch: epoch, issuer: issuer.to_string(),
         });
         Ok(())
+    }
+
+    /// Whether the revocation list has no room for one more record.
+    ///
+    /// WHY the two kinds of record are counted together: the journal holds
+    /// `MAX_PERSISTED_RECORDS` records in all, packages first and keys in
+    /// what is left, so a registry that filled each kind against that budget
+    /// on its own would hold twice as many records as the journal can carry.
+    /// The ones past the journal's end would be reported as persisted and be
+    /// gone at the next reboot -- and a revoked publisher key that is gone at
+    /// the next reboot is a publisher key that is trusted again.
+    fn crl_is_full(&self) -> bool {
+        self.revoked_packages
+            .len()
+            .saturating_add(self.revoked_keys.len())
+            >= MAX_PERSISTED_RECORDS
     }
 
     pub fn is_package_revoked(&self, package_id: &str) -> bool {
@@ -958,5 +1022,136 @@ mod tests {
         assert_eq!(r.rotation_publisher(&[55u8; 32]).unwrap_err(),
             "Old key has no recorded publisher identity",
             "a key that was never installed has no identity to carry forward");
+    }
+
+    /// The revocation list and the journal that carries it hold the same
+    /// number of records.
+    ///
+    /// WHY this matters: the journal holds `MAX_PERSISTED_RECORDS` records in
+    /// all -- packages first, keys in what is left -- while a registry that
+    /// counted each kind against that budget on its own would hold twice as
+    /// many. The records past the journal's end were reported as persisted and
+    /// were gone at the next reboot, and a revoked publisher key that is gone
+    /// at the next reboot is a publisher key that is trusted again.
+    ///
+    /// Pinning assertion: the key revocation is refused once the packages have
+    /// filled the journal, and the refused key is not on the list.
+    #[test]
+    fn the_crl_budget_is_shared_between_packages_and_keys() {
+        let mut r = RevocationRegistry::new();
+        for i in 0..MAX_PERSISTED_RECORDS {
+            r.place_package_on_crl(
+                &format!("com.example.app{i}"),
+                RevocationReason::MaliciousBehavior,
+                100,
+                "root",
+            )
+            .expect("the list has room");
+        }
+
+        let key = [61u8; 32];
+        let err = r
+            .place_key_on_crl(&key, RevocationReason::KeyCompromised, 100, "root")
+            .unwrap_err();
+        assert_eq!(err, "key revocation registry is full",
+            "the refusal must name the list that is full");
+        assert!(!r.is_key_revoked(&key),
+            "a refused revocation must not be on the list");
+
+        // A record that is already on the list can still be re-revoked: that
+        // changes the record, not the number of records.
+        let mut roomy = RevocationRegistry::new();
+        roomy
+            .place_key_on_crl(&key, RevocationReason::KeyCompromised, 100, "root")
+            .expect("the list has room");
+        roomy
+            .place_key_on_crl(&key, RevocationReason::Expired, 101, "root")
+            .expect("a record that is already on the list changes, and the count does not");
+        assert_eq!(roomy.revoked_keys.len(), 1,
+            "re-revoking a key must not add a second record for it");
+
+        // And the other order is the same rule: keys fill the list, and the
+        // packages are then refused.
+        let mut other = RevocationRegistry::new();
+        for i in 0..MAX_PERSISTED_RECORDS {
+            other
+                .place_key_on_crl(&[62u8; 32].map(|b| b.wrapping_add(i as u8)), RevocationReason::KeyCompromised, 100, "root")
+                .expect("the list has room");
+        }
+        assert_eq!(
+            other
+                .place_package_on_crl("com.example.app", RevocationReason::MaliciousBehavior, 100, "root")
+                .unwrap_err(),
+            "package revocation registry is full",
+            "the packages are refused once the keys have filled the journal"
+        );
+    }
+
+    /// A registry that holds more records than the journal can carry is
+    /// refused by the journal, not written in part.
+    ///
+    /// WHY the registry is filled past the budget here rather than through the
+    /// placement path: the placement path refuses to make that state, and this
+    /// test is about the second line of defence -- the journal itself must not
+    /// drop a record and report that it persisted the list.
+    ///
+    /// Pinning assertion: the image is refused, so the commit never happens
+    /// and the caller's rollback runs.
+    #[test]
+    fn a_registry_past_the_journals_budget_is_refused_by_the_journal() {
+        let mut r = RevocationRegistry::new();
+        for i in 0..MAX_PERSISTED_RECORDS {
+            r.revoked_packages.insert(
+                format!("com.example.app{i}"),
+                RevocationRecord {
+                    target_id: format!("com.example.app{i}"),
+                    reason: RevocationReason::MaliciousBehavior,
+                    revoked_at_epoch: 100,
+                    issuer: String::from("root"),
+                },
+            );
+        }
+        r.revoked_keys.insert(
+            [63u8; 32],
+            RevocationRecord {
+                target_id: String::from("KEY_REVOCATION"),
+                reason: RevocationReason::KeyCompromised,
+                revoked_at_epoch: 100,
+                issuer: String::from("root"),
+            },
+        );
+
+        assert!(r.journal_image(&mut [0u8; 4096]).is_err(),
+            "a journal that cannot carry every record must be refused, not truncated");
+    }
+
+    /// A list that fits the journal is written whole, and the image says how
+    /// many records it carries.
+    ///
+    /// Pinning assertion: the count in the image is the number of records on
+    /// the list, so `restore` reads back what was written.
+    #[test]
+    fn a_list_that_fits_the_journal_is_written_whole() {
+        let mut r = RevocationRegistry::new();
+        for i in 0..(MAX_PERSISTED_RECORDS - 1) {
+            r.place_package_on_crl(
+                &format!("com.example.app{i}"),
+                RevocationReason::MaliciousBehavior,
+                100,
+                "root",
+            )
+            .expect("the list has room");
+        }
+        r.place_key_on_crl(&[64u8; 32], RevocationReason::KeyCompromised, 100, "root")
+            .expect("the list has room");
+
+        let mut buf = [0u8; 4096];
+        let len = r
+            .journal_image(&mut buf)
+            .expect("the list fits the journal");
+        assert_eq!(buf[4] as usize, MAX_PERSISTED_RECORDS,
+            "the image must count every record on the list");
+        assert_eq!(len, 5 + MAX_PERSISTED_RECORDS * RECORD_SIZE,
+            "the image must hold every record on the list");
     }
 }
