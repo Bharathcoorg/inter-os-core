@@ -112,6 +112,17 @@ GENERATION_TIMEOUT = float(os.environ.get("INTEROS_ACCEPTANCE_GENERATION_TIMEOUT
 # device busy long after the numbers are known.
 MEASURE_TOKENS = int(os.environ.get("INTEROS_ACCEPTANCE_MEASURE_TOKENS", "0"))
 
+# How long the device has to be busy before the suite may say anything about
+# whether the screen stayed alive while it was.
+#
+# WHY there is a floor at all: a model that answers in a fraction of a second
+# leaves the app nothing to do, and a task that was never asked to run cannot
+# be said to have been frozen. The check below is only made for a run that
+# kept the device busy long enough for the question to mean something.
+RESPONSIVENESS_MIN_SECONDS = float(
+    os.environ.get("INTEROS_ACCEPTANCE_RESPONSIVENESS_MIN_SECONDS", "60")
+)
+
 
 def device_token_timings(reader):
     """The guest's own clock for every token it reported.
@@ -165,6 +176,33 @@ def report_device_measurement(reader):
             )
     else:
         print("[ACCEPTANCE TEST] Fewer than two tokens were reported, so no per-token cost.")
+
+
+def agent_manager_ticks(reader):
+    """The Agent Manager task's own tick counter, as the kernel reports it.
+
+    WHY the kernel's table and not the screen: a screen that stops changing
+    while the model computes is the failure this journey exists to catch, and
+    a screenshot of a frozen screen looks exactly like a screenshot of an
+    idle one. The kernel counts how many times each task was scheduled, so
+    that number says whether the app kept waking while the inference service
+    was busy.
+
+    WHY the largest count is taken: the table is printed once per core and
+    the per-core views are taken at slightly different moments, so the
+    newest view is the one with the most ticks.
+    """
+    reader.send(b"PROC_LIST\n")
+    reader.wait_for("[PROC_LIST] END", timeout=60.0, print_keywords=["PROC"])
+    best = None
+    for log in reader.captured_logs:
+        if "name=app_agent_manager" not in log:
+            continue
+        match = re.search(r"ticks=(\d+)", log)
+        if match:
+            ticks = int(match.group(1))
+            best = ticks if best is None else max(best, ticks)
+    return best
 
 
 def latest_provider_selection(reader):
@@ -572,6 +610,13 @@ def run_inference_acceptance_test():
                 f"[ACCEPTANCE TEST] Measuring: waiting for {MEASURE_TOKENS} token(s) "
                 f"from the device..."
             )
+            # WHY the app's tick counter is taken before the wait: the token
+            # this suite is waiting for costs the device a whole pass over the
+            # model's own bytes, and a screen that does not answer during that
+            # pass is broken even though the token arrives.
+            ticks_before = agent_manager_ticks(reader)
+            print(f"[ACCEPTANCE TEST] Agent Manager task ticks before the model runs: {ticks_before}")
+            wait_started = time.time()
             for token_number in range(1, MEASURE_TOKENS + 1):
                 token_seen = reader.wait_for(
                     f"[aid] transformer: token {token_number} is generated:",
@@ -582,7 +627,69 @@ def run_inference_acceptance_test():
                     f"the device did not report token {token_number} within "
                     f"{GENERATION_TIMEOUT:.0f}s"
                 )
+            waited = time.time() - wait_started
+            ticks_after = agent_manager_ticks(reader)
+            print(
+                f"[ACCEPTANCE TEST] Agent Manager task ticks after {waited:.1f}s of "
+                f"computation: {ticks_after}"
+            )
+            assert ticks_before is not None and ticks_after is not None, (
+                "the kernel did not report the Agent Manager task in its process table"
+            )
+            # WHY the check is only made for a run that took long enough: a
+            # model that answers in a fraction of a second leaves the app
+            # nothing to do, and a task that was never asked to run cannot be
+            # said to have been frozen. The check means what it says when the
+            # device was actually busy for a while.
+            if waited >= RESPONSIVENESS_MIN_SECONDS:
+                assert ticks_after > ticks_before, (
+                    f"the Agent Manager task did not run during {waited:.0f}s of "
+                    f"computation ({ticks_before} -> {ticks_after} ticks); the screen was frozen"
+                )
+                print("[ACCEPTANCE TEST] [OK] The Agent Manager kept running while the model computed.")
+            else:
+                print(
+                    f"[ACCEPTANCE TEST] The model answered in {waited:.1f}s, which is too short "
+                    f"for the responsiveness check to say anything about a frozen screen."
+                )
+            # WHY the run's own end is one of the outcomes waited for: a model
+            # that answered before the cancel could reach it cannot be
+            # cancelled, and a suite that reported that as a broken device
+            # would be measuring its own timing rather than the device.
             reader.send(b"TAP 645 1388\n")  # Enter cancels an active generation
+            # WHY this wait uses the generation's own budget: the service stops
+            # the run at the next block boundary, and one block of a real model
+            # is a whole pass over its own weights -- twenty minutes on an
+            # emulated machine. A window shorter than a block would report a
+            # working device as one that ignored the person.
+            outcome_seen = reader.wait_for(
+                [
+                    "[aid] cancellation requested via IPC during generation",
+                    "the run took",
+                ],
+                timeout=max(120.0, GENERATION_TIMEOUT),
+                print_keywords=["aid", "cancellation", "measurement"],
+            )
+            assert outcome_seen, (
+                "the device neither cancelled the running generation nor reported the run's end"
+            )
+            cancelled = any(
+                "[aid] cancellation requested via IPC during generation" in log
+                for log in reader.captured_logs
+            )
+            if cancelled:
+                reclaimed_seen = reader.wait_for(
+                    "[aid] generation cancelled; resources reclaimed.",
+                    timeout=max(120.0, GENERATION_TIMEOUT),
+                    print_keywords=["aid", "reclaimed", "resources"],
+                )
+                assert reclaimed_seen, "the inference service did not reclaim the cancelled run"
+                print("[ACCEPTANCE TEST] [OK] The running generation was cancelled and its resources reclaimed.")
+            else:
+                print(
+                    "[ACCEPTANCE TEST] The run had already ended when the cancel reached the "
+                    "device; the model answered before the cancel could stop it."
+                )
             # WHY the wait is a generation budget and not a fixed 120 seconds:
             # the device checks the cancellation between steps, and one step of
             # a real model is a whole pass over its own weights -- twenty
