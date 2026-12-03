@@ -2494,7 +2494,7 @@ pub fn run_generative_model<S: PositionRead>(
         streamed_step(
             reader, config, prompt_tokens[pos], pos, &mut scratch, &mut kv_cache,
             &final_norm, &mut row, scale, head_source, head_dtype, head_row_bytes,
-            head_rows_per_read, rope_freqs.as_deref(), per_layer,
+            head_rows_per_read, rope_freqs.as_deref(), per_layer, is_cancelled,
         )?;
     }
     #[cfg(not(test))]
@@ -2526,7 +2526,7 @@ pub fn run_generative_model<S: PositionRead>(
         streamed_step(
             reader, config, next_token, cur_pos, &mut scratch, &mut kv_cache,
             &final_norm, &mut row, scale, head_source, head_dtype, head_row_bytes,
-            head_rows_per_read, rope_freqs.as_deref(), per_layer,
+            head_rows_per_read, rope_freqs.as_deref(), per_layer, is_cancelled,
         )?;
         cur_pos += 1;
         next_token = inference::sample_token(&scratch.logits[..config.vocab_size], temperature);
@@ -2556,6 +2556,7 @@ fn streamed_step<S: PositionRead>(
     head_rows_per_read: u32,
     rope_freqs: Option<&[f32]>,
     per_layer: Option<(&PerLayerModel, &mut PerLayerBuffers)>,
+    is_cancelled: &impl Fn() -> bool,
 ) -> Result<(), LoadError> {
     let h_dim = config.hidden_dim;
     if pos >= kv_cache.seq_len {
@@ -2603,6 +2604,16 @@ fn streamed_step<S: PositionRead>(
     // value it does not ship.
     reader.set_shared_kv_layers(config.kv_owning_layers());
     for block in 0..config.num_layers {
+        // WHY the cancellation is asked for HERE and not only between tokens: a
+        // token on this device is a whole pass over the file -- one block read
+        // and run at a time -- and a pass took half an hour on the emulated
+        // phone. A request to stop that is only read between tokens is a
+        // request that waits half an hour to be honoured, which is the same as
+        // no cancellation at all. The block boundary is where the run already
+        // gives a byte back, so the check costs one message poll per block.
+        if is_cancelled() {
+            return Err(InferenceError::Cancelled.into());
+        }
         reader.load_block(block)?;
         let lw = reader.block();
         // The block's own slice of the token's per-layer input, where the file
@@ -3635,6 +3646,88 @@ pub mod tests {
         for &tok in &tokens_out {
             assert!((tok as usize) < config.vocab_size);
         }
+    }
+
+    /// WHY this case exists: the cancellation was asked for between tokens, so a
+    /// request to stop a run was honoured only after the next token's whole
+    /// pass over the file -- half an hour on the emulated phone, which is the
+    /// same as no cancellation at all. The check now happens at every block
+    /// boundary, and this case says so by the work that was done: a run
+    /// cancelled while its second token is still being computed must have read
+    /// less of the file than a run that was allowed to finish that token.
+    #[test]
+    fn a_cancellation_during_a_token_stops_the_run_before_the_token_is_finished() {
+        let path = "../../target/verify/models/gemma-tiny-f32.gguf";
+        if !rust_std::path::Path::new(path).exists() {
+            return;
+        }
+
+        let (table, prefix, _prefix_bytes) = walk_the_installed_table(path)
+            .expect("descriptor table of gemma-tiny-f32.gguf must walk");
+        let file = rust_std::fs::File::open(path).expect("open gemma-tiny-f32.gguf");
+        let source = BoundedFileSource {
+            file,
+            requests: 0,
+            widest: 0,
+        };
+        let mut info_stream = crate::gguf::GgufStream::from_slice(&prefix);
+        let info = crate::gguf::read_model_info_stream(&mut info_stream)
+            .expect("read_model_info_stream on gemma-tiny-f32");
+        let config = ModelConfig::from_gguf(&info).expect("config from gemma-tiny-f32");
+
+        let mut reader = WeightReader::new(table, source);
+        let asked = core::cell::Cell::new(false);
+        let cancelled = run_generative_model(
+            &mut reader,
+            &config,
+            &[1, 2, 3],
+            2,
+            0.0,
+            &|| asked.get(),
+            |_, _| {
+                asked.set(true);
+                true
+            },
+        );
+        assert!(
+            cancelled.is_err(),
+            "a run that was asked to stop must end in an error, not in a token"
+        );
+        let (cancelled_bytes, _cancelled_slot, cancelled_tensors) = reader.measured();
+
+        let (table, _prefix, _prefix_bytes) = walk_the_installed_table(path)
+            .expect("descriptor table of gemma-tiny-f32.gguf must walk");
+        let file = rust_std::fs::File::open(path).expect("open gemma-tiny-f32.gguf");
+        let source = BoundedFileSource {
+            file,
+            requests: 0,
+            widest: 0,
+        };
+        let mut reader = WeightReader::new(table, source);
+        let ran = run_generative_model(
+            &mut reader,
+            &config,
+            &[1, 2, 3],
+            1,
+            0.0,
+            &|| false,
+            |_, _| true,
+        );
+        assert_eq!(ran.expect("the uncancelled run must finish"), 1);
+        let (full_bytes, _full_slot, full_tensors) = reader.measured();
+
+        assert!(
+            cancelled_tensors < full_tensors,
+            "the cancelled run read {cancelled_tensors} tensors and the run that was \
+             allowed to finish the token read {full_tensors}: the cancellation was \
+             not observed while the token was still being computed"
+        );
+        assert!(
+            cancelled_bytes < full_bytes,
+            "the cancelled run read {cancelled_bytes} bytes and the run that was \
+             allowed to finish the token read {full_bytes}: the cancellation was \
+             not observed while the token was still being computed"
+        );
     }
 
     /// The published generative file, run on this host, over its own bytes.
