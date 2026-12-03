@@ -1,0 +1,462 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-FileCopyrightText: 2026 Bharath B R <https://github.com/Bharathcoorg>
+
+"""
+End-to-End Native Local Embedding Acceptance in QEMU.
+
+Drives the device's own embedding path end to end and measures it on the guest:
+
+1. Provisions the chosen model onto a data disk at a path the platform's
+   embedding probe reads, and checks the manifest's own digest and byte count
+   against the file the suite was pointed at.
+2. Boots QEMU with that disk and waits for the guest to place the file, for the
+   inference service to come up, and for the launcher to present.
+3. Unlocks the device and launches Agent Manager from the App Drawer.
+4. Selects the provider whose weights are a file on the device and asks the
+   inference service to install it. That request is the person's trust
+   decision: the service serves a model only after it, and its own line names
+   the bytes the decision was made about.
+5. Types a prompt in the Chat surface's composer.
+6. Presses the Search surface's EMBED TEXT plate, which asks the service for an
+   embedding of the text the composer holds.
+7. Waits for the service's own file-backed embedding line and reads the numbers
+   out of it: the bytes the run read, the positions it ran, the blocks it
+   walked, the width it produced, the pooling head it applied, and the
+   normalisation it finished with.
+8. Checks the device stayed alive across the run: the Agent Manager's own tick
+   count has to have grown while the service computed.
+
+WHAT THE EVIDENCE IS: the service's line is the device's own report of a run
+that read the published file's bytes on the guest. It is an emulated device
+under TCG, not hardware, and the timings below are the guest's.
+
+WHY THE MODEL IS AN ENVIRONMENT VARIABLE: the platform's embedding probe reads
+a fixed set of paths, and one of them names EmbeddingGemma 2. A file placed
+there would be announced as that artifact whatever it is, so this suite puts
+the file it was given in the platform's generic model slot and lets the guest
+read the architecture out of the file's own metadata.
+
+Run it with:
+    INTEROS_ACCEPTANCE_MODEL=models/embeddinggemma-300M-Q8_0.gguf \\
+        python tests/test_qemu_embedding_acceptance.py
+"""
+
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from tests.test_interactive_lifecycle import (
+    find_qemu,
+    get_free_port,
+    send_monitor_cmd,
+    wait_for_screendump,
+    SerialReader,
+    qemu_x86_audio_args,
+)
+from tests.test_qemu_inference_acceptance import (
+    agent_manager_ticks,
+    latest_provider_selection,
+    on_device_provider_name,
+)
+from tools.model_provisioning import sha256_file, verify_image
+
+
+WORKSPACE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+# Where the guest will find the file, and which host file the suite puts there.
+#
+# WHY the generic slot: the platform's embedding candidates are fixed paths, and
+# /data/models/embeddinggemma-2.gguf names the published EmbeddingGemma 2
+# artifact. A file placed there would be announced as that artifact whatever its
+# own metadata says, so this suite writes to /data/models/model.gguf and lets
+# the guest read the architecture out of the bytes.
+MODEL_VFS_PATH = os.environ.get(
+    "INTEROS_ACCEPTANCE_VFS_PATH", "/data/models/model.gguf"
+)
+MODEL_HOST_FILE = os.environ.get(
+    "INTEROS_ACCEPTANCE_MODEL",
+    os.path.join(WORKSPACE, "models", "embeddinggemma-300M-Q8_0.gguf"),
+)
+MODEL_DISK = os.environ.get(
+    "INTEROS_ACCEPTANCE_MODEL_DISK",
+    os.path.join(WORKSPACE, "target", "verify", "provisioned_embedding_disk.img"),
+)
+# The guest's memory. The embedding run holds the model's cache beside the
+# scratch, so a guest with less RAM than the model's shape refuses it for its
+# bytes -- which is the device's honest answer, not a suite failure.
+GUEST_MEMORY = os.environ.get("INTEROS_ACCEPTANCE_MEMORY", "4096M")
+# How long the guest may take to answer. The published file walks twenty-four
+# blocks of real weights under TCG, which is minutes, not seconds.
+EMBED_TIMEOUT = float(os.environ.get("INTEROS_ACCEPTANCE_TIMEOUT", "1800"))
+# The text the composer holds. Two letters is two positions: enough to prove the
+# path runs the file's own weights and keeps the guest's time bounded.
+EMBED_TEXT = os.environ.get("INTEROS_ACCEPTANCE_TEXT", "hi")
+
+# The soft keyboard's own reference geometry: six rows of keys, each 60 wide
+# with a 72-tall pill, laid out in the dock at y=1010. The letters the prompt
+# needs are addressed here rather than by a screen guess, because the keyboard
+# is a fixed reference layout and the screen it is drawn on is 720 wide.
+KEY_ROWS = {
+    "1": (15, 14), "2": (85, 14), "3": (155, 14), "4": (225, 14), "5": (295, 14),
+    "6": (365, 14), "7": (435, 14), "8": (505, 14), "9": (575, 14), "0": (645, 14),
+    "q": (15, 96), "w": (85, 96), "e": (155, 96), "r": (225, 96), "t": (295, 96),
+    "y": (365, 96), "u": (435, 96), "i": (505, 96), "o": (575, 96), "p": (645, 96),
+    "a": (50, 178), "s": (120, 178), "d": (190, 178), "f": (260, 178),
+    "g": (330, 178), "h": (400, 178), "j": (470, 178), "k": (540, 178),
+    "l": (610, 178),
+    "z": (105, 260), "x": (175, 260), "c": (245, 260), "v": (315, 260),
+    "b": (385, 260), "n": (455, 260), "m": (525, 260),
+    " ": (175, 342),
+}
+KEY_DOCK_TOP = 1010
+
+# The surfaces and the plates the journey touches. The Agent Manager lays six
+# surfaces across the tab row: 107 wide each, 5 apart, starting 24 from the
+# left, so the fourth (Search) and the fifth (Test) sit where they are here.
+TAB_SEARCH = (413, 142)
+# The composer when the keyboard is idle, the models surface's floating action
+# button (the install request), and the Search surface's second live plate.
+COMPOSER_IDLE = (300, 1246)
+FAB_INSTALL = (652, 1240)
+EMBED_PLATE = (530, 1326)
+
+FILE_BACKED_RE = re.compile(
+    r"\[file-backed embedding: (\d+) bytes, (\d+) positions x (\d+) blocks over "
+    r"(\d+) wide, pooling head applied, L2-normalised\]"
+)
+
+
+def key_tap(letter: str):
+    """The screen point of one key of the soft keyboard.
+
+    WHY the arithmetic: the keyboard is a reference layout 720 wide and 430
+    tall drawn into the dock at y=1010, so a key's reference position and its
+    screen position differ by exactly that dock's top.
+    """
+    x, y = KEY_ROWS[letter]
+    return (x + 30, KEY_DOCK_TOP + y + 36)
+
+
+def ensure_provisioned_model_disk(workspace: str, model_disk: str, model: str) -> None:
+    """Builds the provisioned data disk when the tree does not carry one.
+
+    WHY the suite provisions its own disk: the guest reads the model's bytes
+    from a data disk that a host tool wrote, and a suite that merely asserts
+    somebody else produced that disk cannot say where it came from. The disk is
+    written by the same tool the guest's manifest format is specified against,
+    with the full data-disk geometry, so the suite and the guest are talking
+    about the same bytes.
+    """
+    if os.path.exists(model_disk):
+        return
+    print(f"[ACCEPTANCE TEST] Provisioning the model disk at {model_disk}...")
+    subprocess.run(
+        [
+            "python",
+            os.path.join(workspace, "tools", "model_provisioning.py"),
+            "provision",
+            "--model", model,
+            "--vfs-path", MODEL_VFS_PATH,
+            "--output", model_disk,
+            "--full-data-disk",
+            "--overwrite",
+        ],
+        check=True,
+        cwd=workspace,
+    )
+
+
+def last_matching(reader: SerialReader, needle: str):
+    """The last captured line holding `needle`, or None."""
+    found = None
+    for line in reader.captured_logs:
+        if needle in line:
+            found = line
+    return found
+
+
+def run_embedding_acceptance_test():
+    workspace = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    boot_img = os.path.join(workspace, "target", "inter-os-bios.img")
+    model_disk = MODEL_DISK
+
+    if not os.path.exists(boot_img):
+        print(f"[ACCEPTANCE TEST] Boot image not found at {boot_img}. Building demo image...")
+        subprocess.run(["python", "tools/interos.py", "build", "demo"], check=True)
+    assert os.path.exists(boot_img), f"Boot image missing: {boot_img}"
+
+    assert os.path.isfile(MODEL_HOST_FILE), (
+        f"The model file this journey runs is missing: {MODEL_HOST_FILE}. Point "
+        f"INTEROS_ACCEPTANCE_MODEL at a published embedding artifact; the "
+        f"platform's embedding path needs a file with an embedding head."
+    )
+    model_bytes = os.path.getsize(MODEL_HOST_FILE)
+    ensure_provisioned_model_disk(workspace, model_disk, MODEL_HOST_FILE)
+    assert os.path.exists(model_disk), f"Provisioned model disk missing: {model_disk}"
+
+    disk_report = verify_image(model_disk)
+    assert disk_report["ok"], f"Provisioned model disk invalid: {disk_report['problems']}"
+    record = next(
+        (r for r in disk_report["files"] if r["vfs_path"] == MODEL_VFS_PATH), None
+    )
+    assert record is not None, f"Model missing on disk: {MODEL_VFS_PATH}"
+    assert record["read_back_bytes"] == model_bytes, (
+        f"The provisioned model must be {model_bytes:,} bytes, but the disk contains "
+        f"{record['read_back_bytes']:,} bytes ({record['payload_sha256_on_disk']})"
+    )
+    assert sha256_file(MODEL_HOST_FILE) == (record["payload_sha256_on_disk"], model_bytes), (
+        "Provisioned GGUF does not match the reference model"
+    )
+    print(
+        f"[ACCEPTANCE TEST] Model on disk: {MODEL_VFS_PATH} "
+        f"({model_bytes:,} bytes, sha256 {record['payload_sha256_on_disk'][:16]}...)"
+    )
+
+    qemu_exe = find_qemu()
+    ser_port = get_free_port()
+    mon_port = get_free_port()
+    args = [
+        qemu_exe,
+        "-machine", "q35",
+        "-cpu", "qemu64,+rdrand",
+        "-device", "piix3-ide,id=ide",
+        "-drive", f"file={boot_img},format=raw,if=none,id=bootd,snapshot=on",
+        "-device", "ide-hd,bus=ide.0,unit=0,drive=bootd,bootindex=1",
+        "-drive", f"file={model_disk},format=raw,if=none,id=datad,snapshot=on",
+        "-device", "ide-hd,bus=ide.0,unit=1,drive=datad",
+        "-m", GUEST_MEMORY,
+        "-vga", "none",
+        "-device", "VGA,edid=on,xres=720,yres=1440,vgamem_mb=32",
+        "-display", "none",
+        "-chardev", f"socket,id=ser0,host=127.0.0.1,port={ser_port},server=on,wait=off",
+        "-serial", "chardev:ser0",
+        "-chardev", f"socket,id=mon0,host=127.0.0.1,port={mon_port},server=on,wait=off",
+        "-mon", "chardev=mon0,mode=readline",
+        "-no-reboot",
+    ]
+    saved_audiodev = os.environ.get("INTEROS_AUDIODEV")
+    if saved_audiodev is None:
+        os.environ["INTEROS_AUDIODEV"] = "none"
+    audio_args = qemu_x86_audio_args(qemu_exe)
+    if saved_audiodev is None:
+        del os.environ["INTEROS_AUDIODEV"]
+    args.extend(audio_args)
+
+    print(f"[ACCEPTANCE TEST] Spawning QEMU with memory {GUEST_MEMORY}...")
+    proc = subprocess.Popen(args)
+
+    serial_sock = None
+    monitor_sock = None
+    reader = None
+    try:
+        time.sleep(1.0)
+        serial_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        serial_sock.settimeout(5.0)
+        serial_sock.connect(("127.0.0.1", ser_port))
+        serial_sock.settimeout(0.5)
+        reader = SerialReader(serial_sock)
+        print("[ACCEPTANCE TEST] Connected to QEMU serial socket.")
+        try:
+            monitor_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            monitor_sock.settimeout(5.0)
+            monitor_sock.connect(("127.0.0.1", mon_port))
+            monitor_sock.settimeout(0.5)
+            print("[ACCEPTANCE TEST] Connected to QEMU monitor socket.")
+        except Exception as error:
+            print(f"[ACCEPTANCE TEST] Monitor socket error: {error}")
+            monitor_sock = None
+
+        # 1. The guest places the file, the service comes up, the launcher paints.
+        print("[ACCEPTANCE TEST] Phase 1: Verifying the guest's own boot invariants...")
+        placed = reader.wait_for(
+            [
+                f"[VFS PROVISION] Added provisioned file: {MODEL_VFS_PATH} ({model_bytes} bytes)",
+                f"[VFS RESTORE] Restored device-held file: {MODEL_VFS_PATH} ({model_bytes} bytes)",
+            ],
+            timeout=180.0,
+            print_keywords=["VFS PROVISION", "VFS RESTORE", "aid", "ATA"],
+        )
+        assert placed, "VFS failed to place the provisioned model at its path"
+        print("[ACCEPTANCE TEST] [OK] VFS placed the provisioned model at its path.")
+
+        launcher_ready = reader.wait_for(
+            "Step 5: Initial presentation complete",
+            timeout=180.0,
+            print_keywords=["LAUNCHER", "Step 5", "Lock surface"],
+        )
+        assert launcher_ready, "Launcher failed to present initial frame"
+        print("[ACCEPTANCE TEST] [OK] Launcher presented initial frame.")
+
+        # 2. Unlock and open the Agent Manager.
+        print("[ACCEPTANCE TEST] Phase 2: Unlocking and launching Agent Manager...")
+        time.sleep(1.0)
+        reader.send(b"SWIPE 360 1350 360 300 5\n")
+        unlocked = reader.wait_for(
+            "Device unlocked", timeout=30.0, print_keywords=["LAUNCHER", "Device unlocked"]
+        )
+        if not unlocked:
+            time.sleep(1.0)
+            reader.send(b"SWIPE 360 1350 360 300 5\n")
+            unlocked = reader.wait_for(
+                "Device unlocked", timeout=30.0, print_keywords=["LAUNCHER", "Device unlocked"]
+            )
+        assert unlocked, "Failed to unlock device from LockScreen"
+        print("[ACCEPTANCE TEST] [OK] Device unlocked to HomeScreen.")
+
+        time.sleep(1.5)
+        reader.send(b"TAP 590 1110\n")
+        drawer = reader.wait_for(
+            "App Drawer opened", timeout=30.0,
+            print_keywords=["LAUNCHER", "App Drawer opened", "App drawer surface rendered"],
+        )
+        assert drawer, "App Drawer failed to present"
+        time.sleep(1.0)
+        reader.send(b"TAP 146 988\n")
+        agent = reader.wait_for(
+            "[AGENT_MGR] Frame presented to scanout.", timeout=40.0,
+            print_keywords=["AGENT_MGR"],
+        )
+        if not agent:
+            agent = reader.wait_for(
+                "Agent Manager online.", timeout=60.0, print_keywords=["AGENT_MGR"]
+            )
+        assert agent, "Agent Manager failed to present a frame"
+        print("[ACCEPTANCE TEST] [OK] Agent Manager presented.")
+
+        # 3. The trust decision: the service serves a model only after it.
+        print("[ACCEPTANCE TEST] Phase 3: Asking the service to trust the model on the device...")
+        time.sleep(1.0)
+        selection = None
+        for _ in range(3):
+            reader.send(b"INPUT_KEYCODE RIGHT\n")
+            reader.wait_for(
+                "[AGENT_MGR] Provider selected:", timeout=30.0,
+                print_keywords=["AGENT_MGR", "Provider selected"],
+            )
+            selection = latest_provider_selection(reader)
+            if selection == on_device_provider_name():
+                break
+        assert selection == on_device_provider_name(), (
+            f"The provider whose weights are a file on the device was not selected: {selection}"
+        )
+        print(f"[ACCEPTANCE TEST] [OK] Provider selected: {selection}")
+
+        time.sleep(1.0)
+        reader.send(f"TAP {FAB_INSTALL[0]} {FAB_INSTALL[1]}\n".encode())
+        reprobed = reader.wait_for(
+            "[aid] re-probed the model namespace after an install.",
+            timeout=900.0,
+            print_keywords=["aid"],
+        )
+        assert reprobed, "The service did not re-probe the model namespace after the install"
+        print("[ACCEPTANCE TEST] [OK] The service re-probed the model namespace.")
+
+        # 4. Type the prompt in the Chat surface's composer.
+        print("[ACCEPTANCE TEST] Phase 4: Typing the prompt in the composer...")
+        time.sleep(1.5)
+        reader.send(b"TAP 645 142\n")
+        switched = reader.wait_for(
+            "[AGENT_MGR] Tab switched to Chat.", timeout=20.0, print_keywords=["AGENT_MGR"]
+        )
+        assert switched, "The Agent Manager did not switch to its Chat surface"
+        time.sleep(1.0)
+        reader.send(f"TAP {COMPOSER_IDLE[0]} {COMPOSER_IDLE[1]}\n".encode())
+        focused = reader.wait_for(
+            "[AGENT_MGR] Composer field focused.", timeout=20.0, print_keywords=["AGENT_MGR"]
+        )
+        assert focused, "The composer did not take the focus"
+        for letter in EMBED_TEXT:
+            point = key_tap(letter)
+            reader.send(f"TAP {point[0]} {point[1]}\n".encode())
+            time.sleep(0.8)
+        print(f"[ACCEPTANCE TEST] [OK] Typed {EMBED_TEXT!r} in the composer.")
+
+        # 5. The embedding request, from the Search surface's own plate.
+        print("[ACCEPTANCE TEST] Phase 5: Asking for the embedding...")
+        reader.send(f"TAP {TAB_SEARCH[0]} {TAB_SEARCH[1]}\n".encode())
+        on_search = reader.wait_for(
+            "[AGENT_MGR] Tab switched to Search.", timeout=20.0, print_keywords=["AGENT_MGR"]
+        )
+        assert on_search, "The Agent Manager did not switch to its Search surface"
+        time.sleep(1.0)
+        before_ticks = agent_manager_ticks(reader)
+        reader.send(f"TAP {EMBED_PLATE[0]} {EMBED_PLATE[1]}\n".encode())
+        answered = reader.wait_for(
+            "[file-backed embedding:", timeout=EMBED_TIMEOUT,
+            print_keywords=["aid", "embedding"],
+        )
+        assert answered, (
+            "The inference service did not report a file-backed embedding; the "
+            "device's own line is the evidence this journey is about"
+        )
+        line = last_matching(reader, "[file-backed embedding:")
+        print(f"[ACCEPTANCE TEST] [OK] {line.strip()}")
+
+        match = FILE_BACKED_RE.search(line)
+        assert match, f"The device's embedding line did not carry the numbers: {line}"
+        bytes_read = int(match.group(1))
+        positions = int(match.group(2))
+        blocks = int(match.group(3))
+        width = int(match.group(4))
+        assert bytes_read > 0, "The device reported reading no bytes of the file"
+        assert bytes_read <= model_bytes, (
+            f"The device reported reading {bytes_read:,} bytes of a {model_bytes:,} byte file"
+        )
+        assert positions >= 1, "The device reported embedding no positions"
+        assert blocks >= 1, "The device reported walking no blocks"
+        assert width >= 1, "The device reported an embedding of no width"
+
+        # 6. The trust gate, as the service itself reported it.
+        gate = last_matching(reader, "[aid] trust gate: the registry answered")
+        assert gate is not None, "The service did not report what the trust registry answered"
+        assert "Some(Trusted)" in gate, f"The service did not serve the model as trusted: {gate}"
+        print(f"[ACCEPTANCE TEST] [OK] {gate.strip()}")
+
+        # 7. The device stayed alive across the run.
+        after_ticks = agent_manager_ticks(reader)
+        assert after_ticks > before_ticks, (
+            f"The Agent Manager did not run while the service computed: "
+            f"{before_ticks} ticks before, {after_ticks} after"
+        )
+        print(
+            f"[ACCEPTANCE TEST] [OK] The Agent Manager kept running while the model computed "
+            f"({before_ticks} -> {after_ticks} ticks)."
+        )
+
+        if monitor_sock:
+            ppm = os.path.join(workspace, "target", "test_embedding_probe_card.ppm")
+            _ = send_monitor_cmd(monitor_sock, f"screendump {ppm}")
+            wait_for_screendump(ppm)
+            print(f"[ACCEPTANCE TEST] Captured the Search surface: {ppm}")
+
+        print("")
+        print("[ACCEPTANCE TEST] Embedding acceptance PASSED.")
+        print(
+            f"[ACCEPTANCE TEST]   file: {MODEL_VFS_PATH} ({model_bytes:,} bytes on the device)"
+        )
+        print(f"[ACCEPTANCE TEST]   read: {bytes_read:,} bytes, {positions} positions, {blocks} blocks")
+        print(f"[ACCEPTANCE TEST]   vector: {width} wide, pooling head applied, L2-normalised")
+        print("[ACCEPTANCE TEST]   device: emulated x86_64 under QEMU/TCG, not hardware")
+        return 0
+    finally:
+        for sock in (serial_sock, monitor_sock):
+            try:
+                if sock:
+                    sock.close()
+            except OSError:
+                pass
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+if __name__ == "__main__":
+    sys.exit(run_embedding_acceptance_test() or 0)
