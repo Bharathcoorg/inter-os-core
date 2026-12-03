@@ -545,6 +545,98 @@ fn ellipsize_refuses_rather_than_panicking_when_no_room_exists() {
 }
 
 #[test]
+fn an_ellipsis_never_cuts_a_character_in_half() {
+    let _turn = advance_memo();
+    // WHY an accented name: the cut has to land on a character the face can ink.
+    // A cut inside the two bytes of "é" hands the painter half a character, and
+    // the face refuses a run it cannot decode, so the label is painted by the
+    // byte face as the two halves of the character.
+    let text = "Caf\u{e9} au lait".as_bytes();
+    for scale in 1..=6usize {
+        for width in 1..=200usize {
+            let (out, n) = tm::ellipsize(text, scale, width);
+            assert!(
+                core::str::from_utf8(&out[..n]).is_ok(),
+                "the ellipsis cut a character in half at scale {scale} width {width}: {:?}",
+                core::str::from_utf8(&out[..n])
+            );
+        }
+    }
+}
+
+#[test]
+fn an_ellipsis_at_never_cuts_a_character_in_half() {
+    let _turn = advance_memo();
+    let text = "Caf\u{e9} au lait".as_bytes();
+    for level in 0..=crate::scale::MAX_LEVEL {
+        for scale in 1..=6usize {
+            for width in 1..=200usize {
+                let (out, n) = crate::scale::ellipsize_at(text, scale, width, level);
+                assert!(
+                    core::str::from_utf8(&out[..n]).is_ok(),
+                    "the rung's ellipsis cut a character in half at level {level} scale {scale} width {width}: {:?}",
+                    core::str::from_utf8(&out[..n])
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_wrapped_line_never_starts_or_ends_inside_a_character() {
+    let _turn = advance_memo();
+    let text = "Caf\u{e9} Cr\u{e8}me brûl\u{e9} na\u{ef}ve".as_bytes();
+    for scale in 1..=6usize {
+        for width in 1..=120usize {
+            let (breaks, n) = tm::wrap(text, scale, width, 3);
+            let mut start = 0usize;
+            for i in 0..n {
+                let end = start + breaks[i];
+                assert!(
+                    core::str::from_utf8(&text[start..end]).is_ok(),
+                    "a wrapped line ended inside a character at scale {scale} width {width}"
+                );
+                start = end;
+                if start < text.len() && text[start] == b' ' {
+                    start += 1;
+                }
+            }
+            assert!(
+                core::str::from_utf8(&text[start..]).is_ok(),
+                "the text after the last break is not a character boundary"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_fitting_run_longer_than_the_label_buffer_is_cut_on_a_character_boundary() {
+    let _turn = advance_memo();
+    // WHY an ASCII letter before the accented characters: a hundred and one
+    // bytes is past the 96-byte window a label is copied into, and the cut that
+    // follows lands inside the last accented character unless the copy is told
+    // where a character ends.
+    let mut bytes = [0u8; 101];
+    bytes[0] = b'a';
+    let mut i = 1usize;
+    while i < bytes.len() {
+        bytes[i] = 0xC3;
+        bytes[i + 1] = 0xA9;
+        i += 2;
+    }
+    for level in 0..=crate::scale::MAX_LEVEL {
+        for scale in 1..=6usize {
+            let (out, n) = crate::scale::ellipsize_at(&bytes, scale, 4096, level);
+            assert!(
+                core::str::from_utf8(&out[..n]).is_ok(),
+                "the label was cut inside a character at level {level} scale {scale}"
+            );
+            assert!(n <= out.len(), "the label is longer than the window it is copied into");
+        }
+    }
+}
+
+#[test]
 fn a_package_id_humanises_into_a_readable_title() {
     let _turn = advance_memo();
     let mut buf = [0u8; 64];

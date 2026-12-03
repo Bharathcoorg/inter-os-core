@@ -243,15 +243,46 @@ pub fn wrap(text: &[u8], scale: usize, max_width: usize, max_lines: usize) -> ([
     let mut start = 0usize;
     while start < text.len() && n < budget {
         // Widest run from `start` that fits, in bytes.
+        //
+        // WHY the walk is a character and not a byte: a break that lands inside a
+        // multi-byte character hands the painter half a character, and the face
+        // refuses a run it cannot decode, so the line is painted by the bitmap
+        // face as the two halves of the character. The break has to land on a
+        // character boundary.
+        //
+        // WHY the width of a character is still the sum of its bytes' advances:
+        // that is the pen sum [`measure`] counts, and a line measured by any
+        // other rule than the one the layout asks for is a line the layout
+        // mis-fitted.
         let mut end = start;
         let mut w = 0usize;
-        while end < text.len() {
-            let a = advance(text[end], scale);
-            if end > start && w + a > max_width {
-                break;
+        match core::str::from_utf8(text) {
+            Ok(s) => {
+                for (i, ch) in s.char_indices() {
+                    if i < start {
+                        continue;
+                    }
+                    let mut a = 0usize;
+                    for &b in &text[i..i + ch.len_utf8()] {
+                        a += advance(b, scale);
+                    }
+                    if i > start && w + a > max_width {
+                        break;
+                    }
+                    w += a;
+                    end = i + ch.len_utf8();
+                }
             }
-            w += a;
-            end += 1;
+            Err(_) => {
+                while end < text.len() {
+                    let a = advance(text[end], scale);
+                    if end > start && w + a > max_width {
+                        break;
+                    }
+                    w += a;
+                    end += 1;
+                }
+            }
         }
         // Prefer the last space inside the run so the word stays whole.
         let mut cut = end;
@@ -295,7 +326,7 @@ pub fn ellipsize(text: &[u8], scale: usize, max_width: usize) -> ([u8; 96], usiz
         return (out, 0);
     }
     if measure(text, scale) <= max_width {
-        let n = text.len().min(96);
+        let n = char_boundary_at_or_below(text, text.len().min(96));
         out[..n].copy_from_slice(&text[..n]);
         return (out, n);
     }
@@ -306,20 +337,80 @@ pub fn ellipsize(text: &[u8], scale: usize, max_width: usize) -> ([u8; 96], usiz
     let budget = max_width - dots;
     let mut keep = 0usize;
     let mut w = 0usize;
-    for (i, &c) in text.iter().enumerate() {
-        if keep >= out.len() - 3 {
-            break;
+    // WHY the walk is a character and not a byte: a cut that lands inside a
+    // multi-byte character leaves a run the outline face refuses, and the
+    // label is then painted by the byte face as the two halves of the
+    // character. The cut has to land on a character the face can ink.
+    //
+    // WHY the width of a character is still the sum of its bytes' advances:
+    // the prefix this returns is measured by [`measure`], and a prefix measured
+    // by any other rule than the one the layout asks for is a prefix the
+    // layout mis-fitted.
+    match core::str::from_utf8(text) {
+        Ok(s) => {
+            for (i, ch) in s.char_indices() {
+                // WHY the room is checked against the character's own length and
+                // not against the bytes kept so far: a character is more than one
+                // byte, and a cut that left room for fewer than three bytes
+                // would write the ellipsis past the end of the label window.
+                if keep + ch.len_utf8() > out.len() - 3 {
+                    break;
+                }
+                let mut a = 0usize;
+                for &b in &text[i..i + ch.len_utf8()] {
+                    a += advance(b, scale);
+                }
+                if w + a > budget {
+                    break;
+                }
+                w += a;
+                keep = i + ch.len_utf8();
+            }
         }
-        let a = advance(c, scale);
-        if w + a > budget {
-            break;
+        Err(_) => {
+            for (i, &c) in text.iter().enumerate() {
+                if keep >= out.len() - 3 {
+                    break;
+                }
+                let a = advance(c, scale);
+                if w + a > budget {
+                    break;
+                }
+                w += a;
+                keep = i + 1;
+            }
         }
-        w += a;
-        keep = i + 1;
     }
     out[..keep].copy_from_slice(&text[..keep]);
     out[keep..keep + 3].copy_from_slice(b"...");
     (out, keep + 3)
+}
+
+/// The largest prefix of `text` that is at most `limit` bytes long and ends on a
+/// character boundary.
+///
+/// WHY a character boundary and not the byte `limit`: a prefix that stops inside
+/// a multi-byte character is a run the outline face refuses, and the label is
+/// then painted by the byte face as the two halves of the character.
+///
+/// WHY a run that is not text keeps its byte count: the byte face is what paints
+/// a run it cannot decode, so a boundary there would be a cut the painter never
+/// asked for.
+pub(crate) fn char_boundary_at_or_below(text: &[u8], limit: usize) -> usize {
+    match core::str::from_utf8(text) {
+        Ok(s) => {
+            let mut last = 0usize;
+            for (i, ch) in s.char_indices() {
+                let end = i + ch.len_utf8();
+                if end > limit {
+                    break;
+                }
+                last = end;
+            }
+            last
+        }
+        Err(_) => limit,
+    }
 }
 
 /// Whether a byte has ink in this face.
