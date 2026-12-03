@@ -1996,6 +1996,35 @@ impl<S: PositionRead> WeightReader<S> {
     pub fn measured(&self) -> (u64, usize, usize) {
         (self.bytes_read, self.peak_slot_bytes, self.tensors_read)
     }
+
+    /// What the run has read from the file so far, as a measurement.
+    ///
+    /// WHY this exists beside `measured`: a run that is still going has a
+    /// measurement too, and a device that only reports one when the run ends
+    /// cannot say anything about a run that is still in flight. The counters
+    /// are the reader's own, so the numbers are the bytes this device read.
+    pub fn measurement(&self) -> RunMeasurement {
+        RunMeasurement {
+            bytes_read: self.bytes_read,
+            tensors_read: self.tensors_read,
+            peak_slot_bytes: self.peak_slot_bytes,
+        }
+    }
+}
+
+/// What a run has read from the model's file so far.
+///
+/// WHY a named value and not a tuple: the three counters are read together and
+/// mean nothing apart from each other, and a tuple in a callback signature is a
+/// question mark waiting to be answered in the wrong order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunMeasurement {
+    /// Bytes read from the file so far.
+    pub bytes_read: u64,
+    /// Tensors read from the file so far.
+    pub tensors_read: usize,
+    /// The widest block slot the run has held.
+    pub peak_slot_bytes: usize,
 }
 
 /// What a streamed embedding run cost, so the answer is a measurement.
@@ -2352,7 +2381,7 @@ pub fn run_generative_model<S: PositionRead>(
     max_new_tokens: usize,
     temperature: f32,
     is_cancelled: &impl Fn() -> bool,
-    mut on_token: impl FnMut(u32) -> bool,
+    mut on_token: impl FnMut(u32, RunMeasurement) -> bool,
 ) -> Result<usize, LoadError> {
     let head_source = reader
         .output_head_source(config)
@@ -2478,7 +2507,10 @@ pub fn run_generative_model<S: PositionRead>(
         if is_cancelled() {
             return Err(InferenceError::Cancelled.into());
         }
-        let keep_going = on_token(next_token);
+        // WHY the measurement travels with the token: the reader's counters are
+        // the only witness to what this run has cost, and a run that is still
+        // going is exactly the run nobody can measure at the end.
+        let keep_going = on_token(next_token, reader.measurement());
         generated_count += 1;
         #[cfg(not(test))]
         if generated_count == 1 {
@@ -3588,7 +3620,7 @@ pub mod tests {
             8,
             0.0,
             &|| true,
-            |_| true,
+            |_, _| true,
         );
         assert!(cancelled_run.is_err());
 
@@ -3602,7 +3634,7 @@ pub mod tests {
             8,
             0.0,
             &|| false,
-            |token| {
+            |token, _measurement| {
                 tokens_out.push(token);
                 true
             },
@@ -3708,7 +3740,7 @@ pub mod tests {
             8,
             0.0,
             &|| false,
-            |token| {
+            |token, _measurement| {
                 if first_token_at.is_none() {
                     first_token_at = Some(started.elapsed());
                 }

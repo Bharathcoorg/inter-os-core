@@ -1490,7 +1490,7 @@ impl InferenceBackend for NativeGgufBackend {
             max_new_tokens,
             temperature,
             &is_cancelled,
-            |token_id| {
+            |token_id, _measurement| {
                 if let Ok(tok) = crate::get_or_build_resident_tokenizer(source_path) {
                     let n = tok.decode_token(token_id, &mut decode_buf);
                     if n > 0 {

@@ -6007,7 +6007,7 @@ fn run_installed_generation(
         max_new_tokens,
         temperature,
         &is_cancelled,
-        |token_id| {
+        |token_id, measurement| {
             if let Ok(tokenizer) = get_or_build_resident_tokenizer(path) {
                 let n = tokenizer.decode_token(token_id, &mut decode_buf);
                 if n > 0 {
@@ -6026,6 +6026,27 @@ fn run_installed_generation(
                         "[aid] transformer: token {} is generated: {}",
                         tokens_decoded,
                         alloc::string::String::from_utf8_lossy(&decode_buf[..n])
+                    ));
+                    // WHY the measurement is announced with every token and not
+                    // only at the end of the run: a run on this device takes
+                    // minutes per token, and a run that cannot be stopped
+                    // (because the person cannot reach the screen while the
+                    // device is busy) would otherwise never report what it
+                    // cost. The numbers are this reader's own counters -- the
+                    // bytes this device read from its own storage -- and the
+                    // line says how far the run had got when they were taken.
+                    let measured_at_ms = std::get_ticks().unwrap_or(run_started_ms);
+                    let _ = std::log(&alloc::format!(
+                        "[aid] device measurement: token {} of the run so far; first token after {} ms; the run has taken {} ms; {} bytes read across {} tensor(s); the widest block slot held {} bytes; the session reserved {} bytes of key/value cache.",
+                        tokens_decoded,
+                        first_token_ms
+                            .map(|at| at.saturating_sub(run_started_ms))
+                            .unwrap_or(0),
+                        measured_at_ms.saturating_sub(run_started_ms),
+                        measurement.bytes_read,
+                        measurement.tensors_read,
+                        measurement.peak_slot_bytes,
+                        config.kv_cache_bytes(),
                     ));
                 }
             }
