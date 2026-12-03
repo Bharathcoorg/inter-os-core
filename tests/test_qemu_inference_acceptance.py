@@ -583,9 +583,16 @@ def run_inference_acceptance_test():
                     f"{GENERATION_TIMEOUT:.0f}s"
                 )
             reader.send(b"TAP 645 1388\n")  # Enter cancels an active generation
+            # WHY the wait is a generation budget and not a fixed 120 seconds:
+            # the device checks the cancellation between steps, and one step of
+            # a real model is a whole pass over its own weights -- twenty
+            # minutes on an emulated machine. A window shorter than a step
+            # would report a working device as one that did not measure, and
+            # the numbers it was asked for would be lost to a timeout that was
+            # never about the device's ability to answer.
             measurement_seen = reader.wait_for(
                 "[aid] device measurement:",
-                timeout=120.0,
+                timeout=max(120.0, GENERATION_TIMEOUT),
                 print_keywords=["aid", "measurement"],
             )
             assert measurement_seen, "the device did not report its own measurement"
