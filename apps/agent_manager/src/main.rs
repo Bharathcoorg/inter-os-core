@@ -6109,6 +6109,15 @@ pub extern "C" fn _start() -> ! {
                     continue;
                 }
                 std::log("[AGENT_MGR] Navigation gesture recognized. Returning to the launcher.").ok();
+                // WHY the app stops its own work before it leaves: the generation
+                // is this app's request, and a request whose owner has gone away
+                // is work nobody is waiting for. On this device one token of the
+                // published model costs minutes of the whole machine, so a
+                // generation left running behind a closed screen is hours of
+                // the device's time for an answer that will be read by no one.
+                if app.chat.is_streaming {
+                    app.cancel_streaming();
+                }
                 let _ = std::surface_destroy(surface);
                 std::exit_with_code(0);
             }
@@ -6116,6 +6125,17 @@ pub extern "C" fn _start() -> ! {
                 match handle_tap(&mut app, input.x, input.y) {
                     Tap::Leave(message) => {
                         std::log(message).ok();
+                        // WHY the app stops its own work before it leaves: the
+                        // generation is this app's request, and a request whose
+                        // owner has gone away is work nobody is waiting for. On
+                        // this device one token of the published model costs
+                        // minutes of the whole machine, so a generation left
+                        // running behind a closed screen is hours of the
+                        // device's time for an answer that will be read by no
+                        // one.
+                        if app.chat.is_streaming {
+                            app.cancel_streaming();
+                        }
                         let _ = std::surface_destroy(surface);
                         std::exit_with_code(0);
                     }
