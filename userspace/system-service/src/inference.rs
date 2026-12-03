@@ -2247,15 +2247,22 @@ impl ModelConfig {
     /// would need without claiming the engine can read it. Overflow refuses;
     /// nothing here wraps.
     fn priced_row_bytes(dtype: u32, cols: usize) -> Result<usize, InferenceError> {
-        let blocks = |group: usize| -> usize { cols.div_ceil(group) };
+        let blocks = |group: usize| cols.div_ceil(group);
+        // WHY the file-type spellings sit beside the GGML ids: this number is the
+        // file's own `general.file_type`, and the device reads that declaration
+        // off the file while the host's own metadata window stops before it. The
+        // published EmbeddingGemma file declares 7, which is Q8_0 under the
+        // file-type numbering and 8 under the GGML one, so a pricing table that
+        // knew only 8 refused a model whose bytes it can read. The ids
+        // `weight_bytes` already prices are priced here the same way.
         let bytes = match dtype {
             0 => cols.checked_mul(4),
             1 => cols.checked_mul(2),
             2 => blocks(32).checked_mul(18),
-            8 => blocks(32).checked_mul(34),
-            12 => blocks(256).checked_mul(144),
-            13 => blocks(256).checked_mul(176),
-            14 => blocks(256).checked_mul(210),
+            7 | 8 => blocks(32).checked_mul(34),
+            12 | 15 => blocks(256).checked_mul(144),
+            13 | 16 | 17 => blocks(256).checked_mul(176),
+            14 | 18 => blocks(256).checked_mul(210),
             32 | 35 => blocks(256).checked_mul(66),
             _ => return Err(InferenceError::UnsupportedQuantization(dtype)),
         };
@@ -6488,6 +6495,70 @@ pub mod tests {
                 SCRATCH_BYTE_BUDGET
             )),
             "the floor budget refuses the same shape by its total"
+        );
+    }
+
+    /// The published file, priced the way the device prices it.
+    ///
+    /// WHY this is a separate case from the one above it: the file states
+    /// `general.file_type` after its vocabulary, so the walk that reads the
+    /// configuration stops before that key and the walk that reaches the tensor
+    /// table passes it. The device merges the two readings before it builds the
+    /// engine, and the host's own cases read only the configuration -- so a
+    /// pricing table that knew the GGML numbering alone priced this file as F32
+    /// here and refused it by number there, on a device whose own refusal was the
+    /// honest one: it had read the file's declaration.
+    ///
+    /// HOST-BACKED, and said so in its own output: the development host running
+    /// the readers over the host's file handle.
+    #[test]
+    fn the_published_file_is_priced_the_way_the_device_prices_it() {
+        extern crate std as file_bytes;
+
+        let named = file_bytes::env::var("INTEROS_REAL_GGUF_PATH").ok();
+        let Some(path) = named.or_else(crate::real_model_paths::embedding_artifact) else {
+            panic!(
+                "NOT VERIFIED against the installed file: INTEROS_REAL_GGUF_PATH is unset and no \
+                 published artifact is present under models/ or target/verify/models. \
+                 Pricing the file the way the device prices it requires the model file."
+            );
+        };
+
+        let (table, prefix, _) = crate::weights::tests::walk_the_installed_table(&path)
+            .unwrap_or_else(|why| panic!("the descriptor table of {path} never walked: {why}"));
+        let mut info_stream = crate::gguf::GgufStream::from_slice(&prefix);
+        let mut info = crate::gguf::read_model_info_stream(&mut info_stream)
+            .expect("the file configures");
+        // The step the device takes: the crossing that reaches the tensor table
+        // carries the keys the configuration walk stopped short of.
+        info.merge_identity(&table.identity);
+
+        let file_type = info
+            .file_type
+            .expect("the crossing to the tensor table read the file's own declaration");
+        assert_eq!(
+            file_type, 7,
+            "the published file declares general.file_type 7, which is Q8_0 under the \
+             file-type numbering"
+        );
+
+        // The budgets are stated here because they are the device's to state: the
+        // guest measures its own address space and free RAM, and a host that
+        // measured neither would refuse a shape the device admits for a number
+        // that says nothing about the machine.
+        let config = ModelConfig::from_gguf_against(
+            &info,
+            2048,
+            3 * 1024 * 1024 * 1024,
+            768 * 1024 * 1024,
+        )
+        .unwrap_or_else(|error| {
+            panic!("the device's own reading of {path} was refused by the pricing: {error:?}")
+        });
+        assert_eq!(config.declared_file_type, Some(7));
+        assert!(
+            config.resident_weight_bytes().is_ok(),
+            "the file's own quantisation has to price the weights the run holds"
         );
     }
 
