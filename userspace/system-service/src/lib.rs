@@ -39,6 +39,63 @@ pub mod rag;
 pub mod tokenizer;
 pub mod weights;
 
+/// Where the host keeps the published model artifacts, and how a test finds one.
+///
+/// WHY this is one place: eight cases in four modules each named the same file
+/// through their own candidate list, and every list pointed only at the staging
+/// directory the depot no longer keeps the bytes in. The files are real and the
+/// cases are honest, so the fix is to let the cases find the bytes -- not to
+/// relax what they assert, and not to turn a case that opens nothing into a
+/// green one.
+///
+/// WHY the environment variable still comes first: an operator who names a file
+/// means that file, and a case that quietly picked a different artifact would
+/// stop being the check it was written as.
+#[cfg(test)]
+pub(crate) mod real_model_paths {
+    extern crate std as host_std;
+
+    /// The published embedding artifact the service's engine cases run against.
+    pub(crate) fn embedding_artifact() -> Option<host_std::string::String> {
+        resolve(&["embeddinggemma-300M-Q8_0.gguf"])
+    }
+
+    /// Any published artifact the GGUF reader's geometry cases accept.
+    pub(crate) fn any_artifact() -> Option<host_std::string::String> {
+        resolve(&[
+            "embeddinggemma-2-UD-Q4_K_XL.gguf",
+            "embeddinggemma-300M-Q8_0.gguf",
+            "gemma-4-e2b-it-qat-UD-Q2_K_XL.gguf",
+        ])
+    }
+
+    /// The directories the depot keeps published artifacts in, relative to the
+    /// package root a test binary runs in and to the repository root.
+    const DIRECTORIES: [&str; 4] = [
+        "../../models",
+        "../../target/verify/models",
+        "models",
+        "target/verify/models",
+    ];
+
+    fn resolve(names: &[&str]) -> Option<host_std::string::String> {
+        if let Ok(named) = host_std::env::var("INTEROS_REAL_GGUF_PATH") {
+            if host_std::path::Path::new(&named).exists() {
+                return Some(named);
+            }
+        }
+        for name in names {
+            for directory in DIRECTORIES {
+                let candidate = alloc::format!("{directory}/{name}");
+                if host_std::path::Path::new(&candidate).exists() {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
+}
+
 pub use backend::InferenceBackend;
 pub use embedding::{
     compute_embedding_768, compute_text_embedding_dim_f32, compute_text_embedding_f32,
@@ -8663,17 +8720,12 @@ mod tests {
         extern crate std as real_file;
         use real_file::io::Read;
 
-        let Some(path) = real_file::env::var("INTEROS_REAL_GGUF_PATH").ok().or_else(|| {
-            let candidate = "../../target/verify/models/embeddinggemma-300M-Q8_0.gguf";
-            if real_file::path::Path::new(candidate).exists() {
-                Some(alloc::string::String::from(candidate))
-            } else {
-                None
-            }
-        }) else {
+        let named = real_file::env::var("INTEROS_REAL_GGUF_PATH").ok();
+        let Some(path) = named.or_else(crate::real_model_paths::embedding_artifact) else {
             panic!(
-                "NOT VERIFIED against a real model file: INTEROS_REAL_GGUF_PATH is unset and default \
-                 file is absent. Verifying identity clause against installed model requires the model file."
+                "NOT VERIFIED against a real model file: INTEROS_REAL_GGUF_PATH is unset and no \
+                 published artifact is present under models/ or target/verify/models. \
+                 Verifying identity clause against installed model requires the model file."
             );
         };
         // The same window the engine's own real-file test reads: enough for every key

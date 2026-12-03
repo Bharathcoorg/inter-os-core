@@ -6303,17 +6303,12 @@ pub mod tests {
         extern crate std as file_bytes;
         use file_bytes::io::Read;
 
-        let Some(path) = file_bytes::env::var("INTEROS_REAL_GGUF_PATH").ok().or_else(|| {
-            let candidate = "../../target/verify/models/embeddinggemma-300M-Q8_0.gguf";
-            if file_bytes::path::Path::new(candidate).exists() {
-                Some(alloc::string::String::from(candidate))
-            } else {
-                None
-            }
-        }) else {
+        let named = file_bytes::env::var("INTEROS_REAL_GGUF_PATH").ok();
+        let Some(path) = named.or_else(crate::real_model_paths::embedding_artifact) else {
             panic!(
-                "NOT VERIFIED against a real model file: INTEROS_REAL_GGUF_PATH is unset and default \
-                 file is absent. Verifying model config pricing against model file requires the model file."
+                "NOT VERIFIED against a real model file: INTEROS_REAL_GGUF_PATH is unset and no \
+                 published artifact is present under models/ or target/verify/models. \
+                 Verifying model config pricing against model file requires the model file."
             );
         };
 
@@ -7873,22 +7868,11 @@ pub mod tests {
     fn test_real_published_embedding_gguf_runs_and_is_deterministic() {
         extern crate std as rust_std;
 
-        // Resolve the installed file: explicit variable first, then the staged
-        // copy, then the preserved copy. The path is the only thing that decides
+        // Resolve the installed file: explicit variable first, then the artifacts
+        // the depot keeps on this host. The path is the only thing that decides
         // what is loaded; the numbers all come from the file's own bytes.
-        let path = rust_std::env::var("INTEROS_REAL_GGUF_PATH").ok().or_else(|| {
-            for candidate in [
-                "../../target/verify/models/embeddinggemma-300M-Q8_0.gguf",
-                "target/verify/models/embeddinggemma-300M-Q8_0.gguf",
-                "../../models/embeddinggemma-300M-Q8_0.gguf",
-                "models/embeddinggemma-300M-Q8_0.gguf",
-            ] {
-                if rust_std::path::Path::new(candidate).exists() {
-                    return Some(alloc::string::String::from(candidate));
-                }
-            }
-            None
-        });
+        let named = rust_std::env::var("INTEROS_REAL_GGUF_PATH").ok();
+        let path = named.or_else(crate::real_model_paths::embedding_artifact);
         let Some(path) = path else {
             rust_std::println!(
                 "NOT VERIFIED: no published embedding model file found (set \

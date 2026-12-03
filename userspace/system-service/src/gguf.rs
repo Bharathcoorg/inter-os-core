@@ -5030,16 +5030,8 @@ pub(crate) mod tests {
     fn test_real_artifact_geometry_is_read_from_the_files_own_bytes() {
         use host_std::io::Read;
 
-        let path = match host_std::env::var("INTEROS_REAL_GGUF_PATH")
-            .ok()
-            .or_else(|| {
-                let candidate = "../../target/verify/models/embeddinggemma-2-UD-Q4_K_XL.gguf";
-                if host_std::path::Path::new(candidate).exists() {
-                    Some(host_std::string::String::from(candidate))
-                } else {
-                    None
-                }
-            }) {
+        let named = host_std::env::var("INTEROS_REAL_GGUF_PATH").ok();
+        let path = match named.or_else(crate::real_model_paths::any_artifact) {
             Some(p) => p,
             None => {
                 host_std::println!(
@@ -5258,16 +5250,8 @@ pub(crate) mod tests {
     fn test_the_real_artifact_names_its_own_type_after_its_vocabulary() {
         use host_std::io::Read;
 
-        let path = match host_std::env::var("INTEROS_REAL_GGUF_PATH")
-            .ok()
-            .or_else(|| {
-                let candidate = "../../target/verify/models/embeddinggemma-2-UD-Q4_K_XL.gguf";
-                if host_std::path::Path::new(candidate).exists() {
-                    Some(host_std::string::String::from(candidate))
-                } else {
-                    None
-                }
-            }) {
+        let named = host_std::env::var("INTEROS_REAL_GGUF_PATH").ok();
+        let path = match named.or_else(crate::real_model_paths::any_artifact) {
             Some(p) => p,
             None => {
                 host_std::println!(

@@ -2615,14 +2615,8 @@ mod tests {
     #[test]
     fn test_the_installed_table_holds_within_the_growth_factor_it_is_derived_from() {
         use host::io::Read;
-        let (buffer, path) = match host::env::var("INTEROS_REAL_GGUF_PATH").ok().or_else(|| {
-            let candidate = "../../target/verify/models/embeddinggemma-300M-Q8_0.gguf";
-            if host::path::Path::new(candidate).exists() {
-                Some(alloc::string::String::from(candidate))
-            } else {
-                None
-            }
-        }) {
+        let named = host::env::var("INTEROS_REAL_GGUF_PATH").ok();
+        let (buffer, path) = match named.or_else(crate::real_model_paths::embedding_artifact) {
             Some(path) => {
                 const WINDOW: usize = REAL_WINDOW;
                 let mut buffer: host::vec::Vec<u8> = host::vec![0u8; WINDOW];
@@ -2764,17 +2758,12 @@ mod tests {
 
     #[test]
     fn test_the_budget_doc_quotes_the_held_bytes_the_installed_file_yields() {
-        let Some(path) = host::env::var("INTEROS_REAL_GGUF_PATH").ok().or_else(|| {
-            let candidate = "../../target/verify/models/embeddinggemma-300M-Q8_0.gguf";
-            if host::path::Path::new(candidate).exists() {
-                Some(alloc::string::String::from(candidate))
-            } else {
-                None
-            }
-        }) else {
+        let named = host::env::var("INTEROS_REAL_GGUF_PATH").ok();
+        let Some(path) = named.or_else(crate::real_model_paths::embedding_artifact) else {
             panic!(
-                "NOT VERIFIED against a real model file: INTEROS_REAL_GGUF_PATH is unset and default \
-                 file is absent. Verifying budget doc quotes against installed model bytes requires the model file."
+                "NOT VERIFIED against a real model file: INTEROS_REAL_GGUF_PATH is unset and no \
+                 published artifact is present under models/ or target/verify/models. \
+                 Verifying budget doc quotes against installed model bytes requires the model file."
             );
         };
         use alloc::format;
@@ -2982,17 +2971,12 @@ mod tests {
     /// The parity gap is stated in the module header.
     #[test]
     fn test_the_real_file_encodes_its_own_vocabulary() {
-        let Some(path) = host::env::var("INTEROS_REAL_GGUF_PATH").ok().or_else(|| {
-            let candidate = "../../target/verify/models/embeddinggemma-300M-Q8_0.gguf";
-            if host::path::Path::new(candidate).exists() {
-                Some(alloc::string::String::from(candidate))
-            } else {
-                None
-            }
-        }) else {
+        let named = host::env::var("INTEROS_REAL_GGUF_PATH").ok();
+        let Some(path) = named.or_else(crate::real_model_paths::embedding_artifact) else {
             panic!(
-                "NOT VERIFIED against a real model file: INTEROS_REAL_GGUF_PATH is unset and default \
-                 file is absent. Encoding against the installed 262,144-token vocabulary requires the model file."
+                "NOT VERIFIED against a real model file: INTEROS_REAL_GGUF_PATH is unset and no \
+                 published artifact is present under models/ or target/verify/models. \
+                 Encoding against the installed 262,144-token vocabulary requires the model file."
             );
         };
         use host::io::Read;

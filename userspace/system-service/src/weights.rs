@@ -2843,17 +2843,12 @@ pub mod tests {
     /// rows, same `data_start`, same file position for the last tensor in the file.
     #[test]
     fn the_descriptor_table_walks_through_the_metadata_window_the_device_uses() {
-        let Some(path) = rust_std::env::var("INTEROS_REAL_GGUF_PATH").ok().or_else(|| {
-            let candidate = "../../target/verify/models/embeddinggemma-300M-Q8_0.gguf";
-            if rust_std::path::Path::new(candidate).exists() {
-                Some(alloc::string::String::from(candidate))
-            } else {
-                None
-            }
-        }) else {
+        let named = rust_std::env::var("INTEROS_REAL_GGUF_PATH").ok();
+        let Some(path) = named.or_else(crate::real_model_paths::embedding_artifact) else {
             panic!(
-                "NOT VERIFIED through the window: INTEROS_REAL_GGUF_PATH is unset and default \
-                 file is absent. Walking descriptor table through metadata window requires the model file."
+                "NOT VERIFIED through the window: INTEROS_REAL_GGUF_PATH is unset and no \
+                 published artifact is present under models/ or target/verify/models. \
+                 Walking descriptor table through metadata window requires the model file."
             );
         };
         let (slice_table, prefix, prefix_bytes) = walk_the_installed_table(&path)
@@ -3107,17 +3102,12 @@ pub mod tests {
     /// so out loud instead of passing on a hand-written description of the file.
     #[test]
     fn test_the_installed_file_is_read_block_by_block_and_run() {
-        let Some(path) = rust_std::env::var("INTEROS_REAL_GGUF_PATH").ok().or_else(|| {
-            let candidate = "../../target/verify/models/embeddinggemma-300M-Q8_0.gguf";
-            if rust_std::path::Path::new(candidate).exists() {
-                Some(alloc::string::String::from(candidate))
-            } else {
-                None
-            }
-        }) else {
+        let named = rust_std::env::var("INTEROS_REAL_GGUF_PATH").ok();
+        let Some(path) = named.or_else(crate::real_model_paths::embedding_artifact) else {
             panic!(
-                "NOT VERIFIED against the installed file: INTEROS_REAL_GGUF_PATH is unset and default \
-                 file is absent. Running block-by-block inference requires the installed model weights."
+                "NOT VERIFIED against the installed file: INTEROS_REAL_GGUF_PATH is unset and no \
+                 published artifact is present under models/ or target/verify/models. \
+                 Running block-by-block inference requires the installed model weights."
             );
         };
 
@@ -4234,17 +4224,12 @@ pub mod tests {
     /// device, where the same loop runs over the syscall.
     #[test]
     fn the_installed_file_loads_through_the_platform_read_bound() {
-        let Some(path) = rust_std::env::var("INTEROS_REAL_GGUF_PATH").ok().or_else(|| {
-            let candidate = "../../target/verify/models/embeddinggemma-300M-Q8_0.gguf";
-            if rust_std::path::Path::new(candidate).exists() {
-                Some(alloc::string::String::from(candidate))
-            } else {
-                None
-            }
-        }) else {
+        let named = rust_std::env::var("INTEROS_REAL_GGUF_PATH").ok();
+        let Some(path) = named.or_else(crate::real_model_paths::embedding_artifact) else {
             panic!(
-                "NOT VERIFIED against the installed file: INTEROS_REAL_GGUF_PATH is unset and default \
-                 file is absent. Testing block loads through platform read bounds requires the model file."
+                "NOT VERIFIED against the installed file: INTEROS_REAL_GGUF_PATH is unset and no \
+                 published artifact is present under models/ or target/verify/models. \
+                 Testing block loads through platform read bounds requires the model file."
             );
         };
 
