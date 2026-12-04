@@ -28,8 +28,12 @@ Drives the device's own embedding path end to end and measures it on the guest:
    count has to have grown while the service computed.
 
 WHAT THE EVIDENCE IS: the service's line is the device's own report of a run
-that read the published file's bytes on the guest. It is an emulated device
-under TCG, not hardware, and the timings below are the guest's.
+that read the published file's bytes on the guest. It is an emulated device,
+not hardware, and the timings below are the guest's. The journey asks for the
+host's hardware accelerator (WHPX) and falls back to TCG where the host has
+none, because under TCG every floating-point operation in the guest is
+emulated in software and a latency measured there is the emulator's arithmetic
+rather than the platform's. The report names the accelerator it ran under.
 
 WHY THE MODEL IS AN ENVIRONMENT VARIABLE: the platform's embedding probe reads
 a fixed set of paths, and one of them names EmbeddingGemma 2. A file placed
@@ -92,7 +96,7 @@ MODEL_DISK = os.environ.get(
 # bytes -- which is the device's honest answer, not a suite failure.
 GUEST_MEMORY = os.environ.get("INTEROS_ACCEPTANCE_MEMORY", "4096M")
 # How long the guest may take to answer. The published file walks twenty-four
-# blocks of real weights under TCG, which is minutes, not seconds.
+# blocks of real weights, which under emulation is minutes, not seconds.
 EMBED_TIMEOUT = float(os.environ.get("INTEROS_ACCEPTANCE_TIMEOUT", "1800"))
 # The text the composer holds. Two letters is two positions: enough to prove the
 # path runs the file's own weights and keeps the guest's time bounded.
@@ -252,8 +256,46 @@ def run_embedding_acceptance_test():
         del os.environ["INTEROS_AUDIODEV"]
     args.extend(audio_args)
 
+    # The accelerator, and why the journey asks for one.
+    #
+    # WHY: under TCG every f32 operation in the guest is emulated in software,
+    # so a measured latency is the emulator's arithmetic cost and not the
+    # platform's. The same arithmetic on the host sustains 1.2 G quantised
+    # weights per second; the emulated device measured 420x slower per weight,
+    # which says nothing about the engine. WHPX runs the guest's own x86
+    # instructions on the host's CPU, so the numbers this journey prints are
+    # the platform's arithmetic and not QEMU's softfloat.
+    #
+    # WHY the fallback stays: a host without the Windows Hypervisor Platform
+    # cannot run WHPX, and a journey that refused to run there would be a
+    # journey that measures nothing. The accelerator that was actually used is
+    # printed, and the report says which one it was.
+    #
+    # WHY WHPX is opt-in (INTEROS_ACCEPTANCE_ACCEL=whpx): the guest's storage
+    # path is the emulated ATA, and under WHPX that path is slower than under
+    # TCG on this host -- a run under WHPX read the model's weights far more
+    # slowly than the TCG run, so making it the default would trade the
+    # journey's reliability for a number that is not the platform's either.
+    accel = os.environ.get("INTEROS_ACCEPTANCE_ACCEL", "none")
+    accelerator = "tcg"
+    if accel != "none":
+        args.extend(["-accel", f"{accel},kernel-irqchip=off"])
+
     print(f"[ACCEPTANCE TEST] Spawning QEMU with memory {GUEST_MEMORY}...")
     proc = subprocess.Popen(args)
+    if accel != "none":
+        time.sleep(1.5)
+        if proc.poll() is not None:
+            print(
+                f"[ACCEPTANCE TEST] {accel} is unavailable here "
+                f"(QEMU exited {proc.returncode}); falling back to TCG."
+            )
+            args = args[:-2]
+            accelerator = "tcg"
+            proc = subprocess.Popen(args)
+        else:
+            accelerator = accel
+    print(f"[ACCEPTANCE TEST] Accelerator in use: {accelerator}.")
 
     serial_sock = None
     monitor_sock = None
@@ -448,7 +490,8 @@ def run_embedding_acceptance_test():
         print(
             f"[ACCEPTANCE TEST]   vector: {width} wide, {match.group(5)} applied, L2-normalised"
         )
-        print("[ACCEPTANCE TEST]   device: emulated x86_64 under QEMU/TCG, not hardware")
+        print("[ACCEPTANCE TEST]   device: emulated x86_64 under QEMU, not hardware")
+        print(f"[ACCEPTANCE TEST]   accelerator: {accelerator}")
         return 0
     finally:
         for sock in (serial_sock, monitor_sock):

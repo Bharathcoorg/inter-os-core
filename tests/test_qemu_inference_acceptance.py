@@ -338,8 +338,39 @@ def run_inference_acceptance_test():
     else:
         print("[ACCEPTANCE TEST] WARNING: audio card omitted (no backend available); PCI topology differs from production.")
 
+    # The accelerator, and why the journey asks for one.
+    #
+    # WHY: under TCG every f32 operation in the guest is emulated in software.
+    # A generative token is a pass over the whole file's weights, so the
+    # measured time is dominated by QEMU's softfloat rather than by the
+    # engine. WHPX runs the guest's own x86 instructions on the host's CPU, so
+    # the number this journey prints is the platform's arithmetic and not the
+    # emulator's.
+    #
+    # WHY the fallback stays: a host without the Windows Hypervisor Platform
+    # cannot run WHPX, and a journey that refused to run there would be a
+    # journey that measures nothing. The accelerator that was actually used is
+    # printed, and the report says which one it was.
+    accel = os.environ.get("INTEROS_ACCEPTANCE_ACCEL", "none")
+    accelerator = "tcg"
+    if accel != "none":
+        args.extend(["-accel", f"{accel},kernel-irqchip=off"])
+
     print(f"[ACCEPTANCE TEST] Spawning QEMU with boot image and provisioned model disk...")
     proc = subprocess.Popen(args)
+    if accel != "none":
+        time.sleep(1.5)
+        if proc.poll() is not None:
+            print(
+                f"[ACCEPTANCE TEST] {accel} is unavailable here "
+                f"(QEMU exited {proc.returncode}); falling back to TCG."
+            )
+            args = args[:-2]
+            accelerator = "tcg"
+            proc = subprocess.Popen(args)
+        else:
+            accelerator = accel
+    print(f"[ACCEPTANCE TEST] Accelerator in use: {accelerator}.")
 
     serial_sock = None
     monitor_sock = None
@@ -882,6 +913,7 @@ def run_inference_acceptance_test():
 
         print("\n========================================================")
         print("[ACCEPTANCE TEST] ALL GUEST INFERENCE CONTRACTS VERIFIED!")
+        print(f"[ACCEPTANCE TEST] Accelerator in use: {accelerator} (emulated device, not hardware).")
         print("========================================================\n")
         return True
 
