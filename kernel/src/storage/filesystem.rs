@@ -550,7 +550,7 @@ pub fn load_provision_manifest_with_device(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::block::{BlockDeviceError, SECTOR_SIZE};
+    use crate::storage::block::{BlockDeviceError, MAX_MULTI_SECTOR_TRANSFER, SECTOR_SIZE};
     use alloc::vec;
     use alloc::vec::Vec;
 
@@ -847,6 +847,22 @@ mod tests {
         }
         fn sector_count(&self) -> u32 { self.total }
         fn model(&self) -> &str { "sparse" }
+
+        /// The multi-sector path the ATA transport offers, so a measurement
+        /// taken here sees the same command shape the device does.
+        fn read_multi_sector(&mut self, lba: u32, buffer: &mut [u8]) -> Result<bool, BlockDeviceError> {
+            let count = buffer.len() / SECTOR_SIZE;
+            for index in 0..count {
+                let sector = lba + index as u32;
+                if sector >= self.total { return Err(BlockDeviceError::LbaOutOfRange); }
+                let start = index * SECTOR_SIZE;
+                match self.sectors.get(&sector) {
+                    Some(data) => buffer[start..start + SECTOR_SIZE].copy_from_slice(data),
+                    None => buffer[start..start + SECTOR_SIZE].fill(0),
+                }
+            }
+            Ok(true)
+        }
     }
 
     /// 6 GiB in sectors, as the emulator builds the data disk.
@@ -994,6 +1010,162 @@ mod tests {
             after.largest_free_run_bytes < report.largest_free_run_bytes,
             "the model's extent came out of the free run: {} -> {}",
             report.largest_free_run_bytes, after.largest_free_run_bytes,
+        );
+    }
+
+    /// A device that counts what the read path asks of it.
+    ///
+    /// WHY this exists: the read path's cost on real silicon is not the bytes
+    /// it moves but the commands it issues, and the two are not the same
+    /// number. A wrapper that counts sectors and commands is the only way to
+    /// tell a path that reads what it needs from one that re-reads the same
+    /// metadata for every window.
+    struct CountingDevice<D> {
+        inner: D,
+        single_sectors: u64,
+        multi_commands: u64,
+        multi_sectors: u64,
+    }
+
+    impl<D> CountingDevice<D> {
+        fn new(inner: D) -> Self {
+            Self { inner, single_sectors: 0, multi_commands: 0, multi_sectors: 0 }
+        }
+
+        /// The sectors the path moved, counted however it moved them.
+        fn sectors_moved(&self) -> u64 { self.single_sectors + self.multi_sectors }
+
+        /// The device commands the path issued.
+        fn commands(&self) -> u64 { self.single_sectors + self.multi_commands }
+
+        fn reset(&mut self) {
+            self.single_sectors = 0;
+            self.multi_commands = 0;
+            self.multi_sectors = 0;
+        }
+    }
+
+    impl<D: BlockDevice> BlockDevice for CountingDevice<D> {
+        fn read_sector(&mut self, lba: u32, buf: &mut [u8; SECTOR_SIZE]) -> Result<(), BlockDeviceError> {
+            self.single_sectors += 1;
+            self.inner.read_sector(lba, buf)
+        }
+        fn write_sector(&mut self, lba: u32, buf: &[u8; SECTOR_SIZE]) -> Result<(), BlockDeviceError> {
+            self.inner.write_sector(lba, buf)
+        }
+        fn sector_count(&self) -> u32 { self.inner.sector_count() }
+        fn model(&self) -> &str { self.inner.model() }
+        fn read_multi_sector(&mut self, lba: u32, buffer: &mut [u8]) -> Result<bool, BlockDeviceError> {
+            let sectors = (buffer.len() / SECTOR_SIZE) as u64;
+            match self.inner.read_multi_sector(lba, buffer)? {
+                true => {
+                    self.multi_commands += 1;
+                    self.multi_sectors += sectors;
+                    Ok(true)
+                }
+                false => Ok(false),
+            }
+        }
+        fn write_multi_sector(&mut self, lba: u32, buffer: &[u8]) -> Result<bool, BlockDeviceError> {
+            self.inner.write_multi_sector(lba, buffer)
+        }
+    }
+
+    /// Reads one 64 KiB window of the model on a device that already holds
+    /// `filler_files` other files, and reports what the device was asked for.
+    ///
+    /// WHY the filler files are a parameter: the bookkeeping a window pays is
+    /// the inode sectors the scan walks before it finds the file, so the cost
+    /// depends on where the file sits in the inode table. A provisioned device
+    /// puts the model first, because provisioning writes the payload before
+    /// anything else; a device that has run for a while has other files in
+    /// front of it. Both are real layouts, so both are measured.
+    fn measure_window(filler_files: u32) -> (u64, u64, u64) {
+        let path = "/data/models/embeddinggemma-300M-Q8_0.gguf";
+        let mut dev = CountingDevice::new(SparseDevice::new(SIX_GB_SECTORS));
+        init_block_filesystem_with_device(&mut dev).expect("format the demo data disk");
+
+        for index in 0..filler_files {
+            let other = alloc::format!("/data/other/{index}.bin");
+            reserve_data_file_checked_with_device(&mut dev, &other, 4096).expect("reserve");
+        }
+        reserve_data_file_checked_with_device(&mut dev, path, 4 * 1024 * 1024).expect("reserve");
+        let chunk: Vec<u8> = (0..1024 * 1024usize).map(|i| payload_byte(i as u64)).collect();
+        store_data_file_range_with_device(&mut dev, path, 0, &chunk).expect("write");
+
+        // One window, exactly the size the service asks the kernel for.
+        let mut out = vec![0u8; 64 * 1024];
+        dev.reset();
+        let n = load_data_file_range_with_device(&mut dev, path, 0, &mut out).expect("read a window");
+        assert_eq!(n, out.len(), "the window read in full");
+        (dev.single_sectors, dev.multi_commands, dev.multi_sectors)
+    }
+
+    /// The read amplification of the streaming path, measured.
+    ///
+    /// WHY the numbers matter: the device reads a model through this path one
+    /// 64 KiB window at a time, and every window re-opens the filesystem and
+    /// re-scans the inode table before it moves a single byte of the payload.
+    /// The payload itself is read in large aligned runs, so the question this
+    /// answers is how much of the device's work is the payload and how much is
+    /// the bookkeeping around it.
+    ///
+    /// WHY the model is put at the end of the inode table: a file at index
+    /// zero is found in the first inode sector, and a file at the end costs the
+    /// whole table. A device holding a provisioned model holds other files too,
+    /// so the model is not at index zero and the measurement has to say so.
+    #[test]
+    fn a_window_read_moves_the_payload_and_costs_what_the_inode_table_costs() {
+        let (single_sectors, multi_commands, multi_sectors) = measure_window(200);
+        let payload_sectors = (64 * 1024 / SECTOR_SIZE) as u64;
+
+        assert_eq!(
+            multi_sectors, payload_sectors,
+            "the payload moved in multi-sector commands, not one sector at a time"
+        );
+        assert_eq!(
+            multi_commands,
+            payload_sectors.div_ceil(MAX_MULTI_SECTOR_TRANSFER as u64),
+            "the payload moved in as few commands as the transport allows"
+        );
+        // The bookkeeping: the superblock, plus the inode sectors the scan
+        // walked to find the model. Both are single-sector commands, which is
+        // the shape the cost has: one command per sector, not one command per
+        // sixteen.
+        assert!(
+            single_sectors >= 1,
+            "the window read the superblock at least once"
+        );
+        let inode_sectors = single_sectors - 1;
+        assert!(
+            inode_sectors <= super::super::interfs::INODE_SECTORS as u64,
+            "the inode table is {} sectors long, so the scan cannot cost more",
+            super::super::interfs::INODE_SECTORS,
+        );
+    }
+
+    /// The provisioned layout is the cheap one, and it is the layout a model
+    /// file actually arrives in.
+    ///
+    /// WHY this is pinned: provisioning writes the model payload before
+    /// anything else, so the model holds inode zero and the scan finds it in
+    /// the first inode sector. A window then pays one superblock read and one
+    /// inode read against 128 payload sectors, which is 1.5 per cent overhead.
+    /// Any change that makes the scan walk further for a file at inode zero is
+    /// a regression on the path every device read takes.
+    #[test]
+    fn a_provisioned_model_window_costs_two_bookkeeping_sectors() {
+        let (single_sectors, multi_commands, multi_sectors) = measure_window(0);
+        assert_eq!(
+            single_sectors, 2,
+            "a window on a provisioned device read the superblock and one inode sector"
+        );
+        assert_eq!(multi_sectors, 128, "the window moved 128 payload sectors");
+        assert_eq!(multi_commands, 8, "the payload moved in eight multi-sector commands");
+        assert_eq!(
+            single_sectors * 100 / (single_sectors + multi_sectors),
+            1,
+            "the bookkeeping is about 1.5 per cent of the sectors the window moved"
         );
     }
 
