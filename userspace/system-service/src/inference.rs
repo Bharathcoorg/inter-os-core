@@ -8371,9 +8371,21 @@ pub mod tests {
         let mut scratch = Scratch::new(&config).expect("the run's scratch is under budget");
         let mut kv_cache = KvCache::new(&config).expect("the run's cache is under budget");
 
-        // 3. A fixed short prompt. Each block is read once and released; the head
-        // runs last. A loader rejection names the exact tensor and dtype id.
-        let prompt = [1701u32, 4423, 88];
+        // 3. A fixed short prompt, or the ids the caller names. The ids are
+        // named so the device's own run can be compared with this one: the
+        // device prints the ids it stepped, and the same ids over the same
+        // file have to answer the same numbers here.
+        let prompt: Vec<u32> = match rust_std::env::var("INTEROS_REAL_GGUF_PROMPT") {
+            Ok(named) => named
+                .split(',')
+                .map(|part| {
+                    part.trim().parse::<u32>().unwrap_or_else(|error| {
+                        panic!("INTEROS_REAL_GGUF_PROMPT holds a token that is not a number: {error}")
+                    })
+                })
+                .collect(),
+            Err(_) => alloc::vec![1701u32, 4423, 88],
+        };
         let mut out: Vec<f32> = alloc::vec![0.0f32; config.hidden_dim];
         let mut row: Vec<u8> = Vec::new();
         let started = rust_std::time::Instant::now();
@@ -8436,6 +8448,24 @@ pub mod tests {
         rust_std::println!(
             "EMBEDDING[0..4] = [{:.6}, {:.6}, {:.6}, {:.6}], squared length {:.7}, FNV checksum {:#018x}",
             out[0], out[1], out[2], out[3], sq, fnv
+        );
+        // The same numbers the device's notice carries, in the same shape, so a
+        // reader can compare the two without converting either.
+        //
+        // WHY the bits and not the decimals above: the decimals are rounded for
+        // a person, and a comparison against another run wants the number the
+        // engine held.
+        rust_std::println!(
+            "HOST EMBEDDING: prompt {}, components 0x{:08x} 0x{:08x} 0x{:08x} 0x{:08x}",
+            prompt
+                .iter()
+                .map(|id| alloc::format!("{}", id))
+                .collect::<Vec<alloc::string::String>>()
+                .join(" "),
+            out[0].to_bits(),
+            out[1].to_bits(),
+            out[2].to_bits(),
+            out[3].to_bits(),
         );
 
         // 6. Determinism: the same prompt over the reused scratch and cache returns

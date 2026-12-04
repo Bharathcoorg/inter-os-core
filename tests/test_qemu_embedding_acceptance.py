@@ -24,7 +24,9 @@ Drives the device's own embedding path end to end and measures it on the guest:
    out of it: the bytes the run read, the positions it ran, the blocks it
    walked, the width it produced, the pooling head it applied, and the
    normalisation it finished with.
-8. Checks the device stayed alive across the run: the Agent Manager's own tick
+8. Asks the host its own run of the same file over the same ids, and checks
+   that the device's first components are the host's.
+9. Checks the device stayed alive across the run: the Agent Manager's own tick
    count has to have grown while the service computed.
 
 WHAT THE EVIDENCE IS: the service's line is the device's own report of a run
@@ -49,6 +51,7 @@ Run it with:
 import os
 import re
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -134,9 +137,21 @@ EMBED_PLATE = (530, 1326)
 # (metadata, weights, compute, peak bytes) between the width and the head, and a
 # device whose clock could not be read leaves those out. The numbers the journey
 # checks are the ones that are always there.
+#
+# WHY the prompt and the components are captured: the vector is the answer to a
+# question, and the question is the ids that were stepped. The device prints
+# both, so the same run can be repeated on the host and the two answers
+# compared.
 FILE_BACKED_RE = re.compile(
     r"\[file-backed embedding: (\d+) bytes, (\d+) positions x (\d+) blocks over "
-    r"(\d+) wide, (?:.*?, )?(pooling head|output projection) applied, L2-normalised\]"
+    r"(\d+) wide, (?:.*?, )?prompt (\d+(?: \d+)*), components "
+    r"((?:0x[0-9a-f]{8} ){3}0x[0-9a-f]{8}), "
+    r"(pooling head|output projection) applied, L2-normalised\]"
+)
+# The host's own answer, in the same shape the device prints.
+HOST_EMBEDDING_RE = re.compile(
+    r"HOST EMBEDDING: prompt (\d+(?: \d+)*), components "
+    r"((?:0x[0-9a-f]{8} ){3}0x[0-9a-f]{8})"
 )
 
 
@@ -187,6 +202,56 @@ def last_matching(reader: SerialReader, needle: str):
         if needle in line:
             found = line
     return found
+
+
+def bits_to_float(bits: str) -> float:
+    """The f32 a raw bit pattern stands for.
+
+    WHY the bits and not the printed decimals: the decimals are rounded for a
+    person, and the comparison here is between two runs of the same arithmetic.
+    """
+    return struct.unpack("<f", struct.pack("<I", int(bits, 16)))[0]
+
+
+def host_embedding_components(workspace: str, ids: list) -> list:
+    """The host's own first four components for the named ids over the same file.
+
+    WHY the host is asked with the device's ids: the vector is the answer to
+    those ids, and a run over other ids would answer a different question.
+
+    WHY this is the host and not a stored transcript: a stored number says what
+    the host answered once; a run says what the host answers now, over the file
+    the device read.
+    """
+    env = dict(os.environ)
+    env["INTEROS_REAL_GGUF_PATH"] = MODEL_HOST_FILE
+    env["INTEROS_REAL_GGUF_PROMPT"] = ",".join(ids)
+    finished = subprocess.run(
+        [
+            "cargo", "test", "-p", "interos-system-service", "--release",
+            "test_real_published_embedding_gguf_runs_and_is_deterministic",
+            "--", "--nocapture",
+        ],
+        cwd=workspace,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=1800,
+    )
+    assert finished.returncode == 0, (
+        f"The host's own run of the file failed: {finished.stdout[-2000:]}\n"
+        f"{finished.stderr[-2000:]}"
+    )
+    match = HOST_EMBEDDING_RE.search(finished.stdout)
+    assert match, (
+        "The host's own run did not print the vector it produced: "
+        f"{finished.stdout[-2000:]}"
+    )
+    host_ids = match.group(1).split()
+    assert host_ids == list(ids), (
+        f"The host stepped {host_ids} where the device stepped {list(ids)}"
+    )
+    return match.group(2).split()
 
 
 def run_embedding_acceptance_test():
@@ -458,13 +523,48 @@ def run_embedding_acceptance_test():
         assert blocks >= 1, "The device reported walking no blocks"
         assert width >= 1, "The device reported an embedding of no width"
 
-        # 6. The trust gate, as the service itself reported it.
+        # 6. The device's own vector, checked against the host's own run of the
+        # same file over the same ids.
+        #
+        # WHY this is here and not in the host's own test: the host's numbers are
+        # the host's. What has never been shown is that the device -- reading
+        # the file through the platform, under an emulated CPU -- answers with
+        # the same numbers the host does. The device prints the ids it stepped
+        # and the first components it produced, and the host is asked the same
+        # question with the same ids over the same bytes.
+        device_ids = match.group(5).split()
+        device_bits = match.group(6).split()
+        assert len(device_ids) == positions, (
+            f"The device reported {positions} positions but named {len(device_ids)} ids"
+        )
+        host_bits = host_embedding_components(workspace, device_ids)
+        device_values = [bits_to_float(bits) for bits in device_bits]
+        host_values = [bits_to_float(bits) for bits in host_bits]
+        worst = max(
+            abs(device - host) for device, host in zip(device_values, host_values)
+        )
+        print(
+            f"[ACCEPTANCE TEST] [OK] The device's first four components: "
+            f"{', '.join(f'{value:.6f}' for value in device_values)}"
+        )
+        print(
+            f"[ACCEPTANCE TEST] [OK] The host's own run over the same ids: "
+            f"{', '.join(f'{value:.6f}' for value in host_values)} "
+            f"(largest difference {worst:.3e})"
+        )
+        assert worst <= 1e-5, (
+            f"The device's vector differs from the host's own run of the same file "
+            f"over the same ids by {worst:.3e}, which is more than the two runs of "
+            f"the same arithmetic may differ"
+        )
+
+        # 7. The trust gate, as the service itself reported it.
         gate = last_matching(reader, "[aid] trust gate: the registry answered")
         assert gate is not None, "The service did not report what the trust registry answered"
         assert "Some(Trusted)" in gate, f"The service did not serve the model as trusted: {gate}"
         print(f"[ACCEPTANCE TEST] [OK] {gate.strip()}")
 
-        # 7. The device stayed alive across the run.
+        # 8. The device stayed alive across the run.
         after_ticks = agent_manager_ticks(reader)
         assert after_ticks > before_ticks, (
             f"The Agent Manager did not run while the service computed: "
@@ -488,7 +588,7 @@ def run_embedding_acceptance_test():
         )
         print(f"[ACCEPTANCE TEST]   read: {bytes_read:,} bytes, {positions} positions, {blocks} blocks")
         print(
-            f"[ACCEPTANCE TEST]   vector: {width} wide, {match.group(5)} applied, L2-normalised"
+            f"[ACCEPTANCE TEST]   vector: {width} wide, {match.group(7)} applied, L2-normalised"
         )
         print("[ACCEPTANCE TEST]   device: emulated x86_64 under QEMU, not hardware")
         print(f"[ACCEPTANCE TEST]   accelerator: {accelerator}")

@@ -3396,6 +3396,20 @@ impl<'a> Notice<'a> {
         self.word(&digits[filled..]);
     }
 
+    /// Writes a 32-bit value as eight hex digits.
+    ///
+    /// WHY hex and not a decimal: the value this writes is a raw bit pattern
+    /// the engine held, and a decimal rendering of it would be a number the
+    /// reader has to convert back before it can compare two runs.
+    pub(crate) fn hex32(&mut self, value: u32) {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let mut text = [0u8; 8];
+        for index in (0..8).rev() {
+            text[index] = DIGITS[((value >> ((7 - index) * 4)) & 0xf) as usize];
+        }
+        self.word(&text);
+    }
+
     /// Hands the buffer back with its lifetime, not the writer's.
     pub(crate) fn finish(self) -> &'a [u8] {
         let Notice { buf, len } = self;
@@ -4785,6 +4799,23 @@ pub(crate) struct FileEmbedReport {
     /// The bytes the run held at once: the block slot, the head, the cache and
     /// the scratch, priced by the engine rather than guessed.
     pub(crate) peak_held_bytes: u64,
+    /// The first four components of the vector, as their raw f32 bit patterns.
+    ///
+    /// WHY the bits travel: a printed decimal is a rounding of the number the
+    /// engine produced, and a reader that compares this run against another
+    /// run -- the host's, say -- needs the number itself. The bits are what
+    /// the engine held.
+    pub(crate) vector_bits: [u32; 4],
+    /// The token ids the run stepped, in order, up to the eight the notice
+    /// carries.
+    ///
+    /// WHY the ids travel: the vector is the answer to a question, and the
+    /// question is the ids that were stepped. A vector without its ids cannot
+    /// be reproduced, so it cannot be checked against another run.
+    pub(crate) prompt_ids: [u32; 8],
+    /// How many ids the run stepped in all, which may be more than the notice
+    /// carries.
+    pub(crate) prompt_len: usize,
 }
 
 /// Why the installed file did not answer.
@@ -5101,20 +5132,35 @@ pub(crate) fn run_installed_embedding(
     let _ = std::fs_close(fd);
 
     match ran {
-        Ok((run, head_applied)) => Ok(FileEmbedReport {
-            hidden_dim: out_width,
-            positions: run.positions,
-            blocks_run: run.blocks_run,
-            tensors_read: run.tensors_read,
-            bytes_read: run.bytes_read,
-            head_applied,
-            output_projection: config.embedding_length_out.is_some(),
-            metadata_ms: metadata_ms.map(|(started, ended)| ended.saturating_sub(started)),
-            metadata_pulls,
-            weights_ms: if run.timed { Some(run.weights_ms) } else { None },
-            compute_ms: if run.timed { Some(run.compute_ms) } else { None },
-            peak_held_bytes: run.peak_held_bytes,
-        }),
+        Ok((run, head_applied)) => {
+            // The vector's own numbers, taken from the buffer the run filled, so
+            // what the notice reports is the run's output and not a copy of it.
+            let mut vector_bits = [0u32; 4];
+            for (slot, value) in vector_bits.iter_mut().zip(out[..out_width].iter()) {
+                *slot = value.to_bits();
+            }
+            let mut prompt_ids = [0u32; 8];
+            for (slot, id) in prompt_ids.iter_mut().zip(tokens.iter()) {
+                *slot = *id;
+            }
+            Ok(FileEmbedReport {
+                hidden_dim: out_width,
+                positions: run.positions,
+                blocks_run: run.blocks_run,
+                tensors_read: run.tensors_read,
+                bytes_read: run.bytes_read,
+                head_applied,
+                output_projection: config.embedding_length_out.is_some(),
+                metadata_ms: metadata_ms.map(|(started, ended)| ended.saturating_sub(started)),
+                metadata_pulls,
+                weights_ms: if run.timed { Some(run.weights_ms) } else { None },
+                compute_ms: if run.timed { Some(run.compute_ms) } else { None },
+                peak_held_bytes: run.peak_held_bytes,
+                vector_bits,
+                prompt_ids,
+                prompt_len: tokens.len(),
+            })
+        }
         Err(error) => Err(FileEmbedError::Load(error)),
     }
 }
@@ -7466,6 +7512,29 @@ pub fn handle_ipc_inference_query(
     notice.word(b"peak ");
     notice.byte_count(report.peak_held_bytes);
     notice.word(b" held, ");
+    // The question the vector answers, and the vector's own first numbers.
+    //
+    // WHY they travel together: a vector without the ids that produced it
+    // cannot be reproduced, so it cannot be checked against another run --
+    // the host's own run of the same file over the same ids. What the device
+    // computed is then a claim a reader can check rather than one they have
+    // to believe.
+    notice.word(b"prompt ");
+    for index in 0..report.prompt_len.min(report.prompt_ids.len()) {
+        if index > 0 {
+            notice.word(b" ");
+        }
+        notice.number(report.prompt_ids[index]);
+    }
+    notice.word(b", components ");
+    for (index, bits) in report.vector_bits.iter().enumerate() {
+        if index > 0 {
+            notice.word(b" ");
+        }
+        notice.word(b"0x");
+        notice.hex32(*bits);
+    }
+    notice.word(b", ");
     if report.head_applied {
         if report.output_projection {
             notice.word(b"output projection applied, L2-normalised]");
