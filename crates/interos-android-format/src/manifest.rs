@@ -110,10 +110,12 @@ impl ActivityLaunchMode {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct IntentFilter {
     pub actions: Vec<String>,
     pub categories: Vec<String>,
+    pub schemes: Vec<String>,
+    pub mime_types: Vec<String>,
 }
 
 impl IntentFilter {
@@ -133,6 +135,7 @@ pub struct ActivityDeclaration {
     pub name: String,
     pub class_name: String,
     pub exported: Option<bool>,
+    pub enabled: Option<bool>,
     pub launch_mode: ActivityLaunchMode,
     pub intent_filters: Vec<IntentFilter>,
 }
@@ -141,6 +144,10 @@ impl ActivityDeclaration {
     pub fn is_exported(&self) -> bool {
         self.exported
             .unwrap_or_else(|| !self.intent_filters.is_empty())
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.unwrap_or(true)
     }
 }
 
@@ -151,6 +158,7 @@ pub struct ActivityAlias {
     pub target_activity: String,
     pub target_class_name: String,
     pub exported: Option<bool>,
+    pub enabled: Option<bool>,
     pub launch_mode: ActivityLaunchMode,
     pub intent_filters: Vec<IntentFilter>,
 }
@@ -159,6 +167,10 @@ impl ActivityAlias {
     pub fn is_exported(&self) -> bool {
         self.exported
             .unwrap_or_else(|| !self.intent_filters.is_empty())
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.unwrap_or(true)
     }
 }
 
@@ -182,6 +194,7 @@ pub enum ManifestParseError {
     DuplicateComponent,
     InvalidLaunchMode,
     InvalidExported,
+    InvalidEnabled,
     MissingAliasTarget,
     UnknownAliasTarget,
     MissingIntentName,
@@ -197,6 +210,7 @@ pub struct AndroidManifest {
     pub target_sdk: u32,
     /// Declared Android permissions (e.g. `android.permission.INTERNET`).
     pub permissions: Vec<String>,
+    pub application_enabled: Option<bool>,
     pub activities: Vec<ActivityDeclaration>,
     pub activity_aliases: Vec<ActivityAlias>,
 }
@@ -209,6 +223,7 @@ impl AndroidManifest {
             version_code,
             target_sdk,
             permissions: Vec::new(),
+            application_enabled: None,
             activities: Vec::new(),
             activity_aliases: Vec::new(),
         }
@@ -264,6 +279,11 @@ impl AndroidManifest {
         }
 
         for application in root.children.iter().filter(|element| element.tag == "application") {
+            if let Some(enabled) =
+                parse_manifest_bool_attr(application, "enabled", ManifestParseError::InvalidEnabled)?
+            {
+                manifest.application_enabled = Some(enabled);
+            }
             for element in &application.children {
                 match element.tag.as_str() {
                     "activity" => {
@@ -307,8 +327,14 @@ impl AndroidManifest {
     }
 
     pub fn launcher_activity(&self) -> Option<LauncherActivity> {
+        if self.application_enabled == Some(false) {
+            return None;
+        }
         let mut candidates = Vec::new();
         for activity in &self.activities {
+            if !activity.is_enabled() {
+                continue;
+            }
             if activity
                 .intent_filters
                 .iter()
@@ -322,6 +348,16 @@ impl AndroidManifest {
             }
         }
         for alias in &self.activity_aliases {
+            if !alias.is_enabled() {
+                continue;
+            }
+            if self
+                .activities
+                .iter()
+                .any(|activity| activity.class_name == alias.target_class_name && !activity.is_enabled())
+            {
+                continue;
+            }
             if alias.intent_filters.iter().any(IntentFilter::is_launcher) {
                 candidates.push(LauncherActivity {
                     declared_name: alias.name.clone(),
@@ -410,8 +446,12 @@ fn parse_manifest_integer(
         .ok_or(error)
 }
 
-fn parse_manifest_exported(element: &AxmlElement) -> Result<Option<bool>, ManifestParseError> {
-    let Some(attribute) = element.get_attr("exported") else {
+fn parse_manifest_bool_attr(
+    element: &AxmlElement,
+    attr_name: &str,
+    error: ManifestParseError,
+) -> Result<Option<bool>, ManifestParseError> {
+    let Some(attribute) = element.get_attr(attr_name) else {
         return Ok(None);
     };
     if attribute.data_type == 0x12 {
@@ -420,7 +460,7 @@ fn parse_manifest_exported(element: &AxmlElement) -> Result<Option<bool>, Manife
     match attribute.raw_value.as_deref() {
         Some("true") => Ok(Some(true)),
         Some("false") => Ok(Some(false)),
-        _ => Err(ManifestParseError::InvalidExported),
+        _ => Err(error),
     }
 }
 
@@ -440,18 +480,43 @@ fn parse_manifest_intent_filters(element: &AxmlElement) -> Result<Vec<IntentFilt
     {
         let mut actions = Vec::new();
         let mut categories = Vec::new();
+        let mut schemes = Vec::new();
+        let mut mime_types = Vec::new();
         for child in &filter.children {
-            let value = child
-                .get_attr_string("name")
-                .filter(|name| !name.is_empty())
-                .ok_or(ManifestParseError::MissingIntentName)?;
             match child.tag.as_str() {
-                "action" => actions.push(value.to_string()),
-                "category" => categories.push(value.to_string()),
+                "action" => {
+                    let value = child
+                        .get_attr_string("name")
+                        .filter(|name| !name.is_empty())
+                        .ok_or(ManifestParseError::MissingIntentName)?;
+                    actions.push(value.to_string());
+                }
+                "category" => {
+                    let value = child
+                        .get_attr_string("name")
+                        .filter(|name| !name.is_empty())
+                        .ok_or(ManifestParseError::MissingIntentName)?;
+                    categories.push(value.to_string());
+                }
+                "data" => {
+                    if let Some(scheme) = child.get_attr_string("scheme").filter(|s| !s.is_empty()) {
+                        schemes.push(scheme.to_string());
+                    }
+                    if let Some(mime_type) =
+                        child.get_attr_string("mimeType").filter(|m| !m.is_empty())
+                    {
+                        mime_types.push(mime_type.to_string());
+                    }
+                }
                 _ => {}
             }
         }
-        filters.push(IntentFilter { actions, categories });
+        filters.push(IntentFilter {
+            actions,
+            categories,
+            schemes,
+            mime_types,
+        });
     }
     Ok(filters)
 }
@@ -503,7 +568,8 @@ fn parse_activity(
     Ok(ActivityDeclaration {
         name: name.to_string(),
         class_name: alloc::format!("L{};", class_name.replace('.', "/")),
-        exported: parse_manifest_exported(element)?,
+        exported: parse_manifest_bool_attr(element, "exported", ManifestParseError::InvalidExported)?,
+        enabled: parse_manifest_bool_attr(element, "enabled", ManifestParseError::InvalidEnabled)?,
         launch_mode: parse_manifest_launch_mode(element)?,
         intent_filters: parse_manifest_intent_filters(element)?,
     })
@@ -527,9 +593,178 @@ fn parse_activity_alias(
         name: name.to_string(),
         target_activity: target_activity.to_string(),
         target_class_name: alloc::format!("L{};", target_qualified.replace('.', "/")),
-        exported: parse_manifest_exported(element)?,
+        exported: parse_manifest_bool_attr(element, "exported", ManifestParseError::InvalidExported)?,
+        enabled: parse_manifest_bool_attr(element, "enabled", ManifestParseError::InvalidEnabled)?,
         launch_mode: parse_manifest_launch_mode(element)?,
         intent_filters: parse_manifest_intent_filters(element)?,
         class_name: alloc::format!("L{};", class_name.replace('.', "/")),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::xml::{AxmlAttribute, AxmlDocument, AxmlElement};
+
+    fn attr_str(name: &str, value: &str) -> (String, AxmlAttribute) {
+        (
+            String::from(name),
+            AxmlAttribute {
+                namespace: None,
+                name: String::from(name),
+                raw_value: Some(String::from(value)),
+                data_type: 0x03,
+                data_value: 0,
+                resource_id: 0,
+            },
+        )
+    }
+
+    fn attr_bool(name: &str, value: bool) -> (String, AxmlAttribute) {
+        (
+            String::from(name),
+            AxmlAttribute {
+                namespace: None,
+                name: String::from(name),
+                raw_value: None,
+                data_type: 0x12,
+                data_value: if value { 0xFFFF_FFFF } else { 0 },
+                resource_id: 0,
+            },
+        )
+    }
+
+    fn elem(tag: &str, attrs: Vec<(String, AxmlAttribute)>, children: Vec<AxmlElement>) -> AxmlElement {
+        let mut node = AxmlElement::new(String::from(tag), None);
+        for (k, v) in attrs {
+            node.attributes.insert(k, v);
+        }
+        node.children = children;
+        node
+    }
+
+    fn launcher_filter() -> AxmlElement {
+        elem(
+            "intent-filter",
+            Vec::new(),
+            alloc::vec![
+                elem("action", alloc::vec![attr_str("name", "android.intent.action.MAIN")], Vec::new()),
+                elem("category", alloc::vec![attr_str("name", "android.intent.category.LAUNCHER")], Vec::new()),
+            ],
+        )
+    }
+
+    #[test]
+    fn intent_filter_parses_data_scheme_and_mime_type_without_name() {
+        let dial_filter = elem(
+            "intent-filter",
+            Vec::new(),
+            alloc::vec![
+                elem("action", alloc::vec![attr_str("name", "android.intent.action.VIEW")], Vec::new()),
+                elem("category", alloc::vec![attr_str("name", "android.intent.category.DEFAULT")], Vec::new()),
+                elem("data", alloc::vec![attr_str("scheme", "tel")], Vec::new()),
+                elem(
+                    "data",
+                    alloc::vec![attr_str("mimeType", "vnd.android.cursor.dir/calls")],
+                    Vec::new(),
+                ),
+            ],
+        );
+        let doc = AxmlDocument {
+            root: Some(elem(
+                "manifest",
+                alloc::vec![attr_str("package", "com.android.dialer")],
+                alloc::vec![elem(
+                    "application",
+                    Vec::new(),
+                    alloc::vec![elem(
+                        "activity",
+                        alloc::vec![attr_str("name", ".DialtactsActivity")],
+                        alloc::vec![launcher_filter(), dial_filter],
+                    )],
+                )],
+            )),
+        };
+
+        let manifest = AndroidManifest::from_axml_document(&doc).expect("manifest with <data> must parse");
+        assert_eq!(manifest.activities.len(), 1);
+        let data_filter = &manifest.activities[0].intent_filters[1];
+        assert_eq!(data_filter.actions, alloc::vec!["android.intent.action.VIEW"]);
+        assert_eq!(data_filter.categories, alloc::vec!["android.intent.category.DEFAULT"]);
+        assert_eq!(data_filter.schemes, alloc::vec!["tel"]);
+        assert_eq!(data_filter.mime_types, alloc::vec!["vnd.android.cursor.dir/calls"]);
+    }
+
+    #[test]
+    fn launcher_activity_skips_disabled_application_activities_and_aliases() {
+        // 1. Disabled application returns None
+        let disabled_app_doc = AxmlDocument {
+            root: Some(elem(
+                "manifest",
+                alloc::vec![attr_str("package", "org.example.app")],
+                alloc::vec![elem(
+                    "application",
+                    alloc::vec![attr_bool("enabled", false)],
+                    alloc::vec![elem(
+                        "activity",
+                        alloc::vec![attr_str("name", ".MainActivity")],
+                        alloc::vec![launcher_filter()],
+                    )],
+                )],
+            )),
+        };
+        let disabled_app = AndroidManifest::from_axml_document(&disabled_app_doc).unwrap();
+        assert_eq!(disabled_app.application_enabled, Some(false));
+        assert_eq!(disabled_app.launcher_activity(), None);
+
+        // 2. Disabled activity and alias targeting disabled activity are skipped; enabled fallback wins
+        let mixed_doc = AxmlDocument {
+            root: Some(elem(
+                "manifest",
+                alloc::vec![attr_str("package", "org.example.app")],
+                alloc::vec![elem(
+                    "application",
+                    Vec::new(),
+                    alloc::vec![
+                        elem(
+                            "activity",
+                            alloc::vec![attr_str("name", ".AlphaDisabled"), attr_bool("enabled", false)],
+                            alloc::vec![launcher_filter()],
+                        ),
+                        elem(
+                            "activity-alias",
+                            alloc::vec![
+                                attr_str("name", ".AlphaAlias"),
+                                attr_str("targetActivity", ".AlphaDisabled"),
+                            ],
+                            alloc::vec![launcher_filter()],
+                        ),
+                        elem(
+                            "activity",
+                            alloc::vec![attr_str("name", ".BetaTarget")],
+                            Vec::new(),
+                        ),
+                        elem(
+                            "activity-alias",
+                            alloc::vec![
+                                attr_str("name", ".BetaDisabledAlias"),
+                                attr_str("targetActivity", ".BetaTarget"),
+                                attr_bool("enabled", false),
+                            ],
+                            alloc::vec![launcher_filter()],
+                        ),
+                        elem(
+                            "activity",
+                            alloc::vec![attr_str("name", ".ZetaEnabled"), attr_bool("enabled", true)],
+                            alloc::vec![launcher_filter()],
+                        ),
+                    ],
+                )],
+            )),
+        };
+        let mixed = AndroidManifest::from_axml_document(&mixed_doc).unwrap();
+        let launcher = mixed.launcher_activity().expect("enabled fallback activity must launch");
+        assert_eq!(launcher.class_name, "Lorg/example/app/ZetaEnabled;");
+        assert!(!launcher.via_alias);
+    }
 }

@@ -13,6 +13,7 @@ use alloc::vec::Vec;
 use interos_android_format::apk::{is_valid_package_name, AcrAuditStatus, ApkPackage, ZipArchive};
 use interos_android_format::dex::DexPackage;
 use interos_android_format::manifest::AndroidManifest;
+use interos_android_format::resources::ResourceTable;
 use crate::runtime::{DalvikVmError, DalvikVmState};
 use crate::looper::{Choreographer, Looper, TaskRecord};
 use crate::framework::ActivityLifecycleState;
@@ -419,6 +420,7 @@ pub struct AcrAppInstance {
     /// live in any DEX file it ships, so an instance that kept only the first
     /// one could not run an activity the application put in a later file.
     pub secondary_dex: Vec<DexPackage>,
+    pub resource_table: Option<ResourceTable>,
     pub data_dir: String,
     /// The permissions the APK audit granted this application, by name.
     ///
@@ -439,27 +441,16 @@ impl AcrAppInstance {
         classes_dex: Vec<u8>,
     ) -> Self {
         let uid = 10000 + (pid.saturating_sub(1000));
-        let data_dir = private_data_dir(package_name);
-        Self {
+        Self::new_with_uid(
             pid,
             task_id,
             uid,
-            package_name: String::from(package_name),
+            package_name,
             target_sdk,
-            activity_state: ActivityLifecycleState::Created,
-            vm: DalvikVmState::new(),
-            looper: Looper::new(),
-            choreographer: Choreographer::new(),
-            task_record: TaskRecord::new(pid, package_name),
-            root_view: None,
-            memory_quota_bytes,
             surface_id,
+            memory_quota_bytes,
             classes_dex,
-            parsed_dex: None,
-            secondary_dex: Vec::new(),
-            data_dir,
-            granted_permissions: Vec::new(),
-        }
+        )
     }
 
     pub fn new_with_uid(
@@ -473,6 +464,9 @@ impl AcrAppInstance {
         classes_dex: Vec<u8>,
     ) -> Self {
         let data_dir = private_data_dir(package_name);
+        let mut vm = DalvikVmState::new();
+        vm.set_private_data_dir(data_dir.clone());
+        vm.set_package_name(package_name);
         Self {
             pid,
             task_id,
@@ -480,7 +474,7 @@ impl AcrAppInstance {
             package_name: String::from(package_name),
             target_sdk,
             activity_state: ActivityLifecycleState::Created,
-            vm: DalvikVmState::new(),
+            vm,
             looper: Looper::new(),
             choreographer: Choreographer::new(),
             task_record: TaskRecord::new(pid, package_name),
@@ -490,6 +484,7 @@ impl AcrAppInstance {
             classes_dex,
             parsed_dex: None,
             secondary_dex: Vec::new(),
+            resource_table: None,
             data_dir,
             granted_permissions: Vec::new(),
         }
@@ -592,6 +587,7 @@ impl AcrManager {
         if !apk.has_classes_dex || apk.classes_dex.is_empty() {
             return Err(AcrError::DexNotFound);
         }
+        let resource_table = apk.resource_table.clone();
         let dex_bytes = apk.classes_dex;
 
         // WHY every DEX file is parsed: an application may ship more than one
@@ -628,6 +624,22 @@ impl AcrManager {
         let mut vm = DalvikVmState::new();
         vm.set_granted_permissions(profile.granted_permissions.iter().cloned());
         vm.set_private_data_dir(data_dir.clone());
+        vm.set_package_name(&profile.package_name);
+        if let Some(ref table) = resource_table {
+            vm.set_resource_table(table.clone());
+        }
+        if let Some(primary) = parsed_dexes.first() {
+            let primary_copy = DexPackage::parse(&primary.raw).map_err(|_| AcrError::DexParseFailed)?;
+            vm.set_primary_dex(primary_copy);
+        }
+        if parsed_dexes.len() > 1 {
+            let secs = parsed_dexes[1..]
+                .iter()
+                .map(|d| DexPackage::parse(&d.raw))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| AcrError::DexParseFailed)?;
+            vm.set_secondary_dexes(secs);
+        }
         vm.set_caller_context(crate::vfs::AndroidCaller::app(
             uid,
             &profile.package_name,
@@ -652,6 +664,7 @@ impl AcrManager {
             dex_bytes,
         );
         instance.vm = vm;
+        instance.resource_table = resource_table;
         if instance.root_view.is_none() {
             instance.root_view = instance.vm.content_view();
         }
@@ -736,17 +749,27 @@ impl AcrManager {
             .root_view
             .as_mut()
             .and_then(|root| root.take_pending_click());
-        if let Some(method_index) = pending {
-            let found = app
-                .parsed_dex
-                .iter()
-                .chain(app.secondary_dex.iter())
-                .find_map(|dex| {
+        if let Some(callback_handle) = pending {
+            let dex_tag = (callback_handle >> 16) as usize;
+            let method_index = callback_handle & 0xFFFF;
+            let found = if dex_tag > 0 {
+                app.secondary_dex.get(dex_tag - 1).and_then(|dex| {
                     dex.methods
                         .iter()
                         .find(|m| m.method_index as u32 == method_index)
                         .map(|m| (dex, m.class_name.clone(), m.method_name.clone()))
-                });
+                })
+            } else {
+                app.parsed_dex
+                    .iter()
+                    .chain(app.secondary_dex.iter())
+                    .find_map(|dex| {
+                        dex.methods
+                            .iter()
+                            .find(|m| m.method_index as u32 == method_index)
+                            .map(|m| (dex, m.class_name.clone(), m.method_name.clone()))
+                    })
+            };
             let Some((dex, class_name, method_name)) = found else {
                 // The view named a callback the application's own DEXes do
                 // not hold. The click was delivered to a handler that cannot
@@ -756,6 +779,19 @@ impl AcrManager {
             app.vm
                 .invoke_method(dex, &class_name, &method_name)
                 .map_err(|_| AcrError::CallbackExecutionFailed)?;
+            if let Some(mut updated_view) = app.vm.content_view() {
+                if let Some(prev) = &app.root_view {
+                    let b = prev.bounds;
+                    if b.width() > 0 && b.height() > 0 {
+                        updated_view.measure(
+                            crate::view::MeasureSpec::make(b.width(), crate::view::MeasureMode::Exactly),
+                            crate::view::MeasureSpec::make(b.height(), crate::view::MeasureMode::Exactly),
+                        );
+                        updated_view.layout(b.left, b.top, b.right, b.bottom);
+                    }
+                }
+                app.root_view = Some(updated_view);
+            }
         }
         Ok(consumed)
     }
@@ -1386,5 +1422,191 @@ mod tests {
             Ok(true),
             "click callback living in secondary DEX must be resolved and invoked"
         );
+    }
+
+    #[test]
+    fn instance_constructors_propagate_data_dir_and_package_name_to_vm() {
+        let pkg = "com.android.dialer";
+        let inst = AcrAppInstance::new(1001, 1, pkg, 34, 1, 1024 * 1024, Vec::new());
+        assert_eq!(inst.vm.private_data_dir, "/data/data/com.android.dialer");
+        assert_eq!(inst.vm.package_name, pkg);
+
+        let inst_uid = AcrAppInstance::new_with_uid(1002, 2, 10042, pkg, 34, 2, 1024 * 1024, Vec::new());
+        assert_eq!(inst_uid.vm.private_data_dir, "/data/data/com.android.dialer");
+        assert_eq!(inst_uid.vm.package_name, pkg);
+    }
+
+    #[test]
+    fn install_and_launch_wires_resource_table_and_package_name_from_apk() {
+        let package = "com.android.dialer.arsc";
+        let main_class = alloc::format!("L{}/MainActivity;", package.replace('.', "/"));
+        let dex = interos_android_format::dex::create_lifecycle_test_dex(&main_class, None);
+        let arsc = interos_android_format::resources::create_test_resources_arsc(
+            package,
+            &[("app_name", "Phone")],
+            &[("accent", 0xFF0B_57D0)],
+        );
+        let apk = interos_android_format::apk::create_signed_test_apk_with_members(
+            package,
+            &[],
+            &[("classes.dex", &dex), ("resources.arsc", &arsc)],
+            Some(".MainActivity"),
+        );
+
+        let mut manager = AcrManager::new();
+        let pid = manager
+            .install_and_launch(&apk, 1, 1024 * 1024)
+            .expect("signed APK with resources.arsc launches");
+        let app = manager.apps.get_mut(&pid).expect("app instance");
+        assert!(app.resource_table.is_some());
+        assert!(app.vm.resource_table.is_some());
+        assert_eq!(app.vm.package_name, package);
+
+        let primary_dex = app.parsed_dex.as_ref().expect("parsed primary dex");
+        let pkg_str_id = app
+            .vm
+            .dispatch_framework_method(primary_dex, "Landroid/content/Context;", "getPackageName", &[0], &[1])
+            .expect("Context.getPackageName");
+        assert_eq!(app.vm.get_string_payload(pkg_str_id).as_deref(), Some(package));
+
+        let res_str_id = app
+            .vm
+            .dispatch_framework_method(
+                primary_dex,
+                "Landroid/content/Context;",
+                "getString",
+                &[0, 1],
+                &[1, 0x7f04_0000],
+            )
+            .expect("Context.getString");
+        assert_eq!(app.vm.get_string_payload(res_str_id).as_deref(), Some("Phone"));
+    }
+
+    #[test]
+    fn dispatch_touch_checked_disambiguates_multidex_click_collision_and_refreshes_root_view() {
+        let package = "org.example.clickcollision";
+        let main_class = alloc::format!("L{}/MainActivity;", package.replace('.', "/"));
+        let listener_class = "Lorg/example/SecClickListener;";
+
+        // Primary DEX defines MainActivity (method_index 0 = onCreate, 1 = onStart, 2 = onResume).
+        // Secondary DEX defines SecClickListener.onClick ALSO at method_index 0 (index collision!).
+        let primary = interos_android_format::dex::create_lifecycle_test_dex(&main_class, None);
+        let secondary = interos_android_format::dex::create_test_dex(
+            listener_class,
+            "onClick",
+            "clicked_from_sec",
+        );
+        let apk = interos_android_format::apk::create_signed_test_apk_with_multidex(
+            package,
+            &[],
+            &[&primary, &secondary],
+            Some(".MainActivity"),
+        );
+
+        let mut manager = AcrManager::new();
+        let pid = manager
+            .install_and_launch(&apk, 1, 1024 * 1024)
+            .expect("multidex APK launches");
+
+        {
+            let app = manager.apps.get_mut(&pid).expect("app");
+            let primary_dex = DexPackage::parse(&primary).unwrap();
+
+            let act_id = app.vm.allocate_object("Landroid/app/Activity;").unwrap();
+            let root_id = app.vm.allocate_object("Landroid/widget/LinearLayout;").unwrap();
+            app.vm
+                .dispatch_framework_method(&primary_dex, "Landroid/widget/LinearLayout;", "<init>", &[0], &[root_id])
+                .unwrap();
+
+            let tv_id = app.vm.allocate_object("Landroid/widget/TextView;").unwrap();
+            app.vm
+                .dispatch_framework_method(&primary_dex, "Landroid/widget/TextView;", "<init>", &[0], &[tv_id])
+                .unwrap();
+            let initial_txt = app.vm.allocate_string("Before").unwrap();
+            app.vm
+                .dispatch_framework_method(&primary_dex, "Landroid/widget/TextView;", "setText", &[0, 1], &[tv_id, initial_txt])
+                .unwrap();
+
+            let btn_id = app.vm.allocate_object("Landroid/widget/Button;").unwrap();
+            app.vm
+                .dispatch_framework_method(&primary_dex, "Landroid/widget/Button;", "<init>", &[0], &[btn_id])
+                .unwrap();
+            let listener_id = app.vm.allocate_object(listener_class).unwrap();
+            app.vm
+                .dispatch_framework_method(
+                    &primary_dex,
+                    "Landroid/widget/Button;",
+                    "setOnClickListener",
+                    &[0, 1],
+                    &[btn_id, listener_id],
+                )
+                .unwrap();
+
+            app.vm
+                .dispatch_framework_method(&primary_dex, "Landroid/widget/LinearLayout;", "addView", &[0, 1], &[root_id, btn_id])
+                .unwrap();
+            app.vm
+                .dispatch_framework_method(&primary_dex, "Landroid/widget/LinearLayout;", "addView", &[0, 1], &[root_id, tv_id])
+                .unwrap();
+            app.vm
+                .dispatch_framework_method(&primary_dex, "Landroid/app/Activity;", "setContentView", &[0, 1], &[act_id, root_id])
+                .unwrap();
+
+            let mut root = app.vm.content_view().expect("content view");
+            root.measure(
+                crate::view::MeasureSpec::make(360, crate::view::MeasureMode::Exactly),
+                crate::view::MeasureSpec::make(640, crate::view::MeasureMode::Exactly),
+            );
+            root.layout(0, 0, 360, 640);
+            if let crate::view::ViewType::ViewGroup { ref children, .. } = root.view_type {
+                assert_eq!(
+                    children[0].on_click_callback,
+                    Some(0x0001_0000),
+                    "secondary DEX index 0 must be disambiguated from primary DEX index 0"
+                );
+            } else {
+                panic!("expected ViewGroup root");
+            }
+            app.root_view = Some(root);
+
+            // Simulate VM-side TextView mutation that root_view has not yet observed
+            let after_txt = app.vm.allocate_string("After").unwrap();
+            app.vm
+                .dispatch_framework_method(&primary_dex, "Landroid/widget/TextView;", "setText", &[0, 1], &[tv_id, after_txt])
+                .unwrap();
+        }
+
+        let down = MotionEvent {
+            action: crate::view::MotionAction::Down,
+            x: 10,
+            y: 10,
+            timestamp_ms: 0,
+        };
+        let up = MotionEvent {
+            action: crate::view::MotionAction::Up,
+            x: 10,
+            y: 10,
+            timestamp_ms: 16,
+        };
+        assert_eq!(manager.dispatch_touch_checked(pid, &down), Ok(true));
+        assert_eq!(manager.dispatch_touch_checked(pid, &up), Ok(true));
+
+        let app = manager.apps.get(&pid).unwrap();
+        // Secondary DEX's onClick ran (loading "clicked_from_sec"), not primary's onCreate ("lifecycle").
+        assert_eq!(
+            app.vm.string_registers[0].as_deref(),
+            Some("clicked_from_sec")
+        );
+        let refreshed = app.root_view.as_ref().expect("refreshed root_view");
+        assert_eq!(refreshed.bounds.width(), 360);
+        assert_eq!(refreshed.bounds.height(), 640);
+        if let crate::view::ViewType::ViewGroup { ref children, .. } = refreshed.view_type {
+            assert!(matches!(
+                &children[1].view_type,
+                crate::view::ViewType::TextView { text, .. } if text == "After"
+            ));
+        } else {
+            panic!("expected ViewGroup root after refresh");
+        }
     }
 }

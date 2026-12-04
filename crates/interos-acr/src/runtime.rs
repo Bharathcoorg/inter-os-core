@@ -10,9 +10,11 @@
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use crate::binder::Parcel;
 use interos_android_format::dex::*;
+use interos_android_format::resources::{ResourceTable, ResourceValue};
 
 /// Errors encountered during Dalvik bytecode execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -425,6 +427,8 @@ impl DalvikObject {
 pub const DEFAULT_HEAP_MAX_BYTES: usize = 16 * 1024 * 1024; // 16 MB default quota
 pub const MAX_HEAP_CEILING_BYTES: usize = 64 * 1024 * 1024; // 64 MB maximum ceiling
 pub const MAX_REGISTERS_LIMIT: usize = 2048;
+/// Reserved DalvikObject field slot holding an application click DEX index (0 = primary, 1+ = secondary[idx - 1]).
+const FIELD_ON_CLICK_DEX: u16 = 0xFFFD;
 /// Reserved DalvikObject field slot holding an application click method handle.
 const FIELD_ON_CLICK_METHOD: u16 = 0xFFFE;
 
@@ -484,6 +488,10 @@ pub struct DalvikVmState {
     /// put one application's files where another application could reach
     /// them.
     pub private_data_dir: String,
+    pub package_name: String,
+    pub resource_table: Option<ResourceTable>,
+    primary_dex: Option<Arc<DexPackage>>,
+    secondary_dexes: Vec<Arc<DexPackage>>,
     pub heap_max_bytes: usize,
     pub heap_used_bytes: usize,
     pub gc_trigger_threshold_bytes: usize,
@@ -835,6 +843,10 @@ impl DalvikVmState {
             initialized_classes: BTreeSet::new(),
             granted_permissions: BTreeSet::new(),
             private_data_dir: String::new(),
+            package_name: String::new(),
+            resource_table: None,
+            primary_dex: None,
+            secondary_dexes: Vec::new(),
             heap_max_bytes: DEFAULT_HEAP_MAX_BYTES,
             heap_used_bytes: 0,
             gc_trigger_threshold_bytes: DEFAULT_HEAP_MAX_BYTES * 3 / 4,
@@ -860,6 +872,72 @@ impl DalvikVmState {
     /// the package name the manifest declared.
     pub fn set_private_data_dir(&mut self, dir: String) {
         self.private_data_dir = dir;
+    }
+
+    /// Sets the application package name reported by `Context.getPackageName()`.
+    pub fn set_package_name(&mut self, name: &str) {
+        self.package_name = String::from(name);
+    }
+
+    /// Attaches the parsed `resources.arsc` table for `Resources` and `TextView.setText(resId)`.
+    pub fn set_resource_table(&mut self, table: ResourceTable) {
+        self.resource_table = Some(table);
+    }
+
+    /// Attaches the primary `classes.dex` for reverse cross-DEX calls from secondary DEXes.
+    pub fn set_primary_dex(&mut self, dex: DexPackage) {
+        self.primary_dex = Some(Arc::new(dex));
+    }
+
+    /// Attaches secondary DEX packages (`classes2.dex`, ...) for cross-DEX invocation and click callbacks.
+    pub fn set_secondary_dexes(&mut self, dexes: Vec<DexPackage>) {
+        self.secondary_dexes = dexes.into_iter().map(Arc::new).collect();
+    }
+
+    /// Invokes a method by locating the DEX package in `dexes` that defines it.
+    pub fn invoke_method_in_dexes(
+        &mut self,
+        dexes: &[DexPackage],
+        class_name: &str,
+        method_name: &str,
+    ) -> Result<u32, DalvikVmError> {
+        let target_dex = dexes
+            .iter()
+            .find(|d| {
+                d.methods.iter().any(|m| {
+                    m.class_name == class_name && m.method_name == method_name && m.code_offset > 0
+                })
+            })
+            .or_else(|| {
+                dexes.iter().find(|d| {
+                    d.methods
+                        .iter()
+                        .any(|m| m.class_name == class_name && m.method_name == method_name)
+                })
+            })
+            .ok_or(DalvikVmError::MethodNotFound)?;
+        self.invoke_method(target_dex, class_name, method_name)
+    }
+
+    fn resolve_resource_value(&self, mut res_id: u32) -> Option<&ResourceValue> {
+        let table = self.resource_table.as_ref()?;
+        for _ in 0..8 {
+            let val = table.get_value(res_id)?;
+            match val {
+                ResourceValue::Reference(next_id) if *next_id != res_id => {
+                    res_id = *next_id;
+                }
+                _ => return Some(val),
+            }
+        }
+        None
+    }
+
+    fn resolve_resource_string(&self, res_id: u32) -> Option<String> {
+        match self.resolve_resource_value(res_id)? {
+            ResourceValue::String(s) => Some(s.clone()),
+            _ => None,
+        }
     }
 
     /// Sets the sandboxed Android caller identity for VFS operations.
@@ -1362,7 +1440,7 @@ impl DalvikVmState {
     }
 
     /// Allocates an actual VM-local object identity; IDs are never reused during this VM's life.
-    fn allocate_object(&mut self, class_descriptor: &str) -> Result<u32, DalvikVmError> {
+    pub(crate) fn allocate_object(&mut self, class_descriptor: &str) -> Result<u32, DalvikVmError> {
         let est_size = 64 + class_descriptor.len();
         if self.heap_used_bytes.saturating_add(est_size) > self.gc_trigger_threshold_bytes {
             self.gc_mark_and_sweep();
@@ -1623,9 +1701,16 @@ impl DalvikVmState {
                     } else {
                         None
                     };
-                    let text = self
-                        .resolve_string_arg(dex, arg_values.get(1).copied().unwrap_or(0), shadow)
-                        .unwrap_or_default();
+                    let arg1 = arg_values.get(1).copied().unwrap_or(0);
+                    let text = if let Some(s) = shadow {
+                        String::from(s)
+                    } else if let Some(s) = self.get_string_payload(arg1) {
+                        s
+                    } else if let Some(s) = self.resolve_resource_string(arg1) {
+                        s
+                    } else {
+                        dex.get_string_slice(arg1).map(String::from).unwrap_or_default()
+                    };
                     if let Ok(obj) = self.get_object_mut(receiver) {
                         if let ObjectPayload::View { text: slot, .. } = &mut obj.payload {
                             *slot = text;
@@ -1664,23 +1749,20 @@ impl DalvikVmState {
                     if receiver == 0 {
                         return Err(self.throw_npe(Some("Null receiver in View.setOnClickListener")));
                     }
-                    // Resolve the listener's application-defined onClick method handle.
+                    // Resolve the listener's application-defined onClick method handle across DEXes.
                     let listener = arg_values.get(1).copied().unwrap_or(0);
-                    let handle = if listener != 0 {
+                    let (dex_idx, handle) = if listener != 0 {
                         if let Ok(lobj) = self.get_object(listener) {
                             let desc = lobj.class_descriptor.clone();
-                            dex.methods
-                                .iter()
-                                .find(|m| m.class_name == desc && m.method_name == "onClick")
-                                .map(|m| m.method_index as u32)
-                                .unwrap_or(0)
+                            self.resolve_on_click_method(dex, &desc)
                         } else {
-                            0
+                            (0, 0)
                         }
                     } else {
-                        0
+                        (0, 0)
                     };
                     if let Ok(obj) = self.get_object_mut(receiver) {
+                        obj.set_field(FIELD_ON_CLICK_DEX, dex_idx);
                         obj.set_field(FIELD_ON_CLICK_METHOD, handle);
                     }
                     self.last_return_value = 0;
@@ -1742,9 +1824,10 @@ impl DalvikVmState {
         };
         // Carry the application click callback (set via setOnClickListener) onto
         // the render node so a touch can execute the real DEX method.
+        let click_dex = obj.get_field(FIELD_ON_CLICK_DEX);
         let click_handle = obj.get_field(FIELD_ON_CLICK_METHOD);
-        if click_handle != 0 {
-            view.on_click_callback = Some(click_handle);
+        if click_handle != 0 || click_dex != 0 {
+            view.on_click_callback = Some((click_dex << 16) | (click_handle & 0xFFFF));
         }
         for &child_id in children {
             if let Some(child) = self.build_view_inner(child_id, depth + 1, visited) {
@@ -1758,6 +1841,217 @@ impl DalvikVmState {
     /// driven through the VM view model.
     pub fn content_view_id(&self) -> Option<u32> {
         self.content_view_id
+    }
+
+    fn resolve_on_click_method(&self, dex: &DexPackage, desc: &str) -> (u32, u32) {
+        if let Some(m) = dex
+            .methods
+            .iter()
+            .find(|m| m.class_name == desc && m.method_name == "onClick")
+        {
+            let idx = self
+                .secondary_dexes
+                .iter()
+                .position(|sec| sec.raw == dex.raw)
+                .map(|i| (i + 1) as u32)
+                .unwrap_or(0);
+            return (idx, m.method_index as u32);
+        }
+        if let Some(ref primary) = self.primary_dex {
+            if let Some(m) = primary
+                .methods
+                .iter()
+                .find(|m| m.class_name == desc && m.method_name == "onClick")
+            {
+                return (0, m.method_index as u32);
+            }
+        }
+        for (i, sec) in self.secondary_dexes.iter().enumerate() {
+            if let Some(m) = sec
+                .methods
+                .iter()
+                .find(|m| m.class_name == desc && m.method_name == "onClick")
+            {
+                return ((i + 1) as u32, m.method_index as u32);
+            }
+        }
+        (0, 0)
+    }
+
+    fn dispatch_resources_method(
+        &mut self,
+        method_name: &str,
+        arg_values: &[u32],
+    ) -> Result<u32, DalvikVmError> {
+        match method_name {
+            "<init>" => {
+                self.last_return_value = 0;
+                self.last_return_string = None;
+                Ok(0)
+            }
+            "getString" | "getText" => {
+                let res_id = arg_values.get(1).copied().ok_or(DalvikVmError::InvalidBytecode)?;
+                if let Some(s) = self.resolve_resource_string(res_id) {
+                    let id = self.allocate_string(&s)?;
+                    self.last_return_value = id;
+                    self.last_return_string = Some(s);
+                    Ok(id)
+                } else {
+                    Err(self.throw_exception(
+                        "Landroid/content/res/Resources$NotFoundException;",
+                        Some("String resource ID not found"),
+                    ))
+                }
+            }
+            "getColor" => {
+                let res_id = arg_values.get(1).copied().ok_or(DalvikVmError::InvalidBytecode)?;
+                match self.resolve_resource_value(res_id) {
+                    Some(ResourceValue::Color(c)) => {
+                        let color = *c;
+                        self.last_return_value = color;
+                        self.last_return_string = None;
+                        Ok(color)
+                    }
+                    _ => Err(self.throw_exception(
+                        "Landroid/content/res/Resources$NotFoundException;",
+                        Some("Color resource ID not found"),
+                    )),
+                }
+            }
+            "getInteger" => {
+                let res_id = arg_values.get(1).copied().ok_or(DalvikVmError::InvalidBytecode)?;
+                match self.resolve_resource_value(res_id) {
+                    Some(ResourceValue::Integer(v)) => {
+                        let val = *v as u32;
+                        self.last_return_value = val;
+                        self.last_return_string = None;
+                        Ok(val)
+                    }
+                    _ => Err(self.throw_exception(
+                        "Landroid/content/res/Resources$NotFoundException;",
+                        Some("Integer resource ID not found"),
+                    )),
+                }
+            }
+            "getBoolean" => {
+                let res_id = arg_values.get(1).copied().ok_or(DalvikVmError::InvalidBytecode)?;
+                match self.resolve_resource_value(res_id) {
+                    Some(ResourceValue::Boolean(b)) => {
+                        let val = if *b { 1 } else { 0 };
+                        self.last_return_value = val;
+                        self.last_return_string = None;
+                        Ok(val)
+                    }
+                    _ => Err(self.throw_exception(
+                        "Landroid/content/res/Resources$NotFoundException;",
+                        Some("Boolean resource ID not found"),
+                    )),
+                }
+            }
+            _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+        }
+    }
+
+    fn dispatch_context_method(
+        &mut self,
+        dex: &DexPackage,
+        method_name: &str,
+        arg_registers: &[usize],
+        arg_values: &[u32],
+    ) -> Result<u32, DalvikVmError> {
+        match method_name {
+            "getSharedPreferences" => {
+                let name_shadow = if arg_registers.len() > 1 && arg_registers[1] < self.string_registers.len() {
+                    self.string_registers[arg_registers[1]].as_deref()
+                } else {
+                    None
+                };
+                let name = if arg_values.len() > 1 {
+                    self.resolve_string_arg(dex, arg_values[1], name_shadow).unwrap_or_else(|| String::from("default"))
+                } else {
+                    String::from("default")
+                };
+                let existing = self.objects.iter().find(|o| {
+                    if let ObjectPayload::SharedPreferences { name: n, .. } = &o.payload {
+                        n == &name
+                    } else {
+                        false
+                    }
+                }).map(|o| o.id);
+
+                let sp_id = match existing {
+                    Some(id) => id,
+                    None => {
+                        let id = self.allocate_object("Landroid/content/SharedPreferences;")?;
+                        if let Ok(obj) = self.get_object_mut(id) {
+                            obj.payload = ObjectPayload::SharedPreferences {
+                                name,
+                                values: BTreeMap::new(),
+                            };
+                        }
+                        id
+                    }
+                };
+                self.last_return_value = sp_id;
+                self.last_return_string = None;
+                Ok(sp_id)
+            }
+            "getFilesDir" => {
+                let path = if self.private_data_dir.is_empty() {
+                    String::from("/data/data/files")
+                } else {
+                    self.private_data_dir.clone()
+                };
+                let f_id = self.allocate_object("Ljava/io/File;")?;
+                if let Ok(obj) = self.get_object_mut(f_id) {
+                    obj.payload = ObjectPayload::File { path };
+                }
+                self.last_return_value = f_id;
+                self.last_return_string = None;
+                Ok(f_id)
+            }
+            "getCacheDir" => {
+                let path = if self.private_data_dir.is_empty() {
+                    String::from("/data/data/cache")
+                } else {
+                    alloc::format!("{}/cache", self.private_data_dir)
+                };
+                let f_id = self.allocate_object("Ljava/io/File;")?;
+                if let Ok(obj) = self.get_object_mut(f_id) {
+                    obj.payload = ObjectPayload::File { path };
+                }
+                self.last_return_value = f_id;
+                self.last_return_string = None;
+                Ok(f_id)
+            }
+            "getPackageName" => {
+                let pkg = if self.package_name.is_empty() {
+                    String::from("org.interos.acr")
+                } else {
+                    self.package_name.clone()
+                };
+                let id = self.allocate_string(&pkg)?;
+                self.last_return_value = id;
+                self.last_return_string = Some(pkg);
+                Ok(id)
+            }
+            "getResources" => {
+                let existing = self
+                    .objects
+                    .iter()
+                    .find(|o| o.class_descriptor == "Landroid/content/res/Resources;")
+                    .map(|o| o.id);
+                let res_id = match existing {
+                    Some(id) => id,
+                    None => self.allocate_object("Landroid/content/res/Resources;")?,
+                };
+                self.last_return_value = res_id;
+                self.last_return_string = None;
+                Ok(res_id)
+            }
+            "getString" | "getText" => self.dispatch_resources_method(method_name, arg_values),
+            _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+        }
     }
 
     /// Renders the Activity content view as a real [`crate::view::View`] tree
@@ -3821,90 +4115,27 @@ impl DalvikVmState {
                     _ => Err(DalvikVmError::UnsupportedFrameworkApi),
                 }
             }
-            "android/content/Context" | "android/content/ContextWrapper" => {
-                match method_name {
-                    "getSharedPreferences" => {
-                        let name_shadow = if arg_registers.len() > 1 && arg_registers[1] < self.string_registers.len() {
-                            self.string_registers[arg_registers[1]].as_deref()
-                        } else {
-                            None
-                        };
-                        let name = if arg_values.len() > 1 {
-                            self.resolve_string_arg(dex, arg_values[1], name_shadow).unwrap_or_else(|| String::from("default"))
-                        } else {
-                            String::from("default")
-                        };
-                        let existing = self.objects.iter().find(|o| {
-                            if let ObjectPayload::SharedPreferences { name: n, .. } = &o.payload {
-                                n == &name
-                            } else {
-                                false
-                            }
-                        }).map(|o| o.id);
-
-                        let sp_id = match existing {
-                            Some(id) => id,
-                            None => {
-                                let id = self.allocate_object("Landroid/content/SharedPreferences;")?;
-                                if let Ok(obj) = self.get_object_mut(id) {
-                                    obj.payload = ObjectPayload::SharedPreferences {
-                                        name,
-                                        values: BTreeMap::new(),
-                                    };
-                                }
-                                id
-                            }
-                        };
-                        self.last_return_value = sp_id;
-                        self.last_return_string = None;
-                        Ok(sp_id)
-                    }
-                    "getFilesDir" => {
-                        // WHY the path is made before the object is borrowed:
-                        // the object's payload is filled through a mutable
-                        // borrow of the VM, and the directory it names is read
-                        // from the VM as well.
-                        let path = if self.private_data_dir.is_empty() {
-                            String::from("/data/data/files")
-                        } else {
-                            self.private_data_dir.clone()
-                        };
-                        let f_id = self.allocate_object("Ljava/io/File;")?;
-                        if let Ok(obj) = self.get_object_mut(f_id) {
-                            // WHY the application's own directory: the files
-                            // this path names belong to this application alone.
-                            // The generic path is the fallback for a VM that
-                            // was never given an identity, and it says the
-                            // same thing the context-free surface says.
-                            obj.payload = ObjectPayload::File { path };
-                        }
-                        self.last_return_value = f_id;
-                        self.last_return_string = None;
-                        Ok(f_id)
-                    }
-                    "getCacheDir" => {
-                        let path = if self.private_data_dir.is_empty() {
-                            String::from("/data/data/cache")
-                        } else {
-                            alloc::format!("{}/cache", self.private_data_dir)
-                        };
-                        let f_id = self.allocate_object("Ljava/io/File;")?;
-                        if let Ok(obj) = self.get_object_mut(f_id) {
-                            obj.payload = ObjectPayload::File { path };
-                        }
-                        self.last_return_value = f_id;
-                        self.last_return_string = None;
-                        Ok(f_id)
-                    }
-                    "getPackageName" => {
-                        let pkg = String::from("org.interos.acr");
-                        let id = self.allocate_string(&pkg)?;
-                        self.last_return_value = id;
-                        self.last_return_string = Some(pkg);
-                        Ok(id)
-                    }
-                    _ => Err(DalvikVmError::UnsupportedFrameworkApi),
-                }
+            "android/content/res/Resources" => {
+                self.dispatch_resources_method(method_name, arg_values)
+            }
+            "android/content/Context"
+            | "android/content/ContextWrapper"
+            | "android/view/ContextThemeWrapper" => {
+                self.dispatch_context_method(dex, method_name, arg_registers, arg_values)
+            }
+            "android/app/Activity"
+                if matches!(
+                    method_name,
+                    "getResources"
+                        | "getString"
+                        | "getText"
+                        | "getPackageName"
+                        | "getFilesDir"
+                        | "getCacheDir"
+                        | "getSharedPreferences"
+                ) =>
+            {
+                self.dispatch_context_method(dex, method_name, arg_registers, arg_values)
             }
             _ => {
                 let string_args = [
@@ -4094,6 +4325,292 @@ impl DalvikVmState {
     /// Checks if a source class is compatible with/assignable to target class descriptor.
     pub fn is_type_compatible(&self, dex: &DexPackage, source_desc: &str, target_desc: &str) -> bool {
         is_type_compatible(dex, source_desc, target_desc)
+    }
+
+    fn resolve_method_id_ref(dex: &DexPackage, method_index: usize) -> Option<(String, String, String)> {
+        if let Some(m) = dex.methods.iter().find(|m| m.method_index == method_index) {
+            return Some((m.class_name.clone(), m.method_name.clone(), m.proto_shorty.clone()));
+        }
+        let method_ids_size = u32::from_le(dex.header.method_ids_size) as usize;
+        if method_index >= method_ids_size {
+            return None;
+        }
+        let method_ids_off = u32::from_le(dex.header.method_ids_off) as usize;
+        let pos = method_ids_off.checked_add(method_index.checked_mul(8)?)?;
+        let end = pos.checked_add(8)?;
+        if end > dex.raw.len() {
+            return None;
+        }
+        let class_idx = u16::from_le_bytes([dex.raw[pos], dex.raw[pos + 1]]) as usize;
+        let proto_idx = u16::from_le_bytes([dex.raw[pos + 2], dex.raw[pos + 3]]) as usize;
+        let name_idx = u32::from_le_bytes([
+            dex.raw[pos + 4],
+            dex.raw[pos + 5],
+            dex.raw[pos + 6],
+            dex.raw[pos + 7],
+        ]) as usize;
+        let class_name = dex.types.get(class_idx)?.clone();
+        let method_name = dex.strings.get(name_idx)?.clone();
+        let proto_ids_size = u32::from_le(dex.header.proto_ids_size) as usize;
+        let proto_shorty = if proto_idx < proto_ids_size {
+            let proto_ids_off = u32::from_le(dex.header.proto_ids_off) as usize;
+            let ppos = proto_ids_off.checked_add(proto_idx.checked_mul(12)?)?;
+            if ppos + 4 <= dex.raw.len() {
+                let shorty_idx = u32::from_le_bytes([
+                    dex.raw[ppos],
+                    dex.raw[ppos + 1],
+                    dex.raw[ppos + 2],
+                    dex.raw[ppos + 3],
+                ]) as usize;
+                dex.strings.get(shorty_idx).cloned().unwrap_or_default()
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        Some((class_name, method_name, proto_shorty))
+    }
+
+    fn find_method_in_dex<'a>(
+        dex: &'a DexPackage,
+        class_name: &str,
+        method_name: &str,
+        proto_shorty: &str,
+        require_code: bool,
+        virtual_only: bool,
+    ) -> Option<&'a DexMethod> {
+        let mut fallback: Option<&'a DexMethod> = None;
+        for m in &dex.methods {
+            if m.class_name != class_name || m.method_name != method_name {
+                continue;
+            }
+            if virtual_only && m.is_direct {
+                continue;
+            }
+            if require_code && m.code_offset == 0 {
+                continue;
+            }
+            if !proto_shorty.is_empty() && m.proto_shorty == proto_shorty {
+                return Some(m);
+            }
+            if fallback.is_none() {
+                fallback = Some(m);
+            }
+        }
+        if proto_shorty.is_empty() || !virtual_only {
+            fallback
+        } else {
+            None
+        }
+    }
+
+    fn find_superclass_across_dexes(&self, dex: &DexPackage, class_desc: &str) -> Option<String> {
+        if let Some(s) = find_dex_superclass(dex, class_desc) {
+            return Some(String::from(s));
+        }
+        if let Some(ref primary) = self.primary_dex {
+            if let Some(s) = find_dex_superclass(primary, class_desc) {
+                return Some(String::from(s));
+            }
+        }
+        for sec in &self.secondary_dexes {
+            if let Some(s) = find_dex_superclass(sec, class_desc) {
+                return Some(String::from(s));
+            }
+        }
+        get_framework_superclass(class_desc).map(String::from)
+    }
+
+    fn resolve_invoke_target(
+        &self,
+        dex: &DexPackage,
+        target_class: &str,
+        target_method: &str,
+        target_proto: &str,
+        is_virtual: bool,
+        arg_vals: &[u32],
+    ) -> Result<(usize, String, String, u16, u16), DalvikVmError> {
+        // Virtual dispatch across current, primary, and secondary DEXes.
+        if is_virtual && !arg_vals.is_empty() {
+            let receiver_id = arg_vals[0];
+            if receiver_id == 0 {
+                return Err(DalvikVmError::NullPointerDereference);
+            }
+            if let Ok(receiver_obj) = self.get_object(receiver_id) {
+                let receiver_class = receiver_obj.class_descriptor.clone();
+                if receiver_class != target_class {
+                    let mut curr = receiver_class;
+                    for _ in 0..32 {
+                        for (dex_slot, cand) in core::iter::once((0usize, dex))
+                            .chain(self.primary_dex.as_deref().map(|p| (1usize, p)))
+                            .chain(self.secondary_dexes.iter().enumerate().map(|(i, s)| (i + 2, s.as_ref())))
+                        {
+                            if let Some(m) = Self::find_method_in_dex(
+                                cand,
+                                &curr,
+                                target_method,
+                                target_proto,
+                                false,
+                                true,
+                            ) {
+                                return Ok((
+                                    dex_slot,
+                                    m.class_name.clone(),
+                                    m.method_name.clone(),
+                                    m.registers_size,
+                                    m.ins_size,
+                                ));
+                            }
+                        }
+                        if let Some(super_desc) = self.find_superclass_across_dexes(dex, &curr) {
+                            curr = super_desc;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Direct/static/super/non-overridden target: prefer a DEX that defines code_offset > 0.
+        for require_code in [true, false] {
+            for (dex_slot, cand) in core::iter::once((0usize, dex))
+                .chain(self.primary_dex.as_deref().map(|p| (1usize, p)))
+                .chain(self.secondary_dexes.iter().enumerate().map(|(i, s)| (i + 2, s.as_ref())))
+            {
+                if let Some(m) = Self::find_method_in_dex(
+                    cand,
+                    target_class,
+                    target_method,
+                    target_proto,
+                    require_code,
+                    false,
+                ) {
+                    return Ok((
+                        dex_slot,
+                        m.class_name.clone(),
+                        m.method_name.clone(),
+                        m.registers_size,
+                        m.ins_size,
+                    ));
+                }
+            }
+        }
+
+        Err(DalvikVmError::MethodNotFound)
+    }
+
+    fn execute_invoke(
+        &mut self,
+        dex: &DexPackage,
+        code_offset: usize,
+        pc: usize,
+        method_index: usize,
+        is_virtual: bool,
+        arg_registers: &[usize],
+    ) -> Result<Option<usize>, DalvikVmError> {
+        let (target_class, target_method, target_proto) =
+            Self::resolve_method_id_ref(dex, method_index)
+                .ok_or(DalvikVmError::MethodNotFound)?;
+        let is_framework = target_class.starts_with("Landroid/")
+            || target_class.starts_with("Landroidx/")
+            || target_class.starts_with("Lcom/google/android/gms/")
+            || target_class.starts_with("Ljava/")
+            || target_class.starts_with("Ljavax/");
+        let arg_vals: Vec<u32> = arg_registers.iter().map(|&r| self.registers[r]).collect();
+
+        let invoke_res = if is_framework {
+            self.dispatch_framework_method(
+                dex,
+                &target_class,
+                &target_method,
+                arg_registers,
+                &arg_vals,
+            )
+            .map(|value| {
+                self.last_return_value = value;
+                value
+            })
+        } else {
+            let (dex_slot, resolved_class, resolved_method, reg_sz, ins_sz) = match self
+                .resolve_invoke_target(
+                    dex,
+                    &target_class,
+                    &target_method,
+                    &target_proto,
+                    is_virtual,
+                    &arg_vals,
+                ) {
+                Ok(found) => found,
+                Err(DalvikVmError::NullPointerDereference) => {
+                    return Err(self.throw_npe(Some("Null receiver for virtual invoke")));
+                }
+                Err(e) => return Err(e),
+            };
+            let target_registers_size = reg_sz as usize;
+            let target_ins_size = ins_sz as usize;
+            if arg_registers.len() != target_ins_size
+                || target_ins_size > target_registers_size
+                || target_registers_size > MAX_REGISTERS_LIMIT
+            {
+                return Err(DalvikVmError::InvalidBytecode);
+            }
+            let caller_registers = self.registers.clone();
+            let caller_strings = self.string_registers.clone();
+            let base = target_registers_size - target_ins_size;
+            let frame_len = target_registers_size.max(32);
+            self.registers = alloc::vec![0u32; frame_len];
+            self.string_registers = alloc::vec![None; frame_len];
+            for (i, &arg_reg) in arg_registers.iter().enumerate() {
+                self.registers[base + i] = caller_registers[arg_reg];
+                if arg_reg < caller_strings.len() {
+                    self.string_registers[base + i] = caller_strings[arg_reg].clone();
+                }
+            }
+            let result = match dex_slot {
+                0 => self.invoke_method(dex, &resolved_class, &resolved_method),
+                1 => {
+                    let p = Arc::clone(self.primary_dex.as_ref().ok_or(DalvikVmError::MethodNotFound)?);
+                    self.invoke_method(&p, &resolved_class, &resolved_method)
+                }
+                slot => {
+                    let s = Arc::clone(
+                        self.secondary_dexes
+                            .get(slot - 2)
+                            .ok_or(DalvikVmError::MethodNotFound)?,
+                    );
+                    self.invoke_method(&s, &resolved_class, &resolved_method)
+                }
+            };
+            self.registers = caller_registers;
+            self.string_registers = caller_strings;
+            result.map(|val| {
+                self.last_return_value = val;
+                self.last_return_string = None;
+                val
+            })
+        };
+
+        match invoke_res {
+            Ok(_) => Ok(None),
+            Err(DalvikVmError::UnhandledException(ex_id)) => {
+                if code_offset > 0 {
+                    let ex_class = self
+                        .get_object(ex_id)
+                        .map(|o| o.class_descriptor.clone())
+                        .ok();
+                    if let Some(handler_pc) =
+                        find_catch_handler(dex, code_offset, pc, ex_class.as_deref())
+                    {
+                        self.pending_exception = Some(ex_id);
+                        return Ok(Some(handler_pc));
+                    }
+                }
+                Err(DalvikVmError::UnhandledException(ex_id))
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Interprets a sequence of Dalvik bytecode instructions directly.
@@ -4489,96 +5006,17 @@ impl DalvikVmState {
                         return Err(DalvikVmError::RegisterOutOfBounds);
                     }
                     let method_index = u16::from_le_bytes([insns[pc + 2], insns[pc + 3]]) as usize;
-                    let target = dex.methods.iter().find(|m| m.method_index == method_index)
-                        .ok_or(DalvikVmError::MethodNotFound)?;
-                    let target_class = target.class_name.clone();
-                    let target_method = target.method_name.clone();
-                    let is_framework = target_class.starts_with("Landroid/")
-                        || target_class.starts_with("Landroidx/")
-                        || target_class.starts_with("Lcom/google/android/gms/")
-                        || target_class.starts_with("Ljava/")
-                        || target_class.starts_with("Ljavax/");
-                    let arg_vals: Vec<u32> = arg_registers[..arg_count].iter().map(|&r| self.registers[r]).collect();
-
-                    if is_framework {
-                        match self.dispatch_framework_method(dex, &target_class, &target_method, &arg_registers[..arg_count], &arg_vals) {
-                            Ok(value) => {
-                                self.last_return_value = value;
-                            }
-                            Err(DalvikVmError::UnhandledException(ex_id)) => {
-                                if code_offset > 0 {
-                                    let ex_class = self.get_object(ex_id).map(|o| o.class_descriptor.clone()).ok();
-                                    if let Some(handler_pc) = find_catch_handler(dex, code_offset, pc, ex_class.as_deref()) {
-                                        self.pending_exception = Some(ex_id);
-                                        pc = handler_pc;
-                                        continue;
-                                    }
-                                }
-                                return Err(DalvikVmError::UnhandledException(ex_id));
-                            }
-                            Err(e) => return Err(e),
-                        }
-                    } else {
-                        // Virtual dispatch resolution for application classes
-                        let mut resolved_class = target.class_name.clone();
-                        let mut resolved_method = target.method_name.clone();
-                        let mut target_m = target;
-
-                        if (opcode == OP_INVOKE_VIRTUAL || opcode == OP_INVOKE_INTERFACE) && arg_count > 0 {
-                            let receiver_id = arg_vals[0];
-                            if receiver_id == 0 {
-                                return Err(self.throw_npe(Some("Null receiver for virtual invoke")));
-                            }
-                            if let Ok(receiver_obj) = self.get_object(receiver_id) {
-                                let receiver_class = &receiver_obj.class_descriptor;
-                                if receiver_class != &target.class_name {
-                                    if let Some(override_m) = self.resolve_virtual_method(dex, receiver_class, &target.method_name, &target.proto_shorty) {
-                                        resolved_class = override_m.class_name.clone();
-                                        resolved_method = override_m.method_name.clone();
-                                        target_m = override_m;
-                                    }
-                                }
-                            }
-                        }
-
-                        let target_registers_size = target_m.registers_size as usize;
-                        let target_ins_size = target_m.ins_size as usize;
-                        if arg_count != target_ins_size || target_ins_size > target_registers_size || target_registers_size > MAX_REGISTERS_LIMIT {
-                            return Err(DalvikVmError::InvalidBytecode);
-                        }
-                        let caller_registers = self.registers.clone();
-                        let caller_strings = self.string_registers.clone();
-                        let base = target_registers_size - target_ins_size;
-                        let frame_len = target_registers_size.max(32);
-                        self.registers = alloc::vec![0u32; frame_len];
-                        self.string_registers = alloc::vec![None; frame_len];
-                        for i in 0..arg_count {
-                            self.registers[base + i] = caller_registers[arg_registers[i]];
-                            if arg_registers[i] < caller_strings.len() {
-                                self.string_registers[base + i] = caller_strings[arg_registers[i]].clone();
-                            }
-                        }
-                        let result = self.invoke_method(dex, &resolved_class, &resolved_method);
-                        self.registers = caller_registers;
-                        self.string_registers = caller_strings;
-                        match result {
-                            Ok(val) => {
-                                self.last_return_value = val;
-                                self.last_return_string = None;
-                            }
-                            Err(DalvikVmError::UnhandledException(ex_id)) => {
-                                if code_offset > 0 {
-                                    let ex_class = self.get_object(ex_id).map(|o| o.class_descriptor.clone()).ok();
-                                    if let Some(handler_pc) = find_catch_handler(dex, code_offset, pc, ex_class.as_deref()) {
-                                        self.pending_exception = Some(ex_id);
-                                        pc = handler_pc;
-                                        continue;
-                                    }
-                                }
-                                return Err(DalvikVmError::UnhandledException(ex_id));
-                            }
-                            Err(e) => return Err(e),
-                        }
+                    let is_virtual = opcode == OP_INVOKE_VIRTUAL || opcode == OP_INVOKE_INTERFACE;
+                    if let Some(handler_pc) = self.execute_invoke(
+                        dex,
+                        code_offset,
+                        pc,
+                        method_index,
+                        is_virtual,
+                        &arg_registers[..arg_count],
+                    )? {
+                        pc = handler_pc;
+                        continue;
                     }
                     pc += 6;
                 }
@@ -4594,97 +5032,19 @@ impl DalvikVmState {
                     if first_reg.checked_add(arg_count).map_or(true, |end| end > method.registers_size as usize) {
                         return Err(DalvikVmError::RegisterOutOfBounds);
                     }
-                    let target = dex.methods.iter().find(|m| m.method_index == method_index)
-                        .ok_or(DalvikVmError::MethodNotFound)?;
-                    let target_class = target.class_name.clone();
-                    let target_method = target.method_name.clone();
-                    let is_framework = target_class.starts_with("Landroid/")
-                        || target_class.starts_with("Landroidx/")
-                        || target_class.starts_with("Lcom/google/android/gms/")
-                        || target_class.starts_with("Ljava/")
-                        || target_class.starts_with("Ljavax/");
                     let arg_regs: Vec<usize> = (first_reg..first_reg + arg_count).collect();
-                    let arg_vals: Vec<u32> = arg_regs.iter().map(|&r| self.registers[r]).collect();
-
-                    if is_framework {
-                        match self.dispatch_framework_method(dex, &target_class, &target_method, &arg_regs, &arg_vals) {
-                            Ok(value) => {
-                                self.last_return_value = value;
-                            }
-                            Err(DalvikVmError::UnhandledException(ex_id)) => {
-                                if code_offset > 0 {
-                                    let ex_class = self.get_object(ex_id).map(|o| o.class_descriptor.clone()).ok();
-                                    if let Some(handler_pc) = find_catch_handler(dex, code_offset, pc, ex_class.as_deref()) {
-                                        self.pending_exception = Some(ex_id);
-                                        pc = handler_pc;
-                                        continue;
-                                    }
-                                }
-                                return Err(DalvikVmError::UnhandledException(ex_id));
-                            }
-                            Err(e) => return Err(e),
-                        }
-                    } else {
-                        // Virtual dispatch resolution for application classes
-                        let mut resolved_class = target.class_name.clone();
-                        let mut resolved_method = target.method_name.clone();
-                        let mut target_m = target;
-
-                        if (opcode == OP_INVOKE_VIRTUAL_RANGE || opcode == OP_INVOKE_INTERFACE_RANGE) && arg_count > 0 {
-                            let receiver_id = arg_vals[0];
-                            if receiver_id == 0 {
-                                return Err(self.throw_npe(Some("Null receiver for virtual invoke range")));
-                            }
-                            if let Ok(receiver_obj) = self.get_object(receiver_id) {
-                                let receiver_class = &receiver_obj.class_descriptor;
-                                if receiver_class != &target.class_name {
-                                    if let Some(override_m) = self.resolve_virtual_method(dex, receiver_class, &target.method_name, &target.proto_shorty) {
-                                        resolved_class = override_m.class_name.clone();
-                                        resolved_method = override_m.method_name.clone();
-                                        target_m = override_m;
-                                    }
-                                }
-                            }
-                        }
-
-                        let target_registers_size = target_m.registers_size as usize;
-                        let target_ins_size = target_m.ins_size as usize;
-                        if arg_count != target_ins_size || target_ins_size > target_registers_size || target_registers_size > MAX_REGISTERS_LIMIT {
-                            return Err(DalvikVmError::InvalidBytecode);
-                        }
-                        let caller_registers = self.registers.clone();
-                        let caller_strings = self.string_registers.clone();
-                        let base = target_registers_size - target_ins_size;
-                        let frame_len = target_registers_size.max(32);
-                        self.registers = alloc::vec![0u32; frame_len];
-                        self.string_registers = alloc::vec![None; frame_len];
-                        for i in 0..arg_count {
-                            self.registers[base + i] = caller_registers[first_reg + i];
-                            if (first_reg + i) < caller_strings.len() {
-                                self.string_registers[base + i] = caller_strings[first_reg + i].clone();
-                            }
-                        }
-                        let result = self.invoke_method(dex, &resolved_class, &resolved_method);
-                        self.registers = caller_registers;
-                        self.string_registers = caller_strings;
-                        match result {
-                            Ok(val) => {
-                                self.last_return_value = val;
-                                self.last_return_string = None;
-                            }
-                            Err(DalvikVmError::UnhandledException(ex_id)) => {
-                                if code_offset > 0 {
-                                    let ex_class = self.get_object(ex_id).map(|o| o.class_descriptor.clone()).ok();
-                                    if let Some(handler_pc) = find_catch_handler(dex, code_offset, pc, ex_class.as_deref()) {
-                                        self.pending_exception = Some(ex_id);
-                                        pc = handler_pc;
-                                        continue;
-                                    }
-                                }
-                                return Err(DalvikVmError::UnhandledException(ex_id));
-                            }
-                            Err(e) => return Err(e),
-                        }
+                    let is_virtual =
+                        opcode == OP_INVOKE_VIRTUAL_RANGE || opcode == OP_INVOKE_INTERFACE_RANGE;
+                    if let Some(handler_pc) = self.execute_invoke(
+                        dex,
+                        code_offset,
+                        pc,
+                        method_index,
+                        is_virtual,
+                        &arg_regs,
+                    )? {
+                        pc = handler_pc;
+                        continue;
                     }
                     pc += 6;
                 }
@@ -8149,6 +8509,380 @@ mod tests {
             vm.interpret_insns(&dex, 2, &overflow_insns),
             Err(DalvikVmError::InvalidBytecode)
         );
+    }
+
+    #[test]
+    fn resources_and_context_arsc_resolution_and_textview_settext_res_id() {
+        use interos_android_format::resources::{
+            create_test_resources_arsc, ResourceEntry, ResourceTable, ResourceValue,
+        };
+
+        let dex_bytes = create_test_dex("Lcom/android/dialer/MainActivity;", "onCreate", "dialer");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+        let mut vm = DalvikVmState::new();
+
+        // Default package name when unset
+        let default_pkg_id = vm
+            .dispatch_framework_method(&dex, "Landroid/content/Context;", "getPackageName", &[0], &[1])
+            .expect("default getPackageName");
+        assert_eq!(vm.get_string_payload(default_pkg_id).as_deref(), Some("org.interos.acr"));
+
+        // Parse real resources.arsc and add integer, boolean, and reference entries
+        let arsc_bytes = create_test_resources_arsc(
+            "com.android.dialer",
+            &[("app_name", "Phone")],
+            &[("dialer_blue", 0xFF1A_73E8)],
+        );
+        let mut table = ResourceTable::parse(&arsc_bytes).expect("parse resources.arsc");
+        let str_res_id = 0x7f04_0000u32;
+        let color_res_id = 0x7f05_0000u32;
+        let int_res_id = 0x7f06_0000u32;
+        let bool_res_id = 0x7f07_0000u32;
+        let ref_res_id = 0x7f08_0000u32;
+        assert_eq!(table.get_string(str_res_id), Some("Phone"));
+        assert_eq!(table.get_color(color_res_id), Some(0xFF1A_73E8));
+
+        let pkg = table.packages.get_mut(&0x7f).expect("app package 0x7f");
+        pkg.entries.insert(
+            (6, 0),
+            ResourceEntry {
+                key_name: String::from("max_recents"),
+                value: ResourceValue::Integer(42),
+            },
+        );
+        pkg.entries.insert(
+            (7, 0),
+            ResourceEntry {
+                key_name: String::from("enable_dialpad"),
+                value: ResourceValue::Boolean(true),
+            },
+        );
+        pkg.entries.insert(
+            (8, 0),
+            ResourceEntry {
+                key_name: String::from("app_title_alias"),
+                value: ResourceValue::Reference(str_res_id),
+            },
+        );
+
+        vm.set_package_name("com.android.dialer");
+        vm.set_resource_table(table);
+
+        // Context.getPackageName() returns the wired package name
+        let act_id = vm.allocate_object("Landroid/app/Activity;").unwrap();
+        let pkg_id = vm
+            .dispatch_framework_method(&dex, "Landroid/app/Activity;", "getPackageName", &[0], &[act_id])
+            .expect("Activity.getPackageName");
+        assert_eq!(vm.get_string_payload(pkg_id).as_deref(), Some("com.android.dialer"));
+
+        // Context.getResources() returns a lightweight Resources handle
+        let res_obj = vm
+            .dispatch_framework_method(&dex, "Landroid/content/Context;", "getResources", &[0], &[act_id])
+            .expect("Context.getResources");
+        assert!(res_obj > 0);
+        assert_eq!(
+            vm.get_object(res_obj).unwrap().class_descriptor,
+            "Landroid/content/res/Resources;"
+        );
+
+        // Resources.getString / getColor / getInteger / getBoolean + Context.getString + Reference
+        let s1 = vm
+            .dispatch_framework_method(
+                &dex,
+                "Landroid/content/res/Resources;",
+                "getString",
+                &[0, 1],
+                &[res_obj, str_res_id],
+            )
+            .unwrap();
+        assert_eq!(vm.get_string_payload(s1).as_deref(), Some("Phone"));
+
+        let s_ref = vm
+            .dispatch_framework_method(
+                &dex,
+                "Landroid/content/Context;",
+                "getString",
+                &[0, 1],
+                &[act_id, ref_res_id],
+            )
+            .unwrap();
+        assert_eq!(vm.get_string_payload(s_ref).as_deref(), Some("Phone"));
+
+        assert_eq!(
+            vm.dispatch_framework_method(
+                &dex,
+                "Landroid/content/res/Resources;",
+                "getColor",
+                &[0, 1],
+                &[res_obj, color_res_id],
+            ),
+            Ok(0xFF1A_73E8)
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(
+                &dex,
+                "Landroid/content/res/Resources;",
+                "getInteger",
+                &[0, 1],
+                &[res_obj, int_res_id],
+            ),
+            Ok(42)
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(
+                &dex,
+                "Landroid/content/res/Resources;",
+                "getBoolean",
+                &[0, 1],
+                &[res_obj, bool_res_id],
+            ),
+            Ok(1)
+        );
+
+        // Missing resource throws Resources$NotFoundException
+        let missing = vm.dispatch_framework_method(
+            &dex,
+            "Landroid/content/res/Resources;",
+            "getString",
+            &[0, 1],
+            &[res_obj, 0x7f99_9999],
+        );
+        assert!(matches!(missing, Err(DalvikVmError::UnhandledException(_))));
+        if let Err(DalvikVmError::UnhandledException(ex_id)) = missing {
+            assert_eq!(
+                vm.get_object(ex_id).unwrap().class_descriptor,
+                "Landroid/content/res/Resources$NotFoundException;"
+            );
+        }
+
+        // TextView.setText(resId) resolves ARSC string when no shadow/string object is present
+        let tv_id = vm.allocate_object("Landroid/widget/TextView;").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/TextView;", "<init>", &[0], &[tv_id])
+            .unwrap();
+        vm.string_registers[1] = None;
+        vm.dispatch_framework_method(
+            &dex,
+            "Landroid/widget/TextView;",
+            "setText",
+            &[0, 1],
+            &[tv_id, str_res_id],
+        )
+        .unwrap();
+        vm.dispatch_framework_method(
+            &dex,
+            "Landroid/app/Activity;",
+            "setContentView",
+            &[0, 1],
+            &[act_id, tv_id],
+        )
+        .unwrap();
+        let rendered = vm.content_view().expect("content view");
+        match rendered.view_type {
+            crate::view::ViewType::TextView { text, .. } => assert_eq!(text, "Phone"),
+            other => panic!("expected TextView, got {other:?}"),
+        }
+    }
+
+    /// Builds a minimal valid DEX with a single caller class `Lorg/example/Caller;`
+    /// whose `run()` method invokes external `Lorg/example/Target;->compute()I`
+    /// (present in `method_ids` at index 1, NOT in `class_defs`) and returns its result.
+    fn build_cross_dex_caller_dex() -> Vec<u8> {
+        let mut dex = Vec::new();
+        let strings = [
+            "Lorg/example/Caller;", // 0
+            "Lorg/example/Target;", // 1
+            "Ljava/lang/Object;",   // 2
+            "run",                  // 3
+            "compute",              // 4
+            "I",                    // 5
+        ];
+        // type_ids: 0 -> Caller, 1 -> Target, 2 -> Object
+        // proto_ids: 0 -> shorty "I" (ret type 0)
+        // method_ids: 0 -> Caller.run():I, 1 -> Target.compute():I
+        let string_ids_off = DEX_HEADER_SIZE;
+        let type_ids_off = string_ids_off + strings.len() * 4;
+        let proto_ids_off = type_ids_off + 3 * 4;
+        let method_ids_off = proto_ids_off + 12;
+        let class_defs_off = method_ids_off + 2 * 8;
+        let data_off = class_defs_off + 32;
+        dex.resize(data_off, 0);
+
+        let mut string_offsets = Vec::new();
+        for s in &strings {
+            string_offsets.push(dex.len() as u32);
+            let b = s.as_bytes();
+            dex.push(b.len() as u8);
+            dex.extend_from_slice(b);
+            dex.push(0);
+        }
+        while dex.len() % 4 != 0 {
+            dex.push(0);
+        }
+
+        // Code item for Caller.run():
+        // invoke-static {v0}, method@1 (Lorg/example/Target;->compute() with ins_size=1)
+        // move-result v0
+        // return v0
+        let code_off = dex.len() as u32;
+        dex.extend_from_slice(&2u16.to_le_bytes()); // registers_size = 2
+        dex.extend_from_slice(&0u16.to_le_bytes()); // ins_size = 0
+        dex.extend_from_slice(&1u16.to_le_bytes()); // outs_size = 1
+        dex.extend_from_slice(&0u16.to_le_bytes()); // tries_size = 0
+        dex.extend_from_slice(&0u32.to_le_bytes()); // debug_info_off = 0
+        dex.extend_from_slice(&5u32.to_le_bytes()); // insns_size = 5 code units
+        dex.extend_from_slice(&[OP_INVOKE_STATIC, 0x10, 0x01, 0x00, 0x00, 0x00]); // 3 units
+        dex.extend_from_slice(&[OP_MOVE_RESULT, 0x00]); // 1 unit
+        dex.extend_from_slice(&[OP_RETURN, 0x00]); // 1 unit
+        while dex.len() % 4 != 0 {
+            dex.push(0);
+        }
+
+        let class_data_off = dex.len() as u32;
+        dex.push(0); // static_fields
+        dex.push(0); // instance_fields
+        dex.push(1); // direct_methods
+        dex.push(0); // virtual_methods
+        dex.push(0); // method_idx_diff = 0 (Caller.run)
+        dex.push(0x09); // public static
+        // uleb128 code_off
+        let mut v = code_off;
+        loop {
+            let mut byte = (v & 0x7F) as u8;
+            v >>= 7;
+            if v != 0 {
+                byte |= 0x80;
+            }
+            dex.push(byte);
+            if v == 0 {
+                break;
+            }
+        }
+
+        let file_size = dex.len() as u32;
+        let hdr = DexHeader {
+            magic: *DEX_MAGIC,
+            checksum: 0,
+            signature: [0u8; 20],
+            file_size,
+            header_size: (DEX_HEADER_SIZE as u32).to_le(),
+            endian_tag: ENDIAN_CONSTANT.to_le(),
+            link_size: 0,
+            link_off: 0,
+            map_off: 0,
+            string_ids_size: (strings.len() as u32).to_le(),
+            string_ids_off: (string_ids_off as u32).to_le(),
+            type_ids_size: 3u32.to_le(),
+            type_ids_off: (type_ids_off as u32).to_le(),
+            proto_ids_size: 1u32.to_le(),
+            proto_ids_off: (proto_ids_off as u32).to_le(),
+            field_ids_size: 0,
+            field_ids_off: 0,
+            method_ids_size: 2u32.to_le(),
+            method_ids_off: (method_ids_off as u32).to_le(),
+            class_defs_size: 1u32.to_le(),
+            class_defs_off: (class_defs_off as u32).to_le(),
+            data_size: file_size - data_off as u32,
+            data_off: (data_off as u32).to_le(),
+        };
+        let hdr_bytes: &[u8] = unsafe {
+            core::slice::from_raw_parts(&hdr as *const DexHeader as *const u8, DEX_HEADER_SIZE)
+        };
+        dex[0..DEX_HEADER_SIZE].copy_from_slice(hdr_bytes);
+
+        for (i, &off) in string_offsets.iter().enumerate() {
+            let pos = string_ids_off + i * 4;
+            dex[pos..pos + 4].copy_from_slice(&off.to_le_bytes());
+        }
+        // type_ids: 0 -> string 0, 1 -> string 1, 2 -> string 2
+        for i in 0..3u32 {
+            let pos = type_ids_off + (i as usize) * 4;
+            dex[pos..pos + 4].copy_from_slice(&i.to_le_bytes());
+        }
+        // proto_ids: shorty_idx=5, return_type_idx=0, params=0
+        dex[proto_ids_off..proto_ids_off + 4].copy_from_slice(&5u32.to_le_bytes());
+        dex[proto_ids_off + 4..proto_ids_off + 8].copy_from_slice(&0u32.to_le_bytes());
+        dex[proto_ids_off + 8..proto_ids_off + 12].copy_from_slice(&0u32.to_le_bytes());
+        // method_ids[0]: Caller.run
+        dex[method_ids_off..method_ids_off + 2].copy_from_slice(&0u16.to_le_bytes());
+        dex[method_ids_off + 2..method_ids_off + 4].copy_from_slice(&0u16.to_le_bytes());
+        dex[method_ids_off + 4..method_ids_off + 8].copy_from_slice(&3u32.to_le_bytes());
+        // method_ids[1]: Target.compute
+        dex[method_ids_off + 8..method_ids_off + 10].copy_from_slice(&1u16.to_le_bytes());
+        dex[method_ids_off + 10..method_ids_off + 12].copy_from_slice(&0u16.to_le_bytes());
+        dex[method_ids_off + 12..method_ids_off + 16].copy_from_slice(&4u32.to_le_bytes());
+        // class_def[0]: Caller
+        dex[class_defs_off..class_defs_off + 4].copy_from_slice(&0u32.to_le_bytes());
+        dex[class_defs_off + 4..class_defs_off + 8].copy_from_slice(&1u32.to_le_bytes());
+        dex[class_defs_off + 8..class_defs_off + 12].copy_from_slice(&2u32.to_le_bytes());
+        dex[class_defs_off + 24..class_defs_off + 28].copy_from_slice(&class_data_off.to_le_bytes());
+
+        let cksum = compute_adler32(&dex[12..]);
+        dex[8..12].copy_from_slice(&cksum.to_le_bytes());
+        dex
+    }
+
+    #[test]
+    fn cross_dex_invoke_dispatches_to_secondary_dex_and_resolves_click_listener() {
+        let primary_bytes = build_cross_dex_caller_dex();
+        let primary_dex = DexPackage::parse(&primary_bytes).expect("primary DEX");
+
+        // Secondary DEX defines Lorg/example/Target;->compute() (returns 1 via const/4)
+        // AND Lorg/example/SecClickListener;->onClick() at method_index 0.
+        let secondary_bytes = create_test_dex("Lorg/example/Target;", "compute", "computed");
+        let secondary_dex = DexPackage::parse(&secondary_bytes).expect("secondary DEX");
+
+        let mut vm = DalvikVmState::new();
+        // Without secondary DEX, invoking Caller.run fails closed with MethodNotFound.
+        assert_eq!(
+            vm.invoke_method(&primary_dex, "Lorg/example/Caller;", "run"),
+            Err(DalvikVmError::MethodNotFound)
+        );
+
+        // Attach secondary DEX and re-run: cross-DEX OP_INVOKE_STATIC resolves Target.compute in secondary DEX.
+        vm.set_secondary_dexes(alloc::vec![secondary_dex]);
+        let before_insns = vm.instructions_executed;
+        let ret = vm
+            .invoke_method(&primary_dex, "Lorg/example/Caller;", "run")
+            .expect("cross-DEX invoke must succeed");
+        assert_eq!(ret, 0, "Target.compute in secondary DEX completed cleanly");
+        assert_eq!(
+            vm.instructions_executed - before_insns,
+            5,
+            "3 instructions in Caller.run + 2 instructions in Target.compute"
+        );
+
+        // Now attach a listener class defined only in secondary DEX at method_index 0 (colliding with primary index 0)
+        let click_sec_bytes = create_test_dex("Lorg/example/SecListener;", "onClick", "clicked");
+        let click_sec = DexPackage::parse(&click_sec_bytes).expect("click secondary DEX");
+        vm.set_secondary_dexes(alloc::vec![click_sec]);
+
+        let act_id = vm.allocate_object("Landroid/app/Activity;").unwrap();
+        let btn_id = vm.allocate_object("Landroid/widget/Button;").unwrap();
+        vm.dispatch_framework_method(&primary_dex, "Landroid/widget/Button;", "<init>", &[0], &[btn_id])
+            .unwrap();
+        let listener_id = vm.allocate_object("Lorg/example/SecListener;").unwrap();
+        vm.dispatch_framework_method(
+            &primary_dex,
+            "Landroid/widget/Button;",
+            "setOnClickListener",
+            &[0, 1],
+            &[btn_id, listener_id],
+        )
+        .unwrap();
+        vm.dispatch_framework_method(
+            &primary_dex,
+            "Landroid/app/Activity;",
+            "setContentView",
+            &[0, 1],
+            &[act_id, btn_id],
+        )
+        .unwrap();
+
+        let btn_obj = vm.get_object(btn_id).unwrap();
+        assert_eq!(btn_obj.get_field(FIELD_ON_CLICK_DEX), 1);
+        assert_eq!(btn_obj.get_field(FIELD_ON_CLICK_METHOD), 0);
+        let view = vm.content_view().expect("content view");
+        assert_eq!(view.on_click_callback, Some(0x0001_0000));
     }
 }
 
