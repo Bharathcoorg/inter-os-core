@@ -1957,7 +1957,19 @@ pub extern "C" fn sys_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
             let mut cand_store = crate::package::store::CANDIDATE_ARTIFACT_STORE.lock();
             match cand_store.stage_chunk(handle, caller_id.0, &chunk_buf, append) {
                 Ok(h) => h as i64,
-                Err(_) => SyscallResult::DeviceError as i64,
+                // WHY an ownership violation is a permission refusal and not a
+                // missing handle: the candidate exists, it simply belongs to
+                // another task, and reporting it as absent would hide a
+                // boundary violation behind a lookup failure.
+                Err(crate::package::store::CandidateError::NotOwner) => {
+                    crate::serial_println!(
+                        "[PACKAGE] candidate staging refused: handle {} belongs to another task",
+                        handle
+                    );
+                    SyscallResult::PermissionDenied as i64
+                }
+                Err(crate::package::store::CandidateError::NotFound) => SyscallResult::FileNotFound as i64,
+                Err(crate::package::store::CandidateError::Refused) => SyscallResult::DeviceError as i64,
             }
         }
         172 => {
@@ -1995,7 +2007,19 @@ pub extern "C" fn sys_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
                     }
                     n as i64
                 }
-                Err(_) => SyscallResult::FileNotFound as i64,
+                // WHY an ownership violation is a permission refusal: the
+                // candidate exists and belongs to another task, so refusing it
+                // as a missing handle would answer a different question than
+                // the one the caller asked.
+                Err(crate::package::store::CandidateError::NotOwner) => {
+                    crate::serial_println!(
+                        "[PACKAGE] candidate read refused: handle {} belongs to another task",
+                        handle
+                    );
+                    SyscallResult::PermissionDenied as i64
+                }
+                Err(crate::package::store::CandidateError::NotFound) => SyscallResult::FileNotFound as i64,
+                Err(crate::package::store::CandidateError::Refused) => SyscallResult::DeviceError as i64,
             }
         }
         173 => {
@@ -6798,9 +6822,23 @@ pub fn sys_package_register_apk(
     }
 
     let mut cand_store = crate::package::store::CANDIDATE_ARTIFACT_STORE.lock();
-    let candidate = cand_store
-        .take_candidate(candidate_handle, caller_id.0)
-        .ok_or(SyscallResult::FileNotFound)?;
+    let candidate = match cand_store.take_candidate(candidate_handle, caller_id.0) {
+        Ok(candidate) => candidate,
+        // WHY an ownership violation is a permission refusal: the candidate
+        // exists and belongs to another task. Consuming another task's
+        // artifact is a boundary violation, and answering it as a missing
+        // handle would report a lookup failure for what is an authorization
+        // refusal.
+        Err(crate::package::store::CandidateError::NotOwner) => {
+            crate::serial_println!(
+                "[PACKAGE] registration refused: candidate handle {} belongs to another task",
+                candidate_handle
+            );
+            return Err(SyscallResult::PermissionDenied);
+        }
+        Err(crate::package::store::CandidateError::NotFound) => return Err(SyscallResult::FileNotFound),
+        Err(crate::package::store::CandidateError::Refused) => return Err(SyscallResult::DeviceError),
+    };
     drop(cand_store);
 
     let computed_digest = crate::crypto::Sha256::digest(&candidate.bytes);
@@ -6844,6 +6882,17 @@ pub fn sys_package_register_apk(
         }
     }
 
+    // WHY the package identity is checked as well as the publisher: the
+    // revocation list holds package identifiers as well as publisher keys, and
+    // a package the owner of this device withdrew stays withdrawn whatever
+    // publisher signs it. The native RAPP path consults the same list at
+    // parse, staging and activation, and an APK that skipped it would be a
+    // way to re-install a withdrawn package under a trusted publisher.
+    if crate::package::REVOCATION_REGISTRY.lock().is_package_revoked(package_id) {
+        crate::serial_println!("[PACKAGE] registration rejected: revoked package id for '{}'", package_id);
+        return Err(SyscallResult::PermissionDenied);
+    }
+
     crate::package::PACKAGE_REGISTRY.lock().seed();
     let reg_result = crate::package::PACKAGE_REGISTRY
         .lock()
@@ -6858,7 +6907,24 @@ pub fn sys_package_register_apk(
         );
     let app_uid = match reg_result {
         Ok(uid) => uid,
-        Err(_) => return Err(SyscallResult::DeviceError),
+        // WHY the trust refusals keep the permission channel: a package the
+        // owner of this device withdrew, and a publisher the device never
+        // installed, are authorization faults. Reporting them as a device
+        // error would tell the caller to retry a request that must never be
+        // granted.
+        Err(crate::package::registry::RegistryRefusal::RevokedPackage)
+        | Err(crate::package::registry::RegistryRefusal::RevokedPublisher)
+        | Err(crate::package::registry::RegistryRefusal::UntrustedPublisher) => {
+                return Err(SyscallResult::PermissionDenied);
+            }
+        Err(refusal) => {
+            crate::serial_println!(
+                "[PACKAGE] registration refused for '{}': {:?}",
+                package_id,
+                refusal
+            );
+            return Err(SyscallResult::DeviceError);
+        }
     };
 
     let mut store = crate::package::PACKAGE_BLOB_STORE.lock();
@@ -9251,6 +9317,16 @@ fn launch_registered_package(app_id: &str, parent_id: TaskId) -> Result<crate::t
         return Err(SyscallResult::PermissionDenied);
     }
 
+    // WHY the package identity is re-read at launch as well: the revocation
+    // list holds package identifiers as well as publisher keys, and a package
+    // the owner of this device withdrew stays withdrawn whatever publisher
+    // signs it. The registration that predates the withdrawal must not be
+    // enough to bring it back.
+    if crate::package::REVOCATION_REGISTRY.lock().is_package_revoked(app_id) {
+        serial_println!("[PACKAGE] launch refused: package '{}' is on the revocation list", app_id);
+        return Err(SyscallResult::PermissionDenied);
+    }
+
     // Launch is single-instance per device, not per caller: the same package
     // reached from the shell, an intent, or a second caller is one running app.
     // WHY the process name and not the package id: first-party built-ins run as
@@ -9262,6 +9338,14 @@ fn launch_registered_package(app_id: &str, parent_id: TaskId) -> Result<crate::t
     }
 
     if registered.kind == crate::package::PackageKind::AndroidApk {
+        // WHY the registry's own launch gate is consulted here: the APK
+        // branch returns before the native RAPP path reaches it, and an APK
+        // that skipped the gate would answer "may this package still run?"
+        // from a different rule than every other kind of package.
+        if !crate::package::PACKAGE_REGISTRY.lock().launch_allowed(app_id, registered.version) {
+            serial_println!("[PACKAGE] launch refused: registry does not allow '{}'", app_id);
+            return Err(SyscallResult::PermissionDenied);
+        }
         let tid = crate::task::user::spawn_android_app_process(
             app_id,
             parent_id,

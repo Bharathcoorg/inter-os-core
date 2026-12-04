@@ -191,6 +191,25 @@ impl CandidateArtifact {
     }
 }
 
+/// Why a candidate artifact operation was refused.
+///
+/// WHY the reason is carried instead of a bare unit error: "there is no such
+/// artifact" and "the artifact belongs to another task" are different facts
+/// with different remedies, and the caller has to answer them differently. A
+/// unit error forced the syscall to report an ownership violation as a
+/// missing file, which told an unauthorized reader that the handle did not
+/// exist at all while telling the platform nothing about the refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CandidateError {
+    /// No staged candidate carries this handle.
+    NotFound,
+    /// The staged candidate carries this handle but belongs to another task.
+    NotOwner,
+    /// The request itself was refused: an empty chunk, an oversized chunk, or
+    /// a staging session table with no room for another entry.
+    Refused,
+}
+
 /// Out-of-band store for unverified candidate package artifacts.
 pub struct CandidateArtifactStore {
     candidates: Vec<CandidateArtifact>,
@@ -237,23 +256,43 @@ impl CandidateArtifactStore {
         self.candidates.iter().find(|c| c.handle == handle)
     }
 
+    /// Whether `caller_task_id` owns the candidate artifact.
+    ///
+    /// WHY an unclaimed candidate is owned by nobody: a candidate that has not
+    /// been claimed has no task behind it, and `caller_task_id == 0` is the
+    /// kernel's own primordial task, which never reaches this path from user
+    /// space. Treating "no owner" as "owned by task zero" would leave the
+    /// unclaimed bytes reachable by every caller that happened to carry the
+    /// kernel's id, so the answer here is that an unclaimed candidate belongs
+    /// to no one until [`CandidateArtifactStore::claim_candidate`] assigns it.
+    fn is_owned_by(candidate: &CandidateArtifact, caller_task_id: u64) -> bool {
+        candidate.caller_task_id != 0 && candidate.caller_task_id == caller_task_id
+    }
+
     /// Appends or writes a chunk into candidate storage.
+    ///
+    /// WHY the ownership check has no kernel-side exemption: an artifact that
+    /// belongs to one task is that task's artifact, and a write that is not
+    /// scoped to the owner would let one task replace the bytes another task
+    /// is about to verify. A candidate that has not been claimed yet belongs
+    /// to no task, so it is read-only for every task until the coordinator
+    /// claims it.
     pub fn stage_chunk(
         &mut self,
         handle: u32,
         caller_task_id: u64,
         chunk: &[u8],
         append: bool,
-    ) -> Result<u32, ()> {
+    ) -> Result<u32, CandidateError> {
         if chunk.is_empty() {
-            return Err(());
+            return Err(CandidateError::Refused);
         }
         if handle == 0 {
             if self.candidates.len() >= 8 {
-                return Err(());
+                return Err(CandidateError::Refused);
             }
             if chunk.len() > MAX_RUNTIME_ARTIFACT_SIZE {
-                return Err(());
+                return Err(CandidateError::Refused);
             }
             let h = self.next_handle;
             self.next_handle = self.next_handle.wrapping_add(1).max(1);
@@ -270,18 +309,18 @@ impl CandidateArtifactStore {
                 .candidates
                 .iter_mut()
                 .find(|c| c.handle == handle)
-                .ok_or(())?;
-            if candidate.caller_task_id != caller_task_id && caller_task_id != 0 {
-                return Err(());
+                .ok_or(CandidateError::NotFound)?;
+            if !Self::is_owned_by(candidate, caller_task_id) {
+                return Err(CandidateError::NotOwner);
             }
             if append {
                 if candidate.bytes.len().saturating_add(chunk.len()) > MAX_RUNTIME_ARTIFACT_SIZE {
-                    return Err(());
+                    return Err(CandidateError::Refused);
                 }
                 candidate.bytes.extend_from_slice(chunk);
             } else {
                 if chunk.len() > MAX_RUNTIME_ARTIFACT_SIZE {
-                    return Err(());
+                    return Err(CandidateError::Refused);
                 }
                 candidate.bytes.clear();
                 candidate.bytes.extend_from_slice(chunk);
@@ -297,10 +336,10 @@ impl CandidateArtifactStore {
         caller_task_id: u64,
         offset: usize,
         out: &mut [u8],
-    ) -> Result<usize, ()> {
-        let candidate = self.candidates.iter().find(|c| c.handle == handle).ok_or(())?;
-        if candidate.caller_task_id != caller_task_id {
-            return Err(());
+    ) -> Result<usize, CandidateError> {
+        let candidate = self.candidates.iter().find(|c| c.handle == handle).ok_or(CandidateError::NotFound)?;
+        if !Self::is_owned_by(candidate, caller_task_id) {
+            return Err(CandidateError::NotOwner);
         }
         if offset >= candidate.bytes.len() {
             return Ok(0);
@@ -312,12 +351,12 @@ impl CandidateArtifactStore {
     }
 
     /// Consumes and removes a candidate artifact upon atomic registration promotion.
-    pub fn take_candidate(&mut self, handle: u32, caller_task_id: u64) -> Option<CandidateArtifact> {
-        let pos = self.candidates.iter().position(|c| c.handle == handle)?;
-        if self.candidates[pos].caller_task_id != caller_task_id {
-            return None;
+    pub fn take_candidate(&mut self, handle: u32, caller_task_id: u64) -> Result<CandidateArtifact, CandidateError> {
+        let pos = self.candidates.iter().position(|c| c.handle == handle).ok_or(CandidateError::NotFound)?;
+        if !Self::is_owned_by(&self.candidates[pos], caller_task_id) {
+            return Err(CandidateError::NotOwner);
         }
-        Some(self.candidates.remove(pos))
+        Ok(self.candidates.remove(pos))
     }
 
     /// Transfers an unclaimed candidate to the authenticated coordinator that will verify it.
@@ -428,11 +467,83 @@ mod tests {
         let handle = store.stage_chunk(0, 42, b"candidate", false).unwrap();
         let mut out = [0u8; 9];
 
-        assert!(store.read_chunk(handle, 43, 0, &mut out).is_err());
+        assert_eq!(store.read_chunk(handle, 43, 0, &mut out), Err(CandidateError::NotOwner));
         assert_eq!(store.read_chunk(handle, 42, 0, &mut out).unwrap(), 9);
         assert_eq!(&out, b"candidate");
-        assert!(store.take_candidate(handle, 43).is_none());
-        assert!(store.take_candidate(handle, 42).is_some());
+        assert_eq!(store.take_candidate(handle, 43).err(), Some(CandidateError::NotOwner));
+        assert!(store.take_candidate(handle, 42).is_ok());
+    }
+
+    /// WHY the reason is pinned separately: a handle that does not exist and a
+    /// handle that belongs to another task are different faults. A caller that
+    /// cannot tell them apart cannot answer either one correctly, and an
+    /// ownership violation reported as a missing file is a refusal that says
+    /// nothing about what was wrong.
+    #[test]
+    fn a_missing_candidate_is_distinguished_from_a_foreign_one() {
+        let mut store = CandidateArtifactStore::new();
+        let handle = store.stage_chunk(0, 42, b"candidate", false).unwrap();
+        let mut out = [0u8; 9];
+
+        assert_eq!(
+            store.read_chunk(4242, 42, 0, &mut out),
+            Err(CandidateError::NotFound),
+            "a handle no candidate carries must be reported as missing"
+        );
+        assert_eq!(
+            store.take_candidate(4242, 42).err(),
+            Some(CandidateError::NotFound),
+            "a handle no candidate carries must be reported as missing"
+        );
+        assert_eq!(
+            store.stage_chunk(4242, 42, b"x", true),
+            Err(CandidateError::NotFound),
+            "a handle no candidate carries must be reported as missing"
+        );
+        assert_eq!(
+            store.read_chunk(handle, 43, 0, &mut out),
+            Err(CandidateError::NotOwner),
+            "a candidate another task owns must be reported as a refusal of ownership"
+        );
+        assert_eq!(
+            store.stage_chunk(handle, 43, b"x", true),
+            Err(CandidateError::NotOwner),
+            "a candidate another task owns must be reported as a refusal of ownership"
+        );
+    }
+
+    /// A candidate that no task has claimed yet is not writable by any task,
+    /// including the kernel's own task id.
+    ///
+    /// WHY the kernel's own id is refused too: an exemption for task zero was
+    /// a way for a caller to write into an artifact that belonged to nobody
+    /// while the coordinator was about to claim and verify it. The bytes a
+    /// coordinator verifies have to be the bytes the owner staged, so the
+    /// write path has to be scoped to the owner exactly.
+    #[test]
+    fn an_unclaimed_candidate_is_not_writable_by_any_task() {
+        let mut store = CandidateArtifactStore::new();
+        let handle = store.allocate_session("pkg.unclaimed", 4).unwrap();
+        store.append_chunk(handle, b"data").unwrap();
+
+        assert_eq!(
+            store.stage_chunk(handle, 0, b"x", true),
+            Err(CandidateError::NotOwner),
+            "the kernel's own task id must not be an ownership exemption"
+        );
+        assert_eq!(
+            store.stage_chunk(handle, 7, b"x", true),
+            Err(CandidateError::NotOwner),
+            "an unclaimed candidate must not be writable by a task that does not own it"
+        );
+        let mut out = [0u8; 4];
+        assert_eq!(store.read_chunk(handle, 7, 0, &mut out), Err(CandidateError::NotOwner));
+        assert_eq!(store.read_chunk(handle, 0, 0, &mut out), Err(CandidateError::NotOwner));
+
+        // Once the coordinator claims it, it owns the bytes it is about to verify.
+        store.claim_candidate(handle, 7).unwrap();
+        assert_eq!(store.stage_chunk(handle, 7, b"x", true), Ok(handle));
+        assert_eq!(store.read_chunk(handle, 7, 0, &mut out).unwrap(), 4);
     }
 
     #[test]

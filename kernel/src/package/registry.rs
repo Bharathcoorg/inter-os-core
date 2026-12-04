@@ -53,6 +53,19 @@ pub enum RegistryRefusal {
     RegistryFull,
     /// The journal refused the durable commit.
     PersistenceFailed,
+    /// The publisher key that signed the package is one the owner of the
+    /// device never installed.
+    UntrustedPublisher,
+    /// The package identifier belongs to a first-party system package, which
+    /// an Android application may not take over.
+    FirstPartyConflict,
+    /// The record being replaced is of a different package kind.
+    KindMismatch,
+    /// The same version code was already registered with a different code
+    /// digest.
+    DigestMismatch,
+    /// No Android application UID is available.
+    UidExhausted,
 }
 
 /// Answers whether the publisher key that signed a registry record is still
@@ -685,11 +698,24 @@ impl PackageRegistry {
     /// question "may this package still run?" is answered against the current
     /// trust state every time it is asked.
     pub fn launch_allowed(&self, package_id:&str, version:(u16,u16,u16))->bool {
+        // WHY the package identity is consulted here and not only the
+        // publisher: the revocation list holds package identifiers as well as
+        // publisher keys, and a package the owner of this device withdrew
+        // stays withdrawn whatever publisher signs it.
+        //
+        // WHY the lock is taken in its own statement: `publisher_may_launch`
+        // below reads the same registry, and holding its lock across that
+        // call would deadlock on a lock that is not reentrant.
+        let package_revoked = {
+            let crl = crate::package::REVOCATION_REGISTRY.lock();
+            crl.is_package_revoked(package_id)
+        };
         self.entries.iter()
             .find(|e| e.package_id == package_id)
             .map(|e| {
                 matches!(e.state, PackageState::Active)
                     && version == e.version
+                    && !package_revoked
                     && crate::package::publisher_may_launch(&e.signer_identity)
             })
             .unwrap_or(false)
@@ -708,17 +734,40 @@ impl PackageRegistry {
         target_sdk: u32,
         code_digest: [u8; 32],
         signer_identity: [u8; 32],
-    ) -> Result<u32, ()> {
+    ) -> Result<u32, RegistryRefusal> {
         // Zero-valued signer identities are strictly rejected (Zero Ambient Authority)
         if signer_identity == [0u8; 32] {
             crate::serial_println!("[PACKAGE] registration rejected: zero-valued signer identity for '{}'", package_id);
-            return Err(());
+            return Err(RegistryRefusal::MissingPublisher);
+        }
+
+        // WHY the registry answers the trust question itself: the registry is a
+        // public entry point that any holder of the PackageInstall capability
+        // can reach, and a gate that lives only inside one caller is a gate a
+        // second caller walks around. The registry therefore asks the same
+        // question against the same trust store and revocation list before it
+        // records anything, and the native RAPP path already refuses the same
+        // way at staging and activation.
+        {
+            let crl = crate::package::REVOCATION_REGISTRY.lock();
+            if crl.is_package_revoked(package_id) {
+                crate::serial_println!("[PACKAGE] registration rejected: revoked package id for '{}'", package_id);
+                return Err(RegistryRefusal::RevokedPackage);
+            }
+            if crl.is_key_revoked(&signer_identity) {
+                crate::serial_println!("[PACKAGE] registration rejected: revoked publisher for '{}'", package_id);
+                return Err(RegistryRefusal::RevokedPublisher);
+            }
+            if !crl.is_key_trusted(&signer_identity) {
+                crate::serial_println!("[PACKAGE] registration rejected: untrusted publisher for '{}'", package_id);
+                return Err(RegistryRefusal::UntrustedPublisher);
+            }
         }
 
         // Prevent Android APK from impersonating first-party system packages
         if crate::package::first_party_package(package_id).is_some() {
             crate::serial_println!("[PACKAGE] registration rejected: cannot overwrite first-party system package '{}'", package_id);
-            return Err(());
+            return Err(RegistryRefusal::FirstPartyConflict);
         }
 
         let old_entries = self.entries.clone();
@@ -732,30 +781,30 @@ impl PackageRegistry {
             // Cannot overwrite a non-Android package with an Android APK
             if prev.kind != PackageKind::AndroidApk {
                 crate::serial_println!("[PACKAGE] update rejected: package kind mismatch for '{}'", package_id);
-                return Err(());
+                return Err(RegistryRefusal::KindMismatch);
             }
             // Signer continuity check: unrelated signers cannot overwrite existing packages
             if prev.signer_identity != signer_identity {
                 crate::serial_println!("[PACKAGE] update rejected: signer identity mismatch for '{}'", package_id);
-                return Err(());
+                return Err(RegistryRefusal::KindMismatch);
             }
             // Anti-rollback check: monotonic version progression
             if version_code < prev.version_code {
                 crate::serial_println!("[PACKAGE] update rejected: version downgrade ({} < {}) for '{}'", version_code, prev.version_code, package_id);
-                return Err(());
+                return Err(RegistryRefusal::VersionRejected);
             }
             // Anti-tamper check: cannot overwrite exact same version code with differing code digest
             if version_code == prev.version_code && code_digest != prev.code_digest {
                 crate::serial_println!("[PACKAGE] update rejected: conflicting code digest for version {} in '{}'", version_code, package_id);
-                return Err(());
+                return Err(RegistryRefusal::DigestMismatch);
             }
             (prev.app_uid, prev.principal_id)
         } else {
             if self.entries.len() >= MAX_ENTRIES {
-                return Err(());
+                return Err(RegistryRefusal::RegistryFull);
             }
             // Durable stable UID allocator replacing the legacy heuristic 10000 + (self.entries.len() as u32) + 1
-            let uid = self.allocate_android_uid()?;
+            let uid = self.allocate_android_uid().map_err(|_| RegistryRefusal::UidExhausted)?;
             let pid = self.allocate_principal_id();
             (uid, pid)
         };
@@ -788,7 +837,7 @@ impl PackageRegistry {
             self.generation = old_gen;
             self.next_android_uid = old_uid;
             self.next_principal_id = old_pid;
-            return Err(());
+            return Err(RegistryRefusal::PersistenceFailed);
         }
         Ok(app_uid)
     }
@@ -799,7 +848,7 @@ impl PackageRegistry {
         package_id: &str,
         version: (u16, u16, u16),
         code_digest: [u8; 32],
-    ) -> Result<u32, ()> {
+    ) -> Result<u32, RegistryRefusal> {
         let ver_code = ((version.0 as u64) << 32) | ((version.1 as u64) << 16) | (version.2 as u64);
         self.register_verified_apk(package_id, version, ver_code, 21, 34, code_digest, code_digest)
     }
@@ -886,8 +935,19 @@ impl PackageRegistry {
         });
     }
 
+    /// Inserts an *active* Android record bound to a chosen publisher key.
+    ///
+    /// WHY the trust root is provisioned here: the registry now refuses a
+    /// registration whose publisher the device does not trust, and a test that
+    /// exercises the rest of the registry needs a publisher the device does
+    /// trust. The record is granted in memory only; it is not a trust root the
+    /// OS ships.
     #[cfg(test)]
     pub fn insert_active_apk_for_test(&mut self, package_id: &str, version: (u16, u16, u16), code_digest: [u8; 32]) -> u32 {
+        crate::package::REVOCATION_REGISTRY
+            .lock()
+            .grant_trust_root(code_digest, "test-publisher")
+            .expect("the trust store has room");
         self.register_verified_apk_simple(package_id, version, code_digest).unwrap_or(10000)
     }
 
@@ -1047,5 +1107,175 @@ mod tests {
             .stage_verified(&manifest_for("org.interos.registry_no_publisher_test", [0u8; 32]))
             .expect_err("a package signed by nobody must not be staged");
         assert_eq!(refusal, RegistryRefusal::MissingPublisher);
+    }
+
+    /// An Android package signed by a publisher the owner of the device never
+    /// installed is refused by the registry itself.
+    ///
+    /// WHY the registry answers this and not only the syscall: the registry is
+    /// a public entry point that any holder of the PackageInstall capability
+    /// can reach, and a gate that lives only inside one caller is a gate a
+    /// second caller walks around.
+    ///
+    /// Pinning assertion: the refusal names the untrusted publisher, and no
+    /// record for the package is left behind.
+    #[test]
+    fn an_apk_from_an_untrusted_publisher_is_not_registered() {
+        let signer = [0x81u8; 32];
+        let package_id = "org.interos.registry_untrusted_apk_test";
+        let digest = crate::crypto::Sha256::digest(package_id.as_bytes());
+
+        let mut registry = PackageRegistry::new();
+        let refusal = registry
+            .register_verified_apk(package_id, (1, 0, 0), 1, 21, 34, digest, signer)
+            .expect_err("a package signed by an unknown publisher must not be registered");
+        assert_eq!(refusal, RegistryRefusal::UntrustedPublisher);
+        assert!(
+            registry.entries().iter().all(|e| e.package_id != package_id),
+            "a refused registration must leave no record behind"
+        );
+    }
+
+    /// A publisher key on the revocation list is refused even when the owner
+    /// of the device had installed it.
+    ///
+    /// Pinning assertion: the refusal names the revoked publisher rather than
+    /// the untrusted one, and no record is left behind.
+    #[test]
+    fn an_apk_from_a_revoked_publisher_is_not_registered() {
+        let signer = [0x82u8; 32];
+        let package_id = "org.interos.registry_revoked_apk_test";
+        let digest = crate::crypto::Sha256::digest(package_id.as_bytes());
+
+        crate::package::REVOCATION_REGISTRY
+            .lock()
+            .grant_trust_root(signer, "com.example.registry_test")
+            .expect("the trust store has room");
+        crate::package::REVOCATION_REGISTRY
+            .lock()
+            .place_key_on_crl(&signer, RevocationReason::KeyCompromised, 50, "registry-test")
+            .expect("the CRL has room");
+
+        let mut registry = PackageRegistry::new();
+        let refusal = registry
+            .register_verified_apk(package_id, (1, 0, 0), 1, 21, 34, digest, signer)
+            .expect_err("a package signed by a revoked publisher must not be registered");
+        assert_eq!(refusal, RegistryRefusal::RevokedPublisher);
+        assert!(
+            registry.entries().iter().all(|e| e.package_id != package_id),
+            "a refused registration must leave no record behind"
+        );
+
+        crate::package::REVOCATION_REGISTRY.lock().revoked_keys.remove(&signer);
+        crate::package::REVOCATION_REGISTRY.lock().trusted_keys.remove(&signer);
+    }
+
+    /// A package identifier the owner of this device withdrew stays withdrawn
+    /// whatever publisher signs it.
+    ///
+    /// WHY this matters for the Android path specifically: the native RAPP
+    /// path consults the package list at parse, staging and activation, and an
+    /// APK that skipped it would be a way to re-install a withdrawn package
+    /// under a publisher the device does trust.
+    ///
+    /// Pinning assertion: the refusal names the revoked package, and no
+    /// record is left behind.
+    #[test]
+    fn a_revoked_package_id_is_not_registered() {
+        let signer = [0x83u8; 32];
+        let package_id = "org.interos.registry_revoked_package_apk_test";
+        let digest = crate::crypto::Sha256::digest(package_id.as_bytes());
+
+        crate::package::REVOCATION_REGISTRY
+            .lock()
+            .grant_trust_root(signer, "com.example.registry_test")
+            .expect("the trust store has room");
+        crate::package::REVOCATION_REGISTRY
+            .lock()
+            .place_package_on_crl(package_id, RevocationReason::MaliciousBehavior, 51, "registry-test")
+            .expect("the CRL has room");
+
+        let mut registry = PackageRegistry::new();
+        let refusal = registry
+            .register_verified_apk(package_id, (1, 0, 0), 1, 21, 34, digest, signer)
+            .expect_err("a withdrawn package must not be registered again");
+        assert_eq!(refusal, RegistryRefusal::RevokedPackage);
+        assert!(
+            registry.entries().iter().all(|e| e.package_id != package_id),
+            "a refused registration must leave no record behind"
+        );
+
+        crate::package::REVOCATION_REGISTRY.lock().revoked_packages.remove(package_id);
+        crate::package::REVOCATION_REGISTRY.lock().trusted_keys.remove(&signer);
+    }
+
+    /// A publisher the device trusts reaches the registry's own durability
+    /// decision rather than a trust refusal.
+    ///
+    /// WHY this control exists: a gate that refuses everything is not a gate,
+    /// it is an outage. On a host with no journal bound the durable commit is
+    /// what fails, and the refusal has to name that fault instead of the
+    /// publisher.
+    #[test]
+    fn a_trusted_publisher_reaches_the_persistence_decision() {
+        let signer = [0x84u8; 32];
+        let package_id = "org.interos.registry_trusted_apk_test";
+        let digest = crate::crypto::Sha256::digest(package_id.as_bytes());
+
+        crate::package::REVOCATION_REGISTRY
+            .lock()
+            .grant_trust_root(signer, "com.example.registry_test")
+            .expect("the trust store has room");
+
+        let mut registry = PackageRegistry::new();
+        if let Err(refusal) = registry.register_verified_apk(package_id, (1, 0, 0), 1, 21, 34, digest, signer) {
+            assert_ne!(refusal, RegistryRefusal::UntrustedPublisher,
+                "a trusted publisher must not be refused as untrusted");
+            assert_ne!(refusal, RegistryRefusal::RevokedPublisher,
+                "a publisher that is not on the CRL must not be refused as revoked");
+            assert_ne!(refusal, RegistryRefusal::RevokedPackage,
+                "a package that is not on the CRL must not be refused as revoked");
+        }
+
+        crate::package::REVOCATION_REGISTRY.lock().trusted_keys.remove(&signer);
+    }
+
+    /// A package identifier withdrawn after the installation blocks the next
+    /// launch.
+    ///
+    /// WHY the launch gate has to consult the package list and not only the
+    /// publisher: the record outlives the moment it was written, and the
+    /// withdrawal can arrive long after the registration.
+    ///
+    /// Pinning assertions: the package is launchable while it is not
+    /// withdrawn, and it stops being launchable the moment it is.
+    #[test]
+    fn a_revoked_package_id_blocks_the_next_launch() {
+        let signer = [0x85u8; 32];
+        let package_id = "org.interos.registry_revoked_package_launch_test";
+
+        crate::package::REVOCATION_REGISTRY
+            .lock()
+            .grant_trust_root(signer, "com.example.registry_test")
+            .expect("the trust store has room");
+
+        let mut registry = PackageRegistry::new();
+        registry.insert_active_with_signer_for_test(package_id, (1, 0, 0), signer);
+        assert!(
+            registry.launch_allowed(package_id, (1, 0, 0)),
+            "a package that is not withdrawn must be launchable"
+        );
+
+        crate::package::REVOCATION_REGISTRY
+            .lock()
+            .place_package_on_crl(package_id, RevocationReason::MaliciousBehavior, 52, "registry-test")
+            .expect("the CRL has room");
+        assert!(
+            !registry.launch_allowed(package_id, (1, 0, 0)),
+            "a withdrawn package must not stay launchable"
+        );
+
+        crate::package::REVOCATION_REGISTRY.lock().revoked_packages.remove(package_id);
+        crate::package::REVOCATION_REGISTRY.lock().trusted_keys.remove(&signer);
     }
 }
