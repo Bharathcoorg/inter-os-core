@@ -391,8 +391,10 @@ def _guest_read_faults(kernel_ota: str) -> list:
         faults.append("the guest no longer re-hashes the selected slot's bytes")
     if "fn running_image_digest(" not in kernel_ota:
         faults.append("the guest no longer attests the digest of the image it is running")
-    if "device-side slot selection is not implemented" not in kernel_ota:
-        faults.append("the guest no longer says that the host made the boot decision")
+    if "selected_slot=" not in kernel_ota:
+        faults.append("the guest no longer logs the selected slot")
+    if "bios_mbr_stage=bootloader_0_11_single_elf" not in kernel_ota or "pre-kernel BIOS chainload not implemented" not in kernel_ota:
+        faults.append("the guest no longer states the honest BIOS-MBR vs guest-boot-stage boundary")
     return faults
 
 
@@ -459,32 +461,30 @@ def test_the_durable_ab_contract_can_fail():
     early_header = store.replace(
         """        let payload_base = self.layout.slot_payload_base(slot);
         let mut sector = [0u8; SECTOR_SIZE];
-        let chunks: Vec<&[u8]> = image.chunks(SECTOR_SIZE).collect();
-        for (index, chunk) in chunks.iter().enumerate() {
+        for (index, chunk) in image.chunks(SECTOR_SIZE).enumerate() {
             sector.fill(0);
             sector[..chunk.len()].copy_from_slice(chunk);
             self.write_sector(payload_base + index as u32, &sector)?;
         }
         self.flush()?;
 
-        let header = encode_slot_header(image.len() as u32, sha256(image));
+        let digest = sha256(image);
+        let header = encode_slot_header(image_len, digest);
         self.write_sector(self.layout.slot_base(slot), &header)?;
-        self.flush()?;
-        Ok(())""",
-        """        let header = encode_slot_header(image.len() as u32, sha256(image));
+        self.flush()?;""",
+        """        let digest = sha256(image);
+        let header = encode_slot_header(image_len, digest);
         self.write_sector(self.layout.slot_base(slot), &header)?;
         self.flush()?;
 
         let payload_base = self.layout.slot_payload_base(slot);
         let mut sector = [0u8; SECTOR_SIZE];
-        let chunks: Vec<&[u8]> = image.chunks(SECTOR_SIZE).collect();
-        for (index, chunk) in chunks.iter().enumerate() {
+        for (index, chunk) in image.chunks(SECTOR_SIZE).enumerate() {
             sector.fill(0);
             sector[..chunk.len()].copy_from_slice(chunk);
             self.write_sector(payload_base + index as u32, &sector)?;
         }
-        self.flush()?;
-        Ok(())""",
+        self.flush()?;""",
         1,
     )
     assert early_header != store, "the slot write the detector watches moved; this fixture is stale"
@@ -532,17 +532,17 @@ def test_the_durable_ab_contract_can_fail():
         for fault in _guest_read_faults(own_policy)
     ), "a guest that answers with its own policy passed"
 
-    # 8. The guest stops saying whose boot decision it was.
+    # 8. The guest stops stating the honest BIOS-MBR vs guest-boot-stage boundary.
     quiet = kernel_ota.replace(
-        "device-side slot selection is not implemented",
-        "the device selected its own slot",
+        "pre-kernel BIOS chainload not implemented",
+        "pre-kernel BIOS chainload active",
         1,
     )
     assert quiet != kernel_ota, "the guest's truth line the detector watches moved; this fixture is stale"
     assert any(
-        "no longer says that the host made the boot decision" in fault
+        "honest BIOS-MBR vs guest-boot-stage boundary" in fault
         for fault in _guest_read_faults(quiet)
-    ), "a guest that hides who made the boot decision passed"
+    ), "a guest that hides the BIOS-MBR vs guest-boot-stage boundary passed"
 
     # 9. The guest stops attesting the image it is running.
     unattested = kernel_ota.replace(

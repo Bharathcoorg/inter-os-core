@@ -2,32 +2,31 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # SPDX-FileCopyrightText: 2026 Bharath B R <https://github.com/Bharathcoorg>
 
-"""The QEMU boot path for an A/B OTA device.
+"""Host-side reference and media-writer helper for QEMU A/B OTA journeys.
 
-WHAT THIS MODULE IS: the part of the device that turns the durable A/B state
-into a running guest. It asks the repository's own OTA subsystem which slot may
-be booted, reads that slot's bytes back from the real disk and verifies them
-against the digest the media names, and boots QEMU with exactly those bytes.
+WHAT THIS MODULE IS:
+  * A **media writer**: stages signed update packages onto a raw virtual OTA
+    disk (`stage_image`, optionally with `--crash-after-writes` to simulate
+    power loss mid-write) and creates raw virtual disks for OTA and user data.
+  * A **host reference**: inspects the durable A/B metadata on the virtual OTA
+    disk (`read_reference_state` via `ota-qemu-tool status`) so test assertions
+    can compare the guest's reported decisions against the on-disk state.
+  * A **QEMU launcher**: boots the guest image with the OTA disk (`ide.1,0`)
+    and data disk (`ide.0,1`) attached writable so the **guest** performs slot
+    selection, verification, attempt accounting, trial confirmation, and
+    automatic rollback.
 
-WHERE THE SELECTION HAPPENS, stated plainly: the selection is made by the boot
-path, using `crates/interos-ota`'s durable store and its boot policy. The x86
-BIOS image is produced by the `bootloader` crate, which owns the MBR stage and
-does not read an A/B region, so the slot choice happens here rather than inside
-the guest kernel. The guest that runs is the real image that was selected, and
-the bytes it was given were verified against the digest on the media.
-
-WHAT IS PROVEN HERE, and what is not: the slot state is durable on a real
-virtual disk, an interrupted update leaves the previous generation selected, a
-failed trial boot rolls back to the previous slot, and the image that boots is
-the image the metadata names. The running guest reads the same media itself
-and reports what it holds (see `kernel/src/ota.rs`). What is NOT proven here
-is a guest kernel that *chooses* the slot: that decision happens before the
-kernel exists, and the guest's own console line says so on every boot.
+WHAT THIS MODULE NEVER DOES:
+  * It NEVER decides which slot boots.
+  * It NEVER extracts a slot image to override the boot medium.
+  * It NEVER mutates trial/confirmation/rollback state on behalf of a running
+    or rebooting guest.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -38,44 +37,107 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-TOOL = ROOT / "target" / "debug" / "ota-qemu-tool.exe"
+TOOL = ROOT / "target" / "debug" / ("ota-qemu-tool.exe" if sys.platform == "win32" else "ota-qemu-tool")
 if not TOOL.exists():
-    TOOL = ROOT / "target" / "debug" / "ota-qemu-tool"
+    alt_tool = ROOT / "target" / "debug" / "ota-qemu-tool"
+    if alt_tool.exists():
+        TOOL = alt_tool
 
 BOOT_MARKER = "[BOOT] Serial COM1 online"
 LAUNCHER_MARKER = "[LAUNCHER] Step 5"
 
+# The platform's OTA geometry.
+#
+# WHY THESE NUMBERS ARE RESTATED HERE: this helper cannot import the Rust
+# crate, and `tests/test_ota_durable_ab.py` pins these two values to
+# `interos_ota::store::X86_PHONE_OTA_BASE_LBA` and `X86_PHONE_OTA_SLOT_SECTORS`.
+OTA_BASE_LBA = 2048
+OTA_SLOT_SECTORS = 32 * 1024
+
 
 class OtaError(RuntimeError):
-    """An OTA operation failed."""
+    """An OTA host helper operation failed."""
 
 
 @dataclass
-class SlotSelection:
-    """What the durable state says the device must boot."""
+class ReferenceSlotState:
+    """Host reference view of one A/B slot from `ota-qemu-tool status`."""
 
     slot: str
     version: int
     status: str
+    boot_tries_left: int
+    content_len: int
     digest: str
-    image_path: Path
-    image_len: int
-    state: dict = field(default_factory=dict)
+
+
+@dataclass
+class ReferenceOtaState:
+    """Read-only host reference view of the durable A/B metadata on disk."""
+
+    generation: int
+    active_slot: str
+    slot_a: ReferenceSlotState | None = None
+    slot_b: ReferenceSlotState | None = None
+    raw: dict[str, str] = field(default_factory=dict)
+
+    def slot(self, name: str) -> ReferenceSlotState | None:
+        return self.slot_a if name.upper() == "A" else self.slot_b
+
+
+@dataclass
+class GuestOtaObservation:
+    """Guest-side OTA decisions parsed from the QEMU serial console."""
+
+    selected_slot: str | None = None
+    version: int | None = None
+    digest: str | None = None
+    status: str | None = None
+    attempts_left: int | None = None
+    confirmed: bool = False
+    confirmed_slot: str | None = None
+    rolled_back: bool = False
+    rollback_from: str | None = None
+    rollback_to: str | None = None
+    rollback_reason: str | None = None
+    running_image_matches: str | None = None
+    refused_reasons: list[str] = field(default_factory=list)
+    raw_lines: list[str] = field(default_factory=list)
+
+
+@dataclass
+class BootEvidence:
+    """What the booted guest actually did in QEMU."""
+
+    serial_log: str
+    booted: bool
+    launcher: bool
+    ota: GuestOtaObservation = field(default_factory=GuestOtaObservation)
+    probe_answer: str = ""
+    trust_answer: str = ""
+    qemu_log: str = ""
 
     def as_dict(self) -> dict:
         return {
-            "slot": self.slot,
-            "version": self.version,
-            "status": self.status,
-            "digest": self.digest,
-            "image_path": str(self.image_path),
-            "image_len": self.image_len,
-            "state": self.state,
+            "booted": self.booted,
+            "launcher": self.launcher,
+            "selected_slot": self.ota.selected_slot,
+            "version": self.ota.version,
+            "digest": self.ota.digest,
+            "status": self.ota.status,
+            "confirmed": self.ota.confirmed,
+            "rolled_back": self.ota.rolled_back,
+            "refused_reasons": self.ota.refused_reasons,
+            "probe_answer": self.probe_answer,
+            "trust_answer": self.trust_answer,
+            "serial_tail": self.serial_log[-2000:],
         }
 
 
-def find_qemu(binary: str = "qemu-system-x86_64.exe") -> str:
-    """The QEMU binary this host runs, or an honest failure."""
+def find_qemu(binary: str | None = None) -> str:
+    """Finds the QEMU x86_64 executable on this host, or raises OtaError."""
+    if binary is None:
+        binary = "qemu-system-x86_64.exe" if sys.platform == "win32" else "qemu-system-x86_64"
     env = os.environ.get("QEMU_PATH")
     if env and os.path.exists(os.path.join(env, binary)):
         return os.path.join(env, binary)
@@ -92,8 +154,59 @@ def find_qemu(binary: str = "qemu-system-x86_64.exe") -> str:
     raise OtaError(f"QEMU binary {binary!r} was not found on this host")
 
 
+_ACCEL_CACHE: dict[str, list[str]] = {}
+
+
+def _qemu_accel_args(qemu: str) -> list[str]:
+    """Selects the fastest working QEMU accelerator (`INTEROS_QEMU_ACCEL`, WHPX/KVM, or TCG)."""
+    override = os.environ.get("INTEROS_QEMU_ACCEL", "").strip()
+    if override:
+        return ["-accel", override]
+    if qemu in _ACCEL_CACHE:
+        return list(_ACCEL_CACHE[qemu])
+
+    try:
+        help_res = subprocess.run(
+            [qemu, "-accel", "help"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        supported = {
+            line.strip().lower()
+            for line in (help_res.stdout or "").splitlines()
+            if line.strip()
+        }
+    except Exception:
+        supported = set()
+
+    chosen = ["-accel", "tcg"]
+    if sys.platform == "win32" and "whpx" in supported:
+        try:
+            probe = subprocess.Popen(
+                [qemu, "-machine", "q35", "-accel", "whpx,kernel-irqchip=off", "-display", "none", "-S"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            time.sleep(0.35)
+            if probe.poll() is None:
+                probe.terminate()
+                try:
+                    probe.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    probe.kill()
+                chosen = ["-accel", "whpx,kernel-irqchip=off"]
+        except Exception:
+            pass
+    elif sys.platform.startswith("linux") and "kvm" in supported and os.access("/dev/kvm", os.R_OK | os.W_OK):
+        chosen = ["-accel", "kvm"]
+
+    _ACCEL_CACHE[qemu] = chosen
+    return list(chosen)
+
+
 def _free_port() -> int:
-    """A TCP port nothing is listening on."""
+    """Returns an ephemeral TCP port nothing is listening on."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.bind(("127.0.0.1", 0))
         return probe.getsockname()[1]
@@ -111,8 +224,8 @@ def _connect_serial(port: int, attempts: int = 60) -> socket.socket | None:
     return None
 
 
-def _drain_console(sock: socket.socket, lines: list) -> None:
-    """Reads the guest's console into the line list until the socket closes."""
+def _drain_console(sock: socket.socket, lines: list[str]) -> None:
+    """Reads the guest's console into `lines` until the socket closes."""
     buffer = b""
     while True:
         try:
@@ -128,10 +241,11 @@ def _drain_console(sock: socket.socket, lines: list) -> None:
 
 
 def run_tool(*args: str, expect_success: bool = True) -> subprocess.CompletedProcess:
-    """Runs the OTA tool and returns its result."""
+    """Runs `ota-qemu-tool` and returns its CompletedProcess."""
     if not TOOL.exists():
         raise OtaError(
-            f"the OTA tool is not built at {TOOL}; run `cargo build -p ota-qemu-tool`")
+            f"the OTA tool is not built at {TOOL}; run `cargo build -p ota-qemu-tool`"
+        )
     result = subprocess.run(
         [str(TOOL), *args],
         capture_output=True,
@@ -141,13 +255,14 @@ def run_tool(*args: str, expect_success: bool = True) -> subprocess.CompletedPro
     if expect_success and result.returncode != 0:
         raise OtaError(
             f"ota-qemu-tool {' '.join(args)} failed ({result.returncode}): "
-            f"{result.stderr.strip() or result.stdout.strip()}")
+            f"{result.stderr.strip() or result.stdout.strip()}"
+        )
     return result
 
 
-def parse_tool_output(text: str) -> dict:
-    """The tool's `key=value` lines as a dictionary."""
-    values: dict = {}
+def parse_tool_output(text: str) -> dict[str, str]:
+    """Parses `key=value` lines from `ota-qemu-tool` into a dictionary."""
+    values: dict[str, str] = {}
     for line in text.splitlines():
         if "=" in line:
             key, _, value = line.partition("=")
@@ -155,143 +270,210 @@ def parse_tool_output(text: str) -> dict:
     return values
 
 
-# The platform's OTA geometry.
-#
-# WHY THESE NUMBERS ARE RESTATED HERE: this helper cannot import the Rust
-# crate, and a second literal in a second language is a second chance to
-# disagree about where a slot lives. `tests/test_ota_durable_ab.py` pins these
-# two values to `interos_ota::store::X86_PHONE_OTA_BASE_LBA` and
-# `X86_PHONE_OTA_SLOT_SECTORS`, which are the numbers the host tool and the
-# kernel read.
-OTA_BASE_LBA = 2048
-OTA_SLOT_SECTORS = 32 * 1024
-
-
-def select_boot_slot(disk: Path, extract_to: Path, base_lba: int = OTA_BASE_LBA,
-                     slot_sectors: int = OTA_SLOT_SECTORS,
-                     publisher_key: str | None = None) -> SlotSelection:
-    """The slot the device must boot, with its verified bytes on disk."""
-    args = [
-        "select", "--disk", str(disk), str(extract_to),
-        "--base", str(base_lba), "--slot-sectors", str(slot_sectors),
-    ]
-    if publisher_key is not None:
-        args.extend(["--publisher-key", publisher_key])
-    result = run_tool(*args)
-    values = parse_tool_output(result.stdout)
-    if "boot_slot" not in values:
-        raise OtaError(f"the OTA tool did not name a boot slot: {result.stdout!r}")
-    selection = SlotSelection(
-        slot=values["boot_slot"],
-        version=int(values.get("version", "0")),
-        status=values.get("status", "unknown"),
-        digest=values.get("digest", ""),
-        image_path=Path(values.get("extracted", str(extract_to))),
-        image_len=int(values.get("extracted_len", "0")),
+def _parse_slot_line(slot_name: str, line: str) -> ReferenceSlotState | None:
+    if not line:
+        return None
+    kv: dict[str, str] = {}
+    for token in line.split():
+        if "=" in token:
+            k, _, v = token.partition("=")
+            kv[k] = v
+    return ReferenceSlotState(
+        slot=slot_name,
+        version=int(kv.get("version", "0")),
+        status=kv.get("status", "unknown"),
+        boot_tries_left=int(kv.get("boot_tries_left", "0")),
+        content_len=int(kv.get("content_len", "0")),
+        digest=kv.get("digest", ""),
     )
-    for key in ("generation", "active_slot"):
-        if key in values:
-            selection.state[key] = values[key]
-    for slot in ("slot_A", "slot_B"):
-        if slot in values:
-            selection.state[slot] = values[slot]
-    return selection
 
 
-def stage_image(disk: Path, image: Path, version: int, seed_hex: str,
-                base_lba: int = OTA_BASE_LBA,
-                slot_sectors: int = OTA_SLOT_SECTORS) -> dict:
-    """Stages a signed update package into the device's update media.
-
-    WHY A SIGNATURE IS REQUIRED: the slot holds a package whose manifest names
-    the publisher that signed it. An image on the update media with nothing
-    that says who published it is an image anyone may have written, so the
-    tool refuses to stage one.
-    """
+def read_reference_state(
+    disk: Path,
+    base_lba: int = OTA_BASE_LBA,
+    slot_sectors: int = OTA_SLOT_SECTORS,
+) -> ReferenceOtaState:
+    """Host reference: reads durable A/B metadata without making any boot decision."""
     result = run_tool(
-        "stage", "--disk", str(disk), str(image), str(version),
+        "status",
+        "--disk", str(disk),
+        "--base", str(base_lba),
+        "--slot-sectors", str(slot_sectors),
+    )
+    values = parse_tool_output(result.stdout)
+    slot_a_line = ""
+    slot_b_line = ""
+    for line in result.stdout.splitlines():
+        if line.startswith("slot_A "):
+            slot_a_line = line[len("slot_A "):]
+        elif line.startswith("slot_B "):
+            slot_b_line = line[len("slot_B "):]
+    return ReferenceOtaState(
+        generation=int(values.get("generation", "0")),
+        active_slot=values.get("active_slot", "?"),
+        slot_a=_parse_slot_line("A", slot_a_line),
+        slot_b=_parse_slot_line("B", slot_b_line),
+        raw=values,
+    )
+
+
+def publisher_key(seed_hex: str) -> str:
+    """Returns the Ed25519 public key (hex) for a publisher seed."""
+    result = run_tool("pubkey", "--sign-seed", seed_hex)
+    values = parse_tool_output(result.stdout)
+    key = values.get("publisher_key", "")
+    if not key:
+        raise OtaError(f"ota-qemu-tool pubkey did not emit publisher_key: {result.stdout!r}")
+    return key
+
+
+def stage_image(
+    disk: Path,
+    image: Path,
+    version: int,
+    seed_hex: str,
+    base_lba: int = OTA_BASE_LBA,
+    slot_sectors: int = OTA_SLOT_SECTORS,
+    crash_after_writes: int | None = None,
+    board: int | None = None,
+    arch: int | None = None,
+) -> subprocess.CompletedProcess:
+    """Media writer: stages a signed update package into the inactive OTA slot.
+
+    Never selects which slot boots; writes the signed package and updates
+    durable A/B metadata on `disk` via `ota-qemu-tool stage`.
+    """
+    args = [
+        "stage",
+        "--disk", str(disk),
+        str(image),
+        str(version),
         "--sign-seed", seed_hex,
-        "--base", str(base_lba), "--slot-sectors", str(slot_sectors))
-    return parse_tool_output(result.stdout)
+        "--base", str(base_lba),
+        "--slot-sectors", str(slot_sectors),
+    ]
+    if crash_after_writes is not None:
+        args.extend(["--crash-after-writes", str(crash_after_writes)])
+    if board is not None:
+        args.extend(["--board", str(board)])
+    if arch is not None:
+        args.extend(["--arch", str(arch)])
+    return run_tool(*args, expect_success=crash_after_writes is None)
 
 
-@dataclass
-class BootEvidence:
-    """What the booted guest actually did."""
-
-    serial_log: str
-    booted: bool
-    launcher: bool
-    probe_answer: str
-    qemu_log: str = ""
-    trust_answer: str = ""
-
-    def as_dict(self) -> dict:
-        return {
-            "booted": self.booted,
-            "launcher": self.launcher,
-            "probe_answer": self.probe_answer,
-            "trust_answer": self.trust_answer,
-            "serial_tail": self.serial_log[-2000:],
-        }
+def create_raw_disk(path: Path, size_mb: int = 64) -> Path:
+    """Creates a zero-filled raw disk image of `size_mb` MiB."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "wb") as handle:
+        handle.seek(size_mb * 1024 * 1024 - 1)
+        handle.write(b"\0")
+    return path
 
 
-def boot_slot_image(image_path: Path, data_disk: Path | None = None,
-                    ota_disk: Path | None = None, timeout: float = 240.0,
-                    probe: str = "REBOOT", data_writable: bool = False,
-                    trust_update_key: str | None = None) -> BootEvidence:
-    """Boots `image_path` in QEMU and asks the guest one question.
+def parse_guest_ota_log(serial_log: str) -> GuestOtaObservation:
+    """Extracts guest-owned OTA selection, attestation, and refusal events from COM1 logs."""
+    obs = GuestOtaObservation()
+    for line in serial_log.splitlines():
+        if "[OTA]" not in line and "[ATA]" not in line:
+            continue
+        obs.raw_lines.append(line)
 
-    WHY THE PROBE: the two images this path ships differ in a way the guest
-    itself reports. The production image compiles the console power verbs out
-    and refuses them by name; the development image carries them and answers.
-    So the answer to one line on the console says which image is really
-    running, read from the guest and not from the host's bookkeeping.
+        m_slot = re.search(r"selected_slot=([AB]|none)\b", line)
+        if m_slot:
+            val = m_slot.group(1)
+            obs.selected_slot = None if val == "none" else val
 
-    WHY `data_writable`: the device's owner installs an update publisher key
-    over the console, and that record is journalled on the device's own data
-    disk. The provisioning boot is the one boot that may write it; every other
-    boot reads the disk as a snapshot, so a verification run cannot change the
-    bytes on the medium.
+            m_ver = re.search(r"\bversion=(\d+)", line)
+            if m_ver:
+                obs.version = int(m_ver.group(1))
+
+            m_dig = re.search(r"\bdigest=([0-9a-fA-F]+|none)\b", line)
+            if m_dig:
+                dval = m_dig.group(1).lower()
+                obs.digest = None if dval == "none" else dval
+
+            m_status = re.search(r"\bstatus=([a-zA-Z0-9_]+)", line)
+            if m_status:
+                obs.status = m_status.group(1).lower()
+
+            m_tries = re.search(r"\b(?:tries_left|attempts_left|boot_tries_left)=(\d+)", line)
+            if m_tries:
+                obs.attempts_left = int(m_tries.group(1))
+
+        m_conf = re.search(r"confirmed_slot=([AB])\b", line)
+        if m_conf:
+            obs.confirmed = True
+            obs.confirmed_slot = m_conf.group(1)
+            obs.status = "valid"
+            if obs.version is None:
+                m_ver = re.search(r"\bversion=(\d+)", line)
+                if m_ver:
+                    obs.version = int(m_ver.group(1))
+            if obs.digest is None:
+                m_dig = re.search(r"\bdigest=([0-9a-fA-F]+|none)\b", line)
+                if m_dig and m_dig.group(1).lower() != "none":
+                    obs.digest = m_dig.group(1).lower()
+
+        m_rb = re.search(
+            r"rollback\s+from_slot=([AB])\s+to_slot=([AB])\s+reason=([a-zA-Z0-9_]+)",
+            line,
+        )
+        if m_rb:
+            obs.rolled_back = True
+            obs.rollback_from = m_rb.group(1)
+            obs.rollback_to = m_rb.group(2)
+            obs.rollback_reason = m_rb.group(3)
+
+        m_ref = re.search(r"refused_slot=([AB])\s+refusal=(.+)$", line)
+        if m_ref:
+            obs.refused_reasons.append(f"slot {m_ref.group(1)}: {m_ref.group(2).strip()}")
+        elif "refused" in line.lower() or "anti-rollback" in line.lower():
+            obs.refused_reasons.append(line.strip())
+
+        m_match = re.search(r"running_image_matches=([a-zA-Z0-9_]+)", line)
+        if m_match:
+            obs.running_image_matches = m_match.group(1).lower()
+    return obs
+
+
+def boot_guest(
+    boot_image: Path,
+    ota_disk: Path | None = None,
+    data_disk: Path | None = None,
+    timeout: float = 300.0,
+    ota_writable: bool = True,
+    data_writable: bool = True,
+    trust_update_key: str | None = None,
+    serial_commands: list[str] | None = None,
+    wait_for_launcher: bool = True,
+) -> BootEvidence:
+    """Boots `boot_image` in QEMU with `ota_disk` and `data_disk` attached.
+
+    The host never chooses a boot slot here: `boot_image` is the platform BIOS
+    image on `ide.0,0` (snapshot=on), while `ota_disk` (`ide.1,0`) and
+    `data_disk` (`ide.0,1`) are attached writable by default so the guest kernel
+    performs slot selection, attempt accounting, trial confirmation, rollback,
+    and user-data persistence directly.
     """
     qemu = find_qemu()
-    # WHY A SOCKET CHANDEV AND NOT STDIO: the console the probe uses has to be
-    # the same console the rest of the repository drives. Every other suite
-    # and the Device Studio talk to COM1 over a TCP chardev, and a stdio
-    # chardev loses the bytes of a command line written in one go -- the
-    # guest then answers a garbled line and the probe cannot tell which image
-    # it is talking to.
     serial_port = _free_port()
     cmd = [
         qemu,
         "-machine", "q35",
+        *_qemu_accel_args(qemu),
         "-cpu", "qemu64,+rdrand",
         "-m", "1024M",
         "-device", "piix3-ide,id=ide",
-        # WHY THE SNAPSHOT ON THE BOOT IMAGE: the bytes that boot are the bytes
-        # that were read back from the A/B slot and verified against the digest
-        # the media names. A guest that wrote to them would make the second
-        # boot of the same slot a boot of something else, so the run reads them
-        # and never writes them.
-        "-drive", f"format=raw,file={image_path},if=none,id=bootd,snapshot=on",
+        "-drive", f"format=raw,file={boot_image},if=none,id=bootd,snapshot=on",
         "-device", "ide-hd,bus=ide.0,unit=0,drive=bootd,bootindex=1",
-        # The guest's display is the phone's scanout, not QEMU's text console:
-        # the same wiring the acceptance battery uses.
         "-vga", "none",
         "-device", "VGA,edid=on,xres=720,yres=1440,vgamem_mb=32",
         "-display", "none",
-        # WHY NO REBOOT: the probe asks the guest to reboot. QEMU must not turn
-        # that into another boot of the same image -- the run is about what the
-        # device boots once, and a silent restart would blur that.
         "-no-reboot",
         "-chardev", f"socket,id=ser0,host=127.0.0.1,port={serial_port},server=on,wait=off",
         "-serial", "chardev:ser0",
     ]
     if data_disk is not None and Path(data_disk).exists():
-        # The device's own data disk is attached as a snapshot: the guest may
-        # read it, and the copy on disk is not touched by a verification run.
-        # The one exception is the provisioning boot, which writes the owner's
-        # update publisher key into the journal on that disk.
         drive = f"format=raw,file={data_disk},if=none,id=datad"
         if not data_writable:
             drive += ",snapshot=on"
@@ -300,20 +482,17 @@ def boot_slot_image(image_path: Path, data_disk: Path | None = None,
             "-device", "ide-hd,bus=ide.0,unit=1,drive=datad",
         ])
     if ota_disk is not None and Path(ota_disk).exists():
-        # The disk that holds the A/B state sits on the secondary channel, the
-        # only place a third disk fits on this transport: the primary channel
-        # already holds the boot image (unit 0) and the data disk (unit 1), and
-        # the guest's ATA driver is a legacy PIO driver on the primary channel
-        # ports. It is attached as a snapshot for the same reason as the data
-        # disk: the authoritative bytes are the ones the tool wrote and
-        # verified, and a guest write must not change them.
+        drive = f"format=raw,file={ota_disk},if=none,id=otad"
+        if not ota_writable:
+            drive += ",snapshot=on"
         cmd.extend([
-            "-drive", f"format=raw,file={ota_disk},if=none,id=otad,snapshot=on",
+            "-drive", drive,
             "-device", "ide-hd,bus=ide.1,unit=0,drive=otad",
         ])
 
     proc = subprocess.Popen(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
+    )
     lines: list[str] = []
 
     serial_sock = _connect_serial(serial_port)
@@ -321,7 +500,7 @@ def boot_slot_image(image_path: Path, data_disk: Path | None = None,
         proc.terminate()
         raise OtaError(f"the guest's console on port {serial_port} never answered")
 
-    def reader():
+    def reader() -> None:
         assert proc.stdout is not None
         for line in proc.stdout:
             lines.append(line.rstrip("\n"))
@@ -335,16 +514,8 @@ def boot_slot_image(image_path: Path, data_disk: Path | None = None,
     deadline = time.time() + timeout
     booted = False
     launcher = False
-    answer = ""
-    probe_sent = False
-    probe_deadline = 0.0
     trust_answer = ""
-
-    def find_answer() -> str:
-        for line in lines:
-            if "err=REFUSED" in line or "System reboot requested" in line:
-                return line.strip()
-        return ""
+    cmds_sent = False
 
     def find_trust_answer() -> str:
         for line in lines:
@@ -359,10 +530,8 @@ def boot_slot_image(image_path: Path, data_disk: Path | None = None,
                 booted = True
             if not launcher and LAUNCHER_MARKER in text:
                 launcher = True
-            # The owner installs the update publisher key first: the device
-            # decides whether an update package is acceptable, and that
-            # decision is against a root the owner installed.
-            if launcher and trust_update_key is not None and not trust_answer:
+
+            if (launcher or (not wait_for_launcher and booted)) and trust_update_key is not None and not trust_answer:
                 try:
                     serial_sock.sendall(f"OTA_TRUST {trust_update_key}\n".encode())
                 except Exception:
@@ -374,27 +543,21 @@ def boot_slot_image(image_path: Path, data_disk: Path | None = None,
                         break
                     time.sleep(0.25)
                 continue
-            if launcher and not probe_sent:
-                # The guest is up: ask it the one question that says which
-                # image is running.
-                try:
-                    serial_sock.sendall((probe + "\n").encode())
-                except Exception:
-                    pass
-                probe_sent = True
-                probe_deadline = time.time() + 20.0
-            if probe_sent and not answer:
-                answer = find_answer()
-                if answer:
-                    break
-                if time.time() > probe_deadline:
-                    break
-            if launcher and probe_sent and answer:
+
+            ready_for_cmds = launcher if wait_for_launcher else (booted and "[OTA] selected_slot=" in text)
+            if ready_for_cmds and not cmds_sent:
+                if serial_commands:
+                    for cmd_line in serial_commands:
+                        try:
+                            serial_sock.sendall((cmd_line.rstrip("\n") + "\n").encode())
+                        except Exception:
+                            pass
+                        time.sleep(0.3)
+                cmds_sent = True
+                # Give guest a brief window to emit confirmation/command output
+                time.sleep(1.5)
                 break
-            # A guest that reboots (the development image answers the probe by
-            # rebooting) ends the QEMU process. There is nothing left to wait
-            # for, and the answer may already be in the lines the reader
-            # thread collected.
+
             if proc.poll() is not None:
                 break
             time.sleep(0.5)
@@ -416,35 +579,59 @@ def boot_slot_image(image_path: Path, data_disk: Path | None = None,
         except Exception:
             pass
 
-    if not answer:
-        # The guest's last words may have arrived with the process closing.
-        answer = find_answer()
+    serial_log = "\n".join(lines)
     if not booted:
-        booted = BOOT_MARKER in "\n".join(lines)
+        booted = BOOT_MARKER in serial_log
     if not launcher:
-        launcher = LAUNCHER_MARKER in "\n".join(lines)
+        launcher = LAUNCHER_MARKER in serial_log
+    ota_obs = parse_guest_ota_log(serial_log)
 
     return BootEvidence(
-        serial_log="\n".join(lines),
+        serial_log=serial_log,
         booted=booted,
         launcher=launcher,
-        probe_answer=answer,
+        ota=ota_obs,
         trust_answer=trust_answer,
     )
 
 
 def main() -> int:
     if len(sys.argv) < 3:
-        print("usage: ota_qemu.py select <disk> <extract-to> | boot <image>", file=sys.stderr)
+        print(
+            "usage:\n"
+            "  ota_qemu.py status <ota_disk>\n"
+            "  ota_qemu.py stage <ota_disk> <image> <version> <seed_hex>\n"
+            "  ota_qemu.py boot <boot_image> [--ota-disk <disk>] [--data-disk <disk>]",
+            file=sys.stderr,
+        )
         return 2
     command = sys.argv[1]
-    if command == "select":
-        selection = select_boot_slot(Path(sys.argv[2]), Path(sys.argv[3]))
-        print(f"slot={selection.slot} version={selection.version} "
-              f"status={selection.status} digest={selection.digest}")
+    if command == "status":
+        state = read_reference_state(Path(sys.argv[2]))
+        print(f"generation={state.generation} active_slot={state.active_slot}")
+        if state.slot_a:
+            print(f"slot_A={state.slot_a}")
+        if state.slot_b:
+            print(f"slot_B={state.slot_b}")
         return 0
+    if command == "stage":
+        if len(sys.argv) < 6:
+            print("usage: ota_qemu.py stage <ota_disk> <image> <version> <seed_hex>", file=sys.stderr)
+            return 2
+        res = stage_image(Path(sys.argv[2]), Path(sys.argv[3]), int(sys.argv[4]), sys.argv[5])
+        print(res.stdout.strip())
+        return res.returncode
     if command == "boot":
-        evidence = boot_slot_image(Path(sys.argv[2]))
+        boot_img = Path(sys.argv[2])
+        ota_disk = None
+        data_disk = None
+        it = iter(sys.argv[3:])
+        for arg in it:
+            if arg == "--ota-disk":
+                ota_disk = Path(next(it))
+            elif arg == "--data-disk":
+                data_disk = Path(next(it))
+        evidence = boot_guest(boot_img, ota_disk=ota_disk, data_disk=data_disk)
         print(evidence.as_dict())
         return 0 if evidence.launcher else 1
     print(f"unknown command: {command}", file=sys.stderr)

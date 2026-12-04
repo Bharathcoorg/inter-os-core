@@ -93,7 +93,20 @@ The QEMU developer transport supports live application deployment over the COM1 
 
 ---
 
-## 6. Device State Reporting
+## 6. Durable A/B OTA & System Update Surface
+
+The QEMU Phone profile includes a guest-owned durable A/B OTA layout and update pipeline (see [Recovery and Secure Updates](RECOVERY_AND_UPDATES.md)):
+
+- **OTA Storage Geometry (`crates/interos-ota`)**: `Layout::x86_phone_ota_region()` places two alternating metadata copies (`LBA 2048`, `LBA 2049`) and two 16 MiB slots (`OTA_BASE_LBA = 2048`, `OTA_SLOT_SECTORS = 32768`) on `ATA_STAGING` (`ide.1, unit=0`). `Layout::contains_lba` isolates OTA writes from user data (`data_disk` on `ide.0, unit=1`).
+- **Host Reference & Media Writer (`tools/ota_qemu.py`)**: The host acts strictly as a read-only reference (`read_reference_state` via `ota-qemu-tool status`) and media writer (`stage_image` via `ota-qemu-tool stage`); it never selects which slot boots.
+- **Guest Boot-Time Selection & Attestation (`kernel/src/boot/mod.rs`, `kernel/src/ota.rs`)**: `kernel::ota::report_durable_ota_state()` runs `select_and_account_boot` on `ATA_STAGING`, verifies signed packages (`BOARD_X86_QEMU_PHONE`, `ARCH_X86_64`, SHA-256, Ed25519, trusted publisher, `version_floor`), decrements trial attempts or triggers automatic rollback, and confirms the trial boot once `ServiceId::Launcher` reaches `ServiceState::Running` (`confirm_trial_boot_on_milestone()` in `kernel/src/main.rs`).
+- **COM1 `[OTA]` Telemetry**: The guest emits `[OTA] selected_slot=...`, `[OTA] rollback ...`, `[OTA] confirmed_slot=...`, `[OTA] running_image_matches=...`, and `[OTA] bios_mbr_stage=bootloader_0_11_single_elf guest_boot_stage=active (...)`.
+- **Guest Update Service & Settings UI**: `userspace/update-agent` (registered via `run_update_agent` in `userspace/system-service/src/lib.rs`) exposes `ota.*` settings keys and capability-gated IPC (`OTA_MSG_REQUEST = 0x4F54_4101`, `OTA_MSG_RESPONSE = 0x4F54_4102`), consumed by the 720×1440 portrait `System Update` screen in `apps/settings` (`Section::System`). Missing Ring-3 block/OTA syscalls are reported honestly as `unavailable` / `NOT IMPLEMENTED`.
+- **Honest Bootloader Boundary**: `bootloader` 0.11 BIOS/MBR loads the single packaged kernel ELF (`bios_mbr_stage=bootloader_0_11_single_elf`); pre-kernel BIOS slot chainloading is not implemented.
+
+---
+
+## 7. Device State Reporting
 
 Device Studio reports the state of the device it can prove, and nothing else.
 
@@ -115,7 +128,7 @@ The VNC display is a setting rather than a constant:
 
 ---
 
-## 7. Verification Terminology
+## 8. Verification Terminology
 
 In accordance with the [Platform Reality Contract](PLATFORM_REALITY_CONTRACT.md):
 - **Built**: Artifact was produced successfully by the build graph.
