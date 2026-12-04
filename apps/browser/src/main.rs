@@ -5544,20 +5544,45 @@ impl BrowserApp {
     /// the current page address.
     pub fn navigate_href(&mut self, href: &[u8]) -> bool {
         let _ = std::audio_haptic_click();
+        let start = href
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .unwrap_or(href.len());
+        let end = href
+            .iter()
+            .rposition(|b| !b.is_ascii_whitespace())
+            .map(|i| i + 1)
+            .unwrap_or(start);
+        let trimmed_href = &href[start..end];
+
+        let current_scheme = browser::parse_uri(self.current_url()).scheme;
+        let target_uri = browser::parse_uri(trimmed_href);
+        // Reject links targeting privileged local schemes (file://, interos://,
+        // interlayer://) when the active page is remote/non-local; only
+        // user-entered URL bar navigation or already-local pages may open them.
+        if !current_scheme.is_local() && target_uri.scheme.is_local() {
+            std::log("[BROWSER APP] Security refusal: remote page link to privileged local scheme rejected.").ok();
+            return false;
+        }
+
         // WHY the page is recorded as the initiator: the person followed a
         // link, so the request belongs to the page that carried it and a
         // `SameSite` cookie is judged against that page's site.
         self.set_current_page_as_initiator();
-        let target_uri = browser::parse_uri(href);
         if target_uri.scheme != browser::UriScheme::Unknown {
-            return self.navigate(href);
+            return self.navigate(trimmed_href);
         }
         let base = self.current_url();
         let mut resolved = [0u8; browser::http::MAX_URL_BYTES];
-        if let Some(n) = browser::http::resolve_url(base, href, &mut resolved) {
+        if let Some(n) = browser::http::resolve_url(base, trimmed_href, &mut resolved) {
+            if !current_scheme.is_local() && browser::parse_uri(&resolved[..n]).scheme.is_local() {
+                std::log("[BROWSER APP] Security refusal: remote page link to privileged local scheme rejected.").ok();
+                self.initiator_host_len = 0;
+                return false;
+            }
             self.navigate(&resolved[..n])
         } else {
-            self.navigate(href)
+            self.navigate(trimmed_href)
         }
     }
 
@@ -6644,6 +6669,7 @@ impl BrowserApp {
         let mut invalid_sequences = 0usize;
         let mut redirect_fault: Option<browser::http::RedirectFault> = None;
         let mut protocol_fault = false;
+        let mut redirected = false;
 
         loop {
             let hop_parsed = parse_uri(&hop_buf[..hop_len]);
@@ -7007,6 +7033,10 @@ impl BrowserApp {
                         protocol_fault = true;
                         break;
                     };
+                    if browser::parse_uri(&next[..next_len]).scheme.is_local() {
+                        protocol_fault = true;
+                        break;
+                    }
                     match tracker.next(&next[..next_len]) {
                         Ok(()) => {
                             method = browser::http::method_for_redirect(status, method);
@@ -7025,6 +7055,7 @@ impl BrowserApp {
                             initiator_len = redirecting_len;
                             hop_buf[..next_len].copy_from_slice(&next[..next_len]);
                             hop_len = next_len;
+                            redirected = true;
                             std::log("[BROWSER APP] The origin redirected; the browser follows the Location under its own hop bound.").ok();
                             continue;
                         }
@@ -7275,6 +7306,34 @@ impl BrowserApp {
             // valid for the declared charset, and each bad sequence became
             // U+FFFD rather than disappearing.
             std::log("[BROWSER APP] The document held byte sequences invalid in its declared charset; they were replaced, not dropped.").ok();
+        }
+
+        if redirected {
+            // WHY the current address and published origin are updated here:
+            // following a 301/302/303/307/308 redirect moves the navigation to
+            // a final URL (`hop_buf[..hop_len]`). Updating `current_url`, the
+            // active tab, and `publish_page_origin` before `load_html_document`
+            // ensures scripts, `WebStorage`, linked stylesheets, and subsequent
+            // relative/SameSite checks are bound to the post-redirect origin.
+            if hop_len <= self.current_url.len() {
+                self.current_url[..hop_len].copy_from_slice(&hop_buf[..hop_len]);
+                self.current_url_len = hop_len;
+            } else {
+                self.current_url_len =
+                    browser::origin_of(&hop_buf[..hop_len], &mut self.current_url);
+            }
+            let final_url = &self.current_url[..self.current_url_len];
+            let tab = self.tabs.active_tab_mut();
+            if tab.is_open {
+                tab.set_url(final_url);
+                tab.set_title(final_url);
+                if tab.history_len > 0 && tab.history_index < tab.history_len {
+                    let idx = tab.history_index;
+                    tab.history[idx][..final_url.len()].copy_from_slice(final_url);
+                    tab.history_lens[idx] = final_url.len();
+                }
+            }
+            publish_page_origin(&hop_buf[..hop_len]);
         }
 
         // The page's own document, not the envelope that carried it, is what

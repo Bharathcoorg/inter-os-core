@@ -4200,6 +4200,70 @@ impl WebStorage {
     }
 }
 
+/// Normalizes a local `file://` path by stripping any `#fragment`, collapsing
+/// redundant slashes, and resolving `.` / `..` segments into `out`, returning
+/// the byte length written.
+fn normalize_file_path(path: &[u8], out: &mut [u8]) -> usize {
+    if out.is_empty() {
+        return 0;
+    }
+    let path = match path.iter().position(|&b| b == b'#') {
+        Some(idx) => &path[..idx],
+        None => path,
+    };
+    out[0] = b'/';
+    let mut written = 1usize;
+    let mut index = 0usize;
+    while index < path.len() {
+        while index < path.len() && path[index] == b'/' {
+            index += 1;
+        }
+        let start = index;
+        while index < path.len() && path[index] != b'/' {
+            index += 1;
+        }
+        let segment = &path[start..index];
+        if segment.is_empty() || segment == b"." {
+            continue;
+        }
+        if segment == b".." {
+            if written > 1 {
+                written -= 1;
+                while written > 1 && out[written - 1] != b'/' {
+                    written -= 1;
+                }
+                if written > 1 {
+                    written -= 1;
+                }
+            }
+            continue;
+        }
+        if written > 1 {
+            if written >= out.len() {
+                break;
+            }
+            out[written] = b'/';
+            written += 1;
+        }
+        let take = segment.len().min(out.len().saturating_sub(written));
+        out[written..written + take].copy_from_slice(&segment[..take]);
+        written += take;
+        if take < segment.len() {
+            break;
+        }
+    }
+    let directory_ending = path.ends_with(b"/")
+        || path.ends_with(b"/.")
+        || path.ends_with(b"/..")
+        || path == b"."
+        || path == b"..";
+    if directory_ending && out[written - 1] != b'/' && written < out.len() {
+        out[written] = b'/';
+        written += 1;
+    }
+    written
+}
+
 /// Writes the origin of `url` into `out` and returns its length.
 ///
 /// WHY the origin is scheme, host and port: two pages on the same host but
@@ -4209,7 +4273,7 @@ impl WebStorage {
 ///
 /// WHY a local address has an origin of its own: a document read from the
 /// device's own files is not a page on the web, and its storage must not be
-/// the storage of some site.
+/// the storage of some site, nor shared across separate local documents.
 pub fn origin_of(url: &[u8], out: &mut [u8]) -> usize {
     let parsed = parse_uri(url);
     let scheme = parsed.scheme.as_str().as_bytes();
@@ -4223,9 +4287,18 @@ pub fn origin_of(url: &[u8], out: &mut [u8]) -> usize {
         out[n + 2] = b'/';
         n += 3;
     }
+    if parsed.scheme == UriScheme::File {
+        let mut norm = [0u8; http::MAX_URL_BYTES];
+        let norm_len = normalize_file_path(parsed.path, &mut norm);
+        let take = norm_len.min(out.len().saturating_sub(n));
+        out[n..n + take].copy_from_slice(&norm[..take]);
+        return n + take;
+    }
     let take = parsed.host.len().min(out.len().saturating_sub(n));
-    out[n..n + take].copy_from_slice(&parsed.host[..take]);
-    n += take;
+    for &b in &parsed.host[..take] {
+        out[n] = b.to_ascii_lowercase();
+        n += 1;
+    }
     let default_port = parsed.scheme.default_port();
     if parsed.port != 0 && parsed.port != default_port {
         let mut digits = [0u8; 5];
@@ -4281,6 +4354,73 @@ mod tests {
         // A port that is the scheme's default is not.
         let len = origin_of(b"https://example.test:443/page", &mut out);
         assert_eq!(&out[..len], b"https://example.test");
+    }
+
+    #[test]
+    fn origin_of_lowercases_ascii_host_and_normalizes_scheme_case() {
+        let mut out = [0u8; 64];
+        let len = origin_of(b"HTTPS://Example.COM/page?x=1", &mut out);
+        assert_eq!(&out[..len], b"https://example.com");
+
+        let len = origin_of(b"Http://Sub.Example.ORG:8080/a", &mut out);
+        assert_eq!(&out[..len], b"http://sub.example.org:8080");
+
+        let len = origin_of(b"HTTPS://EXAMPLE.COM:443/a", &mut out);
+        assert_eq!(&out[..len], b"https://example.com");
+
+        let mut storage = WebStorage::new();
+        let mut o_upper = [0u8; MAX_STORAGE_ORIGIN_LEN];
+        let mut o_lower = [0u8; MAX_STORAGE_ORIGIN_LEN];
+        let u_len = origin_of(b"HTTPS://Example.COM/one", &mut o_upper);
+        let l_len = origin_of(b"https://example.com/two", &mut o_lower);
+        assert_eq!(&o_upper[..u_len], &o_lower[..l_len]);
+        assert_eq!(
+            storage.set(&o_upper[..u_len], b"k", b"v", false),
+            StorageOutcome::Stored
+        );
+        assert_eq!(
+            storage.get(&o_lower[..l_len], b"k", false),
+            Some(&b"v"[..])
+        );
+    }
+
+    #[test]
+    fn origin_of_gives_distinct_normalized_origins_for_file_urls() {
+        let mut out_a = [0u8; MAX_STORAGE_ORIGIN_LEN];
+        let mut out_b = [0u8; MAX_STORAGE_ORIGIN_LEN];
+        let mut out_norm = [0u8; MAX_STORAGE_ORIGIN_LEN];
+
+        let len_a = origin_of(b"file:///storage/doc1.html", &mut out_a);
+        let len_b = origin_of(b"file:///storage/doc2.html", &mut out_b);
+        assert_eq!(&out_a[..len_a], b"file:///storage/doc1.html");
+        assert_eq!(&out_b[..len_b], b"file:///storage/doc2.html");
+        assert_ne!(&out_a[..len_a], &out_b[..len_b]);
+
+        // Dot segments, redundant slashes, queries, and fragments normalize
+        // to the same file origin.
+        let len_norm = origin_of(
+            b"FILE:///storage/sub/.././doc1.html?k=1#section",
+            &mut out_norm,
+        );
+        assert_eq!(&out_norm[..len_norm], &out_a[..len_a]);
+
+        // Separate local HTML documents must not share WebStorage.
+        let mut storage = WebStorage::new();
+        assert_eq!(
+            storage.set(&out_a[..len_a], b"secret", b"one", false),
+            StorageOutcome::Stored
+        );
+        assert_eq!(
+            storage.get(&out_b[..len_b], b"secret", false),
+            None,
+            "separate file:// documents must not share a WebStorage origin"
+        );
+
+        // Output is strictly bounded by out.len().
+        let mut tiny = [0u8; 10];
+        let tiny_len = origin_of(b"file:///storage/doc1.html", &mut tiny);
+        assert_eq!(tiny_len, 10);
+        assert_eq!(&tiny[..tiny_len], b"file:///st");
     }
 
     #[test]
