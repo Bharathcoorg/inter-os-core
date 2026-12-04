@@ -722,55 +722,75 @@ fn parse_der_len(bytes: &[u8]) -> Option<(usize, usize)> {
     }
 }
 
-/// Parses an X.509 SubjectPublicKeyInfo (SPKI) structure and extracts RSA or ECDSA parameters.
+/// Parses an X.509 SubjectPublicKeyInfo (SPKI) structure and extracts RSA or ECDSA P-256 parameters.
 pub fn parse_spki(spki_bytes: &[u8]) -> Option<ParsedPublicKey> {
-    if spki_bytes.len() < 16 || spki_bytes[0] != 0x30 {
+    // SubjectPublicKeyInfo ::= SEQUENCE { algorithm AlgorithmIdentifier, subjectPublicKey BIT STRING }
+    let (spki_tag, spki_body, spki_total) = parse_der_element(spki_bytes)?;
+    if spki_tag != 0x30 || spki_total != spki_bytes.len() {
         return None;
     }
 
-    // Check for RSA encryption OID: 1.2.840.113549.1.1.1 (06 09 2a 86 48 86 f7 0d 01 01 01)
-    let rsa_oid = [0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
-    // Check for EC public key OID: 1.2.840.10045.2.1 (06 07 2a 86 48 ce 3d 02 01)
-    let ec_oid = [0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+    // AlgorithmIdentifier ::= SEQUENCE { algorithm OBJECT IDENTIFIER, parameters ANY OPTIONAL }
+    let (alg_tag, alg_body, alg_len) = parse_der_element(spki_body)?;
+    if alg_tag != 0x30 {
+        return None;
+    }
+    let (oid_tag, oid_val, oid_len) = parse_der_element(alg_body)?;
+    if oid_tag != 0x06 {
+        return None;
+    }
+    let alg_params = alg_body.get(oid_len..)?;
 
-    if let Some(pos) = spki_bytes.windows(rsa_oid.len()).position(|w| w == rsa_oid) {
-        // Locate BIT STRING: 0x03
-        let bitstring_pos = spki_bytes[pos..].iter().position(|&b| b == 0x03)?;
-        let abs_bs = pos + bitstring_pos;
-        let (_, len_bytes) = parse_der_len(&spki_bytes[abs_bs + 1..])?;
-        let payload = &spki_bytes[abs_bs + 1 + len_bytes..];
-        if payload.is_empty() || payload[0] != 0x00 {
-            return None; // 0 unused bits
-        }
-        let rsa_key_bytes = &payload[1..];
-        if rsa_key_bytes.is_empty() || rsa_key_bytes[0] != 0x30 {
+    // subjectPublicKey BIT STRING (must consume the rest of SPKI)
+    let rest = spki_body.get(alg_len..)?;
+    let (bs_tag, bs_val, bs_total) = parse_der_element(rest)?;
+    if bs_tag != 0x03 || bs_total != rest.len() {
+        return None;
+    }
+    // First byte of DER BIT STRING is unused-bits count (must be 0)
+    if bs_val.first().copied() != Some(0x00) {
+        return None;
+    }
+    let key_bytes = bs_val.get(1..)?;
+
+    // RSA encryption OID: 1.2.840.113549.1.1.1
+    const RSA_OID: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+    // EC public key OID: 1.2.840.10045.2.1
+    const EC_OID: [u8; 7] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+    // NIST P-256 (secp256r1 / prime256v1) OID: 1.2.840.10045.3.1.7 (DER: 06 08 2a 86 48 ce 3d 03 01 07)
+    const P256_CURVE_OID: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+
+    if oid_val == RSA_OID {
+        if !(alg_params.is_empty() || alg_params == [0x05, 0x00]) {
             return None;
         }
-        // Parse RSAPublicKey: SEQUENCE { modulus INTEGER, publicExponent INTEGER }
-        let (_, rsa_seq_len) = parse_der_len(&rsa_key_bytes[1..])?;
-        let mut cur = 1 + rsa_seq_len;
-        if cur >= rsa_key_bytes.len() || rsa_key_bytes[cur] != 0x02 {
+        // RSAPublicKey ::= SEQUENCE { modulus INTEGER, publicExponent INTEGER }
+        let (rsa_tag, rsa_body, rsa_total) = parse_der_element(key_bytes)?;
+        if rsa_tag != 0x30 || rsa_total != key_bytes.len() {
             return None;
-        }
-        cur += 1;
-        let (mod_len, mod_len_b) = parse_der_len(&rsa_key_bytes[cur..])?;
-        cur += mod_len_b;
-        let mut mod_bytes = &rsa_key_bytes[cur..cur + mod_len];
-        cur += mod_len;
-        // Strip leading 0x00 if present
-        if !mod_bytes.is_empty() && mod_bytes[0] == 0x00 {
-            mod_bytes = &mod_bytes[1..];
         }
 
-        if cur >= rsa_key_bytes.len() || rsa_key_bytes[cur] != 0x02 {
+        let (mod_tag, mut mod_bytes, mod_total) = parse_der_element(rsa_body)?;
+        if mod_tag != 0x02 || mod_bytes.is_empty() {
             return None;
         }
-        cur += 1;
-        let (exp_len, exp_len_b) = parse_der_len(&rsa_key_bytes[cur..])?;
-        cur += exp_len_b;
-        let mut exp_bytes = &rsa_key_bytes[cur..cur + exp_len];
-        if !exp_bytes.is_empty() && exp_bytes[0] == 0x00 {
-            exp_bytes = &exp_bytes[1..];
+        if mod_bytes[0] == 0x00 {
+            mod_bytes = mod_bytes.get(1..)?;
+            if mod_bytes.is_empty() {
+                return None;
+            }
+        }
+
+        let rest_rsa = rsa_body.get(mod_total..)?;
+        let (exp_tag, mut exp_bytes, exp_total) = parse_der_element(rest_rsa)?;
+        if exp_tag != 0x02 || exp_total != rest_rsa.len() || exp_bytes.is_empty() {
+            return None;
+        }
+        if exp_bytes[0] == 0x00 {
+            exp_bytes = exp_bytes.get(1..)?;
+            if exp_bytes.is_empty() {
+                return None;
+            }
         }
 
         return Some(ParsedPublicKey::Rsa {
@@ -779,19 +799,22 @@ pub fn parse_spki(spki_bytes: &[u8]) -> Option<ParsedPublicKey> {
         });
     }
 
-    if spki_bytes.windows(ec_oid.len()).any(|w| w == ec_oid) {
-        // Look for BIT STRING with uncompressed point: 0x03, 0x42, 0x00, 0x04
-        let bitstring_marker = [0x03, 0x42, 0x00, 0x04];
-        if let Some(pos) = spki_bytes.windows(bitstring_marker.len()).position(|w| w == bitstring_marker) {
-            let payload = &spki_bytes[pos + bitstring_marker.len()..];
-            if payload.len() >= 64 {
-                let mut x = [0u8; 32];
-                let mut y = [0u8; 32];
-                x.copy_from_slice(&payload[..32]);
-                y.copy_from_slice(&payload[32..64]);
-                return Some(ParsedPublicKey::EcdsaP256 { x, y });
-            }
+    if oid_val == EC_OID {
+        // Verify namedCurve parameter in AlgorithmIdentifier is strictly NIST P-256
+        let (curve_tag, curve_oid, curve_total) = parse_der_element(alg_params)?;
+        if curve_tag != 0x06 || curve_total != alg_params.len() || curve_oid != P256_CURVE_OID {
+            return None;
         }
+
+        // Uncompressed EC point: 0x04 || X (32 bytes) || Y (32 bytes)
+        if key_bytes.len() != 65 || key_bytes[0] != 0x04 {
+            return None;
+        }
+        let mut x = [0u8; 32];
+        let mut y = [0u8; 32];
+        x.copy_from_slice(key_bytes.get(1..33)?);
+        y.copy_from_slice(key_bytes.get(33..65)?);
+        return Some(ParsedPublicKey::EcdsaP256 { x, y });
     }
 
     None
@@ -1040,5 +1063,60 @@ mod tests {
 
         assert!(extract_spki_from_certificate(&cert[..20]).is_none());
         assert!(extract_spki_from_certificate(&[0x02, 0x01, 0x01]).is_none());
+    }
+
+    #[test]
+    fn parse_spki_validates_der_bounds_and_ec_curve_oid() {
+        // Valid EC P-256 SPKI
+        let mut valid_ec = alloc::vec![
+            0x30, 0x59, 0x30, 0x13,
+            0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, // ecPublicKey
+            0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, // P-256
+            0x03, 0x42, 0x00, 0x04,
+        ];
+        valid_ec.extend_from_slice(&[0x11u8; 32]);
+        valid_ec.extend_from_slice(&[0x22u8; 32]);
+        assert!(matches!(
+            parse_spki(&valid_ec),
+            Some(ParsedPublicKey::EcdsaP256 { .. })
+        ));
+
+        // EC SPKI with P-384 curve OID (06 05 2b 81 04 00 22) must be rejected even if
+        // P-256 OID bytes are appended outside the AlgorithmIdentifier
+        let mut wrong_curve = alloc::vec![
+            0x30, 0x56, 0x30, 0x10,
+            0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+            0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22, // secp384r1
+            0x03, 0x42, 0x00, 0x04,
+        ];
+        wrong_curve.extend_from_slice(&[0x11u8; 32]);
+        wrong_curve.extend_from_slice(&[0x22u8; 32]);
+        assert!(parse_spki(&wrong_curve).is_none());
+
+        // Valid RSA SPKI with NULL AlgorithmIdentifier params
+        let valid_rsa = [
+            0x30, 0x1c, 0x30, 0x0d,
+            0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01,
+            0x05, 0x00,
+            0x03, 0x0b, 0x00,
+            0x30, 0x08, 0x02, 0x02, 0x00, 0xab, 0x02, 0x02, 0x01, 0x01,
+        ];
+        assert_eq!(
+            parse_spki(&valid_rsa),
+            Some(ParsedPublicKey::Rsa {
+                n: alloc::vec![0xab],
+                e: alloc::vec![0x01, 0x01],
+            })
+        );
+
+        // Truncated RSA modulus length must return None without panicking
+        let truncated_rsa = [
+            0x30, 0x18, 0x30, 0x0d,
+            0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01,
+            0x05, 0x00,
+            0x03, 0x07, 0x00,
+            0x30, 0x04, 0x02, 0x20, 0xaa, 0xbb,
+        ];
+        assert!(parse_spki(&truncated_rsa).is_none());
     }
 }

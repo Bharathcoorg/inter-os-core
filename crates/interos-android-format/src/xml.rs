@@ -106,37 +106,44 @@ impl AxmlDocument {
         let header_size = u16::from_le_bytes(data[2..4].try_into().unwrap()) as usize;
         let chunk_size = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
 
-        if chunk_size > data.len() || header_size < 8 {
+        if chunk_size > data.len() || header_size < 8 || header_size > chunk_size {
             return Err(AxmlError::MalformedChunk);
         }
 
         // Global String Pool
         let (string_pool, mut cursor) =
             StringPool::parse(data, header_size).map_err(|_| AxmlError::MalformedStringPool)?;
+        if cursor > chunk_size {
+            return Err(AxmlError::MalformedChunk);
+        }
 
         let mut res_map = Vec::new();
         let mut element_stack: Vec<AxmlElement> = Vec::new();
         let mut root = None;
 
         while cursor < chunk_size {
-            if cursor + 8 > chunk_size {
-                break;
+            let hdr_end = cursor.checked_add(8).ok_or(AxmlError::UnexpectedEof)?;
+            if hdr_end > chunk_size {
+                return Err(AxmlError::UnexpectedEof);
             }
             let sub_type = u16::from_le_bytes(data[cursor..cursor + 2].try_into().unwrap());
             let sub_size =
                 u32::from_le_bytes(data[cursor + 4..cursor + 8].try_into().unwrap()) as usize;
 
-            if sub_size == 0 || cursor + sub_size > chunk_size {
+            let sub_end = cursor
+                .checked_add(sub_size)
+                .ok_or(AxmlError::MalformedChunk)?;
+            if sub_size < 8 || sub_end > chunk_size {
                 return Err(AxmlError::MalformedChunk);
             }
 
             match sub_type {
                 RES_XML_RESOURCE_MAP_TYPE => {
                     // Resource ID mapping table
-                    let count = (sub_size.saturating_sub(8)) / 4;
+                    let count = (sub_size - 8) / 4;
                     for i in 0..count {
                         let pos = cursor + 8 + i * 4;
-                        if pos + 4 <= cursor + sub_size {
+                        if pos + 4 <= sub_end {
                             let res_id = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
                             res_map.push(res_id);
                         }
@@ -144,6 +151,10 @@ impl AxmlDocument {
                 }
                 RES_XML_START_ELEMENT_TYPE => {
                     if sub_size < 36 {
+                        return Err(AxmlError::MalformedChunk);
+                    }
+                    // Reject duplicate root elements cleanly
+                    if element_stack.is_empty() && root.is_some() {
                         return Err(AxmlError::MalformedChunk);
                     }
                     // Fail closed on pathological nesting: the element stack
@@ -177,14 +188,21 @@ impl AxmlDocument {
                         u16::from_le_bytes([data[cursor + 24], data[cursor + 25]]) as usize;
                     let attr_size =
                         u16::from_le_bytes([data[cursor + 26], data[cursor + 27]]) as usize;
+                    if attr_size != 0 && attr_size < 20 {
+                        return Err(AxmlError::MalformedChunk);
+                    }
+                    let attr_step = if attr_size > 0 { attr_size } else { 20 };
                     let mut attr_cur = cursor
                         .checked_add(16)
                         .and_then(|base| base.checked_add(attr_start))
                         .ok_or(AxmlError::MalformedChunk)?;
 
                     for _i in 0..attr_count {
-                        if attr_cur + 20 > cursor + sub_size {
-                            break;
+                        let attr_end = attr_cur
+                            .checked_add(20)
+                            .ok_or(AxmlError::MalformedChunk)?;
+                        if attr_end > sub_end {
+                            return Err(AxmlError::MalformedChunk);
                         }
                         let a_ns_idx =
                             u32::from_le_bytes(data[attr_cur..attr_cur + 4].try_into().unwrap());
@@ -231,16 +249,24 @@ impl AxmlDocument {
                             },
                         );
 
-                        attr_cur += if attr_size > 0 { attr_size } else { 20 };
+                        attr_cur = attr_cur
+                            .checked_add(attr_step)
+                            .ok_or(AxmlError::MalformedChunk)?;
                     }
 
                     element_stack.push(elem);
                 }
                 RES_XML_END_ELEMENT_TYPE => {
+                    if sub_size < 24 {
+                        return Err(AxmlError::MalformedChunk);
+                    }
                     if let Some(finished) = element_stack.pop() {
                         if let Some(parent) = element_stack.last_mut() {
                             parent.children.push(finished);
                         } else {
+                            if root.is_some() {
+                                return Err(AxmlError::MalformedChunk);
+                            }
                             root = Some(finished);
                         }
                     } else {
@@ -250,7 +276,7 @@ impl AxmlDocument {
                 _ => {}
             }
 
-            cursor += sub_size;
+            cursor = sub_end;
         }
 
         if !element_stack.is_empty() {
@@ -297,6 +323,81 @@ mod tests {
         assert_eq!(
             AxmlDocument::parse(&[0x05, 0x00, 0x08, 0x00, 0x10, 0x00, 0x00, 0x00]).unwrap_err(),
             AxmlError::InvalidHeader
+        );
+
+        // header_size > chunk_size must fail closed
+        assert_eq!(
+            AxmlDocument::parse(&[0x03, 0x00, 0x20, 0x00, 0x10, 0x00, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap_err(),
+            AxmlError::MalformedChunk
+        );
+
+        // Build minimal valid AXML with empty string pool + 1 start/end root element
+        let make_axml_with_chunks = |extra_chunks: &[u8]| -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&RES_XML_TYPE.to_le_bytes());
+            buf.extend_from_slice(&8u16.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes()); // total_size placeholder
+            // Empty StringPool (28 bytes)
+            buf.extend_from_slice(&super::super::resources::RES_STRING_POOL_TYPE.to_le_bytes());
+            buf.extend_from_slice(&28u16.to_le_bytes());
+            buf.extend_from_slice(&28u32.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes()); // string_count
+            buf.extend_from_slice(&0u32.to_le_bytes()); // style_count
+            buf.extend_from_slice(&0u32.to_le_bytes()); // flags
+            buf.extend_from_slice(&28u32.to_le_bytes()); // strings_start
+            buf.extend_from_slice(&0u32.to_le_bytes()); // styles_start
+            buf.extend_from_slice(extra_chunks);
+            let total = buf.len() as u32;
+            buf[4..8].copy_from_slice(&total.to_le_bytes());
+            buf
+        };
+
+        let mut one_root = Vec::new();
+        // Start element (36 bytes)
+        one_root.extend_from_slice(&RES_XML_START_ELEMENT_TYPE.to_le_bytes());
+        one_root.extend_from_slice(&16u16.to_le_bytes());
+        one_root.extend_from_slice(&36u32.to_le_bytes());
+        one_root.extend_from_slice(&1u32.to_le_bytes()); // line
+        one_root.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // comment
+        one_root.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // ns
+        one_root.extend_from_slice(&0u32.to_le_bytes()); // name
+        one_root.extend_from_slice(&0x0014u16.to_le_bytes()); // attr_start
+        one_root.extend_from_slice(&0x0014u16.to_le_bytes()); // attr_size
+        one_root.extend_from_slice(&0u16.to_le_bytes()); // attr_count
+        one_root.extend_from_slice(&[0u8; 6]); // id/class/style idx
+        // End element (24 bytes)
+        one_root.extend_from_slice(&RES_XML_END_ELEMENT_TYPE.to_le_bytes());
+        one_root.extend_from_slice(&16u16.to_le_bytes());
+        one_root.extend_from_slice(&24u32.to_le_bytes());
+        one_root.extend_from_slice(&1u32.to_le_bytes());
+        one_root.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        one_root.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        one_root.extend_from_slice(&0u32.to_le_bytes());
+
+        // Single root parses cleanly
+        assert!(AxmlDocument::parse(&make_axml_with_chunks(&one_root)).is_ok());
+
+        // Duplicate root element must be rejected
+        let mut dup_root = one_root.clone();
+        dup_root.extend_from_slice(&one_root);
+        assert_eq!(
+            AxmlDocument::parse(&make_axml_with_chunks(&dup_root)).unwrap_err(),
+            AxmlError::MalformedChunk
+        );
+
+        // Truncated trailing chunk (< 8 bytes) must be rejected
+        let mut trunc = one_root.clone();
+        trunc.extend_from_slice(&[0x02, 0x01, 0x10, 0x00]);
+        assert_eq!(
+            AxmlDocument::parse(&make_axml_with_chunks(&trunc)).unwrap_err(),
+            AxmlError::UnexpectedEof
+        );
+
+        // sub_size < 8 must be rejected
+        let bad_sub = [0x00, 0x01, 0x04, 0x00, 0x04, 0x00, 0x00, 0x00];
+        assert_eq!(
+            AxmlDocument::parse(&make_axml_with_chunks(&bad_sub)).unwrap_err(),
+            AxmlError::MalformedChunk
         );
     }
 }

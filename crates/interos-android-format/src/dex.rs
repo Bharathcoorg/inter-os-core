@@ -762,12 +762,92 @@ impl DexPackage {
                 while pc < insns.len() {
                     let opcode = insns[pc];
                     match opcode {
+                        OP_NOP => {
+                            if pc + 2 > insns.len() {
+                                return Err(DexError::UnexpectedEof);
+                            }
+                            match insns[pc + 1] {
+                                0x00 => {
+                                    pc += 2;
+                                }
+                                0x01 => {
+                                    // packed-switch-payload: ident(2) + size(2) + first_key(4) + size*4
+                                    if pc + 8 > insns.len() {
+                                        return Err(DexError::UnexpectedEof);
+                                    }
+                                    let size = u16::from_le_bytes([insns[pc + 2], insns[pc + 3]]) as usize;
+                                    let total_bytes = size
+                                        .checked_mul(4)
+                                        .and_then(|b| b.checked_add(8))
+                                        .ok_or(DexError::UnexpectedEof)?;
+                                    let end = pc.checked_add(total_bytes).ok_or(DexError::UnexpectedEof)?;
+                                    if end > insns.len() {
+                                        return Err(DexError::UnexpectedEof);
+                                    }
+                                    pc = end;
+                                }
+                                0x02 => {
+                                    // sparse-switch-payload: ident(2) + size(2) + size*4(keys) + size*4(targets)
+                                    if pc + 4 > insns.len() {
+                                        return Err(DexError::UnexpectedEof);
+                                    }
+                                    let size = u16::from_le_bytes([insns[pc + 2], insns[pc + 3]]) as usize;
+                                    let total_bytes = size
+                                        .checked_mul(8)
+                                        .and_then(|b| b.checked_add(4))
+                                        .ok_or(DexError::UnexpectedEof)?;
+                                    let end = pc.checked_add(total_bytes).ok_or(DexError::UnexpectedEof)?;
+                                    if end > insns.len() {
+                                        return Err(DexError::UnexpectedEof);
+                                    }
+                                    pc = end;
+                                }
+                                0x03 => {
+                                    // fill-array-data-payload: ident(2) + elem_width(2) + size(4) + padded data
+                                    if pc + 8 > insns.len() {
+                                        return Err(DexError::UnexpectedEof);
+                                    }
+                                    let elem_width = u16::from_le_bytes([insns[pc + 2], insns[pc + 3]]) as usize;
+                                    if elem_width == 0 {
+                                        return Err(DexError::IllegalBytecodeInstruction(opcode));
+                                    }
+                                    let size = u32::from_le_bytes([
+                                        insns[pc + 4],
+                                        insns[pc + 5],
+                                        insns[pc + 6],
+                                        insns[pc + 7],
+                                    ]) as usize;
+                                    let data_bytes = size
+                                        .checked_mul(elem_width)
+                                        .ok_or(DexError::ExcessiveArrayAllocation)?;
+                                    let padded_bytes = data_bytes
+                                        .checked_add(1)
+                                        .map(|n| n & !1)
+                                        .ok_or(DexError::ExcessiveArrayAllocation)?;
+                                    let total_bytes = padded_bytes
+                                        .checked_add(8)
+                                        .ok_or(DexError::UnexpectedEof)?;
+                                    let end = pc.checked_add(total_bytes).ok_or(DexError::UnexpectedEof)?;
+                                    if end > insns.len() {
+                                        return Err(DexError::UnexpectedEof);
+                                    }
+                                    pc = end;
+                                }
+                                _ => {
+                                    return Err(DexError::IllegalBytecodeInstruction(opcode));
+                                }
+                            }
+                        }
                         OP_GOTO => {
                             if pc + 2 > insns.len() {
                                 return Err(DexError::BranchOutOfBounds);
                             }
-                            let offset = insns[pc + 1] as i8 as isize * 2;
-                            let target = pc as isize + offset;
+                            let offset = (insns[pc + 1] as i8 as isize)
+                                .checked_mul(2)
+                                .ok_or(DexError::BranchOutOfBounds)?;
+                            let target = (pc as isize)
+                                .checked_add(offset)
+                                .ok_or(DexError::BranchOutOfBounds)?;
                             if target < 0 || target >= insns.len() as isize {
                                 return Err(DexError::BranchOutOfBounds);
                             }
@@ -777,8 +857,12 @@ impl DexPackage {
                             if pc + 4 > insns.len() {
                                 return Err(DexError::BranchOutOfBounds);
                             }
-                            let offset = i16::from_le_bytes([insns[pc + 2], insns[pc + 3]]) as isize * 2;
-                            let target = pc as isize + offset;
+                            let offset = (i16::from_le_bytes([insns[pc + 2], insns[pc + 3]]) as isize)
+                                .checked_mul(2)
+                                .ok_or(DexError::BranchOutOfBounds)?;
+                            let target = (pc as isize)
+                                .checked_add(offset)
+                                .ok_or(DexError::BranchOutOfBounds)?;
                             if target < 0 || target >= insns.len() as isize {
                                 return Err(DexError::BranchOutOfBounds);
                             }
@@ -788,12 +872,32 @@ impl DexPackage {
                             if pc + 6 > insns.len() {
                                 return Err(DexError::BranchOutOfBounds);
                             }
-                            let offset = i32::from_le_bytes([insns[pc + 2], insns[pc + 3], insns[pc + 4], insns[pc + 5]]) as isize * 2;
-                            let target = pc as isize + offset;
+                            let offset = (i32::from_le_bytes([insns[pc + 2], insns[pc + 3], insns[pc + 4], insns[pc + 5]]) as isize)
+                                .checked_mul(2)
+                                .ok_or(DexError::BranchOutOfBounds)?;
+                            let target = (pc as isize)
+                                .checked_add(offset)
+                                .ok_or(DexError::BranchOutOfBounds)?;
                             if target < 0 || target >= insns.len() as isize {
                                 return Err(DexError::BranchOutOfBounds);
                             }
                             pc += 6;
+                        }
+                        0x32..=0x3D => {
+                            // format 22t / 21t conditional branches (4 bytes)
+                            if pc + 4 > insns.len() {
+                                return Err(DexError::BranchOutOfBounds);
+                            }
+                            let offset = (i16::from_le_bytes([insns[pc + 2], insns[pc + 3]]) as isize)
+                                .checked_mul(2)
+                                .ok_or(DexError::BranchOutOfBounds)?;
+                            let target = (pc as isize)
+                                .checked_add(offset)
+                                .ok_or(DexError::BranchOutOfBounds)?;
+                            if target < 0 || target >= insns.len() as isize {
+                                return Err(DexError::BranchOutOfBounds);
+                            }
+                            pc += 4;
                         }
                         0x2B | 0x2C | 0x26 | 0x24 | 0x25 | 0x03 | 0x06 | 0x09 | 0x14 | 0x17 | 0x1B
                         | OP_INVOKE_VIRTUAL..=0x72 | 0x74..=0x78 => {
@@ -817,15 +921,23 @@ impl DexPackage {
                             pc += 10;
                         }
                         0x02 | 0x05 | 0x08 | 0x13 | 0x15 | 0x16 | 0x19 | 0x1A | 0x1C | 0x1F | 0x20
-                        | 0x23 | 0x2D..=0x3D | 0x44..=0x6D | 0xD0..=0xE2 => {
-                            // format 21s/21h/21c/21t/22x/22c/22t/22s/22b/23x (4 bytes)
+                        | 0x22 | 0x23 | 0x2D..=0x31 | 0x44..=0x6D | 0xD0..=0xE2 => {
+                            // format 21s/21h/21c/22x/22c/22s/22b/23x (4 bytes)
                             if pc + 4 > insns.len() {
                                 return Err(DexError::UnexpectedEof);
                             }
                             pc += 4;
                         }
-                        _ => {
+                        0x01 | 0x04 | 0x07 | 0x0A..=0x12 | 0x1D | 0x1E | 0x21 | 0x27
+                        | 0x7B..=0x8F | 0xB0..=0xCF => {
+                            // format 10x/11x/11n/12x (2 bytes)
+                            if pc + 2 > insns.len() {
+                                return Err(DexError::UnexpectedEof);
+                            }
                             pc += 2;
+                        }
+                        _ => {
+                            return Err(DexError::IllegalBytecodeInstruction(opcode));
                         }
                     }
                 }
@@ -1940,6 +2052,66 @@ mod tests {
         let dex = DexPackage::parse(&raw).expect("stubbed lifecycle DEX must parse");
         let resumed = dex.methods.iter().find(|m| m.method_name == "onResume").expect("onResume");
         assert_eq!(resumed.code_offset, 0, "the stubbed method must carry no code");
+    }
+
+    fn build_dex_with_insns(insns: &[u8]) -> DexPackage {
+        let mut dex = create_test_dex("Lorg/interos/Audit;", "m", "audit");
+        let mut pkg = DexPackage::parse(&dex).unwrap();
+        let new_code_off = dex.len();
+        let insns_units = (insns.len() / 2) as u32;
+        dex.extend_from_slice(&2u16.to_le_bytes()); // registers_size
+        dex.extend_from_slice(&1u16.to_le_bytes()); // ins_size
+        dex.extend_from_slice(&0u16.to_le_bytes()); // outs_size
+        dex.extend_from_slice(&0u16.to_le_bytes()); // tries_size
+        dex.extend_from_slice(&0u32.to_le_bytes()); // debug_info_off
+        dex.extend_from_slice(&insns_units.to_le_bytes());
+        dex.extend_from_slice(insns);
+        let checksum = compute_adler32(&dex[12..]);
+        dex[8..12].copy_from_slice(&checksum.to_le_bytes());
+        pkg.raw = dex;
+        pkg.header.checksum = checksum.to_le();
+        pkg.methods[0].code_offset = new_code_off;
+        pkg.methods[0].instruction_count = insns.len() / 2;
+        pkg
+    }
+
+    #[test]
+    fn audit_bytecode_validates_new_instance_branches_payloads_and_illegal_opcodes() {
+        // 1. Valid stream: OP_NEW_INSTANCE (4B) + OP_IF_EQZ (+5 units -> OP_RETURN_VOID)
+        //    + OP_PACKED_SWITCH (6B) + OP_RETURN_VOID (2B) + packed-switch-payload (12B)
+        let valid_insns = [
+            OP_NEW_INSTANCE, 0x00, 0x01, 0x00,             // pc 0..4 (4 bytes)
+            OP_IF_EQZ, 0x00, 0x05, 0x00,                   // pc 4..8 (+5 code units -> pc 14)
+            OP_PACKED_SWITCH, 0x00, 0x04, 0x00, 0x00, 0x00,// pc 8..14 (6 bytes)
+            OP_RETURN_VOID, 0x00,                          // pc 14..16 (2 bytes)
+            // packed-switch-payload at pc 16..28 (ident=0x0100, size=1, first_key=0, target=0)
+            0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let valid_dex = build_dex_with_insns(&valid_insns);
+        assert!(valid_dex.audit_bytecode().is_ok());
+
+        // 2. Conditional branch out of bounds (OP_IF_EQZ jumping past end)
+        let oob_branch = [
+            OP_IF_EQZ, 0x00, 0x10, 0x00,
+            OP_RETURN_VOID, 0x00,
+        ];
+        let oob_dex = build_dex_with_insns(&oob_branch);
+        assert_eq!(oob_dex.audit_bytecode(), Err(DexError::BranchOutOfBounds));
+
+        // 3. Unknown/illegal opcode (0x3E is unused in Dalvik) must be rejected
+        let illegal_insns = [0x3E, 0x00, OP_RETURN_VOID, 0x00];
+        let illegal_dex = build_dex_with_insns(&illegal_insns);
+        assert_eq!(
+            illegal_dex.audit_bytecode(),
+            Err(DexError::IllegalBytecodeInstruction(0x3E))
+        );
+
+        // 4. Truncated fill-array-data-payload (0x0300 claiming 4 elements of width 4)
+        let trunc_payload = [
+            0x00, 0x03, 0x04, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00,
+        ];
+        let trunc_dex = build_dex_with_insns(&trunc_payload);
+        assert_eq!(trunc_dex.audit_bytecode(), Err(DexError::UnexpectedEof));
     }
 }
 

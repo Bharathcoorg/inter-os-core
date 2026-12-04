@@ -116,8 +116,20 @@ pub fn find_apk_signing_block(apk_bytes: &[u8]) -> Result<SigningBlockBounds, Ap
     }
 
     let eocd_offset = eocd_pos.ok_or(ApkError::CentralDirectoryNotFound)?;
-    if eocd_offset + 22 > len {
+    let eocd_fixed_end = eocd_offset
+        .checked_add(22)
+        .ok_or(ApkError::TruncatedCentralDirectory)?;
+    if eocd_fixed_end > len {
         return Err(ApkError::TruncatedCentralDirectory);
+    }
+
+    let comment_len =
+        u16::from_le_bytes([apk_bytes[eocd_offset + 20], apk_bytes[eocd_offset + 21]]) as usize;
+    let eocd_end = eocd_fixed_end
+        .checked_add(comment_len)
+        .ok_or(ApkError::MalformedSigningBlock)?;
+    if eocd_end != len {
+        return Err(ApkError::MalformedSigningBlock);
     }
 
     // 2. Read Central Directory offset from EOCD (offset 16)
@@ -154,10 +166,11 @@ pub fn find_apk_signing_block(apk_bytes: &[u8]) -> Result<SigningBlockBounds, Ap
         return Err(ApkError::InvalidSignature);
     }
 
-    if block_size_footer > usize::MAX as u64 || (block_size_footer as usize) < 24 {
+    let block_size =
+        usize::try_from(block_size_footer).map_err(|_| ApkError::MalformedSigningBlock)?;
+    if block_size < 24 {
         return Err(ApkError::MalformedSigningBlock);
     }
-    let block_size = block_size_footer as usize;
 
     // The block starts (block_size + 8) bytes before the Central Directory
     let total_block_len = match block_size.checked_add(8) {
@@ -199,8 +212,14 @@ pub fn parse_signing_block_pairs<'a>(
     apk_bytes: &'a [u8],
     bounds: &SigningBlockBounds,
 ) -> Result<Vec<SigningBlockPair<'a>>, ApkError> {
-    let pairs_start = bounds.start_offset + 8;
-    let pairs_end = bounds.central_dir_offset - 24;
+    let pairs_start = bounds
+        .start_offset
+        .checked_add(8)
+        .ok_or(ApkError::MalformedSigningBlock)?;
+    let pairs_end = bounds
+        .central_dir_offset
+        .checked_sub(24)
+        .ok_or(ApkError::MalformedSigningBlock)?;
 
     if pairs_start > pairs_end || pairs_end > apk_bytes.len() {
         return Err(ApkError::MalformedSigningBlock);
@@ -210,11 +229,14 @@ pub fn parse_signing_block_pairs<'a>(
     let mut pairs = Vec::new();
 
     while cursor < pairs_end {
-        if cursor + 8 > pairs_end {
+        let len_end = cursor
+            .checked_add(8)
+            .ok_or(ApkError::MalformedSigningBlock)?;
+        if len_end > pairs_end {
             return Err(ApkError::MalformedSigningBlock);
         }
 
-        let entry_len = u64::from_le_bytes([
+        let entry_len_u64 = u64::from_le_bytes([
             apk_bytes[cursor],
             apk_bytes[cursor + 1],
             apk_bytes[cursor + 2],
@@ -223,10 +245,15 @@ pub fn parse_signing_block_pairs<'a>(
             apk_bytes[cursor + 5],
             apk_bytes[cursor + 6],
             apk_bytes[cursor + 7],
-        ]) as usize;
-        cursor += 8;
+        ]);
+        let entry_len =
+            usize::try_from(entry_len_u64).map_err(|_| ApkError::MalformedSigningBlock)?;
+        cursor = len_end;
 
-        if entry_len < 4 || cursor + entry_len > pairs_end {
+        let entry_end = cursor
+            .checked_add(entry_len)
+            .ok_or(ApkError::MalformedSigningBlock)?;
+        if entry_len < 4 || entry_end > pairs_end {
             return Err(ApkError::MalformedSigningBlock);
         }
 
@@ -236,11 +263,9 @@ pub fn parse_signing_block_pairs<'a>(
             apk_bytes[cursor + 2],
             apk_bytes[cursor + 3],
         ]);
-        cursor += 4;
-
-        let value_len = entry_len - 4;
-        let value = &apk_bytes[cursor..cursor + value_len];
-        cursor += value_len;
+        let value_start = cursor + 4;
+        let value = &apk_bytes[value_start..entry_end];
+        cursor = entry_end;
 
         pairs.push(SigningBlockPair { id, value });
     }
@@ -305,36 +330,47 @@ fn hash_section_chunks(section: &[u8], chunk_hashes: &mut Vec<u8>) {
 /// Parses and cryptographically verifies an APK Signature Scheme v2 or v3 payload.
 pub fn parse_and_verify_v2_or_v3_payload(
     payload: &[u8],
-    _scheme: ApkSignatureScheme,
+    scheme: ApkSignatureScheme,
     expected_content_digest: &[u8; 32],
 ) -> Result<(u32, [u8; 32], [u8; 32], usize), ApkError> {
-    if payload.len() < 8 {
+    if scheme == ApkSignatureScheme::V4 || payload.len() < 8 {
         return Err(ApkError::InvalidSignature);
     }
 
+    let is_v3 = matches!(scheme, ApkSignatureScheme::V3 | ApkSignatureScheme::V31);
     let mut cursor = 0;
-    let signers_len = read_u32_le(payload, &mut cursor)? as usize;
-    if cursor + signers_len > payload.len() {
+    let signers_len = read_u32_le_bounded(payload, &mut cursor, payload.len())? as usize;
+    if signers_len == 0 {
+        return Err(ApkError::InvalidSignature);
+    }
+    let signers_end = cursor
+        .checked_add(signers_len)
+        .ok_or(ApkError::InvalidSignature)?;
+    if signers_end != payload.len() {
         return Err(ApkError::InvalidSignature);
     }
 
-    let mut signers_count = 0;
+    let mut signers_count = 0usize;
     let mut chosen_algo = None;
     let mut verified_cert_fp = None;
     let mut verified_content_digest = None;
 
-    while cursor < payload.len() {
+    while cursor < signers_end {
         signers_count += 1;
-        let signer_len = read_u32_le(payload, &mut cursor)? as usize;
-        let signer_end = cursor + signer_len;
-        if signer_end > payload.len() {
+        let signer_len = read_u32_le_bounded(payload, &mut cursor, signers_end)? as usize;
+        let signer_end = cursor
+            .checked_add(signer_len)
+            .ok_or(ApkError::InvalidSignature)?;
+        if signer_end > signers_end {
             return Err(ApkError::InvalidSignature);
         }
 
         // 1. SignedData
-        let signed_data_len = read_u32_le(payload, &mut cursor)? as usize;
+        let signed_data_len = read_u32_le_bounded(payload, &mut cursor, signer_end)? as usize;
         let signed_data_start = cursor;
-        let signed_data_end = cursor + signed_data_len;
+        let signed_data_end = cursor
+            .checked_add(signed_data_len)
+            .ok_or(ApkError::InvalidSignature)?;
         if signed_data_end > signer_end {
             return Err(ApkError::InvalidSignature);
         }
@@ -342,33 +378,39 @@ pub fn parse_and_verify_v2_or_v3_payload(
 
         // Parse SignedData internal components:
         // Digests sequence
-        let digests_len = read_u32_le(payload, &mut cursor)? as usize;
-        let digests_end = cursor + digests_len;
+        let digests_len = read_u32_le_bounded(payload, &mut cursor, signed_data_end)? as usize;
+        let digests_end = cursor
+            .checked_add(digests_len)
+            .ok_or(ApkError::InvalidSignature)?;
         if digests_end > signed_data_end {
             return Err(ApkError::InvalidSignature);
         }
 
         let mut declared_digests = Vec::new();
         while cursor < digests_end {
-            let entry_len = read_u32_le(payload, &mut cursor)? as usize;
-            let entry_end = cursor + entry_len;
+            let entry_len = read_u32_le_bounded(payload, &mut cursor, digests_end)? as usize;
+            let entry_end = cursor
+                .checked_add(entry_len)
+                .ok_or(ApkError::InvalidSignature)?;
             if entry_end > digests_end {
                 return Err(ApkError::InvalidSignature);
             }
-            let algo = read_u32_le(payload, &mut cursor)?;
-            let digest_len = read_u32_le(payload, &mut cursor)? as usize;
-            if cursor + digest_len != entry_end || digest_len != 32 {
+            let algo = read_u32_le_bounded(payload, &mut cursor, entry_end)?;
+            let digest_len = read_u32_le_bounded(payload, &mut cursor, entry_end)? as usize;
+            if digest_len != 32 || cursor.checked_add(digest_len) != Some(entry_end) {
                 return Err(ApkError::InvalidSignature);
             }
             let mut d = [0u8; 32];
-            d.copy_from_slice(&payload[cursor..cursor + 32]);
-            cursor += 32;
+            d.copy_from_slice(&payload[cursor..entry_end]);
+            cursor = entry_end;
             declared_digests.push((algo, d));
         }
 
         // Certificates sequence
-        let certs_len = read_u32_le(payload, &mut cursor)? as usize;
-        let certs_end = cursor + certs_len;
+        let certs_len = read_u32_le_bounded(payload, &mut cursor, signed_data_end)? as usize;
+        let certs_end = cursor
+            .checked_add(certs_len)
+            .ok_or(ApkError::InvalidSignature)?;
         if certs_end > signed_data_end {
             return Err(ApkError::InvalidSignature);
         }
@@ -376,11 +418,14 @@ pub fn parse_and_verify_v2_or_v3_payload(
         let mut first_cert_bytes = None;
         let mut first_cert_fp = None;
         while cursor < certs_end {
-            let cert_len = read_u32_le(payload, &mut cursor)? as usize;
-            if cursor + cert_len > certs_end {
+            let cert_len = read_u32_le_bounded(payload, &mut cursor, certs_end)? as usize;
+            let cert_end = cursor
+                .checked_add(cert_len)
+                .ok_or(ApkError::InvalidSignature)?;
+            if cert_end > certs_end {
                 return Err(ApkError::InvalidSignature);
             }
-            let cert_slice = &payload[cursor..cursor + cert_len];
+            let cert_slice = &payload[cursor..cert_end];
             if first_cert_bytes.is_none() {
                 first_cert_bytes = Some(cert_slice);
                 let fp = Sha256::digest(cert_slice);
@@ -388,49 +433,84 @@ pub fn parse_and_verify_v2_or_v3_payload(
                 fp_arr.copy_from_slice(&fp);
                 first_cert_fp = Some(fp_arr);
             }
-            cursor += cert_len;
+            cursor = cert_end;
         }
 
-        // Additional attributes sequence
-        let attrs_len = read_u32_le(payload, &mut cursor)? as usize;
-        if cursor + attrs_len > signed_data_end {
+        // For v3/v3.1, SignedData encodes minSdkVersion and maxSdkVersion before attributes.
+        let sd_sdk_bounds = if is_v3 {
+            let min_sdk = read_u32_le_bounded(payload, &mut cursor, signed_data_end)?;
+            let max_sdk = read_u32_le_bounded(payload, &mut cursor, signed_data_end)?;
+            if min_sdk > max_sdk {
+                return Err(ApkError::InvalidSignature);
+            }
+            Some((min_sdk, max_sdk))
+        } else {
+            None
+        };
+
+        // Additional attributes sequence must consume SignedData (allowing AOSP apksigner's
+        // 4-byte zero trailing field in v2 SignedData, which remains covered by the signature).
+        let attrs_len = read_u32_le_bounded(payload, &mut cursor, signed_data_end)? as usize;
+        let attrs_end = cursor
+            .checked_add(attrs_len)
+            .ok_or(ApkError::InvalidSignature)?;
+        if attrs_end > signed_data_end {
             return Err(ApkError::InvalidSignature);
         }
-
-        // Reset cursor to end of SignedData
+        if attrs_end != signed_data_end
+            && (is_v3 || &payload[attrs_end..signed_data_end] != [0, 0, 0, 0])
+        {
+            return Err(ApkError::InvalidSignature);
+        }
         cursor = signed_data_end;
 
+        // For v3/v3.1, Signer encodes minSdkVersion and maxSdkVersion matching SignedData.
+        if let Some((sd_min_sdk, sd_max_sdk)) = sd_sdk_bounds {
+            let signer_min_sdk = read_u32_le_bounded(payload, &mut cursor, signer_end)?;
+            let signer_max_sdk = read_u32_le_bounded(payload, &mut cursor, signer_end)?;
+            if signer_min_sdk != sd_min_sdk || signer_max_sdk != sd_max_sdk {
+                return Err(ApkError::InvalidSignature);
+            }
+        }
+
         // 2. Signatures sequence
-        let sigs_len = read_u32_le(payload, &mut cursor)? as usize;
-        let sigs_end = cursor + sigs_len;
+        let sigs_len = read_u32_le_bounded(payload, &mut cursor, signer_end)? as usize;
+        let sigs_end = cursor
+            .checked_add(sigs_len)
+            .ok_or(ApkError::InvalidSignature)?;
         if sigs_end > signer_end {
             return Err(ApkError::InvalidSignature);
         }
 
         let mut signatures = Vec::new();
         while cursor < sigs_end {
-            let sig_entry_len = read_u32_le(payload, &mut cursor)? as usize;
-            let sig_entry_end = cursor + sig_entry_len;
+            let sig_entry_len = read_u32_le_bounded(payload, &mut cursor, sigs_end)? as usize;
+            let sig_entry_end = cursor
+                .checked_add(sig_entry_len)
+                .ok_or(ApkError::InvalidSignature)?;
             if sig_entry_end > sigs_end {
                 return Err(ApkError::InvalidSignature);
             }
-            let algo = read_u32_le(payload, &mut cursor)?;
-            let raw_sig_len = read_u32_le(payload, &mut cursor)? as usize;
-            if cursor + raw_sig_len != sig_entry_end {
+            let algo = read_u32_le_bounded(payload, &mut cursor, sig_entry_end)?;
+            let raw_sig_len = read_u32_le_bounded(payload, &mut cursor, sig_entry_end)? as usize;
+            if cursor.checked_add(raw_sig_len) != Some(sig_entry_end) {
                 return Err(ApkError::InvalidSignature);
             }
-            let sig_slice = &payload[cursor..cursor + raw_sig_len];
-            cursor += raw_sig_len;
+            let sig_slice = &payload[cursor..sig_entry_end];
+            cursor = sig_entry_end;
             signatures.push((algo, sig_slice));
         }
 
-        // 3. Public Key bytes (SubjectPublicKeyInfo)
-        let pubkey_len = read_u32_le(payload, &mut cursor)? as usize;
-        if cursor + pubkey_len > signer_end {
+        // 3. Public Key bytes (SubjectPublicKeyInfo) must consume Signer exactly
+        let pubkey_len = read_u32_le_bounded(payload, &mut cursor, signer_end)? as usize;
+        let pubkey_end = cursor
+            .checked_add(pubkey_len)
+            .ok_or(ApkError::InvalidSignature)?;
+        if pubkey_end != signer_end {
             return Err(ApkError::InvalidSignature);
         }
-        let spki_bytes = &payload[cursor..cursor + pubkey_len];
-        cursor += pubkey_len;
+        let spki_bytes = &payload[cursor..pubkey_end];
+        cursor = pubkey_end;
 
         // Verify Certificate-to-PublicKey Binding:
         // In AOSP APK Signature Scheme v2/v3, the first certificate in SignedData is
@@ -488,9 +568,11 @@ pub fn parse_and_verify_v2_or_v3_payload(
             };
 
             if valid {
-                chosen_algo = Some(algo);
-                verified_content_digest = Some(declared_content_digest);
-                verified_cert_fp = first_cert_fp;
+                if chosen_algo.is_none() {
+                    chosen_algo = Some(algo);
+                    verified_content_digest = Some(declared_content_digest);
+                    verified_cert_fp = first_cert_fp;
+                }
                 verified_this_signer = true;
                 break;
             }
@@ -501,6 +583,10 @@ pub fn parse_and_verify_v2_or_v3_payload(
         }
     }
 
+    if signers_count == 0 || cursor != signers_end {
+        return Err(ApkError::InvalidSignature);
+    }
+
     let algo = chosen_algo.ok_or(ApkError::InvalidSignature)?;
     let cert_fp = verified_cert_fp.ok_or(ApkError::InvalidSignature)?;
     let content_digest = verified_content_digest.ok_or(ApkError::InvalidSignature)?;
@@ -509,7 +595,12 @@ pub fn parse_and_verify_v2_or_v3_payload(
 }
 
 fn read_u32_le(bytes: &[u8], cursor: &mut usize) -> Result<u32, ApkError> {
-    if *cursor + 4 > bytes.len() {
+    read_u32_le_bounded(bytes, cursor, bytes.len())
+}
+
+fn read_u32_le_bounded(bytes: &[u8], cursor: &mut usize, limit: usize) -> Result<u32, ApkError> {
+    let end = cursor.checked_add(4).ok_or(ApkError::InvalidSignature)?;
+    if end > limit || end > bytes.len() {
         return Err(ApkError::InvalidSignature);
     }
     let val = u32::from_le_bytes([
@@ -518,7 +609,7 @@ fn read_u32_le(bytes: &[u8], cursor: &mut usize) -> Result<u32, ApkError> {
         bytes[*cursor + 2],
         bytes[*cursor + 3],
     ]);
-    *cursor += 4;
+    *cursor = end;
     Ok(val)
 }
 
@@ -527,27 +618,45 @@ pub fn verify_apk_signing_block(apk_bytes: &[u8]) -> Result<ApkSigningDetails, A
     let bounds = find_apk_signing_block(apk_bytes)?;
     let pairs = parse_signing_block_pairs(apk_bytes, &bounds)?;
 
-    // Prefer v3.1, then v3, then v2.
+    // Prefer v3.1, then v3, then v2. Reject duplicate scheme block IDs.
     // Note: VERITY_PADDING_BLOCK_ID (0x42726577) is padding, not a signature scheme.
-    let mut chosen_scheme = None;
-    let mut chosen_payload = None;
+    let mut v31_payload = None;
+    let mut v3_payload = None;
+    let mut v2_payload = None;
 
     for pair in &pairs {
-        if pair.id == APK_SIGNATURE_SCHEME_V31_BLOCK_ID {
-            chosen_scheme = Some(ApkSignatureScheme::V31);
-            chosen_payload = Some(pair.value);
-            break;
-        } else if pair.id == APK_SIGNATURE_SCHEME_V3_BLOCK_ID && chosen_scheme.is_none() {
-            chosen_scheme = Some(ApkSignatureScheme::V3);
-            chosen_payload = Some(pair.value);
-        } else if pair.id == APK_SIGNATURE_SCHEME_V2_BLOCK_ID && chosen_scheme.is_none() {
-            chosen_scheme = Some(ApkSignatureScheme::V2);
-            chosen_payload = Some(pair.value);
+        match pair.id {
+            APK_SIGNATURE_SCHEME_V31_BLOCK_ID => {
+                if v31_payload.is_some() {
+                    return Err(ApkError::InvalidSignature);
+                }
+                v31_payload = Some(pair.value);
+            }
+            APK_SIGNATURE_SCHEME_V3_BLOCK_ID => {
+                if v3_payload.is_some() {
+                    return Err(ApkError::InvalidSignature);
+                }
+                v3_payload = Some(pair.value);
+            }
+            APK_SIGNATURE_SCHEME_V2_BLOCK_ID => {
+                if v2_payload.is_some() {
+                    return Err(ApkError::InvalidSignature);
+                }
+                v2_payload = Some(pair.value);
+            }
+            _ => {}
         }
     }
 
-    let scheme = chosen_scheme.ok_or(ApkError::InvalidSignature)?;
-    let payload = chosen_payload.ok_or(ApkError::InvalidSignature)?;
+    let (scheme, payload) = if let Some(p) = v31_payload {
+        (ApkSignatureScheme::V31, p)
+    } else if let Some(p) = v3_payload {
+        (ApkSignatureScheme::V3, p)
+    } else if let Some(p) = v2_payload {
+        (ApkSignatureScheme::V2, p)
+    } else {
+        return Err(ApkError::InvalidSignature);
+    };
 
     // Compute expected content digest
     let actual_digest = compute_apk_content_digest(apk_bytes, &bounds)?;
@@ -588,6 +697,9 @@ pub struct V4Signature {
 }
 
 /// Parses and validates an APK Signature Scheme v4 .idsig companion file.
+///
+/// Note: Callers requiring signer identity binding against a trusted or APK-embedded
+/// SubjectPublicKeyInfo must use [`verify_v4_signature_bound`].
 pub fn verify_v4_signature(apk_bytes: &[u8], idsig_bytes: &[u8]) -> Result<V4Signature, ApkError> {
     if idsig_bytes.len() < 64 {
         return Err(ApkError::InvalidSignature);
@@ -605,6 +717,9 @@ pub fn verify_v4_signature(apk_bytes: &[u8], idsig_bytes: &[u8]) -> Result<V4Sig
         return Err(ApkError::UnsupportedSignatureAlgorithm);
     }
 
+    if cursor >= idsig_bytes.len() {
+        return Err(ApkError::InvalidSignature);
+    }
     let log2_block_size = idsig_bytes[cursor];
     cursor += 1;
     if log2_block_size != 12 {
@@ -613,28 +728,40 @@ pub fn verify_v4_signature(apk_bytes: &[u8], idsig_bytes: &[u8]) -> Result<V4Sig
     }
 
     let salt_len = read_u32_le(idsig_bytes, &mut cursor)? as usize;
-    if cursor + salt_len + 32 > idsig_bytes.len() {
+    let salt_end = cursor
+        .checked_add(salt_len)
+        .ok_or(ApkError::InvalidSignature)?;
+    let root_end = salt_end
+        .checked_add(32)
+        .ok_or(ApkError::InvalidSignature)?;
+    if root_end > idsig_bytes.len() {
         return Err(ApkError::InvalidSignature);
     }
-    let salt = idsig_bytes[cursor..cursor + salt_len].to_vec();
-    cursor += salt_len;
+    let salt = idsig_bytes[cursor..salt_end].to_vec();
+    cursor = salt_end;
 
     let mut raw_root_hash = [0u8; 32];
-    raw_root_hash.copy_from_slice(&idsig_bytes[cursor..cursor + 32]);
-    cursor += 32;
+    raw_root_hash.copy_from_slice(&idsig_bytes[cursor..root_end]);
+    cursor = root_end;
 
     let sig_len = read_u32_le(idsig_bytes, &mut cursor)? as usize;
-    if cursor + sig_len > idsig_bytes.len() {
+    let sig_end = cursor
+        .checked_add(sig_len)
+        .ok_or(ApkError::InvalidSignature)?;
+    if sig_end > idsig_bytes.len() {
         return Err(ApkError::InvalidSignature);
     }
-    let signature = idsig_bytes[cursor..cursor + sig_len].to_vec();
-    cursor += sig_len;
+    let signature = idsig_bytes[cursor..sig_end].to_vec();
+    cursor = sig_end;
 
     let pk_len = read_u32_le(idsig_bytes, &mut cursor)? as usize;
-    if cursor + pk_len > idsig_bytes.len() {
+    let pk_end = cursor
+        .checked_add(pk_len)
+        .ok_or(ApkError::InvalidSignature)?;
+    if pk_end > idsig_bytes.len() {
         return Err(ApkError::InvalidSignature);
     }
-    let public_key = idsig_bytes[cursor..cursor + pk_len].to_vec();
+    let public_key = idsig_bytes[cursor..pk_end].to_vec();
 
     // Verify 4096-byte chunked Merkle tree of APK matches raw_root_hash
     let mut page_hashes = Vec::new();
@@ -684,6 +811,20 @@ pub fn verify_v4_signature(apk_bytes: &[u8], idsig_bytes: &[u8]) -> Result<V4Sig
         signature,
         public_key,
     })
+}
+
+/// Parses and validates an APK Signature Scheme v4 .idsig companion file and binds
+/// the embedded signing public key to `expected_spki`.
+pub fn verify_v4_signature_bound(
+    apk_bytes: &[u8],
+    idsig_bytes: &[u8],
+    expected_spki: &[u8],
+) -> Result<V4Signature, ApkError> {
+    let v4 = verify_v4_signature(apk_bytes, idsig_bytes)?;
+    if v4.public_key.as_slice() != expected_spki {
+        return Err(ApkError::InvalidSignature);
+    }
+    Ok(v4)
 }
 
 
@@ -964,5 +1105,235 @@ mod tests {
         // MUST be rejected because victim_cert's embedded SPKI != attacker_spki in field 3!
         let result = parse_and_verify_v2_or_v3_payload(&v2_payload, ApkSignatureScheme::V2, &content_digest);
         assert_eq!(result.err(), Some(ApkError::InvalidSignature));
+    }
+
+    fn make_ec_spki(priv_key: &[u8; 32]) -> Vec<u8> {
+        use crate::crypto::public_key_from_private_p256;
+        let (pub_x, pub_y) = public_key_from_private_p256(priv_key);
+        let ec_spki_header = [
+            0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
+            0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04,
+        ];
+        let mut spki = Vec::new();
+        spki.extend_from_slice(&ec_spki_header);
+        spki.extend_from_slice(&pub_x);
+        spki.extend_from_slice(&pub_y);
+        spki
+    }
+
+    fn build_signed_signer(priv_key: &[u8; 32], content_digest: &[u8; 32], v3_sdk: Option<(u32, u32)>) -> (Vec<u8>, [u8; 32]) {
+        use crate::crypto::{build_test_certificate_der, sign_ecdsa_p256};
+
+        let algo_id = SIG_ALGO_ECDSA_WITH_SHA256;
+        let spki = make_ec_spki(priv_key);
+        let cert_der = build_test_certificate_der(&spki);
+        let fp_hash = Sha256::digest(&cert_der);
+        let mut cert_fp = [0u8; 32];
+        cert_fp.copy_from_slice(&fp_hash);
+
+        let mut digests_bytes = Vec::new();
+        digests_bytes.extend_from_slice(&(40u32).to_le_bytes());
+        digests_bytes.extend_from_slice(&algo_id.to_le_bytes());
+        digests_bytes.extend_from_slice(&(32u32).to_le_bytes());
+        digests_bytes.extend_from_slice(content_digest);
+
+        let mut certs_bytes = Vec::new();
+        certs_bytes.extend_from_slice(&(cert_der.len() as u32).to_le_bytes());
+        certs_bytes.extend_from_slice(&cert_der);
+
+        let mut signed_data = Vec::new();
+        signed_data.extend_from_slice(&(digests_bytes.len() as u32).to_le_bytes());
+        signed_data.extend_from_slice(&digests_bytes);
+        signed_data.extend_from_slice(&(certs_bytes.len() as u32).to_le_bytes());
+        signed_data.extend_from_slice(&certs_bytes);
+        if let Some((min_sdk, max_sdk)) = v3_sdk {
+            signed_data.extend_from_slice(&min_sdk.to_le_bytes());
+            signed_data.extend_from_slice(&max_sdk.to_le_bytes());
+        }
+        signed_data.extend_from_slice(&0u32.to_le_bytes()); // attrs
+
+        let sd_hash = Sha256::digest(&signed_data);
+        let mut sd_hash_arr = [0u8; 32];
+        sd_hash_arr.copy_from_slice(&sd_hash);
+        let (r, s) = sign_ecdsa_p256(priv_key, &TEST_ECDSA_K, &sd_hash_arr).unwrap();
+
+        let mut sigs = Vec::new();
+        sigs.extend_from_slice(&(72u32).to_le_bytes());
+        sigs.extend_from_slice(&algo_id.to_le_bytes());
+        sigs.extend_from_slice(&(64u32).to_le_bytes());
+        sigs.extend_from_slice(&r);
+        sigs.extend_from_slice(&s);
+
+        let mut signer = Vec::new();
+        signer.extend_from_slice(&(signed_data.len() as u32).to_le_bytes());
+        signer.extend_from_slice(&signed_data);
+        if let Some((min_sdk, max_sdk)) = v3_sdk {
+            signer.extend_from_slice(&min_sdk.to_le_bytes());
+            signer.extend_from_slice(&max_sdk.to_le_bytes());
+        }
+        signer.extend_from_slice(&(sigs.len() as u32).to_le_bytes());
+        signer.extend_from_slice(&sigs);
+        signer.extend_from_slice(&(spki.len() as u32).to_le_bytes());
+        signer.extend_from_slice(&spki);
+
+        (signer, cert_fp)
+    }
+
+    fn wrap_signers_payload(signers_items: &[&[u8]]) -> Vec<u8> {
+        let mut signers = Vec::new();
+        for s in signers_items {
+            signers.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            signers.extend_from_slice(s);
+        }
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&(signers.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&signers);
+        payload
+    }
+
+    #[test]
+    fn signing_rejects_trailing_eocd_data_and_64bit_entry_len_and_duplicate_schemes() {
+        let mut signed = crate::apk::create_signed_test_apk("org.interos.bounds", &[]);
+        assert!(verify_apk_signing_block(&signed).is_ok());
+
+        // Appending unsigned bytes after EOCD must be rejected
+        let mut with_trailing = signed.clone();
+        with_trailing.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        assert_eq!(
+            find_apk_signing_block(&with_trailing).unwrap_err(),
+            ApkError::MalformedSigningBlock
+        );
+
+        // 64-bit entry_len with upper 32 bits set must fail closed without truncation
+        let bounds = find_apk_signing_block(&signed).unwrap();
+        let high_len: u64 = (1u64 << 32) | 4;
+        signed[bounds.start_offset + 8..bounds.start_offset + 16]
+            .copy_from_slice(&high_len.to_le_bytes());
+        assert_eq!(
+            parse_signing_block_pairs(&signed, &bounds).unwrap_err(),
+            ApkError::MalformedSigningBlock
+        );
+
+        // Duplicate scheme block IDs must fail closed
+        let mut pairs_buf = Vec::new();
+        for _ in 0..2 {
+            pairs_buf.extend_from_slice(&8u64.to_le_bytes()); // len = 4 (id) + 4 (payload)
+            pairs_buf.extend_from_slice(&APK_SIGNATURE_SCHEME_V2_BLOCK_ID.to_le_bytes());
+            pairs_buf.extend_from_slice(&[0u8; 4]);
+        }
+        let block_size = (pairs_buf.len() + 24) as u64;
+        let mut dup_apk = alloc::vec![0u8; 32]; // pre-block
+        let cd_offset = dup_apk.len() + 8 + pairs_buf.len() + 24;
+        dup_apk.extend_from_slice(&block_size.to_le_bytes());
+        dup_apk.extend_from_slice(&pairs_buf);
+        dup_apk.extend_from_slice(&block_size.to_le_bytes());
+        dup_apk.extend_from_slice(APK_SIG_BLOCK_MAGIC);
+        // minimal EOCD (no CD entries)
+        dup_apk.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        dup_apk.extend_from_slice(&[0u8; 12]);
+        dup_apk.extend_from_slice(&(cd_offset as u32).to_le_bytes());
+        dup_apk.extend_from_slice(&0u16.to_le_bytes());
+        assert_eq!(
+            verify_apk_signing_block(&dup_apk).unwrap_err(),
+            ApkError::InvalidSignature
+        );
+    }
+
+    #[test]
+    fn signing_multi_signer_keeps_first_and_v3_checks_sdk_bounds() {
+        let digest = [0x11u8; 32];
+        let (signer1, fp1) = build_signed_signer(&TEST_ECDSA_PRIVKEY, &digest, None);
+        let alt_key = [0x44u8; 32];
+        let (signer2, fp2) = build_signed_signer(&alt_key, &digest, None);
+        assert_ne!(fp1, fp2);
+
+        let multi_payload = wrap_signers_payload(&[&signer1, &signer2]);
+        let (algo, out_digest, out_fp, count) =
+            parse_and_verify_v2_or_v3_payload(&multi_payload, ApkSignatureScheme::V2, &digest)
+                .expect("two valid signers must verify");
+        assert_eq!(algo, SIG_ALGO_ECDSA_WITH_SHA256);
+        assert_eq!(out_digest, digest);
+        assert_eq!(out_fp, fp1, "must retain FIRST signer's certificate fingerprint");
+        assert_eq!(count, 2);
+
+        // Zero signers_len must be rejected
+        assert_eq!(
+            parse_and_verify_v2_or_v3_payload(&[0u8; 8], ApkSignatureScheme::V2, &digest).unwrap_err(),
+            ApkError::InvalidSignature
+        );
+
+        // Trailing unparsed bytes inside signer must be rejected
+        let mut signer1_tail = signer1.clone();
+        signer1_tail.extend_from_slice(&[0xAA, 0xBB]);
+        let bad_tail_payload = wrap_signers_payload(&[&signer1_tail]);
+        assert_eq!(
+            parse_and_verify_v2_or_v3_payload(&bad_tail_payload, ApkSignatureScheme::V2, &digest).unwrap_err(),
+            ApkError::InvalidSignature
+        );
+
+        // V3 with valid matching min_sdk <= max_sdk succeeds
+        let (v3_signer, v3_fp) = build_signed_signer(&TEST_ECDSA_PRIVKEY, &digest, Some((28, 34)));
+        let v3_payload = wrap_signers_payload(&[&v3_signer]);
+        let (_, _, out_v3_fp, _) =
+            parse_and_verify_v2_or_v3_payload(&v3_payload, ApkSignatureScheme::V3, &digest)
+                .expect("valid V3 payload must verify");
+        assert_eq!(out_v3_fp, v3_fp);
+
+        // V3 with inverted min_sdk > max_sdk fails closed
+        let (bad_v3_signer, _) = build_signed_signer(&TEST_ECDSA_PRIVKEY, &digest, Some((35, 28)));
+        let bad_v3_payload = wrap_signers_payload(&[&bad_v3_signer]);
+        assert_eq!(
+            parse_and_verify_v2_or_v3_payload(&bad_v3_payload, ApkSignatureScheme::V3, &digest).unwrap_err(),
+            ApkError::InvalidSignature
+        );
+    }
+
+    #[test]
+    fn signing_v4_bound_enforces_spki_and_checked_lengths() {
+        use crate::crypto::sign_ecdsa_p256;
+
+        let apk_bytes = b"interos-v4-apk-payload-data";
+        let salt = [0x01u8, 0x02, 0x03, 0x04];
+        let mut page_hasher = Sha256::new();
+        page_hasher.update(&salt);
+        page_hasher.update(apk_bytes);
+        let page_hash = page_hasher.finalize();
+        let mut root_hasher = Sha256::new();
+        root_hasher.update(&page_hash);
+        let root_hash = root_hasher.finalize();
+        let mut root_arr = [0u8; 32];
+        root_arr.copy_from_slice(&root_hash);
+
+        let (r, s) = sign_ecdsa_p256(&TEST_ECDSA_PRIVKEY, &TEST_ECDSA_K, &root_arr).unwrap();
+        let spki = make_ec_spki(&TEST_ECDSA_PRIVKEY);
+        let other_spki = make_ec_spki(&[0x33u8; 32]);
+
+        let mut idsig = Vec::new();
+        idsig.extend_from_slice(&2u32.to_le_bytes()); // version
+        idsig.extend_from_slice(&1u32.to_le_bytes()); // SHA256
+        idsig.push(12); // log2_block_size
+        idsig.extend_from_slice(&(salt.len() as u32).to_le_bytes());
+        idsig.extend_from_slice(&salt);
+        idsig.extend_from_slice(&root_arr);
+        idsig.extend_from_slice(&64u32.to_le_bytes());
+        idsig.extend_from_slice(&r);
+        idsig.extend_from_slice(&s);
+        idsig.extend_from_slice(&(spki.len() as u32).to_le_bytes());
+        idsig.extend_from_slice(&spki);
+
+        assert!(verify_v4_signature(apk_bytes, &idsig).is_ok());
+        assert!(verify_v4_signature_bound(apk_bytes, &idsig, &spki).is_ok());
+        assert_eq!(
+            verify_v4_signature_bound(apk_bytes, &idsig, &other_spki).unwrap_err(),
+            ApkError::InvalidSignature
+        );
+
+        // Overflowing salt_len must fail closed cleanly
+        let mut bad_idsig = idsig.clone();
+        bad_idsig[9..13].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(
+            verify_v4_signature(apk_bytes, &bad_idsig).unwrap_err(),
+            ApkError::InvalidSignature
+        );
     }
 }

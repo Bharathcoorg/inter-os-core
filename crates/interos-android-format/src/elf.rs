@@ -71,6 +71,29 @@ pub struct LoadedElf {
     pub exported_symbols: BTreeMap<String, u64>,
 }
 
+/// Maximum total segment memory permitted when loading an ELF image (64 MiB).
+pub const MAX_SEGMENT_MEM_BYTES: usize = 64 * 1024 * 1024;
+
+fn read_u16_le(bytes: &[u8], off: usize) -> Result<u16, ElfError> {
+    let end = off.checked_add(2).ok_or(ElfError::InvalidProgramHeaders)?;
+    let s = bytes.get(off..end).ok_or(ElfError::InvalidProgramHeaders)?;
+    Ok(u16::from_le_bytes([s[0], s[1]]))
+}
+
+fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32, ElfError> {
+    let end = off.checked_add(4).ok_or(ElfError::InvalidProgramHeaders)?;
+    let s = bytes.get(off..end).ok_or(ElfError::InvalidProgramHeaders)?;
+    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+fn read_u64_le(bytes: &[u8], off: usize) -> Result<u64, ElfError> {
+    let end = off.checked_add(8).ok_or(ElfError::InvalidProgramHeaders)?;
+    let s = bytes.get(off..end).ok_or(ElfError::InvalidProgramHeaders)?;
+    Ok(u64::from_le_bytes([
+        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+    ]))
+}
+
 impl LoadedElf {
     pub fn parse_and_load(elf_bytes: &[u8]) -> Result<Self, ElfError> {
         if elf_bytes.len() < 52 {
@@ -93,7 +116,7 @@ impl LoadedElf {
             _ => return Err(ElfError::UnsupportedClass),
         };
 
-        let e_machine = u16::from_le_bytes([elf_bytes[18], elf_bytes[19]]);
+        let e_machine = read_u16_le(elf_bytes, 18)?;
         if e_machine != EM_AARCH64 && e_machine != EM_X86_64 && e_machine != EM_ARM {
             return Err(ElfError::UnsupportedMachine(e_machine));
         }
@@ -102,51 +125,77 @@ impl LoadedElf {
             if elf_bytes.len() < 64 {
                 return Err(ElfError::TooSmall);
             }
-            let entry = u64::from_le_bytes(elf_bytes[24..32].try_into().unwrap());
-            let off = u64::from_le_bytes(elf_bytes[32..40].try_into().unwrap()) as usize;
-            let entsize = u16::from_le_bytes([elf_bytes[54], elf_bytes[55]]) as usize;
-            let num = u16::from_le_bytes([elf_bytes[56], elf_bytes[57]]) as usize;
+            let entry = read_u64_le(elf_bytes, 24)?;
+            let off_u64 = read_u64_le(elf_bytes, 32)?;
+            let off = usize::try_from(off_u64).map_err(|_| ElfError::InvalidProgramHeaders)?;
+            let entsize = read_u16_le(elf_bytes, 54)? as usize;
+            let num = read_u16_le(elf_bytes, 56)? as usize;
+            if entsize < 56 {
+                return Err(ElfError::InvalidProgramHeaders);
+            }
             (entry, off, entsize, num)
         } else {
-            let entry = u32::from_le_bytes(elf_bytes[24..28].try_into().unwrap()) as u64;
-            let off = u32::from_le_bytes(elf_bytes[28..32].try_into().unwrap()) as usize;
-            let entsize = u16::from_le_bytes([elf_bytes[42], elf_bytes[43]]) as usize;
-            let num = u16::from_le_bytes([elf_bytes[44], elf_bytes[45]]) as usize;
+            let entry = read_u32_le(elf_bytes, 24)? as u64;
+            let off = read_u32_le(elf_bytes, 28)? as usize;
+            let entsize = read_u16_le(elf_bytes, 42)? as usize;
+            let num = read_u16_le(elf_bytes, 44)? as usize;
+            if entsize < 32 {
+                return Err(ElfError::InvalidProgramHeaders);
+            }
             (entry, off, entsize, num)
         };
 
-        if phoff + phnum * phentsize > elf_bytes.len() {
+        let ph_table_bytes = phnum
+            .checked_mul(phentsize)
+            .ok_or(ElfError::InvalidProgramHeaders)?;
+        let ph_table_end = phoff
+            .checked_add(ph_table_bytes)
+            .ok_or(ElfError::InvalidProgramHeaders)?;
+        if ph_table_end > elf_bytes.len() {
             return Err(ElfError::InvalidProgramHeaders);
         }
 
         let mut segments = Vec::new();
+        let mut total_mem_bytes = 0usize;
 
         for i in 0..phnum {
-            let cur = phoff + i * phentsize;
-            if cur + phentsize > elf_bytes.len() {
+            let cur = i
+                .checked_mul(phentsize)
+                .and_then(|o| phoff.checked_add(o))
+                .ok_or(ElfError::InvalidProgramHeaders)?;
+            let cur_end = cur
+                .checked_add(phentsize)
+                .ok_or(ElfError::InvalidProgramHeaders)?;
+            if cur_end > elf_bytes.len() {
                 return Err(ElfError::InvalidProgramHeaders);
             }
 
             let (p_type, p_flags, p_offset, p_vaddr, p_filesz, p_memsz) = if is_64bit {
-                let p_type = u32::from_le_bytes(elf_bytes[cur..cur + 4].try_into().unwrap());
-                let p_flags = u32::from_le_bytes(elf_bytes[cur + 4..cur + 8].try_into().unwrap());
-                let p_offset = u64::from_le_bytes(elf_bytes[cur + 8..cur + 16].try_into().unwrap()) as usize;
-                let p_vaddr = u64::from_le_bytes(elf_bytes[cur + 16..cur + 24].try_into().unwrap());
-                let p_filesz = u64::from_le_bytes(elf_bytes[cur + 32..cur + 40].try_into().unwrap()) as usize;
-                let p_memsz = u64::from_le_bytes(elf_bytes[cur + 40..cur + 48].try_into().unwrap()) as usize;
+                let p_type = read_u32_le(elf_bytes, cur)?;
+                let p_flags = read_u32_le(elf_bytes, cur + 4)?;
+                let p_offset = usize::try_from(read_u64_le(elf_bytes, cur + 8)?)
+                    .map_err(|_| ElfError::InvalidProgramHeaders)?;
+                let p_vaddr = read_u64_le(elf_bytes, cur + 16)?;
+                let p_filesz = usize::try_from(read_u64_le(elf_bytes, cur + 32)?)
+                    .map_err(|_| ElfError::InvalidProgramHeaders)?;
+                let p_memsz = usize::try_from(read_u64_le(elf_bytes, cur + 40)?)
+                    .map_err(|_| ElfError::MemoryExhaustion)?;
                 (p_type, p_flags, p_offset, p_vaddr, p_filesz, p_memsz)
             } else {
-                let p_type = u32::from_le_bytes(elf_bytes[cur..cur + 4].try_into().unwrap());
-                let p_offset = u32::from_le_bytes(elf_bytes[cur + 4..cur + 8].try_into().unwrap()) as usize;
-                let p_vaddr = u32::from_le_bytes(elf_bytes[cur + 8..cur + 12].try_into().unwrap()) as u64;
-                let p_filesz = u32::from_le_bytes(elf_bytes[cur + 16..cur + 20].try_into().unwrap()) as usize;
-                let p_memsz = u32::from_le_bytes(elf_bytes[cur + 20..cur + 24].try_into().unwrap()) as usize;
-                let p_flags = u32::from_le_bytes(elf_bytes[cur + 24..cur + 28].try_into().unwrap());
+                let p_type = read_u32_le(elf_bytes, cur)?;
+                let p_offset = read_u32_le(elf_bytes, cur + 4)? as usize;
+                let p_vaddr = read_u32_le(elf_bytes, cur + 8)? as u64;
+                let p_filesz = read_u32_le(elf_bytes, cur + 16)? as usize;
+                let p_memsz = read_u32_le(elf_bytes, cur + 20)? as usize;
+                let p_flags = read_u32_le(elf_bytes, cur + 24)?;
                 (p_type, p_flags, p_offset, p_vaddr, p_filesz, p_memsz)
             };
 
             if p_type == PT_LOAD && p_memsz > 0 {
-                if p_offset + p_filesz > elf_bytes.len() || p_filesz > p_memsz {
+                let seg_file_end = p_offset
+                    .checked_add(p_filesz)
+                    .ok_or(ElfError::InvalidProgramHeaders)?;
+                if seg_file_end > elf_bytes.len() || p_filesz > p_memsz {
                     return Err(ElfError::InvalidProgramHeaders);
                 }
 
@@ -157,8 +206,18 @@ impl LoadedElf {
                     return Err(ElfError::WxViolation);
                 }
 
+                if p_memsz > MAX_SEGMENT_MEM_BYTES {
+                    return Err(ElfError::MemoryExhaustion);
+                }
+                total_mem_bytes = total_mem_bytes
+                    .checked_add(p_memsz)
+                    .ok_or(ElfError::MemoryExhaustion)?;
+                if total_mem_bytes > MAX_SEGMENT_MEM_BYTES {
+                    return Err(ElfError::MemoryExhaustion);
+                }
+
                 let mut data = alloc::vec![0u8; p_memsz];
-                data[..p_filesz].copy_from_slice(&elf_bytes[p_offset..p_offset + p_filesz]);
+                data[..p_filesz].copy_from_slice(&elf_bytes[p_offset..seg_file_end]);
 
                 let mut segment = LoadedSegment {
                     vaddr: p_vaddr,
@@ -192,5 +251,103 @@ impl LoadedElf {
             segments,
             exported_symbols,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_elf64_with_phdr(
+        phentsize: u16,
+        phnum: u16,
+        phoff: u64,
+        p_type: u32,
+        p_flags: u32,
+        p_offset: u64,
+        p_filesz: u64,
+        p_memsz: u64,
+    ) -> Vec<u8> {
+        let mut buf = alloc::vec![0u8; 64 + 56];
+        buf[0..4].copy_from_slice(&ELF_MAGIC);
+        buf[4] = ELFCLASS64;
+        buf[5] = ELFDATA2LSB;
+        buf[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
+        buf[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+        buf[24..32].copy_from_slice(&0x1000u64.to_le_bytes());
+        buf[32..40].copy_from_slice(&phoff.to_le_bytes());
+        buf[54..56].copy_from_slice(&phentsize.to_le_bytes());
+        buf[56..58].copy_from_slice(&phnum.to_le_bytes());
+
+        if buf.len() >= 120 {
+            let ph = 64;
+            buf[ph..ph + 4].copy_from_slice(&p_type.to_le_bytes());
+            buf[ph + 4..ph + 8].copy_from_slice(&p_flags.to_le_bytes());
+            buf[ph + 8..ph + 16].copy_from_slice(&p_offset.to_le_bytes());
+            buf[ph + 16..ph + 24].copy_from_slice(&0x2000u64.to_le_bytes());
+            buf[ph + 32..ph + 40].copy_from_slice(&p_filesz.to_le_bytes());
+            buf[ph + 40..ph + 48].copy_from_slice(&p_memsz.to_le_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn elf_rejects_undersized_phentsize_and_overflow_and_oom() {
+        // Undersized phentsize (< 56 for ELF64) must fail closed
+        let small_ent = build_elf64_with_phdr(16, 1, 64, PT_LOAD, PF_R, 0, 16, 16);
+        assert_eq!(
+            LoadedElf::parse_and_load(&small_ent).unwrap_err(),
+            ElfError::InvalidProgramHeaders
+        );
+
+        // Undersized phentsize (< 32 for ELF32) must fail closed
+        let mut elf32 = alloc::vec![0u8; 52 + 32];
+        elf32[0..4].copy_from_slice(&ELF_MAGIC);
+        elf32[4] = ELFCLASS32;
+        elf32[5] = ELFDATA2LSB;
+        elf32[18..20].copy_from_slice(&EM_ARM.to_le_bytes());
+        elf32[28..32].copy_from_slice(&52u32.to_le_bytes()); // phoff
+        elf32[42..44].copy_from_slice(&16u16.to_le_bytes()); // phentsize < 32
+        elf32[44..46].copy_from_slice(&1u16.to_le_bytes());  // phnum
+        assert_eq!(
+            LoadedElf::parse_and_load(&elf32).unwrap_err(),
+            ElfError::InvalidProgramHeaders
+        );
+
+        // Overflowing phoff + phnum * phentsize must fail closed without panic
+        let ovf_ph = build_elf64_with_phdr(56, 1, u64::MAX - 8, PT_LOAD, PF_R, 0, 16, 16);
+        assert_eq!(
+            LoadedElf::parse_and_load(&ovf_ph).unwrap_err(),
+            ElfError::InvalidProgramHeaders
+        );
+
+        // Oversized p_memsz (> MAX_SEGMENT_MEM_BYTES) must return MemoryExhaustion
+        let huge_mem = build_elf64_with_phdr(
+            56,
+            1,
+            64,
+            PT_LOAD,
+            PF_R,
+            0,
+            16,
+            (MAX_SEGMENT_MEM_BYTES + 1) as u64,
+        );
+        assert_eq!(
+            LoadedElf::parse_and_load(&huge_mem).unwrap_err(),
+            ElfError::MemoryExhaustion
+        );
+
+        // W^X violation must return WxViolation
+        let wx = build_elf64_with_phdr(56, 1, 64, PT_LOAD, PF_W | PF_X, 0, 16, 16);
+        assert_eq!(
+            LoadedElf::parse_and_load(&wx).unwrap_err(),
+            ElfError::WxViolation
+        );
+
+        // Valid minimal ELF64 must load cleanly
+        let ok_elf = build_elf64_with_phdr(56, 1, 64, PT_LOAD, PF_R | PF_X, 0, 16, 32);
+        let loaded = LoadedElf::parse_and_load(&ok_elf).expect("valid ELF64 loads");
+        assert_eq!(loaded.segments.len(), 1);
+        assert_eq!(loaded.segments[0].protection, MemoryProtection::ReadExecute);
     }
 }
