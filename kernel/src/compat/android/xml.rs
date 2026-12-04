@@ -25,6 +25,7 @@ pub const RES_XML_END_NAMESPACE_TYPE: u16 = 0x0101;
 pub const RES_XML_START_ELEMENT_TYPE: u16 = 0x0102;
 pub const RES_XML_END_ELEMENT_TYPE: u16 = 0x0103;
 pub const RES_XML_CDATA_TYPE: u16 = 0x0104;
+pub const MAX_ELEMENT_DEPTH: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AxmlError {
@@ -34,6 +35,7 @@ pub enum AxmlError {
     MalformedStringPool,
     UnexpectedEof,
     UnbalancedTags,
+    MaxDepthExceeded,
 }
 
 /// A parsed attribute in an XML element.
@@ -119,7 +121,10 @@ impl AxmlDocument {
             let sub_type = u16::from_le_bytes(data[cursor..cursor + 2].try_into().unwrap());
             let sub_size = u32::from_le_bytes(data[cursor + 4..cursor + 8].try_into().unwrap()) as usize;
 
-            if sub_size == 0 || cursor + sub_size > chunk_size {
+            let sub_end = cursor
+                .checked_add(sub_size)
+                .ok_or(AxmlError::MalformedChunk)?;
+            if sub_size == 0 || sub_end > chunk_size {
                 return Err(AxmlError::MalformedChunk);
             }
 
@@ -165,7 +170,7 @@ impl AxmlDocument {
                         .ok_or(AxmlError::MalformedChunk)?;
 
                     for _i in 0..attr_count {
-                        if attr_cur + 20 > cursor + sub_size {
+                        if attr_cur.checked_add(20).map_or(true, |e| e > sub_end) {
                             break;
                         }
                         let a_ns_idx = u32::from_le_bytes(data[attr_cur..attr_cur + 4].try_into().unwrap());
@@ -206,6 +211,9 @@ impl AxmlDocument {
                         attr_cur += if attr_size > 0 { attr_size } else { 20 };
                     }
 
+                    if element_stack.len() >= MAX_ELEMENT_DEPTH {
+                        return Err(AxmlError::MaxDepthExceeded);
+                    }
                     element_stack.push(elem);
                 }
                 RES_XML_END_ELEMENT_TYPE => {
@@ -261,6 +269,44 @@ mod tests {
         assert_eq!(AxmlDocument::parse(&[]).unwrap_err(), AxmlError::TooSmall);
         assert_eq!(AxmlDocument::parse(&[0u8; 4]).unwrap_err(), AxmlError::TooSmall);
         assert_eq!(AxmlDocument::parse(&[0x05, 0x00, 0x08, 0x00, 0x10, 0x00, 0x00, 0x00]).unwrap_err(), AxmlError::InvalidHeader);
+    }
+
+    #[test]
+    fn test_axml_enforces_max_element_depth() {
+        let mut buf = Vec::new();
+        // Root RES_XML_TYPE header (8 bytes)
+        buf.extend_from_slice(&RES_XML_TYPE.to_le_bytes());
+        buf.extend_from_slice(&8u16.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes()); // total chunk_size placeholder
+
+        // Minimal empty StringPool (28 bytes)
+        buf.extend_from_slice(&super::super::resources::RES_STRING_POOL_TYPE.to_le_bytes());
+        buf.extend_from_slice(&28u16.to_le_bytes());
+        buf.extend_from_slice(&28u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes()); // string_count
+        buf.extend_from_slice(&0u32.to_le_bytes()); // style_count
+        buf.extend_from_slice(&0u32.to_le_bytes()); // flags
+        buf.extend_from_slice(&28u32.to_le_bytes()); // strings_start
+        buf.extend_from_slice(&0u32.to_le_bytes()); // styles_start
+
+        // MAX_ELEMENT_DEPTH + 1 nested START_ELEMENT chunks (36 bytes each)
+        for _ in 0..=MAX_ELEMENT_DEPTH {
+            buf.extend_from_slice(&RES_XML_START_ELEMENT_TYPE.to_le_bytes());
+            buf.extend_from_slice(&16u16.to_le_bytes());
+            buf.extend_from_slice(&36u32.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes()); // lineNumber
+            buf.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // comment
+            buf.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // ns
+            buf.extend_from_slice(&0u32.to_le_bytes()); // name
+            buf.extend_from_slice(&20u16.to_le_bytes()); // attr_start
+            buf.extend_from_slice(&20u16.to_le_bytes()); // attr_size
+            buf.extend_from_slice(&0u16.to_le_bytes()); // attr_count
+            buf.extend_from_slice(&[0u8; 6]); // id/class/style idx
+        }
+        let total_sz = buf.len() as u32;
+        buf[4..8].copy_from_slice(&total_sz.to_le_bytes());
+
+        assert_eq!(AxmlDocument::parse(&buf).unwrap_err(), AxmlError::MaxDepthExceeded);
     }
 }
 

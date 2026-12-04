@@ -25,6 +25,20 @@ use alloc::vec::Vec;
 pub const JNI_VERSION_1_6: u32 = 0x00010006;
 pub const JNI_OK: i32 = 0;
 pub const JNI_ERR: i32 = -1;
+pub const MAX_JNI_ARRAY_LENGTH: usize = 4096;
+pub const MAX_LOCAL_FRAME_DEPTH: usize = 64;
+pub const MAX_LOCAL_FRAME_CAPACITY: usize = 4096;
+
+const USER_SPACE_START: u64 = 0x0000_0000_0000_1000;
+const USER_SPACE_END: u64 = 0x0000_7FFF_FFFF_FFFF;
+
+#[inline]
+fn is_valid_user_fn_ptr(fn_ptr: u64) -> bool {
+    fn_ptr != 0
+        && fn_ptr >= USER_SPACE_START
+        && fn_ptr <= USER_SPACE_END
+        && (fn_ptr & 0x3) == 0
+}
 
 /// JNI reference type categorization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,12 +128,12 @@ impl JniEnv {
 
         // Pre-register standard core classes and their members
         let obj_cls = env.register_class("java/lang/Object");
-        env.register_method(obj_cls, "<init>", "()V");
+        let _ = env.register_method(obj_cls, "<init>", "()V");
 
         let str_cls = env.register_class("java/lang/String");
-        env.register_method(str_cls, "<init>", "()V");
-        env.register_method(str_cls, "<init>", "([B)V");
-        env.register_field(str_cls, "value", "[C");
+        let _ = env.register_method(str_cls, "<init>", "()V");
+        let _ = env.register_method(str_cls, "<init>", "([B)V");
+        let _ = env.register_field(str_cls, "value", "[C");
 
         env.register_class("java/lang/Class");
         env.register_class("android/app/Activity");
@@ -127,21 +141,21 @@ impl JniEnv {
 
         // Pre-register Android graphics objects with 64-bit native pointer fields
         let path_cls = env.register_class("android/graphics/Path");
-        env.register_field(path_cls, "mNativePath", "J");
-        env.register_method(path_cls, "<init>", "()V");
+        let _ = env.register_field(path_cls, "mNativePath", "J");
+        let _ = env.register_method(path_cls, "<init>", "()V");
 
         let paint_cls = env.register_class("android/graphics/Paint");
-        env.register_field(paint_cls, "mNativePaint", "J");
-        env.register_method(paint_cls, "<init>", "()V");
+        let _ = env.register_field(paint_cls, "mNativePaint", "J");
+        let _ = env.register_method(paint_cls, "<init>", "()V");
 
         let bmp_cls = env.register_class("android/graphics/Bitmap");
-        env.register_field(bmp_cls, "mNativeBitmap", "J");
+        let _ = env.register_field(bmp_cls, "mNativeBitmap", "J");
 
         let canvas_cls = env.register_class("android/graphics/Canvas");
-        env.register_field(canvas_cls, "mNativeCanvas", "J");
+        let _ = env.register_field(canvas_cls, "mNativeCanvas", "J");
 
         let view_cls = env.register_class("android/view/View");
-        env.register_field(view_cls, "mNativeView", "J");
+        let _ = env.register_field(view_cls, "mNativeView", "J");
 
         env
     }
@@ -170,42 +184,42 @@ impl JniEnv {
     }
 
     /// Registers an instance field for a class, returning the field ID.
-    pub fn register_field(&mut self, class_id: u32, name: &str, sig: &str) -> u32 {
-        let cls = self.classes.get_mut(&class_id).expect("class must exist");
+    pub fn register_field(&mut self, class_id: u32, name: &str, sig: &str) -> Result<u32, i32> {
+        let cls = self.classes.get_mut(&class_id).ok_or(JNI_ERR)?;
         let key = format!("{}:{}", name, sig);
         if let Some(id) = cls.fields.get(&key) {
-            return *id;
+            return Ok(*id);
         }
         let id = self.next_field_id;
         self.next_field_id += 1;
         cls.fields.insert(key, id);
-        id
+        Ok(id)
     }
 
     /// Registers an instance method for a class, returning the method ID.
-    pub fn register_method(&mut self, class_id: u32, name: &str, sig: &str) -> u32 {
-        let cls = self.classes.get_mut(&class_id).expect("class must exist");
+    pub fn register_method(&mut self, class_id: u32, name: &str, sig: &str) -> Result<u32, i32> {
+        let cls = self.classes.get_mut(&class_id).ok_or(JNI_ERR)?;
         let key = format!("{}:{}", name, sig);
         if let Some(id) = cls.methods.get(&key) {
-            return *id;
+            return Ok(*id);
         }
         let id = self.next_method_id;
         self.next_method_id += 1;
         cls.methods.insert(key, id);
-        id
+        Ok(id)
     }
 
     /// Registers a static method for a class, returning the method ID.
-    pub fn register_static_method(&mut self, class_id: u32, name: &str, sig: &str) -> u32 {
-        let cls = self.classes.get_mut(&class_id).expect("class must exist");
+    pub fn register_static_method(&mut self, class_id: u32, name: &str, sig: &str) -> Result<u32, i32> {
+        let cls = self.classes.get_mut(&class_id).ok_or(JNI_ERR)?;
         let key = format!("{}:{}", name, sig);
         if let Some(id) = cls.static_methods.get(&key) {
-            return *id;
+            return Ok(*id);
         }
         let id = self.next_method_id;
         self.next_method_id += 1;
         cls.static_methods.insert(key, id);
-        id
+        Ok(id)
     }
 
     /// Checks if a class name corresponds to a standard core Java or Android framework class.
@@ -332,6 +346,16 @@ impl JniEnv {
 
     /// JNI `RegisterNatives(jclass clazz, const JNINativeMethod* methods, jint nMethods)`
     pub fn register_natives(&mut self, class_id: u32, methods: &[JNINativeMethod]) -> i32 {
+        if !self.classes.contains_key(&class_id) {
+            return JNI_ERR;
+        }
+
+        for m in methods {
+            if m.name.is_empty() || m.signature.is_empty() || !is_valid_user_fn_ptr(m.fn_ptr) {
+                return JNI_ERR;
+            }
+        }
+
         let Some(cls) = self.classes.get_mut(&class_id) else {
             return JNI_ERR;
         };
@@ -352,6 +376,9 @@ impl JniEnv {
 
     /// JNI `PushLocalFrame(jint capacity)`
     pub fn push_local_frame(&mut self, capacity: usize) -> i32 {
+        if self.local_frames.len() >= MAX_LOCAL_FRAME_DEPTH || capacity > MAX_LOCAL_FRAME_CAPACITY {
+            return JNI_ERR;
+        }
         self.local_frames.push(LocalFrame {
             capacity,
             refs: Vec::new(),
@@ -637,6 +664,10 @@ impl JniEnv {
 
     /// JNI `NewObjectArray(jsize length, jclass elementClass, jobject initialElement)`
     pub fn new_object_array(&mut self, length: usize, element_class_id: u32, initial_element: u32) -> u32 {
+        if length > MAX_JNI_ARRAY_LENGTH {
+            self.throw_new("java/lang/OutOfMemoryError", "JNI object array length exceeds limit");
+            return 0;
+        }
         let id = self.next_object_id;
         self.next_object_id += 1;
 
@@ -716,6 +747,10 @@ impl JniEnv {
             .iter()
             .find(|m| m.name == method_name)?;
 
+        if !is_valid_user_fn_ptr(native_entry.fn_ptr) {
+            return None;
+        }
+
         self.native_calls_executed += 1;
         Some(native_entry.fn_ptr)
     }
@@ -755,12 +790,14 @@ mod tests {
         let my_class_id = env.register_class("org/whispersystems/curve25519/Curve25519");
         assert!(my_class_id > 0);
 
-        let mid = env.register_static_method(my_class_id, "calculateAgreement", "([B[B)[B");
+        let mid = env
+            .register_static_method(my_class_id, "calculateAgreement", "([B[B)[B")
+            .expect("register static method");
         assert!(mid > 0);
         let found_mid = env.get_static_method_id(my_class_id, "calculateAgreement", "([B[B)[B");
         assert_eq!(found_mid, Some(mid));
 
-        let native_fn = 0xDEADBEEF;
+        let native_fn = 0x0000_7FFF_0000_1000;
         assert_eq!(env.register_natives(my_class_id, &[JNINativeMethod {
             name: String::from("calculateAgreement"),
             signature: String::from("([B[B)[B"),
@@ -956,5 +993,42 @@ mod tests {
         assert_eq!(env.get_object_ref_type(weak_ref), JniRefType::InvalidRefType);
 
         env.delete_weak_global_ref(weak_ref);
+    }
+
+    #[test]
+    fn test_jni_hardening_bounds_errors_and_fn_ptr_validation() {
+        let mut env = JniEnv::new();
+        let cls_id = env.find_class("java/lang/Object").unwrap();
+
+        // 1. Missing class returns Err(JNI_ERR) instead of panicking
+        assert_eq!(env.register_field(9999, "f", "I"), Err(JNI_ERR));
+        assert_eq!(env.register_method(9999, "m", "()V"), Err(JNI_ERR));
+        assert_eq!(env.register_static_method(9999, "sm", "()V"), Err(JNI_ERR));
+
+        // 2. Oversized new_object_array is bounded and fails closed with OutOfMemoryError
+        assert_eq!(env.new_object_array(MAX_JNI_ARRAY_LENGTH + 1, cls_id, 0), 0);
+        assert!(env.exception_check());
+        env.exception_clear();
+        assert_ne!(env.new_object_array(4, cls_id, 0), 0);
+
+        // 3. push_local_frame bounds nesting depth and capacity
+        assert_eq!(env.push_local_frame(MAX_LOCAL_FRAME_CAPACITY + 1), JNI_ERR);
+        for _ in 1..MAX_LOCAL_FRAME_DEPTH {
+            assert_eq!(env.push_local_frame(16), JNI_OK);
+        }
+        assert_eq!(env.push_local_frame(16), JNI_ERR);
+
+        // 4. register_natives rejects null, unaligned, low, and kernel-space pointers
+        for bad_ptr in [0u64, 0x100, 0x1001, 0xDEADBEEF, 0xFFFF_8000_0000_1000] {
+            let res = env.register_natives(
+                cls_id,
+                &[JNINativeMethod {
+                    name: String::from("nativeOp"),
+                    signature: String::from("()V"),
+                    fn_ptr: bad_ptr,
+                }],
+            );
+            assert_eq!(res, JNI_ERR, "fn_ptr {bad_ptr:#x} must be rejected");
+        }
     }
 }

@@ -26,6 +26,75 @@ const MAX_SNAPSHOT_INODES: usize = 10_000;
 const MAX_SNAPSHOT_DATA_SIZE: usize = 32 * 1024 * 1024;
 const MAX_PATH_LENGTH: usize = 1024;
 
+fn path_is_or_under(path: &str, prefix: &str) -> bool {
+    path == prefix
+        || path
+            .strip_prefix(prefix)
+            .map_or(false, |rest| rest.starts_with('/'))
+}
+
+fn is_protected_path(path: &str) -> bool {
+    path_is_or_under(path, "/system/etc")
+        || path_is_or_under(path, "/packages")
+        || path_is_or_under(path, "/system/recovery")
+        || path == "/data/audit.log"
+        || path_is_or_under(path, "/data/system")
+}
+
+fn is_valid_package_name(package_name: &str) -> bool {
+    !package_name.is_empty()
+        && package_name.len() <= 128
+        && package_name != "."
+        && !package_name.contains('/')
+        && !package_name.contains('\\')
+        && !package_name.contains('\0')
+        && !package_name.contains("..")
+}
+
+fn canonicalize_pure(path: &str) -> Result<String, AndroidFsError> {
+    if path.is_empty() || path.contains('\0') {
+        return Err(AndroidFsError::SecurityViolation);
+    }
+
+    if is_protected_path(path) {
+        return Err(AndroidFsError::SecurityViolation);
+    }
+
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        } else if seg == ".." {
+            if segments.pop().is_none() {
+                return Err(AndroidFsError::SecurityViolation);
+            }
+        } else {
+            segments.push(seg);
+        }
+    }
+
+    let mut canonical = String::from("/");
+    for (i, seg) in segments.iter().enumerate() {
+        if i > 0 {
+            canonical.push('/');
+        }
+        canonical.push_str(seg);
+    }
+
+    if is_protected_path(&canonical) {
+        return Err(AndroidFsError::SecurityViolation);
+    }
+
+    Ok(canonical)
+}
+
+fn canonicalize_strict_no_traversal(path: &str) -> Result<String, AndroidFsError> {
+    if path.is_empty() || path.len() > MAX_PATH_LENGTH || path.contains('\0') || path.contains("..") {
+        return Err(AndroidFsError::SecurityViolation);
+    }
+    canonicalize_pure(path)
+}
+
 fn compute_adler32(data: &[u8]) -> u32 {
     let mut s1 = 1u32;
     let mut s2 = 0u32;
@@ -97,13 +166,7 @@ pub struct AndroidCaller {
 impl AndroidCaller {
     /// Constructs a validated application caller identity.
     pub fn new(package_name: &str, app_id: u32, caps: AndroidStorageCaps) -> Result<Self, AndroidFsError> {
-        if package_name.is_empty()
-            || package_name.len() > 128
-            || package_name.contains('/')
-            || package_name.contains('\\')
-            || package_name.contains('\0')
-            || package_name.contains("..")
-        {
+        if !is_valid_package_name(package_name) {
             return Err(AndroidFsError::SecurityViolation);
         }
         Ok(Self {
@@ -168,7 +231,11 @@ impl AndroidSandboxFs {
     }
 
     /// Provisions per-application isolated directories for a given package.
-    pub fn provision_app_sandbox(&mut self, package_name: &str) {
+    pub fn provision_app_sandbox(&mut self, package_name: &str) -> Result<(), AndroidFsError> {
+        if !is_valid_package_name(package_name) {
+            self.security_violations += 1;
+            return Err(AndroidFsError::SecurityViolation);
+        }
         let internal_base = format!("/data/data/{}", package_name);
         self.create_directory(&internal_base);
         self.create_directory(&format!("{}/files", internal_base));
@@ -180,87 +247,59 @@ impl AndroidSandboxFs {
         self.create_directory(&external_base);
         self.create_directory(&format!("{}/files", external_base));
         self.create_directory(&format!("{}/cache", external_base));
+        Ok(())
     }
 
     /// Normalizes and canonicalizes a path, verifying it does not traverse host Inter OS boundaries.
     pub fn canonicalize_path(&mut self, path: &str) -> Result<String, AndroidFsError> {
-        if path.is_empty() || path.contains('\0') {
-            self.security_violations += 1;
-            return Err(AndroidFsError::SecurityViolation);
-        }
-
-        // Host security boundary check
-        if path.starts_with("/system/etc")
-            || path.starts_with("/packages")
-            || path.starts_with("/system/recovery")
-            || path == "/data/audit.log"
-        {
-            self.security_violations += 1;
-            return Err(AndroidFsError::SecurityViolation);
-        }
-
-        let mut segments: Vec<&str> = Vec::new();
-        for seg in path.split('/') {
-            if seg.is_empty() || seg == "." {
-                continue;
-            } else if seg == ".." {
-                if segments.pop().is_none() {
-                    // Attempting to escape root '/'
-                    self.security_violations += 1;
-                    return Err(AndroidFsError::SecurityViolation);
-                }
-            } else {
-                segments.push(seg);
+        match canonicalize_pure(path) {
+            Ok(canonical) => Ok(canonical),
+            Err(err) => {
+                self.security_violations += 1;
+                Err(err)
             }
         }
-
-        let mut canonical = String::from("/");
-        for (i, seg) in segments.iter().enumerate() {
-            if i > 0 {
-                canonical.push('/');
-            }
-            canonical.push_str(seg);
-        }
-
-        // Re-check normalized path against sensitive host files
-        if canonical.starts_with("/system/etc")
-            || canonical.starts_with("/packages")
-            || canonical.starts_with("/system/recovery")
-            || canonical == "/data/audit.log"
-        {
-            self.security_violations += 1;
-            return Err(AndroidFsError::SecurityViolation);
-        }
-
-        Ok(canonical)
     }
 
     /// Resolves intermediate and terminal symlinks iteratively up to MAX_SYMLINK_HOPS,
-    /// preventing symlink directory escapes and infinite cycles.
+    /// re-walking every intermediate directory component of symlink targets to prevent
+    /// symlink directory escapes and infinite cycles.
     fn resolve_symlinks(&mut self, start_path: &str) -> Result<String, AndroidFsError> {
         let normalized = self.canonicalize_path(start_path)?;
-        let segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+        let mut remaining: Vec<String> = normalized
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .rev()
+            .map(String::from)
+            .collect();
         let mut current_resolved = String::new();
-        let mut hops = 0;
+        let mut hops = 0usize;
 
-        for seg in segments {
+        while let Some(seg) = remaining.pop() {
             current_resolved.push('/');
-            current_resolved.push_str(seg);
+            current_resolved.push_str(&seg);
 
-            // Follow symlinks on the current resolved path prefix
-            while let Some(target) = self.inodes.get(&current_resolved).and_then(|i| i.symlink_target.clone()) {
+            if let Some(target) = self
+                .inodes
+                .get(&current_resolved)
+                .and_then(|i| i.symlink_target.clone())
+            {
                 hops += 1;
                 if hops > MAX_SYMLINK_HOPS {
                     self.security_violations += 1;
                     return Err(AndroidFsError::SecurityViolation);
                 }
-                current_resolved = self.canonicalize_path(&target)?;
+                let canon_target = self.canonicalize_path(&target)?;
+                current_resolved.clear();
+                for target_seg in canon_target.split('/').filter(|s| !s.is_empty()).rev() {
+                    remaining.push(String::from(target_seg));
+                }
             }
         }
         if current_resolved.is_empty() {
             current_resolved.push('/');
         }
-        Ok(current_resolved)
+        self.canonicalize_path(&current_resolved)
     }
 
     /// Checks if a caller is authorized to access the canonical target path.
@@ -272,19 +311,14 @@ impl AndroidSandboxFs {
         is_write: bool,
     ) -> Result<(), AndroidFsError> {
         // Sensitive host microkernel and system paths are unconditionally blocked for ALL callers
-        if canonical_path.starts_with("/system/etc")
-            || canonical_path.starts_with("/packages")
-            || canonical_path.starts_with("/system/recovery")
-            || canonical_path == "/data/audit.log"
-            || canonical_path.starts_with("/data/system")
-        {
+        if is_protected_path(canonical_path) {
             self.security_violations += 1;
             return Err(AndroidFsError::SecurityViolation);
         }
 
         // System caller (UID 1000) authorization
         if caller.package_name == "android.system" && caller.app_id == 1000 {
-            if is_write && canonical_path.starts_with("/system") {
+            if is_write && path_is_or_under(canonical_path, "/system") {
                 return Err(AndroidFsError::PermissionDenied); // system partition is strictly read-only
             }
             return Ok(());
@@ -315,7 +349,7 @@ impl AndroidSandboxFs {
         }
 
         // 3. Shared external storage: /sdcard/**
-        if canonical_path.starts_with("/sdcard") {
+        if path_is_or_under(canonical_path, "/sdcard") {
             if caller.caps.manage_external_storage {
                 return Ok(());
             }
@@ -332,7 +366,7 @@ impl AndroidSandboxFs {
         }
 
         // 4. System framework paths: /system/** (read-only for apps)
-        if canonical_path.starts_with("/system") {
+        if path_is_or_under(canonical_path, "/system") {
             if is_write {
                 return Err(AndroidFsError::PermissionDenied);
             }
@@ -340,7 +374,7 @@ impl AndroidSandboxFs {
         }
 
         // 5. Installed app APK directory: /data/app/** (read-only for apps)
-        if canonical_path.starts_with("/data/app") {
+        if path_is_or_under(canonical_path, "/data/app") {
             if is_write {
                 return Err(AndroidFsError::PermissionDenied);
             }
@@ -512,28 +546,30 @@ impl AndroidSandboxFs {
 
     /// Checks if a path exists in the sandbox.
     pub fn exists(&self, target_path: &str) -> bool {
-        if target_path.starts_with("/system/etc")
-            || target_path.starts_with("/packages")
-            || target_path.starts_with("/system/recovery")
-            || target_path == "/data/audit.log"
-            || target_path.contains("..")
-        {
+        let Ok(canonical) = canonicalize_strict_no_traversal(target_path) else {
             return false;
-        }
-        self.inodes.contains_key(target_path)
+        };
+        self.inodes.contains_key(&canonical)
     }
 
     /// Checks if a path is a directory.
     pub fn is_directory(&self, target_path: &str) -> bool {
-        self.inodes.get(target_path).map(|i| i.is_directory).unwrap_or(false)
+        let Ok(canonical) = canonicalize_strict_no_traversal(target_path) else {
+            return false;
+        };
+        self.inodes
+            .get(&canonical)
+            .map(|i| i.is_directory)
+            .unwrap_or(false)
     }
 
     /// Lists directory entries directly under target_path.
     pub fn list_directory(&self, target_path: &str) -> Result<Vec<String>, AndroidFsError> {
-        let prefix = if target_path.ends_with('/') {
-            String::from(target_path)
+        let canonical = canonicalize_strict_no_traversal(target_path)?;
+        let prefix = if canonical == "/" {
+            String::from("/")
         } else {
-            alloc::format!("{}/", target_path)
+            alloc::format!("{}/", canonical)
         };
         let mut entries = Vec::new();
         for key in self.inodes.keys() {
@@ -613,63 +649,117 @@ impl AndroidSandboxFs {
         let mut restored_inodes = BTreeMap::new();
 
         for _ in 0..count {
-            if offset + 4 > payload_len {
+            let path_len_end = offset
+                .checked_add(4)
+                .ok_or(AndroidFsError::CorruptSnapshot)?;
+            if path_len_end > payload_len {
                 return Err(AndroidFsError::CorruptSnapshot);
             }
-            let path_len = u32::from_le_bytes([bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]]) as usize;
-            offset += 4;
-            if path_len == 0 || path_len > MAX_PATH_LENGTH || offset + path_len > payload_len {
-                return Err(AndroidFsError::CorruptSnapshot);
-            }
-            let path_str = core::str::from_utf8(&bytes[offset..offset + path_len])
-                .map_err(|_| AndroidFsError::CorruptSnapshot)?;
-            offset += path_len;
+            let path_len = u32::from_le_bytes([
+                bytes[offset],
+                bytes[offset + 1],
+                bytes[offset + 2],
+                bytes[offset + 3],
+            ]) as usize;
+            offset = path_len_end;
 
-            if offset >= payload_len {
+            let path_end = offset
+                .checked_add(path_len)
+                .ok_or(AndroidFsError::CorruptSnapshot)?;
+            if path_len == 0 || path_len > MAX_PATH_LENGTH || path_end > payload_len {
+                return Err(AndroidFsError::CorruptSnapshot);
+            }
+            let path_str = core::str::from_utf8(&bytes[offset..path_end])
+                .map_err(|_| AndroidFsError::CorruptSnapshot)?;
+            let canonical_path = canonicalize_strict_no_traversal(path_str)
+                .map_err(|_| AndroidFsError::CorruptSnapshot)?;
+            if canonical_path != path_str || restored_inodes.contains_key(&canonical_path) {
+                return Err(AndroidFsError::CorruptSnapshot);
+            }
+            offset = path_end;
+
+            let flag_end = offset
+                .checked_add(1)
+                .ok_or(AndroidFsError::CorruptSnapshot)?;
+            if flag_end > payload_len || bytes[offset] > 1 {
                 return Err(AndroidFsError::CorruptSnapshot);
             }
             let is_directory = bytes[offset] == 1;
-            offset += 1;
+            offset = flag_end;
 
-            if offset + 4 > payload_len {
+            let sym_len_end = offset
+                .checked_add(4)
+                .ok_or(AndroidFsError::CorruptSnapshot)?;
+            if sym_len_end > payload_len {
                 return Err(AndroidFsError::CorruptSnapshot);
             }
-            let symlink_len = u32::from_le_bytes([bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]]) as usize;
-            offset += 4;
+            let symlink_len = u32::from_le_bytes([
+                bytes[offset],
+                bytes[offset + 1],
+                bytes[offset + 2],
+                bytes[offset + 3],
+            ]) as usize;
+            offset = sym_len_end;
 
             let symlink_target = if symlink_len > 0 {
-                if symlink_len > MAX_PATH_LENGTH || offset + symlink_len > payload_len {
+                let sym_end = offset
+                    .checked_add(symlink_len)
+                    .ok_or(AndroidFsError::CorruptSnapshot)?;
+                if is_directory || symlink_len > MAX_PATH_LENGTH || sym_end > payload_len {
                     return Err(AndroidFsError::CorruptSnapshot);
                 }
-                let target_str = core::str::from_utf8(&bytes[offset..offset + symlink_len])
+                let target_str = core::str::from_utf8(&bytes[offset..sym_end])
                     .map_err(|_| AndroidFsError::CorruptSnapshot)?;
-                offset += symlink_len;
-                Some(String::from(target_str))
+                let canonical_target = canonicalize_strict_no_traversal(target_str)
+                    .map_err(|_| AndroidFsError::CorruptSnapshot)?;
+                if canonical_target != target_str {
+                    return Err(AndroidFsError::CorruptSnapshot);
+                }
+                offset = sym_end;
+                Some(canonical_target)
             } else {
                 None
             };
 
-            if offset + 4 > payload_len {
+            let data_len_end = offset
+                .checked_add(4)
+                .ok_or(AndroidFsError::CorruptSnapshot)?;
+            if data_len_end > payload_len {
                 return Err(AndroidFsError::CorruptSnapshot);
             }
-            let data_len = u32::from_le_bytes([bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]]) as usize;
-            offset += 4;
-            total_data_bytes = total_data_bytes.saturating_add(data_len);
-            if total_data_bytes > MAX_SNAPSHOT_DATA_SIZE || offset + data_len > payload_len {
+            let data_len = u32::from_le_bytes([
+                bytes[offset],
+                bytes[offset + 1],
+                bytes[offset + 2],
+                bytes[offset + 3],
+            ]) as usize;
+            offset = data_len_end;
+
+            total_data_bytes = total_data_bytes
+                .checked_add(data_len)
+                .ok_or(AndroidFsError::CorruptSnapshot)?;
+            let data_end = offset
+                .checked_add(data_len)
+                .ok_or(AndroidFsError::CorruptSnapshot)?;
+            if total_data_bytes > MAX_SNAPSHOT_DATA_SIZE || data_end > payload_len {
                 return Err(AndroidFsError::CorruptSnapshot);
             }
-            let data = bytes[offset..offset + data_len].to_vec();
-            offset += data_len;
+            let data = bytes[offset..data_end].to_vec();
+            offset = data_end;
 
             restored_inodes.insert(
-                String::from(path_str),
+                canonical_path.clone(),
                 AndroidVirtualInode {
-                    path: String::from(path_str),
+                    path: canonical_path,
                     data,
                     is_directory,
                     symlink_target,
                 },
             );
+        }
+
+        if offset != payload_len {
+            return Err(AndroidFsError::CorruptSnapshot);
         }
 
         self.inodes = restored_inodes;
@@ -730,8 +820,8 @@ mod tests {
             caps: AndroidStorageCaps::isolated(),
         };
 
-        fs.provision_app_sandbox("org.fossify.filemanager");
-        fs.provision_app_sandbox("com.example.malicious");
+        fs.provision_app_sandbox("org.fossify.filemanager").unwrap();
+        fs.provision_app_sandbox("com.example.malicious").unwrap();
 
         // App A writes to its private storage
         let file_a = "/data/data/org.fossify.filemanager/files/keys.json";
@@ -789,7 +879,7 @@ mod tests {
             app_id: 10005,
             caps: AndroidStorageCaps::isolated(),
         };
-        fs.provision_app_sandbox("com.test.app");
+        fs.provision_app_sandbox("com.test.app").unwrap();
 
         // Symlink pointing to host private file is rejected on creation/access
         let link_path = "/data/data/com.test.app/files/bad_symlink";
@@ -811,7 +901,7 @@ mod tests {
     fn test_vfs_snapshot_persistence_roundtrip() {
         let mut fs = AndroidSandboxFs::empty();
         fs.populate_defaults();
-        fs.provision_app_sandbox("org.fossify.filemanager");
+        fs.provision_app_sandbox("org.fossify.filemanager").unwrap();
         fs.create_file("/data/data/org.fossify.filemanager/files/config.xml", b"<config>val</config>");
 
         let snapshot = fs.export_snapshot();
@@ -832,8 +922,8 @@ mod tests {
 
         let victim = AndroidCaller::new("com.victim.app", 10005, AndroidStorageCaps::isolated()).unwrap();
         let attacker = AndroidCaller::new("com.attacker.app", 10006, AndroidStorageCaps::all_files_access()).unwrap();
-        fs.provision_app_sandbox("com.victim.app");
-        fs.provision_app_sandbox("com.attacker.app");
+        fs.provision_app_sandbox("com.victim.app").unwrap();
+        fs.provision_app_sandbox("com.attacker.app").unwrap();
 
         fs.open_write_as(&victim, "/data/data/com.victim.app/files/secret.txt", b"VICTIM_DATA").unwrap();
 
@@ -852,7 +942,7 @@ mod tests {
         fs.populate_defaults();
 
         let app = AndroidCaller::new("com.normal.app", 10007, AndroidStorageCaps::all_files_access()).unwrap();
-        fs.provision_app_sandbox("com.normal.app");
+        fs.provision_app_sandbox("com.normal.app").unwrap();
 
         // Arbitrary unmounted paths must return PermissionDenied (Default Deny)
         assert_eq!(fs.open_read_as(&app, "/random/unknown/path"), Err(AndroidFsError::PermissionDenied));
@@ -891,8 +981,8 @@ mod tests {
         let app_a = AndroidCaller::new("com.victim.app", 10008, AndroidStorageCaps::isolated()).unwrap();
         let app_b = AndroidCaller::new("com.attacker.app", 10009, AndroidStorageCaps::isolated()).unwrap();
 
-        fs.provision_app_sandbox("com.victim.app");
-        fs.provision_app_sandbox("com.attacker.app");
+        fs.provision_app_sandbox("com.victim.app").unwrap();
+        fs.provision_app_sandbox("com.attacker.app").unwrap();
 
         fs.open_write_as(&app_a, "/data/data/com.victim.app/files/vault.db", b"SECRET_VAULT").unwrap();
 
@@ -926,5 +1016,80 @@ mod tests {
             AndroidCaller::new("", 10013, AndroidStorageCaps::isolated()).unwrap_err(),
             AndroidFsError::SecurityViolation
         );
+    }
+
+    #[test]
+    fn test_vfs_component_boundaries_symlink_rewalk_snapshot_and_sandbox_validation() {
+        let mut fs = AndroidSandboxFs::empty();
+        fs.populate_defaults();
+
+        // 1. provision_app_sandbox validates package_name
+        for bad_pkg in ["", "a/b", "a\\b", "a..b", "a\0b", "."] {
+            assert_eq!(fs.provision_app_sandbox(bad_pkg), Err(AndroidFsError::SecurityViolation));
+        }
+        fs.provision_app_sandbox("com.safe.app").unwrap();
+
+        // 2. Prefix checks enforce '/' component boundaries (no sibling prefix confusion)
+        let media_app = AndroidCaller::new("com.safe.app", 10014, AndroidStorageCaps::all_files_access()).unwrap();
+        assert_eq!(fs.open_read_as(&media_app, "/sdcard_evil/foo"), Err(AndroidFsError::PermissionDenied));
+        assert_eq!(fs.open_read_as(&media_app, "/system_evil/foo"), Err(AndroidFsError::PermissionDenied));
+        assert_eq!(fs.open_read_as(&media_app, "/data/app_evil/foo"), Err(AndroidFsError::PermissionDenied));
+        assert_eq!(fs.open_read_as(&media_app, "/data/system_fake/foo"), Err(AndroidFsError::PermissionDenied));
+        assert_eq!(fs.open_read_as(&media_app, "/data/system/key"), Err(AndroidFsError::SecurityViolation));
+
+        // 3. resolve_symlinks re-walks intermediate directory components of symlink targets
+        // Bypass symlink_target creation via direct inode insertion for target pointing to an intermediate symlink
+        fs.create_symlink_as(&media_app, "/data/data/com.safe.app/files/b", "/sdcard/Android/data/com.safe.app/files").unwrap();
+        fs.inodes.insert(
+            String::from("/data/data/com.safe.app/files/b"),
+            AndroidVirtualInode {
+                path: String::from("/data/data/com.safe.app/files/b"),
+                data: Vec::new(),
+                is_directory: false,
+                symlink_target: Some(String::from("/system/etc")),
+            },
+        );
+        fs.inodes.insert(
+            String::from("/data/data/com.safe.app/files/a"),
+            AndroidVirtualInode {
+                path: String::from("/data/data/com.safe.app/files/a"),
+                data: Vec::new(),
+                is_directory: false,
+                symlink_target: Some(String::from("/data/data/com.safe.app/files/b/c")),
+            },
+        );
+        assert_eq!(
+            fs.open_read_as(&media_app, "/data/data/com.safe.app/files/a/policy.json"),
+            Err(AndroidFsError::SecurityViolation)
+        );
+
+        // 4. exists / is_directory / list_directory reject protected paths, '..' and NUL, and canonicalize
+        assert!(fs.exists("/data/data/com.safe.app/files/"));
+        assert!(fs.is_directory("/data/data/./com.safe.app/files/"));
+        assert!(!fs.exists("/data/system/secret"));
+        assert!(!fs.is_directory("/system/etc/policy"));
+        assert!(!fs.exists("/data/data/../sdcard"));
+        assert!(!fs.exists("/data/data\0"));
+        assert_eq!(fs.list_directory("/system/etc"), Err(AndroidFsError::SecurityViolation));
+        assert_eq!(fs.list_directory("/data/data/../sdcard"), Err(AndroidFsError::SecurityViolation));
+        assert!(fs.list_directory("/data/data/com.safe.app/").unwrap().contains(&String::from("files")));
+
+        // 5. restore_snapshot rejects trailing bytes and invalid/protected paths
+        let mut snap = fs.export_snapshot();
+        // Append trailing bytes and recompute Adler-32 checksum
+        let payload_end = snap.len() - 4;
+        let mut bad_snap = snap[..payload_end].to_vec();
+        bad_snap.extend_from_slice(&[0xDE, 0xAD]);
+        let csum = compute_adler32(&bad_snap);
+        bad_snap.extend_from_slice(&csum.to_le_bytes());
+        let mut restored = AndroidSandboxFs::empty();
+        assert_eq!(restored.restore_snapshot(&bad_snap), Err(AndroidFsError::CorruptSnapshot));
+
+        // Craft snapshot containing a protected path inode
+        let mut evil_fs = AndroidSandboxFs::empty();
+        evil_fs.create_file("/system/etc/shadow", b"root");
+        let evil_snap = evil_fs.export_snapshot();
+        assert_eq!(restored.restore_snapshot(&evil_snap), Err(AndroidFsError::CorruptSnapshot));
+        let _ = &mut snap;
     }
 }

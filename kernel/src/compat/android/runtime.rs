@@ -418,12 +418,14 @@ impl DalvikVmState {
                         return Err(DalvikVmError::InvalidBytecode);
                     }
                     let v_dest = insns[pc + 1] as usize;
-                    let val = i16::from_le_bytes([insns[pc + 2], insns[pc + 3]]) as i32 as u32;
-                    if v_dest >= 32 {
+                    if v_dest + 1 >= 32 {
                         return Err(DalvikVmError::RegisterOutOfBounds);
                     }
-                    self.registers[v_dest] = val;
+                    let val = i16::from_le_bytes([insns[pc + 2], insns[pc + 3]]) as i64 as u64;
+                    self.registers[v_dest] = val as u32;
+                    self.registers[v_dest + 1] = (val >> 32) as u32;
                     self.string_registers[v_dest] = None;
+                    self.string_registers[v_dest + 1] = None;
                     pc += 4;
                 }
                 OP_CONST_STRING => {
@@ -1339,7 +1341,7 @@ impl DalvikVmState {
                     if v_dest >= 32 || v_src >= 32 { return Err(DalvikVmError::RegisterOutOfBounds); }
                     let val = self.registers[v_src];
                     self.registers[v_dest] = match opcode {
-                        OP_NEG_INT => (-(val as i32)) as u32,
+                        OP_NEG_INT => (val as i32).wrapping_neg() as u32,
                         OP_NOT_INT => !val,
                         OP_NEG_FLOAT => {
                             let f = f32::from_bits(val);
@@ -1851,6 +1853,29 @@ mod tests {
         assert_eq!(vm.objects.len(), 2);
         assert_eq!(vm.gc_cycles, 1);
         assert_eq!(vm.gc_reclaimed_objects, 1);
+    }
+
+    #[test]
+    fn test_dalvik_neg_int_min_and_const_wide_sign_extension() {
+        let dex_bytes = create_test_dex("Lorg/interos/Test;", "onCreate", "test");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+        let mut vm = DalvikVmState::new();
+
+        // OP_NEG_INT on i32::MIN must wrap cleanly instead of panicking
+        vm.registers[1] = i32::MIN as u32;
+        let neg_insns = [OP_NEG_INT, 0x10, OP_RETURN, 0x00];
+        assert_eq!(vm.interpret_insns(&dex, 2, &neg_insns).unwrap(), i32::MIN as u32);
+
+        // OP_CONST_WIDE (-5i16 = 0xFFFB) into v0 must sign-extend into v0 and v1
+        let wide_insns = [OP_CONST_WIDE, 0x00, 0xFB, 0xFF, OP_RETURN_WIDE, 0x00];
+        let lo = vm.interpret_insns(&dex, 2, &wide_insns).unwrap();
+        assert_eq!(lo, 0xFFFF_FFFB);
+        assert_eq!(vm.registers[1], 0xFFFF_FFFF);
+        assert_eq!(vm.last_return_wide_hi, 0xFFFF_FFFF);
+
+        // OP_CONST_WIDE into v31 must fail because v32 is out of bounds
+        let oob_wide = [OP_CONST_WIDE, 31, 0x01, 0x00, OP_RETURN_VOID, 0x00];
+        assert_eq!(vm.interpret_insns(&dex, 32, &oob_wide), Err(DalvikVmError::RegisterOutOfBounds));
     }
 }
 

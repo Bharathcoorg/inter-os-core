@@ -81,7 +81,8 @@ pub struct StringPool {
 
 impl StringPool {
     pub fn parse(data: &[u8], offset: usize) -> Result<(Self, usize), ResourceError> {
-        if offset + 28 > data.len() {
+        let header_end = offset.checked_add(28).ok_or(ResourceError::TooSmall)?;
+        if header_end > data.len() {
             return Err(ResourceError::TooSmall);
         }
 
@@ -91,7 +92,10 @@ impl StringPool {
         }
 
         let chunk_size = u32::from_le_bytes(data[offset + 4..offset + 8].try_into().unwrap()) as usize;
-        if offset + chunk_size > data.len() || chunk_size < 28 {
+        let pool_data_end = offset
+            .checked_add(chunk_size)
+            .ok_or(ResourceError::MalformedChunk)?;
+        if pool_data_end > data.len() || chunk_size < 28 {
             return Err(ResourceError::MalformedChunk);
         }
 
@@ -100,23 +104,33 @@ impl StringPool {
         let is_utf8 = (flags & (1 << 8)) != 0;
         let strings_start = u32::from_le_bytes(data[offset + 20..offset + 24].try_into().unwrap()) as usize;
 
-        if offset + strings_start > data.len() {
+        let pool_data_start = offset
+            .checked_add(strings_start)
+            .ok_or(ResourceError::MalformedStringPool)?;
+        if pool_data_start > pool_data_end {
             return Err(ResourceError::MalformedStringPool);
         }
 
-        let offsets_start = offset + 28;
-        if offsets_start + string_count * 4 > offset + strings_start {
+        let offsets_start = header_end;
+        let offsets_bytes = string_count
+            .checked_mul(4)
+            .ok_or(ResourceError::MalformedStringPool)?;
+        let offsets_end = offsets_start
+            .checked_add(offsets_bytes)
+            .ok_or(ResourceError::MalformedStringPool)?;
+        if offsets_end > pool_data_start {
             return Err(ResourceError::MalformedStringPool);
         }
 
-        let pool_data_start = offset + strings_start;
-        let pool_data_end = offset + chunk_size;
         let mut strings = Vec::with_capacity(string_count);
 
         for i in 0..string_count {
             let off_pos = offsets_start + i * 4;
             let str_rel_off = u32::from_le_bytes(data[off_pos..off_pos + 4].try_into().unwrap()) as usize;
-            let abs_str_off = pool_data_start + str_rel_off;
+            let Some(abs_str_off) = pool_data_start.checked_add(str_rel_off) else {
+                strings.push(String::new());
+                continue;
+            };
 
             if abs_str_off >= pool_data_end {
                 strings.push(String::new());
@@ -128,12 +142,23 @@ impl StringPool {
                 let mut cur = abs_str_off;
                 // Skip character length (1 or 2 bytes)
                 if cur < pool_data_end && (data[cur] & 0x80) != 0 {
+                    if cur + 2 > pool_data_end {
+                        strings.push(String::new());
+                        continue;
+                    }
                     cur += 2;
-                } else {
+                } else if cur < pool_data_end {
                     cur += 1;
+                } else {
+                    strings.push(String::new());
+                    continue;
                 }
                 // Byte length (1 or 2 bytes)
                 let byte_len = if cur < pool_data_end && (data[cur] & 0x80) != 0 {
+                    if cur + 2 > pool_data_end {
+                        strings.push(String::new());
+                        continue;
+                    }
                     let len = (((data[cur] & 0x7F) as usize) << 8) | (data[cur + 1] as usize);
                     cur += 2;
                     len
@@ -145,8 +170,7 @@ impl StringPool {
                     0
                 };
 
-                let end = cur + byte_len;
-                if end <= pool_data_end {
+                if let Some(end) = cur.checked_add(byte_len).filter(|&e| e <= pool_data_end) {
                     let s = core::str::from_utf8(&data[cur..end]).unwrap_or("");
                     strings.push(String::from(s));
                 } else {
@@ -158,7 +182,11 @@ impl StringPool {
                 if cur + 2 <= pool_data_end {
                     let len_code = u16::from_le_bytes([data[cur], data[cur + 1]]) as usize;
                     cur += 2;
-                    let u16_len = if (len_code & 0x8000) != 0 && cur + 2 <= pool_data_end {
+                    let u16_len = if (len_code & 0x8000) != 0 {
+                        if cur + 2 > pool_data_end {
+                            strings.push(String::new());
+                            continue;
+                        }
                         let high = (len_code & 0x7FFF) << 16;
                         let low = u16::from_le_bytes([data[cur], data[cur + 1]]) as usize;
                         cur += 2;
@@ -167,14 +195,18 @@ impl StringPool {
                         len_code
                     };
 
-                    let byte_len = u16_len * 2;
-                    if cur + byte_len <= pool_data_end {
+                    if let Some(end) = u16_len
+                        .checked_mul(2)
+                        .and_then(|byte_len| cur.checked_add(byte_len))
+                        .filter(|&e| e <= pool_data_end)
+                    {
                         let mut u16_chars = Vec::with_capacity(u16_len);
                         for c_idx in 0..u16_len {
                             let ch = u16::from_le_bytes([data[cur + c_idx * 2], data[cur + c_idx * 2 + 1]]);
                             u16_chars.push(ch);
                         }
                         let s = String::from_utf16_lossy(&u16_chars);
+                        let _ = end;
                         strings.push(s);
                     } else {
                         strings.push(String::new());
@@ -185,7 +217,7 @@ impl StringPool {
             }
         }
 
-        Ok((Self { strings }, offset + chunk_size))
+        Ok((Self { strings }, pool_data_end))
     }
 
     pub fn get(&self, idx: usize) -> Option<&str> {
@@ -259,13 +291,16 @@ impl ResourceTable {
         let mut packages = BTreeMap::new();
 
         while cursor < chunk_size {
-            if cursor + 8 > chunk_size {
+            if cursor.checked_add(8).map_or(true, |e| e > chunk_size) {
                 break;
             }
             let sub_type = u16::from_le_bytes(data[cursor..cursor + 2].try_into().unwrap());
             let sub_size = u32::from_le_bytes(data[cursor + 4..cursor + 8].try_into().unwrap()) as usize;
 
-            if sub_size == 0 || cursor + sub_size > chunk_size {
+            let next_cursor = cursor
+                .checked_add(sub_size)
+                .ok_or(ResourceError::MalformedChunk)?;
+            if sub_size == 0 || next_cursor > chunk_size {
                 return Err(ResourceError::MalformedChunk);
             }
 
@@ -274,7 +309,7 @@ impl ResourceTable {
                 packages.insert(pkg.id, pkg);
             }
 
-            cursor += sub_size;
+            cursor = next_cursor;
         }
 
         Ok(Self {
@@ -365,30 +400,45 @@ fn parse_package_chunk(
 
     let mut pkg = ResourcePackage::new(pkg_id, pkg_name);
 
+    let end = offset
+        .checked_add(chunk_size)
+        .ok_or(ResourceError::MalformedChunk)?;
+    if end > data.len() {
+        return Err(ResourceError::MalformedChunk);
+    }
+
     // Type strings pool
-    if type_strings_off > 0 && offset + type_strings_off < offset + chunk_size {
-        let (pool, _) = StringPool::parse(data, offset + type_strings_off)?;
-        pkg.type_strings = pool.strings;
+    if type_strings_off > 0 {
+        if let Some(ts_off) = offset.checked_add(type_strings_off).filter(|&p| p < end) {
+            let (pool, _) = StringPool::parse(data, ts_off)?;
+            pkg.type_strings = pool.strings;
+        }
     }
 
     // Key strings pool
-    if key_strings_off > 0 && offset + key_strings_off < offset + chunk_size {
-        let (pool, _) = StringPool::parse(data, offset + key_strings_off)?;
-        pkg.key_strings = pool.strings;
+    if key_strings_off > 0 {
+        if let Some(ks_off) = offset.checked_add(key_strings_off).filter(|&p| p < end) {
+            let (pool, _) = StringPool::parse(data, ks_off)?;
+            pkg.key_strings = pool.strings;
+        }
     }
 
     // Parse TYPE and TYPE_SPEC chunks
-    let mut cur = offset + 288;
-    let end = offset + chunk_size;
+    let mut cur = offset
+        .checked_add(288)
+        .ok_or(ResourceError::MalformedChunk)?;
 
     while cur < end {
-        if cur + 8 > end {
+        if cur.checked_add(8).map_or(true, |e| e > end) {
             break;
         }
         let sub_type = u16::from_le_bytes(data[cur..cur + 2].try_into().unwrap());
         let sub_size = u32::from_le_bytes(data[cur + 4..cur + 8].try_into().unwrap()) as usize;
 
-        if sub_size == 0 || cur + sub_size > end {
+        let Some(next_cur) = cur.checked_add(sub_size) else {
+            break;
+        };
+        if sub_size == 0 || next_cur > end {
             break;
         }
 
@@ -396,7 +446,7 @@ fn parse_package_chunk(
             parse_type_chunk(data, cur, sub_size, &mut pkg, global_strings)?;
         }
 
-        cur += sub_size;
+        cur = next_cur;
     }
 
     Ok(pkg)
@@ -418,13 +468,22 @@ fn parse_type_chunk(
     let entries_start = u32::from_le_bytes(data[offset + 16..offset + 20].try_into().unwrap()) as usize;
     let header_size = u16::from_le_bytes(data[offset + 2..offset + 4].try_into().unwrap()) as usize;
 
-    let offsets_start = offset + header_size;
-    if offsets_start + entry_count * 4 > offset + entries_start || offset + entries_start > offset + chunk_size {
+    let offsets_start = offset
+        .checked_add(header_size)
+        .ok_or(ResourceError::MalformedChunk)?;
+    let data_base = offset
+        .checked_add(entries_start)
+        .ok_or(ResourceError::MalformedChunk)?;
+    let chunk_end = offset
+        .checked_add(chunk_size)
+        .ok_or(ResourceError::MalformedChunk)?;
+    let offsets_end = entry_count
+        .checked_mul(4)
+        .and_then(|bytes| offsets_start.checked_add(bytes))
+        .ok_or(ResourceError::MalformedChunk)?;
+    if offsets_end > data_base || data_base > chunk_end || chunk_end > data.len() {
         return Err(ResourceError::MalformedChunk);
     }
-
-    let data_base = offset + entries_start;
-    let chunk_end = offset + chunk_size;
 
     for entry_idx in 0..entry_count {
         let off_pos = offsets_start + entry_idx * 4;
@@ -433,8 +492,10 @@ fn parse_type_chunk(
             continue;
         }
 
-        let abs_entry = data_base + (entry_off as usize);
-        if abs_entry + 8 > chunk_end {
+        let Some(abs_entry) = data_base.checked_add(entry_off as usize) else {
+            continue;
+        };
+        if abs_entry.checked_add(8).map_or(true, |e| e > chunk_end) {
             continue;
         }
 
@@ -450,8 +511,10 @@ fn parse_type_chunk(
 
         let is_complex = (flags & 0x0001) != 0;
         if !is_complex {
-            let val_pos = abs_entry + entry_size;
-            if val_pos + 8 <= chunk_end {
+            let Some(val_pos) = abs_entry.checked_add(entry_size) else {
+                continue;
+            };
+            if val_pos.checked_add(8).map_or(false, |e| e <= chunk_end) {
                 let data_type = data[val_pos + 3];
                 let raw_data = u32::from_le_bytes(data[val_pos + 4..val_pos + 8].try_into().unwrap());
 
@@ -760,6 +823,29 @@ mod tests {
         assert_eq!(ResourceTable::parse(&[]).unwrap_err(), ResourceError::TooSmall);
         assert_eq!(ResourceTable::parse(&[0u8; 10]).unwrap_err(), ResourceError::TooSmall);
         assert_eq!(ResourceTable::parse(&[0x05, 0x00, 0x08, 0x00, 0x10, 0x00, 0x00, 0x00, 0, 0, 0, 0]).unwrap_err(), ResourceError::InvalidHeader);
+    }
+
+    #[test]
+    fn test_string_pool_utf8_truncated_two_byte_length_does_not_panic() {
+        // Construct a UTF-8 StringPool with 1 string whose byte_len has high bit 0x80 at the very last byte
+        let mut pool = Vec::new();
+        pool.extend_from_slice(&RES_STRING_POOL_TYPE.to_le_bytes());
+        pool.extend_from_slice(&28u16.to_le_bytes());
+        pool.extend_from_slice(&36u32.to_le_bytes()); // chunk_size = 28 + 4 + 4 = 36
+        pool.extend_from_slice(&1u32.to_le_bytes());  // string_count = 1
+        pool.extend_from_slice(&0u32.to_le_bytes());  // style_count = 0
+        pool.extend_from_slice(&(1u32 << 8).to_le_bytes()); // UTF-8
+        pool.extend_from_slice(&32u32.to_le_bytes()); // strings_start = 32
+        pool.extend_from_slice(&0u32.to_le_bytes());  // styles_start = 0
+        pool.extend_from_slice(&0u32.to_le_bytes());  // offset[0] = 0
+        // String data (4 bytes): char_len=1 (0x01), byte_len high-bit set at last byte? Put 0x01, 0x81 at pool_data_end-1:
+        pool.extend_from_slice(&[0x01, 0x01, 0x01, 0x81]);
+        // Set offset[0] = 2 so cur lands on 0x01 (char_len), then cur+1 is 0x81 at pool_data_end-1!
+        pool[28..32].copy_from_slice(&2u32.to_le_bytes());
+
+        let (parsed, next) = StringPool::parse(&pool, 0).expect("truncated utf8 length must not panic");
+        assert_eq!(next, 36);
+        assert_eq!(parsed.get(0), Some(""));
     }
 }
 

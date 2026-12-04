@@ -193,6 +193,10 @@ fn push_bounded_log(logs: &mut Vec<String>, msg: &str) {
     logs.push(line);
 }
 
+/// Dispatches an Android framework call without a caller capability table.
+///
+/// Internal/contract entry point preserved for existing runtime and contract tests;
+/// capability-enforced callers must use [`dispatch_with_caps`].
 pub fn dispatch(
     class_name: &str,
     method_name: &str,
@@ -380,11 +384,14 @@ pub fn dispatch(
                 _ => Err(AndroidFrameworkError::UnsupportedApi),
             }
         }
-        // Service calls: LocationManager (Sovereign microG Location Provider)
+        // Service calls: LocationManager
+        //
+        // Platform Truth: no location provider or satellite fix is present in this
+        // kernel surface, so providers report disabled (0) and last-known location is null (0).
         "android/location/LocationManager" => {
             match method_name {
-                "isProviderEnabled" => Ok(AndroidFrameworkResult::Return(1)),
-                "getLastKnownLocation" => Ok(AndroidFrameworkResult::Return(1)),
+                "isProviderEnabled" => Ok(AndroidFrameworkResult::Return(0)),
+                "getLastKnownLocation" => Ok(AndroidFrameworkResult::Return(0)),
                 _ => Err(AndroidFrameworkError::UnsupportedApi),
             }
         }
@@ -421,6 +428,77 @@ pub fn dispatch(
         | "android/os/Handler" => Err(AndroidFrameworkError::UnsupportedApi),
         _ => Err(AndroidFrameworkError::UnsupportedApi),
     }
+}
+
+/// Capability-gated Android framework dispatch.
+///
+/// Enforces explicit `CapabilityType` / `SystemControl` authorization on privileged
+/// framework services (`NotificationManager`, `AudioManager`, `TelephonyManager`,
+/// `ConnectivityManager`) before delegating to [`dispatch`].
+pub fn dispatch_with_caps(
+    class_name: &str,
+    method_name: &str,
+    string_args: &[Option<&str>],
+    logs: &mut Vec<String>,
+    caps: &crate::capability::CapabilityTable,
+) -> Result<AndroidFrameworkResult, AndroidFrameworkError> {
+    use crate::capability::{CapabilityType, Rights};
+
+    let class = class_name
+        .strip_prefix('L')
+        .and_then(|s| s.strip_suffix(';'))
+        .unwrap_or(class_name);
+
+    match class {
+        "android/app/NotificationManager" => {
+            let authorized = caps.authorize_capability(CapabilityType::SystemControl, Rights::WRITE)
+                || caps.authorize_capability(CapabilityType::SystemControl, Rights::INVOKE);
+            if !authorized {
+                return Err(AndroidFrameworkError::PermissionDenied);
+            }
+        }
+        "android/media/AudioManager" => {
+            let authorized = match method_name {
+                "getStreamVolume" => {
+                    caps.authorize_capability(CapabilityType::AudioStream, Rights::READ)
+                        || caps.authorize_capability(CapabilityType::SystemControl, Rights::READ)
+                        || caps.authorize_capability(CapabilityType::SystemControl, Rights::INVOKE)
+                }
+                "setStreamVolume" => {
+                    caps.authorize_capability(CapabilityType::AudioStream, Rights::WRITE)
+                        || caps.authorize_capability(CapabilityType::SystemControl, Rights::WRITE)
+                        || caps.authorize_capability(CapabilityType::SystemControl, Rights::INVOKE)
+                }
+                _ => return Err(AndroidFrameworkError::UnsupportedApi),
+            };
+            if !authorized {
+                return Err(AndroidFrameworkError::PermissionDenied);
+            }
+        }
+        "android/telephony/TelephonyManager" => {
+            if matches!(method_name, "getDeviceId" | "getImei" | "getLine1Number") {
+                return Err(AndroidFrameworkError::PermissionDenied);
+            }
+            let authorized = caps.authorize_capability(CapabilityType::SystemControl, Rights::READ)
+                || caps.authorize_capability(CapabilityType::SystemControl, Rights::INVOKE);
+            if !authorized {
+                return Err(AndroidFrameworkError::PermissionDenied);
+            }
+        }
+        "android/net/ConnectivityManager" => {
+            let authorized = caps.authorize_capability(CapabilityType::NetworkSocket, Rights::READ)
+                || caps.authorize_capability(CapabilityType::NetworkSend, Rights::READ)
+                || caps.authorize_capability(CapabilityType::NetworkReceive, Rights::READ)
+                || caps.authorize_capability(CapabilityType::SystemControl, Rights::READ)
+                || caps.authorize_capability(CapabilityType::SystemControl, Rights::INVOKE);
+            if !authorized {
+                return Err(AndroidFrameworkError::PermissionDenied);
+            }
+        }
+        _ => {}
+    }
+
+    dispatch(class_name, method_name, string_args, logs)
 }
 
 #[cfg(test)]
@@ -690,6 +768,96 @@ mod tests {
         assert_eq!(
             dispatch("Lcom/google/android/gms/auth/api/signin/GoogleSignIn;", "getClient", &[], &mut logs),
             Err(AndroidFrameworkError::UnsupportedApi)
+        );
+    }
+
+    #[test]
+    fn location_manager_platform_truth_and_dispatch_with_caps_enforcement() {
+        use crate::capability::{Capability, CapabilityId, CapabilityTable, CapabilityType, Rights};
+
+        let mut logs = Vec::new();
+        assert_eq!(
+            dispatch("Landroid/location/LocationManager;", "isProviderEnabled", &[Some("gps")], &mut logs),
+            Ok(AndroidFrameworkResult::Return(0))
+        );
+        assert_eq!(
+            dispatch("Landroid/location/LocationManager;", "getLastKnownLocation", &[Some("gps")], &mut logs),
+            Ok(AndroidFrameworkResult::Return(0))
+        );
+
+        let empty_caps = CapabilityTable::new(4);
+        for (class, method) in [
+            ("Landroid/app/NotificationManager;", "notify"),
+            ("Landroid/media/AudioManager;", "getStreamVolume"),
+            ("Landroid/media/AudioManager;", "setStreamVolume"),
+            ("Landroid/telephony/TelephonyManager;", "getSimState"),
+            ("Landroid/net/ConnectivityManager;", "getActiveNetwork"),
+        ] {
+            assert_eq!(
+                dispatch_with_caps(class, method, &[], &mut logs, &empty_caps),
+                Err(AndroidFrameworkError::PermissionDenied),
+                "{class}->{method} must deny without capabilities"
+            );
+        }
+
+        let mut audio_caps = CapabilityTable::new(4);
+        audio_caps
+            .insert(Capability {
+                id: CapabilityId(1),
+                cap_type: CapabilityType::AudioStream,
+                rights: Rights::READ | Rights::WRITE,
+                object_id: 0,
+            })
+            .unwrap();
+        assert_eq!(
+            dispatch_with_caps("Landroid/media/AudioManager;", "setStreamVolume", &[Some("55")], &mut logs, &audio_caps),
+            Ok(AndroidFrameworkResult::Return(55))
+        );
+        assert_eq!(
+            dispatch_with_caps("Landroid/media/AudioManager;", "getStreamVolume", &[], &mut logs, &audio_caps),
+            Ok(AndroidFrameworkResult::Return(55))
+        );
+        // Still denied for NotificationManager / TelephonyManager / ConnectivityManager
+        assert_eq!(
+            dispatch_with_caps("Landroid/app/NotificationManager;", "notify", &[], &mut logs, &audio_caps),
+            Err(AndroidFrameworkError::PermissionDenied)
+        );
+
+        let mut net_caps = CapabilityTable::new(4);
+        net_caps
+            .insert(Capability {
+                id: CapabilityId(2),
+                cap_type: CapabilityType::NetworkSocket,
+                rights: Rights::READ,
+                object_id: 0,
+            })
+            .unwrap();
+        assert!(matches!(
+            dispatch_with_caps("Landroid/net/ConnectivityManager;", "getActiveNetwork", &[], &mut logs, &net_caps),
+            Ok(AndroidFrameworkResult::Return(0 | 1))
+        ));
+
+        let mut sys_caps = CapabilityTable::new(4);
+        sys_caps
+            .insert(Capability {
+                id: CapabilityId(3),
+                cap_type: CapabilityType::SystemControl,
+                rights: Rights::READ | Rights::WRITE | Rights::INVOKE,
+                object_id: 0,
+            })
+            .unwrap();
+        assert_eq!(
+            dispatch_with_caps("Landroid/app/NotificationManager;", "notify", &[Some("tag"), Some("msg")], &mut logs, &sys_caps),
+            Ok(AndroidFrameworkResult::Return(0))
+        );
+        assert!(matches!(
+            dispatch_with_caps("Landroid/telephony/TelephonyManager;", "getSimState", &[], &mut logs, &sys_caps),
+            Ok(AndroidFrameworkResult::Return(_))
+        ));
+        // Hardware identifiers stay denied even with SystemControl
+        assert_eq!(
+            dispatch_with_caps("Landroid/telephony/TelephonyManager;", "getImei", &[], &mut logs, &sys_caps),
+            Err(AndroidFrameworkError::PermissionDenied)
         );
     }
 }

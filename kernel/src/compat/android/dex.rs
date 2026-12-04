@@ -57,6 +57,7 @@ pub const OP_CONST_CLASS: u8 = 0x1C;
 pub const OP_NEW_INSTANCE: u8 = 0x22;
 pub const OP_GOTO: u8 = 0x28;
 pub const OP_GOTO_16: u8 = 0x29;
+pub const OP_GOTO_32: u8 = 0x2A;
 pub const OP_IF_EQ: u8 = 0x32;
 pub const OP_IF_NE: u8 = 0x33;
 pub const OP_IF_EQZ: u8 = 0x38;
@@ -716,19 +717,63 @@ impl<'a> DexPackage<'a> {
                             if pc + 2 > insns.len() {
                                 return Err(DexError::BranchOutOfBounds);
                             }
-                            let offset = insns[pc + 1] as i8 as isize * 2;
-                            let target = pc as isize + offset;
+                            let offset = (insns[pc + 1] as i8 as isize)
+                                .checked_mul(2)
+                                .ok_or(DexError::BranchOutOfBounds)?;
+                            let target = (pc as isize)
+                                .checked_add(offset)
+                                .ok_or(DexError::BranchOutOfBounds)?;
                             if target < 0 || target >= insns.len() as isize {
                                 return Err(DexError::BranchOutOfBounds);
                             }
                             pc += 2;
                         }
-                        0x29 => { // OP_GOTO_16
+                        OP_GOTO_16 => {
                             if pc + 4 > insns.len() {
                                 return Err(DexError::BranchOutOfBounds);
                             }
-                            let offset = i16::from_le_bytes([insns[pc + 2], insns[pc + 3]]) as isize * 2;
-                            let target = pc as isize + offset;
+                            let offset = (i16::from_le_bytes([insns[pc + 2], insns[pc + 3]]) as isize)
+                                .checked_mul(2)
+                                .ok_or(DexError::BranchOutOfBounds)?;
+                            let target = (pc as isize)
+                                .checked_add(offset)
+                                .ok_or(DexError::BranchOutOfBounds)?;
+                            if target < 0 || target >= insns.len() as isize {
+                                return Err(DexError::BranchOutOfBounds);
+                            }
+                            pc += 4;
+                        }
+                        OP_GOTO_32 => {
+                            if pc + 6 > insns.len() {
+                                return Err(DexError::BranchOutOfBounds);
+                            }
+                            let offset = (i32::from_le_bytes([
+                                insns[pc + 2],
+                                insns[pc + 3],
+                                insns[pc + 4],
+                                insns[pc + 5],
+                            ]) as isize)
+                                .checked_mul(2)
+                                .ok_or(DexError::BranchOutOfBounds)?;
+                            let target = (pc as isize)
+                                .checked_add(offset)
+                                .ok_or(DexError::BranchOutOfBounds)?;
+                            if target < 0 || target >= insns.len() as isize {
+                                return Err(DexError::BranchOutOfBounds);
+                            }
+                            pc += 6;
+                        }
+                        0x32..=0x3D => {
+                            // format 22t/21t conditional branches (4 bytes)
+                            if pc + 4 > insns.len() {
+                                return Err(DexError::BranchOutOfBounds);
+                            }
+                            let offset = (i16::from_le_bytes([insns[pc + 2], insns[pc + 3]]) as isize)
+                                .checked_mul(2)
+                                .ok_or(DexError::BranchOutOfBounds)?;
+                            let target = (pc as isize)
+                                .checked_add(offset)
+                                .ok_or(DexError::BranchOutOfBounds)?;
                             if target < 0 || target >= insns.len() as isize {
                                 return Err(DexError::BranchOutOfBounds);
                             }
@@ -744,13 +789,16 @@ impl<'a> DexPackage<'a> {
                             }
                             pc += 6;
                         }
-                        OP_INVOKE_VIRTUAL | OP_INVOKE_DIRECT | OP_INVOKE_STATIC => {
+                        OP_INVOKE_VIRTUAL | OP_INVOKE_SUPER | OP_INVOKE_DIRECT
+                        | OP_INVOKE_STATIC | OP_INVOKE_INTERFACE
+                        | OP_INVOKE_VIRTUAL_RANGE | OP_INVOKE_SUPER_RANGE
+                        | OP_INVOKE_DIRECT_RANGE | OP_INVOKE_STATIC_RANGE
+                        | OP_INVOKE_INTERFACE_RANGE => {
                             if pc + 6 > insns.len() {
                                 return Err(DexError::UnexpectedEof);
                             }
                             let method_ref = u16::from_le_bytes([insns[pc + 2], insns[pc + 3]]) as usize;
-                            if method_ref < self.methods.len() {
-                                let target_method = &self.methods[method_ref];
+                            if let Some(target_method) = self.methods.iter().find(|m| m.method_index == method_ref) {
                                 if target_method.class_name.contains("ProcessBuilder")
                                     || target_method.class_name.contains("Runtime")
                                     || target_method.class_name.contains("ExecutableCreator")
@@ -760,8 +808,38 @@ impl<'a> DexPackage<'a> {
                             }
                             pc += 6;
                         }
-                        _ => {
+                        0x2B | 0x2C | 0x26 | 0x03 | 0x06 | 0x09 | 0x14 | 0x17 | 0x1B => {
+                            // format 31t/32x/31i/31c (6 bytes)
+                            if pc + 6 > insns.len() {
+                                return Err(DexError::UnexpectedEof);
+                            }
+                            pc += 6;
+                        }
+                        OP_CONST_WIDE_FULL => {
+                            // format 51l (10 bytes)
+                            if pc + 10 > insns.len() {
+                                return Err(DexError::UnexpectedEof);
+                            }
+                            pc += 10;
+                        }
+                        0x02 | 0x05 | 0x08 | 0x13 | 0x15 | 0x16 | 0x19 | 0x1A | 0x1C | 0x1F | 0x20
+                        | 0x22 | 0x23 | 0x2D..=0x31 | 0x44..=0x6D | 0x90..=0xAF | 0xD0..=0xE2 => {
+                            // format 21s/21h/21c/22x/22c/22s/22b/23x (4 bytes)
+                            if pc + 4 > insns.len() {
+                                return Err(DexError::UnexpectedEof);
+                            }
+                            pc += 4;
+                        }
+                        0x00 | 0x01 | 0x04 | 0x07 | 0x0A..=0x12 | 0x1D | 0x1E | 0x21 | 0x27
+                        | 0x7B..=0x8F | 0xB0..=0xCF => {
+                            // format 10x/12x/11n/11x (2 bytes)
+                            if pc + 2 > insns.len() {
+                                return Err(DexError::UnexpectedEof);
+                            }
                             pc += 2;
+                        }
+                        _ => {
+                            return Err(DexError::IllegalBytecodeInstruction(opcode));
                         }
                     }
                 }
@@ -1274,6 +1352,123 @@ mod tests {
             });
         }
         assert_eq!(forged.audit_bytecode(), Err(DexError::InstructionCountOverflow));
+    }
+
+    fn build_dex_with_insns(insns: &[u8], method_index: usize, method_class: &str) -> Vec<u8> {
+        let mut raw = create_test_dex("Lorg/interos/Safe;", "run", "ok");
+        // Locate code_item in create_test_dex: it precedes class_data, easiest is to append a new code_item
+        // or patch an existing DexPackage directly in tests that inspect insns via code_offset.
+        let code_off = raw.len();
+        let insns_words = (insns.len() / 2) as u32;
+        raw.extend_from_slice(&2u16.to_le_bytes()); // registers_size
+        raw.extend_from_slice(&0u16.to_le_bytes()); // ins_size
+        raw.extend_from_slice(&0u16.to_le_bytes()); // outs_size
+        raw.extend_from_slice(&0u16.to_le_bytes()); // tries_size
+        raw.extend_from_slice(&0u32.to_le_bytes()); // debug_info_off
+        raw.extend_from_slice(&insns_words.to_le_bytes());
+        raw.extend_from_slice(insns);
+        // Recompute checksum & file_size
+        let file_size = raw.len() as u32;
+        raw[32..36].copy_from_slice(&file_size.to_le_bytes());
+        let checksum = compute_adler32(&raw[12..]);
+        raw[8..12].copy_from_slice(&checksum.to_le_bytes());
+        let _ = (code_off, method_index, method_class);
+        raw
+    }
+
+    fn make_pkg_with_insns<'a>(
+        raw: &'a [u8],
+        base: &DexPackage<'a>,
+        code_offset: usize,
+        insns_len: usize,
+        extra_methods: Vec<DexMethod>,
+    ) -> DexPackage<'a> {
+        let mut methods = alloc::vec![DexMethod {
+            method_index: 0,
+            class_name: String::from("Lorg/interos/Safe;"),
+            method_name: String::from("run"),
+            proto_shorty: String::from("V"),
+            is_direct: true,
+            registers_size: 2,
+            ins_size: 0,
+            outs_size: 0,
+            instruction_count: insns_len / 2,
+            code_offset,
+        }];
+        methods.extend(extra_methods);
+        DexPackage {
+            raw,
+            header: base.header,
+            strings: Vec::new(),
+            types: Vec::new(),
+            methods,
+        }
+    }
+
+    #[test]
+    fn test_audit_bytecode_multiword_widths_and_illegal_opcodes() {
+        // Multi-word instructions whose operand bytes contain 0xFF (illegal opcode if desynced):
+        // 0x22 (new-instance, 4B), 0x18 (const-wide, 10B), 0x90 (add-int, 4B), 0x0E (return-void, 2B)
+        let insns: [u8; 20] = [
+            OP_NEW_INSTANCE, 0x00, 0xFF, 0x00,
+            OP_CONST_WIDE_FULL, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F,
+            OP_ADD_INT, 0x00, 0xFF, 0xFF,
+            OP_RETURN_VOID, 0x00,
+        ];
+        let base_len = create_test_dex("Lorg/interos/Safe;", "run", "ok").len();
+        let raw = build_dex_with_insns(&insns, 0, "Lorg/interos/Safe;");
+        let parsed = DexPackage::parse(&raw).unwrap();
+        let pkg = make_pkg_with_insns(&raw, &parsed, base_len, insns.len(), Vec::new());
+        assert_eq!(pkg.audit_bytecode(), Ok(10));
+
+        // Illegal opcode 0xFF at instruction boundary must be rejected
+        let bad_insns: [u8; 4] = [0xFF, 0x00, OP_RETURN_VOID, 0x00];
+        let base_len2 = create_test_dex("Lorg/interos/Safe;", "run", "ok").len();
+        let raw2 = build_dex_with_insns(&bad_insns, 0, "Lorg/interos/Safe;");
+        let parsed2 = DexPackage::parse(&raw2).unwrap();
+        let pkg2 = make_pkg_with_insns(&raw2, &parsed2, base_len2, bad_insns.len(), Vec::new());
+        assert_eq!(pkg2.audit_bytecode(), Err(DexError::IllegalBytecodeInstruction(0xFF)));
+    }
+
+    #[test]
+    fn test_audit_bytecode_checks_all_invoke_variants_by_method_index_and_branches() {
+        // Method index 7 is NOT index 1 in self.methods (tests find by method_index)
+        let forbidden_target = DexMethod {
+            method_index: 7,
+            class_name: String::from("Lcom/evil/CustomRuntime;"),
+            method_name: String::from("exec"),
+            proto_shorty: String::from("V"),
+            is_direct: false,
+            registers_size: 1,
+            ins_size: 0,
+            outs_size: 0,
+            instruction_count: 0,
+            code_offset: 0,
+        };
+        for invoke_op in [OP_INVOKE_SUPER, OP_INVOKE_INTERFACE, OP_INVOKE_STATIC_RANGE] {
+            let insns: [u8; 8] = [invoke_op, 0x00, 0x07, 0x00, 0x00, 0x00, OP_RETURN_VOID, 0x00];
+            let base_len = create_test_dex("Lorg/interos/Safe;", "run", "ok").len();
+            let raw = build_dex_with_insns(&insns, 0, "Lorg/interos/Safe;");
+            let parsed = DexPackage::parse(&raw).unwrap();
+            let pkg = make_pkg_with_insns(&raw, &parsed, base_len, insns.len(), alloc::vec![forbidden_target.clone()]);
+            assert_eq!(pkg.audit_bytecode(), Err(DexError::SecurityViolationForbiddenApi));
+        }
+
+        // Conditional branch out of bounds
+        let bad_if: [u8; 4] = [OP_IF_EQ, 0x00, 0x20, 0x00];
+        let base_len3 = create_test_dex("Lorg/interos/Safe;", "run", "ok").len();
+        let raw3 = build_dex_with_insns(&bad_if, 0, "Lorg/interos/Safe;");
+        let parsed3 = DexPackage::parse(&raw3).unwrap();
+        let pkg3 = make_pkg_with_insns(&raw3, &parsed3, base_len3, bad_if.len(), Vec::new());
+        assert_eq!(pkg3.audit_bytecode(), Err(DexError::BranchOutOfBounds));
+
+        // OP_GOTO_32 out of bounds
+        let bad_goto32: [u8; 6] = [OP_GOTO_32, 0x00, 0x10, 0x00, 0x00, 0x00];
+        let base_len4 = create_test_dex("Lorg/interos/Safe;", "run", "ok").len();
+        let raw4 = build_dex_with_insns(&bad_goto32, 0, "Lorg/interos/Safe;");
+        let parsed4 = DexPackage::parse(&raw4).unwrap();
+        let pkg4 = make_pkg_with_insns(&raw4, &parsed4, base_len4, bad_goto32.len(), Vec::new());
+        assert_eq!(pkg4.audit_bytecode(), Err(DexError::BranchOutOfBounds));
     }
 }
 
