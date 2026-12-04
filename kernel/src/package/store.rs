@@ -13,6 +13,9 @@ pub const MAX_RUNTIME_ARTIFACT_SIZE:usize = 16 * 1024 * 1024;
 /// Bounded total byte quota across all entries in `PackageBlobStore` (leaves safe
 /// headroom inside the 64 MiB kernel heap against cumulative allocation DoS).
 pub const MAX_TOTAL_STORE_BYTES:usize = 32 * 1024 * 1024;
+/// Bounded total byte quota across all staged/allocated sessions in `CandidateArtifactStore`
+/// so concurrent staging sessions cannot exhaust the 64 MiB kernel heap.
+pub const MAX_TOTAL_CANDIDATE_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct PackageBlob { pub package_id:String, pub version:(u16,u16,u16), pub code_digest:[u8; 32], pub bytes:Vec<u8> }
@@ -245,9 +248,31 @@ impl CandidateArtifactStore {
         Err(CandidateError::Refused)
     }
 
+    fn accounted_bytes(candidate: &CandidateArtifact) -> usize {
+        candidate.bytes.len().max(candidate.expected_len)
+    }
+
+    fn total_candidate_bytes(&self) -> usize {
+        self.candidates
+            .iter()
+            .fold(0usize, |acc, c| acc.saturating_add(Self::accounted_bytes(c)))
+    }
+
+    fn total_candidate_bytes_excluding(&self, exclude_pos: usize) -> usize {
+        self.candidates
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != exclude_pos)
+            .fold(0usize, |acc, (_, c)| acc.saturating_add(Self::accounted_bytes(c)))
+    }
+
     /// Allocates an out-of-band candidate staging session.
     pub fn allocate_session(&mut self, package_name: &str, expected_len: usize) -> Result<u32, ()> {
         if self.candidates.len() >= 8 || expected_len == 0 || expected_len > MAX_RUNTIME_ARTIFACT_SIZE {
+            return Err(());
+        }
+        let new_total = self.total_candidate_bytes().checked_add(expected_len).ok_or(())?;
+        if new_total > MAX_TOTAL_CANDIDATE_BYTES {
             return Err(());
         }
         let h = self.alloc_handle().map_err(|_| ())?;
@@ -263,11 +288,20 @@ impl CandidateArtifactStore {
 
     /// Appends a raw chunk to an existing candidate staging session.
     pub fn append_chunk(&mut self, handle: u32, chunk: &[u8]) -> Result<(), ()> {
-        let candidate = self.candidates.iter_mut().find(|c| c.handle == handle).ok_or(())?;
-        if candidate.bytes.len().saturating_add(chunk.len()) > MAX_RUNTIME_ARTIFACT_SIZE {
+        let pos = self.candidates.iter().position(|c| c.handle == handle).ok_or(())?;
+        let new_len = self.candidates[pos].bytes.len().checked_add(chunk.len()).ok_or(())?;
+        if new_len > MAX_RUNTIME_ARTIFACT_SIZE {
             return Err(());
         }
-        candidate.bytes.extend_from_slice(chunk);
+        let new_accounted = new_len.max(self.candidates[pos].expected_len);
+        let new_total = self
+            .total_candidate_bytes_excluding(pos)
+            .checked_add(new_accounted)
+            .ok_or(())?;
+        if new_total > MAX_TOTAL_CANDIDATE_BYTES {
+            return Err(());
+        }
+        self.candidates[pos].bytes.extend_from_slice(chunk);
         Ok(())
     }
 
@@ -308,10 +342,20 @@ impl CandidateArtifactStore {
             return Err(CandidateError::Refused);
         }
         if handle == 0 {
+            if caller_task_id == 0 {
+                return Err(CandidateError::NotOwner);
+            }
             if self.candidates.len() >= 8 {
                 return Err(CandidateError::Refused);
             }
             if chunk.len() > MAX_RUNTIME_ARTIFACT_SIZE {
+                return Err(CandidateError::Refused);
+            }
+            let new_total = self
+                .total_candidate_bytes()
+                .checked_add(chunk.len())
+                .ok_or(CandidateError::Refused)?;
+            if new_total > MAX_TOTAL_CANDIDATE_BYTES {
                 return Err(CandidateError::Refused);
             }
             let h = self.alloc_handle()?;
@@ -324,25 +368,45 @@ impl CandidateArtifactStore {
             });
             Ok(h)
         } else {
-            let candidate = self
+            let pos = self
                 .candidates
-                .iter_mut()
-                .find(|c| c.handle == handle)
+                .iter()
+                .position(|c| c.handle == handle)
                 .ok_or(CandidateError::NotFound)?;
-            if !Self::is_owned_by(candidate, caller_task_id) {
+            if !Self::is_owned_by(&self.candidates[pos], caller_task_id) {
                 return Err(CandidateError::NotOwner);
             }
+            let other_total = self.total_candidate_bytes_excluding(pos);
             if append {
-                if candidate.bytes.len().saturating_add(chunk.len()) > MAX_RUNTIME_ARTIFACT_SIZE {
+                let new_len = self.candidates[pos]
+                    .bytes
+                    .len()
+                    .checked_add(chunk.len())
+                    .ok_or(CandidateError::Refused)?;
+                if new_len > MAX_RUNTIME_ARTIFACT_SIZE {
                     return Err(CandidateError::Refused);
                 }
-                candidate.bytes.extend_from_slice(chunk);
+                let new_accounted = new_len.max(self.candidates[pos].expected_len);
+                let new_total = other_total
+                    .checked_add(new_accounted)
+                    .ok_or(CandidateError::Refused)?;
+                if new_total > MAX_TOTAL_CANDIDATE_BYTES {
+                    return Err(CandidateError::Refused);
+                }
+                self.candidates[pos].bytes.extend_from_slice(chunk);
             } else {
                 if chunk.len() > MAX_RUNTIME_ARTIFACT_SIZE {
                     return Err(CandidateError::Refused);
                 }
-                candidate.bytes.clear();
-                candidate.bytes.extend_from_slice(chunk);
+                let new_accounted = chunk.len().max(self.candidates[pos].expected_len);
+                let new_total = other_total
+                    .checked_add(new_accounted)
+                    .ok_or(CandidateError::Refused)?;
+                if new_total > MAX_TOTAL_CANDIDATE_BYTES {
+                    return Err(CandidateError::Refused);
+                }
+                self.candidates[pos].bytes.clear();
+                self.candidates[pos].bytes.extend_from_slice(chunk);
             }
             Ok(handle)
         }
@@ -394,7 +458,7 @@ impl CandidateArtifactStore {
     /// Discards a candidate artifact.
     pub fn discard(&mut self, handle: u32, caller_task_id: u64) {
         let Some(pos) = self.candidates.iter().position(|c| c.handle == handle) else { return; };
-        if self.candidates[pos].caller_task_id != caller_task_id {
+        if !Self::is_owned_by(&self.candidates[pos], caller_task_id) {
             return;
         }
         self.candidates.remove(pos);
@@ -616,5 +680,78 @@ mod tests {
 
         let h_sess = store.allocate_session("pkg.wrap", 4).unwrap();
         assert_eq!(h_sess, 4);
+    }
+
+    #[test]
+    fn candidate_store_enforces_max_total_candidate_bytes() {
+        let mut store = CandidateArtifactStore::new();
+        let half = MAX_RUNTIME_ARTIFACT_SIZE;
+        assert_eq!(half * 2, MAX_TOTAL_CANDIDATE_BYTES);
+
+        // Two max-sized sessions consume the entire 32 MiB global quota.
+        let h1 = store.allocate_session("pkg.one", half).unwrap();
+        let _h2 = store.allocate_session("pkg.two", half).unwrap();
+        assert!(
+            store.allocate_session("pkg.three", 1).is_err(),
+            "a third session must not exceed MAX_TOTAL_CANDIDATE_BYTES"
+        );
+        assert_eq!(
+            store.stage_chunk(0, 10, b"extra", false),
+            Err(CandidateError::Refused),
+            "stage_chunk must not exceed MAX_TOTAL_CANDIDATE_BYTES"
+        );
+
+        // Appending within h1's already-reserved expected_len succeeds,
+        // while exceeding the quota via append_chunk is refused.
+        let chunk = alloc::vec![0xABu8; 4096];
+        assert!(store.append_chunk(h1, &chunk).is_ok());
+
+        // Claim and discard h1 to release its 16 MiB reservation.
+        store.claim_candidate(h1, 10).unwrap();
+        store.discard(h1, 10);
+
+        let h3 = store.stage_chunk(0, 11, &alloc::vec![0xCDu8; half], false).unwrap();
+        assert_eq!(
+            store.stage_chunk(h3, 11, &[1u8], true),
+            Err(CandidateError::Refused),
+            "exceeding MAX_RUNTIME_ARTIFACT_SIZE or MAX_TOTAL_CANDIDATE_BYTES via stage_chunk append must be refused"
+        );
+
+        // Discard h3, then allocate a small session and verify append_chunk also obeys the remaining global quota.
+        store.discard(h3, 11);
+        let h4 = store.allocate_session("pkg.four", 4).unwrap();
+        assert!(store.append_chunk(h4, &alloc::vec![1u8; half]).is_ok());
+        assert!(store.append_chunk(h4, &[2u8]).is_err());
+    }
+
+    #[test]
+    fn stage_chunk_rejects_zero_caller_task_id() {
+        let mut store = CandidateArtifactStore::new();
+        assert_eq!(
+            store.stage_chunk(0, 0, b"unowned", false),
+            Err(CandidateError::NotOwner),
+            "stage_chunk must refuse creating an unowned (task 0) candidate"
+        );
+        assert!(store.candidates.is_empty());
+    }
+
+    #[test]
+    fn discard_rejects_zero_caller_task_id_on_unclaimed_session() {
+        let mut store = CandidateArtifactStore::new();
+        let handle = store.allocate_session("pkg.unclaimed", 8).unwrap();
+        store.append_chunk(handle, b"payload!").unwrap();
+
+        // Unclaimed sessions (caller_task_id == 0) must not be discardable by task 0 or foreign tasks.
+        store.discard(handle, 0);
+        assert!(store.get_candidate(handle).is_some());
+        store.discard(handle, 99);
+        assert!(store.get_candidate(handle).is_some());
+
+        // Once claimed by the coordinator, only that owner can discard it.
+        store.claim_candidate(handle, 42).unwrap();
+        store.discard(handle, 0);
+        assert!(store.get_candidate(handle).is_some());
+        store.discard(handle, 42);
+        assert!(store.get_candidate(handle).is_none());
     }
 }

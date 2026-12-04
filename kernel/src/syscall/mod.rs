@@ -1440,15 +1440,14 @@ pub fn sys_block_read(
     }
 }
 
-/// The verification body of [`sys_verify_package`], with the scheduler read and
-/// the global filesystem handle hoisted out so the verification path itself is
-/// reachable from a test without either.
-fn verify_package_in(
+/// Reads, bounds, and cryptographically verifies a `.rapp` package from `vfs`
+/// in a single atomic lookup so callers never re-read an unverified file.
+fn verify_package_bytes_in(
     vfs: &crate::fs::vfs::Vfs,
     cap_table: &crate::capability::CapabilityTable,
     cap_slot: usize,
     path: &str,
-) -> Result<RappManifest, SyscallResult> {
+) -> Result<(RappManifest, alloc::vec::Vec<u8>), SyscallResult> {
     // The read bound is applied inside the VFS before the contents are copied,
     // so an oversized blob is refused rather than allocated and then refused.
     let file_buf = vfs.read_file_for_task(cap_table, cap_slot, path, MAX_VERIFY_PACKAGE_SIZE)
@@ -1461,10 +1460,23 @@ fn verify_package_in(
 
     if file_buf.is_empty() { return Err(SyscallResult::InvalidArguments); }
 
-    parse_rapp(&file_buf).map_err(|e| match e {
+    let manifest = parse_rapp(&file_buf).map_err(|e| match e {
         RappError::DigestMismatch | RappError::SignatureInvalid | RappError::PublisherUntrusted | RappError::PublisherRevoked | RappError::PackageRevoked | RappError::InvalidPublisherKey => SyscallResult::IntegrityViolation,
         _ => SyscallResult::InvalidArguments,
-    })
+    })?;
+    Ok((manifest, file_buf))
+}
+
+/// The verification body of [`sys_verify_package`], with the scheduler read and
+/// the global filesystem handle hoisted out so the verification path itself is
+/// reachable from a test without either.
+fn verify_package_in(
+    vfs: &crate::fs::vfs::Vfs,
+    cap_table: &crate::capability::CapabilityTable,
+    cap_slot: usize,
+    path: &str,
+) -> Result<RappManifest, SyscallResult> {
+    verify_package_bytes_in(vfs, cap_table, cap_slot, path).map(|(manifest, _)| manifest)
 }
 
 /// Largest package blob the verification path will read.
@@ -4746,11 +4758,13 @@ pub fn sys_package_install(_cap_slot: usize, pkg_id: &str, user_consent: bool) -
         .activate_version_with_policy(pkg_id, verified.version, &verified.policy);
 
     if activation_result.is_err() {
-        let mut store = crate::package::PACKAGE_BLOB_STORE.lock();
-        if let Some(previous) = previous_blob {
-            let _ = store.put(&previous.package_id, previous.version, &previous.bytes);
-        } else {
-            let _ = store.remove(pkg_id);
+        {
+            let mut store = crate::package::PACKAGE_BLOB_STORE.lock();
+            if let Some(previous) = previous_blob {
+                let _ = store.put(&previous.package_id, previous.version, &previous.bytes);
+            } else {
+                let _ = store.remove(pkg_id);
+            }
         }
         let _ = crate::package::PACKAGE_REGISTRY.lock().rollback_install(pkg_id, previous_registry_entry);
         return Err(SyscallResult::DeviceError);
@@ -6927,8 +6941,11 @@ pub fn sys_package_register_apk(
         }
     };
 
-    let mut store = crate::package::PACKAGE_BLOB_STORE.lock();
-    if store.put_verified(package_id, version, code_digest, &candidate.bytes).is_err() {
+    let put_err = {
+        let mut store = crate::package::PACKAGE_BLOB_STORE.lock();
+        store.put_verified(package_id, version, code_digest, &candidate.bytes).is_err()
+    };
+    if put_err {
         let _ = crate::package::PACKAGE_REGISTRY.lock().rollback_install(package_id, None);
         return Err(SyscallResult::DeviceError);
     }
@@ -8970,43 +8987,38 @@ pub fn sys_service_package_verify(cap_slot: usize, path: &str) -> Result<u8, Sys
 /// Verifies a signed RAPP service package and launches its verified ELF payload as a PID1-owned Ring-3 child.
 pub fn sys_service_package_launch(cap_slot: usize, path: &str) -> Result<crate::task::TaskId, SyscallResult> {
     require_service_manager()?;
-    let sched = SCHEDULER.lock();
-    let parent_id = sched.current_task_id().ok_or(SyscallResult::PermissionDenied)?;
-    let current = sched.current_task().ok_or(SyscallResult::PermissionDenied)?;
-    if !current.cap_table.authorize_capability(CapabilityType::FileSystemRead, Rights::READ) {
-        return Err(SyscallResult::PermissionDenied);
-    }
-    drop(sched);
+    let (parent_id, cap_table) = {
+        let sched = SCHEDULER.lock();
+        let parent_id = sched.current_task_id().ok_or(SyscallResult::PermissionDenied)?;
+        let current = sched.current_task().ok_or(SyscallResult::PermissionDenied)?;
+        if !current.cap_table.authorize_capability(CapabilityType::FileSystemRead, Rights::READ) {
+            return Err(SyscallResult::PermissionDenied);
+        }
+        (parent_id, current.cap_table.clone())
+    };
 
     if path.is_empty() || path.len() > 256 || !path.starts_with("/packages/") || !path.ends_with(".rapp") {
         return Err(SyscallResult::InvalidArguments);
     }
 
-    let manifest = sys_verify_package(cap_slot, path)?;
-    let service_id = crate::service_abi::service_id_from_package_id(&manifest.package_id)
+    let (verified, rapp) = {
+        let vfs = VFS.lock();
+        verify_package_bytes_in(&vfs, &cap_table, cap_slot, path)?
+    };
+    let service_id = crate::service_abi::service_id_from_package_id(&verified.package_id)
         .ok_or(SyscallResult::PermissionDenied)?;
-    for capability in &manifest.capabilities {
+    for capability in &verified.capabilities {
         if !crate::service_abi::service_capability_allowed(service_id, *capability) {
             return Err(SyscallResult::PermissionDenied);
         }
     }
-    if manifest.payload_len == 0 {
+    if verified.payload_len == 0 {
         return Err(SyscallResult::InvalidArguments);
     }
-
-    let stat = sys_fs_stat(cap_slot, path)?;
-    let fd = sys_fs_open(cap_slot, path, Rights::READ)?;
-    let mut rapp = alloc::vec![0u8; stat.size];
-    let read_bytes = sys_fs_read(cap_slot, fd, &mut rapp)?;
-    sys_fs_close(fd);
-    if read_bytes != stat.size {
-        return Err(SyscallResult::DeviceError);
-    }
-    let verified = parse_rapp(&rapp).map_err(|_| SyscallResult::IntegrityViolation)?;
-    if verified.package_id != manifest.package_id || verified.payload_offset != manifest.payload_offset || verified.payload_len != manifest.payload_len {
+    let payload_end = verified.payload_offset.checked_add(verified.payload_len).ok_or(SyscallResult::InvalidArguments)?;
+    if payload_end > rapp.len() {
         return Err(SyscallResult::IntegrityViolation);
     }
-    let payload_end = verified.payload_offset.checked_add(verified.payload_len).ok_or(SyscallResult::InvalidArguments)?;
     let payload = &rapp[verified.payload_offset..payload_end];
     let service = match service_id {
         1 => crate::services::ServiceId::Display,
@@ -9370,7 +9382,7 @@ fn launch_registered_package(app_id: &str, parent_id: TaskId) -> Result<crate::t
         if let Some(blob) = crate::package::PACKAGE_BLOB_STORE.lock().get(app_id).cloned() {
             let verified = crate::package::parse_rapp(&blob.bytes)
                 .map_err(|_| SyscallResult::IntegrityViolation)?;
-            if verified.package_id != app_id || verified.version != blob.version {
+            if verified.package_id != app_id || verified.version != blob.version || verified.payload_len == 0 {
                 return Err(SyscallResult::IntegrityViolation);
             }
             if !crate::package::PACKAGE_REGISTRY.lock().launch_allowed(app_id, blob.version) {
@@ -9378,8 +9390,12 @@ fn launch_registered_package(app_id: &str, parent_id: TaskId) -> Result<crate::t
             }
             let payload_end = verified.payload_offset.checked_add(verified.payload_len)
                 .ok_or(SyscallResult::InvalidArguments)?;
+            if payload_end > blob.bytes.len() {
+                return Err(SyscallResult::IntegrityViolation);
+            }
             let payload = &blob.bytes[verified.payload_offset..payload_end];
             if verified.arch == crate::package::RappArch::Wasm {
+                authorize_manifest_for_install(&verified)?;
                 let tid = crate::task::user::spawn_app_browser(parent_id);
                 register_spawned_task_ipc(tid, parent_id)?;
                 crate::drivers::display_kms::DRM_KMS.lock().raise_surfaces_for_task(tid.0);
@@ -9400,30 +9416,31 @@ fn launch_registered_package(app_id: &str, parent_id: TaskId) -> Result<crate::t
         && !app_id.contains('\\')
         && !app_id.contains("..")
     {
-        let read_slot = {
+        let (read_slot, cap_table) = {
             let sched = SCHEDULER.lock();
-            sched.current_task()
-                .and_then(|task| task.cap_table.find_slot(CapabilityType::FileSystemRead, Rights::READ))
+            let current = sched.current_task();
+            (
+                current.and_then(|task| task.cap_table.find_slot(CapabilityType::FileSystemRead, Rights::READ)),
+                current.map(|task| task.cap_table.clone()),
+            )
         };
-        if let Some(read_slot) = read_slot {
+        if let (Some(read_slot), Some(cap_table)) = (read_slot, cap_table) {
             let path = alloc::format!("/packages/{}.rapp", app_id);
-            if let Ok(manifest) = sys_verify_package(read_slot, &path) {
-                if manifest.package_id == app_id
-                    && manifest.payload_len > 0
-                    && crate::package::PACKAGE_REGISTRY.lock().launch_allowed(app_id, manifest.version) {
-                    let stat = sys_fs_stat(read_slot, &path)?;
-                    let fd = sys_fs_open(read_slot, &path, Rights::READ)?;
-                    let mut rapp = alloc::vec![0u8; stat.size];
-                    let read_bytes = sys_fs_read(read_slot, fd, &mut rapp)?;
-                    sys_fs_close(fd);
-                    if read_bytes != stat.size {
-                        return Err(SyscallResult::DeviceError);
-                    }
-                    let verified = crate::package::rapp::parse_rapp(&rapp)
-                        .map_err(|_| SyscallResult::IntegrityViolation)?;
+            let verified_and_bytes = {
+                let vfs = VFS.lock();
+                verify_package_bytes_in(&vfs, &cap_table, read_slot, &path)
+            };
+            if let Ok((verified, rapp)) = verified_and_bytes {
+                if verified.package_id == app_id
+                    && verified.payload_len > 0
+                    && crate::package::PACKAGE_REGISTRY.lock().launch_allowed(app_id, verified.version)
+                {
                     let payload_end = verified.payload_offset
                         .checked_add(verified.payload_len)
                         .ok_or(SyscallResult::InvalidArguments)?;
+                    if payload_end > rapp.len() {
+                        return Err(SyscallResult::IntegrityViolation);
+                    }
                     let payload = &rapp[verified.payload_offset..payload_end];
                     let tid = crate::task::user::spawn_verified_rapp_process(
                         &verified,
@@ -10019,6 +10036,91 @@ mod tests {
             authorize_manifest_for_install(&manifest),
             Ok(()),
             "ordinary declarations remain installable"
+        );
+    }
+
+    #[test]
+    fn verify_package_bytes_in_returns_verified_manifest_and_exact_bytes() {
+        use crate::capability::{Capability, CapabilityId, CapabilityType, Rights};
+        use crate::fs::vfs::Vfs;
+        use crate::package::revocation::REVOCATION_REGISTRY;
+
+        let owner = TaskId(84);
+        let payload = b"\x7fELF_SINGLE_READ_VERIFIED_BYTES";
+        let (pkg, pub_key) = crate::package::rapp::build_signed_test_package(
+            "com.example.singleread",
+            &[1, 3],
+            payload,
+            81,
+        );
+        REVOCATION_REGISTRY.lock().grant_trust_root(pub_key, "com.example.vendor").unwrap();
+
+        let mut vfs = Vfs::new();
+        vfs.mkdir("/packages");
+        vfs.create_file("/packages/com.example.singleread.rapp", &pkg, false);
+
+        let mut caps = crate::capability::CapabilityTable::new_for_task(owner, 4);
+        caps.insert(Capability {
+            id: CapabilityId(4121),
+            cap_type: CapabilityType::FileSystemRead,
+            rights: Rights::READ,
+            object_id: 0,
+        }).unwrap();
+
+        let (manifest, bytes) = verify_package_bytes_in(
+            &vfs,
+            &caps,
+            0,
+            "/packages/com.example.singleread.rapp",
+        ).expect("single-read verification must return both manifest and exact bytes");
+        assert_eq!(manifest.package_id, "com.example.singleread");
+        assert_eq!(bytes, pkg);
+        assert_eq!(
+            &bytes[manifest.payload_offset..manifest.payload_offset + manifest.payload_len],
+            payload
+        );
+    }
+
+    #[test]
+    fn wasm_rapp_manifest_rejects_platform_capabilities_from_non_platform_publisher() {
+        use crate::package::rapp::{build_rapp, signed_message, RAPP_HEADER_SIZE, RAPP_SIGNATURE_OFFSET, RAPP_SIGNATURE_SIZE};
+        use crate::package::revocation::REVOCATION_REGISTRY;
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let key = SigningKey::from_bytes(&[82u8; 32]);
+        let pub_key = key.verifying_key().to_bytes();
+        REVOCATION_REGISTRY.lock().grant_trust_root(pub_key, "com.example.webvendor").unwrap();
+
+        let sign_wasm = |pkg_id: &str, caps: &[u16], payload: &[u8]| {
+            let mut pkg = build_rapp(
+                pkg_id,
+                &pub_key,
+                (1, 0, 0),
+                crate::package::RappArch::Wasm,
+                caps,
+                payload,
+                &[0u8; 64],
+            );
+            let payload_offset = RAPP_HEADER_SIZE + caps.len() * 2;
+            let msg = signed_message(&pkg, payload_offset, payload.len());
+            let sig = key.sign(&msg);
+            pkg[RAPP_SIGNATURE_OFFSET..RAPP_SIGNATURE_OFFSET + RAPP_SIGNATURE_SIZE]
+                .copy_from_slice(&sig.to_bytes());
+            pkg
+        };
+
+        // Storage-only Wasm package is authorized for browser launch.
+        let allowed_wasm = sign_wasm("com.example.webnotes", &[9, 10], b"<html>ok</html>");
+        let manifest_ok = crate::package::parse_rapp(&allowed_wasm).unwrap();
+        assert_eq!(manifest_ok.arch, crate::package::RappArch::Wasm);
+        assert_eq!(authorize_manifest_for_install(&manifest_ok), Ok(()));
+
+        // Non-platform Wasm package claiming NetworkSocket (12) must be refused.
+        let escalated_wasm = sign_wasm("com.example.webnet", &[12], b"<html>net</html>");
+        let manifest_bad = crate::package::parse_rapp(&escalated_wasm).unwrap();
+        assert_eq!(
+            authorize_manifest_for_install(&manifest_bad),
+            Err(SyscallResult::PermissionDenied)
         );
     }
 
