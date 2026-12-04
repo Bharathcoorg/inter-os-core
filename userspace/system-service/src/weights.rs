@@ -1497,10 +1497,14 @@ impl<S: PositionRead> WeightReader<S> {
     /// the file, and the run projects it against one token at a time. The
     /// published file states it at 27,526,880 bytes of F16, inside the
     /// per-mapping ceiling, so it is read whole and projected once per token.
+    ///
+    /// The inner dimension is returned with it: the rows are one layer's slice
+    /// apart, and a run that reads one slice at a time has to know how many
+    /// bytes a row occupies.
     pub fn load_per_layer_model_projection(
         &mut self,
         buffer: &mut Vec<u8>,
-    ) -> Result<(u32, usize), LoadError> {
+    ) -> Result<(u32, usize, usize), LoadError> {
         let entry = self
             .table
             .locate(TENSOR_PER_LAYER_MODEL_PROJ.as_bytes())
@@ -1521,7 +1525,7 @@ impl<S: PositionRead> WeightReader<S> {
         }
         buffer.clear();
         *buffer = raw;
-        Ok((entry.dtype, rows))
+        Ok((entry.dtype, rows, entry.cols as usize))
     }
 
     /// Reads the norm the projected per-layer input passes through.
@@ -2062,6 +2066,9 @@ struct PerLayerModel {
     projection: Vec<u8>,
     /// The quantisation the file declares for the projection.
     projection_dtype: u32,
+    /// The inner dimension of the projection: the width of the stream it is
+    /// applied to. A row of the projection is this many elements wide.
+    projection_cols: usize,
     /// The norm the projected value passes through.
     projection_norm: Vec<f32>,
 }
@@ -2080,7 +2087,8 @@ impl PerLayerModel {
     ) -> Result<Self, LoadError> {
         reader.set_per_layer_input(width);
         let mut projection = Vec::new();
-        let (projection_dtype, rows) = reader.load_per_layer_model_projection(&mut projection)?;
+        let (projection_dtype, rows, projection_cols) =
+            reader.load_per_layer_model_projection(&mut projection)?;
         let projection_norm = reader.load_per_layer_proj_norm(width)?;
         if rows != expected_rows {
             return Err(LoadError::BadShape(
@@ -2093,6 +2101,7 @@ impl PerLayerModel {
             width,
             projection,
             projection_dtype,
+            projection_cols,
             projection_norm,
         })
     }
@@ -2101,6 +2110,95 @@ impl PerLayerModel {
     /// own slice, side by side.
     fn stride(&self, config: &ModelConfig) -> usize {
         config.num_layers.saturating_mul(self.width)
+    }
+
+    /// One block's own rows of the projection, as the file's bytes.
+    ///
+    /// WHY the bytes are addressed rather than the numbers: the projection is
+    /// one tensor of the file, laid out as one row per output element, and a
+    /// block's slice is a run of whole rows inside it. Reading the slice as
+    /// bytes and projecting it with the file's own quantisation keeps the
+    /// decoder and the file in step -- a slice cut across a quantised block
+    /// would decode into numbers the file never wrote.
+    ///
+    /// WHY the layer's own rows and not the whole projection: the per-layer
+    /// input of a block is the projection's rows for that block, and the rest
+    /// of the projection is that block's business to ignore.
+    fn layer_slice_bytes(&self, layer: usize) -> Result<&[u8], LoadError> {
+        let row_bytes = quantised_row_bytes(self.projection_dtype, self.projection_cols)
+            .ok_or(LoadError::UnsupportedDtype(
+                TENSOR_PER_LAYER_MODEL_PROJ,
+                self.projection_dtype,
+            ))?;
+        let start = layer
+            .saturating_mul(self.width)
+            .saturating_mul(row_bytes);
+        let end = start.saturating_add(self.width.saturating_mul(row_bytes));
+        if end > self.projection.len() {
+            return Err(LoadError::BadShape(
+                TENSOR_PER_LAYER_MODEL_PROJ,
+                self.projection.len() as u64,
+                end as u64,
+            ));
+        }
+        Ok(&self.projection[start..end])
+    }
+
+    /// Builds the per-layer inputs of one token from the block's own rows.
+    ///
+    /// WHY the block's rows and not the whole projection: the block's slice of
+    /// the per-layer input is the projection of the token's embedding by that
+    /// block's own rows, and the norm the projection passes through is the
+    /// file's own. The identity part, where the family ships a token table, is
+    /// added from the row the caller read.
+    fn build_layer_input(
+        &self,
+        layer: usize,
+        config: &ModelConfig,
+        embedding: &[f32],
+        token_row: Option<&[f32]>,
+        projection_values: &mut [f32],
+        out: &mut [f32],
+    ) -> Result<(), LoadError> {
+        if embedding.len() < config.hidden_dim || projection_values.len() < self.width {
+            return Err(InferenceError::CorruptedWeights.into());
+        }
+        let slice = self.layer_slice_bytes(layer)?;
+        inference::gemv(
+            slice,
+            self.projection_dtype,
+            &embedding[..config.hidden_dim],
+            &mut projection_values[..self.width],
+            self.width,
+            self.projection_cols,
+        )?;
+        // The norm the reference applies is over the block's own slice of the
+        // projection, and the scale that goes with it is the model's own.
+        let context_scale = 1.0f32 / inference::f32_sqrt(config.hidden_dim as f32);
+        for slot in projection_values[..self.width].iter_mut() {
+            *slot *= context_scale;
+        }
+        inference::rms_norm(
+            &mut projection_values[..self.width],
+            &self.projection_norm[..self.width],
+            config.rms_norm_eps,
+        );
+        out[..self.width].copy_from_slice(&projection_values[..self.width]);
+        // The identity part exists only where the file ships the table it is
+        // read from; the sum of two variance-one terms is scaled by the
+        // reference's own factor.
+        if let Some(row) = token_row {
+            let at = layer.saturating_mul(self.width);
+            if row.len() < at.saturating_add(self.width) {
+                return Err(InferenceError::CorruptedWeights.into());
+            }
+            let identity_scale = inference::f32_sqrt(self.width as f32);
+            let sum_scale = 1.0f32 / inference::f32_sqrt(2.0f32);
+            for i in 0..self.width {
+                out[i] = (out[i] + row[at + i] * identity_scale) * sum_scale;
+            }
+        }
+        Ok(())
     }
 
     /// Builds the per-layer inputs of one token.
@@ -2174,15 +2272,17 @@ fn zeroed_floats(count: usize) -> Result<Vec<f32>, LoadError> {
 /// read, run and released, so the peak is one block.
 ///
 /// WHAT LEAVES THIS FUNCTION: the mean-pooled residual stream of the blocks the
-/// file declares, put through the file's pooling head when the file carries one
-/// (`dense_2` -> GELU (tanh approximation) -> `dense_3`, biases only if the file
-/// states them), and L2-normalised last -- the published architecture's order.
-/// The second half of the returned tuple says whether that head was applied:
-/// `true` means the vector left the head, and `false` means the file declared no
-/// head and the vector is the pooled pre-head stream, which the caller must
-/// label as such. Applying half an architecture and calling it the model's
-/// embedding is the defect this module exists to avoid; so is reporting the
-/// pre-head stream as though the head had run.
+/// file declares, put through the file's own output projection when it declares
+/// one -- `output.weight` for a file that states an `embedding_length_out`, the
+/// pooling head (`dense_2` -> GELU (tanh approximation) -> `dense_3`, biases
+/// only if the file states them) for a file that ships one -- and L2-normalised
+/// last -- the published architecture's order. The second half of the returned
+/// tuple says whether that head was applied: `true` means the vector left the
+/// head, and `false` means the file declared no head and the vector is the
+/// pooled pre-head stream, which the caller must label as such. Applying half
+/// an architecture and calling it the model's embedding is the defect this
+/// module exists to avoid; so is reporting the pre-head stream as though the
+/// head had run.
 pub fn run_streamed_embedding<S: PositionRead>(
     reader: &mut WeightReader<S>,
     config: &ModelConfig,
@@ -2194,7 +2294,10 @@ pub fn run_streamed_embedding<S: PositionRead>(
     out: &mut [f32],
 ) -> Result<(StreamedRun, bool), LoadError> {
     let h_dim = config.hidden_dim;
-    if out.len() < h_dim {
+    // The width the vector leaves with: the file's own `embedding_length_out`
+    // where it states one, the stream's width otherwise.
+    let out_width = config.embedding_length_out.unwrap_or(h_dim);
+    if out.len() < out_width {
         return Err(InferenceError::BufferTooSmall.into());
     }
     if tokens.is_empty() {
@@ -2250,7 +2353,20 @@ pub fn run_streamed_embedding<S: PositionRead>(
         .map_err(|_| LoadError::Arithmetic)?;
     stream_buf.resize(positions * h_dim, 0.0f32);
 
-    // Pre-extract token embedding rows into stream_buf for each token position
+    // The token embeddings, kept beside the stream the blocks walk.
+    //
+    // WHY they are kept: the per-layer input of a block is the model's own
+    // projection of the *token's* embedding, not of the stream the blocks have
+    // walked by the time that block runs. A run that overwrote the embeddings
+    // with the stream would project the block's own output and call it the
+    // model's per-layer input.
+    let mut embedding_buf = Vec::new();
+    embedding_buf
+        .try_reserve_exact(positions.checked_mul(h_dim).ok_or(LoadError::Arithmetic)?)
+        .map_err(|_| LoadError::Arithmetic)?;
+    embedding_buf.resize(positions * h_dim, 0.0f32);
+
+    // Pre-extract token embedding rows into the buffers for each token position
     for pos in 0..positions {
         let (dtype, row_bytes) = reader.load_embedding_row(tokens[pos], h_dim, row)?;
         let start = pos * h_dim;
@@ -2258,8 +2374,9 @@ pub fn run_streamed_embedding<S: PositionRead>(
             &row[..row_bytes as usize],
             dtype,
             scale,
-            &mut stream_buf[start..start + h_dim],
+            &mut embedding_buf[start..start + h_dim],
         )?;
+        stream_buf[start..start + h_dim].copy_from_slice(&embedding_buf[start..start + h_dim]);
     }
 
     // The loader is told how many blocks hold a key/value projection of their
@@ -2268,6 +2385,53 @@ pub fn run_streamed_embedding<S: PositionRead>(
     reader.set_shared_kv_layers(config.kv_owning_layers());
     // The file's own per-pair rotation factors, where it ships them.
     let rope_freqs = reader.load_rope_freqs()?;
+
+    // The model's own per-layer tensors, where the file declares them.
+    //
+    // WHY they are read before the blocks: the block's own tensors are read
+    // with the block, and the loader only asks for them when it has been told
+    // the per-layer width. The model's projection is read once for the run.
+    let per_layer_model = match config.per_layer_input {
+        Some(width) => {
+            let stride = config.num_layers.saturating_mul(width);
+            Some(PerLayerModel::load(reader, width, stride)?)
+        }
+        None => None,
+    };
+    // The identity table's row, where the family ships one.
+    //
+    // WHY the rows are read before the blocks: the block's own tensors are
+    // borrowed from the loader for the length of the block, and the table's
+    // read needs the loader mutably. The rows are the tokens' own and do not
+    // depend on the block, so they are read once, before the first block is
+    // borrowed.
+    let mut token_row_bytes = Vec::new();
+    let mut token_rows: Vec<f32> = Vec::new();
+    if let Some(model) = per_layer_model.as_ref() {
+        if config.per_layer_input_table {
+            let stride = model.stride(config);
+            token_rows = zeroed_floats(positions.checked_mul(stride).ok_or(LoadError::Arithmetic)?)?;
+            for pos in 0..positions {
+                let (dtype, row_bytes) =
+                    reader.load_per_layer_token_embd_row(tokens[pos], stride, &mut token_row_bytes)?;
+                let at = pos * stride;
+                embedding_row_into(
+                    &token_row_bytes[..row_bytes as usize],
+                    dtype,
+                    1.0,
+                    &mut token_rows[at..at + stride],
+                )?;
+            }
+        }
+    }
+    // The block's own slice of the per-layer input, for one token.
+    let mut per_layer_values = Vec::new();
+    let mut projection_values = Vec::new();
+    if let Some(model) = per_layer_model.as_ref() {
+        per_layer_values = zeroed_floats(model.width)?;
+        projection_values = zeroed_floats(model.width)?;
+    }
+
     // Hoisted block loop: load each layer once, running all token positions through it.
     // This cuts `load_block` operations from (positions * layers) to (1 * layers).
     // One operation reads the block's thirteen tensors, and `read_in_bounded_chunks`
@@ -2277,21 +2441,102 @@ pub fn run_streamed_embedding<S: PositionRead>(
     for block in 0..config.num_layers {
         reader.load_block(block)?;
         let lw = reader.block();
-        for pos in 0..positions {
-            let start = pos * h_dim;
-            scratch.x[..h_dim].copy_from_slice(&stream_buf[start..start + h_dim]);
-            run_block(
-                block,
-                &lw,
-                None,
-                rope_freqs.as_deref(),
-                pos,
-                config,
-                kv_cache,
-                scratch,
-            )?;
-            stream_buf[start..start + h_dim].copy_from_slice(&scratch.x[..h_dim]);
-            kv_cache.len = pos + 1;
+        if config.is_bidirectional() {
+            // The bidirectional graph: every position attends to the positions
+            // after it as well as the ones before it, so the keys and values of
+            // the whole run are cached before the first position attends over
+            // them. The two phases are the block's own, split so that the
+            // cached rows of the positions after this one exist when this one
+            // reads them.
+            for pos in 0..positions {
+                let start = pos * h_dim;
+                scratch.x[..h_dim].copy_from_slice(&stream_buf[start..start + h_dim]);
+                inference::run_block_key_value(
+                    block,
+                    &lw,
+                    rope_freqs.as_deref(),
+                    pos,
+                    config,
+                    kv_cache,
+                    scratch,
+                )?;
+            }
+            kv_cache.len = positions;
+            for pos in 0..positions {
+                let start = pos * h_dim;
+                scratch.x[..h_dim].copy_from_slice(&stream_buf[start..start + h_dim]);
+                let per_layer = match per_layer_model.as_ref() {
+                    Some(model) => {
+                        let token_row = if config.per_layer_input_table {
+                            let stride = model.stride(config);
+                            Some(&token_rows[pos * stride..(pos + 1) * stride])
+                        } else {
+                            None
+                        };
+                        model.build_layer_input(
+                            block,
+                            config,
+                            &embedding_buf[start..start + h_dim],
+                            token_row,
+                            &mut projection_values,
+                            &mut per_layer_values,
+                        )?;
+                        Some(reader.per_layer_weights(&per_layer_values))
+                    }
+                    None => None,
+                };
+                let span_end =
+                    config.layer_attention_span_end_bidirectional(block, pos, positions);
+                inference::run_block_attend(
+                    block,
+                    &lw,
+                    per_layer.as_ref(),
+                    rope_freqs.as_deref(),
+                    pos,
+                    span_end,
+                    config,
+                    kv_cache,
+                    scratch,
+                )?;
+                stream_buf[start..start + h_dim].copy_from_slice(&scratch.x[..h_dim]);
+            }
+        } else {
+            for pos in 0..positions {
+                let start = pos * h_dim;
+                scratch.x[..h_dim].copy_from_slice(&stream_buf[start..start + h_dim]);
+                let per_layer = match per_layer_model.as_ref() {
+                    Some(model) => {
+                        let token_row = if config.per_layer_input_table {
+                            let stride = model.stride(config);
+                            Some(&token_rows[pos * stride..(pos + 1) * stride])
+                        } else {
+                            None
+                        };
+                        model.build_layer_input(
+                            block,
+                            config,
+                            &embedding_buf[start..start + h_dim],
+                            token_row,
+                            &mut projection_values,
+                            &mut per_layer_values,
+                        )?;
+                        Some(reader.per_layer_weights(&per_layer_values))
+                    }
+                    None => None,
+                };
+                run_block(
+                    block,
+                    &lw,
+                    per_layer.as_ref(),
+                    rope_freqs.as_deref(),
+                    pos,
+                    config,
+                    kv_cache,
+                    scratch,
+                )?;
+                stream_buf[start..start + h_dim].copy_from_slice(&scratch.x[..h_dim]);
+                kv_cache.len = pos + 1;
+            }
         }
     }
 
@@ -2311,7 +2556,27 @@ pub fn run_streamed_embedding<S: PositionRead>(
     // normalisation belongs after it. A file that declares no head gets the mean
     // and the norm back to back, which is the same vector the pre-head engine
     // returned for that file, and the caller is told it is pre-head.
-    let head_applied = if reader.has_pooling_head() {
+    //
+    // WHY the output projection comes first: a file that states an
+    // `embedding_length_out` projects the final stream through its own
+    // `output.weight` before the mean is taken, and projecting the mean is the
+    // same arithmetic -- the projection is a matrix and a mean commutes with
+    // one. The predecessor's pooling head is not a projection but a two-matrix
+    // map with a non-linearity in the middle, so it runs over the mean.
+    let head_applied = if let Some(out_width) = config.embedding_length_out {
+        let (bytes, dtype) = reader.load_output_head()?;
+        mean_of(&scratch.pooled[..h_dim], positions, &mut scratch.hidden[..h_dim]);
+        inference::gemv(
+            &bytes,
+            dtype,
+            &scratch.hidden[..h_dim],
+            &mut out[..out_width],
+            out_width,
+            h_dim,
+        )?;
+        l2_normalise(&mut out[..out_width]);
+        true
+    } else if reader.has_pooling_head() {
         reader.load_pooling_head(h_dim)?;
         mean_of(&scratch.pooled[..h_dim], positions, &mut scratch.hidden[..h_dim]);
         reader.run_pooling_head(&scratch.hidden[..h_dim], &mut out[..h_dim])?;

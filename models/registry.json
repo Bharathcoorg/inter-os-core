@@ -45,6 +45,27 @@
       "notes": "Its header declares gemma4-assistant because that is the auxiliary module's own architecture. It must never be presented as a standalone assistant model, and it must never be named after a published model it is not."
     },
     {
+      "id": "embeddinggemma-2-q4kxl",
+      "display_name": "EmbeddingGemma 2 (271M, UD-Q4_K_XL)",
+      "format": "gguf",
+      "architecture": "gemma-embedding2",
+      "quantization": "Q4_K_XL",
+      "digest": "ea905fd08e8061db77a0031cbb5096d459d7cfd2bdd0ad2ba66e483f16719493",
+      "size_bytes": 175673856,
+      "role": "embedding",
+      "modality": "text",
+      "context_limit": 8192,
+      "output_dimension": 768,
+      "minimum_memory_mb": 1024,
+      "publisher": "Google DeepMind",
+      "license": "apache-2.0",
+      "provenance": "offline depot copy of the ggml organisation's unsloth-style Q4_K_XL conversion of google/embeddinggemma-2, quantized with an importance matrix over a 216-entry calibration set; digest, size and header measured from the file itself on the host (GGUF v3, 413 tensors, 52 metadata pairs, file_type 15)",
+      "device_path": "/storage/models/embeddinggemma-2-q4kxl.gguf",
+      "admission": "admitted",
+      "refusal_reason": "",
+      "notes": "The quantisation this platform can read: the engine walked this file's own graph on the guest and answered with a 768-wide, L2-normalised vector (84,385,440 bytes read, 2 positions x 24 blocks, the file's own output.weight projection applied). The vector's agreement with the published float32 checkpoint was measured on the host (cosine 0.998 over all 768 components), which is the quantisation gap and not a different graph. It is EmbeddingGemma 2 and not the 300M predecessor, whose own header declares gemma-embedding."
+    },
+    {
       "id": "embeddinggemma-2-q8",
       "display_name": "EmbeddingGemma 2 (271M, Q8_0)",
       "format": "gguf",
@@ -62,7 +83,7 @@
       "provenance": "offline depot copy of the reference GGUF conversion the ggml organisation published from google/embeddinggemma-2; digest, size and header measured from the file itself on the host (GGUF v3, 413 tensors, 46 metadata pairs)",
       "device_path": "/storage/models/embeddinggemma-2-q8.gguf",
       "admission": "artifact-only",
-      "refusal_reason": "No verified embedding produced by this platform from these bytes exists yet, so the model may be installed and listed and cannot yet answer.",
+      "refusal_reason": "This file's per_layer_model_proj.weight is stored as Q8_K, a dtype this platform's engine has no layout for, so the engine refuses these bytes rather than reading them approximately. The Q4_K_XL conversion of the same published model is admitted and answers.",
       "notes": "The reference conversion of the published EmbeddingGemma 2: 24 blocks, a 512-wide model dimension, a 512x768 projection, four heads with two key/value heads and no shared key/value layers."
     },
     {

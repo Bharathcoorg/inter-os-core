@@ -1374,6 +1374,13 @@ pub struct PerLayerWeights<'a> {
 ///
 /// The order is the reference's: the context part is scaled and normalised
 /// first, the identity part is added to it, and the sum is scaled last.
+///
+/// WHY a file that ships no identity table gets the context part alone: the
+/// EmbeddingGemma 2 family has no per-layer token table at all -- its
+/// reference runner's own comment says its per-layer inputs "come only from
+/// the projection" -- so adding an identity part there would add a term the
+/// model never had, and the `1 / sqrt(2)` that halves the sum of two
+/// variance-one terms has no second term to halve.
 pub fn build_per_layer_inputs(
     projection: &[f32],
     projection_norm: &[f32],
@@ -1388,7 +1395,6 @@ pub fn build_per_layer_inputs(
     let layers = config.num_layers;
     let needed = layers.saturating_mul(width);
     if projection.len() < needed
-        || token_row.len() < needed
         || out.len() < needed
         || projection_norm.len() < width
     {
@@ -1397,6 +1403,12 @@ pub fn build_per_layer_inputs(
     let context_scale = 1.0f32 / f32_sqrt(config.hidden_dim as f32);
     let identity_scale = f32_sqrt(width as f32);
     let sum_scale = 1.0f32 / f32_sqrt(2.0f32);
+    // The identity part exists only where the file ships the table it is read
+    // from; a file without one has nothing to add and nothing to halve.
+    let with_identity = config.per_layer_input_table;
+    if with_identity && token_row.len() < needed {
+        return Err(InferenceError::CorruptedWeights);
+    }
     for layer in 0..layers {
         let at = layer * width;
         let slice = &mut out[at..at + width];
@@ -1404,8 +1416,10 @@ pub fn build_per_layer_inputs(
             *slot = projection[at + i] * context_scale;
         }
         rms_norm(slice, &projection_norm[..width], config.rms_norm_eps);
-        for i in 0..width {
-            slice[i] = (slice[i] + token_row[at + i] * identity_scale) * sum_scale;
+        if with_identity {
+            for i in 0..width {
+                slice[i] = (slice[i] + token_row[at + i] * identity_scale) * sum_scale;
+            }
         }
     }
     Ok(())
@@ -1678,6 +1692,32 @@ pub enum ActivationType {
     GeGLU,
 }
 
+/// Which published family's graph a configuration describes.
+///
+/// WHY the family is carried rather than re-derived: several declarations mean
+/// different things in different families -- a 768-wide embedding output, a
+/// bidirectional attention span, a per-layer input without an identity table --
+/// and the engine's behaviour has to follow the family the file declares. The
+/// architecture string itself is not kept (the configuration is `Copy`), so the
+/// family is resolved once, from that string, and every later decision reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphFamily {
+    /// A family this build does not walk by name. A declaration only this
+    /// family's reference runner interprets is refused rather than guessed at.
+    Other,
+    /// Gemma 4: a causal decoder whose blocks read a per-layer input built from
+    /// the model's projection of the embedding and the token's own row of the
+    /// identity table.
+    Gemma4,
+    /// EmbeddingGemma 2: a bidirectional encoder. Its blocks read a per-layer
+    /// input built from the model's projection of the embedding alone (it ships
+    /// no identity table), its attention is bidirectional with a symmetric
+    /// sliding window, its value heads are plain RMS normalised, its scores
+    /// carry no scale, and its final stream is projected to the width the file
+    /// declares as `embedding_length_out`.
+    GemmaEmbedding2,
+}
+
 /// Architecture hyper-parameters for Gemma / EmbeddingGemma models.
 ///
 /// Every field is a number the model file stated (or, for the two floats and the
@@ -1809,6 +1849,9 @@ pub struct ModelConfig {
     /// this is usually `None` and the weight pricing below falls back to the F32
     /// upper bound rather than guessing a quantisation the file never stated here.
     pub declared_file_type: Option<u32>,
+    /// The family whose graph this configuration describes, resolved from the
+    /// architecture string the file declares.
+    pub family: GraphFamily,
 }
 
 /// Run length for a file that states no `<arch>.context_length`.
@@ -1870,6 +1913,7 @@ impl ModelConfig {
             pooling_type: None,
             final_logit_softcapping: None,
             declared_file_type: None,
+            family: GraphFamily::Other,
         }
     }
 
@@ -2078,6 +2122,61 @@ impl ModelConfig {
             return 0;
         }
         self.attention_span_start(pos)
+    }
+
+    /// Whether this configuration describes a bidirectional graph.
+    ///
+    /// WHY the family and not the declaration alone: a file that states
+    /// `attention.causal = 0` is asking for attention in both directions, and
+    /// this build walks that only where it knows the family's window rule --
+    /// the EmbeddingGemma 2 family's symmetric one. A file of another family
+    /// that states the same thing is refused by `unwalkable_graph_declaration`
+    /// rather than run with a span this engine has no rule for.
+    pub fn is_bidirectional(&self) -> bool {
+        self.family == GraphFamily::GemmaEmbedding2 && self.attention_causal == Some(false)
+    }
+
+    /// First cached position a query at `pos` in layer `layer` may attend over
+    /// in a bidirectional graph.
+    ///
+    /// WHY the window is symmetric here: the EmbeddingGemma 2 family's
+    /// reference runner masks a key when the distance between the query's and
+    /// the key's positions exceeds half the declared window, in either
+    /// direction -- a query at position `p` sees the positions from
+    /// `p - window / 2` to `p + window / 2`. The file declares the window as
+    /// 1024, so the half-window is 512 positions either side of the query.
+    ///
+    /// WHY a full-attention layer starts at zero: the file's own pattern marks
+    /// the layer as attending everything, and a window applied to it would
+    /// shorten a span the file declared long.
+    pub fn layer_attention_span_start_bidirectional(&self, layer: usize, pos: usize) -> usize {
+        if self.sliding_window_pattern.len > 0 && !self.layer_is_sliding(layer) {
+            return 0;
+        }
+        match self.sliding_window {
+            Some(window) if window > 0 => pos.saturating_sub(window / 2),
+            _ => 0,
+        }
+    }
+
+    /// Last cached position (exclusive) a query at `pos` in layer `layer` may
+    /// attend over in a bidirectional graph.
+    ///
+    /// WHY the window reaches forward as well as back: the family's attention
+    /// is an encoder's -- every position sees the positions after it as well
+    /// as the ones before it -- so the span ends at the last position of the
+    /// run, not at the query's own position.
+    pub fn layer_attention_span_end_bidirectional(&self, layer: usize, pos: usize, positions: usize) -> usize {
+        let mut end = positions;
+        if self.sliding_window_pattern.len > 0 && self.layer_is_sliding(layer) {
+            if let Some(window) = self.sliding_window {
+                if window > 0 {
+                    let half = window / 2;
+                    end = end.min(pos.saturating_add(half).saturating_add(1));
+                }
+            }
+        }
+        end
     }
 
     /// Bytes the KV cache needs: K and V, one row of that layer's head width per
@@ -2800,6 +2899,15 @@ impl ModelConfig {
     /// The cap a file declares on its own logits is not in this list: the engine
     /// applies it (`softcap_logits`), so a file that states one is walked.
     pub fn unwalkable_graph_declaration(&self) -> Option<(&'static str, Option<u32>, usize)> {
+        // The EmbeddingGemma 2 family is walked by this build: its 768-wide
+        // embedding output is the file's own `output.weight` projection over the
+        // 512-wide stream, and its bidirectional attention is walked with the
+        // symmetric window its `attention.sliding_window` declares. A
+        // declaration another family states keeps its refusal, because there
+        // the same number means a graph this build has no rule for.
+        if self.family == GraphFamily::GemmaEmbedding2 {
+            return None;
+        }
         if let Some(out_width) = self.embedding_length_out {
             if out_width != self.hidden_dim {
                 return Some((
@@ -3044,11 +3152,19 @@ impl ModelConfig {
         // Gemma 4's attention is its own: its scores carry no scale at all
         // (the reference attention scales nothing before the softmax) and its
         // value heads are normalised by a plain RMS norm before they are
-        // cached. Every other architecture this engine walks scales its scores
-        // by `1 / sqrt(head_dim)` and leaves the value alone.
-        let (attention_score_scale, value_rms_norm) = match info.architecture() {
-            Some(arch) if arch == "gemma4" => (Some(1.0f32), true),
-            _ => (None, false),
+        // cached. EmbeddingGemma 2's attention is the same in both respects:
+        // its reference scales nothing before the softmax and normalises every
+        // value head with a plain RMS norm, no weight. Every other
+        // architecture this engine walks scales its scores by
+        // `1 / sqrt(head_dim)` and leaves the value alone.
+        let family = match info.architecture() {
+            Some(arch) if arch == "gemma4" => GraphFamily::Gemma4,
+            Some(arch) if arch == "gemma-embedding2" => GraphFamily::GemmaEmbedding2,
+            _ => GraphFamily::Other,
+        };
+        let (attention_score_scale, value_rms_norm) = match family {
+            GraphFamily::Gemma4 | GraphFamily::GemmaEmbedding2 => (Some(1.0f32), true),
+            GraphFamily::Other => (None, false),
         };
 
         // Whether the head may be the token embedding table: the published
@@ -3061,23 +3177,21 @@ impl ModelConfig {
         // the Gemma 4 family's published descriptor list; EmbeddingGemma 2
         // projects the shared token table instead and ships no such tensor.
         //
-        // WHY the family decides it: the embedding models of the same lineage
-        // declare the width and ship the block's own per-layer tensors, but
-        // their forward pass does not read them -- the reference runner walks
-        // the per-layer input for the Gemma 4 family alone, and this engine
-        // follows the reference rather than the declaration.
-        let per_layer_input = match info.architecture() {
-            Some(arch) if arch == "gemma4" => match info.embedding_length_per_layer_input {
-                Some(width) if width > 0 => Some(width as usize),
-                _ => None,
-            },
-            _ => None,
+        // WHY the family decides it: the two families build the same narrow
+        // input differently -- the Gemma 4 family sums the model's projection
+        // of the embedding with the token's own row of the identity table,
+        // while EmbeddingGemma 2 uses the projection alone -- and the
+        // reference runners walk each family its own way.
+        let per_layer_input = match family {
+            GraphFamily::Gemma4 | GraphFamily::GemmaEmbedding2 => {
+                match info.embedding_length_per_layer_input {
+                    Some(width) if width > 0 => Some(width as usize),
+                    _ => None,
+                }
+            }
+            GraphFamily::Other => None,
         };
-        let per_layer_input_table = per_layer_input.is_some()
-            && match info.architecture() {
-                Some(arch) => arch == "gemma4",
-                None => false,
-            };
+        let per_layer_input_table = per_layer_input.is_some() && family == GraphFamily::Gemma4;
 
         Ok(Self {
             hidden_dim,
@@ -3110,6 +3224,7 @@ impl ModelConfig {
             pooling_type: info.pooling_type,
             final_logit_softcapping: info.final_logit_softcapping,
             declared_file_type: info.file_type,
+            family,
         })
     }
 }
@@ -3955,6 +4070,102 @@ pub fn apply_pooling_head(
 /// the next. Everything the block touches is checked on entry, and the streams are
 /// the caller's: a block that fails leaves `scratch` holding what it held before it
 /// ran, exactly as a failed step does.
+/// One block's own geometry, resolved from the file's declarations.
+struct BlockGeometry {
+    h_dim: usize,
+    inter_dim: usize,
+    hd: usize,
+    kv_heads: usize,
+    kv_dim: usize,
+    span: usize,
+    rope_theta: f32,
+    kv_layer: usize,
+    shares_kv: bool,
+}
+
+/// The geometry of one block, as the file declared it.
+///
+/// WHY it is resolved once and shared by the block's two phases: the sliding
+/// layers of EmbeddingGemma 2 and Gemma 4 E2B run narrower heads than their
+/// full-attention layers, and each layer's feed-forward is its own width. Two
+/// phases that resolved the geometry separately could disagree about it, and a
+/// block that read one layer's shape into another's weights is a wrong answer
+/// rather than a refusal.
+fn block_geometry(block: usize, config: &ModelConfig) -> Result<BlockGeometry, InferenceError> {
+    let h_dim = config.hidden_dim;
+    let inter_dim = config.layer_ffn_dim(block);
+    let hd = config.layer_head_dim(block);
+    let kv_heads = config.layer_kv_heads(block);
+    let kv_dim = kv_heads.saturating_mul(hd);
+    let span = config.num_heads.saturating_mul(hd);
+    let rope_theta = config.layer_rope_theta(block);
+    // A shared block reads another block's cached keys and values: the file
+    // ships it no key/value tensors of its own, and the reference runner reads
+    // the owner's rows -- the last owner of the same kind, so a sliding block
+    // reads a sliding owner's rows and a global block a global owner's.
+    let kv_layer = config
+        .kv_source_layer(block)
+        .ok_or(InferenceError::CorruptedWeights)?;
+    let shares_kv = kv_layer != block;
+    Ok(BlockGeometry {
+        h_dim,
+        inter_dim,
+        hd,
+        kv_heads,
+        kv_dim,
+        span,
+        rope_theta,
+        kv_layer,
+        shares_kv,
+    })
+}
+
+/// Whether the buffers and the weights this block needs are present.
+///
+/// WHY it is checked on entry to both phases: the buffers are cut for the
+/// widest geometry any layer declared, so this layer's own span, key/value
+/// width and feed-forward have to fit inside them. A hand-built config reaches
+/// these functions as well, and a scratch cut for a different shape is
+/// refused, not written past.
+fn check_block_inputs(
+    geom: &BlockGeometry,
+    lw: &LayerWeights<'_>,
+    config: &ModelConfig,
+    scratch: &Scratch,
+) -> Result<(), InferenceError> {
+    config.check_attention_shape()?;
+    if geom.span > scratch.q.len()
+        || geom.span > scratch.attn_out.len()
+        || geom.kv_dim > scratch.k.len()
+        || geom.kv_dim > scratch.v_vec.len()
+        || geom.inter_dim > scratch.gate.len()
+        || geom.inter_dim > scratch.up.len()
+        || geom.inter_dim > scratch.ffn_hidden.len()
+    {
+        return Err(InferenceError::BufferTooSmall);
+    }
+    if !lw.norms_hold(geom.h_dim) || !lw.head_norms_hold(geom.hd) {
+        return Err(InferenceError::CorruptedWeights);
+    }
+    if !lw.projections_hold(geom.span, geom.kv_dim, geom.h_dim, geom.shares_kv) {
+        return Err(InferenceError::CorruptedWeights);
+    }
+    Ok(())
+}
+
+/// Runs one transformer block over the residual stream in `scratch`.
+///
+/// This is the body of the block loop `forward_step` walks, split out so the loader
+/// that cannot hold all 24 blocks at once can run one, release its slot, and read
+/// the next. Everything the block touches is checked on entry, and the streams are
+/// the caller's: a block that fails leaves `scratch` holding what it held before it
+/// ran, exactly as a failed step does.
+///
+/// WHY the block is two phases: a bidirectional graph has every position attend
+/// to the positions after it as well as the ones before it, so the keys and
+/// values of the whole run have to be cached before any position attends over
+/// them. The causal graph walks the same two phases back to back, one position
+/// at a time, and gets the same numbers it always did.
 pub fn run_block(
     block: usize,
     lw: &LayerWeights<'_>,
@@ -3965,84 +4176,68 @@ pub fn run_block(
     kv_cache: &mut KvCache,
     scratch: &mut Scratch,
 ) -> Result<(), InferenceError> {
-    // This layer's own geometry, as the file declared it: the sliding layers
-    // of EmbeddingGemma 2 and Gemma 4 E2B run narrower heads than their
-    // full-attention layers, and each layer's feed-forward is its own width.
-    // `config.num_kv_heads` carries the widest key/value declaration; the layer
-    // walks the count its own element of the array states.
-    let h_dim = config.hidden_dim;
-    let inter_dim = config.layer_ffn_dim(block);
-    let hd = config.layer_head_dim(block);
-    let kv_heads = config.layer_kv_heads(block);
-    let kv_dim = kv_heads.saturating_mul(hd);
-    let span = config.num_heads.saturating_mul(hd);
-    let rope_theta = config.layer_rope_theta(block);
+    run_block_key_value(block, lw, rope_factors, pos, config, kv_cache, scratch)?;
+    run_block_attend(
+        block,
+        lw,
+        per_layer,
+        rope_factors,
+        pos,
+        pos + 1,
+        config,
+        kv_cache,
+        scratch,
+    )
+}
 
-    // A shared block reads another block's cached keys and values: the file
-    // ships it no key/value tensors of its own, and the reference runner reads
-    // the owner's rows -- the last owner of the same kind, so a sliding block
-    // reads a sliding owner's rows and a global block a global owner's.
-    let kv_layer = config
-        .kv_source_layer(block)
-        .ok_or(InferenceError::CorruptedWeights)?;
-    let shares_kv = kv_layer != block;
+/// The first phase of a block: the key and value rows of one position, cached.
+///
+/// WHY the query is not projected here: the query belongs to the position that
+/// attends, and a bidirectional run has to cache every position's keys and
+/// values before the first position attends. The query is projected in the
+/// second phase, over the same normalised stream this phase read.
+pub fn run_block_key_value(
+    block: usize,
+    lw: &LayerWeights<'_>,
+    rope_factors: Option<&[f32]>,
+    pos: usize,
+    config: &ModelConfig,
+    kv_cache: &mut KvCache,
+    scratch: &mut Scratch,
+) -> Result<(), InferenceError> {
+    let geom = block_geometry(block, config)?;
+    let BlockGeometry {
+        h_dim,
+        hd,
+        kv_heads,
+        kv_dim,
+        rope_theta,
+        shares_kv,
+        ..
+    } = geom;
 
     if pos >= kv_cache.seq_len {
         return Err(InferenceError::ContextLengthExceeded);
     }
-    // The buffers are cut for the widest geometry any layer declared; this
-    // layer's own span, key/value width and feed-forward have to fit inside
-    // them. Checked here because a hand-built config reaches this function as
-    // well, and a scratch cut for a different shape is refused, not written
-    // past. `check_attention_shape` refuses the geometry itself.
-    config.check_attention_shape()?;
-    if span > scratch.q.len()
-        || span > scratch.attn_out.len()
-        || kv_dim > scratch.k.len()
-        || kv_dim > scratch.v_vec.len()
-        || inter_dim > scratch.gate.len()
-        || inter_dim > scratch.up.len()
-        || inter_dim > scratch.ffn_hidden.len()
-    {
-        return Err(InferenceError::BufferTooSmall);
-    }
-    if !lw.norms_hold(h_dim) || !lw.head_norms_hold(hd) {
-        return Err(InferenceError::CorruptedWeights);
-    }
-    if !lw.projections_hold(span, kv_dim, h_dim, shares_kv) {
-        return Err(InferenceError::CorruptedWeights);
-    }
+    check_block_inputs(&geom, lw, config, scratch)?;
 
     // Destructured so the block holds disjoint borrows of the buffers it writes in
-    // one pass -- the attention pass reads `q` while it writes `attn_out`, and the
-    // residual add reads `residual` while it writes `x`.
+    // one pass.
     let Scratch {
         x,
-        residual,
         x_norm,
-        q,
         k,
         v_vec,
-        attn_out,
-        attn_proj,
-        gate,
-        up,
-        ffn_hidden,
-        ffn_out,
-        scores,
         ..
     } = scratch;
 
     // 1. Pre-attention RMSNorm.
-    residual[..h_dim].copy_from_slice(&x[..h_dim]);
     x_norm[..h_dim].copy_from_slice(&x[..h_dim]);
     rms_norm(&mut x_norm[..h_dim], lw.attn_norm, config.rms_norm_eps);
 
-    // 2. Q, K, V projections. Q spans every query head laid end to end -- the
-    // file's `head_count x key_length`, which is not the stream width when the
-    // heads are decoupled from it; K and V span only the rows this layer's
+    // 2. The key and value projections. K and V span only the rows this layer's
     // declared key/value heads take.
-    gemv(lw.attn_q, lw.attn_weight_type, &x_norm[..h_dim], &mut q[..span], span, h_dim)?;
+    //
     // A shared block projects no key or value of its own: the file ships it
     // neither, and the rows it reads were written by the block that owns them.
     if !shares_kv {
@@ -4050,15 +4245,10 @@ pub fn run_block(
         gemv(lw.attn_v, lw.attn_weight_type, &x_norm[..h_dim], &mut v_vec[..kv_dim], kv_dim, h_dim)?;
     }
 
-    // 3. Per-head QK norm, when the file declares one. Gemma 3 and the published
-    // embedding file each ship `attn_q_norm` / `attn_k_norm` one head wide; a file
-    // that states neither leaves the head unnormalised, which is that file's graph.
-    if !lw.attn_q_norm.is_empty() {
-        for head in 0..config.num_heads {
-            let at = head * hd;
-            rms_norm(&mut q[at..at + hd], lw.attn_q_norm, config.rms_norm_eps);
-        }
-    }
+    // 3. The per-head key norm, when the file declares one. Gemma 3, the
+    // published embedding file and EmbeddingGemma 2 each ship `attn_k_norm` one
+    // head wide; a file that states neither leaves the head unnormalised, which
+    // is that file's graph.
     if !lw.attn_k_norm.is_empty() {
         for head in 0..kv_heads {
             let at = head * hd;
@@ -4066,10 +4256,11 @@ pub fn run_block(
         }
     }
 
-    // 3b. The value head norm, where the architecture has one. Gemma 4
-    // normalises every value head with a plain RMS norm -- no weight -- before
-    // the value is cached, and the reference attention scores the normalised
-    // value. The llama and Gemma 2/3 families leave the value alone.
+    // 3b. The value head norm, where the architecture has one. Gemma 4 and
+    // EmbeddingGemma 2 normalise every value head with a plain RMS norm -- no
+    // weight -- before the value is cached, and the reference attention scores
+    // the normalised value. The llama and Gemma 2/3 families leave the value
+    // alone.
     //
     // WHY per head and not over the whole key/value vector: the reference
     // attention normalises each value head on its own, and the file's key/value
@@ -4083,12 +4274,11 @@ pub fn run_block(
         }
     }
 
-    // 4. RoPE, per query head and per key head. The two counts differ exactly when
-    // the file declares grouped-query attention, and the base is the one this
-    // layer stated -- the sliding layers' `rope.freq_base_swa` where the file's
-    // pattern marks them sliding. The pairing is the one the file's architecture
-    // uses: the Gemma family splits the head in half, the llama family pairs
-    // neighbouring values.
+    // 4. RoPE, per key head. The base is the one this layer stated -- the
+    // sliding layers' `rope.freq_base_swa` where the file's pattern marks them
+    // sliding. The pairing is the one the file's architecture uses: the Gemma
+    // family splits the head in half, the llama family pairs neighbouring
+    // values.
     //
     // WHY the factors ride with the full-attention layers only: the file's own
     // `rope_freqs.weight` states the factor of every pair of the full width,
@@ -4099,10 +4289,6 @@ pub fn run_block(
     } else {
         rope_factors
     };
-    for head in 0..config.num_heads {
-        let at = head * hd;
-        apply_rope(&mut q[at..at + hd], pos, hd, rope_theta, config.rope_pairing, rope_factors)?;
-    }
     for head in 0..kv_heads {
         let at = head * hd;
         if !shares_kv {
@@ -4124,6 +4310,89 @@ pub fn run_block(
             kv_cache.write(block, pos, kv_head, &k[at..at + hd], &v_vec[at..at + hd])?;
         }
     }
+    Ok(())
+}
+
+/// The second phase of a block: the attention over the cached rows, and the
+/// rest of the block.
+///
+/// `span_end` is the first cached position the query may not attend over. A
+/// causal run passes the query's own position plus one, and a bidirectional run
+/// passes the end of the window the file declares.
+pub fn run_block_attend(
+    block: usize,
+    lw: &LayerWeights<'_>,
+    per_layer: Option<&PerLayerWeights<'_>>,
+    rope_factors: Option<&[f32]>,
+    pos: usize,
+    span_end: usize,
+    config: &ModelConfig,
+    kv_cache: &mut KvCache,
+    scratch: &mut Scratch,
+) -> Result<(), InferenceError> {
+    let geom = block_geometry(block, config)?;
+    let BlockGeometry {
+        h_dim,
+        inter_dim,
+        hd,
+        kv_heads,
+        span,
+        rope_theta,
+        kv_layer,
+        ..
+    } = geom;
+
+    if pos >= kv_cache.seq_len {
+        return Err(InferenceError::ContextLengthExceeded);
+    }
+    check_block_inputs(&geom, lw, config, scratch)?;
+
+    // Destructured so the block holds disjoint borrows of the buffers it writes in
+    // one pass -- the attention pass reads `q` while it writes `attn_out`, and the
+    // residual add reads `residual` while it writes `x`.
+    let Scratch {
+        x,
+        residual,
+        x_norm,
+        q,
+        attn_out,
+        attn_proj,
+        gate,
+        up,
+        ffn_hidden,
+        ffn_out,
+        scores,
+        ..
+    } = scratch;
+
+    // 1. Pre-attention RMSNorm, over the same stream the first phase read.
+    residual[..h_dim].copy_from_slice(&x[..h_dim]);
+    x_norm[..h_dim].copy_from_slice(&x[..h_dim]);
+    rms_norm(&mut x_norm[..h_dim], lw.attn_norm, config.rms_norm_eps);
+
+    // 2. The query projection. Q spans every query head laid end to end -- the
+    // file's `head_count x key_length`, which is not the stream width when the
+    // heads are decoupled from it.
+    gemv(lw.attn_q, lw.attn_weight_type, &x_norm[..h_dim], &mut q[..span], span, h_dim)?;
+
+    // 3. The per-head query norm, when the file declares one.
+    if !lw.attn_q_norm.is_empty() {
+        for head in 0..config.num_heads {
+            let at = head * hd;
+            rms_norm(&mut q[at..at + hd], lw.attn_q_norm, config.rms_norm_eps);
+        }
+    }
+
+    // 4. RoPE, per query head.
+    let rope_factors = if config.layer_is_sliding(block) {
+        None
+    } else {
+        rope_factors
+    };
+    for head in 0..config.num_heads {
+        let at = head * hd;
+        apply_rope(&mut q[at..at + hd], pos, hd, rope_theta, config.rope_pairing, rope_factors)?;
+    }
 
     // 6. Attention scores and softmax, then the weighted sum of values.
     //
@@ -4138,11 +4407,23 @@ pub fn run_block(
     // span handed probability mass to keys the model says this query does not
     // see.
     // The score scale is the architecture's own: `1 / sqrt(head_dim)` for the
-    // llama and Gemma 2/3 families, and exactly 1 for Gemma 4, whose reference
-    // attention scales nothing before the softmax.
+    // llama and Gemma 2/3 families, and exactly 1 for Gemma 4 and
+    // EmbeddingGemma 2, whose reference attention scales nothing before the
+    // softmax.
     let scale_att = config.attention_scale(hd);
-    let span_start = config.layer_attention_span_start(block, pos);
-    let span_end = pos + 1;
+    // WHY the span start is the family's own: a bidirectional graph's window is
+    // symmetric -- the query sees half a window back and half a window
+    // forward -- while the causal rule counts the window as the history before
+    // the query alone. Reading the causal start here gave a sliding layer a
+    // window twice as wide behind it as the file declares, which changed
+    // nothing until the run was long enough for the window to bite and then
+    // answered with a graph the file does not have.
+    let span_start = if config.is_bidirectional() {
+        config.layer_attention_span_start_bidirectional(block, pos)
+    } else {
+        config.layer_attention_span_start(block, pos)
+    };
+    let span_end = span_end.min(kv_cache.seq_len);
     debug_assert!(span_start < span_end, "the window never excludes the query itself");
     for value in attn_out[..span].iter_mut() {
         *value = 0.0f32;
@@ -7366,6 +7647,7 @@ pub mod tests {
         config.num_layers = 2;
         config.hidden_dim = 4;
         config.per_layer_input = Some(2);
+        config.per_layer_input_table = true;
         config.rms_norm_eps = 1e-6;
 
         // With no projection at all, the input is the token's own row scaled
@@ -7409,6 +7691,61 @@ pub mod tests {
                 let context = projection[at + i] * context_scale * scale * norm_weight[i];
                 let expected =
                     (context + token_row[at + i] * identity_scale) * sum_scale;
+                assert!(
+                    (out[at + i] - expected).abs() < 1e-5,
+                    "layer {} element {}: {} instead of {}",
+                    layer,
+                    i,
+                    out[at + i],
+                    expected
+                );
+            }
+        }
+    }
+
+    /// The per-layer input of a file that ships no identity table is the
+    /// model's projection alone: the context part, scaled and normalised, with
+    /// nothing added to it and no sum scale over it.
+    ///
+    /// WHY this is a separate case: the EmbeddingGemma 2 family's reference
+    /// runner builds its per-layer inputs from the projection alone -- its own
+    /// comment says they "come only from the projection" -- so adding an
+    /// identity term there would add a term the model never had, and the
+    /// `1 / sqrt(2)` that halves the sum of two variance-one terms would halve
+    /// a sum that has one term.
+    #[test]
+    fn test_a_file_without_an_identity_table_gets_the_projection_alone() {
+        let mut config = ModelConfig::default_test_config();
+        config.num_layers = 2;
+        config.hidden_dim = 4;
+        config.per_layer_input = Some(2);
+        config.per_layer_input_table = false;
+        config.rms_norm_eps = 1e-6;
+
+        let projection = [1.0f32, 2.0, 3.0, 4.0];
+        let norm_weight = [1.0f32, 1.0];
+        let mut out = [0.0f32; 4];
+        build_per_layer_inputs(
+            &projection,
+            &norm_weight,
+            &[],
+            &config,
+            &mut out,
+        )
+        .expect("the projection alone is a complete input");
+
+        let context_scale = 1.0 / f32_sqrt(4.0);
+        for layer in 0..2usize {
+            let at = layer * 2;
+            let mut mean_sq = 0.0f32;
+            for i in 0..2usize {
+                let value = projection[at + i] * context_scale;
+                mean_sq += value * value;
+            }
+            mean_sq /= 2.0;
+            let scale = 1.0 / f32_sqrt(mean_sq + 1e-6);
+            for i in 0..2usize {
+                let expected = projection[at + i] * context_scale * scale * norm_weight[i];
                 assert!(
                     (out[at + i] - expected).abs() < 1e-5,
                     "layer {} element {}: {} instead of {}",
@@ -7526,6 +7863,50 @@ pub mod tests {
             gemma2.attention_scale(32)
         );
         assert!(!gemma2.value_rms_norm);
+    }
+
+    /// The EmbeddingGemma 2 attention window is symmetric: a query sees half a
+    /// window of history and half a window of the future, and a full-attention
+    /// layer sees the whole run.
+    ///
+    /// WHY this is stated as its own case: the causal rule counts the declared
+    /// window as the history before the query alone, and reading that rule in a
+    /// bidirectional graph gave a sliding layer a window twice as wide behind it
+    /// as the file declares. Nothing showed the difference until a run was long
+    /// enough for the window to bite, and then the engine answered with a graph
+    /// the file does not have.
+    #[test]
+    fn test_the_bidirectional_window_is_symmetric_and_the_full_layer_sees_everything() {
+        let mut config = ModelConfig::default_test_config();
+        config.family = GraphFamily::GemmaEmbedding2;
+        config.attention_causal = Some(false);
+        config.num_layers = 2;
+        config.sliding_window = Some(1024);
+        config.sliding_window_pattern = {
+            let mut pattern = crate::gguf::PerLayerFlags::empty();
+            pattern.values[0] = true;
+            pattern.len = 2;
+            pattern
+        };
+        assert_eq!(config.sliding_window_pattern.len, 2);
+        assert!(config.is_bidirectional());
+
+        // A sliding layer: the query at 600 sees the positions from 88 to 600,
+        // which is half a window either side of it.
+        assert_eq!(config.layer_attention_span_start_bidirectional(0, 600), 88);
+        assert_eq!(config.layer_attention_span_end_bidirectional(0, 600, 700), 700);
+        assert_eq!(config.layer_attention_span_end_bidirectional(0, 600, 1000), 1000);
+        // The forward reach is half a window as well, and the run's own end
+        // stops it.
+        assert_eq!(config.layer_attention_span_end_bidirectional(0, 100, 700), 613);
+
+        // The causal rule is the other one: the whole window is history.
+        assert_eq!(config.attention_span_start(600), 600usize.saturating_add(1).saturating_sub(1024));
+        assert_eq!(config.attention_span_start(2000), 2000usize.saturating_add(1).saturating_sub(1024));
+
+        // A full-attention layer sees the whole run in both directions.
+        assert_eq!(config.layer_attention_span_start_bidirectional(1, 600), 0);
+        assert_eq!(config.layer_attention_span_end_bidirectional(1, 600, 700), 700);
     }
 
     /// The weightless normalisation normalises; the weighted one multiplies by
@@ -8078,11 +8459,292 @@ pub mod tests {
             out_again, out,
             "the same prompt answered differently the second time it was asked"
         );
+    }
 
+    /// Real published EmbeddingGemma 2 on the HOST engine -- the family's own
+    /// graph, the file's own bytes, and a vector compared with the published
+    /// checkpoint's.
+    ///
+    /// WHAT THIS IS: the development host running the shipping engine over the
+    /// published `embeddinggemma-2` bytes through the same
+    /// `weights::run_streamed_embedding` the service calls. It is NOT the guest:
+    /// nothing here is a device execution, and the run is labelled host-backed
+    /// wherever it is reported.
+    ///
+    /// WHAT IT PROVES: the family's graph runs -- the per-layer inputs from the
+    /// model's own projection, the bidirectional attention over the positions on
+    /// both sides, the 512-wide stream, and the file's own `output.weight`
+    /// projection to 768 -- and the vector it returns agrees with the published
+    /// checkpoint's vector for the same tokens.
+    ///
+    /// REFERENCE: the first eight components of the checkpoint's vector for the
+    /// token sequence `[2, 2202, 1]` -- the sequence the published tokenizer
+    /// produces for the text `hi`, the beginning-of-sequence, the token and the
+    /// end-of-sequence -- as `transformers` 5.25.1 computes them over the
+    /// published `google/embeddinggemma-2` checkpoint in float32. The agreement
+    /// is measured as the cosine over those components, because the file under
+    /// test is quantised and the checkpoint is not: the two are the same model
+    /// at two precisions, not two identical byte streams.
+    ///
+    /// GATING: absent file -> print "NOT VERIFIED" and skip (return), never panic,
+    /// so the suite stays green on a machine without the published weights.
+    #[test]
+    fn test_the_published_embedding_gemma_2_file_runs_and_matches_the_checkpoint() {
+        extern crate std as rust_std;
+
+        let Some(path) = crate::real_model_paths::embedding_gemma_2_artifact() else {
+            rust_std::println!(
+                "NOT VERIFIED: no published EmbeddingGemma 2 file found (place \
+                 embeddinggemma-2-UD-Q4_K_XL.gguf or embeddinggemma-2-Q8_0.gguf under \
+                 models). Skipping the real-model EmbeddingGemma 2 run."
+            );
+            return;
+        };
+
+        // The published tokenizer's own sequence for the text `hi`, unless the
+        // caller names another one: a longer sequence is how the family's
+        // sliding window and its per-layer rope are put under test.
+        let prompt: Vec<u32> = match rust_std::env::var("INTEROS_EG2_PROMPT") {
+            Ok(named) => named
+                .split(',')
+                .map(|part| {
+                    part.trim().parse::<u32>().unwrap_or_else(|error| {
+                        panic!("INTEROS_EG2_PROMPT holds a token that is not a number: {error}")
+                    })
+                })
+                .collect(),
+            Err(_) => alloc::vec![2u32, 2202, 1],
+        };
+        let (table, prefix, prefix_bytes) = crate::weights::tests::walk_the_installed_table(&path)
+            .unwrap_or_else(|why| panic!("the descriptor table of {path} never walked: {why}"));
+        let mut info_stream = crate::gguf::GgufStream::from_slice(&prefix);
+        let info = crate::gguf::read_model_info_stream(&mut info_stream)
+            .unwrap_or_else(|error| panic!("{path} did not configure the engine: {error:?}"));
+        // The budgets are stated here because the host has no device memory
+        // telemetry: the file's own geometry is what is under test, not what a
+        // guest with four gigabytes can carry. The depth is the sequence the
+        // caller named, so a sequence longer than the file's own context is
+        // refused by the file rather than cut here.
+        let depth = if prompt.len() > 64 { prompt.len() } else { 64 };
+        let config = ModelConfig::from_gguf_against(&info, depth, 2 * 1024 * 1024 * 1024, 2 * 1024 * 1024 * 1024)
+            .unwrap_or_else(|error| panic!("{path} was refused by the engine config: {error:?}"));
+        assert_eq!(config.family, GraphFamily::GemmaEmbedding2, "the file is not this family");
+        assert_eq!(config.hidden_dim, 512, "the family's stream is 512-wide");
+        assert_eq!(config.embedding_length_out, Some(768), "the file projects to 768");
+        assert_eq!(config.num_layers, 24, "the file states 24 blocks");
+        assert_eq!(config.per_layer_input, Some(512), "the per-layer inputs are 512-wide");
+        assert!(
+            !config.per_layer_input_table,
+            "this family ships no identity table, so the projection is the whole input"
+        );
+        assert!(config.is_bidirectional(), "this family attends in both directions");
         rust_std::println!(
-            "REFERENCE: no full-embedding reference available on this host; max abs error \
-             vs reference = N/A (the pooling head's arithmetic is proved against a host \
-             reference in weights::tests::test_the_installed_file_is_read_block_by_block_and_run)"
+            "REAL FILE {path}: descriptor table walked over {prefix_bytes} prefix bytes, \
+             family {:?}, depth {}",
+            config.family, config.seq_len
+        );
+        rust_std::println!(
+            "GEOMETRY: sliding window {:?}, sliding layers {:?}, head widths {:?}, kv heads {:?}, \
+             rope bases {:?}",
+            config.sliding_window,
+            (0..config.num_layers)
+                .filter(|layer| config.layer_is_sliding(*layer))
+                .collect::<Vec<usize>>(),
+            (0..config.num_layers)
+                .map(|layer| config.layer_head_dim(layer))
+                .collect::<Vec<usize>>(),
+            (0..config.num_layers)
+                .map(|layer| config.layer_kv_heads(layer))
+                .collect::<Vec<usize>>(),
+            (0..config.num_layers)
+                .map(|layer| config.layer_rope_theta(layer))
+                .collect::<Vec<f32>>(),
+        );
+
+        let source = crate::weights::tests::HostFileSource {
+            file: rust_std::fs::File::open(&path)
+                .unwrap_or_else(|error| panic!("{path} could not be opened: {error}")),
+        };
+        let mut reader = crate::weights::WeightReader::new(table, source);
+        let final_norm = reader
+            .load_final_norm(config.hidden_dim)
+            .unwrap_or_else(|error| panic!("output_norm reads: {error:?}"));
+        let mut scratch = Scratch::new(&config).expect("the run's scratch is under budget");
+        let mut kv_cache = KvCache::new(&config).expect("the run's cache is under budget");
+
+        // The published tokenizer's own sequence for the text `hi`, unless the
+        // caller names another one: a longer sequence is how the family's
+        // sliding window and its per-layer rope are put under test.
+        let mut out: Vec<f32> = alloc::vec![0.0f32; 768];
+        let mut row: Vec<u8> = Vec::new();
+        let started = rust_std::time::Instant::now();
+        let (report, head_applied) = crate::weights::run_streamed_embedding(
+            &mut reader,
+            &config,
+            &prompt,
+            &mut scratch,
+            &mut kv_cache,
+            &final_norm,
+            &mut row,
+            &mut out,
+        )
+        .unwrap_or_else(|error| panic!("the published file failed to run the graph: {error:?}"));
+        assert!(head_applied, "the file's output projection was not applied");
+        assert_eq!(report.positions, prompt.len());
+        assert_eq!(report.blocks_run, prompt.len() * config.num_layers);
+
+        assert_eq!(out.len(), 768, "the embedding is not 768-wide");
+        assert!(
+            out.iter().all(|v| v.is_finite()),
+            "the embedding holds a non-finite value"
+        );
+        let mut sq = 0.0f64;
+        for &v in out.iter() {
+            sq += v as f64 * v as f64;
+        }
+        assert!(
+            (sq - 1.0).abs() < 0.01,
+            "the embedding is not L2-normalised (squared length {sq})"
+        );
+
+        // The checkpoint's vector for the same tokens, as `transformers` computes
+        // it over the published float32 checkpoint. These eight numbers belong
+        // to the published sequence, so they are compared only when that is the
+        // sequence that ran.
+        let published_sequence = prompt == [2u32, 2202, 1];
+        let reference = [
+            -0.035360f32, 0.000381, 0.034921, -0.015175, -0.008667, 0.005438, -0.004254,
+            0.008019,
+        ];
+        let mut dot = 0.0f64;
+        let mut ref_sq = 0.0f64;
+        let mut own_sq = 0.0f64;
+        for index in 0..reference.len() {
+            dot += out[index] as f64 * reference[index] as f64;
+            ref_sq += reference[index] as f64 * reference[index] as f64;
+            own_sq += out[index] as f64 * out[index] as f64;
+        }
+        let cosine = dot / (ref_sq.sqrt() * own_sq.sqrt());
+        rust_std::println!(
+            "REAL EMBEDDING (host-backed, NOT guest): prompt {prompt:?}, {} positions x {} \
+             blocks, {} tensors, {} bytes read, output projection applied, in {:?}",
+            report.positions,
+            config.num_layers,
+            report.tensors_read,
+            report.bytes_read,
+            started.elapsed()
+        );
+        rust_std::println!(
+            "EMBEDDING[0..8] = [{:.6}, {:.6}, {:.6}, {:.6}, {:.6}, {:.6}, {:.6}, {:.6}], \
+             squared length {:.7}",
+            out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7], sq
+        );
+        rust_std::println!(
+            "CHECKPOINT COMPARISON: cosine over the first eight components = {cosine:.6} \
+             (checkpoint: [{:.6}, {:.6}, {:.6}, {:.6}, {:.6}, {:.6}, {:.6}, {:.6}])",
+            reference[0], reference[1], reference[2], reference[3], reference[4], reference[5],
+            reference[6], reference[7]
+        );
+        if published_sequence {
+            assert!(
+                cosine > 0.99,
+                "the engine's vector and the checkpoint's disagree (cosine {cosine})"
+            );
+        } else {
+            rust_std::println!(
+                "CHECKPOINT COMPARISON over the written-down eight: not applicable to a named \
+                 sequence; the comparison below is the one that speaks"
+            );
+        }
+
+        // The whole vector, written down when the caller asks for it: a run
+        // that is compared against several references needs the numbers, not
+        // only the cosine.
+        if let Ok(named) = rust_std::env::var("INTEROS_EG2_DUMP_VECTOR") {
+            let mut text = rust_std::string::String::new();
+            for value in out.iter() {
+                text.push_str(&rust_std::format!("{value}\n"));
+            }
+            rust_std::fs::write(&named, text)
+                .unwrap_or_else(|error| panic!("{named} could not be written: {error}"));
+        }
+
+        // The whole vector, when the checkpoint's is on this host: the eight
+        // components above are the published numbers written down, and this is
+        // the same comparison over all 768 of them.
+        if let Ok(named) = rust_std::env::var("INTEROS_EG2_REFERENCE_TXT") {
+            let text = rust_std::fs::read_to_string(&named)
+                .unwrap_or_else(|error| panic!("{named} could not be read: {error}"));
+            let mut values: Vec<f32> = Vec::new();
+            for line in text.lines() {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                values.push(
+                    line.parse::<f32>()
+                        .unwrap_or_else(|error| panic!("{named} holds a number that is not one: {error}")),
+                );
+            }
+            assert_eq!(values.len(), out.len(), "the reference vector is not 768-wide");
+            let mut dot = 0.0f64;
+            let mut ref_sq = 0.0f64;
+            let mut own_sq = 0.0f64;
+            for index in 0..values.len() {
+                dot += out[index] as f64 * values[index] as f64;
+                ref_sq += values[index] as f64 * values[index] as f64;
+                own_sq += out[index] as f64 * out[index] as f64;
+            }
+            let full_cosine = dot / (ref_sq.sqrt() * own_sq.sqrt());
+        rust_std::println!(
+            "CHECKPOINT COMPARISON over all 768 components: cosine = {full_cosine:.12}"
+            );
+            assert!(
+                full_cosine > 0.99,
+                "the engine's vector and the checkpoint's disagree (cosine {full_cosine})"
+            );
+        } else {
+            rust_std::println!(
+                "CHECKPOINT COMPARISON over all 768 components: NOT VERIFIED (set \
+                 INTEROS_EG2_REFERENCE_TXT to the checkpoint's 768 numbers)"
+            );
+        }
+
+        // The measurement a suite reads: the run's own numbers, in one line, so
+        // a case can assert the run rather than a remembered value.
+        rust_std::println!(
+            "EMBEDDING MEASURED: bytes={} positions={} blocks={} width={} head=output-projection \
+             norm={:.6} first={:.6},{:.6},{:.6},{:.6}",
+            report.bytes_read,
+            report.positions,
+            report.blocks_run / report.positions.max(1),
+            out.len(),
+            sq,
+            out[0],
+            out[1],
+            out[2],
+            out[3],
+        );
+
+        // Determinism: the same prompt over the reused scratch and cache returns
+        // the identical vector.
+        let mut out_again: Vec<f32> = alloc::vec![0.0f32; 768];
+        let mut row_again: Vec<u8> = Vec::new();
+        let (_again, head_again) = crate::weights::run_streamed_embedding(
+            &mut reader,
+            &config,
+            &prompt,
+            &mut scratch,
+            &mut kv_cache,
+            &final_norm,
+            &mut row_again,
+            &mut out_again,
+        )
+        .expect("the published file runs the graph a second time");
+        assert!(head_again, "the second run did not apply the head");
+        assert_eq!(
+            out_again, out,
+            "the same prompt answered differently the second time it was asked"
         );
     }
 }

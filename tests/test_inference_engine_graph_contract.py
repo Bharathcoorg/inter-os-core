@@ -139,6 +139,34 @@ def string_list(source: str, declaration: str) -> list:
     return re.findall(r'"([^"]+)"', body)
 
 
+def block_phases(source: str) -> dict:
+    """The block's phases, in the order the dispatcher calls them.
+
+    WHY the dispatcher is followed rather than one function read: a block that
+    caches every position's keys before the first position attends has to be
+    two steps, and a detector that read only the step it found would report a
+    graph the run does not have. The dispatcher names the phases and the order
+    it calls them in, and the phases' own bodies carry the arithmetic.
+
+    WHY the order is part of the answer: the key/value phase runs first because
+    a bidirectional run has to cache every position's keys and values before any
+    position attends over them.
+    """
+    dispatcher = without_comments(function_body(source, "pub fn run_block("))
+    phases = {}
+    order = []
+    for match in re.finditer(r"run_block_(\w+)\(", dispatcher):
+        name = match.group(1)
+        if name in phases:
+            continue
+        phases[name] = without_comments(function_body(source, f"pub fn run_block_{name}("))
+        order.append(name)
+    assert order, "the block dispatcher calls no phase, so the graph is nowhere"
+    geometry = without_comments(function_body(source, "fn block_geometry("))
+    return {"dispatcher": dispatcher, "phases": phases, "order": order,
+            "geometry": geometry}
+
+
 def dtype_ids_sized(source: str) -> list:
     """The dtype ids `quantised_row_bytes` answers a row width for."""
     body = function_body(source, "pub fn quantised_row_bytes(")
@@ -292,14 +320,15 @@ def test_the_loader_looks_for_the_thirteen_tensors_the_file_declares():
     # ships; the loader is allowed to take them as optional and the graph has to
     # notice when they are there.
     inference = read("inference.rs")
-    block = function_body(inference, "pub fn run_block(")
+    block = block_phases(inference)
+    graph = "\n".join(block["phases"][name] for name in block["order"])
     for field in (
         "attn_norm", "attn_q", "attn_k", "attn_v", "attn_q_norm", "attn_k_norm",
         "attn_o", "post_attn_norm", "ffn_norm", "ffn_gate", "ffn_up", "ffn_down",
         "post_ffn_norm",
     ):
-        assert f"lw.{field}" in block, (
-            f"run_block never touches lw.{field}, so a tensor the file declares is "
+        assert f"lw.{field}" in graph, (
+            f"the block never touches lw.{field}, so a tensor the file declares is "
             "being loaded and not used -- or was dropped from the graph"
         )
 
@@ -311,31 +340,53 @@ def test_the_block_graph_is_the_steps_the_declared_architecture_names():
     sequence, and the same calls in the wrong order are a different model. A
     normalisation moved after the residual add, or a second RMSNorm left out of the
     pre-feed-forward position, changes the numbers without changing a single count.
+
+    WHY the order is read per phase: the block is two steps -- the key/value
+    phase that caches a position, and the attention phase that attends over the
+    cache -- and the step order is the order *within* each phase, with the
+    phases themselves ordered by the dispatcher. A detector that flattened the
+    two into one text would read the key's rotation after the query's, which is
+    the opposite of what the run does: the key and value of every position are
+    cached first, because a bidirectional run attends over positions that have
+    not been asked for yet.
     """
-    block = without_comments(function_body(read("inference.rs"), "pub fn run_block("))
+    graph = block_phases(read("inference.rs"))
+    phases = graph["phases"]
+    order = graph["order"]
+    assert order[0] == "key_value" and order[-1] == "attend", (
+        f"the block's phases run in the order {order}, not the key/value phase "
+        "before the attention phase"
+    )
+    key_value = phases["key_value"]
+    attend = phases["attend"]
     for step in (
         "rms_norm(",           # 1. pre-attention norm
-        "gemv(",               # 2. q, k, v
-        "apply_rope(&mut q",   # 4. RoPE over the query heads the file declares
-        "apply_rope(&mut k",   # 4. and over the key head it holds
-        "kv_cache.write(",     # 5. the one key/value head, cached
-        "softmax(",            # 6. scores normalised over the declared span
-        "swiglu(",             # 8. gate and up, multiplied
+        "gemv(",               # 2. k, v
+        "apply_rope(&mut k",   # 3. RoPE over the key head it holds
+        "kv_cache.write(",     # 4. the key/value heads, cached
     ):
-        assert step in block, f"the block graph no longer contains {step!r}"
-
-    ordering = [
-        block.index("rms_norm("),
-        block.index("gemv("),
-        block.index("apply_rope(&mut q"),
-        block.index("apply_rope(&mut k"),
-        block.index("kv_cache.write("),
-        block.index("softmax("),
-        block.index("swiglu("),
-    ]
-    assert ordering == sorted(ordering), (
-        f"the block's steps are out of the order the architecture states: {ordering}"
-    )
+        assert step in key_value, (
+            f"the key/value phase no longer contains {step!r}"
+        )
+    for step in (
+        "rms_norm(",           # 5. pre-attention norm, over the same stream
+        "gemv(",               # 6. q
+        "apply_rope(&mut q",   # 7. RoPE over the query heads the file declares
+        "softmax(",            # 8. scores normalised over the declared span
+        "swiglu(",             # 9. gate and up, multiplied
+    ):
+        assert step in attend, (
+            f"the attention phase no longer contains {step!r}"
+        )
+    for phase, steps in (
+        (key_value, ["rms_norm(", "gemv(", "apply_rope(&mut k", "kv_cache.write("]),
+        (attend, ["rms_norm(", "gemv(", "apply_rope(&mut q", "softmax(", "swiglu("]),
+    ):
+        ordering = [phase.index(step) for step in steps]
+        assert ordering == sorted(ordering), (
+            f"a phase's steps are out of the order the architecture states: {ordering}"
+        )
+    block = key_value + "\n" + attend
     # Every norm the file declares per block has to be the argument of a
     # normalisation, not merely a field the loader happens to fill: dropping one
     # `rms_norm` call leaves the block running and the numbers wrong.
@@ -374,11 +425,18 @@ def test_grouped_query_attention_is_folded_and_more_than_one_kv_head_is_refused(
         "the refusal no longer names the key the file declared"
     )
 
-    block = function_body(read("inference.rs"), "pub fn run_block(")
+    block = "\n".join(
+        block_phases(read("inference.rs"))["phases"][name]
+        for name in block_phases(read("inference.rs"))["order"]
+    )
     assert "for head in 0..config.num_heads" in block, (
         "the block stopped walking the query heads the file declares"
     )
-    assert "config.num_kv_heads" in block, (
+    # The key/value head count is the file's own declaration, read per layer:
+    # a file states a head count per layer, and the block has to take the count
+    # that layer declared rather than the widest the file states anywhere.
+    geometry = block_phases(read("inference.rs"))["geometry"]
+    assert "config.layer_kv_heads(" in geometry or "config.num_kv_heads" in block, (
         "the block no longer reads the key/value head count off the file's declaration"
     )
 
@@ -400,9 +458,6 @@ HEAD_ORDER = [
     "load_block",
     "run_block",
     "rms_norm(",
-    "mean_of(",
-    "run_pooling_head",
-    "l2_normalise(",
 ]
 
 
@@ -414,6 +469,12 @@ def test_the_streamed_run_walks_the_file_in_the_order_the_file_is_built():
     step last. Normalising before the head rescales an input the linear layers were
     trained on, and pooling after the head means the head ran on one position
     instead of the sentence.
+
+    WHY the head is read per branch: a file that states an `embedding_length_out`
+    projects the mean through its own `output.weight` -- a matrix, so the mean
+    commutes with it -- and a file that ships a pooling head runs a two-matrix map
+    with a non-linearity over the mean. The two are different architectures, so
+    each branch's own order is pinned, and each branch ends in its own L2 step.
     """
     body = function_body(read("weights.rs"), "pub fn run_streamed_embedding<S: PositionRead>(")
     positions = []
@@ -422,6 +483,22 @@ def test_the_streamed_run_walks_the_file_in_the_order_the_file_is_built():
         positions.append(body.index(step))
     assert positions == sorted(positions), (
         f"the run's steps are out of order: {dict(zip(HEAD_ORDER, positions))}"
+    )
+    first_mean = body.index("mean_of(")
+    second_mean = body.index("mean_of(", first_mean + 1)
+    first_l2 = body.index("l2_normalise(")
+    last_l2 = body.rindex("l2_normalise(")
+    # The projection branch: the file's own `output.weight`, then the mean, then
+    # the L2 step.
+    assert body.index("load_output_head") < first_mean < first_l2, (
+        "the output projection branch no longer runs the file's own head, then the "
+        "mean, then the L2 step"
+    )
+    # The pooling-head branch: the file's own `dense_2`/`dense_3`, then the mean,
+    # then the head, then the L2 step.
+    assert body.index("has_pooling_head") < second_mean < body.index("run_pooling_head") < last_l2, (
+        "the pooling branch no longer runs the mean, then the file's own head, "
+        "then the L2 step"
     )
     assert "kv_cache.len = pos + 1" in body, (
         "the cache length is not advanced per position, so the next prompt inherits "
@@ -436,16 +513,20 @@ def test_the_streamed_run_walks_the_file_in_the_order_the_file_is_built():
 def test_the_callers_vector_width_is_refused_before_the_file_is_read():
     """A destination narrower than the model is a refusal, not a truncation.
 
-    WHY first: `out.len() < h_dim` is the difference between a 768-number answer and
-    a 512-number prefix of one handed back as the whole embedding, and the check
+    WHY first: `out.len() < out_width` is the difference between a 768-number answer
+    and a 512-number prefix of one handed back as the whole embedding, and the check
     that makes it a refusal has to sit ahead of the scratch budget, the cache shape
     and the first positioned read. A caller asking for less than the model gives is
     answered by the status code, not by a shorter vector.
+
+    WHY the width is the file's own: a file that states an `embedding_length_out`
+    answers in that width over a narrower stream, and the caller's buffer has to
+    hold the width the vector leaves with, not the width the stream runs in.
     """
     body = without_comments(
         function_body(read("weights.rs"), "pub fn run_streamed_embedding<S: PositionRead>(")
     )
-    guard = body.index("if out.len() < h_dim")
+    guard = body.index("if out.len() < out_width")
     assert body.index("check_scratch_budget") > guard, (
         "the scratch budget is now consulted before the caller's width, so an "
         "impossible request still costs the device a sizing pass"

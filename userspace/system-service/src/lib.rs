@@ -60,6 +60,29 @@ pub(crate) mod real_model_paths {
         resolve(&["embeddinggemma-300M-Q8_0.gguf"])
     }
 
+    /// The published EmbeddingGemma 2 artifact: the family whose graph is a
+    /// per-layer input family, a bidirectional attention and an `output.weight`
+    /// projection, so it is a different file from the predecessor above.
+    ///
+    /// WHY its own resolver: the generic variable names whichever file the
+    /// caller means, and this family's case has to run against its own bytes
+    /// or it is not this family's case at all. The generic variable is
+    /// deliberately not consulted here: an environment that names the
+    /// predecessor's file would otherwise hand this family's case the
+    /// predecessor's bytes, and the case would then measure a graph that is
+    /// not the one it claims to walk.
+    pub(crate) fn embedding_gemma_2_artifact() -> Option<host_std::string::String> {
+        if let Ok(named) = host_std::env::var("INTEROS_REAL_GGUF_EG2_PATH") {
+            if host_std::path::Path::new(&named).exists() {
+                return Some(named);
+            }
+        }
+        resolve_named(&[
+            "embeddinggemma-2-UD-Q4_K_XL.gguf",
+            "embeddinggemma-2-Q8_0.gguf",
+        ])
+    }
+
     /// Any published artifact the GGUF reader's geometry cases accept.
     pub(crate) fn any_artifact() -> Option<host_std::string::String> {
         resolve(&[
@@ -90,6 +113,15 @@ pub(crate) mod real_model_paths {
                 return Some(named);
             }
         }
+        resolve_named(names)
+    }
+
+    /// The same search without the generic variable.
+    ///
+    /// WHY it is separate: the generic variable names whichever file the caller
+    /// means, and a case that has to run against one *family's* bytes cannot
+    /// accept the other family's file that the variable happens to name.
+    fn resolve_named(names: &[&str]) -> Option<host_std::string::String> {
         for name in names {
             for directory in DIRECTORIES {
                 let candidate = alloc::format!("{directory}/{name}");
@@ -4698,6 +4730,13 @@ pub(crate) struct FileEmbedReport {
     /// means the vector is the pooled pre-head residual stream, which is not the
     /// published model's final embedding and must not be reported as one.
     pub(crate) head_applied: bool,
+    /// Whether the applied head was the file's own `output.weight` projection
+    /// over a narrower stream, rather than a pooling matrix.
+    ///
+    /// WHY the notice names the head: two different heads produce two different
+    /// vectors from the same blocks, and a reader told only "a head was
+    /// applied" cannot tell which one the number came from.
+    pub(crate) output_projection: bool,
 }
 
 /// Why the installed file did not answer.
@@ -4950,7 +4989,12 @@ pub(crate) fn run_installed_embedding(
             config.seq_len, config.declared_seq_len
         ));
     }
-    if config.hidden_dim > out.len() {
+    // The width the file's own output head produces. A file that declares
+    // `embedding_length_out` answers in that width over a narrower stream, and
+    // the buffer the caller holds has to be that wide or the run is refused
+    // rather than quietly truncated.
+    let out_width = config.embedding_length_out.unwrap_or(config.hidden_dim);
+    if out_width > out.len() {
         let _ = std::fs_close(fd);
         return Err(FileEmbedError::Config(InferenceError::BufferTooSmall));
     }
@@ -4986,18 +5030,19 @@ pub(crate) fn run_installed_embedding(
         &mut kv_cache,
         &final_norm,
         &mut row,
-        &mut out[..config.hidden_dim],
+        &mut out[..out_width],
     );
     let _ = std::fs_close(fd);
 
     match ran {
         Ok((run, head_applied)) => Ok(FileEmbedReport {
-            hidden_dim: config.hidden_dim,
+            hidden_dim: out_width,
             positions: run.positions,
             blocks_run: run.blocks_run,
             tensors_read: run.tensors_read,
             bytes_read: run.bytes_read,
             head_applied,
+            output_projection: config.embedding_length_out.is_some(),
         }),
         Err(error) => Err(FileEmbedError::Load(error)),
     }
@@ -7327,7 +7372,11 @@ pub fn handle_ipc_inference_query(
     notice.number(report.hidden_dim as u32);
     notice.word(b" wide, ");
     if report.head_applied {
-        notice.word(b"pooling head applied, L2-normalised]");
+        if report.output_projection {
+            notice.word(b"output projection applied, L2-normalised]");
+        } else {
+            notice.word(b"pooling head applied, L2-normalised]");
+        }
     } else {
         notice.word(b"PRE-HEAD: this file declares no pooling head]");
     }

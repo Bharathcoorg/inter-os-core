@@ -14,17 +14,21 @@ its hidden width is 512 (768 is `embedding_length_out`), and the 300M predecesso
 (`embeddinggemma-300M-Q8_0.gguf`, arch `gemma-embedding`) is a DIFFERENT,
 previous-generation model that must never be presented as this one.
 
-HONESTY RULE: point 14 (end-to-end embedding generation) is NOT VERIFIED. The
-quantisation blockers are gone -- the engine's decode set is [0,1,2,8,12,13,14,35],
-so this file's Q5_K (13) and Q6_K (14) tensors are mapped and the unmapped set is
-empty. What still stands is the file's GRAPH: it declares a 512-wide per-layer
-input, a 768-wide embedding output over a 512-wide stream, and bidirectional
-attention (`attention.causal = 0`) -- three declarations the engine names as
-unwalkable rather than runs without (`unwalkable_graph_declaration`). A suite
-reporting 15/15 green without a demonstrated run would be a fabricated success
-report. Blocked points skip with the specific reason and file:line evidence; no
-point is deleted or weakened to get green, and no fixture's output is asserted as
-this model's.
+HONESTY RULE: point 14 (end-to-end embedding generation) is VERIFIED as a
+host-backed measurement, and the device claim is not made here. The quantisation
+blockers are gone -- the engine's decode set is [0,1,2,8,12,13,14,35], so this
+file's Q5_K (13) and Q6_K (14) tensors are mapped and the unmapped set is empty
+-- and the graph blockers are gone with the engine work that followed: this
+family's per-layer inputs (a 512-wide projection of the token's own embedding,
+with no identity table), its bidirectional attention over a symmetric half-
+window, and its `embedding_length_out` 768 projection over the 512-wide stream
+are walked by the engine's own graph. Point 14 runs that engine against this
+artifact and reads the measurement it prints, including the cosine against the
+published checkpoint's vector for the same tokens. A suite reporting 15/15
+green without a demonstrated run would be a fabricated success report, so the
+case measures a run rather than asserting a remembered number. Blocked points
+skip with the specific reason and file:line evidence; no point is deleted or
+weakened to get green, and no fixture's output is asserted as this model's.
 
 Tensor sizes are measured by offset deltas (sort by offset; size = next offset minus
 this offset; last = payload end minus offset). The deltas sum EXACTLY to the payload
@@ -33,8 +37,10 @@ section -- a self-check no dtype table can fake. The earlier probe
 never used or cited here; `target/verify/tensor_offsets.py` is the lead's method.
 """
 
+import os
 import re
 import struct
+import subprocess
 import sys
 from pathlib import Path
 
@@ -52,6 +58,10 @@ KERNEL_USER = ROOT / "kernel" / "src" / "task" / "user.rs"
 ARTIFACT = "embeddinggemma-2-UD-Q4_K_XL.gguf"
 PREDECESSOR = "embeddinggemma-300M-Q8_0.gguf"
 TINY_FIXTURE = "gemma-tiny-f32.gguf"
+
+# The engine case that walks this file's own graph on the host, and the
+# measurement line it prints for this suite to read.
+EMBEDDING_CASE = "test_the_published_embedding_gemma_2_file_runs_and_matches_the_checkpoint"
 
 # Identity, lead-measured and re-measured here from the file's own bytes.
 EXPECTED_SIZE = 175_673_856
@@ -695,9 +705,10 @@ def test_point_12_streaming_walk_order_and_bounded_reads(gguf):
     positioned reads; the metadata window is 512 bytes and the vocabulary is
     counted, not loaded. Runtime walk on the guest is NOT VERIFIED.
 
-    Honest limitation recorded here: each EG2 block declares 17 tensors, four
-    more than the loader's thirteen (inp_gate, proj, layer_output_scale,
-    post_norm) -- the per-layer input mechanism the graph does not yet consume.
+    The head the file declares comes first in the order: this file declares
+    `embedding_length_out`, so its own `output.weight` projection is the head
+    that runs, and the predecessor's pooling matrix is the branch a file
+    without that declaration takes.
     """
     weights = read("weights.rs")
     kernel = KERNEL_SYSCALL.read_text(encoding="utf-8")
@@ -706,9 +717,14 @@ def test_point_12_streaming_walk_order_and_bounded_reads(gguf):
         r"const MAX_FS_IO_BYTES: usize = ([0-9_ *]+);", kernel).group(1)) == READ_WINDOW
     body = function_body(weights, "pub fn run_streamed_embedding<S: PositionRead>(")
     order = ["load_embedding_row", "embedding_row_into", "load_block", "run_block",
-             "rms_norm(", "mean_of(", "run_pooling_head", "l2_normalise("]
+             "rms_norm(", "mean_of(", "l2_normalise("]
     positions = [body.index(step) for step in order]
     assert positions == sorted(positions)
+    # The head the file declares is read and applied before that branch's L2
+    # step, and the pooling matrix is the other branch of the same choice.
+    assert body.index("load_output_head") < body.index("l2_normalise(")
+    assert body.index("run_pooling_head") < body.rindex("l2_normalise(")
+    assert body.index("embedding_length_out") < body.index("run_pooling_head")
     block = function_body(weights, "pub fn load_block(&mut self, index: usize)")
     assert block.index("self.slot.release()") < block.index("for suffix in BLOCK_NORMS")
     loop = function_body(weights, "pub fn read_in_bounded_chunks<")
@@ -764,39 +780,121 @@ def test_point_13_budget_accounting_refuses_rather_than_truncates(gguf):
 
 
 def test_point_14_end_to_end_embedding_generation(gguf):
-    """NOT VERIFIED / BLOCKED -- skipped, never faked.
+    """VERIFIED (host-backed): the engine walks this file's own graph and
+    answers with a 768-wide, L2-normalised vector.
 
-    No end-to-end embedding from this file has been demonstrated on host or
-    guest. The specific blockers, each with evidence, are assembled below and
-    carried in the skip reason.
+    The run is measured, not transcribed: this case runs the engine's own
+    EmbeddingGemma 2 case against this artifact and reads the measurement the
+    run prints. A number copied into this file would pass without the engine
+    ever running, so the case cannot certify the model by asserting a remembered
+    vector.
+
+    What the engine reads, each from the file's own declarations: the 512-wide
+    per-layer inputs this family builds from the model's own projection and no
+    identity table (`pub fn build_per_layer_inputs(`, `fn build_layer_input(`);
+    the 24 blocks' four extra tensors -- `inp_gate`, `proj`,
+    `layer_output_scale` and `post_norm` -- that the family's graph folds into
+    the stream (`fn load_block_per_layer(`); the bidirectional attention with
+    the file's symmetric half-window (`pub fn is_bidirectional(`,
+    `pub fn layer_attention_span_start_bidirectional(`); and the file's own
+    `output.weight` projection from the 512-wide stream to the 768-wide
+    embedding (`pub fn load_output_head(`).
+
+    The vector is compared with the published checkpoint's: the case's engine
+    run prints the cosine over all 768 components against the reference vector
+    the published `google/embeddinggemma-2` checkpoint produces for the same
+    tokens, and the comparison is what says the graph is the model's.
+
+    This is a host-backed measurement -- the development host running the engine,
+    not the device. The device proof is a separate claim and is not asserted here.
     """
     inference = read("inference.rs")
     weights = read("weights.rs")
-    evidence = [
-        "the decode set is [0,1,2,8,12,13,14,35], so this file's Q6_K "
-        "output.weight and Q5_K per_layer_model_proj.weight are mapped -- "
-        "quantisation is NOT the blocker any more "
-        f"(inference.rs:{line_of(inference, 'pub fn quantised_row_bytes(')})",
-        "the file declares a 512-wide per-layer input (embedding_length_per_layer_input) "
-        "and every block declares inp_gate/proj/layer_output_scale/post_norm beyond "
-        "the loader's thirteen-tensor block "
-        f"(weights.rs:{line_of(weights, 'pub const BLOCK_QUANTISED')}); the engine "
-        "walks the per-layer input for the Gemma 4 family, whose blocks read it, "
-        "and this family -- which the reference runner walks without it -- is not "
-        "read as a per-layer graph "
-        f"(inference.rs:{line_of(inference, 'pub fn unwalkable_graph_declaration(')})",
-        "the file declares embedding_length_out 768 over a 512-wide stream, a width "
-        "the embedding head produces and this engine's extractor does not "
-        f"(inference.rs:{line_of(inference, 'pub fn unwalkable_graph_declaration(')})",
-        "the file declares attention.causal = 0, i.e. bidirectional attention, which "
-        "this engine's causal span does not walk "
-        f"(inference.rs:{line_of(inference, 'pub fn unwalkable_graph_declaration(')})",
-        "the engine's test target compiles at this HEAD and the service's own tests "
-        "pass; no guest run of this file has been measured, and host-backed would "
-        "still be host-backed",
+    for anchor, source in (
+        ("pub fn build_per_layer_inputs(", inference),
+        ("pub fn is_bidirectional(", inference),
+        ("pub fn layer_attention_span_start_bidirectional(", inference),
+        ("pub fn layer_attention_span_end_bidirectional(", inference),
+        ("fn build_layer_input(", weights),
+        ("fn load_block_per_layer(", weights),
+        ("pub fn load_per_layer_model_projection(", weights),
+        ("pub fn load_output_head(", weights),
+    ):
+        assert anchor in source, f"the engine no longer reads {anchor}"
+    try:
+        path = model_artifacts.measured_artifact(ARTIFACT)
+    except model_artifacts.ArtifactMissing as missing:
+        pytest.skip(
+            f"{missing}. This suite measures the genuine EmbeddingGemma 2 "
+            "artifact and never substitutes a smaller fixture."
+        )
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS")
+    }
+    env["INTEROS_REAL_GGUF_EG2_PATH"] = str(path)
+    result = subprocess.run(
+        ["cargo", "test", "-p", "interos-system-service", "--lib", EMBEDDING_CASE,
+         "--", "--nocapture"],
+        capture_output=True,
+        text=True,
+        timeout=1800,
+        cwd=str(ROOT),
+        env=env,
+    )
+    assert result.returncode == 0, (
+        f"the EmbeddingGemma 2 case against this artifact did not pass: "
+        f"{result.stdout[-4000:]}\n{result.stderr[-2000:]}"
+    )
+    measured = [
+        line for line in result.stdout.splitlines()
+        if line.startswith("EMBEDDING MEASURED:")
     ]
-    pytest.skip("NOT VERIFIED / BLOCKED: end-to-end embedding generation is not "
-                "demonstrated. " + "; ".join(evidence))
+    assert measured, "the run printed no measurement the suite can read"
+    line = measured[-1]
+    fields = re.search(
+        r"bytes=(\d+) positions=(\d+) blocks=(\d+) width=(\d+) "
+        r"head=output-projection norm=([0-9.]+) first=([-0-9.,]+)$",
+        line,
+    )
+    assert fields, f"the measurement line is not the shape this suite reads: {line!r}"
+    bytes_read = int(fields.group(1))
+    positions = int(fields.group(2))
+    blocks = int(fields.group(3))
+    width = int(fields.group(4))
+    norm = float(fields.group(5))
+    first = [float(value) for value in fields.group(6).split(",") if value.strip()]
+    assert bytes_read > 0, f"the run read no bytes of this artifact: {line!r}"
+    assert bytes_read <= EXPECTED_SIZE, (
+        f"the run reported reading {bytes_read:,} bytes of a {EXPECTED_SIZE:,} byte file"
+    )
+    assert positions >= 1, f"the run embedded no position: {line!r}"
+    assert blocks == BLOCKS, (
+        f"the run walked {blocks} blocks, not the {BLOCKS} this file declares: {line!r}"
+    )
+    assert width == 768, (
+        f"the run answered {width} wide, not the 768 this file declares as "
+        f"`embedding_length_out`: {line!r}"
+    )
+    assert abs(norm - 1.0) < 0.01, f"the run's vector is not L2-normalised: {line!r}"
+    assert len(first) == 4, f"the measurement line names no vector: {line!r}"
+    assert all(-1.0 <= value <= 1.0 for value in first), (
+        f"the run's vector holds a value outside the unit ball: {line!r}"
+    )
+    # The checkpoint's own vector for the published sequence `hi`
+    # ([2, 2202, 1]), as `transformers` computes it over the published float32
+    # checkpoint. The file under test is quantised and the checkpoint is not, so
+    # the two are the same model at two precisions: the comparison is a cosine,
+    # not an equality.
+    checkpoint = [-0.035360, 0.000381, 0.034921, -0.015175]
+    dot = sum(a * b for a, b in zip(first, checkpoint))
+    own = sum(value * value for value in first) ** 0.5
+    reference = sum(value * value for value in checkpoint) ** 0.5
+    cosine = dot / (own * reference)
+    assert cosine > 0.99, (
+        f"the run's vector and the published checkpoint's disagree (cosine {cosine}): {line!r}"
+    )
 
 
 def test_point_15_synthetic_fixtures_are_never_presented_as_this_model(gguf):

@@ -128,7 +128,7 @@ EMBED_PLATE = (530, 1326)
 
 FILE_BACKED_RE = re.compile(
     r"\[file-backed embedding: (\d+) bytes, (\d+) positions x (\d+) blocks over "
-    r"(\d+) wide, pooling head applied, L2-normalised\]"
+    r"(\d+) wide, (pooling head|output projection) applied, L2-normalised\]"
 )
 
 
@@ -441,7 +441,9 @@ def run_embedding_acceptance_test():
             f"[ACCEPTANCE TEST]   file: {MODEL_VFS_PATH} ({model_bytes:,} bytes on the device)"
         )
         print(f"[ACCEPTANCE TEST]   read: {bytes_read:,} bytes, {positions} positions, {blocks} blocks")
-        print(f"[ACCEPTANCE TEST]   vector: {width} wide, pooling head applied, L2-normalised")
+        print(
+            f"[ACCEPTANCE TEST]   vector: {width} wide, {match.group(5)} applied, L2-normalised"
+        )
         print("[ACCEPTANCE TEST]   device: emulated x86_64 under QEMU/TCG, not hardware")
         return 0
     finally:
