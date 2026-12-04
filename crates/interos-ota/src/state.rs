@@ -43,7 +43,7 @@ pub const META_VERSION: u32 = 1;
 pub const META_RECORD_SIZE: usize = SECTOR_SIZE;
 
 /// Number of bytes of a metadata record that the record digest covers.
-pub const META_BODY_LEN: usize = 112;
+pub const META_BODY_LEN: usize = 156;
 
 /// Offset of the record digest inside a metadata record.
 pub const META_DIGEST_OFFSET: usize = META_BODY_LEN;
@@ -205,6 +205,17 @@ impl SlotMetadata {
     };
 }
 
+/// Durable attestation of a confirmed trial boot.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TrialAttestation {
+    /// The slot whose trial boot was confirmed.
+    pub slot: Slot,
+    /// The version that was confirmed.
+    pub version: u32,
+    /// The SHA-256 digest of the confirmed slot content.
+    pub digest: [u8; 32],
+}
+
 /// The complete durable OTA state.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct OtaState {
@@ -214,6 +225,10 @@ pub struct OtaState {
     pub slot_a: SlotMetadata,
     /// Metadata of slot B.
     pub slot_b: SlotMetadata,
+    /// Monotonic anti-rollback version floor.
+    pub version_floor: u32,
+    /// Durable attestation of the last confirmed trial boot, if any.
+    pub confirmed_attestation: Option<TrialAttestation>,
 }
 
 impl OtaState {
@@ -230,6 +245,8 @@ impl OtaState {
                 content_digest: [0u8; 32],
             },
             slot_b: SlotMetadata::EMPTY,
+            version_floor: current_version,
+            confirmed_attestation: None,
         }
     }
 
@@ -262,7 +279,10 @@ impl OtaState {
     /// against that slot would let the attacker replay the version the device
     /// just abandoned.
     pub fn highest_version(&self) -> u32 {
-        self.slot_a.version.max(self.slot_b.version)
+        self.slot_a
+            .version
+            .max(self.slot_b.version)
+            .max(self.version_floor)
     }
 }
 
@@ -291,6 +311,13 @@ impl MetadataRecord {
         out[20] = self.state.active_slot.index() as u8;
         encode_slot(&mut out, 24, &self.state.slot_a);
         encode_slot(&mut out, 68, &self.state.slot_b);
+        out[112..116].copy_from_slice(&self.state.version_floor.to_le_bytes());
+        if let Some(att) = &self.state.confirmed_attestation {
+            out[116] = 1;
+            out[117] = att.slot.index() as u8;
+            out[120..124].copy_from_slice(&att.version.to_le_bytes());
+            out[124..156].copy_from_slice(&att.digest);
+        }
         let digest = sha256(&out[..META_BODY_LEN]);
         out[META_DIGEST_OFFSET..META_DIGEST_OFFSET + 32].copy_from_slice(&digest);
         out
@@ -324,12 +351,31 @@ impl MetadataRecord {
         let active_slot = Slot::from_index(bytes[20] as usize).ok_or(OtaError::MetadataCorrupt)?;
         let slot_a = decode_slot(bytes, 24)?;
         let slot_b = decode_slot(bytes, 68)?;
+        let version_floor = u32::from_le_bytes([bytes[112], bytes[113], bytes[114], bytes[115]]);
+        let confirmed_attestation = match bytes[116] {
+            0 => None,
+            1 => {
+                let slot = Slot::from_index(bytes[117] as usize).ok_or(OtaError::MetadataCorrupt)?;
+                let att_version =
+                    u32::from_le_bytes([bytes[120], bytes[121], bytes[122], bytes[123]]);
+                let mut digest = [0u8; 32];
+                digest.copy_from_slice(&bytes[124..156]);
+                Some(TrialAttestation {
+                    slot,
+                    version: att_version,
+                    digest,
+                })
+            }
+            _ => return Err(OtaError::MetadataCorrupt),
+        };
         Ok(MetadataRecord {
             generation,
             state: OtaState {
                 active_slot,
                 slot_a,
                 slot_b,
+                version_floor,
+                confirmed_attestation,
             },
         })
     }

@@ -15,7 +15,7 @@
 //! ordering is the whole point: an in-memory state that claims something the
 //! disk does not is how a failed update turns into a booted unverified image.
 
-use crate::state::{OtaState, Slot, SlotStatus};
+use crate::state::{OtaState, Slot, SlotStatus, TrialAttestation};
 
 /// Boot attempts a freshly staged slot starts with.
 pub const DEFAULT_BOOT_TRIES: u8 = 3;
@@ -43,15 +43,34 @@ pub fn select_boot_slot(state: &OtaState) -> Option<Slot> {
     None
 }
 
+/// Whether `slot` is bootable and meets the anti-rollback version floor.
+pub fn is_bootable_against_floor(state: &OtaState, slot: Slot) -> bool {
+    let meta = state.slot(slot);
+    meta.status.is_bootable() && meta.version >= state.version_floor
+}
+
+/// The slot the device should boot, enforcing both status and version floor.
+pub fn select_boot_slot_enforced(state: &OtaState) -> Option<Slot> {
+    let active = state.active_slot;
+    if is_bootable_against_floor(state, active) {
+        return Some(active);
+    }
+    let alternate = active.alternate();
+    if is_bootable_against_floor(state, alternate) {
+        return Some(alternate);
+    }
+    None
+}
+
 /// Whether a candidate version may be installed.
 ///
-/// WHY THE MAXIMUM OVER BOTH SLOTS: anti-rollback has to compare against the
-/// newest version the device has ever accepted, not against the version of the
-/// slot that happens to be active. After a rollback the active slot is the
-/// older one, and comparing against it would re-open the downgrade the
-/// rollback was performed to stop.
+/// Candidates below the durable `version_floor`, below or equal to the active
+/// slot's version, or below or equal to the highest version ever staged are
+/// rejected.
 pub fn accepts_version(state: &OtaState, version: u32) -> bool {
-    version > state.highest_version()
+    version >= state.version_floor
+        && version > state.active().version
+        && version > state.highest_version()
 }
 
 /// The state after one failed boot of the active slot.
@@ -74,7 +93,32 @@ pub fn account_boot_failure(state: &OtaState) -> OtaState {
             meta.status = SlotStatus::Corrupted;
         }
     }
-    if next.slot(active).status == SlotStatus::Corrupted {
+    if next.slot(active).status == SlotStatus::Corrupted
+        && is_bootable_against_floor(&next, active.alternate())
+    {
+        next.active_slot = active.alternate();
+    }
+    next
+}
+
+/// Accounts for starting an unconfirmed trial boot of the active slot.
+///
+/// If the active slot is `Testing` and still has attempts left, one attempt is
+/// spent. If its attempts were already exhausted (`boot_tries_left == 0`), the
+/// slot is marked `Corrupted` and the active pointer rolls back to the
+/// alternate slot when that alternate meets the version floor.
+pub fn consume_trial_boot_attempt(state: &OtaState) -> OtaState {
+    let mut next = *state;
+    let active = next.active_slot;
+    if next.slot(active).status != SlotStatus::Testing {
+        return next;
+    }
+    if next.slot(active).boot_tries_left > 0 {
+        next.slot_mut(active).boot_tries_left -= 1;
+        return next;
+    }
+    next.slot_mut(active).status = SlotStatus::Corrupted;
+    if is_bootable_against_floor(&next, active.alternate()) {
         next.active_slot = active.alternate();
     }
     next
@@ -144,13 +188,127 @@ pub fn mark_unverified(state: &OtaState, slot: Slot) -> OtaState {
     next
 }
 
-/// The state after a slot's boot succeeded: the slot is confirmed good.
+/// Raises the monotonic anti-rollback version floor.
+pub fn raise_version_floor(state: &OtaState, floor: u32) -> OtaState {
+    let mut next = *state;
+    next.version_floor = next.version_floor.max(floor);
+    next
+}
+
+/// The state after a slot's boot succeeded: the slot is confirmed good,
+/// the anti-rollback floor advances to at least its version, and the
+/// durable trial attestation records the confirmed slot, version, and digest.
 pub fn promote_to_valid(state: &OtaState, slot: Slot) -> OtaState {
     let mut next = *state;
-    {
+    let (version, digest) = {
         let meta = next.slot_mut(slot);
         meta.status = SlotStatus::Valid;
         meta.boot_tries_left = DEFAULT_BOOT_TRIES;
-    }
+        (meta.version, meta.content_digest)
+    };
+    next.version_floor = next.version_floor.max(version);
+    next.confirmed_attestation = Some(TrialAttestation {
+        slot,
+        version,
+        digest,
+    });
     next
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::MetadataRecord;
+
+    #[test]
+    fn anti_rollback_rejects_candidates_below_floor_or_active_version() {
+        let state = OtaState::initial(10);
+        assert!(!accepts_version(&state, 9));
+        assert!(!accepts_version(&state, 10));
+        assert!(accepts_version(&state, 11));
+
+        let raised = raise_version_floor(&state, 15);
+        assert!(!accepts_version(&raised, 14));
+        assert!(!accepts_version(&raised, 15));
+        assert!(accepts_version(&raised, 16));
+    }
+
+    #[test]
+    fn rollback_target_is_valid_only_if_at_or_above_floor() {
+        let base = OtaState::initial(10);
+        let staged = stage_candidate(&base, Slot::SlotB, 12, 64, [0xAA; 32]);
+        let testing = promote_to_testing(&staged, Slot::SlotB);
+
+        // Slot A (v10) >= floor (10), so exhaustion rolls back to Slot A.
+        let mut s = testing;
+        for _ in 0..DEFAULT_BOOT_TRIES {
+            s = account_boot_failure(&s);
+        }
+        assert_eq!(s.slot_b.status, SlotStatus::Corrupted);
+        assert_eq!(s.active_slot, Slot::SlotA);
+        assert_eq!(select_boot_slot_enforced(&s), Some(Slot::SlotA));
+
+        // If floor was raised to 11, Slot A (v10) is no longer a valid rollback target.
+        let raised = raise_version_floor(&testing, 11);
+        let mut s2 = raised;
+        for _ in 0..DEFAULT_BOOT_TRIES {
+            s2 = account_boot_failure(&s2);
+        }
+        assert_eq!(s2.slot_b.status, SlotStatus::Corrupted);
+        assert_eq!(select_boot_slot_enforced(&s2), None);
+    }
+
+    #[test]
+    fn trial_attestation_records_slot_version_and_digest_durably() {
+        let digest = [0x5Au8; 32];
+        let base = OtaState::initial(10);
+        let staged = stage_candidate(&base, Slot::SlotB, 11, 1024, digest);
+        let testing = promote_to_testing(&staged, Slot::SlotB);
+        let valid = promote_to_valid(&testing, Slot::SlotB);
+
+        assert_eq!(valid.version_floor, 11);
+        assert_eq!(
+            valid.confirmed_attestation,
+            Some(TrialAttestation {
+                slot: Slot::SlotB,
+                version: 11,
+                digest,
+            })
+        );
+
+        let record = MetadataRecord {
+            generation: 4,
+            state: valid,
+        };
+        let encoded = record.encode();
+        let decoded = MetadataRecord::decode(&encoded).expect("metadata must decode");
+        assert_eq!(decoded.state.version_floor, 11);
+        assert_eq!(decoded.state.confirmed_attestation, valid.confirmed_attestation);
+    }
+
+    #[test]
+    fn unconfirmed_trial_boots_decrement_attempts_and_roll_back_at_zero() {
+        let base = OtaState::initial(10);
+        let staged = stage_candidate(&base, Slot::SlotB, 11, 512, [0x33; 32]);
+        let mut state = promote_to_testing(&staged, Slot::SlotB);
+        assert_eq!(state.slot_b.boot_tries_left, 3);
+
+        state = consume_trial_boot_attempt(&state);
+        assert_eq!(state.slot_b.boot_tries_left, 2);
+        assert_eq!(state.active_slot, Slot::SlotB);
+
+        state = consume_trial_boot_attempt(&state);
+        assert_eq!(state.slot_b.boot_tries_left, 1);
+        assert_eq!(state.active_slot, Slot::SlotB);
+
+        state = consume_trial_boot_attempt(&state);
+        assert_eq!(state.slot_b.boot_tries_left, 0);
+        assert_eq!(state.active_slot, Slot::SlotB);
+
+        // Next boot after 0 attempts remaining without confirmation triggers rollback.
+        state = consume_trial_boot_attempt(&state);
+        assert_eq!(state.slot_b.status, SlotStatus::Corrupted);
+        assert_eq!(state.active_slot, Slot::SlotA);
+        assert_eq!(select_boot_slot_enforced(&state), Some(Slot::SlotA));
+    }
 }

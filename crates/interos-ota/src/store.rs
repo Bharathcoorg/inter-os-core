@@ -211,6 +211,18 @@ impl Layout {
         }
     }
 
+    /// Whether `lba` falls within the OTA metadata or slot regions.
+    pub const fn contains_lba(&self, lba: u32) -> bool {
+        let lba = lba as u64;
+        let span = self.slot_payload_sectors as u64;
+        let a_start = self.slot_a_lba as u64;
+        let b_start = self.slot_b_lba as u64;
+        lba == self.meta_a_lba as u64
+            || lba == self.meta_b_lba as u64
+            || (lba >= a_start && lba <= a_start + span)
+            || (lba >= b_start && lba <= b_start + span)
+    }
+
     /// Total sectors the layout occupies.
     pub const fn total_sectors(&self) -> u32 {
         self.slot_b_lba + 1 + self.slot_payload_sectors
@@ -303,8 +315,23 @@ impl<D: BlockDevice> BlockDeviceOtaStore<D> {
         Ok(buf)
     }
 
+    /// Ensures the bound device exists and is large enough for the layout.
+    fn ensure_device_capacity(&self) -> Result<(), OtaError> {
+        let total = self.device.sector_count();
+        if total == 0 {
+            return Err(OtaError::DeviceNotFound);
+        }
+        if total < self.layout.total_sectors() {
+            return Err(OtaError::LayoutOutOfRange);
+        }
+        Ok(())
+    }
+
     /// Writes one sector, mapping the block error vocabulary.
     fn write_sector(&mut self, lba: u32, buf: &[u8; SECTOR_SIZE]) -> Result<(), OtaError> {
+        if !self.layout.contains_lba(lba) {
+            return Err(OtaError::DeviceOutOfRange);
+        }
         self.device
             .write_sector(lba, buf)
             .map_err(|err| match err {
@@ -349,13 +376,7 @@ impl<D: BlockDevice> BlockDeviceOtaStore<D> {
 
 impl<D: BlockDevice> OtaStore for BlockDeviceOtaStore<D> {
     fn load(&mut self) -> Result<Option<OtaState>, OtaError> {
-        let total = self.device.sector_count();
-        if total == 0 {
-            return Err(OtaError::DeviceNotFound);
-        }
-        if total < self.layout.total_sectors() {
-            return Err(OtaError::LayoutOutOfRange);
-        }
+        self.ensure_device_capacity()?;
         let copy_a = self.read_copy(0)?;
         let copy_b = self.read_copy(1)?;
         let selected = select_latest(copy_a, copy_b)?;
@@ -365,13 +386,7 @@ impl<D: BlockDevice> OtaStore for BlockDeviceOtaStore<D> {
     }
 
     fn save(&mut self, state: &OtaState) -> Result<(), OtaError> {
-        let total = self.device.sector_count();
-        if total == 0 {
-            return Err(OtaError::DeviceNotFound);
-        }
-        if total < self.layout.total_sectors() {
-            return Err(OtaError::LayoutOutOfRange);
-        }
+        self.ensure_device_capacity()?;
         self.check_boot_area()?;
 
         // WHY THE COPIES ARE READ BACK BEFORE THE TARGET IS CHOSEN: the store
@@ -422,6 +437,8 @@ impl<D: BlockDevice> OtaStore for BlockDeviceOtaStore<D> {
     }
 
     fn write_slot(&mut self, slot: Slot, image: &[u8]) -> Result<(), OtaError> {
+        self.ensure_device_capacity()?;
+        let image_len = u32::try_from(image.len()).map_err(|_| OtaError::SlotContentTooLarge)?;
         let capacity = self.layout.slot_capacity_bytes();
         if image.len() > capacity {
             return Err(OtaError::SlotContentTooLarge);
@@ -433,17 +450,26 @@ impl<D: BlockDevice> OtaStore for BlockDeviceOtaStore<D> {
         // leaves an unpublished image that no reader will believe.
         let payload_base = self.layout.slot_payload_base(slot);
         let mut sector = [0u8; SECTOR_SIZE];
-        let chunks: Vec<&[u8]> = image.chunks(SECTOR_SIZE).collect();
-        for (index, chunk) in chunks.iter().enumerate() {
+        for (index, chunk) in image.chunks(SECTOR_SIZE).enumerate() {
             sector.fill(0);
             sector[..chunk.len()].copy_from_slice(chunk);
             self.write_sector(payload_base + index as u32, &sector)?;
         }
         self.flush()?;
 
-        let header = encode_slot_header(image.len() as u32, sha256(image));
+        let digest = sha256(image);
+        let header = encode_slot_header(image_len, digest);
         self.write_sector(self.layout.slot_base(slot), &header)?;
         self.flush()?;
+
+        // Read-back verification of the slot header: `Ok` means the header
+        // reached persistent media and matches what was written.
+        let readback = self.read_sector(self.layout.slot_base(slot))?;
+        let (read_len, read_digest) =
+            decode_slot_header(&readback).map_err(|_| OtaError::PersistenceFailed)?;
+        if read_len != image_len || !constant_time_eq_32(&read_digest, &digest) {
+            return Err(OtaError::PersistenceFailed);
+        }
         Ok(())
     }
 
@@ -571,4 +597,208 @@ fn decode_slot_header(header: &[u8; SECTOR_SIZE]) -> Result<(u32, [u8; 32]), Ota
     let mut digest = [0u8; 32];
     digest.copy_from_slice(&header[24..56]);
     Ok((len, digest))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake_device::FakeDevice;
+    use crate::state::SlotStatus;
+
+    const TEST_SECTORS: u32 = 4096;
+
+    fn test_layout() -> Layout {
+        Layout::default_ota_region()
+    }
+
+    struct CorruptReadbackDevice {
+        inner: FakeDevice,
+        corrupt_read_lba: u32,
+        corrupt_after_writes: usize,
+    }
+
+    impl BlockDevice for CorruptReadbackDevice {
+        fn read_sector(&mut self, lba: u32, buf: &mut [u8; SECTOR_SIZE]) -> Result<(), BlockError> {
+            self.inner.read_sector(lba, buf)?;
+            if lba == self.corrupt_read_lba && self.inner.writes >= self.corrupt_after_writes {
+                buf[SLOT_HEADER_DIGEST_OFFSET] ^= 0xFF;
+            }
+            Ok(())
+        }
+
+        fn write_sector(&mut self, lba: u32, buf: &[u8; SECTOR_SIZE]) -> Result<(), BlockError> {
+            self.inner.write_sector(lba, buf)
+        }
+
+        fn sector_count(&self) -> u32 {
+            self.inner.sector_count()
+        }
+
+        fn flush(&mut self) -> Result<(), BlockError> {
+            self.inner.flush()
+        }
+    }
+
+    #[test]
+    fn write_slot_writes_payload_then_header_last_and_flushes() {
+        let layout = test_layout();
+        let mut store = BlockDeviceOtaStore::new(FakeDevice::new(TEST_SECTORS), layout);
+        let image = vec![0x42u8; SECTOR_SIZE * 2 + 123];
+
+        store.write_slot(Slot::SlotB, &image).expect("write_slot");
+
+        let payload_base = layout.slot_payload_base(Slot::SlotB);
+        assert_eq!(
+            store.device().write_log,
+            vec![
+                payload_base,
+                payload_base + 1,
+                payload_base + 2,
+                layout.slot_base(Slot::SlotB),
+            ]
+        );
+        assert!(store.device().flushes >= 2);
+        assert_eq!(
+            store.read_slot(Slot::SlotB).expect("read_slot"),
+            Some(image)
+        );
+    }
+
+    #[test]
+    fn write_slot_mid_payload_interrupted_write_leaves_previous_slot_intact() {
+        let layout = test_layout();
+        let mut device = FakeDevice::new(TEST_SECTORS);
+        let slot_a_img = vec![0x11u8; SECTOR_SIZE * 2];
+        let mut store = BlockDeviceOtaStore::new(device.clone_media(), layout);
+        store.write_slot(Slot::SlotA, &slot_a_img).expect("slot A");
+
+        // Interrupt mid-payload on Slot B (2nd sector write fails).
+        device = store.device().clone_media();
+        device.fail_nth_write = Some(2);
+        let mut failing_store = BlockDeviceOtaStore::new(device, layout);
+        let slot_b_img = vec![0x22u8; SECTOR_SIZE * 3];
+        assert_eq!(
+            failing_store.write_slot(Slot::SlotB, &slot_b_img).err(),
+            Some(OtaError::DeviceWriteFailed)
+        );
+
+        let mut reopened =
+            BlockDeviceOtaStore::new(failing_store.device().clone_media(), layout);
+        assert_eq!(reopened.read_slot(Slot::SlotA).expect("slot A"), Some(slot_a_img));
+        assert_eq!(reopened.read_slot(Slot::SlotB).expect("slot B"), None);
+    }
+
+    #[test]
+    fn write_slot_mid_header_interrupted_write_is_rejected_and_previous_slot_intact() {
+        let layout = test_layout();
+        let mut store = BlockDeviceOtaStore::new(FakeDevice::new(TEST_SECTORS), layout);
+        let slot_a_img = vec![0x33u8; 700];
+        store.write_slot(Slot::SlotA, &slot_a_img).expect("slot A");
+
+        let mut device = store.device().clone_media();
+        // Partial write on Slot B header leaves magic intact but tears digest.
+        device.partial_write = Some((layout.slot_base(Slot::SlotB), 24));
+        let mut failing_store = BlockDeviceOtaStore::new(device, layout);
+        let slot_b_img = vec![0x44u8; 1024];
+        assert_eq!(
+            failing_store.write_slot(Slot::SlotB, &slot_b_img).err(),
+            Some(OtaError::DeviceWriteFailed)
+        );
+
+        let mut reopened =
+            BlockDeviceOtaStore::new(failing_store.device().clone_media(), layout);
+        assert_eq!(reopened.read_slot(Slot::SlotA).expect("slot A"), Some(slot_a_img));
+        assert_eq!(
+            reopened.read_slot(Slot::SlotB).err(),
+            Some(OtaError::SlotHeaderCorrupt)
+        );
+    }
+
+    #[test]
+    fn write_slot_readback_mismatch_returns_persistence_failed() {
+        let layout = test_layout();
+        let dev = CorruptReadbackDevice {
+            inner: FakeDevice::new(TEST_SECTORS),
+            corrupt_read_lba: layout.slot_base(Slot::SlotB),
+            corrupt_after_writes: 2,
+        };
+        let mut store = BlockDeviceOtaStore::new(dev, layout);
+        let image = vec![0x55u8; 1024];
+        assert_eq!(
+            store.write_slot(Slot::SlotB, &image).err(),
+            Some(OtaError::PersistenceFailed)
+        );
+    }
+
+    #[test]
+    fn metadata_commits_alternate_ab_and_survive_mid_metadata_power_cut() {
+        let layout = test_layout();
+        let mut store = BlockDeviceOtaStore::new(FakeDevice::new(TEST_SECTORS), layout);
+        let s1 = OtaState::initial(1);
+        store.save(&s1).expect("gen 1");
+        assert_eq!(store.device().write_log.last().copied(), Some(layout.meta_a_lba));
+
+        let mut s2 = s1;
+        s2.slot_b.version = 2;
+        s2.slot_b.status = SlotStatus::Testing;
+        store.save(&s2).expect("gen 2");
+        assert_eq!(store.device().write_log.last().copied(), Some(layout.meta_b_lba));
+
+        let mut s3 = s2;
+        s3.slot_b.status = SlotStatus::Valid;
+        store.save(&s3).expect("gen 3");
+        assert_eq!(store.device().write_log.last().copied(), Some(layout.meta_a_lba));
+
+        // Power cut mid-metadata write on gen 4 (targets meta_b_lba).
+        let mut failing_dev = store.device().clone_media();
+        failing_dev.partial_write = Some((layout.meta_b_lba, 48));
+        let mut failing_store = BlockDeviceOtaStore::new(failing_dev, layout);
+        let mut s4 = s3;
+        s4.slot_a.version = 4;
+        assert_eq!(
+            failing_store.save(&s4).err(),
+            Some(OtaError::DeviceWriteFailed)
+        );
+
+        let mut recovered =
+            BlockDeviceOtaStore::new(failing_store.device().clone_media(), layout);
+        assert_eq!(recovered.load().expect("load"), Some(s3));
+        assert_eq!(recovered.next_generation(), 3);
+    }
+
+    #[test]
+    fn userdata_regions_before_and_after_ota_layout_are_never_touched() {
+        let layout = test_layout();
+        let mut device = FakeDevice::new(TEST_SECTORS);
+        let sentinel = [0xA5u8; SECTOR_SIZE];
+        for lba in 1..layout.meta_a_lba {
+            device.poke(lba, 0, &sentinel);
+        }
+        for lba in layout.total_sectors()..TEST_SECTORS {
+            device.poke(lba, 0, &sentinel);
+        }
+
+        let mut store = BlockDeviceOtaStore::new(device, layout);
+        store.save(&OtaState::initial(1)).expect("save 1");
+        store.write_slot(Slot::SlotA, &[0x11u8; 2048]).expect("slot A");
+        store.write_slot(Slot::SlotB, &[0x22u8; 2048]).expect("slot B");
+        store.save(&OtaState::initial(2)).expect("save 2");
+
+        // Direct out-of-layout write_sector is also refused.
+        assert_eq!(
+            store.write_sector(layout.meta_a_lba - 1, &sentinel).err(),
+            Some(OtaError::DeviceOutOfRange)
+        );
+        assert_eq!(
+            store.write_sector(layout.total_sectors(), &sentinel).err(),
+            Some(OtaError::DeviceOutOfRange)
+        );
+
+        for lba in 1..layout.meta_a_lba {
+            assert_eq!(store.device().sector(lba), &sentinel, "before OTA LBA {lba}");
+        }
+        for lba in layout.total_sectors()..TEST_SECTORS {
+            assert_eq!(store.device().sector(lba), &sentinel, "after OTA LBA {lba}");
+        }
+    }
 }

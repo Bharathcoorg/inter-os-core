@@ -30,6 +30,7 @@
 
 use alloc::vec::Vec;
 
+use crate::package::{verify_package, PackageError, PACKAGE_IMAGE_OFFSET};
 use crate::policy::{
     account_boot_failure, accepts_version, mark_corrupted, mark_unverified, promote_to_testing,
     promote_to_valid, select_boot_slot, stage_candidate,
@@ -157,9 +158,14 @@ impl<S: OtaStore> OtaEngine<S> {
         match self.store.read_slot(slot) {
             Ok(Some(bytes)) => Ok(constant_time_eq_32(&sha256(&bytes), &expected)),
             Ok(None) => Ok(false),
-            // The bytes are there and they are not what the header says. That
-            // is a mismatch to be acted on, not a device failure.
-            Err(OtaError::SlotDigestMismatch) => Ok(false),
+            // The bytes are there and they are not what the header says, or the
+            // header itself is torn/invalid. That is a mismatch to be acted on,
+            // not a device failure.
+            Err(
+                OtaError::SlotDigestMismatch
+                | OtaError::SlotHeaderCorrupt
+                | OtaError::SlotContentTooLarge,
+            ) => Ok(false),
             Err(err) => Err(err),
         }
     }
@@ -273,6 +279,34 @@ impl<S: OtaStore> OtaEngine<S> {
         Ok(target)
     }
 
+    /// Verifies a signed update package and stages its image into the inactive
+    /// slot for a trial boot.
+    ///
+    /// Signature, board, architecture, anti-rollback version floor, and payload
+    /// digest are all verified before any sector is written to the device.
+    pub fn stage_package(
+        &mut self,
+        package: &[u8],
+        expected_board: u32,
+        expected_architecture: u32,
+        signature_is_valid: impl Fn(&[u8; 32], &[u8; 64], &[u8]) -> bool,
+    ) -> Result<Slot, OtaError> {
+        let minimum_version = self.state.highest_version().saturating_add(1);
+        let manifest = verify_package(
+            package,
+            expected_board,
+            expected_architecture,
+            minimum_version,
+            signature_is_valid,
+        )
+        .map_err(map_package_error)?;
+        let image_end = PACKAGE_IMAGE_OFFSET
+            .checked_add(manifest.image_len as usize)
+            .ok_or(OtaError::SlotContentMissing)?;
+        let image = &package[PACKAGE_IMAGE_OFFSET..image_end];
+        self.stage_image(manifest.version, image, &manifest.image_digest)
+    }
+
     /// Records that the active slot's boot succeeded.
     ///
     /// THE PROMOTION IS A THREE-PART OPERATION, and the order is the whole
@@ -306,9 +340,13 @@ impl<S: OtaStore> OtaEngine<S> {
         let observed = match self.store.read_slot(active) {
             Ok(Some(bytes)) => sha256(&bytes),
             Ok(None) => return Err(OtaError::SlotContentMissing),
-            Err(OtaError::SlotDigestMismatch) => {
+            Err(
+                err @ (OtaError::SlotDigestMismatch
+                | OtaError::SlotHeaderCorrupt
+                | OtaError::SlotContentTooLarge),
+            ) => {
                 self.record_corruption(active)?;
-                return Err(OtaError::SlotDigestMismatch);
+                return Err(err);
             }
             Err(err) => return Err(err),
         };
@@ -368,8 +406,269 @@ impl<S: OtaStore> OtaEngine<S> {
         }
     }
 
+    /// Immediately rolls back from the active slot to the alternate bootable
+    /// slot, marking the abandoned slot `Corrupted` in the same commit.
+    pub fn rollback(&mut self) -> Result<Slot, OtaError> {
+        let active = self.state.active_slot;
+        let alternate = active.alternate();
+        if !self.state.slot(alternate).status.is_bootable() {
+            return Err(OtaError::NoBootableSlot);
+        }
+        let mut candidate = mark_corrupted(&self.state, active);
+        candidate.active_slot = alternate;
+        self.commit(candidate)?;
+        Ok(alternate)
+    }
+
     /// The bytes the given slot holds, read back and verified.
     pub fn read_slot(&mut self, slot: Slot) -> Result<Option<Vec<u8>>, OtaError> {
         self.store.read_slot(slot)
+    }
+}
+
+/// Maps package verification failures to the OTA store/engine error vocabulary.
+fn map_package_error(err: PackageError) -> OtaError {
+    match err {
+        PackageError::VersionTooOld { .. } => OtaError::AntiRollback,
+        PackageError::DigestMismatch => OtaError::SlotDigestMismatch,
+        PackageError::ImageTruncated => OtaError::SlotContentMissing,
+        PackageError::TooShort
+        | PackageError::BadMagic
+        | PackageError::BadFormatVersion
+        | PackageError::BadHeaderLength
+        | PackageError::BadSignedLength
+        | PackageError::WrongBoard { .. }
+        | PackageError::WrongArchitecture { .. }
+        | PackageError::SignatureInvalid => OtaError::SlotHeaderCorrupt,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake_device::FakeDevice;
+    use crate::package::{
+        build_package, PackageManifest, ARCH_AARCH64, ARCH_X86_64, BOARD_X86_QEMU_PHONE,
+    };
+    use crate::state::SECTOR_SIZE;
+    use crate::store::{BlockDeviceOtaStore, Layout};
+    use alloc::vec;
+
+    const TEST_SECTORS: u32 = 4096;
+    const BASE_VERSION: u32 = 100;
+
+    fn test_layout() -> Layout {
+        Layout::default_ota_region()
+    }
+
+    fn open_reconciled(device: FakeDevice) -> OtaEngine<BlockDeviceOtaStore<FakeDevice>> {
+        let mut engine =
+            OtaEngine::open(BlockDeviceOtaStore::new(device, test_layout()), BASE_VERSION)
+                .expect("open");
+        engine.reconcile().expect("reconcile");
+        engine
+    }
+
+    fn signed_pkg(version: u32, fill: u8, sectors: usize) -> (Vec<u8>, Vec<u8>) {
+        let image = vec![fill; sectors * SECTOR_SIZE];
+        let manifest = PackageManifest::for_image(
+            &image,
+            BOARD_X86_QEMU_PHONE,
+            ARCH_X86_64,
+            version,
+            [0x11u8; 32],
+        )
+        .with_signature([0x22u8; 64]);
+        let pkg = build_package(&manifest, &image);
+        (pkg, image)
+    }
+
+    #[test]
+    fn stage_package_verifies_signature_and_promotes_to_testing() {
+        let mut engine = open_reconciled(FakeDevice::new(TEST_SECTORS));
+        let (pkg, image) = signed_pkg(BASE_VERSION + 1, 0xAB, 3);
+
+        let slot = engine
+            .stage_package(&pkg, BOARD_X86_QEMU_PHONE, ARCH_X86_64, |_, _, _| true)
+            .expect("stage_package");
+        assert_eq!(slot, Slot::SlotB);
+        assert_eq!(engine.boot_slot(), Some(Slot::SlotB));
+        assert_eq!(engine.state().slot(Slot::SlotB).status, SlotStatus::Testing);
+
+        engine.commit_successful_boot().expect("confirm");
+        assert_eq!(engine.state().slot(Slot::SlotB).status, SlotStatus::Valid);
+
+        let mut reopened = open_reconciled(engine.store().device().clone_media());
+        assert_eq!(reopened.boot_slot(), Some(Slot::SlotB));
+        assert_eq!(reopened.read_slot(Slot::SlotB).expect("read"), Some(image));
+    }
+
+    #[test]
+    fn stage_package_rejects_bad_signature_board_arch_and_rollback_without_touching_media() {
+        let mut engine = open_reconciled(FakeDevice::new(TEST_SECTORS));
+        let writes_before = engine.store().device().writes;
+        let (pkg, _) = signed_pkg(BASE_VERSION + 1, 0xCD, 2);
+
+        assert_eq!(
+            engine
+                .stage_package(&pkg, BOARD_X86_QEMU_PHONE, ARCH_X86_64, |_, _, _| false)
+                .err(),
+            Some(OtaError::SlotHeaderCorrupt)
+        );
+        assert_eq!(
+            engine
+                .stage_package(&pkg, BOARD_X86_QEMU_PHONE + 1, ARCH_X86_64, |_, _, _| true)
+                .err(),
+            Some(OtaError::SlotHeaderCorrupt)
+        );
+        assert_eq!(
+            engine
+                .stage_package(&pkg, BOARD_X86_QEMU_PHONE, ARCH_AARCH64, |_, _, _| true)
+                .err(),
+            Some(OtaError::SlotHeaderCorrupt)
+        );
+
+        let (old_pkg, _) = signed_pkg(BASE_VERSION, 0xEE, 2);
+        assert_eq!(
+            engine
+                .stage_package(&old_pkg, BOARD_X86_QEMU_PHONE, ARCH_X86_64, |_, _, _| true)
+                .err(),
+            Some(OtaError::AntiRollback)
+        );
+
+        assert_eq!(engine.store().device().writes, writes_before);
+        assert_eq!(engine.boot_slot(), Some(Slot::SlotA));
+    }
+
+    #[test]
+    fn interrupted_stage_package_mid_payload_mid_header_and_mid_metadata_leaves_previous_slot_bootable() {
+        let layout = test_layout();
+        let base_engine = open_reconciled(FakeDevice::new(TEST_SECTORS));
+        let (pkg, _) = signed_pkg(BASE_VERSION + 1, 0x77, 3);
+
+        // Mid-payload power cut: fail on 2nd sector write.
+        let mut dev_payload = base_engine.store().device().clone_media();
+        dev_payload.fail_nth_write = Some(2);
+        let mut eng_payload = open_reconciled(dev_payload);
+        assert!(eng_payload
+            .stage_package(&pkg, BOARD_X86_QEMU_PHONE, ARCH_X86_64, |_, _, _| true)
+            .is_err());
+        let recovered = open_reconciled(eng_payload.store().device().clone_media());
+        assert_eq!(recovered.boot_slot(), Some(Slot::SlotA));
+        assert_eq!(recovered.state().slot(Slot::SlotA).status, SlotStatus::Valid);
+
+        // Mid-header power cut: partial write on Slot B header.
+        let mut dev_header = base_engine.store().device().clone_media();
+        dev_header.partial_write = Some((layout.slot_base(Slot::SlotB), 24));
+        let mut eng_header = open_reconciled(dev_header);
+        assert!(eng_header
+            .stage_package(&pkg, BOARD_X86_QEMU_PHONE, ARCH_X86_64, |_, _, _| true)
+            .is_err());
+        let recovered = open_reconciled(eng_header.store().device().clone_media());
+        assert_eq!(recovered.boot_slot(), Some(Slot::SlotA));
+        assert_eq!(recovered.state().slot(Slot::SlotA).status, SlotStatus::Valid);
+
+        // Mid-metadata power cut during Unverified commit (targets meta_b_lba after initial reconcile wrote meta_a_lba).
+        let mut dev_meta_unverified = base_engine.store().device().clone_media();
+        dev_meta_unverified.partial_write = Some((layout.meta_b_lba, 40));
+        let mut eng_meta1 = open_reconciled(dev_meta_unverified);
+        assert!(eng_meta1
+            .stage_package(&pkg, BOARD_X86_QEMU_PHONE, ARCH_X86_64, |_, _, _| true)
+            .is_err());
+        let recovered = open_reconciled(eng_meta1.store().device().clone_media());
+        assert_eq!(recovered.boot_slot(), Some(Slot::SlotA));
+        assert_eq!(recovered.state().slot(Slot::SlotA).status, SlotStatus::Valid);
+
+        // Mid-metadata power cut during Testing commit (targets meta_a_lba after Unverified wrote meta_b_lba).
+        let mut dev_meta_testing = base_engine.store().device().clone_media();
+        dev_meta_testing.partial_write = Some((layout.meta_a_lba, 40));
+        let mut eng_meta2 = open_reconciled(dev_meta_testing);
+        assert!(eng_meta2
+            .stage_package(&pkg, BOARD_X86_QEMU_PHONE, ARCH_X86_64, |_, _, _| true)
+            .is_err());
+        let recovered = open_reconciled(eng_meta2.store().device().clone_media());
+        assert_eq!(recovered.boot_slot(), Some(Slot::SlotA));
+        assert_eq!(recovered.state().slot(Slot::SlotB).status, SlotStatus::Unverified);
+    }
+
+    #[test]
+    fn rollback_and_reconcile_recover_from_corrupt_trial_slot_and_exhausted_tries() {
+        let layout = test_layout();
+        let mut engine = open_reconciled(FakeDevice::new(TEST_SECTORS));
+
+        // 1. Explicit rollback from a Testing slot.
+        let (pkg1, _) = signed_pkg(BASE_VERSION + 1, 0x12, 2);
+        engine
+            .stage_package(&pkg1, BOARD_X86_QEMU_PHONE, ARCH_X86_64, |_, _, _| true)
+            .expect("stage 1");
+        assert_eq!(engine.rollback().expect("rollback"), Slot::SlotA);
+        assert_eq!(engine.boot_slot(), Some(Slot::SlotA));
+        assert_eq!(engine.state().slot(Slot::SlotB).status, SlotStatus::Corrupted);
+
+        // 2. Corrupt header on a Testing slot -> reconcile marks Corrupted and rolls back to SlotA.
+        let (pkg2, _) = signed_pkg(BASE_VERSION + 2, 0x34, 2);
+        engine
+            .stage_package(&pkg2, BOARD_X86_QEMU_PHONE, ARCH_X86_64, |_, _, _| true)
+            .expect("stage 2");
+        let mut dev = engine.store().device().clone_media();
+        dev.corrupt(layout.slot_base(Slot::SlotB), 28, 0xFF);
+        let recovered = open_reconciled(dev);
+        assert_eq!(recovered.boot_slot(), Some(Slot::SlotA));
+        assert_eq!(recovered.state().slot(Slot::SlotB).status, SlotStatus::Corrupted);
+
+        // 3. Exhausting boot tries rolls back to SlotA.
+        let mut engine = recovered;
+        let (pkg3, _) = signed_pkg(BASE_VERSION + 3, 0x56, 2);
+        engine
+            .stage_package(&pkg3, BOARD_X86_QEMU_PHONE, ARCH_X86_64, |_, _, _| true)
+            .expect("stage 3");
+        assert_eq!(engine.handle_boot_failure().expect("fail 1"), Slot::SlotB);
+        assert_eq!(engine.handle_boot_failure().expect("fail 2"), Slot::SlotB);
+        assert_eq!(engine.handle_boot_failure().expect("fail 3"), Slot::SlotA);
+        let after_reboot = open_reconciled(engine.store().device().clone_media());
+        assert_eq!(after_reboot.boot_slot(), Some(Slot::SlotA));
+    }
+
+    #[test]
+    fn engine_never_touches_userdata_partition_across_full_lifecycle() {
+        let layout = test_layout();
+        let mut device = FakeDevice::new(TEST_SECTORS);
+        let sentinel = [0x5Au8; SECTOR_SIZE];
+        for lba in 1..layout.meta_a_lba {
+            device.poke(lba, 0, &sentinel);
+        }
+        for lba in layout.total_sectors()..TEST_SECTORS {
+            device.poke(lba, 0, &sentinel);
+        }
+
+        let mut engine = open_reconciled(device);
+        let (pkg1, _) = signed_pkg(BASE_VERSION + 1, 0xAA, 2);
+        engine
+            .stage_package(&pkg1, BOARD_X86_QEMU_PHONE, ARCH_X86_64, |_, _, _| true)
+            .expect("stage B");
+        engine.commit_successful_boot().expect("confirm B");
+
+        let (pkg2, _) = signed_pkg(BASE_VERSION + 2, 0xBB, 2);
+        engine
+            .stage_package(&pkg2, BOARD_X86_QEMU_PHONE, ARCH_X86_64, |_, _, _| true)
+            .expect("stage A");
+        engine.rollback().expect("rollback to B");
+
+        let reopened = open_reconciled(engine.store().device().clone_media());
+        assert_eq!(reopened.boot_slot(), Some(Slot::SlotB));
+        for lba in 1..layout.meta_a_lba {
+            assert_eq!(
+                reopened.store().device().sector(lba),
+                &sentinel,
+                "user-data before OTA LBA {lba} modified"
+            );
+        }
+        for lba in layout.total_sectors()..TEST_SECTORS {
+            assert_eq!(
+                reopened.store().device().sector(lba),
+                &sentinel,
+                "user-data after OTA LBA {lba} modified"
+            );
+        }
     }
 }

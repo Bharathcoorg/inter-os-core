@@ -46,7 +46,7 @@
 //! covers. A header that gained fields after the signature would otherwise be
 //! a header the signer never approved.
 
-use crate::sha256::sha256;
+use crate::sha256::{constant_time_eq_32, sha256};
 
 use alloc::vec::Vec;
 
@@ -297,8 +297,11 @@ pub fn verify_package(
         return Err(PackageError::ImageTruncated);
     }
     let image = &package[PACKAGE_IMAGE_OFFSET..image_end];
-    if sha256(image) != manifest.image_digest {
+    if !constant_time_eq_32(&sha256(image), &manifest.image_digest) {
         return Err(PackageError::DigestMismatch);
+    }
+    if manifest.publisher_key == [0u8; 32] || manifest.signature == [0u8; 64] {
+        return Err(PackageError::SignatureInvalid);
     }
     if !signature_is_valid(
         &manifest.publisher_key,
@@ -308,6 +311,34 @@ pub fn verify_package(
         return Err(PackageError::SignatureInvalid);
     }
     Ok(manifest)
+}
+
+/// Checks a signed package against board, architecture, version floor,
+/// image digest, and a list of trusted Ed25519 publisher public keys.
+///
+/// Enforces that `manifest.publisher_key` is in `trusted_publishers` and
+/// delegates Ed25519 signature verification to `ed25519_verify` (one
+/// signature authority, no digest-only shortcuts).
+pub fn verify_signed_package(
+    package: &[u8],
+    expected_board: u32,
+    expected_architecture: u32,
+    minimum_version: u32,
+    trusted_publishers: &[[u8; 32]],
+    ed25519_verify: impl Fn(&[u8; 32], &[u8; 64], &[u8]) -> bool,
+) -> Result<PackageManifest, PackageError> {
+    verify_package(
+        package,
+        expected_board,
+        expected_architecture,
+        minimum_version,
+        |key, signature, signed| {
+            let trusted = trusted_publishers
+                .iter()
+                .any(|trusted_key| constant_time_eq_32(key, trusted_key));
+            trusted && ed25519_verify(key, signature, signed)
+        },
+    )
 }
 
 /// The image bytes a package carries.
@@ -338,7 +369,6 @@ pub fn build_package(manifest: &PackageManifest, image: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::vec;
 
     fn image() -> Vec<u8> {
         (0..4096u32).map(|i| (i % 251) as u8).collect()
@@ -478,5 +508,82 @@ mod tests {
             PackageManifest::decode(&package),
             Err(PackageError::BadSignedLength)
         );
+    }
+
+    #[test]
+    fn unsigned_package_with_zero_signature_is_refused() {
+        let image = image();
+        let manifest = manifest_for(&image).with_signature([0u8; 64]);
+        let package = build_package(&manifest, &image);
+        let result = verify_package(&package, BOARD_X86_QEMU_PHONE, ARCH_X86_64, 0, |_, _, _| true);
+        assert_eq!(result, Err(PackageError::SignatureInvalid));
+    }
+
+    #[test]
+    fn zero_publisher_key_is_refused() {
+        let image = image();
+        let manifest = PackageManifest::for_image(
+            &image,
+            BOARD_X86_QEMU_PHONE,
+            ARCH_X86_64,
+            7,
+            [0u8; 32],
+        )
+        .with_signature([0x22u8; 64]);
+        let package = build_package(&manifest, &image);
+        let result = verify_package(&package, BOARD_X86_QEMU_PHONE, ARCH_X86_64, 0, |_, _, _| true);
+        assert_eq!(result, Err(PackageError::SignatureInvalid));
+    }
+
+    #[test]
+    fn untrusted_publisher_is_refused() {
+        let image = image();
+        let manifest = manifest_for(&image).with_signature([0x22u8; 64]);
+        let package = build_package(&manifest, &image);
+        let other_trusted = [[0x99u8; 32]];
+        let result = verify_signed_package(
+            &package,
+            BOARD_X86_QEMU_PHONE,
+            ARCH_X86_64,
+            0,
+            &other_trusted,
+            |_, _, _| true,
+        );
+        assert_eq!(result, Err(PackageError::SignatureInvalid));
+    }
+
+    #[test]
+    fn empty_trust_store_refuses_all_packages() {
+        let image = image();
+        let manifest = manifest_for(&image).with_signature([0x22u8; 64]);
+        let package = build_package(&manifest, &image);
+        let result = verify_signed_package(
+            &package,
+            BOARD_X86_QEMU_PHONE,
+            ARCH_X86_64,
+            0,
+            &[],
+            |_, _, _| true,
+        );
+        assert_eq!(result, Err(PackageError::SignatureInvalid));
+    }
+
+    #[test]
+    fn trusted_publisher_with_valid_signature_is_accepted() {
+        let image = image();
+        let manifest = manifest_for(&image).with_signature([0x22u8; 64]);
+        let package = build_package(&manifest, &image);
+        let trusted = [[0x11u8; 32]];
+        let result = verify_signed_package(
+            &package,
+            BOARD_X86_QEMU_PHONE,
+            ARCH_X86_64,
+            7,
+            &trusted,
+            |key, sig, signed| {
+                key == &[0x11u8; 32] && sig == &[0x22u8; 64] && signed.len() == PACKAGE_SIGNED_LEN
+            },
+        );
+        assert_eq!(result, Ok(manifest));
     }
 }
