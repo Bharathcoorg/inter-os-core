@@ -3907,6 +3907,473 @@ pub mod tests {
         }
     }
 
+    /// One case, run over one reader, with its own scratch and its own cache.
+    ///
+    /// WHY A FRESH SCRATCH AND CACHE PER CASE: the service reuses both, and the
+    /// run resets the pooling accumulator that is the one buffer a previous
+    /// request could leave behind. A comparison that reused them would be
+    /// measuring the reuse as much as the read path.
+    fn run_one_case<S: PositionRead>(
+        reader: &mut WeightReader<S>,
+        config: &ModelConfig,
+        tokens: &[u32],
+        final_norm: &[f32],
+    ) -> (Vec<f32>, StreamedRun, bool) {
+        let width = config.embedding_length_out.unwrap_or(config.hidden_dim);
+        let mut scratch = Scratch::new(config).expect("the run's scratch is under budget");
+        let mut cache = KvCache::new(config).expect("the run's cache is under budget");
+        let mut out = rust_std::vec![0.0f32; width];
+        let mut row: Vec<u8> = Vec::new();
+        let (report, head) = run_streamed_embedding(
+            reader,
+            config,
+            tokens,
+            &mut scratch,
+            &mut cache,
+            final_norm,
+            &mut row,
+            &mut out,
+        )
+        .expect("the installed file runs the graph");
+        (out, report, head)
+    }
+
+    /// A vector's components as the raw bit patterns the engine held.
+    ///
+    /// WHY THE BITS AND NOT THE DECIMALS: the decimals are rounded for a
+    /// person, and the digest is over the bits. A reader who has the bits can
+    /// recompute the digest themselves.
+    fn bits_of(vector: &[f32]) -> rust_std::string::String {
+        let mut text = rust_std::string::String::with_capacity(vector.len() * 11);
+        for (index, value) in vector.iter().enumerate() {
+            if index > 0 {
+                text.push(',');
+            }
+            text.push_str(&rust_std::format!("0x{:08x}", value.to_bits()));
+        }
+        text
+    }
+
+    /// The whole vector, compared, over more than one question.
+    ///
+    /// WHAT THIS IS: the development host running the shipping engine over the
+    /// published file's bytes twice -- once through the host's own file handle,
+    /// and once through the request shape the device's descriptor uses -- and
+    /// comparing every component of the two answers, over three different
+    /// token-id sequences.
+    ///
+    /// WHAT IT PROVES: the loader's answer does not depend on how the bytes
+    /// arrived, and the thing to compare between a device and a host is the whole
+    /// vector rather than the four numbers a serial line can carry. The digest
+    /// each side prints is the vector's own name, so a guest run can be compared
+    /// against this one without either side printing the vector.
+    ///
+    /// WHAT IT IS NOT: a device execution. The guest's own read path is the
+    /// kernel's `fs_read_at` behind `ModelFileDescriptor`, and only a guest can
+    /// answer that. What runs here is the loader's own code over the same file,
+    /// with the same request bound and the same metadata window.
+    ///
+    /// GATING: the file is the point of this case, so an absent file says
+    /// "NOT VERIFIED" and fails rather than passing on a fixture.
+    #[test]
+    fn the_whole_vector_is_equal_across_input_cases_over_the_real_file() {
+        let named = rust_std::env::var("INTEROS_REAL_GGUF_PATH").ok();
+        let Some(path) = named.or_else(crate::real_model_paths::embedding_artifact) else {
+            panic!(
+                "NOT VERIFIED against the real file: INTEROS_REAL_GGUF_PATH is unset and no \
+                 published artifact is present under models/ or target/verify/models. \
+                 Comparing the whole vector requires the published model weights."
+            );
+        };
+
+        // 1. The host's own reference: the file's table walked over a slice, and
+        // the host's own file handle behind the loader's `PositionRead`.
+        let (host_table, prefix, prefix_bytes) = walk_the_installed_table(&path)
+            .unwrap_or_else(|why| panic!("the descriptor table of {path} never walked: {why}"));
+
+        // 2. The loader's own route: the same table, resolved through the
+        // metadata window the device reads it through.
+        let loader_table = {
+            let mut window = crate::gguf::GgufStream::buffered_from_slice(&prefix);
+            TensorTable::walk(&mut window).unwrap_or_else(|error| {
+                panic!("the table refused to walk through the metadata window: {error:?}")
+            })
+        };
+
+        // 3. The file's own description, read the way each side reads it.
+        let mut host_info_stream = crate::gguf::GgufStream::from_slice(&prefix);
+        let host_info = crate::gguf::read_model_info_stream(&mut host_info_stream)
+            .unwrap_or_else(|error| panic!("{path} did not configure the engine: {error:?}"));
+        let mut loader_info_stream = crate::gguf::GgufStream::buffered_from_slice(&prefix);
+        let loader_info = crate::gguf::read_model_info_stream(&mut loader_info_stream).unwrap_or_else(
+            |error| panic!("{path} did not configure the engine through the window: {error:?}"),
+        );
+        // The two reads have to describe the same model, or the two vectors would
+        // be answers to two different questions.
+        for (key, host_value, loader_value) in [
+            (
+                "hidden_dim",
+                host_info.hidden_dim,
+                loader_info.hidden_dim,
+            ),
+            ("num_layers", host_info.num_layers, loader_info.num_layers),
+            ("num_heads", host_info.num_heads, loader_info.num_heads),
+            ("num_kv_heads", host_info.num_kv_heads, loader_info.num_kv_heads),
+            ("head_dim", host_info.head_dim, loader_info.head_dim),
+            (
+                "context_length",
+                host_info.context_length,
+                loader_info.context_length,
+            ),
+            ("vocab_size", host_info.vocab_size, loader_info.vocab_size),
+            (
+                "embedding_length_out",
+                host_info.embedding_length_out,
+                loader_info.embedding_length_out,
+            ),
+        ] {
+            assert_eq!(
+                host_value, loader_value,
+                "the two reads of the file's own geometry disagree about {key}"
+            );
+        }
+
+        // 4. The config the device's own route builds: the file's geometry, then
+        // the depth cut to the budget this machine has.
+        //
+        // WHY the fallback and the numbers in it: the development host has no
+        // memory telemetry, so the budget it can compute is a floor, and a file
+        // whose shape is above that floor is refused by the floor rather than by
+        // anything about the file. The fallback prices the same file against
+        // budgets this case states, and the line below says which of the two
+        // priced the run.
+        //
+        // WHY a depth of 64: the longest case here is fourteen positions, and a
+        // cache deeper than the questions need is only there to show that the
+        // depth is not part of the answer.
+        let stated_address = 2 * 1024 * 1024 * 1024;
+        let stated_scratch = 2 * 1024 * 1024 * 1024;
+        let host_budget = crate::inference::dynamic_scratch_byte_budget();
+        let host_address = crate::inference::dynamic_user_address_space_budget();
+        let device_priced = match ModelConfig::from_gguf(&host_info) {
+            Ok(mut priced) => match priced.clamp_seq_len_to_budget(host_budget) {
+                Ok(()) => Some(priced),
+                Err(_) => None,
+            },
+            Err(_) => None,
+        };
+        let (config, pricing, address, scratch) = match device_priced {
+            Some(priced) if priced.seq_len >= 64 => (
+                priced,
+                rust_std::format!(
+                    "the device's own pricing at {host_budget} scratch bytes, depth {}",
+                    priced.seq_len
+                ),
+                host_address,
+                host_budget,
+            ),
+            _ => {
+                let priced =
+                    ModelConfig::from_gguf_against(&host_info, 64, stated_address, stated_scratch)
+                        .unwrap_or_else(|error| {
+                            panic!("{path} was refused by the engine config: {error:?}")
+                        });
+                (
+                    priced,
+                    rust_std::format!(
+                        "stated budgets of {stated_address} address bytes and {stated_scratch} \
+                         scratch bytes at depth 64"
+                    ),
+                    stated_address,
+                    stated_scratch,
+                )
+            }
+        };
+        let width = config.embedding_length_out.unwrap_or(config.hidden_dim);
+        rust_std::println!(
+            "PARITY FILE {path}: {prefix_bytes} prefix bytes, {} descriptors, host table {} \
+             descriptors, window pulls {}, pricing {pricing}",
+            host_table.count(),
+            loader_table.count(),
+            loader_table.window_pulls,
+        );
+
+        // 5. The two readers over the same file.
+        let mut host_reader = WeightReader::new(
+            host_table,
+            HostFileSource {
+                file: rust_std::fs::File::open(&path)
+                    .unwrap_or_else(|error| panic!("{path} could not be opened: {error}")),
+            },
+        );
+        let mut loader_reader = WeightReader::new(
+            loader_table,
+            BoundedFileSource {
+                file: rust_std::fs::File::open(&path)
+                    .unwrap_or_else(|error| panic!("{path} could not be opened: {error}")),
+                requests: 0,
+                widest: 0,
+            },
+        );
+        let host_norm = host_reader
+            .load_final_norm(config.hidden_dim)
+            .expect("output_norm reads on the host's reader");
+        let loader_norm = loader_reader
+            .load_final_norm(config.hidden_dim)
+            .expect("output_norm reads on the loader's reader");
+
+        // 6. The three questions: one token, a short phrase, and a longer
+        // sequence.
+        //
+        // WHY these ids: they are token ids, not text. The published tokenizer's
+        // own sequence for the text `hi` is [2, 2202, 1] -- the beginning of
+        // sequence, the token, the end of sequence -- and 1701, 4423 and 88 are
+        // ids this repository's own loader cases have stepped over the
+        // published file. Every one of them is below the vocabulary's size, so
+        // the file holds a row for it, and a row the file did not hold would
+        // fail the run rather than answer with zeros.
+        let cases: [(&str, &[u32]); 3] = [
+            ("single token", &[2202u32]),
+            ("short phrase", &[2u32, 2202, 1]),
+            (
+                "longer sequence",
+                &[
+                    2u32, 2202, 1, 1701, 4423, 88, 2202, 1701, 4423, 88, 2, 2202, 1, 88,
+                ],
+            ),
+        ];
+
+        let mut loader_digests = [0u64; 3];
+        for (index, (name, tokens)) in cases.iter().enumerate() {
+            let (host_vector, host_run, host_head) =
+                run_one_case(&mut host_reader, &config, tokens, &host_norm);
+            let (loader_vector, loader_run, loader_head) =
+                run_one_case(&mut loader_reader, &config, tokens, &loader_norm);
+            assert!(
+                host_head && loader_head,
+                "the file's head was applied on one side and not the other ({host_head} \
+                 against {loader_head}), so the two vectors are not the same answer"
+            );
+            assert_eq!(host_vector.len(), width, "the host's vector is not the model's width");
+            assert_eq!(
+                loader_vector.len(),
+                width,
+                "the loader's vector is not the model's width"
+            );
+            assert_eq!(
+                host_run.positions,
+                tokens.len(),
+                "the host's run stepped a different number of positions"
+            );
+            assert_eq!(
+                loader_run.positions,
+                tokens.len(),
+                "the loader's run stepped a different number of positions"
+            );
+
+            let host_digest = crate::embedding::vector_digest(width, &host_vector);
+            let loader_digest = crate::embedding::vector_digest(width, &loader_vector);
+            loader_digests[index] = loader_digest;
+            let difference = crate::embedding::max_abs_difference(&host_vector, &loader_vector);
+            let cosine = crate::embedding::cosine_similarity(&host_vector, &loader_vector);
+            rust_std::println!(
+                "EMBEDDING PARITY (HOST-BACKED: the development host running the shipping \
+                 engine, not the device): case {name}, prompt {}, width {width}, components \
+                 {}, host_digest 0x{host_digest:016x}, loader_digest 0x{loader_digest:016x}, \
+                 digest_match {}, max_abs_diff {difference:.3e}, cosine {cosine:.9}",
+                tokens
+                    .iter()
+                    .map(|id| rust_std::format!("{id}"))
+                    .collect::<Vec<rust_std::string::String>>()
+                    .join(" "),
+                host_vector.len(),
+                if host_digest == loader_digest {
+                    "yes"
+                } else {
+                    "no"
+                },
+            );
+            assert_eq!(
+                host_digest, loader_digest,
+                "the whole-vector digests differ for the case {name}: the host's read of the \
+                 file and the loader's read of the same file over the same ids are not the \
+                 same vector"
+            );
+            assert_eq!(
+                difference, 0.0,
+                "the largest component difference for the case {name} is {difference}, where \
+                 the two runs are of the same file over the same ids"
+            );
+            assert!(
+                (cosine - 1.0).abs() < 1e-9,
+                "the cosine for the case {name} is {cosine}, where two runs of the same \
+                 arithmetic over the same bytes should be at one"
+            );
+
+            // The vectors themselves, so that a reader can recompute the digest
+            // from the bits rather than take this case's word for it.
+            rust_std::println!(
+                "EMBEDDING PARITY VECTOR: case {name}, path host, bits {}",
+                bits_of(&host_vector)
+            );
+            rust_std::println!(
+                "EMBEDDING PARITY VECTOR: case {name}, path loader, bits {}",
+                bits_of(&loader_vector)
+            );
+        }
+
+        // 7. The depth the budget allows is not part of the answer.
+        //
+        // WHY THIS MATTERS FOR THE DEVICE: the guest prices the same file
+        // against its own free memory, and a host prices it against a floor, so
+        // the two caches are very likely of different depths. If the depth
+        // changed the vector, a device's digest could never be compared with a
+        // host's, and the comparison above would only ever hold on the machine
+        // that ran it.
+        let deepest = ModelConfig::from_gguf_against(&host_info, 256, address, scratch)
+            .unwrap_or_else(|error| panic!("the file could not be priced deeper: {error:?}"));
+        if deepest.seq_len != config.seq_len {
+            let (deep_vector, _, _) =
+                run_one_case(&mut loader_reader, &deepest, cases[2].1, &loader_norm);
+            let deep_digest = crate::embedding::vector_digest(width, &deep_vector);
+            rust_std::println!(
+                "PARITY DEPTH: the same question at depth {} and at depth {} gives the digest \
+                 0x{deep_digest:016x} against 0x{:016x}",
+                config.seq_len,
+                deepest.seq_len,
+                loader_digests[2],
+            );
+            assert_eq!(
+                deep_digest, loader_digests[2],
+                "the depth the budget allows changed the answer, so a device with more memory \
+                 than this host would answer a different vector for the same question"
+            );
+        }
+    }
+
+    /// The host's own answer to a named question, in the shape the device prints.
+    ///
+    /// WHY THIS EXISTS: the device's notice carries a digest over the whole
+    /// vector, and a reader that can compare only four components has to take
+    /// the other 764 on trust. This case answers the same question on the host
+    /// -- the same file, the same ids -- and prints the digest in the device's
+    /// own words, so the two answers can be compared as numbers rather than as
+    /// a claim.
+    ///
+    /// WHAT IT IS: the development host running the shipping engine over the
+    /// published file's bytes. It is not a device execution, and it is labelled
+    /// host-backed wherever it is reported.
+    ///
+    /// GATING: the file is the point of this case, so an absent file says
+    /// "NOT VERIFIED" and fails rather than passing on a fixture.
+    #[test]
+    fn the_named_prompt_is_reported_with_the_digest_the_device_prints() {
+        let named = rust_std::env::var("INTEROS_REAL_GGUF_PATH").ok();
+        let Some(path) = named.or_else(crate::real_model_paths::embedding_artifact) else {
+            panic!(
+                "NOT VERIFIED against the real file: INTEROS_REAL_GGUF_PATH is unset and no \
+                 published artifact is present under models/ or target/verify/models. \
+                 The digest the device prints can only be checked against the real weights."
+            );
+        };
+        let prompt: Vec<u32> = match rust_std::env::var("INTEROS_REAL_GGUF_PROMPT") {
+            Ok(named) => named
+                .split(',')
+                .map(|part| {
+                    part.trim().parse::<u32>().unwrap_or_else(|error| {
+                        panic!("INTEROS_REAL_GGUF_PROMPT holds a token that is not a number: {error}")
+                    })
+                })
+                .collect(),
+            Err(_) => rust_std::vec![1701u32, 4423, 88],
+        };
+
+        let (table, prefix, prefix_bytes) = walk_the_installed_table(&path)
+            .unwrap_or_else(|why| panic!("the descriptor table of {path} never walked: {why}"));
+        let mut info_stream = crate::gguf::GgufStream::from_slice(&prefix);
+        let info = crate::gguf::read_model_info_stream(&mut info_stream)
+            .unwrap_or_else(|error| panic!("{path} did not configure the engine: {error:?}"));
+        // The file's own geometry, priced against the budgets the host can
+        // compute. The depth the budget allows is not part of the answer -- the
+        // case above proves that over the same file -- so this case may be run
+        // at whatever depth the host's own floor reaches.
+        let host_budget = crate::inference::dynamic_scratch_byte_budget();
+        let host_address = crate::inference::dynamic_user_address_space_budget();
+        let config = match ModelConfig::from_gguf(&info) {
+            Ok(mut priced) => match priced.clamp_seq_len_to_budget(host_budget) {
+                Ok(()) => priced,
+                Err(_) => ModelConfig::from_gguf_against(&info, 64, host_address, host_budget)
+                    .unwrap_or_else(|error| {
+                        panic!("{path} was refused by the engine config: {error:?}")
+                    }),
+            },
+            Err(_) => ModelConfig::from_gguf_against(&info, 64, host_address, host_budget)
+                .unwrap_or_else(|error| {
+                    panic!("{path} was refused by the engine config: {error:?}")
+                }),
+        };
+
+        let mut reader = WeightReader::new(
+            table,
+            HostFileSource {
+                file: rust_std::fs::File::open(&path)
+                    .unwrap_or_else(|error| panic!("{path} could not be opened: {error}")),
+            },
+        );
+        let final_norm = reader
+            .load_final_norm(config.hidden_dim)
+            .expect("output_norm reads on the host's reader");
+        let mut scratch = Scratch::new(&config).expect("the run's scratch is under budget");
+        let mut cache = KvCache::new(&config).expect("the run's cache is under budget");
+        let mut out = rust_std::vec![0.0f32; config.hidden_dim];
+        let mut row: Vec<u8> = Vec::new();
+        let (report, head) = run_streamed_embedding(
+            &mut reader,
+            &config,
+            &prompt,
+            &mut scratch,
+            &mut cache,
+            &final_norm,
+            &mut row,
+            &mut out,
+        )
+        .expect("the installed file runs the graph");
+        assert!(
+            head,
+            "the file declares no pooling head, so this vector is the pre-head stream and \
+             must not be compared with a device run that applied the head"
+        );
+        assert_eq!(
+            report.positions,
+            prompt.len(),
+            "the host's run stepped a different number of positions than the question named"
+        );
+
+        // The digest the device's own notice prints, computed the same way: over
+        // the width the run answered in and every component's bit pattern.
+        let width = out.len();
+        let digest = crate::embedding::vector_digest(width, &out);
+        let mut digest_hex = [0u8; 16];
+        crate::embedding::format_digest_hex(digest, &mut digest_hex);
+        let ids = prompt
+            .iter()
+            .map(|id| rust_std::format!("{}", id))
+            .collect::<Vec<rust_std::string::String>>()
+            .join(" ");
+        rust_std::println!(
+            "HOST EMBEDDING: prompt {ids}, components 0x{:08x} 0x{:08x} 0x{:08x} 0x{:08x}",
+            out[0].to_bits(),
+            out[1].to_bits(),
+            out[2].to_bits(),
+            out[3].to_bits(),
+        );
+        rust_std::println!(
+            "HOST EMBEDDING DIGEST: prompt {ids}, width {width}, digest 0x{}, prefix bytes \
+             {prefix_bytes}",
+            rust_std::str::from_utf8(&digest_hex).expect("hex digits are text"),
+        );
+    }
+
     #[test]
     fn test_the_physical_gemma_tiny_generative_model_loads_and_generates_tokens() {
         let path = "../../target/verify/models/gemma-tiny-f32.gguf";

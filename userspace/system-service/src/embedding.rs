@@ -244,6 +244,138 @@ pub fn compute_embedding_768(
     }
 }
 
+/// The FNV-1a 64-bit offset basis, the seed every embedding digest starts from.
+///
+/// WHY the same function on both sides of a comparison: a digest is only a proof
+/// when both sides compute it the same way, so this is a named constant rather
+/// than a literal spelled out at each call site.
+pub const EMBEDDING_DIGEST_BASIS: u64 = 0xcbf29ce484222325;
+
+/// The FNV-1a 64-bit prime.
+pub const EMBEDDING_DIGEST_PRIME: u64 = 0x100000001b3;
+
+/// The tag every embedding digest starts from.
+///
+/// WHY a tag: a digest over a byte sequence is only comparable with another
+/// digest over the same kind of sequence. The tag says which kind this is, so a
+/// digest of a weight row cannot be mistaken for a digest of a vector.
+pub const EMBEDDING_DIGEST_TAG: &[u8] = b"interos-embedding-vector-v1";
+
+/// Folds `bytes` into an FNV-1a 64-bit hash.
+#[inline]
+fn absorb(hash: &mut u64, bytes: &[u8]) {
+    for &byte in bytes {
+        *hash ^= byte as u64;
+        *hash = hash.wrapping_mul(EMBEDDING_DIGEST_PRIME);
+    }
+}
+
+/// A digest over every component of an embedding vector.
+///
+/// WHAT IT COVERS: the width the run answered in, the number of components it
+/// produced, and the IEEE-754 bit pattern of every component. The bits, not the
+/// decimals: a printed decimal is a rounding of the number the engine held, and
+/// two runs of the same arithmetic either hold the same bits or they do not.
+///
+/// WHY A DIGEST AND NOT THE VECTOR: a vector of this width is thousands of
+/// numbers, and a device prints over a serial console. A digest is one number
+/// that stands for the whole vector, so a device run and a host run of the same
+/// file over the same ids can be compared without either side printing the
+/// vector.
+///
+/// WHY THE WIDTH AND THE COUNT ARE SEPARATE FROM THE COMPONENTS: a digest over
+/// the components alone would answer the same for a 768-wide vector and a
+/// 512-wide one that happen to share a prefix, and the width is the number the
+/// caller allocates.
+pub fn vector_digest(width: usize, components: &[f32]) -> u64 {
+    let mut hash = EMBEDDING_DIGEST_BASIS;
+    absorb(&mut hash, EMBEDDING_DIGEST_TAG);
+    absorb(&mut hash, &(width as u64).to_le_bytes());
+    absorb(&mut hash, &(components.len() as u64).to_le_bytes());
+    for &component in components {
+        absorb(&mut hash, &component.to_bits().to_le_bytes());
+    }
+    hash
+}
+
+/// The largest absolute difference between two vectors, over the components both
+/// hold.
+///
+/// WHY THIS IS A NUMBER AND NOT A COMPARISON: a mismatch has to be diagnosable.
+/// Two digests that differ say that the vectors differ and nothing else; the
+/// largest difference says how far apart they are, which is the difference
+/// between a rounding and a wrong tensor.
+pub fn max_abs_difference(a: &[f32], b: &[f32]) -> f64 {
+    let shared = a.len().min(b.len());
+    let mut worst = 0.0f64;
+    for index in 0..shared {
+        let left = a[index] as f64;
+        let right = b[index] as f64;
+        let difference = if left < right { right - left } else { left - right };
+        if difference > worst {
+            worst = difference;
+        }
+    }
+    worst
+}
+
+/// The cosine of the angle between two vectors, over every component both hold.
+///
+/// WHY IT IS COMPUTED HERE AND NOT READ FROM A LIBRARY: this crate is
+/// `#![no_std]`, and a cosine needs a square root that the core does not
+/// provide. The Newton iteration below is the same one `f32_sqrt` uses, over
+/// `f64` so that the sum over hundreds of components does not lose the low bits
+/// that decide whether two runs agree.
+///
+/// WHAT A ZERO VECTOR ANSWERS: zero. There is no angle between a vector and
+/// nothing, and a number that reads like an angle would be one.
+pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
+    let shared = a.len().min(b.len());
+    let mut dot = 0.0f64;
+    let mut norm_a = 0.0f64;
+    let mut norm_b = 0.0f64;
+    for index in 0..shared {
+        let left = a[index] as f64;
+        let right = b[index] as f64;
+        dot += left * right;
+        norm_a += left * left;
+        norm_b += right * right;
+    }
+    let denominator = f64_sqrt(norm_a) * f64_sqrt(norm_b);
+    if denominator <= 0.0 {
+        return 0.0;
+    }
+    dot / denominator
+}
+
+/// The square root of a non-negative `f64`, by Newton iteration.
+///
+/// WHY it starts at the value itself: Newton's method for a square root
+/// converges from any positive start, and a run of iterations from above reaches
+/// the root long before the loop ends. The value is positive here by the
+/// caller's own arithmetic -- a sum of squares -- so the seed is positive too.
+fn f64_sqrt(value: f64) -> f64 {
+    if !(value > 0.0) {
+        return 0.0;
+    }
+    let mut guess = value;
+    for _ in 0..64 {
+        guess = 0.5 * (guess + value / guess);
+    }
+    guess
+}
+
+/// Writes a digest as sixteen lowercase hex digits.
+///
+/// WHY hex and not a decimal: the digest is a bit pattern, and a reader
+/// comparing two runs compares the characters, not the numbers.
+pub fn format_digest_hex(digest: u64, out: &mut [u8; 16]) {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    for index in (0..16).rev() {
+        out[index] = DIGITS[((digest >> ((15 - index) * 4)) & 0xf) as usize];
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,5 +485,99 @@ mod tests {
                 assert_eq!(v, 0.0);
             }
         }
+    }
+
+    /// The digest has to be a digest: the same vector gives the same number, and
+    /// any change to any component changes it.
+    #[test]
+    fn test_the_vector_digest_covers_the_width_the_count_and_every_component() {
+        let vector = [0.25f32, -0.5, 0.75, 1.0];
+        let digest = vector_digest(4, &vector);
+        assert_eq!(digest, vector_digest(4, &vector), "the digest is not deterministic");
+
+        // One bit different in one component: a different vector, a different digest.
+        let mut changed = vector;
+        changed[2] = f32::from_bits(0.75f32.to_bits() + 1);
+        assert_ne!(
+            digest,
+            vector_digest(4, &changed),
+            "a vector that differs in one bit produced the same digest"
+        );
+
+        // A different width over the same components is a different answer.
+        assert_ne!(
+            digest,
+            vector_digest(5, &vector),
+            "the width is not part of the digest"
+        );
+
+        // A different count over the same width is a different answer too.
+        assert_ne!(
+            digest,
+            vector_digest(4, &vector[..3]),
+            "the component count is not part of the digest"
+        );
+    }
+
+    /// The digest is over the bits the engine held, so a value that is not a
+    /// number cannot hide inside it.
+    #[test]
+    fn test_the_vector_digest_separates_the_values_a_float_cannot_print() {
+        let quiet = [f32::from_bits(0x7fc0_0000)];
+        let loud = [f32::from_bits(0x7fc0_0001)];
+        assert_ne!(
+            vector_digest(1, &quiet),
+            vector_digest(1, &loud),
+            "two different bit patterns produced the same digest"
+        );
+    }
+
+    /// The metrics have to measure the whole vector, not its first few numbers.
+    #[test]
+    fn test_the_vector_metrics_measure_every_component() {
+        let left = [1.0f32, 0.0, 0.0, 0.0];
+        let right = [1.0f32, 0.0, 0.0, 0.5];
+        assert!(
+            (max_abs_difference(&left, &right) - 0.5).abs() < 1e-9,
+            "the largest difference was not found"
+        );
+        assert!(
+            (cosine_similarity(&left, &left) - 1.0).abs() < 1e-9,
+            "a vector against itself is not at cosine one"
+        );
+        // The cosine does not depend on the length of either vector.
+        let scaled = [2.0f32, 0.0, 0.0, 0.0];
+        assert!(
+            (cosine_similarity(&left, &scaled) - 1.0).abs() < 1e-9,
+            "a scaled copy of a vector is not at cosine one"
+        );
+        let orthogonal = [0.0f32, 1.0, 0.0, 0.0];
+        assert!(
+            cosine_similarity(&left, &orthogonal).abs() < 1e-9,
+            "two orthogonal vectors are not at cosine zero"
+        );
+        assert_eq!(
+            cosine_similarity(&[0.0, 0.0], &[0.0, 0.0]),
+            0.0,
+            "a vector against nothing has no angle"
+        );
+    }
+
+    /// The digest's own text: sixteen hex digits, and the same number in and out.
+    #[test]
+    fn test_the_digest_is_written_as_sixteen_hex_digits() {
+        let mut text = [0u8; 16];
+        format_digest_hex(0x0123_4567_89ab_cdef, &mut text);
+        assert_eq!(
+            core::str::from_utf8(&text).unwrap(),
+            "0123456789abcdef",
+            "the digest was not written as sixteen hex digits"
+        );
+        format_digest_hex(0, &mut text);
+        assert_eq!(
+            core::str::from_utf8(&text).unwrap(),
+            "0000000000000000",
+            "a zero digest was not written as sixteen zero digits"
+        );
     }
 }

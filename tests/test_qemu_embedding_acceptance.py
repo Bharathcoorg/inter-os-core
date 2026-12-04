@@ -153,6 +153,17 @@ HOST_EMBEDDING_RE = re.compile(
     r"HOST EMBEDDING: prompt (\d+(?: \d+)*), components "
     r"((?:0x[0-9a-f]{8} ){3}0x[0-9a-f]{8})"
 )
+# The host's own digest over the whole vector, in the shape the device prints.
+#
+# WHY this is compared and not just the four components: the notice carries one
+# number that stands for every component of the answer, and a reader that can
+# check that number against the host's own run of the same file over the same
+# ids has checked the whole vector rather than its first four numbers.
+HOST_DIGEST_RE = re.compile(
+    r"HOST EMBEDDING DIGEST: prompt (\d+(?: \d+)*), width (\d+), digest 0x([0-9a-f]{16})"
+)
+# The device's own digest, as it appears in its notice.
+DEVICE_DIGEST_RE = re.compile(r"digest 0x([0-9a-f]{16})")
 
 
 def key_tap(letter: str):
@@ -213,8 +224,8 @@ def bits_to_float(bits: str) -> float:
     return struct.unpack("<f", struct.pack("<I", int(bits, 16)))[0]
 
 
-def host_embedding_components(workspace: str, ids: list) -> list:
-    """The host's own first four components for the named ids over the same file.
+def host_embedding_components(workspace: str, ids: list) -> tuple:
+    """The host's own first four components and its digest for the named ids.
 
     WHY the host is asked with the device's ids: the vector is the answer to
     those ids, and a run over other ids would answer a different question.
@@ -222,6 +233,11 @@ def host_embedding_components(workspace: str, ids: list) -> list:
     WHY this is the host and not a stored transcript: a stored number says what
     the host answered once; a run says what the host answers now, over the file
     the device read.
+
+    WHY the digest comes back too: the four components are a sample, and the
+    digest is the whole vector. A comparison over the sample says the two runs
+    agree where they were looked at; a comparison over the digest says they
+    agree everywhere.
     """
     env = dict(os.environ)
     env["INTEROS_REAL_GGUF_PATH"] = MODEL_HOST_FILE
@@ -229,7 +245,7 @@ def host_embedding_components(workspace: str, ids: list) -> list:
     finished = subprocess.run(
         [
             "cargo", "test", "-p", "interos-system-service", "--release",
-            "test_real_published_embedding_gguf_runs_and_is_deterministic",
+            "the_named_prompt_is_reported_with_the_digest_the_device_prints",
             "--", "--nocapture",
         ],
         cwd=workspace,
@@ -251,7 +267,16 @@ def host_embedding_components(workspace: str, ids: list) -> list:
     assert host_ids == list(ids), (
         f"The host stepped {host_ids} where the device stepped {list(ids)}"
     )
-    return match.group(2).split()
+    digest_match = HOST_DIGEST_RE.search(finished.stdout)
+    assert digest_match, (
+        "The host's own run did not print the digest of the vector it produced: "
+        f"{finished.stdout[-2000:]}"
+    )
+    assert digest_match.group(1).split() == list(ids), (
+        f"The host's digest names {digest_match.group(1)} where the device stepped "
+        f"{list(ids)}"
+    )
+    return match.group(2).split(), digest_match.group(3), int(digest_match.group(2))
 
 
 def run_embedding_acceptance_test():
@@ -511,14 +536,51 @@ def run_embedding_acceptance_test():
         reader.send(f"TAP {EMBED_PLATE[0]} {EMBED_PLATE[1]}\n".encode())
         answered = reader.wait_for(
             "[file-backed embedding:", timeout=EMBED_TIMEOUT,
-            print_keywords=["aid", "embedding"],
+            print_keywords=["aid", "embedding", "ATA"],
         )
+        if not answered:
+            # WHY the task table is asked for here: a request that never comes
+            # back leaves one task either spinning or wedged, and which of the
+            # two it is decides whether the fault is in the service's loop or in
+            # the work it was doing. The table says which.
+            print("[ACCEPTANCE TEST] The service did not answer; asking for the task table.")
+            try:
+                reader.send(b"PROC_LIST\n")
+                reader.wait_for("[PROC_LIST] END", timeout=20.0, print_keywords=["PROC"])
+            except OSError:
+                pass
         assert answered, (
             "The inference service did not report a file-backed embedding; the "
             "device's own line is the evidence this journey is about"
         )
         line = last_matching(reader, "[file-backed embedding:")
         print(f"[ACCEPTANCE TEST] [OK] {line.strip()}")
+
+        # Which path the device moved the bytes over.
+        #
+        # WHY this is reported rather than assumed: the bus-master engine is
+        # the path that makes a large read cheap, and a drive that refuses it
+        # falls back to the data port without the journey noticing. The
+        # guest's own line says which one it used, so the report names it.
+        engine = last_matching(reader, "[ATA] bus-master engine online")
+        accepted = last_matching(reader, "[ATA] this drive accepted the bus-master read command")
+        refused = last_matching(reader, "[ATA] the bus-master read failed")
+        if engine:
+            print(f"[ACCEPTANCE TEST] {engine.strip()}")
+        if refused:
+            print(f"[ACCEPTANCE TEST] {refused.strip()}")
+            print(
+                "[ACCEPTANCE TEST] The device read the model over the data port; "
+                "the bus-master engine was present but the drive refused it."
+            )
+        elif accepted:
+            print(f"[ACCEPTANCE TEST] {accepted.strip()}")
+            print("[ACCEPTANCE TEST] The device read the model over the bus-master engine.")
+        else:
+            print(
+                "[ACCEPTANCE TEST] The device reported no bus-master transfer; "
+                "the run's timings are the data port's."
+            )
 
         match = FILE_BACKED_RE.search(line)
         assert match, f"The device's embedding line did not carry the numbers: {line}"
@@ -548,7 +610,7 @@ def run_embedding_acceptance_test():
         assert len(device_ids) == positions, (
             f"The device reported {positions} positions but named {len(device_ids)} ids"
         )
-        host_bits = host_embedding_components(workspace, device_ids)
+        host_bits, host_digest, host_width = host_embedding_components(workspace, device_ids)
         device_values = [bits_to_float(bits) for bits in device_bits]
         host_values = [bits_to_float(bits) for bits in host_bits]
         worst = max(
@@ -567,6 +629,34 @@ def run_embedding_acceptance_test():
             f"The device's vector differs from the host's own run of the same file "
             f"over the same ids by {worst:.3e}, which is more than the two runs of "
             f"the same arithmetic may differ"
+        )
+
+        # The whole vector, as one number on each side.
+        #
+        # WHY this is here and not only the four components: the four are a
+        # sample of the answer, and a defect in the arithmetic can leave the
+        # first four right and the rest wrong. The digest covers every component
+        # of both vectors, so the two answers are compared as a whole.
+        device_digest_match = DEVICE_DIGEST_RE.search(line)
+        assert device_digest_match, (
+            f"The device's embedding line carried no digest over the whole vector: {line}"
+        )
+        device_digest = device_digest_match.group(1)
+        print(
+            f"[ACCEPTANCE TEST] [OK] The device's digest over its whole vector: "
+            f"0x{device_digest}"
+        )
+        print(
+            f"[ACCEPTANCE TEST] [OK] The host's digest over the same file and ids: "
+            f"0x{host_digest}"
+        )
+        assert host_width == width, (
+            f"The device answered {width} components where the host answered "
+            f"{host_width} over the same file"
+        )
+        assert device_digest == host_digest, (
+            f"The device's whole vector (digest 0x{device_digest}) differs from the "
+            f"host's own run of the same file over the same ids (digest 0x{host_digest})"
         )
 
         # 7. The trust gate, as the service itself reported it.
@@ -605,6 +695,23 @@ def run_embedding_acceptance_test():
         print(f"[ACCEPTANCE TEST]   accelerator: {accelerator}")
         return 0
     finally:
+        # The guest's own serial transcript, kept next to the other evidence.
+        #
+        # WHY this is written even when the journey failed: the lines that
+        # explain a failure are the ones the journey does not print -- a
+        # driver that falls back says so in its own words, and the phase
+        # filters only carry what the phase is looking for.
+        try:
+            transcript = os.path.join(workspace, "target", "verify", "embedding_journey_serial.log")
+            os.makedirs(os.path.dirname(transcript), exist_ok=True)
+            with open(transcript, "w", encoding="utf-8", errors="replace") as handle:
+                times = getattr(reader, "log_times", [])
+                for index, line in enumerate(reader.captured_logs):
+                    stamp = f"{times[index]:8.2f}s " if index < len(times) else ""
+                    handle.write(f"{stamp}{line}\n")
+            print(f"[ACCEPTANCE TEST] Guest serial transcript: {transcript}")
+        except OSError as error:
+            print(f"[ACCEPTANCE TEST] Could not write the serial transcript: {error}")
         for sock in (serial_sock, monitor_sock):
             try:
                 if sock:
