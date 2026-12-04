@@ -1,0 +1,25 @@
+[package]
+license = "AGPL-3.0-only"
+name = "update-agent"
+version = "0.1.0"
+edition = "2021"
+description = "InterOS Ring-3 guest OTA update service (no_std, capability-gated)"
+
+[workspace]
+
+[dependencies]
+interos-std = { path = "../../sdk/rust/interos-std" }
+interos-ota = { path = "../../crates/interos-ota" }
+
+[lib]
+name = "update_agent"
+path = "src/lib.rs"
+test = true
+bench = false
+doctest = false
+
+[[bin]]
+name = "update-agent"
+path = "src/main.rs"
+test = false
+bench = false

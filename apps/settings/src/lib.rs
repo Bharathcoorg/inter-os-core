@@ -1007,6 +1007,472 @@ pub enum DispatchOutcome {
     Refused,
 }
 
+/// Active or target A/B update slot reported by the platform or update service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateSlot {
+    Unknown,
+    SlotA,
+    SlotB,
+}
+
+impl UpdateSlot {
+    /// Parses a slot identifier from platform/service bytes.
+    pub fn from_bytes(raw: &[u8]) -> Self {
+        let trimmed = trim_ascii(raw);
+        if trimmed.eq_ignore_ascii_case(b"a")
+            || trimmed.eq_ignore_ascii_case(b"slot_a")
+            || trimmed.eq_ignore_ascii_case(b"slota")
+            || trimmed == b"0"
+        {
+            Self::SlotA
+        } else if trimmed.eq_ignore_ascii_case(b"b")
+            || trimmed.eq_ignore_ascii_case(b"slot_b")
+            || trimmed.eq_ignore_ascii_case(b"slotb")
+            || trimmed == b"1"
+        {
+            Self::SlotB
+        } else {
+            Self::Unknown
+        }
+    }
+
+    pub const fn label(self) -> &'static [u8] {
+        match self {
+            Self::SlotA => b"Slot A",
+            Self::SlotB => b"Slot B",
+            Self::Unknown => b"Unknown",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static [u8] {
+        match self {
+            Self::SlotA => b"A",
+            Self::SlotB => b"B",
+            Self::Unknown => b"?",
+        }
+    }
+}
+
+/// Lifecycle phase of the guest system updater.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdatePhase {
+    /// The guest update service is unreachable or refused queries.
+    Unavailable,
+    /// Service is available and no update is currently staged or active.
+    Idle,
+    /// Actively querying the update service for an available package.
+    Checking,
+    /// A signed update package is available to install.
+    Available,
+    /// Writing/verifying the update into the inactive slot with real progress.
+    Updating,
+    /// Update succeeded and is ready (or pending reboot to the new slot).
+    Success,
+    /// Update check or installation failed with an actual reason.
+    Failed,
+    /// System rolled back to the previous known-good slot.
+    Rollback,
+}
+
+/// Semantic tone for status badges in the System Update surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateBadgeTone {
+    Neutral,
+    Active,
+    Success,
+    Error,
+    Warning,
+}
+
+/// Trial / rollback status reported by `ota.rollback_state`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RollbackState {
+    None,
+    Testing(u8),
+    Confirmed,
+    RolledBack,
+}
+
+impl RollbackState {
+    /// Parses `"none"`, `"testing:<attempts>"`, `"confirmed"`, or `"rolled_back"`.
+    pub fn from_bytes(raw: &[u8]) -> Self {
+        let s = trim_ascii(raw);
+        if s.eq_ignore_ascii_case(b"confirmed") {
+            Self::Confirmed
+        } else if s.eq_ignore_ascii_case(b"rolled_back") {
+            Self::RolledBack
+        } else if s.len() > b"testing:".len()
+            && s[..b"testing:".len()].eq_ignore_ascii_case(b"testing:")
+        {
+            let attempts = parse_u8_decimal(&s[b"testing:".len()..]).unwrap_or(0);
+            Self::Testing(attempts)
+        } else {
+            Self::None
+        }
+    }
+}
+
+/// Zero-allocation snapshot of the guest System Update state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SystemUpdateState {
+    pub service_available: bool,
+    pub phase: UpdatePhase,
+    pub active_slot: UpdateSlot,
+    pub pending_slot: UpdateSlot,
+    pub current_version: [u8; 24],
+    pub current_version_len: usize,
+    pub target_version: [u8; 24],
+    pub target_version_len: usize,
+    pub installed_version: [u8; 24],
+    pub installed_version_len: usize,
+    pub reason: [u8; 64],
+    pub reason_len: usize,
+    pub progress_pct: u8,
+    pub reboot_required: bool,
+    pub trial_unconfirmed: bool,
+    pub rollback_state: RollbackState,
+}
+
+impl SystemUpdateState {
+    pub const fn new_unavailable() -> Self {
+        Self {
+            service_available: false,
+            phase: UpdatePhase::Unavailable,
+            active_slot: UpdateSlot::Unknown,
+            pending_slot: UpdateSlot::Unknown,
+            current_version: [0u8; 24],
+            current_version_len: 0,
+            target_version: [0u8; 24],
+            target_version_len: 0,
+            installed_version: [0u8; 24],
+            installed_version_len: 0,
+            reason: [0u8; 64],
+            reason_len: 0,
+            progress_pct: 0,
+            reboot_required: false,
+            trial_unconfirmed: false,
+            rollback_state: RollbackState::None,
+        }
+    }
+
+    pub fn set_current_version(&mut self, v: &[u8]) {
+        self.current_version_len = copy_bounded(&mut self.current_version, trim_ascii(v));
+    }
+
+    pub fn set_target_version(&mut self, v: &[u8]) {
+        self.target_version_len = copy_bounded(&mut self.target_version, trim_ascii(v));
+    }
+
+    pub fn set_installed_version(&mut self, v: &[u8]) {
+        self.installed_version_len = copy_bounded(&mut self.installed_version, trim_ascii(v));
+    }
+
+    pub fn set_reason(&mut self, r: &[u8]) {
+        self.reason_len = copy_bounded(&mut self.reason, trim_ascii(r));
+    }
+
+    pub fn current_version_bytes(&self) -> &[u8] {
+        &self.current_version[..self.current_version_len]
+    }
+
+    pub fn target_version_bytes(&self) -> &[u8] {
+        &self.target_version[..self.target_version_len]
+    }
+
+    pub fn installed_version_bytes(&self) -> &[u8] {
+        &self.installed_version[..self.installed_version_len]
+    }
+
+    pub fn reason_bytes(&self) -> &[u8] {
+        &self.reason[..self.reason_len]
+    }
+
+    pub fn can_check(&self) -> bool {
+        !matches!(self.phase, UpdatePhase::Checking | UpdatePhase::Updating)
+    }
+
+    pub fn can_install(&self) -> bool {
+        self.service_available && self.phase == UpdatePhase::Available
+    }
+
+    pub fn status_badge(&self) -> (&'static [u8], UpdateBadgeTone) {
+        match self.phase {
+            UpdatePhase::Unavailable => (b"UNAVAILABLE", UpdateBadgeTone::Neutral),
+            UpdatePhase::Idle => (b"UP TO DATE", UpdateBadgeTone::Success),
+            UpdatePhase::Checking => (b"CHECKING", UpdateBadgeTone::Active),
+            UpdatePhase::Available => (b"AVAILABLE", UpdateBadgeTone::Active),
+            UpdatePhase::Updating => (b"UPDATING", UpdateBadgeTone::Active),
+            UpdatePhase::Success => (b"INSTALLED", UpdateBadgeTone::Success),
+            UpdatePhase::Failed => (b"FAILED", UpdateBadgeTone::Error),
+            UpdatePhase::Rollback => (b"ROLLED BACK", UpdateBadgeTone::Warning),
+        }
+    }
+
+    /// Formats `"<version> - Slot <A|B>"` (or honest unavailable fallback) into `out`.
+    pub fn format_version_and_slot(&self, out: &mut [u8]) -> usize {
+        let mut n = 0usize;
+        if self.current_version_len > 0 {
+            n = append_bytes(out, n, self.current_version_bytes());
+        } else {
+            n = append_bytes(out, n, b"Version unavailable");
+        }
+        n = append_bytes(out, n, b" | ");
+        match self.active_slot {
+            UpdateSlot::SlotA => n = append_bytes(out, n, b"Active: Slot A"),
+            UpdateSlot::SlotB => n = append_bytes(out, n, b"Active: Slot B"),
+            UpdateSlot::Unknown => n = append_bytes(out, n, b"Slot unavailable"),
+        }
+        n
+    }
+
+    /// Formats `"Installing <version> (<pct>%)"` into `out` using real `progress_pct`.
+    pub fn format_progress_line(&self, out: &mut [u8]) -> usize {
+        let mut n = append_bytes(out, 0, b"Installing ");
+        if self.target_version_len > 0 {
+            n = append_bytes(out, n, self.target_version_bytes());
+        } else {
+            n = append_bytes(out, n, b"update");
+        }
+        n = append_bytes(out, n, b" (");
+        n = append_u8_decimal(out, n, self.progress_pct.min(100));
+        append_bytes(out, n, b"%)")
+    }
+
+    /// Parses a JSON status payload from the guest update service.
+    ///
+    /// Expected optional fields:
+    /// - `"state"`: `"idle"` | `"checking"` | `"available"` | `"updating"` | `"success"` | `"failed"` | `"rollback"` | `"unavailable"`
+    /// - `"current_version"`, `"target_version"`, `"installed_version"`
+    /// - `"active_slot"`, `"pending_slot"`
+    /// - `"progress"`: 0..=100
+    /// - `"reason"`: failure or rollback reason
+    /// - `"reboot_required"`: 0 or 1
+    /// - `"trial_unconfirmed"`: 0 or 1
+    pub fn apply_json_status(&mut self, body: &[u8]) -> bool {
+        let mut state_buf = [0u8; 24];
+        let state_len = json_str(body, b"state", &mut state_buf);
+        if state_len.is_none() {
+            return false;
+        }
+        let state_val = trim_ascii(&state_buf[..state_len.unwrap()]);
+        self.phase = parse_phase_bytes(state_val);
+        self.service_available = self.phase != UpdatePhase::Unavailable;
+
+        let mut tmp = [0u8; 64];
+        if let Some(n) = json_str(body, b"current_version", &mut tmp) {
+            self.set_current_version(&tmp[..n]);
+        }
+        if let Some(n) = json_str(body, b"target_version", &mut tmp) {
+            self.set_target_version(&tmp[..n]);
+        }
+        if let Some(n) = json_str(body, b"installed_version", &mut tmp) {
+            self.set_installed_version(&tmp[..n]);
+        }
+        if let Some(n) = json_str(body, b"active_slot", &mut tmp) {
+            self.active_slot = UpdateSlot::from_bytes(&tmp[..n]);
+        }
+        if let Some(n) = json_str(body, b"pending_slot", &mut tmp) {
+            self.pending_slot = UpdateSlot::from_bytes(&tmp[..n]);
+        }
+        if let Some(n) = json_str(body, b"reason", &mut tmp) {
+            self.set_reason(&tmp[..n]);
+        }
+        if let Some(pct) = json_i64(body, b"progress") {
+            self.progress_pct = pct.clamp(0, 100) as u8;
+        } else if self.phase != UpdatePhase::Updating {
+            self.progress_pct = if self.phase == UpdatePhase::Success { 100 } else { 0 };
+        }
+        if let Some(rr) = json_i64(body, b"reboot_required") {
+            self.reboot_required = rr != 0;
+        }
+        if let Some(tu) = json_i64(body, b"trial_unconfirmed") {
+            self.trial_unconfirmed = tu != 0;
+        }
+        true
+    }
+
+    /// Populates state from the `ota.*` settings keys published by `update-agent`.
+    ///
+    /// If `status` is `None` (key absent) or `"unavailable"`, `service_available` is
+    /// false and `phase` is `UpdatePhase::Unavailable` (never fabricated).
+    pub fn apply_ota_settings(
+        &mut self,
+        status: Option<&[u8]>,
+        current_version: Option<&[u8]>,
+        active_slot: Option<&[u8]>,
+        target_slot: Option<&[u8]>,
+        available_version: Option<&[u8]>,
+        installed_version: Option<&[u8]>,
+        progress: Option<&[u8]>,
+        failure_reason: Option<&[u8]>,
+        rollback_state: Option<&[u8]>,
+    ) {
+        if let Some(v) = current_version {
+            let trimmed = trim_ascii(v);
+            if !trimmed.is_empty() && trimmed != b"0" {
+                self.set_current_version(trimmed);
+            }
+        }
+        if let Some(s) = active_slot {
+            self.active_slot = UpdateSlot::from_bytes(s);
+        }
+        if let Some(s) = target_slot {
+            self.pending_slot = UpdateSlot::from_bytes(s);
+        }
+        if let Some(v) = available_version {
+            let trimmed = trim_ascii(v);
+            if !trimmed.is_empty() && trimmed != b"0" {
+                self.set_target_version(trimmed);
+            } else {
+                self.target_version_len = 0;
+            }
+        }
+        if let Some(v) = installed_version {
+            let trimmed = trim_ascii(v);
+            if !trimmed.is_empty() && trimmed != b"0" {
+                self.set_installed_version(trimmed);
+            } else {
+                self.installed_version_len = 0;
+            }
+        }
+        if let Some(r) = failure_reason {
+            self.set_reason(r);
+        } else {
+            self.reason_len = 0;
+        }
+        if let Some(rb) = rollback_state {
+            self.rollback_state = RollbackState::from_bytes(rb);
+            self.trial_unconfirmed = matches!(self.rollback_state, RollbackState::Testing(_));
+        }
+
+        match status.map(trim_ascii) {
+            None => {
+                self.service_available = false;
+                self.phase = UpdatePhase::Unavailable;
+                self.progress_pct = 0;
+            }
+            Some(s) => {
+                self.phase = parse_phase_bytes(s);
+                self.service_available = self.phase != UpdatePhase::Unavailable;
+                if self.phase == UpdatePhase::Updating {
+                    self.progress_pct = progress
+                        .and_then(parse_u8_decimal)
+                        .unwrap_or(0)
+                        .min(100);
+                } else if self.phase == UpdatePhase::Success {
+                    self.progress_pct = 100;
+                    self.reboot_required = self.pending_slot != UpdateSlot::Unknown
+                        && self.pending_slot != self.active_slot;
+                } else {
+                    self.progress_pct = 0;
+                }
+            }
+        }
+    }
+}
+
+/// Parses an update phase name from ASCII bytes.
+pub fn parse_phase_bytes(raw: &[u8]) -> UpdatePhase {
+    let s = trim_ascii(raw);
+    if s.eq_ignore_ascii_case(b"idle") || s.eq_ignore_ascii_case(b"up_to_date") {
+        UpdatePhase::Idle
+    } else if s.eq_ignore_ascii_case(b"checking") {
+        UpdatePhase::Checking
+    } else if s.eq_ignore_ascii_case(b"available") || s.eq_ignore_ascii_case(b"staged") {
+        UpdatePhase::Available
+    } else if s.eq_ignore_ascii_case(b"applying")
+        || s.eq_ignore_ascii_case(b"updating")
+        || s.eq_ignore_ascii_case(b"installing")
+        || s.eq_ignore_ascii_case(b"in_progress")
+    {
+        UpdatePhase::Updating
+    } else if s.eq_ignore_ascii_case(b"succeeded")
+        || s.eq_ignore_ascii_case(b"success")
+        || s.eq_ignore_ascii_case(b"installed")
+    {
+        UpdatePhase::Success
+    } else if s.eq_ignore_ascii_case(b"failed") || s.eq_ignore_ascii_case(b"error") {
+        UpdatePhase::Failed
+    } else if s.eq_ignore_ascii_case(b"rolled_back") || s.eq_ignore_ascii_case(b"rollback") {
+        UpdatePhase::Rollback
+    } else {
+        UpdatePhase::Unavailable
+    }
+}
+
+fn parse_u8_decimal(raw: &[u8]) -> Option<u8> {
+    let s = trim_ascii(raw);
+    if s.is_empty() {
+        return None;
+    }
+    let mut val = 0u16;
+    for &b in s {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val * 10 + (b - b'0') as u16;
+        if val > 100 {
+            return Some(100);
+        }
+    }
+    Some(val as u8)
+}
+
+fn trim_ascii(mut b: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = b.split_first() {
+        if first == b' ' || first == b'\t' || first == b'\n' || first == b'\r' {
+            b = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = b.split_last() {
+        if last == b' ' || last == b'\t' || last == b'\n' || last == b'\r' {
+            b = rest;
+        } else {
+            break;
+        }
+    }
+    b
+}
+
+fn copy_bounded(dst: &mut [u8], src: &[u8]) -> usize {
+    let n = src.len().min(dst.len());
+    dst[..n].copy_from_slice(&src[..n]);
+    n
+}
+
+fn append_bytes(out: &mut [u8], offset: usize, src: &[u8]) -> usize {
+    if offset >= out.len() {
+        return out.len();
+    }
+    let n = src.len().min(out.len() - offset);
+    out[offset..offset + n].copy_from_slice(&src[..n]);
+    offset + n
+}
+
+fn append_u8_decimal(out: &mut [u8], offset: usize, val: u8) -> usize {
+    let mut tmp = [0u8; 3];
+    let mut len = 0usize;
+    if val >= 100 {
+        tmp[len] = b'0' + (val / 100);
+        len += 1;
+        tmp[len] = b'0' + ((val / 10) % 10);
+        len += 1;
+        tmp[len] = b'0' + (val % 10);
+        len += 1;
+    } else if val >= 10 {
+        tmp[len] = b'0' + (val / 10);
+        len += 1;
+        tmp[len] = b'0' + (val % 10);
+        len += 1;
+    } else {
+        tmp[len] = b'0' + val;
+        len += 1;
+    }
+    append_bytes(out, offset, &tmp[..len])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1703,5 +2169,141 @@ mod tests {
             title < orb,
             "the orb is still consulted before the title, so it paints over it"
         );
+    }
+
+    #[test]
+    fn system_update_unavailable_is_honest_and_never_fakes_progress() {
+        let mut st = SystemUpdateState::new_unavailable();
+        assert!(!st.service_available);
+        assert_eq!(st.phase, UpdatePhase::Unavailable);
+        assert_eq!(st.active_slot, UpdateSlot::Unknown);
+        assert_eq!(st.progress_pct, 0);
+        assert!(!st.can_install());
+        assert!(st.can_check());
+        let (badge, tone) = st.status_badge();
+        assert_eq!(badge, b"UNAVAILABLE");
+        assert_eq!(tone, UpdateBadgeTone::Neutral);
+
+        st.apply_ota_settings(None, None, None, None, None, None, Some(b"75"), None, None);
+        assert_eq!(st.phase, UpdatePhase::Unavailable);
+        assert_eq!(st.progress_pct, 0);
+    }
+
+    #[test]
+    fn system_update_parses_active_slot_version_and_real_progress() {
+        let mut st = SystemUpdateState::new_unavailable();
+        st.apply_ota_settings(
+            Some(b"applying"),
+            Some(b"1"),
+            Some(b"A"),
+            Some(b"B"),
+            Some(b"2"),
+            None,
+            Some(b"64"),
+            None,
+            Some(b"none"),
+        );
+        assert!(st.service_available);
+        assert_eq!(st.phase, UpdatePhase::Updating);
+        assert_eq!(st.active_slot, UpdateSlot::SlotA);
+        assert_eq!(st.pending_slot, UpdateSlot::SlotB);
+        assert_eq!(st.current_version_bytes(), b"1");
+        assert_eq!(st.target_version_bytes(), b"2");
+        assert_eq!(st.progress_pct, 64);
+        assert!(!st.can_check());
+        assert!(!st.can_install());
+
+        let mut line = [0u8; 64];
+        let n = st.format_progress_line(&mut line);
+        assert_eq!(&line[..n], b"Installing 2 (64%)");
+
+        let mut vs = [0u8; 64];
+        let vn = st.format_version_and_slot(&mut vs);
+        assert_eq!(&vs[..vn], b"1 | Active: Slot A");
+    }
+
+    #[test]
+    fn system_update_handles_success_failure_and_rollback_states() {
+        let mut st = SystemUpdateState::new_unavailable();
+        st.apply_ota_settings(
+            Some(b"succeeded"),
+            Some(b"1"),
+            Some(b"A"),
+            Some(b"B"),
+            Some(b"2"),
+            Some(b"2"),
+            Some(b"100"),
+            None,
+            Some(b"confirmed"),
+        );
+        assert_eq!(st.phase, UpdatePhase::Success);
+        assert_eq!(st.installed_version_bytes(), b"2");
+        assert_eq!(st.progress_pct, 100);
+        assert!(st.reboot_required);
+        assert_eq!(st.rollback_state, RollbackState::Confirmed);
+        assert_eq!(st.status_badge(), (b"INSTALLED".as_slice(), UpdateBadgeTone::Success));
+
+        st.apply_ota_settings(
+            Some(b"failed"),
+            Some(b"1"),
+            Some(b"A"),
+            Some(b""),
+            Some(b"2"),
+            Some(b"0"),
+            Some(b"0"),
+            Some(b"Signature verification failed"),
+            Some(b"none"),
+        );
+        assert_eq!(st.phase, UpdatePhase::Failed);
+        assert_eq!(st.reason_bytes(), b"Signature verification failed");
+        assert_eq!(st.status_badge(), (b"FAILED".as_slice(), UpdateBadgeTone::Error));
+
+        st.apply_ota_settings(
+            Some(b"rolled_back"),
+            Some(b"1"),
+            Some(b"B"),
+            Some(b""),
+            None,
+            None,
+            None,
+            Some(b"Trial boot attempts exhausted"),
+            Some(b"rolled_back"),
+        );
+        assert_eq!(st.phase, UpdatePhase::Rollback);
+        assert_eq!(st.active_slot, UpdateSlot::SlotB);
+        assert_eq!(st.rollback_state, RollbackState::RolledBack);
+        assert_eq!(st.reason_bytes(), b"Trial boot attempts exhausted");
+        assert_eq!(st.status_badge(), (b"ROLLED BACK".as_slice(), UpdateBadgeTone::Warning));
+    }
+
+    #[test]
+    fn system_update_parses_testing_attempts_and_clamps_progress() {
+        let mut st = SystemUpdateState::new_unavailable();
+        st.apply_ota_settings(
+            Some(b"idle"),
+            Some(b"3"),
+            Some(b"B"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(b"testing:2"),
+        );
+        assert_eq!(st.rollback_state, RollbackState::Testing(2));
+        assert!(st.trial_unconfirmed);
+
+        st.apply_ota_settings(
+            Some(b"applying"),
+            Some(b"3"),
+            Some(b"B"),
+            Some(b"A"),
+            Some(b"4"),
+            None,
+            Some(b"140"),
+            None,
+            None,
+        );
+        assert_eq!(st.progress_pct, 100);
     }
 }

@@ -38,8 +38,9 @@ use settings::{
     parse_hardware_availability, parse_sensor_payload, parse_thermal_payload, stacked_height,
     stacked_row_rect, syscall_status_name, text_scale_notice_for,
     write_refusal_status, NOTICE_INNER_W, BatteryTelemetry,
-    DispatchOutcome, DocumentSlot, HardwareAvailability, OrbState, QueryOutcome, SensorTelemetry,
-    TextScaleWrite, ThermalTelemetry,
+    DispatchOutcome, DocumentSlot, HardwareAvailability, OrbState, QueryOutcome,
+    SensorTelemetry, SystemUpdateState, TextScaleWrite, ThermalTelemetry, UpdateBadgeTone,
+    UpdatePhase, UpdateSlot,
 };
 
 use interos_std::design::accessibility::DynamicType;
@@ -433,6 +434,12 @@ pub power_profile: Option<PowerProfile>,
     pub last_intent_token: u64,
     /// Whether the screen-lock panel is open instead of a section detail.
     pub screen_lock_open: bool,
+    /// Whether the System Update panel is open instead of a section detail.
+    pub system_update_open: bool,
+    /// Authoritative snapshot of the guest update service / OTA state.
+    pub system_update: SystemUpdateState,
+    /// True if the last `ota.command` write was refused by the settings store.
+    pub system_update_command_refused: bool,
     /// Which step of the credential flow is in progress.
     pub screen_lock_mode: ScreenLockMode,
     /// What the collected credentials are for.
@@ -660,6 +667,9 @@ impl SettingsApp {
             wallpaper_write: WallpaperWrite::Unattempted,
             last_intent_token: 0,
             screen_lock_open: false,
+            system_update_open: false,
+            system_update: SystemUpdateState::new_unavailable(),
+            system_update_command_refused: false,
             screen_lock_mode: ScreenLockMode::Idle,
             screen_lock_action: ScreenLockAction::Establish,
             screen_lock_buf: [0; 8],
@@ -1423,6 +1433,120 @@ impl SettingsApp {
             }
         }
         std::log("[SETTINGS APP] About card refreshed from the settings store and the HAL.").ok();
+        self.refresh_system_update();
+    }
+
+    /// Opens the dedicated System Update surface and refreshes OTA state.
+    pub fn open_system_update(&mut self) {
+        self.system_update_open = true;
+        self.system_update_command_refused = false;
+        self.refresh_system_update();
+        std::log("[SETTINGS APP] System Update surface opened.").ok();
+    }
+
+    /// Reads the `ota.*` settings keys published by `update-agent`.
+    ///
+    /// When `ota.status` is absent, `SystemUpdateState` remains `Unavailable`
+    /// rather than fabricating a version, slot, or progress value.
+    pub fn refresh_system_update(&mut self) {
+        fn read_key<'a>(key: &str, buf: &'a mut [u8; 64]) -> Option<&'a [u8]> {
+            match std::settings_get(key, buf) {
+                Ok(n) if n > 0 => Some(&buf[..n.min(buf.len())]),
+                _ => None,
+            }
+        }
+        let mut status_buf = [0u8; 64];
+        let mut cur_buf = [0u8; 64];
+        let mut active_buf = [0u8; 64];
+        let mut target_buf = [0u8; 64];
+        let mut avail_buf = [0u8; 64];
+        let mut inst_buf = [0u8; 64];
+        let mut prog_buf = [0u8; 64];
+        let mut reason_buf = [0u8; 64];
+        let mut rb_buf = [0u8; 64];
+
+        let status = read_key("ota.status", &mut status_buf);
+        let current_version = read_key("ota.current_version", &mut cur_buf);
+        let active_slot = read_key("ota.active_slot", &mut active_buf);
+        let target_slot = read_key("ota.target_slot", &mut target_buf);
+        let available_version = read_key("ota.available_version", &mut avail_buf);
+        let installed_version = read_key("ota.installed_version", &mut inst_buf);
+        let progress = read_key("ota.progress", &mut prog_buf);
+        let failure_reason = read_key("ota.failure_reason", &mut reason_buf);
+        let rollback_state = read_key("ota.rollback_state", &mut rb_buf);
+
+        self.system_update.apply_ota_settings(
+            status,
+            current_version,
+            active_slot,
+            target_slot,
+            available_version,
+            installed_version,
+            progress,
+            failure_reason,
+            rollback_state,
+        );
+        if self.system_update.current_version_len == 0 && self.os_version_len > 0 {
+            self.system_update
+                .set_current_version(&self.os_version[..self.os_version_len]);
+        }
+    }
+
+    /// Dispatches a `"check"` command to the guest update service.
+    pub fn check_for_system_update(&mut self) {
+        if !self.system_update.can_check() {
+            return;
+        }
+        match std::settings_set("ota.command", b"check") {
+            Ok(()) => {
+                self.system_update_command_refused = false;
+                self.refresh_system_update();
+                std::log("[SETTINGS APP] Requested update check from update-agent.").ok();
+            }
+            Err(_) => {
+                self.system_update_command_refused = true;
+                self.refresh_system_update();
+                std::log("[SETTINGS APP] Update check command refused by settings store.").ok();
+            }
+        }
+    }
+
+    /// Dispatches an `"apply"` command to install a staged/available update.
+    pub fn install_system_update(&mut self) {
+        if !self.system_update.can_install() {
+            return;
+        }
+        match std::settings_set("ota.command", b"apply") {
+            Ok(()) => {
+                self.system_update_command_refused = false;
+                self.refresh_system_update();
+                std::log("[SETTINGS APP] Requested update install from update-agent.").ok();
+            }
+            Err(_) => {
+                self.system_update_command_refused = true;
+                self.refresh_system_update();
+                std::log("[SETTINGS APP] Update install command refused by settings store.").ok();
+            }
+        }
+    }
+
+    /// Dispatches a `"confirm_trial"` command when booted into an unconfirmed trial slot.
+    pub fn confirm_trial_update(&mut self) {
+        if !self.system_update.trial_unconfirmed {
+            return;
+        }
+        match std::settings_set("ota.command", b"confirm_trial") {
+            Ok(()) => {
+                self.system_update_command_refused = false;
+                self.refresh_system_update();
+                std::log("[SETTINGS APP] Requested trial confirmation from update-agent.").ok();
+            }
+            Err(_) => {
+                self.system_update_command_refused = true;
+                self.refresh_system_update();
+                std::log("[SETTINGS APP] Trial confirmation command refused.").ok();
+            }
+        }
     }
 
 
@@ -3466,7 +3590,7 @@ fn row_count(section: Section) -> usize {
         Section::Apps => 4,
         Section::Power => 4,
         Section::Security => 6,
-        Section::System => 5,
+        Section::System => 6,
     }
 }
 
@@ -6096,6 +6220,33 @@ fn row_pixel(
                     return c;
                 }
             }
+            5 => {
+                let mut cap = [0u8; 64];
+                let n = if app.system_update.service_available {
+                    app.system_update.format_version_and_slot(&mut cap)
+                } else {
+                    push_suffix(&mut cap, 0, b"Check for updates or view status")
+                };
+                let (badge, tone) = app.system_update.status_badge();
+                let badge_ink = update_badge_color(tone);
+                if let Some(c) = row_head(
+                    x,
+                    y,
+                    cy,
+                    b"System Update",
+                    &cap[..n],
+                    if app.system_update.service_available {
+                        THEME.on_surface
+                    } else {
+                        THEME.on_surface_variant
+                    },
+                    badge,
+                    badge_ink,
+                    RowBoxes::user(),
+                ) {
+                    return c;
+                }
+            }
             _ => {}
         },
     }
@@ -7547,6 +7698,402 @@ pub fn status_band() -> (usize, usize) {
     (0, STATUS_BAR_HEIGHT)
 }
 
+const SU_CARD_Y: usize = DETAIL_TOP;
+const SU_CARD_H: usize = 160;
+const SU_STATUS_Y: usize = SU_CARD_Y + SU_CARD_H + CARD_GAP;
+const SU_STATUS_H: usize = 188;
+const SU_BAR_X: usize = CONTENT_X + ROW_PAD;
+const SU_BAR_W: usize = CONTENT_W - 2 * ROW_PAD;
+const SU_BAR_Y: usize = SU_STATUS_Y + 124;
+const SU_BAR_H: usize = 12;
+const SU_ACTION_Y: usize = SU_STATUS_Y + SU_STATUS_H + spacing::GRID_24;
+const SU_TRIAL_Y: usize = SU_ACTION_Y + BUTTON_H + CARD_GAP;
+const SU_NOTE_Y: usize = SU_TRIAL_Y + BUTTON_H + CARD_GAP;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SystemUpdateHit {
+    Check,
+    Install,
+    ConfirmTrial,
+}
+
+const fn update_badge_color(tone: UpdateBadgeTone) -> u32 {
+    match tone {
+        UpdateBadgeTone::Neutral => THEME.on_surface_variant,
+        UpdateBadgeTone::Active => THEME.primary,
+        UpdateBadgeTone::Success => SUCCESS_LABEL,
+        UpdateBadgeTone::Error => THEME.error,
+        UpdateBadgeTone::Warning => THEME.error,
+    }
+}
+
+fn system_update_pixel(x: usize, y: usize, app: &SettingsApp) -> u32 {
+    if let Some(c) = run_ink(
+        x,
+        y,
+        HEADER_X,
+        HEADER_Y,
+        TYPE_DISPLAY,
+        b"System Update",
+        W - HEADER_X - MARGIN,
+        THEME.on_surface,
+        THEME.surface,
+        true,
+    ) {
+        return c;
+    }
+    if y == DIVIDER_Y {
+        return VISIBLE_HAIRLINE;
+    }
+    if y < DETAIL_TOP {
+        return THEME.surface;
+    }
+
+    let su = &app.system_update;
+
+    // Card 1: Current Software & Active Slot
+    if (SU_CARD_Y..SU_CARD_Y + SU_CARD_H).contains(&y) {
+        if let Some(fill) = card_pixel(x, y, CONTENT_X, SU_CARD_Y, CONTENT_W, SU_CARD_H, CARD_R) {
+            let (badge, tone) = su.status_badge();
+            let badge_ink = update_badge_color(tone);
+            let boxes = RowBoxes::platform();
+            let mut vbuf = [0u8; 64];
+            let vn = su.format_version_and_slot(&mut vbuf);
+            if let Some(c) = row_head(
+                x,
+                y,
+                SU_CARD_Y,
+                b"Current Software",
+                &vbuf[..vn],
+                if su.current_version_len > 0 || su.active_slot != UpdateSlot::Unknown {
+                    THEME.on_surface
+                } else {
+                    THEME.on_surface_variant
+                },
+                badge,
+                badge_ink,
+                boxes,
+            ) {
+                return c;
+            }
+            let mut sub_buf = [0u8; 64];
+            let sub_line: &[u8] = if su.trial_unconfirmed {
+                b"Trial boot awaiting confirmation"
+            } else if su.phase == UpdatePhase::Rollback {
+                b"Rolled back to previous working slot"
+            } else if !su.service_available {
+                b"Update service not reachable"
+            } else if su.pending_slot != UpdateSlot::Unknown && su.pending_slot != su.active_slot {
+                let n = append_bytes_local(&mut sub_buf, 0, b"Next boot target: ");
+                let n = append_bytes_local(&mut sub_buf, n, su.pending_slot.label());
+                &sub_buf[..n]
+            } else {
+                b"Verified A/B system slots"
+            };
+            if let Some(c) = boxes.ink(
+                x,
+                y,
+                CONTENT_X + ROW_PAD,
+                SU_CARD_Y + boxes.cap2_dy(),
+                TYPE_CAPTION,
+                sub_line,
+                CONTENT_W - 2 * ROW_PAD,
+                THEME.on_surface_variant,
+                fill,
+                false,
+            ) {
+                return c;
+            }
+            return fill;
+        }
+        return THEME.surface;
+    }
+
+    // Card 2: Update Status, Progress Bar, Result or Failure/Rollback Reason
+    if (SU_STATUS_Y..SU_STATUS_Y + SU_STATUS_H).contains(&y) {
+        if let Some(fill) = card_pixel(x, y, CONTENT_X, SU_STATUS_Y, CONTENT_W, SU_STATUS_H, CARD_R) {
+            let boxes = RowBoxes::platform();
+            let mut detail_buf = [0u8; 80];
+            let (title, detail, detail_ink): (&[u8], &[u8], u32) = match su.phase {
+                UpdatePhase::Unavailable => (
+                    b"Service Unavailable",
+                    b"The update service did not answer",
+                    THEME.on_surface_variant,
+                ),
+                UpdatePhase::Idle => (
+                    b"Up to Date",
+                    b"No update staged. Tap Check for Update.",
+                    THEME.on_surface_variant,
+                ),
+                UpdatePhase::Checking => (
+                    b"Checking for Update",
+                    b"Querying update service...",
+                    THEME.primary,
+                ),
+                UpdatePhase::Available => {
+                    let mut n = append_bytes_local(&mut detail_buf, 0, b"Version ");
+                    if su.target_version_len > 0 {
+                        n = append_bytes_local(&mut detail_buf, n, su.target_version_bytes());
+                    } else {
+                        n = append_bytes_local(&mut detail_buf, n, b"new");
+                    }
+                    n = append_bytes_local(&mut detail_buf, n, b" is ready to install");
+                    (b"Update Available", &detail_buf[..n], THEME.primary)
+                }
+                UpdatePhase::Updating => {
+                    let n = su.format_progress_line(&mut detail_buf);
+                    (b"Installing Update", &detail_buf[..n], THEME.primary)
+                }
+                UpdatePhase::Success => {
+                    let mut n = append_bytes_local(&mut detail_buf, 0, b"Installed version ");
+                    if su.installed_version_len > 0 {
+                        n = append_bytes_local(&mut detail_buf, n, su.installed_version_bytes());
+                    } else if su.target_version_len > 0 {
+                        n = append_bytes_local(&mut detail_buf, n, su.target_version_bytes());
+                    } else {
+                        n = append_bytes_local(&mut detail_buf, n, b"updated");
+                    }
+                    if su.reboot_required {
+                        n = append_bytes_local(&mut detail_buf, n, b". Restart to switch slot.");
+                    }
+                    (b"Update Installed", &detail_buf[..n], SUCCESS_LABEL)
+                }
+                UpdatePhase::Failed => {
+                    let msg = if su.reason_len > 0 {
+                        su.reason_bytes()
+                    } else {
+                        b"Update failed without a reported reason"
+                    };
+                    (b"Update Failed", msg, THEME.error)
+                }
+                UpdatePhase::Rollback => {
+                    let msg = if su.reason_len > 0 {
+                        su.reason_bytes()
+                    } else {
+                        b"Previous working slot restored"
+                    };
+                    (b"Update Rolled Back", msg, THEME.error)
+                }
+            };
+
+            if let Some(c) = boxes.ink(
+                x,
+                y,
+                CONTENT_X + ROW_PAD,
+                SU_STATUS_Y + boxes.title_dy(),
+                TYPE_H3,
+                title,
+                CONTENT_W - 2 * ROW_PAD,
+                THEME.on_surface,
+                fill,
+                true,
+            ) {
+                return c;
+            }
+            if let Some(c) = boxes.ink(
+                x,
+                y,
+                CONTENT_X + ROW_PAD,
+                SU_STATUS_Y + boxes.cap_dy(),
+                TYPE_CAPTION,
+                detail,
+                CONTENT_W - 2 * ROW_PAD,
+                detail_ink,
+                fill,
+                false,
+            ) {
+                return c;
+            }
+            if su.phase == UpdatePhase::Updating
+                && (SU_BAR_X..SU_BAR_X + SU_BAR_W).contains(&x)
+                && (SU_BAR_Y..SU_BAR_Y + SU_BAR_H).contains(&y)
+            {
+                let fill_w = (SU_BAR_W * (su.progress_pct.min(100) as usize)) / 100;
+                if x < SU_BAR_X + fill_w {
+                    return THEME.primary;
+                }
+                if x == SU_BAR_X
+                    || x + 1 == SU_BAR_X + SU_BAR_W
+                    || y == SU_BAR_Y
+                    || y + 1 == SU_BAR_Y + SU_BAR_H
+                {
+                    return VISIBLE_HAIRLINE;
+                }
+                return THEME.surface_container_high;
+            }
+            return fill;
+        }
+        return THEME.surface;
+    }
+
+    // Action Buttons
+    if (SU_ACTION_Y..SU_ACTION_Y + BUTTON_H).contains(&y) {
+        if su.can_install() {
+            if let Some(c) = button_pixel(
+                x,
+                y,
+                CONTENT_X,
+                SU_ACTION_Y,
+                BUTTON_HALF,
+                BUTTON_H,
+                b"Install Update",
+                THEME.on_surface,
+                THEME.surface_container,
+                None,
+            ) {
+                return c;
+            }
+            if let Some(c) = button_pixel(
+                x,
+                y,
+                CONTENT_X + BUTTON_HALF + CARD_GAP,
+                SU_ACTION_Y,
+                BUTTON_HALF,
+                BUTTON_H,
+                b"Check Again",
+                THEME.surface_container_high,
+                THEME.on_surface,
+                Some(VISIBLE_HAIRLINE),
+            ) {
+                return c;
+            }
+        } else {
+            let enabled = su.can_check();
+            if let Some(c) = button_pixel(
+                x,
+                y,
+                CONTENT_X,
+                SU_ACTION_Y,
+                CONTENT_W,
+                BUTTON_H,
+                b"Check for Update",
+                if enabled && su.service_available {
+                    THEME.on_surface
+                } else {
+                    THEME.surface_container_high
+                },
+                if enabled && su.service_available {
+                    THEME.surface_container
+                } else if enabled {
+                    THEME.on_surface
+                } else {
+                    THEME.on_surface_variant
+                },
+                if enabled && su.service_available {
+                    None
+                } else {
+                    Some(VISIBLE_HAIRLINE)
+                },
+            ) {
+                return c;
+            }
+        }
+        return THEME.surface;
+    }
+
+    // Optional Trial Confirmation Button
+    if su.trial_unconfirmed && (SU_TRIAL_Y..SU_TRIAL_Y + BUTTON_H).contains(&y) {
+        if let Some(c) = button_pixel(
+            x,
+            y,
+            CONTENT_X,
+            SU_TRIAL_Y,
+            CONTENT_W,
+            BUTTON_H,
+            b"Confirm Trial Boot",
+            THEME.surface_container_high,
+            THEME.on_surface,
+            Some(VISIBLE_HAIRLINE),
+        ) {
+            return c;
+        }
+        return THEME.surface;
+    }
+
+    // Refusal notice line
+    if app.system_update_command_refused && y >= SU_NOTE_Y {
+        if let Some(c) = run_ink(
+            x,
+            y,
+            CONTENT_X,
+            SU_NOTE_Y,
+            TYPE_CAPTION,
+            b"Settings store refused the update command",
+            CONTENT_W,
+            THEME.error,
+            THEME.surface,
+            false,
+        ) {
+            return c;
+        }
+    }
+
+    THEME.surface
+}
+
+fn append_bytes_local(out: &mut [u8], offset: usize, src: &[u8]) -> usize {
+    if offset >= out.len() {
+        return out.len();
+    }
+    let n = src.len().min(out.len() - offset);
+    out[offset..offset + n].copy_from_slice(&src[..n]);
+    offset + n
+}
+
+fn system_update_at(px: u32, py: u32, app: &SettingsApp) -> Option<SystemUpdateHit> {
+    if (SU_ACTION_Y..SU_ACTION_Y + BUTTON_H).contains(&(py as usize)) {
+        if app.system_update.can_install() {
+            if in_round_rect(
+                px as usize,
+                py as usize,
+                CONTENT_X,
+                SU_ACTION_Y,
+                BUTTON_HALF,
+                BUTTON_H,
+                BUTTON_H / 2,
+            ) {
+                return Some(SystemUpdateHit::Install);
+            }
+            if in_round_rect(
+                px as usize,
+                py as usize,
+                CONTENT_X + BUTTON_HALF + CARD_GAP,
+                SU_ACTION_Y,
+                BUTTON_HALF,
+                BUTTON_H,
+                BUTTON_H / 2,
+            ) {
+                return Some(SystemUpdateHit::Check);
+            }
+        } else if in_round_rect(
+            px as usize,
+            py as usize,
+            CONTENT_X,
+            SU_ACTION_Y,
+            CONTENT_W,
+            BUTTON_H,
+            BUTTON_H / 2,
+        ) {
+            return Some(SystemUpdateHit::Check);
+        }
+    }
+    if app.system_update.trial_unconfirmed
+        && (SU_TRIAL_Y..SU_TRIAL_Y + BUTTON_H).contains(&(py as usize))
+        && in_round_rect(
+            px as usize,
+            py as usize,
+            CONTENT_X,
+            SU_TRIAL_Y,
+            CONTENT_W,
+            BUTTON_H,
+            BUTTON_H / 2,
+        )
+    {
+        return Some(SystemUpdateHit::ConfirmTrial);
+    }
+    None
+}
+
 fn refresh_clock(app: &mut SettingsApp) {
     if let Some(now) = std::rtc::Reading::now() {
         app.clock = now.clock_text();
@@ -7586,6 +8133,9 @@ fn get_settings_pixel(x: usize, y: usize, app: &SettingsApp) -> u32 {
     }
     if app.sensors_open {
         return sensors_pixel(x, y, app);
+    }
+    if app.system_update_open {
+        return system_update_pixel(x, y, app);
     }
     // WHY the panel is matched before the section: it is a screen the user
     // reached *through* a section, so it must stay in front of the detail it was
@@ -7683,6 +8233,10 @@ fn handle_tap(
             std::log("[SETTINGS APP] Sensors & Diagnostics sub-page dismissed.",
             )
             .ok();
+        } else if settings.system_update_open {
+            settings.system_update_open = false;
+            settings.reset_scroll();
+            std::log("[SETTINGS APP] System Update surface dismissed.").ok();
         } else if settings.screen_lock_open {
             if !settings.screen_lock_cancel_step() {
                 settings.screen_lock_open = false;
@@ -7723,6 +8277,13 @@ fn handle_tap(
     } else if settings.sensors_open {
         // Any tap on Sensors surface refreshes live sensor telemetry
         settings.refresh_thermals_and_sensors();
+    } else if settings.system_update_open {
+        match system_update_at(input.x, input.y, settings) {
+            Some(SystemUpdateHit::Check) => settings.check_for_system_update(),
+            Some(SystemUpdateHit::Install) => settings.install_system_update(),
+            Some(SystemUpdateHit::ConfirmTrial) => settings.confirm_trial_update(),
+            None => {}
+        }
     } else if settings.screen_lock_open {
         match screen_lock_at(input.x, input.y, settings) {
             Some(ScreenLockHit::Digit(d)) => {
@@ -7898,24 +8459,38 @@ fn handle_tap(
                 }
             }
             Section::System => {
-                // Tapping either live-reading row re-queries it. Both come
-                // from queries that can refuse, so the tap is a retry rather
-                // than a decoration.
-                for row in [3usize, 4usize] {
-                    let (cy, ch) =
-                        detail_row_rect_scrolled(Section::System, row, settings.scroll.offset);
-                    if in_round_rect(
-                        input.x as usize,
-                        input.y as usize,
-                        DETAIL_X,
-                        cy,
-                        DETAIL_W,
-                        ch,
-                        CARD_R,
-                    ) {
-                        settings.refresh_platform();
-                        std::log("[SETTINGS APP] Platform identity & RAM re-queried.").ok();
-                        break;
+                let (cy5, ch5) =
+                    detail_row_rect_scrolled(Section::System, 5, settings.scroll.offset);
+                if in_round_rect(
+                    input.x as usize,
+                    input.y as usize,
+                    DETAIL_X,
+                    cy5,
+                    DETAIL_W,
+                    ch5,
+                    CARD_R,
+                ) {
+                    settings.open_system_update();
+                } else {
+                    // Tapping either live-reading row re-queries it. Both come
+                    // from queries that can refuse, so the tap is a retry rather
+                    // than a decoration.
+                    for row in [3usize, 4usize] {
+                        let (cy, ch) =
+                            detail_row_rect_scrolled(Section::System, row, settings.scroll.offset);
+                        if in_round_rect(
+                            input.x as usize,
+                            input.y as usize,
+                            DETAIL_X,
+                            cy,
+                            DETAIL_W,
+                            ch,
+                            CARD_R,
+                        ) {
+                            settings.refresh_platform();
+                            std::log("[SETTINGS APP] Platform identity & RAM re-queried.").ok();
+                            break;
+                        }
                     }
                 }
             }
@@ -8220,7 +8795,12 @@ pub extern "C" fn _start() -> ! {
             }
             if (triggered & std::EVENT_TIMER_TICK) != 0 {
                 settings.frame_count = settings.frame_count.wrapping_add(1);
-                if settings.current_section.is_none() && !settings.sensors_open && !settings.screen_lock_open && !settings.wallpaper_open {
+                if settings.current_section.is_none()
+                    && !settings.sensors_open
+                    && !settings.system_update_open
+                    && !settings.screen_lock_open
+                    && !settings.wallpaper_open
+                {
                     let mut opened = false;
                     if let Some(section) = settings.pending_section {
                         let now = std::get_ticks().unwrap_or(0);
@@ -8251,6 +8831,20 @@ pub extern "C" fn _start() -> ! {
                     if settings.current_section == Some(Section::Security) && (settings.frame_count % 8) == 0 {
                         settings.refresh_agent_consent();
                         settings.refresh_companion_state();
+                    }
+                }
+                if settings.system_update_open
+                    && matches!(
+                        settings.system_update.phase,
+                        UpdatePhase::Checking | UpdatePhase::Updating
+                    )
+                    && (settings.frame_count % 4) == 0
+                {
+                    let prev = settings.system_update;
+                    settings.refresh_system_update();
+                    if settings.system_update != prev && surface > 0 {
+                        render_settings_band(surface, &settings, SU_STATUS_Y, SU_NOTE_Y + 40);
+                        let _ = std::surface_flip();
                     }
                 }
             }

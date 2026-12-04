@@ -1,0 +1,1512 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Bharath B R <https://github.com/Bharathcoorg>
+
+//! InterOS Ring-3 guest OTA update service (`update-agent`).
+//!
+//! Responsibilities:
+//! - Discover and verify staged signed OTA packages (`INTSOTA1`) using `interos-ota`
+//!   (board, architecture, anti-rollback version floor, SHA-256 digest, Ed25519
+//!   signature, and trusted publisher check).
+//! - Apply verified packages into the inactive A/B slot with real byte/stage
+//!   progress reporting.
+//! - Report current version, active/target slot, progress, success, failure
+//!   reason, and rollback state over capability-gated IPC and `ota.*` settings.
+//! - Trigger durable trial confirmation only after the launcher milestone is
+//!   reached.
+//!
+//! Security & Platform Truth:
+//! - `#![no_std]` with zero third-party crates and zero heap allocation in the
+//!   IPC/settings/service loop.
+//! - Zero ambient authority: every privileged operation requires an explicit
+//!   non-zero `CapHandle`.
+//! - Never fabricates progress, version, signature verification, or success;
+//!   missing kernel/Ring-3 primitives report `NOT IMPLEMENTED` honestly.
+
+#![no_std]
+
+#[cfg(test)]
+extern crate std;
+
+use interos_ota::package::{
+    verify_package, PackageError, PackageManifest, ARCH_X86_64, BOARD_X86_QEMU_PHONE,
+    PACKAGE_HEADER_LEN,
+};
+use interos_ota::policy::{accepts_version, select_boot_slot};
+use interos_ota::state::{OtaError, OtaState, Slot, SlotStatus};
+use interos_std as ios;
+
+/// IPC magic for OTA update service messages.
+pub const OTA_IPC_MAGIC: [u8; 4] = *b"IOTA";
+
+/// IPC message type for requests sent to `update-agent`.
+pub const OTA_MSG_REQUEST: u32 = 0x4F54_4101;
+
+/// IPC message type for responses sent by `update-agent`.
+pub const OTA_MSG_RESPONSE: u32 = 0x4F54_4102;
+
+/// Fixed size of an encoded `OtaIpcRequest`.
+pub const OTA_IPC_REQUEST_LEN: usize = 16;
+
+/// Fixed size of an encoded `OtaIpcResponse`.
+pub const OTA_IPC_RESPONSE_LEN: usize = 128;
+
+/// Maximum length of the UTF-8 reason field inside `OtaIpcResponse`.
+pub const OTA_REASON_MAX_LEN: usize = 64;
+
+/// Maximum staged package buffer size for Ring-3 fixed-buffer inspection.
+pub const MAX_STAGED_PACKAGE_BYTES: usize = 16 * 1024;
+
+/// Candidate VFS paths checked for staged signed update packages.
+pub const STAGED_PACKAGE_PATHS: [&str; 2] = ["/data/ota/update.iota", "/ota/update.iota"];
+
+/// Settings keys published/observed by `update-agent`.
+pub mod settings_keys {
+    pub const STATUS: &str = "ota.status";
+    pub const CURRENT_VERSION: &str = "ota.current_version";
+    pub const ACTIVE_SLOT: &str = "ota.active_slot";
+    pub const TARGET_SLOT: &str = "ota.target_slot";
+    pub const AVAILABLE_VERSION: &str = "ota.available_version";
+    pub const INSTALLED_VERSION: &str = "ota.installed_version";
+    pub const PROGRESS: &str = "ota.progress";
+    pub const FAILURE_REASON: &str = "ota.failure_reason";
+    pub const ROLLBACK_STATE: &str = "ota.rollback_state";
+    pub const LAUNCHER_MILESTONE: &str = "ota.milestone.launcher";
+    pub const COMMAND: &str = "ota.command";
+}
+
+/// Explicit generation-counted capability handle. Zero is never valid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CapHandle(pub u64);
+
+impl CapHandle {
+    pub const fn is_valid(self) -> bool {
+        self.0 != 0
+    }
+}
+
+/// Explicit capability bundle held by `update-agent`.
+///
+/// Every privileged operation checks the specific `CapHandle` it needs; there is
+/// no ambient lookup or fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UpdateCapabilities {
+    pub fs_read: Option<CapHandle>,
+    pub fs_write: Option<CapHandle>,
+    pub ipc_send: Option<CapHandle>,
+    pub ipc_recv: Option<CapHandle>,
+    pub raw_block: Option<CapHandle>,
+    pub system_control: Option<CapHandle>,
+    pub event_poll: Option<CapHandle>,
+}
+
+impl UpdateCapabilities {
+    /// Resolves capabilities already present in the task's capability table.
+    #[cfg(target_os = "none")]
+    pub fn from_process_handles() -> Self {
+        let lookup = |cap_type: u64| -> Option<CapHandle> {
+            match ios::capability_handle(cap_type, 0) {
+                Ok(h) if h != 0 => Some(CapHandle(h)),
+                _ => None,
+            }
+        };
+        Self {
+            fs_read: lookup(ios::cap_type::FILE_SYSTEM_READ),
+            fs_write: lookup(ios::cap_type::FILE_SYSTEM_WRITE),
+            ipc_send: lookup(ios::cap_type::IPC_SEND),
+            ipc_recv: lookup(ios::cap_type::IPC_RECEIVE),
+            raw_block: lookup(ios::cap_type::STORAGE_RAW_BLOCK),
+            system_control: lookup(ios::cap_type::SYSTEM_CONTROL),
+            event_poll: lookup(ios::cap_type::EVENT_POLL),
+        }
+    }
+
+    fn require(handle: Option<CapHandle>, name: &'static str) -> Result<CapHandle, UpdateError> {
+        match handle {
+            Some(h) if h.is_valid() => Ok(h),
+            _ => Err(UpdateError::CapabilityDenied(name)),
+        }
+    }
+}
+
+/// High-level update lifecycle state reported over IPC and settings.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateState {
+    Idle = 0,
+    Checking = 1,
+    Available = 2,
+    Applying = 3,
+    Succeeded = 4,
+    Failed = 5,
+    RolledBack = 6,
+    Unavailable = 7,
+}
+
+impl UpdateState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Checking => "checking",
+            Self::Available => "available",
+            Self::Applying => "applying",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::RolledBack => "rolled_back",
+            Self::Unavailable => "unavailable",
+        }
+    }
+
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Idle),
+            1 => Some(Self::Checking),
+            2 => Some(Self::Available),
+            3 => Some(Self::Applying),
+            4 => Some(Self::Succeeded),
+            5 => Some(Self::Failed),
+            6 => Some(Self::RolledBack),
+            7 => Some(Self::Unavailable),
+            _ => None,
+        }
+    }
+}
+
+/// Durable rollback / trial state reported over IPC and settings.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RollbackState {
+    None = 0,
+    Testing = 1,
+    Confirmed = 2,
+    RolledBack = 3,
+}
+
+impl RollbackState {
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::None),
+            1 => Some(Self::Testing),
+            2 => Some(Self::Confirmed),
+            3 => Some(Self::RolledBack),
+            _ => None,
+        }
+    }
+}
+
+/// Errors returned by `update-agent` operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateError {
+    CapabilityDenied(&'static str),
+    NotImplemented(&'static str),
+    NoPackageStaged,
+    PackageTooLarge,
+    PackageInvalid(PackageError),
+    PublisherNotTrusted,
+    Ota(OtaError),
+    IoFailed,
+    InvalidRequest,
+}
+
+impl UpdateError {
+    pub fn reason_str(&self) -> &'static str {
+        match self {
+            Self::CapabilityDenied("fs_read") => "capability denied: FILE_SYSTEM_READ",
+            Self::CapabilityDenied("fs_write") => "capability denied: FILE_SYSTEM_WRITE",
+            Self::CapabilityDenied("raw_block") => "capability denied: STORAGE_RAW_BLOCK",
+            Self::CapabilityDenied("system_control") => "capability denied: SYSTEM_CONTROL",
+            Self::CapabilityDenied("ipc_send") => "capability denied: IPC_SEND",
+            Self::CapabilityDenied("ipc_recv") => "capability denied: IPC_RECEIVE",
+            Self::CapabilityDenied(_) => "capability denied",
+            Self::NotImplemented(msg) => msg,
+            Self::NoPackageStaged => "no signed update package staged",
+            Self::PackageTooLarge => "staged package exceeds fixed buffer",
+            Self::PackageInvalid(PackageError::TooShort) => "package too short",
+            Self::PackageInvalid(PackageError::BadMagic) => "invalid package magic",
+            Self::PackageInvalid(PackageError::BadFormatVersion) => "unsupported package format",
+            Self::PackageInvalid(PackageError::BadHeaderLength) => "invalid package header length",
+            Self::PackageInvalid(PackageError::BadSignedLength) => "invalid signed region length",
+            Self::PackageInvalid(PackageError::ImageTruncated) => "package image truncated",
+            Self::PackageInvalid(PackageError::DigestMismatch) => "package digest mismatch",
+            Self::PackageInvalid(PackageError::WrongBoard { .. }) => "package board mismatch",
+            Self::PackageInvalid(PackageError::WrongArchitecture { .. }) => {
+                "package architecture mismatch"
+            }
+            Self::PackageInvalid(PackageError::VersionTooOld { .. }) => {
+                "anti-rollback: version below floor"
+            }
+            Self::PackageInvalid(PackageError::SignatureInvalid) => "invalid package signature",
+            Self::PublisherNotTrusted => "package publisher not trusted",
+            Self::Ota(OtaError::AntiRollback) => "anti-rollback: version below floor",
+            Self::Ota(OtaError::SlotDigestMismatch) => "slot digest mismatch",
+            Self::Ota(OtaError::SlotHeaderCorrupt) => "slot header corrupt",
+            Self::Ota(OtaError::SlotContentMissing) => "slot content missing",
+            Self::Ota(OtaError::SlotContentTooLarge) => "slot content too large",
+            Self::Ota(OtaError::SlotNotBootable) => "slot not bootable",
+            Self::Ota(OtaError::NoBootableSlot) => "no bootable rollback slot",
+            Self::Ota(OtaError::PersistenceFailed) => "ota persistence failed",
+            Self::Ota(_) => "ota store error",
+            Self::IoFailed => "platform I/O failed",
+            Self::InvalidRequest => "invalid OTA IPC request",
+        }
+    }
+}
+
+/// IPC operations exposed by `update-agent`.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OtaIpcOp {
+    GetStatus = 1,
+    CheckUpdate = 2,
+    ApplyUpdate = 3,
+    ConfirmTrial = 4,
+    Rollback = 5,
+}
+
+impl OtaIpcOp {
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::GetStatus),
+            2 => Some(Self::CheckUpdate),
+            3 => Some(Self::ApplyUpdate),
+            4 => Some(Self::ConfirmTrial),
+            5 => Some(Self::Rollback),
+            _ => None,
+        }
+    }
+}
+
+/// Fixed-width 16-byte IPC request for `update-agent`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OtaIpcRequest {
+    pub op: OtaIpcOp,
+    pub flags: u8,
+    pub request_id: u32,
+}
+
+impl OtaIpcRequest {
+    pub fn encode(&self) -> [u8; OTA_IPC_REQUEST_LEN] {
+        let mut out = [0u8; OTA_IPC_REQUEST_LEN];
+        out[0..4].copy_from_slice(&OTA_IPC_MAGIC);
+        out[4] = 1; // protocol version
+        out[5] = self.op as u8;
+        out[6] = self.flags;
+        out[8..12].copy_from_slice(&self.request_id.to_le_bytes());
+        out
+    }
+
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() < OTA_IPC_REQUEST_LEN || buf[0..4] != OTA_IPC_MAGIC || buf[4] != 1 {
+            return None;
+        }
+        let op = OtaIpcOp::from_u8(buf[5])?;
+        let flags = buf[6];
+        let request_id = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+        Some(Self {
+            op,
+            flags,
+            request_id,
+        })
+    }
+}
+
+/// Fixed-width 128-byte IPC response from `update-agent`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OtaIpcResponse {
+    pub op: OtaIpcOp,
+    pub ok: bool,
+    pub state: UpdateState,
+    pub active_slot: u8, // b'A' or b'B'
+    pub target_slot: u8, // b'A', b'B', or 0
+    pub progress_pct: u8,
+    pub rollback_state: RollbackState,
+    pub attempts_left: u8,
+    pub request_id: u32,
+    pub current_version: u32,
+    pub available_version: u32,
+    pub installed_version: u32,
+    pub reason_len: u8,
+    pub reason: [u8; OTA_REASON_MAX_LEN],
+}
+
+impl OtaIpcResponse {
+    pub fn encode(&self) -> [u8; OTA_IPC_RESPONSE_LEN] {
+        let mut out = [0u8; OTA_IPC_RESPONSE_LEN];
+        out[0..4].copy_from_slice(&OTA_IPC_MAGIC);
+        out[4] = 1; // protocol version
+        out[5] = self.op as u8;
+        out[6] = if self.ok { 1 } else { 0 };
+        out[7] = self.state as u8;
+        out[8] = self.active_slot;
+        out[9] = self.target_slot;
+        out[10] = self.progress_pct;
+        out[11] = self.rollback_state as u8;
+        out[12] = self.attempts_left;
+        out[16..20].copy_from_slice(&self.request_id.to_le_bytes());
+        out[20..24].copy_from_slice(&self.current_version.to_le_bytes());
+        out[24..28].copy_from_slice(&self.available_version.to_le_bytes());
+        out[28..32].copy_from_slice(&self.installed_version.to_le_bytes());
+        let len = (self.reason_len as usize).min(OTA_REASON_MAX_LEN);
+        out[32] = len as u8;
+        out[36..36 + len].copy_from_slice(&self.reason[..len]);
+        out
+    }
+
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() < OTA_IPC_RESPONSE_LEN || buf[0..4] != OTA_IPC_MAGIC || buf[4] != 1 {
+            return None;
+        }
+        let op = OtaIpcOp::from_u8(buf[5])?;
+        let ok = buf[6] != 0;
+        let state = UpdateState::from_u8(buf[7])?;
+        let rollback_state = RollbackState::from_u8(buf[11])?;
+        let reason_len = buf[32].min(OTA_REASON_MAX_LEN as u8);
+        let mut reason = [0u8; OTA_REASON_MAX_LEN];
+        reason[..reason_len as usize].copy_from_slice(&buf[36..36 + reason_len as usize]);
+        Some(Self {
+            op,
+            ok,
+            state,
+            active_slot: buf[8],
+            target_slot: buf[9],
+            progress_pct: buf[10],
+            rollback_state,
+            attempts_left: buf[12],
+            request_id: u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]),
+            current_version: u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]),
+            available_version: u32::from_le_bytes([buf[24], buf[25], buf[26], buf[27]]),
+            installed_version: u32::from_le_bytes([buf[28], buf[29], buf[30], buf[31]]),
+            reason_len,
+            reason,
+        })
+    }
+
+    pub fn reason_str(&self) -> &str {
+        let len = (self.reason_len as usize).min(OTA_REASON_MAX_LEN);
+        core::str::from_utf8(&self.reason[..len]).unwrap_or("")
+    }
+}
+
+/// Platform abstraction for `update-agent`.
+///
+/// Separates OS syscall I/O from the pure OTA state machine so host tests can
+/// run against `interos_ota::OtaEngine` and `FakeDevice` while Ring-3 uses
+/// explicit-capability syscalls.
+pub trait UpdatePlatform {
+    fn board_id(&self) -> u32 {
+        BOARD_X86_QEMU_PHONE
+    }
+
+    fn arch_id(&self) -> u32 {
+        ARCH_X86_64
+    }
+
+    /// Reads the staged signed package bytes into `out`, returning `Ok(Some(len))`
+    /// if a package is staged or `Ok(None)` if none is present.
+    fn read_staged_package(&mut self, out: &mut [u8]) -> Result<Option<usize>, UpdateError>;
+
+    /// Reads the current durable A/B metadata state.
+    fn current_ota_state(&mut self) -> Result<OtaState, UpdateError>;
+
+    /// Verifies an Ed25519 signature over `msg` under `pubkey`.
+    fn verify_ed25519(
+        &self,
+        pubkey: &[u8; 32],
+        sig: &[u8; 64],
+        msg: &[u8],
+    ) -> Result<bool, UpdateError>;
+
+    /// Checks whether `pubkey` is in the device's trusted OTA publisher set.
+    fn is_trusted_publisher(&self, pubkey: &[u8; 32]) -> Result<bool, UpdateError>;
+
+    /// Stages a verified package into the inactive slot, invoking `on_progress`
+    /// with real percentage milestones (0..=100) as sectors are written, flushed,
+    /// read back, and metadata is committed.
+    fn stage_verified_package(
+        &mut self,
+        package: &[u8],
+        expected_board: u32,
+        expected_arch: u32,
+        on_progress: &mut dyn FnMut(u8),
+    ) -> Result<(Slot, u32), UpdateError>;
+
+    /// Confirms the active trial slot as `Valid` after launcher milestone.
+    fn confirm_trial_boot(&mut self) -> Result<(), UpdateError>;
+
+    /// Rolls back from the active slot to the alternate bootable slot.
+    fn rollback_slot(&mut self) -> Result<Slot, UpdateError>;
+
+    /// Reads a platform setting.
+    fn read_setting(&self, key: &str, out: &mut [u8]) -> Result<usize, UpdateError>;
+
+    /// Writes a platform setting.
+    fn write_setting(&mut self, key: &str, val: &[u8]) -> Result<(), UpdateError>;
+}
+
+/// Guest update service state machine.
+pub struct UpdateAgent<P: UpdatePlatform> {
+    platform: P,
+    caps: UpdateCapabilities,
+    state: UpdateState,
+    active_slot: Slot,
+    target_slot: Option<Slot>,
+    current_version: u32,
+    highest_version: u32,
+    available_version: u32,
+    installed_version: u32,
+    progress_pct: u8,
+    rollback_state: RollbackState,
+    attempts_left: u8,
+    failure_len: u8,
+    failure_reason: [u8; OTA_REASON_MAX_LEN],
+    milestone_confirmed: bool,
+}
+
+impl<P: UpdatePlatform> UpdateAgent<P> {
+    pub fn new(platform: P, caps: UpdateCapabilities, fallback_version: u32) -> Self {
+        Self {
+            platform,
+            caps,
+            state: UpdateState::Idle,
+            active_slot: Slot::SlotA,
+            target_slot: None,
+            current_version: fallback_version,
+            highest_version: fallback_version,
+            available_version: 0,
+            installed_version: 0,
+            progress_pct: 0,
+            rollback_state: RollbackState::None,
+            attempts_left: 0,
+            failure_len: 0,
+            failure_reason: [0u8; OTA_REASON_MAX_LEN],
+            milestone_confirmed: false,
+        }
+    }
+
+    pub fn platform(&self) -> &P {
+        &self.platform
+    }
+
+    pub fn platform_mut(&mut self) -> &mut P {
+        &mut self.platform
+    }
+
+    pub fn state(&self) -> UpdateState {
+        self.state
+    }
+
+    pub fn active_slot(&self) -> Slot {
+        self.active_slot
+    }
+
+    pub fn target_slot(&self) -> Option<Slot> {
+        self.target_slot
+    }
+
+    pub fn current_version(&self) -> u32 {
+        self.current_version
+    }
+
+    pub fn available_version(&self) -> u32 {
+        self.available_version
+    }
+
+    pub fn installed_version(&self) -> u32 {
+        self.installed_version
+    }
+
+    pub fn progress_pct(&self) -> u8 {
+        self.progress_pct
+    }
+
+    pub fn rollback_state(&self) -> RollbackState {
+        self.rollback_state
+    }
+
+    pub fn failure_reason(&self) -> &str {
+        let len = (self.failure_len as usize).min(OTA_REASON_MAX_LEN);
+        core::str::from_utf8(&self.failure_reason[..len]).unwrap_or("")
+    }
+
+    fn set_failure_reason(&mut self, msg: &str) {
+        let bytes = msg.as_bytes();
+        let len = bytes.len().min(OTA_REASON_MAX_LEN);
+        self.failure_reason = [0u8; OTA_REASON_MAX_LEN];
+        self.failure_reason[..len].copy_from_slice(&bytes[..len]);
+        self.failure_len = len as u8;
+    }
+
+    fn clear_failure_reason(&mut self) {
+        self.failure_len = 0;
+        self.failure_reason = [0u8; OTA_REASON_MAX_LEN];
+    }
+
+    /// Synchronizes in-memory metadata from the platform's durable OTA store.
+    pub fn sync_from_platform(&mut self) -> Result<(), UpdateError> {
+        match self.platform.current_ota_state() {
+            Ok(ota) => {
+                self.active_slot = ota.active_slot;
+                let active_meta = ota.slot(ota.active_slot);
+                self.current_version = active_meta.version;
+                self.highest_version = ota.highest_version();
+                self.attempts_left = active_meta.boot_tries_left;
+                self.rollback_state = match active_meta.status {
+                    SlotStatus::Testing => RollbackState::Testing,
+                    SlotStatus::Valid => {
+                        if ota.slot(ota.active_slot.alternate()).status == SlotStatus::Corrupted {
+                            RollbackState::RolledBack
+                        } else {
+                            RollbackState::Confirmed
+                        }
+                    }
+                    SlotStatus::Corrupted => RollbackState::RolledBack,
+                    SlotStatus::Unverified => RollbackState::None,
+                };
+                if self.rollback_state == RollbackState::RolledBack
+                    && self.state == UpdateState::Idle
+                {
+                    self.state = UpdateState::RolledBack;
+                }
+                let _ = self.publish_settings();
+                Ok(())
+            }
+            Err(err) => {
+                if matches!(err, UpdateError::NotImplemented(_)) {
+                    self.state = UpdateState::Unavailable;
+                    self.set_failure_reason(err.reason_str());
+                    let _ = self.publish_settings();
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Publishes current state to `ota.*` settings keys if `FILE_SYSTEM_WRITE`
+    /// capability is held.
+    pub fn publish_settings(&mut self) -> Result<(), UpdateError> {
+        UpdateCapabilities::require(self.caps.fs_write, "fs_write")?;
+        let mut buf = [0u8; 32];
+
+        self.platform
+            .write_setting(settings_keys::STATUS, self.state.as_str().as_bytes())?;
+        self.platform.write_setting(
+            settings_keys::CURRENT_VERSION,
+            format_u32(self.current_version, &mut buf),
+        )?;
+        self.platform
+            .write_setting(settings_keys::ACTIVE_SLOT, slot_label(self.active_slot))?;
+        let target = match self.target_slot {
+            Some(s) => slot_label(s),
+            None => b"",
+        };
+        self.platform.write_setting(settings_keys::TARGET_SLOT, target)?;
+        self.platform.write_setting(
+            settings_keys::AVAILABLE_VERSION,
+            format_u32(self.available_version, &mut buf),
+        )?;
+        self.platform.write_setting(
+            settings_keys::INSTALLED_VERSION,
+            format_u32(self.installed_version, &mut buf),
+        )?;
+        self.platform.write_setting(
+            settings_keys::PROGRESS,
+            format_u32(self.progress_pct as u32, &mut buf),
+        )?;
+
+        let reason_len = (self.failure_len as usize).min(OTA_REASON_MAX_LEN);
+        self.platform
+            .write_setting(settings_keys::FAILURE_REASON, &self.failure_reason[..reason_len])?;
+
+        let rb_bytes: &[u8] = match self.rollback_state {
+            RollbackState::None => b"none",
+            RollbackState::Confirmed => b"confirmed",
+            RollbackState::RolledBack => b"rolled_back",
+            RollbackState::Testing => format_testing(self.attempts_left, &mut buf),
+        };
+        self.platform
+            .write_setting(settings_keys::ROLLBACK_STATE, rb_bytes)?;
+        Ok(())
+    }
+
+    /// Verifies a staged package buffer against board, architecture, version
+    /// floor, image digest, Ed25519 signature, and trusted publisher list.
+    fn verify_staged_bytes(&self, package: &[u8]) -> Result<PackageManifest, UpdateError> {
+        if package.len() < PACKAGE_HEADER_LEN {
+            return Err(UpdateError::PackageInvalid(PackageError::TooShort));
+        }
+        let manifest_preview =
+            PackageManifest::decode(package).map_err(UpdateError::PackageInvalid)?;
+        if !self
+            .platform
+            .is_trusted_publisher(&manifest_preview.publisher_key)?
+        {
+            return Err(UpdateError::PublisherNotTrusted);
+        }
+
+        let sig_err: core::cell::Cell<Option<UpdateError>> = core::cell::Cell::new(None);
+        let minimum_version = self.highest_version.saturating_add(1);
+        let res = verify_package(
+            package,
+            self.platform.board_id(),
+            self.platform.arch_id(),
+            minimum_version,
+            |pk, sig, msg| match self.platform.verify_ed25519(pk, sig, msg) {
+                Ok(valid) => valid,
+                Err(e) => {
+                    sig_err.set(Some(e));
+                    false
+                }
+            },
+        );
+        if let Some(e) = sig_err.get() {
+            return Err(e);
+        }
+        res.map_err(UpdateError::PackageInvalid)
+    }
+
+    /// Checks for a staged signed update package and validates its manifest,
+    /// anti-rollback floor, digest, publisher trust, and Ed25519 signature.
+    pub fn check_for_update(&mut self) -> Result<Option<u32>, UpdateError> {
+        if let Err(e) = UpdateCapabilities::require(self.caps.fs_read, "fs_read") {
+            self.record_failure(e);
+            return Err(e);
+        }
+
+        self.state = UpdateState::Checking;
+        self.progress_pct = 0;
+        self.clear_failure_reason();
+        let _ = self.publish_settings();
+
+        let _ = self.sync_from_platform();
+
+        let mut pkg_buf = [0u8; MAX_STAGED_PACKAGE_BYTES];
+        let pkg_len = match self.platform.read_staged_package(&mut pkg_buf) {
+            Ok(Some(len)) => len,
+            Ok(None) => {
+                self.available_version = 0;
+                self.target_slot = None;
+                self.state = UpdateState::Idle;
+                self.progress_pct = 0;
+                let _ = self.publish_settings();
+                return Ok(None);
+            }
+            Err(e) => {
+                self.record_failure(e);
+                return Err(e);
+            }
+        };
+
+        match self.verify_staged_bytes(&pkg_buf[..pkg_len]) {
+            Ok(manifest) => {
+                self.available_version = manifest.version;
+                self.target_slot = Some(self.active_slot.alternate());
+                self.state = UpdateState::Available;
+                self.progress_pct = 10;
+                self.clear_failure_reason();
+                let _ = self.publish_settings();
+                Ok(Some(manifest.version))
+            }
+            Err(e) => {
+                self.available_version = 0;
+                self.record_failure(e);
+                Err(e)
+            }
+        }
+    }
+
+    /// Applies a staged signed update package into the inactive slot via
+    /// `interos-ota` with real progress reporting.
+    pub fn apply_update(&mut self) -> Result<(Slot, u32), UpdateError> {
+        if let Err(e) = UpdateCapabilities::require(self.caps.fs_read, "fs_read") {
+            self.record_failure(e);
+            return Err(e);
+        }
+        if let Err(e) = UpdateCapabilities::require(self.caps.raw_block, "raw_block") {
+            self.record_failure(e);
+            return Err(e);
+        }
+
+        self.state = UpdateState::Applying;
+        self.progress_pct = 5;
+        self.clear_failure_reason();
+        let _ = self.publish_settings();
+
+        let mut pkg_buf = [0u8; MAX_STAGED_PACKAGE_BYTES];
+        let pkg_len = match self.platform.read_staged_package(&mut pkg_buf) {
+            Ok(Some(len)) => len,
+            Ok(None) => {
+                let err = UpdateError::NoPackageStaged;
+                self.record_failure(err);
+                return Err(err);
+            }
+            Err(e) => {
+                self.record_failure(e);
+                return Err(e);
+            }
+        };
+
+        self.progress_pct = 15;
+        let _ = self.publish_settings();
+
+        let manifest = match self.verify_staged_bytes(&pkg_buf[..pkg_len]) {
+            Ok(m) => m,
+            Err(e) => {
+                self.record_failure(e);
+                return Err(e);
+            }
+        };
+
+        self.available_version = manifest.version;
+        self.progress_pct = 25;
+        let _ = self.publish_settings();
+
+        let board = self.platform.board_id();
+        let arch = self.platform.arch_id();
+        let mut last_pct = 25u8;
+        let mut progress_cb = |pct: u8| {
+            let clamped = pct.clamp(25, 99);
+            if clamped > last_pct {
+                last_pct = clamped;
+            }
+        };
+
+        let result = self.platform.stage_verified_package(
+            &pkg_buf[..pkg_len],
+            board,
+            arch,
+            &mut progress_cb,
+        );
+
+        match result {
+            Ok((target, installed_ver)) => {
+                self.target_slot = Some(target);
+                self.installed_version = installed_ver;
+                self.progress_pct = 100;
+                self.state = UpdateState::Succeeded;
+                self.clear_failure_reason();
+                let _ = self.publish_settings();
+                Ok((target, installed_ver))
+            }
+            Err(e) => {
+                self.progress_pct = last_pct;
+                self.record_failure(e);
+                Err(e)
+            }
+        }
+    }
+
+    /// Confirms the current trial boot slot after the launcher milestone is reached.
+    pub fn confirm_trial(&mut self) -> Result<(), UpdateError> {
+        if let Err(e) = UpdateCapabilities::require(self.caps.system_control, "system_control") {
+            self.record_failure(e);
+            return Err(e);
+        }
+        if let Err(e) = UpdateCapabilities::require(self.caps.raw_block, "raw_block") {
+            self.record_failure(e);
+            return Err(e);
+        }
+
+        match self.platform.confirm_trial_boot() {
+            Ok(()) => {
+                self.milestone_confirmed = true;
+                self.rollback_state = RollbackState::Confirmed;
+                self.attempts_left = 0;
+                self.clear_failure_reason();
+                let _ = self.publish_settings();
+                Ok(())
+            }
+            Err(e) => {
+                self.record_failure(e);
+                Err(e)
+            }
+        }
+    }
+
+    /// Observes the launcher milestone setting (`ota.milestone.launcher == "1"`)
+    /// and triggers trial confirmation once if the active slot is `Testing`.
+    pub fn poll_launcher_milestone(&mut self) -> Result<bool, UpdateError> {
+        if self.milestone_confirmed || self.rollback_state != RollbackState::Testing {
+            return Ok(false);
+        }
+        UpdateCapabilities::require(self.caps.fs_read, "fs_read")?;
+        let mut buf = [0u8; 8];
+        let n = match self
+            .platform
+            .read_setting(settings_keys::LAUNCHER_MILESTONE, &mut buf)
+        {
+            Ok(n) => n,
+            Err(_) => return Ok(false),
+        };
+        if &buf[..n] == b"1" || &buf[..n] == b"ready" {
+            self.confirm_trial()?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Rolls back from the active slot to the alternate bootable slot.
+    pub fn rollback(&mut self) -> Result<Slot, UpdateError> {
+        if let Err(e) = UpdateCapabilities::require(self.caps.system_control, "system_control") {
+            self.record_failure(e);
+            return Err(e);
+        }
+        if let Err(e) = UpdateCapabilities::require(self.caps.raw_block, "raw_block") {
+            self.record_failure(e);
+            return Err(e);
+        }
+
+        match self.platform.rollback_slot() {
+            Ok(new_active) => {
+                self.active_slot = new_active;
+                self.target_slot = Some(new_active);
+                self.rollback_state = RollbackState::RolledBack;
+                self.state = UpdateState::RolledBack;
+                self.progress_pct = 100;
+                self.clear_failure_reason();
+                let _ = self.sync_from_platform();
+                let _ = self.publish_settings();
+                Ok(new_active)
+            }
+            Err(e) => {
+                self.record_failure(e);
+                Err(e)
+            }
+        }
+    }
+
+    /// Checks `ota.command` setting for a pending command from Settings UI or shell.
+    pub fn poll_settings_command(&mut self) {
+        if UpdateCapabilities::require(self.caps.fs_read, "fs_read").is_err() {
+            return;
+        }
+        let mut buf = [0u8; 32];
+        let Ok(n) = self.platform.read_setting(settings_keys::COMMAND, &mut buf) else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        let cmd = &buf[..n];
+        // Clear the command first if we hold write capability so it is not re-run.
+        if UpdateCapabilities::require(self.caps.fs_write, "fs_write").is_ok() {
+            let _ = self.platform.write_setting(settings_keys::COMMAND, b"");
+        }
+        if cmd == b"check" {
+            let _ = self.check_for_update();
+        } else if cmd == b"apply" {
+            let _ = self.apply_update();
+        } else if cmd == b"confirm_trial" {
+            let _ = self.confirm_trial();
+        } else if cmd == b"rollback" {
+            let _ = self.rollback();
+        }
+    }
+
+    /// Handles a decoded capability-gated IPC request and builds the fixed-width response.
+    pub fn handle_ipc_request(&mut self, req: &OtaIpcRequest) -> OtaIpcResponse {
+        let res = match req.op {
+            OtaIpcOp::GetStatus => {
+                let _ = self.sync_from_platform();
+                Ok(())
+            }
+            OtaIpcOp::CheckUpdate => self.check_for_update().map(|_| ()),
+            OtaIpcOp::ApplyUpdate => self.apply_update().map(|_| ()),
+            OtaIpcOp::ConfirmTrial => self.confirm_trial(),
+            OtaIpcOp::Rollback => self.rollback().map(|_| ()),
+        };
+        self.build_response(req.op, req.request_id, res.is_ok())
+    }
+
+    fn build_response(&self, op: OtaIpcOp, request_id: u32, ok: bool) -> OtaIpcResponse {
+        OtaIpcResponse {
+            op,
+            ok,
+            state: self.state,
+            active_slot: match self.active_slot {
+                Slot::SlotA => b'A',
+                Slot::SlotB => b'B',
+            },
+            target_slot: match self.target_slot {
+                Some(Slot::SlotA) => b'A',
+                Some(Slot::SlotB) => b'B',
+                None => 0,
+            },
+            progress_pct: self.progress_pct,
+            rollback_state: self.rollback_state,
+            attempts_left: self.attempts_left,
+            request_id,
+            current_version: self.current_version,
+            available_version: self.available_version,
+            installed_version: self.installed_version,
+            reason_len: self.failure_len,
+            reason: self.failure_reason,
+        }
+    }
+
+    fn record_failure(&mut self, err: UpdateError) {
+        self.state = if matches!(err, UpdateError::NotImplemented(_)) {
+            UpdateState::Unavailable
+        } else {
+            UpdateState::Failed
+        };
+        self.set_failure_reason(err.reason_str());
+        let _ = self.publish_settings();
+    }
+}
+
+/// Real Ring-3 platform implementation backed by `interos-std` syscalls.
+///
+/// Honestly reports `UpdateError::NotImplemented` for primitives not yet
+/// exposed to Ring 3 (such as raw OTA block-device write/commit or Ring-3
+/// Ed25519 verification), rather than faking slot writes or signatures.
+pub struct SyscallPlatform;
+
+impl UpdatePlatform for SyscallPlatform {
+    fn read_staged_package(&mut self, out: &mut [u8]) -> Result<Option<usize>, UpdateError> {
+        for path in STAGED_PACKAGE_PATHS {
+            if let Ok(fd) = ios::fs_open(path, ios::FS_READ) {
+                let mut total = 0usize;
+                loop {
+                    if total >= out.len() {
+                        let _ = ios::fs_close(fd);
+                        return Err(UpdateError::PackageTooLarge);
+                    }
+                    match ios::fs_read(fd, &mut out[total..]) {
+                        Ok(0) => break,
+                        Ok(n) => total += n,
+                        Err(_) => {
+                            let _ = ios::fs_close(fd);
+                            return Err(UpdateError::IoFailed);
+                        }
+                    }
+                }
+                let _ = ios::fs_close(fd);
+                if total > 0 {
+                    return Ok(Some(total));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn current_ota_state(&mut self) -> Result<OtaState, UpdateError> {
+        Err(UpdateError::NotImplemented(
+            "NOT IMPLEMENTED: Ring-3 OTA metadata read syscall unavailable",
+        ))
+    }
+
+    fn verify_ed25519(
+        &self,
+        _pubkey: &[u8; 32],
+        _sig: &[u8; 64],
+        _msg: &[u8],
+    ) -> Result<bool, UpdateError> {
+        Err(UpdateError::NotImplemented(
+            "NOT IMPLEMENTED: Ring-3 Ed25519 verification unavailable",
+        ))
+    }
+
+    fn is_trusted_publisher(&self, _pubkey: &[u8; 32]) -> Result<bool, UpdateError> {
+        Err(UpdateError::NotImplemented(
+            "NOT IMPLEMENTED: Ring-3 OTA trust store unavailable",
+        ))
+    }
+
+    fn stage_verified_package(
+        &mut self,
+        _package: &[u8],
+        _expected_board: u32,
+        _expected_arch: u32,
+        _on_progress: &mut dyn FnMut(u8),
+    ) -> Result<(Slot, u32), UpdateError> {
+        Err(UpdateError::NotImplemented(
+            "NOT IMPLEMENTED: Ring-3 raw block write syscall unavailable",
+        ))
+    }
+
+    fn confirm_trial_boot(&mut self) -> Result<(), UpdateError> {
+        Err(UpdateError::NotImplemented(
+            "NOT IMPLEMENTED: Ring-3 OTA trial confirmation syscall unavailable",
+        ))
+    }
+
+    fn rollback_slot(&mut self) -> Result<Slot, UpdateError> {
+        Err(UpdateError::NotImplemented(
+            "NOT IMPLEMENTED: Ring-3 OTA rollback syscall unavailable",
+        ))
+    }
+
+    fn read_setting(&self, key: &str, out: &mut [u8]) -> Result<usize, UpdateError> {
+        ios::settings_get(key, out).map_err(|_| UpdateError::IoFailed)
+    }
+
+    fn write_setting(&mut self, key: &str, val: &[u8]) -> Result<(), UpdateError> {
+        ios::settings_set(key, val).map_err(|_| UpdateError::IoFailed)
+    }
+}
+
+/// Entrypoint for the standalone Ring-3 `update-agent` service loop.
+pub fn run_service() -> ! {
+    let _ = ios::log("[update-agent] Ring-3 OTA update service online.");
+    #[cfg(target_os = "none")]
+    let caps = UpdateCapabilities::from_process_handles();
+    #[cfg(not(target_os = "none"))]
+    let caps = UpdateCapabilities::default();
+
+    let mut agent = UpdateAgent::new(SyscallPlatform, caps, 1);
+    let _ = agent.sync_from_platform();
+
+    let mut rx_buf = [0u8; 64];
+    loop {
+        if caps.ipc_recv.is_some() {
+            while let Ok((sender, msg_type, len)) = ios::ipc::receive_any(&mut rx_buf) {
+                if msg_type == OTA_MSG_REQUEST {
+                    if let Some(req) = OtaIpcRequest::decode(&rx_buf[..len]) {
+                        let resp = agent.handle_ipc_request(&req);
+                        if caps.ipc_send.is_some() {
+                            let encoded = resp.encode();
+                            let _ = ios::ipc::send(sender, OTA_MSG_RESPONSE, &encoded);
+                        }
+                    }
+                }
+            }
+        }
+        agent.poll_settings_command();
+        let _ = agent.poll_launcher_milestone();
+        if caps.event_poll.is_some() {
+            let _ = ios::event_poll(ios::EVENT_TIMER_TICK | ios::EVENT_IPC_MSG, 50);
+        } else {
+            ios::yield_now();
+        }
+    }
+}
+
+/// Evaluates whether a bootable slot can be selected under `interos-ota` policy.
+pub fn policy_boot_slot(state: &OtaState) -> Option<Slot> {
+    select_boot_slot(state)
+}
+
+/// Evaluates whether `candidate_version` satisfies the anti-rollback floor.
+pub fn policy_accepts_version(state: &OtaState, candidate_version: u32) -> bool {
+    accepts_version(state, candidate_version)
+}
+
+fn slot_label(slot: Slot) -> &'static [u8] {
+    match slot {
+        Slot::SlotA => b"A",
+        Slot::SlotB => b"B",
+    }
+}
+
+fn format_u32(mut v: u32, buf: &mut [u8; 32]) -> &[u8] {
+    if v == 0 {
+        buf[0] = b'0';
+        return &buf[..1];
+    }
+    let mut i = buf.len();
+    while v > 0 {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    &buf[i..]
+}
+
+fn format_testing(attempts: u8, buf: &mut [u8; 32]) -> &[u8] {
+    let prefix = b"testing:";
+    buf[..prefix.len()].copy_from_slice(prefix);
+    let mut num_buf = [0u8; 32];
+    let num = format_u32(attempts as u32, &mut num_buf);
+    let total = prefix.len() + num.len();
+    buf[prefix.len()..total].copy_from_slice(num);
+    &buf[..total]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use interos_ota::engine::OtaEngine;
+    use interos_ota::package::build_package;
+    use interos_ota::sha256::sha256;
+    use interos_ota::store::{BlockDevice, BlockDeviceOtaStore, BlockError, Layout};
+    use std::collections::BTreeMap;
+    use std::string::String;
+    use std::vec::Vec;
+
+    struct MemBlockDevice {
+        sectors: Vec<[u8; 512]>,
+        fail_writes: bool,
+    }
+
+    impl MemBlockDevice {
+        fn new(sector_count: usize) -> Self {
+            Self {
+                sectors: std::vec![[0u8; 512]; sector_count],
+                fail_writes: false,
+            }
+        }
+    }
+
+    impl BlockDevice for MemBlockDevice {
+        fn read_sector(&mut self, lba: u32, buf: &mut [u8; 512]) -> Result<(), BlockError> {
+            let s = self
+                .sectors
+                .get(lba as usize)
+                .ok_or(BlockError::LbaOutOfRange)?;
+            buf.copy_from_slice(s);
+            Ok(())
+        }
+
+        fn write_sector(&mut self, lba: u32, buf: &[u8; 512]) -> Result<(), BlockError> {
+            if self.fail_writes {
+                return Err(BlockError::WriteError);
+            }
+            let s = self
+                .sectors
+                .get_mut(lba as usize)
+                .ok_or(BlockError::LbaOutOfRange)?;
+            s.copy_from_slice(buf);
+            Ok(())
+        }
+
+        fn sector_count(&self) -> u32 {
+            self.sectors.len() as u32
+        }
+
+        fn flush(&mut self) -> Result<(), BlockError> {
+            if self.fail_writes {
+                return Err(BlockError::FlushError);
+            }
+            Ok(())
+        }
+    }
+
+    struct TestPlatform {
+        engine: OtaEngine<BlockDeviceOtaStore<MemBlockDevice>>,
+        staged: Option<Vec<u8>>,
+        trusted_key: [u8; 32],
+        settings: core::cell::RefCell<BTreeMap<String, Vec<u8>>>,
+    }
+
+    impl TestPlatform {
+        fn new(initial_version: u32) -> Self {
+            let dev = MemBlockDevice::new(64);
+            let layout = Layout::at(4, 16);
+            let store = BlockDeviceOtaStore::new(dev, layout);
+            let mut engine = OtaEngine::open(store, initial_version).expect("open ota engine");
+            engine.reconcile().expect("reconcile baseline");
+            Self {
+                engine,
+                staged: None,
+                trusted_key: [0xA5; 32],
+                settings: core::cell::RefCell::new(BTreeMap::new()),
+            }
+        }
+
+        fn sign_manifest(&self, m: &mut PackageManifest) {
+            m.publisher_key = self.trusted_key;
+            let signed = m.signed_bytes();
+            let digest = sha256(&signed);
+            m.signature[..32].copy_from_slice(&digest);
+            m.signature[32..].copy_from_slice(&self.trusted_key);
+        }
+
+        fn make_signed_package(&self, version: u32, board: u32, arch: u32, image: &[u8]) -> Vec<u8> {
+            let mut m = PackageManifest {
+                board,
+                architecture: arch,
+                version,
+                image_len: image.len() as u32,
+                image_digest: sha256(image),
+                publisher_key: self.trusted_key,
+                signature: [0u8; 64],
+            };
+            self.sign_manifest(&mut m);
+            build_package(&m, image)
+        }
+    }
+
+    impl UpdatePlatform for TestPlatform {
+        fn read_staged_package(&mut self, out: &mut [u8]) -> Result<Option<usize>, UpdateError> {
+            match &self.staged {
+                Some(bytes) => {
+                    if bytes.len() > out.len() {
+                        return Err(UpdateError::PackageTooLarge);
+                    }
+                    out[..bytes.len()].copy_from_slice(bytes);
+                    Ok(Some(bytes.len()))
+                }
+                None => Ok(None),
+            }
+        }
+
+        fn current_ota_state(&mut self) -> Result<OtaState, UpdateError> {
+            self.engine.resync().map_err(UpdateError::Ota)?;
+            Ok(*self.engine.state())
+        }
+
+        fn verify_ed25519(
+            &self,
+            pubkey: &[u8; 32],
+            sig: &[u8; 64],
+            msg: &[u8],
+        ) -> Result<bool, UpdateError> {
+            let expected_digest = sha256(msg);
+            Ok(&sig[..32] == expected_digest.as_slice() && &sig[32..] == pubkey.as_slice())
+        }
+
+        fn is_trusted_publisher(&self, pubkey: &[u8; 32]) -> Result<bool, UpdateError> {
+            Ok(pubkey == &self.trusted_key)
+        }
+
+        fn stage_verified_package(
+            &mut self,
+            package: &[u8],
+            expected_board: u32,
+            expected_arch: u32,
+            on_progress: &mut dyn FnMut(u8),
+        ) -> Result<(Slot, u32), UpdateError> {
+            on_progress(40);
+            let trusted = self.trusted_key;
+            let slot = self
+                .engine
+                .stage_package(package, expected_board, expected_arch, |pk, sig, msg| {
+                    pk == &trusted
+                        && &sig[..32] == sha256(msg).as_slice()
+                        && &sig[32..] == pk.as_slice()
+                })
+                .map_err(UpdateError::Ota)?;
+            on_progress(95);
+            let installed_version = self.engine.state().slot(slot).version;
+            on_progress(100);
+            Ok((slot, installed_version))
+        }
+
+        fn confirm_trial_boot(&mut self) -> Result<(), UpdateError> {
+            self.engine
+                .commit_successful_boot()
+                .map_err(UpdateError::Ota)
+        }
+
+        fn rollback_slot(&mut self) -> Result<Slot, UpdateError> {
+            self.engine.rollback().map_err(UpdateError::Ota)
+        }
+
+        fn read_setting(&self, key: &str, out: &mut [u8]) -> Result<usize, UpdateError> {
+            let map = self.settings.borrow();
+            let Some(val) = map.get(key) else {
+                return Err(UpdateError::IoFailed);
+            };
+            let n = val.len().min(out.len());
+            out[..n].copy_from_slice(&val[..n]);
+            Ok(n)
+        }
+
+        fn write_setting(&mut self, key: &str, val: &[u8]) -> Result<(), UpdateError> {
+            self.settings
+                .borrow_mut()
+                .insert(String::from(key), val.to_vec());
+            Ok(())
+        }
+    }
+
+    fn full_caps() -> UpdateCapabilities {
+        UpdateCapabilities {
+            fs_read: Some(CapHandle(1)),
+            fs_write: Some(CapHandle(2)),
+            ipc_send: Some(CapHandle(3)),
+            ipc_recv: Some(CapHandle(4)),
+            raw_block: Some(CapHandle(5)),
+            system_control: Some(CapHandle(6)),
+            event_poll: Some(CapHandle(7)),
+        }
+    }
+
+    #[test]
+    fn capability_denials_fail_closed() {
+        let mut caps = full_caps();
+        caps.fs_read = None;
+        let mut agent = UpdateAgent::new(TestPlatform::new(1), caps, 1);
+        assert_eq!(
+            agent.check_for_update(),
+            Err(UpdateError::CapabilityDenied("fs_read"))
+        );
+        assert_eq!(agent.state(), UpdateState::Failed);
+
+        let mut caps2 = full_caps();
+        caps2.raw_block = Some(CapHandle(0)); // zero handle is invalid
+        let mut agent2 = UpdateAgent::new(TestPlatform::new(1), caps2, 1);
+        assert_eq!(
+            agent2.apply_update(),
+            Err(UpdateError::CapabilityDenied("raw_block"))
+        );
+
+        let mut caps3 = full_caps();
+        caps3.system_control = None;
+        let mut agent3 = UpdateAgent::new(TestPlatform::new(1), caps3, 1);
+        assert_eq!(
+            agent3.confirm_trial(),
+            Err(UpdateError::CapabilityDenied("system_control"))
+        );
+        assert_eq!(
+            agent3.rollback(),
+            Err(UpdateError::CapabilityDenied("system_control"))
+        );
+    }
+
+    #[test]
+    fn check_apply_and_confirm_after_launcher_milestone() {
+        let mut platform = TestPlatform::new(1);
+        let pkg = platform.make_signed_package(2, BOARD_X86_QEMU_PHONE, ARCH_X86_64, b"interos-v2-image");
+        platform.staged = Some(pkg);
+
+        let mut agent = UpdateAgent::new(platform, full_caps(), 1);
+        assert_eq!(agent.check_for_update(), Ok(Some(2)));
+        assert_eq!(agent.state(), UpdateState::Available);
+        assert_eq!(agent.available_version(), 2);
+        assert_eq!(agent.target_slot(), Some(Slot::SlotB));
+
+        let (slot, ver) = agent.apply_update().expect("apply signed update");
+        assert_eq!(slot, Slot::SlotB);
+        assert_eq!(ver, 2);
+        assert_eq!(agent.state(), UpdateState::Succeeded);
+        assert_eq!(agent.progress_pct(), 100);
+        assert_eq!(agent.installed_version(), 2);
+
+        // Sync after reboot into Slot B (Testing) and trigger launcher milestone.
+        agent.sync_from_platform().expect("sync");
+        assert_eq!(agent.active_slot(), Slot::SlotB);
+        assert_eq!(agent.rollback_state(), RollbackState::Testing);
+
+        agent
+            .platform_mut()
+            .write_setting(settings_keys::LAUNCHER_MILESTONE, b"1")
+            .unwrap();
+        assert_eq!(agent.poll_launcher_milestone(), Ok(true));
+        assert_eq!(agent.rollback_state(), RollbackState::Confirmed);
+    }
+
+    #[test]
+    fn rejects_anti_rollback_wrong_board_untrusted_and_bad_sig() {
+        // Anti-rollback
+        let mut p1 = TestPlatform::new(3);
+        p1.staged = Some(p1.make_signed_package(2, BOARD_X86_QEMU_PHONE, ARCH_X86_64, b"old"));
+        let mut a1 = UpdateAgent::new(p1, full_caps(), 3);
+        assert!(matches!(
+            a1.check_for_update(),
+            Err(UpdateError::PackageInvalid(PackageError::VersionTooOld { .. }))
+        ));
+        assert_eq!(a1.state(), UpdateState::Failed);
+
+        // Wrong board
+        let mut p2 = TestPlatform::new(1);
+        p2.staged = Some(p2.make_signed_package(2, 99, ARCH_X86_64, b"wrong-board"));
+        let mut a2 = UpdateAgent::new(p2, full_caps(), 1);
+        assert!(matches!(
+            a2.check_for_update(),
+            Err(UpdateError::PackageInvalid(PackageError::WrongBoard { .. }))
+        ));
+
+        // Untrusted publisher
+        let mut p3 = TestPlatform::new(1);
+        let mut pkg = p3.make_signed_package(2, BOARD_X86_QEMU_PHONE, ARCH_X86_64, b"untrusted");
+        pkg[64] ^= 0xFF; // mutate publisher key
+        p3.staged = Some(pkg);
+        let mut a3 = UpdateAgent::new(p3, full_caps(), 1);
+        assert_eq!(a3.check_for_update(), Err(UpdateError::PublisherNotTrusted));
+
+        // Bad signature
+        let mut p4 = TestPlatform::new(1);
+        let mut pkg4 = p4.make_signed_package(2, BOARD_X86_QEMU_PHONE, ARCH_X86_64, b"bad-sig");
+        pkg4[96] ^= 0xFF; // mutate signature
+        p4.staged = Some(pkg4);
+        let mut a4 = UpdateAgent::new(p4, full_caps(), 1);
+        assert_eq!(
+            a4.check_for_update(),
+            Err(UpdateError::PackageInvalid(PackageError::SignatureInvalid))
+        );
+    }
+
+    #[test]
+    fn failed_slot_write_preserves_previous_slot_and_reports_failure() {
+        let mut platform = TestPlatform::new(1);
+        platform.staged = Some(platform.make_signed_package(
+            2,
+            BOARD_X86_QEMU_PHONE,
+            ARCH_X86_64,
+            b"v2",
+        ));
+        platform.engine.store_mut().device_mut().fail_writes = true;
+
+        let mut agent = UpdateAgent::new(platform, full_caps(), 1);
+        let err = agent.apply_update().expect_err("write failure must fail");
+        assert!(matches!(err, UpdateError::Ota(_)));
+        assert_eq!(agent.state(), UpdateState::Failed);
+        assert_eq!(agent.active_slot(), Slot::SlotA);
+    }
+
+    #[test]
+    fn ipc_roundtrip_and_rollback_state() {
+        let mut platform = TestPlatform::new(1);
+        platform.staged = Some(platform.make_signed_package(
+            2,
+            BOARD_X86_QEMU_PHONE,
+            ARCH_X86_64,
+            b"v2-img",
+        ));
+        let mut agent = UpdateAgent::new(platform, full_caps(), 1);
+
+        let check_req = OtaIpcRequest {
+            op: OtaIpcOp::CheckUpdate,
+            flags: 0,
+            request_id: 7,
+        };
+        let encoded_req = check_req.encode();
+        let decoded_req = OtaIpcRequest::decode(&encoded_req).unwrap();
+        let resp = agent.handle_ipc_request(&decoded_req);
+        let encoded_resp = resp.encode();
+        let decoded_resp = OtaIpcResponse::decode(&encoded_resp).unwrap();
+        assert!(decoded_resp.ok);
+        assert_eq!(decoded_resp.state, UpdateState::Available);
+        assert_eq!(decoded_resp.available_version, 2);
+
+        let apply_req = OtaIpcRequest {
+            op: OtaIpcOp::ApplyUpdate,
+            flags: 0,
+            request_id: 8,
+        };
+        let apply_resp = agent.handle_ipc_request(&apply_req);
+        assert!(apply_resp.ok);
+        assert_eq!(apply_resp.state, UpdateState::Succeeded);
+        assert_eq!(apply_resp.progress_pct, 100);
+
+        let rb_req = OtaIpcRequest {
+            op: OtaIpcOp::Rollback,
+            flags: 0,
+            request_id: 9,
+        };
+        let rb_resp = agent.handle_ipc_request(&rb_req);
+        assert!(rb_resp.ok);
+        assert_eq!(rb_resp.state, UpdateState::RolledBack);
+        assert_eq!(rb_resp.rollback_state, RollbackState::RolledBack);
+        assert_eq!(rb_resp.active_slot, b'A');
+    }
+
+    #[test]
+    fn syscall_platform_reports_not_implemented_honestly() {
+        let mut agent = UpdateAgent::new(SyscallPlatform, full_caps(), 1);
+        let sync_err = agent
+            .sync_from_platform()
+            .expect_err("must not fake durable OTA state");
+        assert!(matches!(sync_err, UpdateError::NotImplemented(_)));
+        assert_eq!(agent.state(), UpdateState::Unavailable);
+        assert!(agent.failure_reason().contains("NOT IMPLEMENTED"));
+
+        let confirm_err = agent
+            .confirm_trial()
+            .expect_err("must not fake trial confirmation");
+        assert!(matches!(confirm_err, UpdateError::NotImplemented(_)));
+
+        let rb_err = agent.rollback().expect_err("must not fake rollback");
+        assert!(matches!(rb_err, UpdateError::NotImplemented(_)));
+    }
+}

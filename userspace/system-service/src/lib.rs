@@ -427,6 +427,63 @@ pub fn run_sensor() -> ! {
     }
 }
 
+/// Registered OTA update service entrypoint (`update-agent` bridge).
+///
+/// Uses explicit `capability_handle` lookups (zero ambient authority) and
+/// reports `unavailable` / `NOT IMPLEMENTED` honestly when Ring-3 raw block
+/// write or kernel OTA confirmation syscalls are absent.
+pub fn run_update_agent() -> ! {
+    let _ = std::log("[update-agent] OTA service registered.");
+    let fs_read = std::capability_handle(std::cap_type::FILE_SYSTEM_READ, 0).ok();
+    let fs_write = std::capability_handle(std::cap_type::FILE_SYSTEM_WRITE, 0).ok();
+    let ipc_recv = std::capability_handle(std::cap_type::IPC_RECEIVE, 0).ok();
+    let ipc_send = std::capability_handle(std::cap_type::IPC_SEND, 0).ok();
+    let has_epoll = std::capability_handle(std::cap_type::EVENT_POLL, 0).is_ok();
+
+    if fs_write.is_some() {
+        let _ = std::settings_set("ota.status", b"unavailable");
+        let _ = std::settings_set(
+            "ota.failure_reason",
+            b"NOT IMPLEMENTED: Ring-3 OTA block-write syscall unavailable",
+        );
+    }
+
+    let mut rx_buf = [0u8; 64];
+    let mut cmd_buf = [0u8; 32];
+    loop {
+        if ipc_recv.is_some() {
+            while let Ok((sender, msg_type, len)) = std::ipc::receive_any(&mut rx_buf) {
+                if msg_type == 0x4F54_4101 && len >= 16 && &rx_buf[0..4] == b"IOTA" && ipc_send.is_some() {
+                    let mut resp = [0u8; 128];
+                    resp[0..4].copy_from_slice(b"IOTA");
+                    resp[4] = 1;
+                    resp[5] = rx_buf[5];
+                    resp[6] = 0; // ok = false
+                    resp[7] = 7; // UpdateState::Unavailable
+                    resp[16..20].copy_from_slice(&rx_buf[8..12]);
+                    let reason = b"NOT IMPLEMENTED: Ring-3 OTA syscall unavailable";
+                    resp[32] = reason.len() as u8;
+                    resp[36..36 + reason.len()].copy_from_slice(reason);
+                    let _ = std::ipc::send(sender, 0x4F54_4102, &resp);
+                }
+            }
+        }
+        if fs_read.is_some() {
+            if let Ok(n) = std::settings_get("ota.command", &mut cmd_buf) {
+                if n > 0 && fs_write.is_some() {
+                    let _ = std::settings_set("ota.command", b"");
+                    let _ = std::settings_set("ota.status", b"unavailable");
+                }
+            }
+        }
+        if has_epoll {
+            let _ = std::event_poll(std::EVENT_TIMER_TICK | std::EVENT_IPC_MSG, 50);
+        } else {
+            std::yield_now();
+        }
+    }
+}
+
 /// How many bytes of a model file an install moves per filesystem call.
 ///
 /// WHY the copy steps rather than taking the whole file at once: the kernel's
