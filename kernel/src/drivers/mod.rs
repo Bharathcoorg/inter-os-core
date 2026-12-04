@@ -12,6 +12,7 @@
 //! - Audio & PCI Controllers (`audio`, `pci`)
 
 pub mod ata;
+pub mod ata_dma;
 pub mod audio;
 pub mod display;
 pub mod display_kms;

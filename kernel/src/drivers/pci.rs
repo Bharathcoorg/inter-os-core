@@ -125,6 +125,21 @@ impl PciDevice {
         pci_write_u16(self.addr, 0x04, command);
     }
 
+    /// Enables PCI I/O-space decoding and bus-mastering for a device whose
+    /// registers live in an I/O base address register.
+    ///
+    /// WHY the I/O bit matters and is not covered by the memory-space call:
+    /// bit 0 of the command register decodes I/O base address registers and
+    /// bit 1 decodes memory ones. A controller whose registers are reached
+    /// through an I/O base address register answers nothing at all until bit 0
+    /// is set, and the register reads back as all ones.
+    pub fn enable_io_and_bus_master(&self) {
+        let mut command = pci_read_u16(self.addr, 0x04);
+        command |= 1 << 0;
+        command |= 1 << 2;
+        pci_write_u16(self.addr, 0x04, command);
+    }
+
     /// Reads a memory BAR base address from the device configuration header.
     pub fn memory_bar(&self, index: u8) -> Option<u64> {
         if index >= 6 { return None; }
@@ -140,6 +155,26 @@ impl PciDevice {
         } else {
             Some(base)
         }
+    }
+
+    /// Reads an I/O BAR base address from the device configuration header.
+    ///
+    /// WHY this is separate from the memory reader: bit 0 of a base address
+    /// register says which address space the register decodes, so a reader
+    /// that ignored it would report a memory base for an I/O register and
+    /// address the wrong space entirely.
+    pub fn io_bar(&self, index: u8) -> Option<u16> {
+        if index >= 6 { return None; }
+        let offset = 0x10u8.saturating_add(index.saturating_mul(4));
+        let low = pci_read_u32(self.addr, offset);
+        if low == 0 || low == 0xFFFF_FFFF { return None; }
+        if low & 1 == 0 { return None; }
+        Some((low & 0xFFFF_FFF0) as u16)
+    }
+
+    /// Returns true if this device is an IDE controller (Class 0x01).
+    pub fn is_ide_controller(&self) -> bool {
+        self.class_code == 0x01
     }
 
 

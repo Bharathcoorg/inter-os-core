@@ -14,6 +14,8 @@ pub use crate::storage::block::{BlockDevice, BlockDeviceError};
 pub type AtaError = BlockDeviceError;
 use x86_64::instructions::port::{Port, PortReadOnly, PortWriteOnly};
 
+use super::ata_dma::{BusMaster, BusMasterError};
+
 /// Sector size in bytes for standard ATA drives.
 pub const SECTOR_SIZE: usize = 512;
 
@@ -53,6 +55,13 @@ const CMD_WRITE_SECTORS: u8 = 0x30;
 const CMD_READ_MULTIPLE_SECTORS: u8 = 0xC4;
 const CMD_WRITE_MULTIPLE_SECTORS: u8 = 0xC5;
 const CMD_CACHE_FLUSH: u8 = 0xE7;
+/// The command that hands the transfer to the bus-master engine.
+///
+/// WHY this and not the extended form: the extended command addresses the
+/// disk's high-order address and count bytes, which this driver does not
+/// program, so the plain command is the one the taskfile this driver writes
+/// actually describes.
+const CMD_READ_DMA: u8 = 0xC8;
 
 /// ATA Status bits.
 const STATUS_ERR: u8 = 1 << 0;  // Error
@@ -100,6 +109,15 @@ pub struct AtaDrive {
     multi_sector_reads: Option<bool>,
     /// The same, for writes.
     multi_sector_writes: Option<bool>,
+    /// Whether this drive has accepted a bus-master transfer, and whether that
+    /// is known yet.
+    ///
+    /// WHY the answer is remembered: the bus-master engine belongs to the
+    /// channel rather than to the drive, so a refusal from it is a statement
+    /// about the controller and not about one disk. Remembering it means the
+    /// data-port path is used from the next request onwards instead of the
+    /// guest paying for another refused transfer on every read.
+    dma_reads: Option<bool>,
 }
 
 impl AtaDrive {
@@ -123,6 +141,7 @@ impl AtaDrive {
             probe_only: false,
             multi_sector_reads: None,
             multi_sector_writes: None,
+            dma_reads: None,
         }
     }
 
@@ -146,6 +165,7 @@ impl AtaDrive {
             probe_only: false,
             multi_sector_reads: None,
             multi_sector_writes: None,
+            dma_reads: None,
         }
     }
 
@@ -183,6 +203,7 @@ impl AtaDrive {
             probe_only: is_probe,
             multi_sector_reads: None,
             multi_sector_writes: None,
+            dma_reads: None,
         }
     }
 
@@ -430,6 +451,126 @@ impl AtaDrive {
             Ok(())
         }
     }
+
+    /// What the controller and the drive said when a bus-master transfer
+    /// failed.
+    ///
+    /// WHY it is worth reporting: the two of them fail in different ways, and
+    /// a failure that is only counted is a failure nobody can act on. The
+    /// engine's status byte says whether the controller ever started the
+    /// transfer and whether it faulted; the drive's status and error
+    /// registers say whether the drive took the command at all.
+    fn bus_master_diagnostics(&mut self, bus_master: &BusMaster) -> String {
+        let engine = bus_master.status();
+        let drive_status = unsafe { self.status_port.read() };
+        let drive_error = unsafe { self._error_port.read() };
+        let mut text = String::new();
+        text.push_str(&alloc::format!(
+            "engine status {:#04X}, drive status {:#04X}, drive error {:#04X}",
+            engine, drive_status, drive_error
+        ));
+        text
+    }
+
+    /// Moves a block of sectors with one bus-master command.
+    ///
+    /// WHY the order of the steps: the engine has to be armed with the
+    /// descriptor table before the command is issued, because the controller
+    /// reads the table when the command arrives. The taskfile is programmed
+    /// after the engine is armed and before the command, because a controller
+    /// that is still busy with the previous transfer ignores writes to the
+    /// command block.
+    fn read_over_bus_master(
+        &mut self,
+        bus_master: &mut BusMaster,
+        lba: u32,
+        sectors: u32,
+        buffer: &mut [u8],
+    ) -> Result<(), BusMasterError> {
+        // The beacon.
+        //
+        // WHY it is here: a bus-master transfer has a step that can block
+        // inside the controller rather than in the driver, and when that
+        // happens the driver is waiting on a command that will never answer.
+        // The beacon says which step the guest was on when the silence
+        // started, so the fault is located instead of guessed at.
+        let beacon = bus_master.transfer_count();
+        if beacon < 4 {
+            crate::serial_println!(
+                "[ATA] bus-master read {}: LBA {}, {} sectors, starting.",
+                beacon, lba, sectors
+            );
+        }
+        bus_master.begin(buffer.len())?;
+        if beacon < 4 {
+            crate::serial_println!("[ATA] bus-master read {}: armed.", beacon);
+        }
+        self.program_transfer(lba, sectors);
+        unsafe {
+            self.cmd_port.write(CMD_READ_DMA);
+        }
+        if beacon < 4 {
+            crate::serial_println!("[ATA] bus-master read {}: issued.", beacon);
+        }
+        self.delay_400ns();
+
+        // Wait for the engine to stop.
+        //
+        // WHY the drive's own status is watched as well: a command the drive
+        // refuses leaves the engine armed and the transfer never finishes, so
+        // waiting only for the engine would spend the whole patience on a
+        // refusal the drive already reported.
+        let mut polls = super::ata_dma::TRANSFER_POLL_LIMIT;
+        loop {
+            if bus_master.reported_error() {
+                return Err(BusMasterError::DeviceFault);
+            }
+            if !bus_master.is_running() {
+                break;
+            }
+            let status = unsafe { self.status_port.read() };
+            if status & (STATUS_ERR | STATUS_DF) != 0 {
+                return Err(BusMasterError::DeviceFault);
+            }
+            core::hint::spin_loop();
+            polls -= 1;
+            if polls == 0 {
+                return Err(BusMasterError::Timeout);
+            }
+        }
+
+        // The drive's own status is the authority on whether the transfer
+        // succeeded; the engine only knows whether it stopped.
+        //
+        // WHY this wait has its own, short bound rather than the data port's
+        // long one: the engine has already said the transfer finished, so the
+        // drive has only to stop asserting that it is busy, and a drive that
+        // still is busy after the engine stopped is a drive that did not do
+        // what the engine said it did. The data port's bound is for a drive
+        // that has not answered at all, and under hardware acceleration every
+        // one of those reads is a transition into the hypervisor, so spending
+        // the long patience here would cost more than the data it was moving.
+        let mut polls = super::ata_dma::TRANSFER_POLL_LIMIT;
+        let status = loop {
+            let status = unsafe { self.status_port.read() };
+            if status & STATUS_BSY == 0 {
+                break status;
+            }
+            core::hint::spin_loop();
+            polls -= 1;
+            if polls == 0 {
+                return Err(BusMasterError::Timeout);
+            }
+        };
+        if ata_status_error(status).is_some() {
+            return Err(BusMasterError::DeviceFault);
+        }
+        bus_master.copy_out(buffer);
+        if beacon < 4 || beacon % 256 == 0 {
+            crate::serial_println!("[ATA] bus-master read {}: completed.", beacon);
+        }
+        Ok(())
+    }
 }
 
 fn map_block_error(e: AtaError) -> BlockDeviceError {
@@ -459,6 +600,7 @@ fn multi_sector_count(bytes: usize) -> Option<u32> {
 
 impl BlockDevice for AtaDrive {
     fn read_sector(&mut self, lba: u32, buf: &mut [u8; SECTOR_SIZE]) -> Result<(), BlockDeviceError> {
+        let _channel = ATA_CHANNEL.lock();
         if self.total_sectors > 0 && lba >= self.total_sectors {
             return Err(BlockDeviceError::LbaOutOfRange);
         }
@@ -499,6 +641,7 @@ impl BlockDevice for AtaDrive {
     }
 
     fn write_sector(&mut self, lba: u32, buf: &[u8; SECTOR_SIZE]) -> Result<(), BlockDeviceError> {
+        let _channel = ATA_CHANNEL.lock();
         if self.total_sectors > 0 && lba >= self.total_sectors {
             return Err(AtaError::LbaOutOfRange);
         }
@@ -541,6 +684,7 @@ impl BlockDevice for AtaDrive {
     }
 
     fn flush(&mut self) -> Result<(), BlockDeviceError> {
+        let _channel = ATA_CHANNEL.lock();
         unsafe {
             let select = if self.is_master { 0xE0 } else { 0xF0 };
             self.drive_head_port.write(select);
@@ -579,6 +723,41 @@ impl BlockDevice for AtaDrive {
             let end = lba.checked_add(sectors).ok_or(BlockDeviceError::LbaOutOfRange)?;
             if end > self.total_sectors { return Err(BlockDeviceError::LbaOutOfRange); }
         }
+
+        // The bus-master engine moves the same bytes without the two hundred
+        // and fifty-six data-port reads a sector costs, and under hardware
+        // acceleration those reads are what the transfer is made of.
+        if self.dma_reads != Some(false) {
+            let _channel = ATA_CHANNEL.lock();
+            let mut engine = BUS_MASTER.lock();
+            if let Some(bus_master) = engine.as_mut() {
+                if bus_master.capacity() >= buffer.len() {
+                    match self.read_over_bus_master(bus_master, lba, sectors, buffer) {
+                        Ok(()) => {
+                            if self.dma_reads.is_none() {
+                                crate::serial_println!(
+                                    "[ATA] this drive accepted the bus-master read command."
+                                );
+                            }
+                            self.dma_reads = Some(true);
+                            return Ok(true);
+                        }
+                        Err(error) => {
+                            bus_master.stop();
+                            let diagnostics = self.bus_master_diagnostics(bus_master);
+                            self.clear_error_state();
+                            self.dma_reads = Some(false);
+                            crate::serial_println!(
+                                "[ATA] the bus-master read failed ({}; {}); using the data port.",
+                                bus_master_error_text(error),
+                                diagnostics,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         match self.read_multiple_sectors(lba, sectors, buffer) {
             Ok(()) => {
                 if self.multi_sector_reads.is_none() {
@@ -609,6 +788,7 @@ impl BlockDevice for AtaDrive {
     /// the interrupted command may have written some of them, and the fallback
     /// rewrites all of them with the same data.
     fn write_multi_sector(&mut self, lba: u32, buffer: &[u8]) -> Result<bool, BlockDeviceError> {
+        let _channel = ATA_CHANNEL.lock();
         if self.multi_sector_writes == Some(false) {
             return Ok(false);
         }
@@ -659,6 +839,31 @@ pub static ATA_BOOT: Mutex<Option<AtaDrive>> = Mutex::new(None);
 /// Global synchronized ATA controller instance for persistent storage.
 pub static ATA_PRIMARY: Mutex<Option<AtaDrive>> = Mutex::new(None);
 
+/// The primary channel's bus-master engine.
+///
+/// WHY it is one engine for the whole channel and not one per drive: the
+/// engine and the descriptor table it reads belong to the channel, so two
+/// drives on the channel cannot each have one.
+static BUS_MASTER: Mutex<Option<BusMaster>> = Mutex::new(None);
+
+/// The primary channel's command and status registers.
+///
+/// WHY the channel is what has to be exclusive and not the drive: those
+/// registers belong to the channel, and the bus-master window belongs to it
+/// too. Two drives transferring at once would program each other's taskfile,
+/// so the channel is the unit that has to be exclusive.
+static ATA_CHANNEL: Mutex<()> = Mutex::new(());
+
+/// The name a bus-master failure is reported under.
+fn bus_master_error_text(error: BusMasterError) -> &'static str {
+    match error {
+        BusMasterError::Unavailable => "no bus-master engine",
+        BusMasterError::TooLarge => "the transfer does not fit the engine's buffer",
+        BusMasterError::DeviceFault => "the controller reported an error",
+        BusMasterError::Timeout => "the controller never finished the transfer",
+    }
+}
+
 /// Secondary ATA channel master drive.
 ///
 /// NOTE on platform topology and VFS provisioning truth: in canonical QEMU
@@ -678,6 +883,24 @@ pub static ATA_STAGING: Mutex<Option<AtaDrive>> = Mutex::new(None);
 /// from the read-only boot image on Primary Master (ATA_BOOT).
 /// If no secondary drive is detected, falls back to Primary Master.
 pub fn init() -> Result<(), AtaError> {
+    // The bus-master engine is set up before the drives are, because a drive
+    // that is identified over the data port can still be read over the engine.
+    match BusMaster::discover() {
+        Some(bus_master) => {
+            crate::serial_println!(
+                "[ATA] bus-master engine online at I/O {:04x}, {} byte buffer.",
+                bus_master.base(),
+                bus_master.capacity(),
+            );
+            *BUS_MASTER.lock() = Some(bus_master);
+        }
+        None => {
+            crate::serial_println!(
+                "[ATA] no bus-master engine on this controller; reads will use the data port."
+            );
+        }
+    }
+
     let mut master = AtaDrive::new_primary_master();
     let master_found = master.identify().is_ok();
     if master_found {

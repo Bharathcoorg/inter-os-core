@@ -289,6 +289,32 @@ pub fn physical_to_virtual(physical: PhysAddr) -> VirtAddr {
     }
 }
 
+/// Writes back and invalidates the cache lines covering `address..address + length`.
+///
+/// WHY this exists: a device that writes into guest memory behind the CPU's
+/// back needs the CPU to hold no stale copy of the lines it wrote, or the CPU
+/// serves the stale copy afterwards and the data that was just transferred is
+/// lost. `clflush` writes a dirty line back to memory and invalidates it,
+/// which leaves memory as the only copy. Without it a bus-master transfer
+/// lands in memory while the CPU keeps reading its own older line.
+pub fn flush_cache_range(address: usize, length: usize) {
+    const LINE: usize = 64;
+    if length == 0 {
+        return;
+    }
+    let start = address & !(LINE - 1);
+    let end = address.saturating_add(length);
+    let mut line = start;
+    while line < end {
+        unsafe { core::arch::x86_64::_mm_clflush(line as *const u8) };
+        line += LINE;
+    }
+    // WHY the fence: the flushes have to be ordered before the device is told
+    // to write, so the device cannot observe a line that is still dirty in the
+    // cache.
+    unsafe { core::arch::x86_64::_mm_mfence() };
+}
+
 /// Converts a virtual address into its guest physical address (GPA).
 ///
 /// Handles addresses in the bootloader's direct physical memory map (fast path)
