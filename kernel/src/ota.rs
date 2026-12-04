@@ -24,6 +24,9 @@
 //! durable state was written under. A second copy of it in the kernel is a
 //! second answer to the same question, and the two would drift.
 
+#[path = "boot/mod.rs"]
+pub mod boot;
+
 use crate::crypto::constant_time_eq_32;
 use crate::crypto::sha256::Sha256;
 use crate::drivers::ata::AtaDrive;
@@ -61,33 +64,25 @@ struct StagingDevice<'a> {
 }
 
 impl StagingDevice<'_> {
-    /// Fills the cache with the sectors starting at `lba`.
+    /// Fills the cache with the sector at `lba` using PIO `read_sector`.
+    ///
+    /// WHY PIO AND NOT `read_multi_sector`: `ATA_STAGING` lives on the
+    /// secondary IDE channel (`0x170`), whereas `AtaDrive::read_multi_sector`
+    /// programs the primary-channel `BUS_MASTER` DMA engine (`BMIDE + 0`),
+    /// leaving `DRQ=1` latched on the secondary drive and corrupting reads.
     fn fill(&mut self, lba: u32) -> Result<(), BlockError> {
         let total = self.drive.sector_count();
         if total == 0 || lba >= total {
             return Err(BlockError::LbaOutOfRange);
         }
-        let count = core::cmp::min(OTA_READ_CACHE_SECTORS as u32, total - lba);
-        let bytes = count as usize * 512;
-        match self.drive.read_multi_sector(lba, &mut self.cache[..bytes]) {
-            Ok(true) => {
-                self.cache_start_lba = lba;
-                self.cache_sectors = count;
-                Ok(())
-            }
-            Ok(false) => {
-                // The transport has no batch path: one sector is what it can do.
-                let mut sector = [0u8; 512];
-                self.drive
-                    .read_sector(lba, &mut sector)
-                    .map_err(|_| BlockError::ReadError)?;
-                self.cache[..512].copy_from_slice(&sector);
-                self.cache_start_lba = lba;
-                self.cache_sectors = 1;
-                Ok(())
-            }
-            Err(_) => Err(BlockError::ReadError),
-        }
+        let mut sector = [0u8; 512];
+        self.drive
+            .read_sector(lba, &mut sector)
+            .map_err(|_| BlockError::ReadError)?;
+        self.cache[..512].copy_from_slice(&sector);
+        self.cache_start_lba = lba;
+        self.cache_sectors = 1;
+        Ok(())
     }
 }
 
@@ -102,6 +97,9 @@ impl OtaBlockDevice for StagingDevice<'_> {
     }
 
     fn write_sector(&mut self, lba: u32, buf: &[u8; 512]) -> Result<(), BlockError> {
+        // Invalidate the read cache so subsequent read-back verification
+        // reads from the device rather than stale cached bytes.
+        self.cache_sectors = 0;
         self.drive
             .write_sector(lba, buf)
             .map_err(|_| BlockError::WriteError)
@@ -401,47 +399,39 @@ fn hash_slot_image(
 fn running_image_digest(drive: &mut AtaDrive) -> Result<[u8; 32], BlockDeviceError> {
     let mut hasher = Sha256::new();
     let total = drive.sector_count();
+    let tail_count = total % 16;
+    let aligned_total = total - tail_count;
+
+    // Read any < 16-sector tail BEFORE `read_multi_sector` engages BUS_MASTER
+    // DMA so we never issue PIO `read_sector` after DMA on `ATA_BOOT`.
+    let mut tail_buf = [0u8; 15 * 512];
+    for index in 0..tail_count {
+        let off = index as usize * 512;
+        let mut sector = [0u8; 512];
+        drive.read_sector(aligned_total + index, &mut sector)?;
+        tail_buf[off..off + 512].copy_from_slice(&sector);
+    }
+
     let mut buffer = [0u8; 16 * 512];
     let mut lba = 0u32;
-    while lba < total {
-        let count = core::cmp::min(16u32, total - lba);
-        let bytes = count as usize * 512;
-        match drive.read_multi_sector(lba, &mut buffer[..bytes]) {
-            Ok(true) => hasher.update(&buffer[..bytes]),
+    while lba < aligned_total {
+        match drive.read_multi_sector(lba, &mut buffer) {
+            Ok(true) => hasher.update(&buffer),
             _ => {
-                for index in 0..count {
+                for index in 0..16u32 {
                     let mut sector = [0u8; 512];
                     drive.read_sector(lba + index, &mut sector)?;
                     hasher.update(&sector);
                 }
             }
         }
-        lba += count;
+        lba += 16;
+    }
+
+    if tail_count > 0 {
+        hasher.update(&tail_buf[..tail_count as usize * 512]);
     }
     Ok(hasher.finalize())
-}
-
-/// Attests whether the running image is the image the selected slot names.
-///
-/// WHY THIS IS A SEPARATE STEP: the slot check asks whether the media's copy
-/// is intact; this asks whether the device is running *that* copy. A device
-/// can pass the first and fail the second -- when the host booted a different
-/// file, or when the disk was rewritten after the boot.
-///
-/// WHY THE PACKAGE'S DIGEST AND NOT THE SLOT'S: the slot holds a package, and
-/// the slot's digest is the digest of the package. The running image is the
-/// image inside the package, so the digest it has to match is the one the
-/// publisher signed.
-fn attest_running_image(report: &DurableOtaReport) -> Option<bool> {
-    let digest = match report.package {
-        Some(PackageVerdict::Accepted { image_digest, .. }) => image_digest,
-        _ => return None,
-    };
-    let mut boot_drive = crate::drivers::ata::ATA_BOOT.lock().take()?;
-    let computed = running_image_digest(&mut boot_drive);
-    *crate::drivers::ata::ATA_BOOT.lock() = Some(boot_drive);
-    let computed = computed.ok()?;
-    Some(constant_time_eq_32(&computed, &digest))
 }
 
 /// Reads one metadata copy, treating a copy that does not verify as absent.
@@ -465,89 +455,205 @@ fn read_metadata_copy(
     }
 }
 
-/// Prints what the durable media holds, and whose decision booted the device.
+/// Runs the guest-owned durable A/B boot selection, verification, and
+/// attempt-accounting stage, and logs the result in a stable greppable format.
 ///
-/// WHY THE LAST LINE IS THERE: a reader of the boot log must not come away
-/// believing the device chose its own slot. It did not, and the log says so.
+/// Honest boot boundary: `bootloader` 0.11's BIOS/MBR stage loads the single
+/// packaged kernel ELF from the boot disk. This guest boot stage owns the
+/// durable A/B metadata read, slot selection, cryptographic verification,
+/// trial attempt decrement, automatic rollback, and milestone attestation.
 pub fn report_durable_ota_state() {
     let Some(mut drive) = crate::drivers::ata::ATA_STAGING.lock().take() else {
+        crate::serial_println!(
+            "[OTA] selected_slot=none version=0 digest=none status=no_device"
+        );
+        crate::serial_println!(
+            "[OTA] bios_mbr_stage=bootloader_0_11_single_elf guest_boot_stage=no_staging_device"
+        );
+        boot::mark_milestone_processed();
         return;
     };
-    let outcome = read_durable_state(&mut drive);
-    // The drive goes back where it was, whether or not the read worked: the
-    // staging device is part of the platform, not a temporary loan.
+
+    let layout = Layout::x86_phone_ota_region();
+    let device = StagingDevice {
+        drive: &mut drive,
+        cache: [0u8; OTA_READ_CACHE_SECTORS * 512],
+        cache_start_lba: 0,
+        cache_sectors: 0,
+    };
+
+    let outcome = boot::select_and_account_boot(
+        device,
+        layout,
+        1,
+        |pubkey, msg, sig| crate::crypto::ed25519::verify_signature_with_key(pubkey, msg, sig),
+        |pubkey| {
+            crate::package::REVOCATION_REGISTRY
+                .lock()
+                .is_update_key_trusted(pubkey)
+        },
+    );
+
+    // Return the staging drive unconditionally.
     *crate::drivers::ata::ATA_STAGING.lock() = Some(drive);
 
     match outcome {
         Err(error) => {
-            crate::serial_println!("[OTA] durable media could not be read: {:?}", error);
-        }
-        Ok(report) if !report.committed => {
-            crate::serial_println!("[OTA] durable media holds no committed A/B state.");
-        }
-        Ok(report) => {
             crate::serial_println!(
-                "[OTA] durable media: slot A version {}, slot B version {}.",
-                report.slot_versions[0],
-                report.slot_versions[1]
+                "[OTA] selected_slot=none version=0 digest=none status=error detail={:?}",
+                error
             );
-            match report.boot_slot {
-                Some(slot) => crate::serial_println!(
-                    "[OTA] the media's policy selects slot {} for the next boot.",
-                    slot_name(slot)
-                ),
-                None => crate::serial_println!(
-                    "[OTA] the media's policy selects no slot: neither slot is bootable."
-                ),
-            }
-            match report.selected_slot_verified {
-                Some(true) => crate::serial_println!(
-                    "[OTA] the selected slot's bytes match the digest in its own header ({} bytes).",
-                    report.selected_slot_bytes
-                ),
-                Some(false) => crate::serial_println!(
-                    "[OTA] the selected slot's bytes do NOT match the digest in its own header."
-                ),
-                None => crate::serial_println!(
-                    "[OTA] the selected slot holds no published image to check."
-                ),
-            }
-            match report.package {
-                Some(PackageVerdict::Accepted { publisher_key, version, .. }) => {
+            boot::mark_milestone_processed();
+        }
+        Ok(boot::BootStageOutcome::NoCommittedState) => {
+            crate::serial_println!(
+                "[OTA] selected_slot=none version=0 digest=none status=no_committed_state"
+            );
+            boot::mark_milestone_processed();
+        }
+        Ok(boot::BootStageOutcome::NoBootableSlot) => {
+            crate::serial_println!(
+                "[OTA] selected_slot=none version=0 digest=none status=no_bootable_slot"
+            );
+            boot::mark_milestone_processed();
+        }
+        Ok(boot::BootStageOutcome::Selected(sel)) => {
+            if let Some((from_slot, reason)) = sel.rolled_back_from {
+                crate::serial_println!(
+                    "[OTA] rollback from_slot={} to_slot={} reason={}",
+                    slot_name(from_slot),
+                    slot_name(sel.slot),
+                    reason.as_str()
+                );
+                if let boot::RollbackReason::VerificationFailed(refusal) = reason {
                     crate::serial_println!(
-                        "[OTA] the selected slot's package is accepted: version {}, publisher key {}.",
-                        version,
-                        crate::package::revocation::publisher_fingerprint(&publisher_key)
-                    );
-                }
-                Some(PackageVerdict::Refused(refusal)) => {
-                    crate::serial_println!(
-                        "[OTA] the selected slot's package is REFUSED: {}.",
+                        "[OTA] refused_slot={} refusal={}",
+                        slot_name(from_slot),
                         refusal.reason()
                     );
                 }
-                None => {
-                    crate::serial_println!(
-                        "[OTA] the selected slot holds no package to check."
-                    );
+            }
+
+            let mut digest_hex = [0u8; 64];
+            let digest_str = format_digest_hex(&sel.content_digest, &mut digest_hex);
+            let status_token = boot_status_token(sel.status, sel.rolled_back_from.is_some());
+
+            crate::serial_println!(
+                "[OTA] selected_slot={} version={} digest={} status={} tries_left={}",
+                slot_name(sel.slot),
+                sel.version,
+                digest_str,
+                status_token,
+                sel.tries_left
+            );
+
+            if let (Some(image_len), Some(image_digest)) = (sel.image_len, sel.image_digest) {
+                let taken_boot = crate::drivers::ata::ATA_BOOT.lock().take();
+                if let Some(mut boot_drive) = taken_boot {
+                    let boot_bytes = boot_drive.sector_count() as u64 * 512;
+                    if image_len as u64 != boot_bytes {
+                        *crate::drivers::ata::ATA_BOOT.lock() = Some(boot_drive);
+                        crate::serial_println!("[OTA] running_image_matches=false");
+                    } else {
+                        let computed = running_image_digest(&mut boot_drive);
+                        *crate::drivers::ata::ATA_BOOT.lock() = Some(boot_drive);
+                        match computed {
+                            Ok(hash) => {
+                                let matches = constant_time_eq_32(&hash, &image_digest);
+                                crate::serial_println!("[OTA] running_image_matches={}", matches);
+                            }
+                            Err(_) => {
+                                crate::serial_println!("[OTA] running_image_matches=unreadable");
+                            }
+                        }
+                    }
                 }
             }
-            match attest_running_image(&report) {
-                Some(true) => crate::serial_println!(
-                    "[OTA] the running image's digest matches the digest the package signs."
-                ),
-                Some(false) => crate::serial_println!(
-                    "[OTA] the running image's digest does NOT match the digest the package signs."
-                ),
-                None => crate::serial_println!(
-                    "[OTA] the running image could not be compared with the selected slot."
-                ),
+
+            // Only leave milestone confirmation armed when booting a Testing slot.
+            if sel.status != interos_ota::state::SlotStatus::Testing {
+                boot::mark_milestone_processed();
             }
         }
     }
+
     crate::serial_println!(
-        "[OTA] device-side slot selection is not implemented: the running image was selected by the host before QEMU started."
+        "[OTA] bios_mbr_stage=bootloader_0_11_single_elf guest_boot_stage=active (slot selection, verification, attempt accounting, and attestation owned by kernel::ota::boot; pre-kernel BIOS chainload not implemented)"
     );
+}
+
+/// Confirms a `Testing` trial slot durably once the launcher milestone is reached.
+pub fn confirm_trial_boot_on_milestone() {
+    if boot::is_milestone_processed() {
+        return;
+    }
+    boot::mark_milestone_processed();
+
+    let Some(mut drive) = crate::drivers::ata::ATA_STAGING.lock().take() else {
+        return;
+    };
+    let layout = Layout::x86_phone_ota_region();
+    let result = {
+        #[cfg(target_os = "none")]
+        {
+            x86_64::instructions::interrupts::without_interrupts(|| {
+                let device = StagingDevice {
+                    drive: &mut drive,
+                    cache: [0u8; OTA_READ_CACHE_SECTORS * 512],
+                    cache_start_lba: 0,
+                    cache_sectors: 0,
+                };
+                boot::confirm_trial_boot(device, layout)
+            })
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            let device = StagingDevice {
+                drive: &mut drive,
+                cache: [0u8; OTA_READ_CACHE_SECTORS * 512],
+                cache_start_lba: 0,
+                cache_sectors: 0,
+            };
+            boot::confirm_trial_boot(device, layout)
+        }
+    };
+    *crate::drivers::ata::ATA_STAGING.lock() = Some(drive);
+
+    match result {
+        Ok(Some(confirmed)) => {
+            let mut digest_hex = [0u8; 64];
+            let digest_str = format_digest_hex(&confirmed.content_digest, &mut digest_hex);
+            crate::serial_println!(
+                "[OTA] confirmed_slot={} version={} digest={} status=valid",
+                slot_name(confirmed.slot),
+                confirmed.version,
+                digest_str
+            );
+        }
+        Ok(None) => {}
+        Err(error) => {
+            crate::serial_println!("[OTA] trial_confirmation_failed={:?}", error);
+        }
+    }
+}
+
+fn boot_status_token(status: interos_ota::state::SlotStatus, rolled_back: bool) -> &'static str {
+    match (status, rolled_back) {
+        (interos_ota::state::SlotStatus::Valid, true) => "rollback_valid",
+        (interos_ota::state::SlotStatus::Valid, false) => "valid",
+        (interos_ota::state::SlotStatus::Testing, _) => "testing",
+        (interos_ota::state::SlotStatus::Unverified, _) => "unverified",
+        (interos_ota::state::SlotStatus::Corrupted, _) => "corrupted",
+    }
+}
+
+fn format_digest_hex<'a>(digest: &[u8; 32], out: &'a mut [u8; 64]) -> &'a str {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for (i, b) in digest.iter().enumerate() {
+        out[i * 2] = HEX[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+    }
+    core::str::from_utf8(out).unwrap_or("invalid")
 }
 
 /// The name a slot is reported under.
@@ -555,5 +661,22 @@ fn slot_name(slot: Slot) -> &'static str {
     match slot {
         Slot::SlotA => "A",
         Slot::SlotB => "B",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use interos_ota::state::SlotStatus;
+
+    #[test]
+    fn status_tokens_and_digest_hex_are_stable() {
+        assert_eq!(boot_status_token(SlotStatus::Valid, false), "valid");
+        assert_eq!(boot_status_token(SlotStatus::Valid, true), "rollback_valid");
+        assert_eq!(boot_status_token(SlotStatus::Testing, false), "testing");
+        let mut buf = [0u8; 64];
+        let hex = format_digest_hex(&[0xAB; 32], &mut buf);
+        assert_eq!(hex.len(), 64);
+        assert!(hex.starts_with("abab"));
     }
 }

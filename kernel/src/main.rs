@@ -601,6 +601,13 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         kernel::serial::service_serial_commands();
         kernel::drivers::ps2_mouse::drain_events();
         kernel::services::supervise();
+        if !kernel::ota::boot::is_milestone_processed() {
+            if let Some(info) = kernel::services::lookup(kernel::services::ServiceId::Launcher as u8) {
+                if info.state == kernel::services::ServiceState::Running {
+                    kernel::ota::confirm_trial_boot_on_milestone();
+                }
+            }
+        }
         // The process table is printed here, in a context where its bytes do not
         // hold the timer or a touch interrupt off -- and only when the task table
         // has changed shape since the last one the console was shown.

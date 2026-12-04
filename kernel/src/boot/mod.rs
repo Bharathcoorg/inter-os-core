@@ -1,0 +1,828 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Bharath B R <https://github.com/Bharathcoorg>
+
+//! Guest-owned durable A/B boot selection, verification, attempt accounting,
+//! and trial confirmation.
+//!
+//! # Architecture: BIOS MBR Stage vs. Guest Boot Stage
+//!
+//! `boot/src/main.rs` uses `bootloader` 0.11 (`BiosBoot`) to package a single
+//! kernel ELF into the BIOS/MBR boot disk. Because `bootloader` 0.11 does not
+//! read `interos-ota` A/B metadata or chainload a separate kernel ELF from the
+//! staging disk before `kernel_main`, the pre-kernel BIOS MBR stage only loads
+//! the packaged kernel binary.
+//!
+//! This module implements the **guest boot stage** inside the kernel:
+//! 1. Reads durable A/B metadata from the OTA block device (`Layout::x86_phone_ota_region()`).
+//! 2. Selects the boot slot via `interos_ota::policy::select_boot_slot`.
+//! 3. Verifies the selected slot's header and payload SHA-256 against the
+//!    metadata's `content_digest` and `content_len`, decodes the `PackageManifest`,
+//!    and enforces board, architecture, anti-rollback version floor, Ed25519
+//!    signature, and trusted-publisher checks.
+//! 4. If a selected slot fails verification, marks it `Corrupted` durably and
+//!    falls back to the alternate slot.
+//! 5. If the selected slot is `Testing`, decrements `boot_tries_left` durably
+//!    via `interos_ota::policy::account_boot_failure`. When attempts reach 0,
+//!    `account_boot_failure` marks the slot `Corrupted` and rolls `active_slot`
+//!    back to the alternate valid slot in the same atomic metadata commit.
+//! 6. Exposes [`confirm_trial_boot`] to durably promote a `Testing` slot to
+//!    `Valid` only after the real success milestone (Launcher `Running`).
+
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use interos_ota::package::{
+    PackageManifest, ARCH_X86_64, BOARD_X86_QEMU_PHONE, PACKAGE_HEADER_LEN,
+};
+use interos_ota::policy::{
+    account_boot_failure, mark_corrupted, mark_unverified, promote_to_valid,
+    select_boot_slot_enforced,
+};
+use interos_ota::sha256::{constant_time_eq_32, Sha256};
+use interos_ota::state::{OtaError, OtaState, Slot, SlotStatus};
+use interos_ota::store::{
+    verify_slot_from, BlockDevice as OtaBlockDevice, BlockDeviceOtaStore, Layout, OtaStore,
+    SLOT_HEADER_MAGIC,
+};
+
+/// Outcome of the guest-owned boot selection and verification stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootStageOutcome {
+    /// No committed A/B metadata exists on the OTA device yet.
+    NoCommittedState,
+    /// Neither slot is bootable or passed verification.
+    NoBootableSlot,
+    /// A bootable, verified slot was selected.
+    Selected(SelectedBootSlot),
+}
+
+/// Reason a slot was rolled back during boot selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RollbackReason {
+    /// Trial boot attempts were exhausted (`boot_tries_left` reached 0).
+    AttemptsExhausted,
+    /// Slot payload, manifest, signature, trust, or version floor check failed.
+    VerificationFailed(SlotRefusal),
+}
+
+impl RollbackReason {
+    /// Stable greppable token for serial logs.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RollbackReason::AttemptsExhausted => "attempts_exhausted",
+            RollbackReason::VerificationFailed(_) => "verification_failed",
+        }
+    }
+}
+
+/// Why a slot failed verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotRefusal {
+    /// Slot header or payload digest did not match metadata.
+    PayloadDigestMismatch,
+    /// Slot length did not match metadata `content_len`.
+    PayloadLengthMismatch,
+    /// Slot payload does not start with a valid `PackageManifest`.
+    NotAPackage,
+    /// Package board ID does not match `BOARD_X86_QEMU_PHONE`.
+    WrongBoard,
+    /// Package architecture ID does not match `ARCH_X86_64`.
+    WrongArchitecture,
+    /// Package version violates the anti-rollback version floor.
+    AntiRollbackFloor,
+    /// Package version disagrees with the slot metadata version.
+    VersionMismatch,
+    /// Ed25519 signature over the package manifest failed.
+    SignatureInvalid,
+    /// Package publisher key is not in the device's trusted update key store.
+    PublisherNotTrusted,
+    /// Image bytes inside the package do not match `manifest.image_digest`.
+    ImageDigestMismatch,
+}
+
+impl SlotRefusal {
+    /// Human-readable reason for serial diagnostics.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            SlotRefusal::PayloadDigestMismatch => "slot payload digest mismatch",
+            SlotRefusal::PayloadLengthMismatch => "slot payload length mismatch",
+            SlotRefusal::NotAPackage => "slot does not hold a valid signed package",
+            SlotRefusal::WrongBoard => "package is for another board",
+            SlotRefusal::WrongArchitecture => "package is for another architecture",
+            SlotRefusal::AntiRollbackFloor => "package version is below the anti-rollback floor",
+            SlotRefusal::VersionMismatch => "package version disagrees with slot metadata",
+            SlotRefusal::SignatureInvalid => "package Ed25519 signature is invalid",
+            SlotRefusal::PublisherNotTrusted => "package publisher key is not trusted",
+            SlotRefusal::ImageDigestMismatch => "package image bytes do not match signed digest",
+        }
+    }
+}
+
+/// Verified slot selected by the guest boot stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectedBootSlot {
+    /// Selected slot (`SlotA` or `SlotB`).
+    pub slot: Slot,
+    /// Version recorded in the slot metadata and verified package.
+    pub version: u32,
+    /// Status of the slot after boot-time attempt accounting (`Valid` or `Testing`).
+    pub status: SlotStatus,
+    /// Remaining trial boot attempts (`boot_tries_left`).
+    pub tries_left: u8,
+    /// Slot content digest (all zeroes if factory baseline with `content_len == 0`).
+    pub content_digest: [u8; 32],
+    /// Signed inner image length in bytes, when the slot holds a package.
+    pub image_len: Option<u32>,
+    /// Signed inner image digest, when the slot holds a package (`content_len > 0`).
+    pub image_digest: Option<[u8; 32]>,
+    /// Publisher Ed25519 public key, when the slot holds a package.
+    pub publisher_key: Option<[u8; 32]>,
+    /// Whether this boot rolled back from the other slot.
+    pub rolled_back_from: Option<(Slot, RollbackReason)>,
+}
+
+/// Whether the launcher milestone has already been processed on this boot.
+static LAUNCHER_MILESTONE_PROCESSED: AtomicBool = AtomicBool::new(false);
+
+/// Checks if `LAUNCHER_MILESTONE_PROCESSED` is already set.
+pub fn is_milestone_processed() -> bool {
+    LAUNCHER_MILESTONE_PROCESSED.load(Ordering::Acquire)
+}
+
+/// Marks the launcher milestone as processed.
+pub fn mark_milestone_processed() {
+    LAUNCHER_MILESTONE_PROCESSED.store(true, Ordering::Release);
+}
+
+/// Resets the milestone flag (for unit tests only).
+#[cfg(test)]
+pub fn reset_milestone_for_test() {
+    LAUNCHER_MILESTONE_PROCESSED.store(false, Ordering::Release);
+}
+
+/// Enforces the anti-rollback version floor for booting `slot`.
+///
+/// Rules:
+/// - Version 0 is never bootable.
+/// - `package_version` must equal `state.slot(slot).version`.
+/// - `package_version` must be `>= min_floor`.
+/// - If `slot` is `Testing` and the alternate slot is `Valid`, `package_version`
+///   must be strictly greater than the alternate valid slot's version (a trial
+///   update may never downgrade or replay an older/equal version).
+/// - A `Valid` rollback target remains bootable as long as `package_version >= min_floor`.
+pub fn check_boot_version_floor(
+    state: &OtaState,
+    slot: Slot,
+    package_version: u32,
+    min_floor: u32,
+) -> Result<(), SlotRefusal> {
+    let meta = state.slot(slot);
+    if package_version == 0 || meta.version == 0 {
+        return Err(SlotRefusal::AntiRollbackFloor);
+    }
+    if package_version != meta.version {
+        return Err(SlotRefusal::VersionMismatch);
+    }
+    let effective_floor = min_floor.max(state.version_floor).max(1);
+    if package_version < effective_floor {
+        return Err(SlotRefusal::AntiRollbackFloor);
+    }
+    if meta.status == SlotStatus::Testing {
+        let alt = state.slot(slot.alternate());
+        if alt.status == SlotStatus::Valid && package_version <= alt.version {
+            return Err(SlotRefusal::AntiRollbackFloor);
+        }
+    }
+    Ok(())
+}
+
+/// Executes the guest-owned boot selection, verification, and attempt accounting
+/// over `device` and `layout`.
+///
+/// `verify_sig` checks an Ed25519 signature `(pubkey, signed_bytes, signature)`.
+/// `is_trusted` checks whether `pubkey` is in the device's trusted update keys.
+pub fn select_and_account_boot<D, S, T>(
+    device: D,
+    layout: Layout,
+    min_floor: u32,
+    verify_sig: S,
+    is_trusted: T,
+) -> Result<BootStageOutcome, OtaError>
+where
+    D: OtaBlockDevice,
+    S: Fn(&[u8; 32], &[u8], &[u8; 64]) -> bool,
+    T: Fn(&[u8; 32]) -> bool,
+{
+    let mut store = BlockDeviceOtaStore::new(device, layout);
+    let Some(mut state) = store.load()? else {
+        return Ok(BootStageOutcome::NoCommittedState);
+    };
+
+    let mut rolled_back_from: Option<(Slot, RollbackReason)> = None;
+
+    // At most two slots can be evaluated (active, then alternate on rollback).
+    for _ in 0..2 {
+        let Some(slot) = select_boot_slot_enforced(&state) else {
+            return Ok(BootStageOutcome::NoBootableSlot);
+        };
+
+        // Persist active_slot if select_boot_slot_enforced fell back to the alternate slot.
+        if slot != state.active_slot {
+            let skipped = state.active_slot;
+            if rolled_back_from.is_none() && state.slot(skipped).status.is_bootable() {
+                rolled_back_from = Some((
+                    skipped,
+                    RollbackReason::VerificationFailed(SlotRefusal::AntiRollbackFloor),
+                ));
+            }
+            state.active_slot = slot;
+            store.save(&state)?;
+        }
+
+        let meta = *state.slot(slot);
+        let verification = if meta.content_len == 0 {
+            // Factory baseline slot (image lives on boot disk, not in OTA staging).
+            if meta.version == 0 || meta.version < min_floor.max(1) {
+                Err(SlotRefusal::AntiRollbackFloor)
+            } else {
+                Ok(None)
+            }
+        } else {
+            verify_slot_full(
+                store.device_mut(),
+                &layout,
+                &state,
+                slot,
+                min_floor,
+                &verify_sig,
+                &is_trusted,
+            )
+            .map(Some)
+        };
+
+        let verified_pkg = match verification {
+            Ok(pkg) => pkg,
+            Err(refusal) => {
+                // Corrupt/untrusted/downgraded slot: mark Corrupted durably and
+                // fall back to the alternate slot if available.
+                let mut next = mark_corrupted(&state, slot);
+                next.active_slot = slot.alternate();
+                store.save(&next)?;
+                state = next;
+                if rolled_back_from.is_none() {
+                    rolled_back_from = Some((slot, RollbackReason::VerificationFailed(refusal)));
+                }
+                continue;
+            }
+        };
+
+        // Slot is verified. If it is on a trial boot (`Testing`), decrement
+        // attempts durably before proceeding. When attempts reach 0,
+        // `account_boot_failure` marks it `Corrupted` and switches `active_slot`
+        // to the alternate slot in the same commit.
+        if meta.status == SlotStatus::Testing {
+            let next = account_boot_failure(&state);
+            store.save(&next)?;
+            state = next;
+            if state.slot(slot).status == SlotStatus::Corrupted {
+                if rolled_back_from.is_none() {
+                    rolled_back_from = Some((slot, RollbackReason::AttemptsExhausted));
+                }
+                continue;
+            }
+        }
+
+        let final_meta = *state.slot(slot);
+        let (image_len, image_digest, publisher_key) = match verified_pkg {
+            Some(pkg) => (Some(pkg.image_len), Some(pkg.image_digest), Some(pkg.publisher_key)),
+            None => (None, None, None),
+        };
+
+        return Ok(BootStageOutcome::Selected(SelectedBootSlot {
+            slot,
+            version: final_meta.version,
+            status: final_meta.status,
+            tries_left: final_meta.boot_tries_left,
+            content_digest: final_meta.content_digest,
+            image_len,
+            image_digest,
+            publisher_key,
+            rolled_back_from,
+        }));
+    }
+
+    Ok(BootStageOutcome::NoBootableSlot)
+}
+
+/// Confirms a trial (`Testing`) boot slot durably after the launcher milestone
+/// is reached.
+///
+/// Re-verifies the active slot's payload digest against `metadata.content_digest`
+/// before promoting to `Valid`. If the durable save fails, attempts to mark
+/// the slot `Unverified` (fail-safe) and returns `Err(OtaError::PersistenceFailed)`.
+pub fn confirm_trial_boot<D: OtaBlockDevice>(
+    device: D,
+    layout: Layout,
+) -> Result<Option<SelectedBootSlot>, OtaError> {
+    let mut store = BlockDeviceOtaStore::new(device, layout);
+    let Some(state) = store.load()? else {
+        return Ok(None);
+    };
+    let active = state.active_slot;
+    let meta = *state.slot(active);
+    match meta.status {
+        SlotStatus::Valid => return Ok(None),
+        SlotStatus::Testing => {}
+        _ => return Err(OtaError::SlotNotBootable),
+    }
+
+    if meta.content_len > 0 {
+        if verify_slot_payload_against_metadata(store.device_mut(), &layout, active, &meta).is_err()
+        {
+            let corrupted = mark_corrupted(&state, active);
+            let _ = store.save(&corrupted);
+            return Err(OtaError::SlotDigestMismatch);
+        }
+    }
+
+    let valid_state = promote_to_valid(&state, active);
+    match store.save(&valid_state) {
+        Ok(()) => {
+            let final_meta = *valid_state.slot(active);
+            Ok(Some(SelectedBootSlot {
+                slot: active,
+                version: final_meta.version,
+                status: final_meta.status,
+                tries_left: final_meta.boot_tries_left,
+                content_digest: final_meta.content_digest,
+                image_len: None,
+                image_digest: None,
+                publisher_key: None,
+                rolled_back_from: None,
+            }))
+        }
+        Err(_) => {
+            let poison = mark_unverified(&state, active);
+            let _ = store.save(&poison);
+            Err(OtaError::PersistenceFailed)
+        }
+    }
+}
+
+struct VerifiedPackageInfo {
+    image_len: u32,
+    image_digest: [u8; 32],
+    publisher_key: [u8; 32],
+}
+
+fn verify_slot_payload_against_metadata<D: OtaBlockDevice>(
+    device: &mut D,
+    layout: &Layout,
+    slot: Slot,
+    meta: &interos_ota::state::SlotMetadata,
+) -> Result<(), SlotRefusal> {
+    let mut slot_header = [0u8; 512];
+    if device
+        .read_sector(layout.slot_base(slot), &mut slot_header)
+        .is_err()
+    {
+        return Err(SlotRefusal::PayloadDigestMismatch);
+    }
+    if slot_header[0..8] != SLOT_HEADER_MAGIC {
+        return Err(SlotRefusal::PayloadDigestMismatch);
+    }
+    let header_len = u32::from_le_bytes([
+        slot_header[20],
+        slot_header[21],
+        slot_header[22],
+        slot_header[23],
+    ]);
+    if header_len != meta.content_len {
+        return Err(SlotRefusal::PayloadLengthMismatch);
+    }
+    let mut header_digest = [0u8; 32];
+    header_digest.copy_from_slice(&slot_header[24..56]);
+    if !constant_time_eq_32(&header_digest, &meta.content_digest) {
+        return Err(SlotRefusal::PayloadDigestMismatch);
+    }
+
+    match verify_slot_from(device, layout, slot) {
+        Ok(Some(len)) if len == meta.content_len => Ok(()),
+        Ok(Some(_)) => Err(SlotRefusal::PayloadLengthMismatch),
+        Ok(None) | Err(_) => Err(SlotRefusal::PayloadDigestMismatch),
+    }
+}
+
+fn verify_slot_full<D, S, T>(
+    device: &mut D,
+    layout: &Layout,
+    state: &OtaState,
+    slot: Slot,
+    min_floor: u32,
+    verify_sig: &S,
+    is_trusted: &T,
+) -> Result<VerifiedPackageInfo, SlotRefusal>
+where
+    D: OtaBlockDevice,
+    S: Fn(&[u8; 32], &[u8], &[u8; 64]) -> bool,
+    T: Fn(&[u8; 32]) -> bool,
+{
+    let meta = state.slot(slot);
+
+    // 1. Verify slot header matches metadata length and digest.
+    let mut slot_header = [0u8; 512];
+    if device
+        .read_sector(layout.slot_base(slot), &mut slot_header)
+        .is_err()
+    {
+        return Err(SlotRefusal::PayloadDigestMismatch);
+    }
+    if slot_header[0..8] != SLOT_HEADER_MAGIC {
+        return Err(SlotRefusal::PayloadDigestMismatch);
+    }
+    let header_len = u32::from_le_bytes([
+        slot_header[20],
+        slot_header[21],
+        slot_header[22],
+        slot_header[23],
+    ]);
+    if header_len != meta.content_len {
+        return Err(SlotRefusal::PayloadLengthMismatch);
+    }
+    let mut header_digest = [0u8; 32];
+    header_digest.copy_from_slice(&slot_header[24..56]);
+    if !constant_time_eq_32(&header_digest, &meta.content_digest) {
+        return Err(SlotRefusal::PayloadDigestMismatch);
+    }
+
+    // 2. Decode package manifest and fail fast on board/arch/floor/signature/trust
+    //    before streaming the full ~15 MiB payload.
+    let mut first_sector = [0u8; 512];
+    if device
+        .read_sector(layout.slot_payload_base(slot), &mut first_sector)
+        .is_err()
+    {
+        return Err(SlotRefusal::NotAPackage);
+    }
+    let manifest =
+        PackageManifest::decode(&first_sector).map_err(|_| SlotRefusal::NotAPackage)?;
+
+    if manifest.board != BOARD_X86_QEMU_PHONE {
+        return Err(SlotRefusal::WrongBoard);
+    }
+    if manifest.architecture != ARCH_X86_64 {
+        return Err(SlotRefusal::WrongArchitecture);
+    }
+    check_boot_version_floor(state, slot, manifest.version, min_floor)?;
+
+    if !verify_sig(
+        &manifest.publisher_key,
+        &manifest.signed_bytes(),
+        &manifest.signature,
+    ) {
+        return Err(SlotRefusal::SignatureInvalid);
+    }
+    if !is_trusted(&manifest.publisher_key) {
+        return Err(SlotRefusal::PublisherNotTrusted);
+    }
+
+    let img_end = PACKAGE_HEADER_LEN
+        .checked_add(manifest.image_len as usize)
+        .ok_or(SlotRefusal::PayloadLengthMismatch)?;
+    if img_end > meta.content_len as usize || meta.content_len as usize > layout.slot_capacity_bytes() {
+        return Err(SlotRefusal::PayloadLengthMismatch);
+    }
+
+    // 3. Single-pass streaming SHA-256 over both the full slot package
+    //    (against `meta.content_digest`) and the inner image bytes (against
+    //    `manifest.image_digest`).
+    let mut pkg_hasher = Sha256::new();
+    let mut img_hasher = Sha256::new();
+    let payload_base = layout.slot_payload_base(slot);
+    let total_pkg = meta.content_len as usize;
+    let mut offset = 0usize;
+    let mut sector_idx = 0u32;
+    let mut sector = [0u8; 512];
+
+    while offset < total_pkg {
+        let buf = if sector_idx == 0 {
+            &first_sector
+        } else {
+            if device.read_sector(payload_base + sector_idx, &mut sector).is_err() {
+                return Err(SlotRefusal::PayloadDigestMismatch);
+            }
+            &sector
+        };
+        let take = (total_pkg - offset).min(512);
+        pkg_hasher.update(&buf[..take]);
+
+        let sec_start = offset;
+        let sec_end = offset + take;
+        if sec_end > PACKAGE_HEADER_LEN && sec_start < img_end {
+            let img_s = PACKAGE_HEADER_LEN.saturating_sub(sec_start);
+            let img_e = img_end.min(sec_end) - sec_start;
+            if img_e > img_s {
+                img_hasher.update(&buf[img_s..img_e]);
+            }
+        }
+
+        offset += take;
+        sector_idx += 1;
+    }
+
+    if !constant_time_eq_32(&pkg_hasher.finalize(), &meta.content_digest) {
+        return Err(SlotRefusal::PayloadDigestMismatch);
+    }
+    if !constant_time_eq_32(&img_hasher.finalize(), &manifest.image_digest) {
+        return Err(SlotRefusal::ImageDigestMismatch);
+    }
+
+    Ok(VerifiedPackageInfo {
+        image_len: manifest.image_len,
+        image_digest: manifest.image_digest,
+        publisher_key: manifest.publisher_key,
+    })
+}
+
+/// Streams and hashes the inner image bytes from a slot's package payload.
+pub fn hash_slot_image_streaming<D: OtaBlockDevice>(
+    device: &mut D,
+    layout: &Layout,
+    slot: Slot,
+    image_len: u32,
+) -> Option<[u8; 32]> {
+    let mut hasher = Sha256::new();
+    let mut sector = [0u8; 512];
+    let mut lba = layout.slot_payload_base(slot);
+    let mut remaining = image_len as usize;
+    let mut skip = PACKAGE_HEADER_LEN;
+    while remaining > 0 {
+        if device.read_sector(lba, &mut sector).is_err() {
+            return None;
+        }
+        if skip >= 512 {
+            skip -= 512;
+            lba += 1;
+            continue;
+        }
+        let start = skip;
+        skip = 0;
+        let take = remaining.min(512 - start);
+        hasher.update(&sector[start..start + take]);
+        remaining -= take;
+        lba += 1;
+    }
+    Some(hasher.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+    use alloc::vec::Vec;
+    use ed25519_dalek::{Signer, SigningKey};
+    use interos_ota::package::build_package;
+    use interos_ota::policy::{promote_to_testing, stage_candidate};
+    use interos_ota::sha256::sha256;
+    use interos_ota::store::BlockError;
+
+    struct MemBlockDevice {
+        sectors: Vec<[u8; 512]>,
+    }
+
+    impl MemBlockDevice {
+        fn new(count: usize) -> Self {
+            Self {
+                sectors: vec![[0u8; 512]; count],
+            }
+        }
+    }
+
+    impl OtaBlockDevice for MemBlockDevice {
+        fn read_sector(&mut self, lba: u32, buf: &mut [u8; 512]) -> Result<(), BlockError> {
+            let idx = lba as usize;
+            if idx >= self.sectors.len() {
+                return Err(BlockError::LbaOutOfRange);
+            }
+            buf.copy_from_slice(&self.sectors[idx]);
+            Ok(())
+        }
+
+        fn write_sector(&mut self, lba: u32, buf: &[u8; 512]) -> Result<(), BlockError> {
+            let idx = lba as usize;
+            if idx >= self.sectors.len() {
+                return Err(BlockError::LbaOutOfRange);
+            }
+            self.sectors[idx].copy_from_slice(buf);
+            Ok(())
+        }
+
+        fn sector_count(&self) -> u32 {
+            self.sectors.len() as u32
+        }
+    }
+
+    fn test_layout() -> Layout {
+        Layout::at(16, 16)
+    }
+
+    fn signing_key(seed: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed; 32])
+    }
+
+    fn sign_package(key: &SigningKey, image: &[u8], version: u32) -> Vec<u8> {
+        let pubkey = key.verifying_key().to_bytes();
+        let unsigned =
+            PackageManifest::for_image(image, BOARD_X86_QEMU_PHONE, ARCH_X86_64, version, pubkey);
+        let sig = key.sign(&unsigned.signed_bytes()).to_bytes();
+        build_package(&unsigned.with_signature(sig), image)
+    }
+
+    fn verify_ed25519(pubkey: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
+        crate::crypto::ed25519::verify_signature_with_key(pubkey, msg, sig)
+    }
+
+    fn setup_initial_v1(key: &SigningKey) -> MemBlockDevice {
+        let layout = test_layout();
+        let dev = MemBlockDevice::new(layout.total_sectors() as usize + 8);
+        let mut store = BlockDeviceOtaStore::new(dev, layout);
+        let pkg_v1 = sign_package(key, b"interos-image-v1", 1);
+        store.write_slot(Slot::SlotA, &pkg_v1).unwrap();
+        let mut state = OtaState::initial(1);
+        state.slot_a.content_len = pkg_v1.len() as u32;
+        state.slot_a.content_digest = sha256(&pkg_v1);
+        store.save(&state).unwrap();
+        MemBlockDevice {
+            sectors: store.device().sectors.clone(),
+        }
+    }
+
+    #[test]
+    fn trial_boot_decrements_attempts_and_confirms_on_milestone() {
+        let key = signing_key(7);
+        let pubkey = key.verifying_key().to_bytes();
+        let layout = test_layout();
+        let dev = setup_initial_v1(&key);
+
+        let mut store = BlockDeviceOtaStore::new(dev, layout);
+        let mut state = store.load().unwrap().unwrap();
+        let pkg_v2 = sign_package(&key, b"interos-image-v2", 2);
+        store.write_slot(Slot::SlotB, &pkg_v2).unwrap();
+        state = stage_candidate(&state, Slot::SlotB, 2, pkg_v2.len() as u32, sha256(&pkg_v2));
+        state = promote_to_testing(&state, Slot::SlotB);
+        store.save(&state).unwrap();
+
+        let dev = MemBlockDevice {
+            sectors: store.device().sectors.clone(),
+        };
+        let outcome = select_and_account_boot(dev, layout, 1, verify_ed25519, |k| *k == pubkey)
+            .expect("boot selection");
+        match outcome {
+            BootStageOutcome::Selected(sel) => {
+                assert_eq!(sel.slot, Slot::SlotB);
+                assert_eq!(sel.version, 2);
+                assert_eq!(sel.status, SlotStatus::Testing);
+                assert_eq!(sel.tries_left, 2);
+                assert!(sel.rolled_back_from.is_none());
+            }
+            other => panic!("unexpected outcome: {:?}", other),
+        }
+
+        // Confirm on launcher milestone.
+        let dev_after_boot = MemBlockDevice {
+            sectors: store.device().sectors.clone(),
+        };
+        // Re-run select_and_account_boot on a fresh clone to get mutated device,
+        // then confirm on that mutated device.
+        let mut store2 = BlockDeviceOtaStore::new(dev_after_boot, layout);
+        let mut s2 = store2.load().unwrap().unwrap();
+        s2 = account_boot_failure(&s2);
+        store2.save(&s2).unwrap();
+        let dev_for_confirm = MemBlockDevice {
+            sectors: store2.device().sectors.clone(),
+        };
+        let confirmed = confirm_trial_boot(dev_for_confirm, layout)
+            .expect("confirm")
+            .expect("promoted");
+        assert_eq!(confirmed.slot, Slot::SlotB);
+        assert_eq!(confirmed.status, SlotStatus::Valid);
+        assert_eq!(confirmed.version, 2);
+    }
+
+    #[test]
+    fn unconfirmed_trial_exhausts_attempts_and_rolls_back_to_valid_slot() {
+        let key = signing_key(9);
+        let pubkey = key.verifying_key().to_bytes();
+        let layout = test_layout();
+        let dev = setup_initial_v1(&key);
+
+        let mut store = BlockDeviceOtaStore::new(dev, layout);
+        let mut state = store.load().unwrap().unwrap();
+        let pkg_v2 = sign_package(&key, b"interos-image-v2-bad", 2);
+        store.write_slot(Slot::SlotB, &pkg_v2).unwrap();
+        state = stage_candidate(&state, Slot::SlotB, 2, pkg_v2.len() as u32, sha256(&pkg_v2));
+        state = promote_to_testing(&state, Slot::SlotB);
+        // Set boot_tries_left = 1 so the next unconfirmed reboot exhausts it.
+        state.slot_b.boot_tries_left = 1;
+        store.save(&state).unwrap();
+
+        let dev = MemBlockDevice {
+            sectors: store.device().sectors.clone(),
+        };
+        let outcome = select_and_account_boot(dev, layout, 1, verify_ed25519, |k| *k == pubkey)
+            .expect("boot selection");
+        match outcome {
+            BootStageOutcome::Selected(sel) => {
+                assert_eq!(sel.slot, Slot::SlotA);
+                assert_eq!(sel.version, 1);
+                assert_eq!(sel.status, SlotStatus::Valid);
+                assert_eq!(
+                    sel.rolled_back_from,
+                    Some((Slot::SlotB, RollbackReason::AttemptsExhausted))
+                );
+            }
+            other => panic!("unexpected outcome: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn untrusted_publisher_or_anti_rollback_refuses_trial_and_rolls_back() {
+        let key = signing_key(11);
+        let untrusted_key = signing_key(99);
+        let pubkey = key.verifying_key().to_bytes();
+        let layout = test_layout();
+        let dev = setup_initial_v1(&key);
+
+        let mut store = BlockDeviceOtaStore::new(dev, layout);
+        let mut state = store.load().unwrap().unwrap();
+        let pkg_v2 = sign_package(&untrusted_key, b"interos-image-v2-untrusted", 2);
+        store.write_slot(Slot::SlotB, &pkg_v2).unwrap();
+        state = stage_candidate(&state, Slot::SlotB, 2, pkg_v2.len() as u32, sha256(&pkg_v2));
+        state = promote_to_testing(&state, Slot::SlotB);
+        store.save(&state).unwrap();
+
+        let dev = MemBlockDevice {
+            sectors: store.device().sectors.clone(),
+        };
+        let outcome = select_and_account_boot(dev, layout, 1, verify_ed25519, |k| *k == pubkey)
+            .expect("boot selection");
+        match outcome {
+            BootStageOutcome::Selected(sel) => {
+                assert_eq!(sel.slot, Slot::SlotA);
+                assert_eq!(sel.version, 1);
+                assert_eq!(
+                    sel.rolled_back_from,
+                    Some((
+                        Slot::SlotB,
+                        RollbackReason::VerificationFailed(SlotRefusal::PublisherNotTrusted)
+                    ))
+                );
+            }
+            other => panic!("unexpected outcome: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn anti_rollback_floor_rejects_downgrade_trial_slot() {
+        let key = signing_key(15);
+        let pubkey = key.verifying_key().to_bytes();
+        let layout = test_layout();
+
+        // Slot A is Valid at version 3.
+        let mut store = BlockDeviceOtaStore::new(
+            MemBlockDevice::new(layout.total_sectors() as usize + 8),
+            layout,
+        );
+        let pkg_v3 = sign_package(&key, b"interos-image-v3", 3);
+        store.write_slot(Slot::SlotA, &pkg_v3).unwrap();
+        let mut state = OtaState::initial(3);
+        state.slot_a.content_len = pkg_v3.len() as u32;
+        state.slot_a.content_digest = sha256(&pkg_v3);
+
+        // Attacker stages version 2 (downgrade) into Slot B as Testing.
+        let pkg_v2 = sign_package(&key, b"interos-image-v2-downgrade", 2);
+        store.write_slot(Slot::SlotB, &pkg_v2).unwrap();
+        state = stage_candidate(&state, Slot::SlotB, 2, pkg_v2.len() as u32, sha256(&pkg_v2));
+        state = promote_to_testing(&state, Slot::SlotB);
+        store.save(&state).unwrap();
+
+        let dev = MemBlockDevice {
+            sectors: store.device().sectors.clone(),
+        };
+        let outcome = select_and_account_boot(dev, layout, 1, verify_ed25519, |k| *k == pubkey)
+            .expect("boot selection");
+        match outcome {
+            BootStageOutcome::Selected(sel) => {
+                assert_eq!(sel.slot, Slot::SlotA);
+                assert_eq!(sel.version, 3);
+                assert_eq!(
+                    sel.rolled_back_from,
+                    Some((
+                        Slot::SlotB,
+                        RollbackReason::VerificationFailed(SlotRefusal::AntiRollbackFloor)
+                    ))
+                );
+            }
+            other => panic!("unexpected outcome: {:?}", other),
+        }
+    }
+}
