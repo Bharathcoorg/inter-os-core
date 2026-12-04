@@ -338,9 +338,20 @@ def run_embedding_acceptance_test():
     #
     # WHY WHPX is opt-in (INTEROS_ACCEPTANCE_ACCEL=whpx): the guest's storage
     # path is the emulated ATA, and under WHPX that path is slower than under
-    # TCG on this host -- a run under WHPX read the model's weights far more
-    # slowly than the TCG run, so making it the default would trade the
-    # journey's reliability for a number that is not the platform's either.
+    # TCG on this host. Measured on the same 333,590,944-byte model, with the
+    # same 113,152,608 bytes read: the weights phase took 699,158 ms under
+    # WHPX against 26,476 ms under TCG, while the compute phase took 10,223 ms
+    # under WHPX against 119,161 ms under TCG. The arithmetic under WHPX is
+    # the platform's own and the transport is still the emulator's, so the
+    # accelerator makes the number more honest about the engine and less
+    # honest about the storage path. Making it the default would trade the
+    # journey's reliability for a mixed number.
+    #
+    # WHY the vector still has to match: the accelerator changes how the guest
+    # computes, not what it computes, so the device's four components are
+    # compared against the host's own run over the same token ids. A WHPX run
+    # that agreed with the host to 0.000e+00 is the check that the transport
+    # speed did not change the arithmetic.
     accel = os.environ.get("INTEROS_ACCEPTANCE_ACCEL", "none")
     accelerator = "tcg"
     if accel != "none":
