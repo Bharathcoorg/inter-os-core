@@ -81,6 +81,27 @@ impl DrawList {
         &self.ops
     }
 
+    pub fn op_area(op: &DrawOp) -> u64 {
+        match op {
+            DrawOp::Clear { .. } | DrawOp::PushClip { .. } | DrawOp::PopClip => 0,
+            DrawOp::FillRect { width, height, .. }
+            | DrawOp::DrawBitmap { width, height, .. }
+            | DrawOp::StrokeRect { width, height, .. } => {
+                (*width as u64).saturating_mul(*height as u64)
+            }
+            DrawOp::DrawHLine { width, .. } => *width as u64,
+            DrawOp::DrawVLine { height, .. } => *height as u64,
+            DrawOp::DrawGlyph { .. } => 8 * 16,
+            DrawOp::DrawText { text, .. } => (text.len() as u64).saturating_mul(8 * 16),
+        }
+    }
+
+    pub fn total_area(&self) -> u64 {
+        self.ops
+            .iter()
+            .fold(0u64, |acc, op| acc.saturating_add(Self::op_area(op)))
+    }
+
     pub fn push(&mut self, op: DrawOp) -> Result<(), DrawError> {
         if self.ops.len() >= MAX_DRAW_OPS_PER_LIST {
             return Err(DrawError::CommandCountExceeded);
@@ -118,7 +139,10 @@ impl DrawList {
                 if *width == 0 || *height == 0 || *width > MAX_PRIMITIVE_DIMENSION || *height > MAX_PRIMITIVE_DIMENSION {
                     return Err(DrawError::InvalidDimensions);
                 }
-                if pixels.len() != (*width as usize) * (*height as usize) {
+                let expected_len = (*width as usize)
+                    .checked_mul(*height as usize)
+                    .ok_or(DrawError::IntegerOverflow)?;
+                if pixels.len() != expected_len {
                     return Err(DrawError::MalformedCommand);
                 }
             }
@@ -128,6 +152,10 @@ impl DrawList {
                 }
             }
             DrawOp::PopClip => {}
+        }
+
+        if self.total_area().saturating_add(Self::op_area(&op)) > MAX_FRAME_AREA_PIXELS {
+            return Err(DrawError::AreaBudgetExceeded);
         }
 
         self.ops.push(op);
@@ -238,19 +266,65 @@ pub fn blend_argb(src: u32, dst: u32) -> u32 {
     (out_a.min(255) << 24) | (out_r.min(255) << 16) | (out_g.min(255) << 8) | out_b.min(255)
 }
 
+fn fill_rect_clipped(
+    buffer: &mut [u32],
+    buf_w: usize,
+    bw: i64,
+    bh: i64,
+    clip: (i64, i64, i64, i64),
+    x: i64,
+    y: i64,
+    width: u32,
+    height: u32,
+    color: u32,
+) {
+    let x0 = x.max(clip.0).max(0);
+    let y0 = y.max(clip.1).max(0);
+    let x1 = x.saturating_add(width as i64).min(clip.2).min(bw);
+    let y1 = y.saturating_add(height as i64).min(clip.3).min(bh);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    for py in y0..y1 {
+        let row_start = (py as usize) * buf_w;
+        for px in x0..x1 {
+            let idx = row_start + (px as usize);
+            buffer[idx] = blend_argb(color, buffer[idx]);
+        }
+    }
+}
+
 /// Software rasterizer that executes a DrawList onto a raw RGBA32/ARGB32 frame buffer with clipping and alpha blending.
 pub fn render_draw_list_to_buffer(draw_list: &DrawList, buffer: &mut [u32], buf_w: u32, buf_h: u32) {
-    let mut clip_stack = alloc::vec![(0i32, 0i32, buf_w as i32, buf_h as i32)];
+    if buf_w == 0 || buf_h == 0 {
+        return;
+    }
+    let Some(needed) = (buf_w as usize).checked_mul(buf_h as usize) else {
+        return;
+    };
+    if buffer.len() < needed {
+        return;
+    }
+    if draw_list.total_area() > MAX_FRAME_AREA_PIXELS {
+        return;
+    }
+
+    let bw_usize = buf_w as usize;
+    let bw = buf_w as i64;
+    let bh = buf_h as i64;
+    let mut clip_stack = alloc::vec![(0i64, 0i64, bw, bh)];
 
     for op in &draw_list.ops {
         match op {
             DrawOp::PushClip { x, y, width, height } => {
-                let cur = clip_stack.last().copied().unwrap_or((0, 0, buf_w as i32, buf_h as i32));
+                let cur = clip_stack.last().copied().unwrap_or((0, 0, bw, bh));
+                let rx = *x as i64;
+                let ry = *y as i64;
                 let new_clip = (
-                    cur.0.max(*x),
-                    cur.1.max(*y),
-                    cur.2.min(*x + *width as i32),
-                    cur.3.min(*y + *height as i32),
+                    cur.0.max(rx),
+                    cur.1.max(ry),
+                    cur.2.min(rx.saturating_add(*width as i64)),
+                    cur.3.min(ry.saturating_add(*height as i64)),
                 );
                 clip_stack.push(new_clip);
             }
@@ -260,72 +334,70 @@ pub fn render_draw_list_to_buffer(draw_list: &DrawList, buffer: &mut [u32], buf_
                 }
             }
             DrawOp::Clear { color } => {
-                buffer.fill(*color);
+                buffer[..needed].fill(*color);
             }
             DrawOp::FillRect { x, y, width, height, color } => {
-                let clip = clip_stack.last().copied().unwrap_or((0, 0, buf_w as i32, buf_h as i32));
-                let x0 = (*x).max(clip.0).max(0) as u32;
-                let y0 = (*y).max(clip.1).max(0) as u32;
-                let x1 = ((*x + *width as i32).min(clip.2).max(0) as u32).min(buf_w);
-                let y1 = ((*y + *height as i32).min(clip.3).max(0) as u32).min(buf_h);
-
-                for py in y0..y1 {
-                    let row_start = (py * buf_w) as usize;
-                    for px in x0..x1 {
-                        let idx = row_start + px as usize;
-                        buffer[idx] = blend_argb(*color, buffer[idx]);
-                    }
-                }
+                let clip = clip_stack.last().copied().unwrap_or((0, 0, bw, bh));
+                fill_rect_clipped(buffer, bw_usize, bw, bh, clip, *x as i64, *y as i64, *width, *height, *color);
             }
             DrawOp::DrawHLine { x, y, width, color } => {
-                let clip = clip_stack.last().copied().unwrap_or((0, 0, buf_w as i32, buf_h as i32));
-                if *y >= clip.1 && *y < clip.3 && *y >= 0 && (*y as u32) < buf_h {
-                    let x0 = (*x).max(clip.0).max(0) as u32;
-                    let x1 = ((*x + *width as i32).min(clip.2).max(0) as u32).min(buf_w);
-                    let row = (*y as u32 * buf_w) as usize;
-                    for px in x0..x1 {
-                        let idx = row + px as usize;
-                        buffer[idx] = blend_argb(*color, buffer[idx]);
+                let clip = clip_stack.last().copied().unwrap_or((0, 0, bw, bh));
+                let py = *y as i64;
+                if py >= clip.1 && py < clip.3 && py >= 0 && py < bh {
+                    let x0 = (*x as i64).max(clip.0).max(0);
+                    let x1 = (*x as i64).saturating_add(*width as i64).min(clip.2).min(bw);
+                    if x0 < x1 {
+                        let row = (py as usize) * bw_usize;
+                        for px in x0..x1 {
+                            let idx = row + (px as usize);
+                            buffer[idx] = blend_argb(*color, buffer[idx]);
+                        }
                     }
                 }
             }
             DrawOp::DrawVLine { x, y, height, color } => {
-                let clip = clip_stack.last().copied().unwrap_or((0, 0, buf_w as i32, buf_h as i32));
-                if *x >= clip.0 && *x < clip.2 && *x >= 0 && (*x as u32) < buf_w {
-                    let y0 = (*y).max(clip.1).max(0) as u32;
-                    let y1 = ((*y + *height as i32).min(clip.3).max(0) as u32).min(buf_h);
-                    let px = *x as usize;
-                    for py in y0..y1 {
-                        let idx = (py * buf_w) as usize + px;
-                        buffer[idx] = blend_argb(*color, buffer[idx]);
+                let clip = clip_stack.last().copied().unwrap_or((0, 0, bw, bh));
+                let px = *x as i64;
+                if px >= clip.0 && px < clip.2 && px >= 0 && px < bw {
+                    let y0 = (*y as i64).max(clip.1).max(0);
+                    let y1 = (*y as i64).saturating_add(*height as i64).min(clip.3).min(bh);
+                    if y0 < y1 {
+                        let px_u = px as usize;
+                        for py in y0..y1 {
+                            let idx = (py as usize) * bw_usize + px_u;
+                            buffer[idx] = blend_argb(*color, buffer[idx]);
+                        }
                     }
                 }
             }
             DrawOp::StrokeRect { x, y, width, height, color, stroke_width } => {
-                let sw = (*stroke_width).max(1);
-                // Top, bottom, left, right borders
-                let _ = render_draw_list_to_buffer(&DrawList {
-                    ops: alloc::vec![
-                        DrawOp::FillRect { x: *x, y: *y, width: *width, height: sw, color: *color },
-                        DrawOp::FillRect { x: *x, y: *y + *height as i32 - sw as i32, width: *width, height: sw, color: *color },
-                        DrawOp::FillRect { x: *x, y: *y, width: sw, height: *height, color: *color },
-                        DrawOp::FillRect { x: *x + *width as i32 - sw as i32, y: *y, width: sw, height: *height, color: *color },
-                    ]
-                }, buffer, buf_w, buf_h);
+                if *width == 0 || *height == 0 {
+                    continue;
+                }
+                let clip = clip_stack.last().copied().unwrap_or((0, 0, bw, bh));
+                let sw = (*stroke_width).max(1).min(*width).min(*height);
+                let rx = *x as i64;
+                let ry = *y as i64;
+                let bottom_y = ry.saturating_add((*height - sw) as i64);
+                let right_x = rx.saturating_add((*width - sw) as i64);
+                fill_rect_clipped(buffer, bw_usize, bw, bh, clip, rx, ry, *width, sw, *color);
+                fill_rect_clipped(buffer, bw_usize, bw, bh, clip, rx, bottom_y, *width, sw, *color);
+                fill_rect_clipped(buffer, bw_usize, bw, bh, clip, rx, ry, sw, *height, *color);
+                fill_rect_clipped(buffer, bw_usize, bw, bh, clip, right_x, ry, sw, *height, *color);
             }
             DrawOp::DrawGlyph { x, y, ascii, color } => {
-                let clip = clip_stack.last().copied().unwrap_or((0, 0, buf_w as i32, buf_h as i32));
+                let clip = clip_stack.last().copied().unwrap_or((0, 0, bw, bh));
                 let bitmap = get_glyph_bitmap(*ascii);
                 for (row, &byte) in bitmap.iter().enumerate() {
-                    let py = *y + row as i32;
-                    if py < clip.1 || py >= clip.3 || py < 0 || py >= buf_h as i32 {
+                    let py = (*y as i64).saturating_add(row as i64);
+                    if py < clip.1 || py >= clip.3 || py < 0 || py >= bh {
                         continue;
                     }
                     for col in 0..8 {
                         if (byte & (0x80 >> col)) != 0 {
-                            let px = *x + col as i32;
-                            if px >= clip.0 && px < clip.2 && px >= 0 && px < buf_w as i32 {
-                                let idx = (py as u32 * buf_w + px as u32) as usize;
+                            let px = (*x as i64).saturating_add(col as i64);
+                            if px >= clip.0 && px < clip.2 && px >= 0 && px < bw {
+                                let idx = (py as usize) * bw_usize + (px as usize);
                                 buffer[idx] = blend_argb(*color, buffer[idx]);
                             }
                         }
@@ -333,47 +405,137 @@ pub fn render_draw_list_to_buffer(draw_list: &DrawList, buffer: &mut [u32], buf_
                 }
             }
             DrawOp::DrawText { x, y, text, color, .. } => {
-                let clip = clip_stack.last().copied().unwrap_or((0, 0, buf_w as i32, buf_h as i32));
-                let mut cur_x = *x;
+                let clip = clip_stack.last().copied().unwrap_or((0, 0, bw, bh));
+                let mut cur_x = *x as i64;
                 for b in text.bytes() {
                     let bitmap = get_glyph_bitmap(b);
                     for (row, &byte) in bitmap.iter().enumerate() {
-                        let py = *y + row as i32;
-                        if py < clip.1 || py >= clip.3 || py < 0 || py >= buf_h as i32 {
+                        let py = (*y as i64).saturating_add(row as i64);
+                        if py < clip.1 || py >= clip.3 || py < 0 || py >= bh {
                             continue;
                         }
                         for col in 0..8 {
                             if (byte & (0x80 >> col)) != 0 {
-                                let px = cur_x + col as i32;
-                                if px >= clip.0 && px < clip.2 && px >= 0 && px < buf_w as i32 {
-                                    let idx = (py as u32 * buf_w + px as u32) as usize;
+                                let px = cur_x.saturating_add(col as i64);
+                                if px >= clip.0 && px < clip.2 && px >= 0 && px < bw {
+                                    let idx = (py as usize) * bw_usize + (px as usize);
                                     buffer[idx] = blend_argb(*color, buffer[idx]);
                                 }
                             }
                         }
                     }
-                    cur_x += 9; // 8px width + 1px spacing
+                    cur_x = cur_x.saturating_add(9); // 8px width + 1px spacing
                 }
             }
             DrawOp::DrawBitmap { x, y, width, height, pixels } => {
-                let clip = clip_stack.last().copied().unwrap_or((0, 0, buf_w as i32, buf_h as i32));
-                let x0 = (*x).max(clip.0).max(0) as u32;
-                let y0 = (*y).max(clip.1).max(0) as u32;
-                let x1 = ((*x + *width as i32).min(clip.2).max(0) as u32).min(buf_w);
-                let y1 = ((*y + *height as i32).min(clip.3).max(0) as u32).min(buf_h);
+                let Some(expected_pixels) = (*width as usize).checked_mul(*height as usize) else {
+                    continue;
+                };
+                if pixels.len() < expected_pixels {
+                    continue;
+                }
+                let clip = clip_stack.last().copied().unwrap_or((0, 0, bw, bh));
+                let bx = *x as i64;
+                let by = *y as i64;
+                let x0 = bx.max(clip.0).max(0);
+                let y0 = by.max(clip.1).max(0);
+                let x1 = bx.saturating_add(*width as i64).min(clip.2).min(bw);
+                let y1 = by.saturating_add(*height as i64).min(clip.3).min(bh);
+                if x0 >= x1 || y0 >= y1 {
+                    continue;
+                }
 
+                let w_usize = *width as usize;
                 for py in y0..y1 {
-                    let src_y = (py as i32 - *y) as usize;
-                    let dst_row = (py * buf_w) as usize;
-                    let src_row = src_y * (*width as usize);
+                    let src_y = (py - by) as usize;
+                    let dst_row = (py as usize) * bw_usize;
+                    let src_row = src_y * w_usize;
                     for px in x0..x1 {
-                        let src_x = (px as i32 - *x) as usize;
-                        let src_col = pixels[src_row + src_x];
-                        let idx = dst_row + px as usize;
-                        buffer[idx] = blend_argb(src_col, buffer[idx]);
+                        let src_x = (px - bx) as usize;
+                        if let Some(&src_col) = pixels.get(src_row + src_x) {
+                            let idx = dst_row + (px as usize);
+                            buffer[idx] = blend_argb(src_col, buffer[idx]);
+                        }
                     }
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draw_list_enforces_area_budget_and_overflow_safe_rendering() {
+        let mut dl = DrawList::new();
+        // Two 1000x1000 rects = 2,000,000 > MAX_FRAME_AREA_PIXELS (1,900,800)
+        dl.push(DrawOp::FillRect {
+            x: 0,
+            y: 0,
+            width: 1000,
+            height: 1000,
+            color: 0xFFFF_0000,
+        })
+        .expect("first rect fits in frame area budget");
+        assert_eq!(
+            dl.push(DrawOp::FillRect {
+                x: 0,
+                y: 0,
+                width: 1000,
+                height: 1000,
+                color: 0xFF00_FF00,
+            }),
+            Err(DrawError::AreaBudgetExceeded)
+        );
+
+        // Overflowing buf_w * buf_h or undersized buffer must safely no-op without panicking
+        let mut small_buf = alloc::vec![0u32; 16];
+        render_draw_list_to_buffer(&dl, &mut small_buf, u32::MAX, u32::MAX);
+        render_draw_list_to_buffer(&dl, &mut small_buf, 100, 100);
+        assert_eq!(small_buf, alloc::vec![0u32; 16]);
+
+        // Extreme coordinates in FillRect, StrokeRect, DrawText, and PushClip never wrap or panic
+        let mut extreme = DrawList::new();
+        extreme
+            .push(DrawOp::PushClip {
+                x: i32::MAX - 5,
+                y: i32::MAX - 5,
+                width: 100,
+                height: 100,
+            })
+            .unwrap();
+        extreme.push(DrawOp::PopClip).unwrap();
+        extreme
+            .push(DrawOp::FillRect {
+                x: i32::MIN,
+                y: i32::MAX,
+                width: 500,
+                height: 500,
+                color: 0xFFFF_FFFF,
+            })
+            .unwrap();
+        extreme
+            .push(DrawOp::StrokeRect {
+                x: i32::MAX - 2,
+                y: i32::MAX - 2,
+                width: 50,
+                height: 50,
+                color: 0xFFFF_FFFF,
+                stroke_width: 10,
+            })
+            .unwrap();
+        extreme
+            .push(DrawOp::DrawText {
+                x: i32::MAX - 4,
+                y: 0,
+                text: String::from("ABC"),
+                color: 0xFFFF_FFFF,
+                size: 16,
+            })
+            .unwrap();
+        let mut ok_buf = alloc::vec![0u32; 32 * 32];
+        render_draw_list_to_buffer(&extreme, &mut ok_buf, 32, 32);
     }
 }

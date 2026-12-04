@@ -559,7 +559,7 @@ pub struct MonitorRecord {
 fn required_permission_for(class: &str) -> Option<&'static str> {
     match class {
         "android/location/LocationManager" => Some("android.permission.ACCESS_FINE_LOCATION"),
-        "android/camera/CameraManager" => Some("android.permission.CAMERA"),
+        "android/hardware/camera2/CameraManager" | "android/camera/CameraManager" => Some("android.permission.CAMERA"),
         "android/media/AudioRecord" => Some("android.permission.RECORD_AUDIO"),
         _ => None,
     }
@@ -860,6 +860,22 @@ impl DalvikVmState {
     /// the package name the manifest declared.
     pub fn set_private_data_dir(&mut self, dir: String) {
         self.private_data_dir = dir;
+    }
+
+    /// Sets the sandboxed Android caller identity for VFS operations.
+    pub fn set_caller_context(&mut self, caller: super::vfs::AndroidCaller) {
+        self.caller_context = Some(caller);
+    }
+
+    /// Returns the active caller context or fails closed with SecurityException.
+    fn require_caller_context(&mut self) -> Result<super::vfs::AndroidCaller, DalvikVmError> {
+        match self.caller_context.clone() {
+            Some(caller) => Ok(caller),
+            None => Err(self.throw_exception(
+                "Ljava/lang/SecurityException;",
+                Some("Missing Android caller context"),
+            )),
+        }
     }
 
     /// Saves the active VM execution context into the current thread state.
@@ -3429,7 +3445,7 @@ impl DalvikVmState {
                                 _ => String::new(),
                             }
                         } else { String::new() };
-                        let caller = self.caller_context.clone().unwrap_or_else(super::vfs::AndroidCaller::system);
+                        let caller = self.require_caller_context()?;
                         let exists = if super::vfs::ANDROID_SANDBOX_FS.lock().exists_as(&caller, &path) { 1 } else { 0 };
                         self.last_return_value = exists;
                         self.last_return_string = None;
@@ -3443,7 +3459,7 @@ impl DalvikVmState {
                                 _ => String::new(),
                             }
                         } else { String::new() };
-                        let caller = self.caller_context.clone().unwrap_or_else(super::vfs::AndroidCaller::system);
+                        let caller = self.require_caller_context()?;
                         let is_dir = if super::vfs::ANDROID_SANDBOX_FS.lock().is_directory_as(&caller, &path) { 1 } else { 0 };
                         self.last_return_value = is_dir;
                         self.last_return_string = None;
@@ -3457,7 +3473,7 @@ impl DalvikVmState {
                                 _ => String::new(),
                             }
                         } else { String::new() };
-                        let caller = self.caller_context.clone().unwrap_or_else(super::vfs::AndroidCaller::system);
+                        let caller = self.require_caller_context()?;
                         let mut fs = super::vfs::ANDROID_SANDBOX_FS.lock();
                         let is_file = if fs.exists_as(&caller, &path) && !fs.is_directory_as(&caller, &path) { 1 } else { 0 };
                         self.last_return_value = is_file;
@@ -3472,7 +3488,7 @@ impl DalvikVmState {
                                 _ => String::new(),
                             }
                         } else { String::new() };
-                        let caller = self.caller_context.clone().unwrap_or_else(super::vfs::AndroidCaller::system);
+                        let caller = self.require_caller_context()?;
                         let len = super::vfs::ANDROID_SANDBOX_FS.lock().open_read_as(&caller, &path).map(|d| d.len() as u64).unwrap_or(0);
                         self.last_return_value = (len & 0xFFFFFFFF) as u32;
                         self.last_return_wide_hi = ((len >> 32) & 0xFFFFFFFF) as u32;
@@ -3487,7 +3503,7 @@ impl DalvikVmState {
                                 _ => String::new(),
                             }
                         } else { String::new() };
-                        let caller = self.caller_context.clone().unwrap_or_else(super::vfs::AndroidCaller::system);
+                        let caller = self.require_caller_context()?;
                         let ok = match super::vfs::ANDROID_SANDBOX_FS.lock().delete_file_as(&caller, &path) {
                             Ok(deleted) => if deleted { 1 } else { 0 },
                             Err(_) => 0,
@@ -3504,7 +3520,7 @@ impl DalvikVmState {
                                 _ => String::new(),
                             }
                         } else { String::new() };
-                        let caller = self.caller_context.clone().unwrap_or_else(super::vfs::AndroidCaller::system);
+                        let caller = self.require_caller_context()?;
                         let entries = super::vfs::ANDROID_SANDBOX_FS.lock().list_directory_as(&caller, &path).unwrap_or_default();
                         let arr_id = self.allocate_array("[Ljava/lang/String;", entries.len())?;
                         for (i, entry) in entries.into_iter().enumerate() {
@@ -5794,28 +5810,65 @@ impl DalvikVmState {
                     if pc + 6 > insns.len() { return Err(DalvikVmError::InvalidBytecode); }
                     let v_arr = insns[pc + 1] as usize;
                     if v_arr >= reg_cap { return Err(DalvikVmError::RegisterOutOfBounds); }
-                    let offset = (i32::from_le_bytes([insns[pc + 2], insns[pc + 3], insns[pc + 4], insns[pc + 5]]) as isize) * 2;
-                    let payload_pos = pc as isize + offset;
-                    if payload_pos >= 0 && (payload_pos as usize + 8) <= insns.len() {
-                        let p = payload_pos as usize;
-                        let elem_width = u16::from_le_bytes([insns[p + 2], insns[p + 3]]) as usize;
-                        let size = u32::from_le_bytes([insns[p + 4], insns[p + 5], insns[p + 6], insns[p + 7]]) as usize;
-                        let total_bytes = elem_width.saturating_mul(size);
-                        if p + 8 + total_bytes <= insns.len() {
-                            let arr_id = self.registers[v_arr];
-                            if let Ok(obj) = self.get_object_mut(arr_id) {
-                                if let Some(elements) = obj.array_elements.as_mut() {
-                                    for i in 0..size.min(elements.len()) {
-                                        let ep = p + 8 + i * elem_width;
-                                        elements[i] = match elem_width {
-                                            1 => insns[ep] as u32,
-                                            2 => u16::from_le_bytes([insns[ep], insns[ep + 1]]) as u32,
-                                            4 => u32::from_le_bytes([insns[ep], insns[ep + 1], insns[ep + 2], insns[ep + 3]]),
-                                            _ => 0,
-                                        };
-                                    }
-                                }
-                            }
+                    let raw_off = i32::from_le_bytes([insns[pc + 2], insns[pc + 3], insns[pc + 4], insns[pc + 5]]);
+                    let offset = (raw_off as isize)
+                        .checked_mul(2)
+                        .ok_or(DalvikVmError::InvalidBytecode)?;
+                    let payload_pos = (pc as isize)
+                        .checked_add(offset)
+                        .ok_or(DalvikVmError::InvalidBytecode)?;
+                    if payload_pos < 0 {
+                        return Err(DalvikVmError::InvalidBytecode);
+                    }
+                    let p = payload_pos as usize;
+                    let data_start = p.checked_add(8).ok_or(DalvikVmError::InvalidBytecode)?;
+                    if data_start > insns.len() {
+                        return Err(DalvikVmError::InvalidBytecode);
+                    }
+                    let elem_width = u16::from_le_bytes([insns[p + 2], insns[p + 3]]) as usize;
+                    if !matches!(elem_width, 1 | 2 | 4 | 8) {
+                        return Err(DalvikVmError::InvalidBytecode);
+                    }
+                    let size = u32::from_le_bytes([insns[p + 4], insns[p + 5], insns[p + 6], insns[p + 7]]) as usize;
+                    let total_bytes = elem_width
+                        .checked_mul(size)
+                        .ok_or(DalvikVmError::InvalidBytecode)?;
+                    let payload_end = data_start
+                        .checked_add(total_bytes)
+                        .ok_or(DalvikVmError::InvalidBytecode)?;
+                    if payload_end > insns.len() {
+                        return Err(DalvikVmError::InvalidBytecode);
+                    }
+                    let arr_id = self.registers[v_arr];
+                    if arr_id == 0 {
+                        return Err(self.throw_npe(Some("Null array reference in fill-array-data")));
+                    }
+                    let obj = self.get_object_mut(arr_id)?;
+                    let elements = obj.array_elements.as_mut().ok_or(DalvikVmError::NullPointerDereference)?;
+                    if elem_width == 8 {
+                        let required_slots = size.checked_mul(2).ok_or(DalvikVmError::ArrayIndexOutOfBounds)?;
+                        if required_slots > elements.len() {
+                            return Err(DalvikVmError::ArrayIndexOutOfBounds);
+                        }
+                        for i in 0..size {
+                            let ep = data_start + i * 8;
+                            let lo = u32::from_le_bytes([insns[ep], insns[ep + 1], insns[ep + 2], insns[ep + 3]]);
+                            let hi = u32::from_le_bytes([insns[ep + 4], insns[ep + 5], insns[ep + 6], insns[ep + 7]]);
+                            elements[i * 2] = lo;
+                            elements[i * 2 + 1] = hi;
+                        }
+                    } else {
+                        if size > elements.len() {
+                            return Err(DalvikVmError::ArrayIndexOutOfBounds);
+                        }
+                        for i in 0..size {
+                            let ep = data_start + i * elem_width;
+                            elements[i] = match elem_width {
+                                1 => insns[ep] as u32,
+                                2 => u16::from_le_bytes([insns[ep], insns[ep + 1]]) as u32,
+                                4 => u32::from_le_bytes([insns[ep], insns[ep + 1], insns[ep + 2], insns[ep + 3]]),
+                                _ => unreachable!(),
+                            };
                         }
                     }
                     pc += 6;
@@ -7981,6 +8034,121 @@ mod tests {
             }
         }
         assert!(glyph_pixels > 0, "rendered TextView must draw visible glyph pixels");
+    }
+
+    #[test]
+    fn java_io_file_fails_closed_without_caller_context() {
+        let dex_bytes = create_test_dex("Lorg/interos/Test;", "onCreate", "test");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+        let mut vm = DalvikVmState::new();
+
+        let file_id = vm.allocate_object("Ljava/io/File;").unwrap();
+        if let Ok(obj) = vm.get_object_mut(file_id) {
+            obj.payload = ObjectPayload::File {
+                path: String::from("/data/audit.log"),
+            };
+        }
+
+        for method in ["exists", "isDirectory", "isFile", "length", "delete", "list"] {
+            let res = vm.dispatch_framework_method(&dex, "Ljava/io/File;", method, &[0], &[file_id]);
+            let ex_id = match res {
+                Err(DalvikVmError::UnhandledException(id)) => id,
+                other => panic!(
+                    "java/io/File.{method} must throw SecurityException when caller_context is None, got {other:?}"
+                ),
+            };
+            assert_eq!(
+                vm.get_object(ex_id).unwrap().class_descriptor,
+                "Ljava/lang/SecurityException;"
+            );
+        }
+
+        // Setting a sandboxed caller context lets the app inspect its own path while still denying /data/audit.log.
+        vm.set_caller_context(
+            crate::vfs::AndroidCaller::new(
+                "org.interos.test",
+                10001,
+                crate::vfs::AndroidStorageCaps::isolated(),
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/io/File;", "exists", &[0], &[file_id]),
+            Ok(0)
+        );
+    }
+
+    #[test]
+    fn camera_manager_requires_camera_permission() {
+        let dex_bytes = create_test_dex("Lorg/interos/Test;", "onCreate", "test");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+        let mut vm = DalvikVmState::new();
+
+        for cls in [
+            "Landroid/hardware/camera2/CameraManager;",
+            "Landroid/camera/CameraManager;",
+        ] {
+            let denied = vm.dispatch_framework_method(&dex, cls, "getCameraIdList", &[], &[]);
+            assert!(
+                matches!(denied, Err(DalvikVmError::UnhandledException(_))),
+                "{cls} must fail closed without android.permission.CAMERA"
+            );
+        }
+
+        vm.set_granted_permissions([String::from("android.permission.CAMERA")]);
+        assert_eq!(
+            vm.dispatch_framework_method(
+                &dex,
+                "Landroid/hardware/camera2/CameraManager;",
+                "getCameraIdList",
+                &[],
+                &[],
+            ),
+            Ok(0)
+        );
+    }
+
+    #[test]
+    fn fill_array_data_rejects_overflow_and_handles_8byte_elements() {
+        let dex_bytes = create_test_dex("Lorg/interos/Test;", "compute", "test");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+        let mut vm = DalvikVmState::new();
+
+        // 1. Valid 8-byte (long) fill-array-data payload at offset +4 code units (8 bytes)
+        let wide_arr = vm.allocate_array("[J", 2).unwrap();
+        vm.registers[0] = wide_arr;
+        let v0: u64 = 0x1122_3344_5566_7788;
+        let v1: u64 = 0x99AA_BBCC_DDEE_FF00;
+        let mut insns = alloc::vec![
+            OP_FILL_ARRAY_DATA, 0x00, 0x04, 0x00, 0x00, 0x00, // payload at byte 8 (4 * 2)
+            OP_RETURN_VOID, 0x00, // nop pad to byte 8
+            0x00, 0x03, // ident = 0x0300
+            0x08, 0x00, // elem_width = 8
+            0x02, 0x00, 0x00, 0x00, // size = 2
+        ];
+        insns.extend_from_slice(&v0.to_le_bytes());
+        insns.extend_from_slice(&v1.to_le_bytes());
+        vm.interpret_insns(&dex, 2, &insns).expect("valid 8-byte fill-array-data");
+        let elems = vm.get_object(wide_arr).unwrap().array_elements.as_ref().unwrap();
+        assert_eq!(elems[0], (v0 & 0xFFFF_FFFF) as u32);
+        assert_eq!(elems[1], (v0 >> 32) as u32);
+        assert_eq!(elems[2], (v1 & 0xFFFF_FFFF) as u32);
+        assert_eq!(elems[3], (v1 >> 32) as u32);
+
+        // 2. Crafted elem_width * size multiplication overflow must fail closed
+        let int_arr = vm.allocate_array("[I", 2).unwrap();
+        vm.registers[0] = int_arr;
+        let overflow_insns = [
+            OP_FILL_ARRAY_DATA, 0x00, 0x04, 0x00, 0x00, 0x00,
+            OP_RETURN_VOID, 0x00,
+            0x00, 0x03,
+            0x08, 0x00, // elem_width = 8
+            0xFF, 0xFF, 0xFF, 0x3F, // huge size -> 8 * size overflows / exceeds insns
+        ];
+        assert_eq!(
+            vm.interpret_insns(&dex, 2, &overflow_insns),
+            Err(DalvikVmError::InvalidBytecode)
+        );
     }
 }
 

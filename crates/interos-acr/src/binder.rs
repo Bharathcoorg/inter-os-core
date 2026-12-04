@@ -248,6 +248,32 @@ impl BinderMediator {
         }
     }
 
+    /// Mediates a microG GMS service request after verifying the caller holds
+    /// an explicit `IpcSend` capability bound to `binder_service_object(target_handle)`.
+    pub fn handle_microg_transaction_checked(
+        &mut self,
+        target_handle: u32,
+        code: u32,
+        data: &[u8],
+        reply: &mut [u8],
+        caller_caps: &CapabilityTable,
+    ) -> Result<usize, BinderReturn> {
+        if !caller_caps.authorize_object(
+            CapabilityType::IpcSend,
+            Rights::WRITE,
+            binder_service_object(target_handle),
+        ) {
+            self.audit_log.push(BinderSecurityAudit {
+                caller_task: TaskId(0),
+                target_handle,
+                code,
+                reason: "Android Zone 4 caller missing required microG IpcSend capability",
+            });
+            return Err(BinderReturn::BrSecurityDenied);
+        }
+        self.handle_microg_transaction(target_handle, code, data, reply)
+    }
+
     /// Returns the total number of security violations intercepted and blocked.
     pub fn violation_count(&self) -> usize {
         self.audit_log.len()
@@ -594,14 +620,22 @@ impl<'a> ParcelReader<'a> {
 
     pub fn read_interface_token(&mut self) -> Option<&'a [u8]> {
         let _strict_mode = self.read_i32()?;
-        let char_count = self.read_i32()? as usize;
+        let raw_count = self.read_i32()?;
+        if raw_count < 0 {
+            return None;
+        }
+        let char_count = raw_count as usize;
+        if char_count > MAX_STRING_LENGTH {
+            return None;
+        }
         let byte_len = char_count.checked_mul(2)?;
-        let padded_len = (byte_len + 3) & !3;
-        if self.offset + padded_len > self.data.len() {
+        let padded_len = byte_len.checked_add(3)? & !3;
+        let end = self.offset.checked_add(padded_len)?;
+        if end > self.data.len() {
             return None;
         }
         let token_bytes = &self.data[self.offset..self.offset + byte_len];
-        self.offset += padded_len;
+        self.offset = end;
         Some(token_bytes)
     }
 }
@@ -799,7 +833,9 @@ impl AidlServiceManager {
 
         match target_handle {
             HANDLE_AUDIO => {
-                let _ = reader.enforce_interface("android.media.IAudioService");
+                if reader.enforce_interface("android.media.IAudioService").is_err() {
+                    return Err(BinderReturn::BrSecurityDenied);
+                }
                 match code {
                     1 => { // getStreamVolume
                         writer.write_no_exception().map_err(|_| BinderReturn::BrFailedReply)?;
@@ -816,8 +852,13 @@ impl AidlServiceManager {
                         let sample_rate = reader.read_i32().unwrap_or(44100) as u32;
                         let channel_count = reader.read_i32().unwrap_or(2) as u32;
                         let format = reader.read_i32().unwrap_or(1) as u32;
-                        let track_handle = HANDLE_AUDIO_PLAYER_BASE.saturating_add(self.next_track_id);
-                        self.next_track_id = self.next_track_id.saturating_add(1);
+                        let track_handle = HANDLE_AUDIO_PLAYER_BASE
+                            .checked_add(self.next_track_id)
+                            .ok_or(BinderReturn::BrFailedReply)?;
+                        self.next_track_id = self
+                            .next_track_id
+                            .checked_add(1)
+                            .ok_or(BinderReturn::BrFailedReply)?;
                         self.audio_tracks.insert(track_handle, AudioTrackState {
                             sample_rate,
                             channel_count,
@@ -887,7 +928,9 @@ impl AidlServiceManager {
                 }
             }
             HANDLE_CAMERA => {
-                let _ = reader.enforce_interface("android.hardware.ICameraService");
+                if reader.enforce_interface("android.hardware.ICameraService").is_err() {
+                    return Err(BinderReturn::BrSecurityDenied);
+                }
                 match code {
                     1 => { // getNumberOfCameras -> Platform truth: 0 cameras in QEMU default configuration
                         writer.write_no_exception().map_err(|_| BinderReturn::BrFailedReply)?;
@@ -912,7 +955,9 @@ impl AidlServiceManager {
                 }
             }
             HANDLE_SENSOR => {
-                let _ = reader.enforce_interface("android.gui.SensorServer");
+                if reader.enforce_interface("android.gui.SensorServer").is_err() {
+                    return Err(BinderReturn::BrSecurityDenied);
+                }
                 match code {
                     1 => { // getSensorList -> 0 sensors
                         writer.write_no_exception().map_err(|_| BinderReturn::BrFailedReply)?;
@@ -932,7 +977,9 @@ impl AidlServiceManager {
                 }
             }
             HANDLE_TELEPHONY => {
-                let _ = reader.enforce_interface("com.android.internal.telephony.ITelephony");
+                if reader.enforce_interface("com.android.internal.telephony.ITelephony").is_err() {
+                    return Err(BinderReturn::BrSecurityDenied);
+                }
                 match code {
                     1 => { // getCallState -> CALL_STATE_IDLE (0)
                         writer.write_no_exception().map_err(|_| BinderReturn::BrFailedReply)?;
@@ -962,7 +1009,9 @@ impl AidlServiceManager {
                 }
             }
             HANDLE_TELEPHONY_REGISTRY => {
-                let _ = reader.enforce_interface("com.android.internal.telephony.ITelephonyRegistry");
+                if reader.enforce_interface("com.android.internal.telephony.ITelephonyRegistry").is_err() {
+                    return Err(BinderReturn::BrSecurityDenied);
+                }
                 match code {
                     1 => { // listen
                         writer.write_no_exception().map_err(|_| BinderReturn::BrFailedReply)?;
@@ -1440,5 +1489,112 @@ mod tests {
             sm.handle_aidl_transaction(HANDLE_CAMERA, 1, &cam_buf[..cam_len], &mut reply, &empty_caps),
             Err(BinderReturn::BrSecurityDenied)
         );
+    }
+
+    #[test]
+    fn test_aidl_missing_or_mismatched_interface_token_rejected_and_track_overflow_bounded() {
+        let mut sm = AidlServiceManager::new();
+        let mut caps = CapabilityTable::new(8);
+        for (idx, handle) in [
+            HANDLE_AUDIO,
+            HANDLE_CAMERA,
+            HANDLE_SENSOR,
+            HANDLE_TELEPHONY,
+            HANDLE_TELEPHONY_REGISTRY,
+        ]
+        .iter()
+        .enumerate()
+        {
+            caps.insert(Capability {
+                id: CapabilityId((idx + 1) as u64),
+                cap_type: CapabilityType::IpcSend,
+                rights: Rights::WRITE,
+                object_id: binder_service_object(*handle),
+            })
+            .unwrap();
+        }
+
+        let mut reply = [0u8; 256];
+        let mut wrong_buf = [0u8; 128];
+        let mut writer = ParcelWriter::new(&mut wrong_buf);
+        writer.write_interface_token("com.evil.WrongInterface").unwrap();
+        let wrong_len = writer.len();
+
+        for &handle in &[
+            HANDLE_AUDIO,
+            HANDLE_CAMERA,
+            HANDLE_SENSOR,
+            HANDLE_TELEPHONY,
+            HANDLE_TELEPHONY_REGISTRY,
+        ] {
+            // Empty parcel (missing interface token) -> BrSecurityDenied
+            assert_eq!(
+                sm.handle_aidl_transaction(handle, 1, &[], &mut reply, &caps),
+                Err(BinderReturn::BrSecurityDenied)
+            );
+            // Wrong interface token -> BrSecurityDenied
+            assert_eq!(
+                sm.handle_aidl_transaction(handle, 1, &wrong_buf[..wrong_len], &mut reply, &caps),
+                Err(BinderReturn::BrSecurityDenied)
+            );
+        }
+
+        // openAudioTrack exhaustion returns BrFailedReply instead of colliding handles
+        let mut audio_buf = [0u8; 128];
+        let mut aw = ParcelWriter::new(&mut audio_buf);
+        aw.write_interface_token("android.media.IAudioService").unwrap();
+        aw.write_i32(48000).unwrap();
+        aw.write_i32(2).unwrap();
+        aw.write_i32(1).unwrap();
+        let audio_len = aw.len();
+        sm.next_track_id = u32::MAX - HANDLE_AUDIO_PLAYER_BASE + 1;
+        assert_eq!(
+            sm.handle_aidl_transaction(HANDLE_AUDIO, 3, &audio_buf[..audio_len], &mut reply, &caps),
+            Err(BinderReturn::BrFailedReply)
+        );
+    }
+
+    #[test]
+    fn test_read_interface_token_bounds_and_microg_checked_capability_gating() {
+        // Negative char_count rejected
+        let mut neg_buf = [0u8; 16];
+        neg_buf[0..4].copy_from_slice(&STRICT_MODE_PENALTY_GATHER.to_le_bytes());
+        neg_buf[4..8].copy_from_slice(&(-5i32).to_le_bytes());
+        assert_eq!(ParcelReader::new(&neg_buf).read_interface_token(), None);
+
+        // Oversized char_count > MAX_STRING_LENGTH rejected
+        let mut big_buf = [0u8; 16];
+        big_buf[0..4].copy_from_slice(&STRICT_MODE_PENALTY_GATHER.to_le_bytes());
+        big_buf[4..8].copy_from_slice(&((MAX_STRING_LENGTH as i32) + 1).to_le_bytes());
+        assert_eq!(ParcelReader::new(&big_buf).read_interface_token(), None);
+
+        // handle_microg_transaction_checked enforces IpcSend on binder_service_object(handle)
+        let mut mediator = BinderMediator::new();
+        let empty_caps = CapabilityTable::new(4);
+        let mut reply = [0u8; 256];
+        assert_eq!(
+            mediator.handle_microg_transaction_checked(
+                HANDLE_MICROG_LOCATION,
+                1,
+                &[],
+                &mut reply,
+                &empty_caps,
+            ),
+            Err(BinderReturn::BrSecurityDenied)
+        );
+
+        let mut loc_caps = CapabilityTable::new(4);
+        loc_caps
+            .insert(Capability {
+                id: CapabilityId(1),
+                cap_type: CapabilityType::IpcSend,
+                rights: Rights::WRITE,
+                object_id: binder_service_object(HANDLE_MICROG_LOCATION),
+            })
+            .unwrap();
+        let len = mediator
+            .handle_microg_transaction_checked(HANDLE_MICROG_LOCATION, 1, &[], &mut reply, &loc_caps)
+            .expect("authorized microG call must succeed");
+        assert!(len >= 8);
     }
 }

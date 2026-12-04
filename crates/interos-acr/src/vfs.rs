@@ -121,6 +121,92 @@ impl AndroidCaller {
             caps: AndroidStorageCaps::all_files_access(),
         }
     }
+
+    /// Constructs an unprivileged application caller identity from its UID,
+    /// package name, and audit-granted Android permissions.
+    pub fn app(uid: u32, package_name: &str, granted_permissions: Vec<String>) -> Self {
+        let read_external = granted_permissions
+            .iter()
+            .any(|p| p == "android.permission.READ_EXTERNAL_STORAGE");
+        let write_external = granted_permissions
+            .iter()
+            .any(|p| p == "android.permission.WRITE_EXTERNAL_STORAGE");
+        let manage_external = granted_permissions
+            .iter()
+            .any(|p| p == "android.permission.MANAGE_EXTERNAL_STORAGE");
+        let caps = AndroidStorageCaps {
+            read_external_storage: read_external || write_external || manage_external,
+            write_external_storage: write_external || manage_external,
+            manage_external_storage: manage_external,
+        };
+        let safe_uid = if uid == 1000 && package_name == "android.system" {
+            10000
+        } else {
+            uid
+        };
+        let safe_pkg = if package_name.is_empty()
+            || package_name.len() > 128
+            || package_name.contains('/')
+            || package_name.contains('\\')
+            || package_name.contains('\0')
+            || package_name.contains("..")
+            || package_name == "android.system"
+        {
+            String::new()
+        } else {
+            String::from(package_name)
+        };
+        Self {
+            package_name: safe_pkg,
+            app_id: safe_uid,
+            caps,
+        }
+    }
+}
+
+fn is_protected_path(path: &str) -> bool {
+    path.starts_with("/system/etc")
+        || path.starts_with("/packages")
+        || path.starts_with("/system/recovery")
+        || path == "/data/audit.log"
+        || path.starts_with("/data/system")
+}
+
+fn normalize_path_pure(path: &str) -> Result<String, AndroidFsError> {
+    if path.is_empty() || path.contains('\0') {
+        return Err(AndroidFsError::SecurityViolation);
+    }
+
+    if is_protected_path(path) {
+        return Err(AndroidFsError::SecurityViolation);
+    }
+
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        } else if seg == ".." {
+            if segments.pop().is_none() {
+                return Err(AndroidFsError::SecurityViolation);
+            }
+        } else {
+            segments.push(seg);
+        }
+    }
+
+    let mut canonical = String::from("/");
+    for (i, seg) in segments.iter().enumerate() {
+        if i > 0 {
+            canonical.push('/');
+        }
+        canonical.push_str(seg);
+    }
+
+    if is_protected_path(&canonical) {
+        return Err(AndroidFsError::SecurityViolation);
+    }
+
+    Ok(canonical)
 }
 
 /// An isolated virtual filesystem inode within the Android container sandbox.
@@ -184,55 +270,15 @@ impl AndroidSandboxFs {
 
     /// Normalizes and canonicalizes a path, verifying it does not traverse host Inter OS boundaries.
     pub fn canonicalize_path(&mut self, path: &str) -> Result<String, AndroidFsError> {
-        if path.is_empty() || path.contains('\0') {
-            self.security_violations += 1;
-            return Err(AndroidFsError::SecurityViolation);
-        }
-
-        // Host security boundary check
-        if path.starts_with("/system/etc")
-            || path.starts_with("/packages")
-            || path.starts_with("/system/recovery")
-            || path == "/data/audit.log"
-        {
-            self.security_violations += 1;
-            return Err(AndroidFsError::SecurityViolation);
-        }
-
-        let mut segments: Vec<&str> = Vec::new();
-        for seg in path.split('/') {
-            if seg.is_empty() || seg == "." {
-                continue;
-            } else if seg == ".." {
-                if segments.pop().is_none() {
-                    // Attempting to escape root '/'
+        match normalize_path_pure(path) {
+            Ok(canonical) => Ok(canonical),
+            Err(err) => {
+                if err == AndroidFsError::SecurityViolation {
                     self.security_violations += 1;
-                    return Err(AndroidFsError::SecurityViolation);
                 }
-            } else {
-                segments.push(seg);
+                Err(err)
             }
         }
-
-        let mut canonical = String::from("/");
-        for (i, seg) in segments.iter().enumerate() {
-            if i > 0 {
-                canonical.push('/');
-            }
-            canonical.push_str(seg);
-        }
-
-        // Re-check normalized path against sensitive host files
-        if canonical.starts_with("/system/etc")
-            || canonical.starts_with("/packages")
-            || canonical.starts_with("/system/recovery")
-            || canonical == "/data/audit.log"
-        {
-            self.security_violations += 1;
-            return Err(AndroidFsError::SecurityViolation);
-        }
-
-        Ok(canonical)
     }
 
     /// Resolves intermediate and terminal symlinks iteratively up to MAX_SYMLINK_HOPS,
@@ -272,12 +318,7 @@ impl AndroidSandboxFs {
         is_write: bool,
     ) -> Result<(), AndroidFsError> {
         // Sensitive host microkernel and system paths are unconditionally blocked for ALL callers
-        if canonical_path.starts_with("/system/etc")
-            || canonical_path.starts_with("/packages")
-            || canonical_path.starts_with("/system/recovery")
-            || canonical_path == "/data/audit.log"
-            || canonical_path.starts_with("/data/system")
-        {
+        if is_protected_path(canonical_path) || caller.package_name.is_empty() {
             self.security_violations += 1;
             return Err(AndroidFsError::SecurityViolation);
         }
@@ -457,19 +498,22 @@ impl AndroidSandboxFs {
         );
     }
 
-    /// Reads a file from the Android sandbox (routes through system caller with security boundary enforcement).
+    /// Reads a file from the Android sandbox (test-only helper using system caller).
+    #[cfg(test)]
     pub fn open_read(&mut self, target_path: &str) -> Result<&[u8], AndroidFsError> {
         let system_caller = AndroidCaller::system();
         self.open_read_as(&system_caller, target_path)
     }
 
-    /// Writes a file into the Android sandbox (routes through system caller with security boundary enforcement).
+    /// Writes a file into the Android sandbox (test-only helper using system caller).
+    #[cfg(test)]
     pub fn open_write(&mut self, target_path: &str, data: &[u8]) -> Result<(), AndroidFsError> {
         let system_caller = AndroidCaller::system();
         self.open_write_as(&system_caller, target_path, data)
     }
 
-    /// Deletes a file or directory from the sandbox (routes through system caller with security boundary enforcement).
+    /// Deletes a file or directory from the sandbox (test-only helper using system caller).
+    #[cfg(test)]
     pub fn delete_file(&mut self, target_path: &str) -> Result<bool, AndroidFsError> {
         let system_caller = AndroidCaller::system();
         self.delete_file_as(&system_caller, target_path)
@@ -510,30 +554,38 @@ impl AndroidSandboxFs {
         self.list_directory(&canonical)
     }
 
-    /// Checks if a path exists in the sandbox.
+    /// Checks if a path exists in the sandbox (rejects protected paths, `..`, and NUL).
     pub fn exists(&self, target_path: &str) -> bool {
-        if target_path.starts_with("/system/etc")
-            || target_path.starts_with("/packages")
-            || target_path.starts_with("/system/recovery")
-            || target_path == "/data/audit.log"
-            || target_path.contains("..")
-        {
+        if target_path.contains("..") || target_path.contains('\0') || is_protected_path(target_path) {
             return false;
         }
-        self.inodes.contains_key(target_path)
+        let Ok(canonical) = normalize_path_pure(target_path) else {
+            return false;
+        };
+        self.inodes.contains_key(&canonical)
     }
 
-    /// Checks if a path is a directory.
+    /// Checks if a path is a directory (rejects protected paths, `..`, and NUL).
     pub fn is_directory(&self, target_path: &str) -> bool {
-        self.inodes.get(target_path).map(|i| i.is_directory).unwrap_or(false)
+        if target_path.contains("..") || target_path.contains('\0') || is_protected_path(target_path) {
+            return false;
+        }
+        let Ok(canonical) = normalize_path_pure(target_path) else {
+            return false;
+        };
+        self.inodes.get(&canonical).map(|i| i.is_directory).unwrap_or(false)
     }
 
-    /// Lists directory entries directly under target_path.
+    /// Lists directory entries directly under target_path (rejects protected paths, `..`, and NUL).
     pub fn list_directory(&self, target_path: &str) -> Result<Vec<String>, AndroidFsError> {
-        let prefix = if target_path.ends_with('/') {
-            String::from(target_path)
+        if target_path.contains("..") || target_path.contains('\0') || is_protected_path(target_path) {
+            return Err(AndroidFsError::SecurityViolation);
+        }
+        let canonical = normalize_path_pure(target_path)?;
+        let prefix = if canonical == "/" {
+            String::from("/")
         } else {
-            alloc::format!("{}/", target_path)
+            alloc::format!("{}/", canonical)
         };
         let mut entries = Vec::new();
         for key in self.inodes.keys() {
@@ -925,6 +977,54 @@ mod tests {
         assert_eq!(
             AndroidCaller::new("", 10013, AndroidStorageCaps::isolated()).unwrap_err(),
             AndroidFsError::SecurityViolation
+        );
+    }
+
+    #[test]
+    fn test_vfs_metadata_queries_reject_protected_paths_traversal_and_nul() {
+        let mut fs = AndroidSandboxFs::empty();
+        fs.populate_defaults();
+        fs.provision_app_sandbox("org.example.app");
+        // Seed protected-looking inodes directly to ensure exists/is_directory/list_directory still block them.
+        fs.create_directory("/data/system");
+        fs.create_file("/data/system/keys.db", b"SECRET");
+        fs.create_file("/system/etc/policy.json", b"POLICY");
+
+        for bad in [
+            "/system/etc",
+            "/system/etc/policy.json",
+            "/packages/vault",
+            "/system/recovery",
+            "/data/audit.log",
+            "/data/system",
+            "/data/system/keys.db",
+            "/sdcard/../data/data",
+            "/data/data/org.example.app\0",
+        ] {
+            assert!(!fs.exists(bad), "exists must reject {bad}");
+            assert!(!fs.is_directory(bad), "is_directory must reject {bad}");
+            assert_eq!(
+                fs.list_directory(bad),
+                Err(AndroidFsError::SecurityViolation),
+                "list_directory must reject {bad}"
+            );
+        }
+
+        // Canonicalization normalizes trailing slash and double slashes for valid paths.
+        assert!(fs.exists("/data/data/org.example.app/"));
+        assert!(fs.is_directory("/data//data/org.example.app/files/"));
+        let entries = fs.list_directory("/data/data/org.example.app/").unwrap();
+        assert!(entries.contains(&String::from("files")));
+
+        // AndroidCaller::app cannot impersonate UID 1000 android.system.
+        let forged = AndroidCaller::app(
+            1000,
+            "android.system",
+            alloc::vec![String::from("android.permission.MANAGE_EXTERNAL_STORAGE")],
+        );
+        assert_eq!(
+            fs.open_read_as(&forged, "/data/data/org.example.app/files/x"),
+            Err(AndroidFsError::SecurityViolation)
         );
     }
 }

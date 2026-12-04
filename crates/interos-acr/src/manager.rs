@@ -610,16 +610,29 @@ impl AcrManager {
         }
 
         let pid = self.next_pid;
-        self.next_pid += 1;
+        self.next_pid = self.next_pid.checked_add(1).ok_or(AcrError::OutOfMemory)?;
 
         // Use real kernel-assigned TaskId when available
         let task_id = assigned_task_id.unwrap_or(pid as u64);
+        let uid = 10000u32.saturating_add(pid.saturating_sub(1000));
+        let data_dir = private_data_dir(&profile.package_name);
 
         // The activity lifecycle is the application's own code, run at the
         // points Android runs it: onCreate, then onStart, then onResume. The
         // entry activity is the one the application's manifest declares for
         // the launcher.
+        //
+        // WHY permissions, private_data_dir, and caller_context are bound BEFORE
+        // lifecycle execution: onCreate/onStart/onResume execute untrusted app
+        // bytecode and must observe the sandboxed identity from instruction 0.
         let mut vm = DalvikVmState::new();
+        vm.set_granted_permissions(profile.granted_permissions.iter().cloned());
+        vm.set_private_data_dir(data_dir.clone());
+        vm.set_caller_context(crate::vfs::AndroidCaller::app(
+            uid,
+            &profile.package_name,
+            profile.granted_permissions.clone(),
+        ));
         let main_activity_class = resolve_entry_activity(
             apk_bytes,
             &parsed_dexes,
@@ -628,9 +641,10 @@ impl AcrManager {
         let lifecycle = run_activity_lifecycle_steps(&mut vm, &parsed_dexes, &main_activity_class)?;
         let activity_state = lifecycle.state;
 
-        let mut instance = AcrAppInstance::new(
+        let mut instance = AcrAppInstance::new_with_uid(
             pid,
             task_id,
+            uid,
             &profile.package_name,
             profile.target_sdk,
             surface_id,
@@ -638,6 +652,9 @@ impl AcrManager {
             dex_bytes,
         );
         instance.vm = vm;
+        if instance.root_view.is_none() {
+            instance.root_view = instance.vm.content_view();
+        }
         // WHY the primary DEX is kept apart from the secondary ones: the
         // instance's own `classes.dex` is the one the audit bound, and the
         // secondary files are the rest of the application.
@@ -655,7 +672,7 @@ impl AcrManager {
         // application did not ask for, and answers `getFilesDir` with this
         // application's own directory.
         instance.grant_permissions(profile.granted_permissions.clone());
-        instance.vm.set_private_data_dir(instance.data_dir.clone());
+        instance.vm.set_private_data_dir(data_dir);
 
         self.apps.insert(pid, instance);
         self.active_pid = Some(pid);
@@ -720,20 +737,24 @@ impl AcrManager {
             .as_mut()
             .and_then(|root| root.take_pending_click());
         if let Some(method_index) = pending {
-            let dex = app.parsed_dex.as_ref();
-            let vm = &mut app.vm;
-            let Some(dex) = dex else {
-                return Err(AcrError::CallbackExecutionFailed);
-            };
-            let Some(m) = dex.methods.iter().find(|m| m.method_index as u32 == method_index) else {
-                // The view named a callback the application's own DEX does
+            let found = app
+                .parsed_dex
+                .iter()
+                .chain(app.secondary_dex.iter())
+                .find_map(|dex| {
+                    dex.methods
+                        .iter()
+                        .find(|m| m.method_index as u32 == method_index)
+                        .map(|m| (dex, m.class_name.clone(), m.method_name.clone()))
+                });
+            let Some((dex, class_name, method_name)) = found else {
+                // The view named a callback the application's own DEXes do
                 // not hold. The click was delivered to a handler that cannot
                 // be found, which is a failure, not a no-op.
                 return Err(AcrError::CallbackExecutionFailed);
             };
-            let class_name = m.class_name.clone();
-            let method_name = m.method_name.clone();
-            vm.invoke_method(dex, &class_name, &method_name)
+            app.vm
+                .invoke_method(dex, &class_name, &method_name)
                 .map_err(|_| AcrError::CallbackExecutionFailed)?;
         }
         Ok(consumed)
@@ -1263,6 +1284,107 @@ mod tests {
         assert_eq!(
             run_activity_lifecycle_steps(&mut vm, &[parsed], &main_class),
             Err(AcrError::ActivityClassNotFound)
+        );
+    }
+
+    #[test]
+    fn install_and_launch_binds_sandbox_before_lifecycle_and_checks_pid_overflow() {
+        let package = "org.interos.genui.bound";
+        let apk = interos_android_format::apk::create_signed_ui_test_apk(
+            package,
+            &["android.permission.CAMERA"],
+            "Bound UI",
+        );
+
+        let mut manager = AcrManager::new();
+        let pid = manager
+            .install_and_launch(&apk, 1, 1024 * 1024)
+            .expect("signed UI APK must launch cleanly");
+        let app = manager.apps.get(&pid).expect("launched app");
+
+        // caller_context, permissions, private_data_dir, and content_view are all attached.
+        let caller = app
+            .vm
+            .caller_context
+            .as_ref()
+            .expect("caller_context must be bound during launch");
+        assert_eq!(caller.package_name, package);
+        assert_eq!(caller.app_id, app.uid);
+        assert!(app.vm.granted_permissions.contains("android.permission.CAMERA"));
+        assert_eq!(app.vm.private_data_dir, app.data_dir);
+        assert!(
+            app.root_view.is_some(),
+            "vm.content_view() must be attached to instance.root_view"
+        );
+
+        // PID exhaustion must return OutOfMemory instead of wrapping/overflowing.
+        manager.next_pid = u32::MAX;
+        assert_eq!(
+            manager.install_and_launch(&apk, 1, 1024 * 1024),
+            Err(AcrError::OutOfMemory)
+        );
+    }
+
+    #[test]
+    fn dispatch_touch_checked_resolves_click_callback_in_secondary_dex() {
+        let package = "org.example.multidexclick";
+        let activity_class = alloc::format!("L{}/activities/HomeActivity;", package.replace('.', "/"));
+        let helper_class = alloc::format!("L{}/Helper;", package.replace('.', "/"));
+
+        let primary = interos_android_format::dex::create_test_dex(&helper_class, "helper", "helper");
+        let secondary =
+            interos_android_format::dex::create_lifecycle_test_dex(&activity_class, None);
+        let apk = interos_android_format::apk::create_signed_test_apk_with_multidex(
+            package,
+            &[],
+            &[&primary, &secondary],
+            Some(".activities.HomeActivity"),
+        );
+
+        let mut manager = AcrManager::new();
+        let pid = manager
+            .install_and_launch(&apk, 1, 1024 * 1024)
+            .expect("multidex APK launches");
+
+        let sec_method_index = {
+            let app = manager.apps.get(&pid).unwrap();
+            let sec_dex = &app.secondary_dex[0];
+            sec_dex
+                .methods
+                .iter()
+                .find(|m| m.class_name == activity_class && m.method_name == "onResume")
+                .expect("secondary dex method")
+                .method_index as u32
+        };
+
+        let mut btn = View::button(7, "Tap", 14, 0xFF00FF00);
+        btn.set_on_click_callback(sec_method_index);
+        btn.layout_width = crate::view::LayoutDimension::MatchParent;
+        btn.layout_height = crate::view::LayoutDimension::MatchParent;
+        btn.measure(
+            crate::view::MeasureSpec::make(360, crate::view::MeasureMode::Exactly),
+            crate::view::MeasureSpec::make(640, crate::view::MeasureMode::Exactly),
+        );
+        btn.layout(0, 0, 360, 640);
+        manager.apps.get_mut(&pid).unwrap().root_view = Some(btn);
+
+        let down = MotionEvent {
+            action: crate::view::MotionAction::Down,
+            x: 10,
+            y: 10,
+            timestamp_ms: 0,
+        };
+        let up = MotionEvent {
+            action: crate::view::MotionAction::Up,
+            x: 10,
+            y: 10,
+            timestamp_ms: 16,
+        };
+        assert_eq!(manager.dispatch_touch_checked(pid, &down), Ok(true));
+        assert_eq!(
+            manager.dispatch_touch_checked(pid, &up),
+            Ok(true),
+            "click callback living in secondary DEX must be resolved and invoked"
         );
     }
 }
