@@ -505,6 +505,8 @@ pub fn dispatch_with_caps(
 mod tests {
     use super::*;
 
+    static AUDIO_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn activity_ui_lifecycle_state_machine_contract() {
         let mut logs = Vec::new();
@@ -599,6 +601,7 @@ mod tests {
 
     #[test]
     fn service_surface_resolution_and_dispatch() {
+        let _audio_guard = AUDIO_TEST_LOCK.lock();
         let mut logs = Vec::new();
 
         // 1. Context getSystemService resolution for supported services
@@ -774,6 +777,7 @@ mod tests {
     #[test]
     fn location_manager_platform_truth_and_dispatch_with_caps_enforcement() {
         use crate::capability::{Capability, CapabilityId, CapabilityTable, CapabilityType, Rights};
+        let _audio_guard = AUDIO_TEST_LOCK.lock();
 
         let mut logs = Vec::new();
         assert_eq!(
