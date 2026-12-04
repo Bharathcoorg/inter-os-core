@@ -143,6 +143,72 @@ static mut COOKIE_JAR: browser::http::CookieJar = browser::http::CookieJar::new(
 /// sees its own.
 static mut WEB_STORAGE: browser::WebStorage = browser::WebStorage::new();
 
+/// App-private filename for persisted origin-scoped `localStorage` entries.
+const WEB_STORAGE_FILE: &str = "webstorage.bin";
+
+/// Bounded serialization buffer for `WEB_STORAGE` (worst-case `IWS1` size is
+/// `9 + 32 * 227 = 7273` bytes, well within 32 KiB).
+static mut WEB_STORAGE_BLOB: [u8; 32768] = [0; 32768];
+
+fn current_unix_seconds() -> u64 {
+    match std::rtc::Reading::now()
+        .and_then(|reading| reading.unix_utc())
+        .and_then(|ts| u64::try_from(ts).ok())
+    {
+        Some(ts) => ts,
+        None => 0,
+    }
+}
+
+fn load_web_storage() {
+    let Ok(fd) = std::app_storage_open(WEB_STORAGE_FILE, 1) else {
+        return;
+    };
+    let blob = unsafe { &mut *core::ptr::addr_of_mut!(WEB_STORAGE_BLOB) };
+    let mut filled = 0usize;
+    loop {
+        match std::fs_read(fd, &mut blob[filled..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                filled += n;
+                if filled == blob.len() {
+                    break;
+                }
+            }
+            Err(_) => {
+                let _ = std::fs_close(fd);
+                return;
+            }
+        }
+    }
+    let _ = std::fs_close(fd);
+    if filled > 0 {
+        let storage = unsafe { &mut *core::ptr::addr_of_mut!(WEB_STORAGE) };
+        let _ = storage.deserialize_into(&blob[..filled]);
+    }
+}
+
+fn persist_web_storage() {
+    let storage = unsafe { &*core::ptr::addr_of!(WEB_STORAGE) };
+    let blob = unsafe { &mut *core::ptr::addr_of_mut!(WEB_STORAGE_BLOB) };
+    let len = storage.serialize(blob);
+    if len == 0 {
+        return;
+    }
+    let Ok(fd) = std::app_storage_open(WEB_STORAGE_FILE, 2) else {
+        return;
+    };
+    let mut written = 0usize;
+    while written < len {
+        match std::fs_write(fd, &blob[written..len]) {
+            Ok(0) => break,
+            Ok(n) => written += n,
+            Err(_) => break,
+        }
+    }
+    let _ = std::fs_close(fd);
+}
+
 /// The origin of the page on screen.
 ///
 /// WHY a static: the page's scripts run from several places -- the load
@@ -3553,6 +3619,14 @@ pub struct BrowserApp {
     pending: PendingTask,
     /// A download awaiting explicit user confirmation.
     pub pending_download: browser::PendingDownload,
+    /// HTTP `Content-Security-Policy` parsed from the document's response headers.
+    response_csp: browser::http::CspPolicy,
+    /// Effective `Content-Security-Policy` (HTTP header merged with `<meta>`).
+    csp: browser::http::CspPolicy,
+    /// Zero-heap persisted `addEventListener` callbacks for the loaded document.
+    listeners: browser::js::PersistedListeners,
+    /// Last dispatched content intent token so peeked intents fire once.
+    last_intent_token: Option<u64>,
     /// The local port the next outbound connection asks for.
     ///
     /// WHY a counter: two connections from the same port in quick
@@ -3708,8 +3782,13 @@ impl BrowserApp {
             lab_running: false,
             pending: PendingTask::None,
             pending_download: browser::PendingDownload::EMPTY,
+            response_csp: browser::http::CspPolicy::UNRESTRICTED,
+            csp: browser::http::CspPolicy::UNRESTRICTED,
+            listeners: browser::js::PersistedListeners::new(),
+            last_intent_token: None,
             next_local_port: 45000,
         };
+        load_web_storage();
         app.tabs.init_default();
         let start = b"about:blank";
         app.current_url[..start.len()].copy_from_slice(start);
@@ -3979,6 +4058,10 @@ impl BrowserApp {
         else {
             return 0;
         };
+        if !self.csp.allows_style_url(self.current_url(), &url[..len]) {
+            std::log("[BROWSER APP] Linked stylesheet blocked by Content-Security-Policy.").ok();
+            return 0;
+        }
 
         // If the document is TLS verified and the subresource is HTTPS, fetch
         // directly via TLS without routing plaintext through the gateway.
@@ -4303,6 +4386,15 @@ impl BrowserApp {
         &mut self,
         url: &[u8],
     ) -> (images::ImageStatus, Option<std::image::Bitmap<'static>>, u32, u32) {
+        if !self.csp.allows_image_url(self.current_url(), url) {
+            std::log("[BROWSER APP] Inline image blocked by Content-Security-Policy.").ok();
+            return (
+                images::ImageStatus::Refused(images::ImageRefusal::UnsupportedSource),
+                None,
+                0,
+                0,
+            );
+        }
         // If the document is TLS verified and the subresource is HTTPS, fetch
         // directly via TLS without routing plaintext through the gateway.
         let sub_is_https = url.starts_with(b"https://");
@@ -4833,9 +4925,16 @@ impl BrowserApp {
         self.image_count = 0;
         self.image_arena_used = 0;
         self.field_focus = NO_FIELD;
+        self.listeners.clear();
 
         let dom = unsafe { &mut *core::ptr::addr_of_mut!(PAGE_DOM) };
         dom.parse(source);
+        let mut policy = self.response_csp;
+        let meta_csp = dom.meta().csp_header();
+        if !meta_csp.is_empty() {
+            policy.merge(&browser::http::CspPolicy::parse(meta_csp));
+        }
+        self.csp = policy;
         // The tab is renamed to what the page calls itself.
         //
         // WHY here and not when the address was entered: before the bytes
@@ -4867,10 +4966,15 @@ impl BrowserApp {
         self.fetch_linked_stylesheets(dom);
         self.execute_page_scripts();
         dom.collect_names();
+        let layout_width = dom
+            .meta()
+            .viewport
+            .effective_content_width(W, browser::CONTENT_PADDING * 2)
+            .max(32);
         let out = unsafe { &mut *core::ptr::addr_of_mut!(PAGE_LAYOUT) };
         {
             let sheet = css::parse_stylesheet(dom.css(), dom.token_store());
-            layout::build(dom, &sheet, browser::CONTENT_WIDTH, out);
+            layout::build(dom, &sheet, layout_width, out);
             for id in 0..dom.node_count() as layout::NodeId {
                 let bs = layout::style::compute(dom, id, &sheet, None);
                 if bs.has_unsupported() {
@@ -4961,7 +5065,7 @@ impl BrowserApp {
         }
         if reflow {
             let sheet = css::parse_stylesheet(dom.css(), dom.token_store());
-            layout::build_with_outcomes(&*dom, &sheet, browser::CONTENT_WIDTH, &outcomes, out);
+            layout::build_with_outcomes(&*dom, &sheet, layout_width, &outcomes, out);
         }
 
         // The page is laid out and its pictures are in, so the one picture it
@@ -5044,14 +5148,17 @@ impl BrowserApp {
         // runs on the page on screen, so it may reach that page's origin's
         // storage and no other origin's.
         let storage = unsafe { &mut *core::ptr::addr_of_mut!(WEB_STORAGE) };
-        match browser::js::execute_script_with_mutations_and_storage(
+        match browser::js::execute_script_with_storage_status(
             code,
             dom,
             browser::js::DEFAULT_STEP_BUDGET,
             storage,
             page_origin(),
         ) {
-            Ok((_, mutated)) => {
+            Ok((_, mutated, storage_mutated)) => {
+                if storage_mutated {
+                    persist_web_storage();
+                }
                 std::log("[BROWSER APP] JS script executed successfully.").ok();
                 mutated
             }
@@ -5063,13 +5170,17 @@ impl BrowserApp {
     }
 
     /// Executes a DOM event handler attribute (e.g. `onclick` or `onsubmit`)
-    /// without silent mid-statement truncation.
+    /// without silent mid-statement truncation, respecting active CSP.
     fn run_attr_script(
+        &mut self,
         node: layout::NodeId,
         attr: &[u8],
-        dom: &mut layout::Dom,
         context: &str,
     ) -> bool {
+        if !self.csp.allows_inline_script() {
+            return false;
+        }
+        let dom = unsafe { &mut *core::ptr::addr_of_mut!(PAGE_DOM) };
         let Some(code) = dom.attr(node, attr) else {
             return false;
         };
@@ -5083,6 +5194,80 @@ impl BrowserApp {
         Self::run_script(&buf[..n], dom, context)
     }
 
+    /// Dispatches persisted `addEventListener` handlers (`click`, `submit`,
+    /// `input`, `change`) on `target` against `PAGE_DOM` and `WEB_STORAGE`.
+    /// Returns `(dom_mutated, default_prevented)`.
+    fn dispatch_persisted_event(
+        &mut self,
+        target: layout::NodeId,
+        event: &[u8],
+    ) -> (bool, bool) {
+        if target == layout::NO_NODE
+            || !self.csp.allows_inline_script()
+            || self.listeners.is_empty()
+        {
+            return (false, false);
+        }
+        let dom = unsafe { &mut *core::ptr::addr_of_mut!(PAGE_DOM) };
+        let storage = unsafe { &mut *core::ptr::addr_of_mut!(WEB_STORAGE) };
+        match browser::js::dispatch_persisted_listener(
+            &mut self.listeners,
+            target,
+            event,
+            dom,
+            browser::js::DEFAULT_STEP_BUDGET,
+            Some((storage, page_origin())),
+        ) {
+            Ok(res) => {
+                if res.storage_mutated {
+                    persist_web_storage();
+                }
+                (res.mutated, res.default_prevented)
+            }
+            Err(err) => {
+                Self::log_js_error(err);
+                (false, false)
+            }
+        }
+    }
+
+    fn sync_field_to_dom(&self, index: usize) {
+        let out = unsafe { &*core::ptr::addr_of!(PAGE_LAYOUT) };
+        if index >= out.field_count {
+            return;
+        }
+        let node = out.fields[index].node;
+        if node == layout::NO_NODE {
+            return;
+        }
+        let text = unsafe { &*core::ptr::addr_of!(FIELD_TEXT) };
+        let lens = unsafe { &*core::ptr::addr_of!(FIELD_TEXT_LEN) };
+        let len = (lens[index] as usize).min(FIELD_TEXT_MAX);
+        let dom = unsafe { &mut *core::ptr::addr_of_mut!(PAGE_DOM) };
+        let _ = dom.set_attr(node, b"value", &text[index][..len]);
+    }
+
+    fn sync_checks_to_dom(&self) {
+        let out = unsafe { &*core::ptr::addr_of!(PAGE_LAYOUT) };
+        let dom = unsafe { &mut *core::ptr::addr_of_mut!(PAGE_DOM) };
+        for i in 0..out.field_count {
+            let field = out.fields[i];
+            if field.node != layout::NO_NODE
+                && field.kind == layout::FieldKind::Input
+                && matches!(
+                    field.input,
+                    layout::InputType::Checkbox | layout::InputType::Radio
+                )
+            {
+                if field.checked {
+                    let _ = dom.set_attr(field.node, b"checked", b"checked");
+                } else {
+                    let _ = dom.remove_attr(field.node, b"checked");
+                }
+            }
+        }
+    }
+
     /// Dynamically re-lays out the current HTML page after script DOM mutations,
     /// preserving clamped scroll offset, placed image boxes, and synced field text.
     pub fn relayout_page(&mut self) {
@@ -5093,15 +5278,20 @@ impl BrowserApp {
         let out = unsafe { &mut *core::ptr::addr_of_mut!(PAGE_LAYOUT) };
         dom.collect_names();
         let sheet = css::parse_stylesheet(dom.css(), dom.token_store());
+        let layout_width = dom
+            .meta()
+            .viewport
+            .effective_content_width(W, browser::CONTENT_PADDING * 2)
+            .max(32);
         if self.image_count > 0 {
             let mut outcomes = [layout::ImageOutcome::Unknown; layout::MAX_IMAGES];
             for slot in 0..self.image_count.min(layout::MAX_IMAGES) {
                 let (w, h) = Self::placed_image_box(&self.images[slot]);
                 outcomes[slot] = layout::ImageOutcome::Placed { w, h };
             }
-            layout::build_with_outcomes(dom, &sheet, browser::CONTENT_WIDTH, &outcomes, out);
+            layout::build_with_outcomes(dom, &sheet, layout_width, &outcomes, out);
         } else {
-            layout::build(dom, &sheet, browser::CONTENT_WIDTH, out);
+            layout::build(dom, &sheet, layout_width, out);
         }
 
         let text = unsafe { &mut *core::ptr::addr_of_mut!(FIELD_TEXT) };
@@ -5130,9 +5320,21 @@ impl BrowserApp {
 
     /// Runs captured inline classic scripts in order and dispatches `DOMContentLoaded`.
     pub fn execute_page_scripts(&mut self) {
+        if !self.csp.allows_inline_script() {
+            std::log("[BROWSER APP] Inline scripts blocked by Content-Security-Policy.").ok();
+            return;
+        }
         let dom = unsafe { &mut *core::ptr::addr_of_mut!(PAGE_DOM) };
         let storage = unsafe { &mut *core::ptr::addr_of_mut!(WEB_STORAGE) };
-        let report = browser::engine::run_page_scripts_with_storage(dom, storage, page_origin());
+        let report = browser::engine::run_page_scripts_with_storage_and_listeners(
+            dom,
+            storage,
+            page_origin(),
+            &mut self.listeners,
+        );
+        if report.storage_mutated {
+            persist_web_storage();
+        }
         // WHY the timers are recorded here: a timer with a delay outlives the
         // run that scheduled it, so the browser has to keep the callback and
         // the time it comes due, and run it when that time arrives.
@@ -5322,12 +5524,15 @@ impl BrowserApp {
             }
             out.fields[trigger]
         };
-        let onclick_mutated = {
-            let dom_mut = unsafe { &mut *core::ptr::addr_of_mut!(PAGE_DOM) };
-            Self::run_attr_script(initial_field.node, b"onclick", dom_mut, "button onclick")
-        };
-        if onclick_mutated {
+        let onclick_mutated = self.run_attr_script(initial_field.node, b"onclick", "button onclick");
+        let (click_listener_mutated, click_prevented) =
+            self.dispatch_persisted_event(initial_field.node, b"click");
+        if onclick_mutated || click_listener_mutated {
             self.relayout_page();
+        }
+        if click_prevented {
+            let _ = std::audio_haptic_click();
+            return;
         }
         let dom = unsafe { &*core::ptr::addr_of!(PAGE_DOM) };
         let out = unsafe { &*core::ptr::addr_of!(PAGE_LAYOUT) };
@@ -5374,12 +5579,15 @@ impl BrowserApp {
             std::log("[BROWSER APP] The control is not inside a form; nothing was submitted.").ok();
             return;
         };
-        let onsubmit_mutated = {
-            let dom_mut = unsafe { &mut *core::ptr::addr_of_mut!(PAGE_DOM) };
-            Self::run_attr_script(form, b"onsubmit", dom_mut, "form onsubmit")
-        };
-        if onsubmit_mutated {
+        let onsubmit_mutated = self.run_attr_script(form, b"onsubmit", "form onsubmit");
+        let (submit_listener_mutated, submit_prevented) =
+            self.dispatch_persisted_event(form, b"submit");
+        if onsubmit_mutated || submit_listener_mutated {
             self.relayout_page();
+        }
+        if submit_prevented {
+            let _ = std::audio_haptic_click();
+            return;
         }
         let dom = unsafe { &*core::ptr::addr_of!(PAGE_DOM) };
         let out = unsafe { &*core::ptr::addr_of!(PAGE_LAYOUT) };
@@ -6481,6 +6689,41 @@ impl BrowserApp {
         self.navigate_again(target)
     }
 
+    /// Checks `std::content::intent_pending()` for an `"http"` / `"https"`
+    /// navigation intent and navigates to it if it carries a fresh token.
+    pub fn handle_pending_intent(&mut self) -> bool {
+        let mut buf = [0u8; 320];
+        let n = match std::content::intent_pending(&mut buf) {
+            Ok(n) => n,
+            Err(code) => {
+                if code == std::content::ERR_PERMISSION_DENIED {
+                    std::log("[BROWSER APP] Intent pending check refused: missing content capability.").ok();
+                }
+                return false;
+            }
+        };
+        if n == 0 {
+            return false;
+        }
+        let Some(pending) = std::content::parse_pending(&buf[..n]) else {
+            return false;
+        };
+        if self.last_intent_token == Some(pending.token) {
+            return false;
+        }
+        self.last_intent_token = Some(pending.token);
+        let payload = pending.payload.as_bytes();
+        if payload.starts_with(b"http://") || payload.starts_with(b"https://") {
+            std::log("[BROWSER APP] Navigating to pending URL intent.").ok();
+            self.address_focused = false;
+            self.select_all = false;
+            self.overlay = SheetOverlay::None;
+            self.navigate(payload);
+            return true;
+        }
+        false
+    }
+
     /// Keeps the reason the gateway gave for a failed fetch.
     ///
     /// WHY the reason is kept and not summarised: it is the host's own
@@ -6576,6 +6819,9 @@ impl BrowserApp {
         self.field_focus = NO_FIELD;
         self.address_focused = false;
         self.select_all = false;
+        self.response_csp = browser::http::CspPolicy::UNRESTRICTED;
+        self.csp = browser::http::CspPolicy::UNRESTRICTED;
+        self.listeners.clear();
         // A submitted body belongs to this navigation only. Reading and
         // clearing it here keeps a later navigation from resending it.
         let mut post_len = self.form_post_len;
@@ -6736,12 +6982,13 @@ impl BrowserApp {
             } else {
                 browser::http::is_cross_site(&initiator[..initiator_len], hop_parsed.host)
             };
+            let now_unix = current_unix_seconds();
             let cookie_len = jar.header_for_request(
                 &hop_buf[..hop_len],
                 hop_cross_site,
                 true,
                 method == browser::http::HttpMethod::Get,
-                0,
+                now_unix,
                 cookie_header,
             );
 
@@ -6771,7 +7018,20 @@ impl BrowserApp {
                 b"application/x-www-form-urlencoded"
             };
             let request_len = if hop_is_https {
-                browser::format_http_get(hop_parsed.host, hop_parsed.path, request_buf)
+                browser::http::format_http_request(
+                    &browser::http::HttpRequest {
+                        method,
+                        host: hop_parsed.host,
+                        path: hop_parsed.path,
+                        body,
+                        content_type,
+                        cookie: &cookie_header[..cookie_len],
+                        if_none_match: &conditional_etag[..conditional_etag_len],
+                        if_modified_since: &conditional_modified[..conditional_modified_len],
+                        accept_gzip: true,
+                    },
+                    request_buf,
+                )
             } else {
                 browser::http::format_proxy_request(
                     &browser::http::ProxyRequest {
@@ -6992,14 +7252,25 @@ impl BrowserApp {
 
                 // Every Set-Cookie on every hop belongs to the address that
                 // sent it, including the redirect responses themselves.
+                let now_unix = current_unix_seconds();
                 let mut cookie_text = [0u8; 1536];
                 let cookie_text_len = envelope_field(rx_slice, b"set_cookie", &mut cookie_text);
                 if cookie_text_len > 0 {
                     for line in cookie_text[..cookie_text_len].split(|&b| b == b'\n') {
                         if !line.is_empty() {
-                            let _ = jar.store(&hop_buf[..hop_len], line, 0);
+                            let _ = jar.store(&hop_buf[..hop_len], line, now_unix);
                         }
                     }
+                }
+                let mut csp_text = [0u8; 256];
+                let mut csp_len = envelope_field(rx_slice, b"content_security_policy", &mut csp_text);
+                if csp_len == 0 {
+                    csp_len = envelope_field(rx_slice, b"content-security-policy", &mut csp_text);
+                }
+                if csp_len > 0 {
+                    self.response_csp = browser::http::CspPolicy::parse(&csp_text[..csp_len]);
+                } else {
+                    self.response_csp = browser::http::CspPolicy::UNRESTRICTED;
                 }
 
                 if status == 304 {
@@ -7200,6 +7471,71 @@ impl BrowserApp {
                 protocol_fault = true;
                 break;
             };
+            let now_unix = current_unix_seconds();
+            browser::http::for_each_header_value(rx_slice, b"set-cookie", |line| {
+                if !line.is_empty() {
+                    let _ = jar.store(&hop_buf[..hop_len], line, now_unix);
+                }
+            });
+            if let Some(csp_header) = browser::http::find_header(rx_slice, b"content-security-policy")
+            {
+                self.response_csp = browser::http::CspPolicy::parse(csp_header);
+            } else {
+                self.response_csp = browser::http::CspPolicy::UNRESTRICTED;
+            }
+            if resp.status_code == 304 {
+                if let Some(entry) = cache.lookup(&hop_buf[..hop_len]) {
+                    let html = unsafe { &mut *core::ptr::addr_of_mut!(HTML_BUF) };
+                    let body = entry.body();
+                    document_len = body.len().min(html.len());
+                    html[..document_len].copy_from_slice(&body[..document_len]);
+                    std::log("[BROWSER APP] The origin confirmed the cached copy; the revalidated document is shown.").ok();
+                    break;
+                }
+                protocol_fault = true;
+                break;
+            }
+            if browser::http::status_is_redirect(resp.status_code) {
+                let Some(location) = browser::http::find_header(rx_slice, b"location") else {
+                    protocol_fault = true;
+                    break;
+                };
+                let mut next = [0u8; browser::http::MAX_URL_BYTES];
+                let Some(next_len) = browser::http::resolve_url(
+                    &hop_buf[..hop_len],
+                    location,
+                    &mut next,
+                ) else {
+                    protocol_fault = true;
+                    break;
+                };
+                if browser::parse_uri(&next[..next_len]).scheme.is_local() {
+                    protocol_fault = true;
+                    break;
+                }
+                match tracker.next(&next[..next_len]) {
+                    Ok(()) => {
+                        method = browser::http::method_for_redirect(resp.status_code, method);
+                        if method != browser::http::HttpMethod::Post {
+                            post_len = 0;
+                        }
+                        let redirecting_host = hop_parsed.host;
+                        let redirecting_len = redirecting_host.len().min(initiator.len());
+                        initiator[..redirecting_len]
+                            .copy_from_slice(&redirecting_host[..redirecting_len]);
+                        initiator_len = redirecting_len;
+                        hop_buf[..next_len].copy_from_slice(&next[..next_len]);
+                        hop_len = next_len;
+                        redirected = true;
+                        std::log("[BROWSER APP] The origin redirected; the browser follows the Location under its own hop bound.").ok();
+                        continue;
+                    }
+                    Err(fault) => {
+                        redirect_fault = Some(fault);
+                        break;
+                    }
+                }
+            }
             if resp.body.is_empty() {
                 protocol_fault = true;
                 break;
@@ -7227,10 +7563,51 @@ impl BrowserApp {
                 }
             }
             let html = unsafe { &mut *core::ptr::addr_of_mut!(HTML_BUF) };
-            let decoded = browser::http::decode_text(body, charset, html);
-            document_len = decoded.written;
-            final_truncated = outcome.truncated || decoded.truncated;
-            invalid_sequences += decoded.invalid;
+            let mut body_truncated = outcome.truncated;
+            if let Some(encoding) = browser::http::find_header(rx_slice, b"content-encoding") {
+                let decoded_buf = unsafe { &mut *core::ptr::addr_of_mut!(DECODE_BUF) };
+                let inflated = match browser::inflate::decode_content_encoding(
+                    encoding,
+                    body,
+                    decoded_buf,
+                ) {
+                    Ok(inflated) => inflated,
+                    Err(browser::inflate::InflateError::OutputLimit) => {
+                        body_truncated = true;
+                        decoded_buf.len()
+                    }
+                    Err(_) => {
+                        protocol_fault = true;
+                        break;
+                    }
+                };
+                let decoded = browser::http::decode_text(&decoded_buf[..inflated], charset, html);
+                document_len = decoded.written;
+                final_truncated = body_truncated || decoded.truncated;
+                invalid_sequences += decoded.invalid;
+            } else {
+                let decoded = browser::http::decode_text(body, charset, html);
+                document_len = decoded.written;
+                final_truncated = body_truncated || decoded.truncated;
+                invalid_sequences += decoded.invalid;
+            }
+            if document_len > 0
+                && resp.status_code == 200
+                && !final_truncated
+                && document_kind == browser::PayloadKind::Markup
+            {
+                let etag = browser::http::find_header(rx_slice, b"etag").unwrap_or(b"");
+                let modified = browser::http::find_header(rx_slice, b"last-modified").unwrap_or(b"");
+                let cache_control =
+                    browser::http::find_header(rx_slice, b"cache-control").unwrap_or(b"");
+                let _ = cache.store(
+                    &hop_buf[..hop_len],
+                    etag,
+                    modified,
+                    cache_control,
+                    &html[..document_len],
+                );
+            }
             break;
         }
 
@@ -12854,15 +13231,25 @@ fn handle_tap(app: &mut BrowserApp, px: u32, py: u32) -> Tap<'static> {
                             layout::InputType::Submit | layout::InputType::Reset
                         ));
                 if !delegates_onclick {
-                    let dom_mut = unsafe { &mut *core::ptr::addr_of_mut!(PAGE_DOM) };
-                    if BrowserApp::run_attr_script(field.node, b"onclick", dom_mut, "field onclick")
-                    {
+                    let attr_mutated =
+                        app.run_attr_script(field.node, b"onclick", "field onclick");
+                    let (listener_mutated, _) =
+                        app.dispatch_persisted_event(field.node, b"click");
+                    if attr_mutated || listener_mutated {
                         app.relayout_page();
                     }
                 }
                 match field.kind {
                     layout::FieldKind::Select => {
                         app.cycle_select(index);
+                        app.sync_field_to_dom(index);
+                        let attr_mutated =
+                            app.run_attr_script(field.node, b"onchange", "select onchange");
+                        let (listener_mutated, _) =
+                            app.dispatch_persisted_event(field.node, b"change");
+                        if attr_mutated || listener_mutated {
+                            app.relayout_page();
+                        }
                     }
                     layout::FieldKind::Button => {
                         app.submit_form(index);
@@ -12874,6 +13261,14 @@ fn handle_tap(app: &mut BrowserApp, px: u32, py: u32) -> Tap<'static> {
                         match field.input {
                             layout::InputType::Checkbox | layout::InputType::Radio => {
                                 app.toggle_check(index);
+                                app.sync_checks_to_dom();
+                                let attr_mutated =
+                                    app.run_attr_script(field.node, b"onchange", "check onchange");
+                                let (listener_mutated, _) =
+                                    app.dispatch_persisted_event(field.node, b"change");
+                                if attr_mutated || listener_mutated {
+                                    app.relayout_page();
+                                }
                             }
                             layout::InputType::Submit | layout::InputType::Reset => {
                                 app.submit_form(index);
@@ -12890,20 +13285,35 @@ fn handle_tap(app: &mut BrowserApp, px: u32, py: u32) -> Tap<'static> {
 
             // 2. Hit test links
             if let Some(link) = out.link_at(doc_x as usize, doc_y as usize) {
-                let dom_mut = unsafe { &mut *core::ptr::addr_of_mut!(PAGE_DOM) };
-                for nid in 0..dom_mut.node_count() as layout::NodeId {
-                    if dom_mut.node(nid).link == link {
-                        if BrowserApp::run_attr_script(nid, b"onclick", dom_mut, "link onclick") {
-                            app.relayout_page();
+                let mut link_node = layout::NO_NODE;
+                {
+                    let dom = unsafe { &*core::ptr::addr_of!(PAGE_DOM) };
+                    for nid in 0..dom.node_count() as layout::NodeId {
+                        if dom.node(nid).link == link {
+                            link_node = nid;
+                            break;
                         }
-                        break;
                     }
                 }
-                let dom = unsafe { &*core::ptr::addr_of!(PAGE_DOM) };
-                if let Some(href) = dom.link_href(link) {
-                    app.navigate_href(href);
-                    return Tap::Redraw;
+                let mut prevented = false;
+                if link_node != layout::NO_NODE {
+                    let attr_mutated =
+                        app.run_attr_script(link_node, b"onclick", "link onclick");
+                    let (listener_mutated, listener_prevented) =
+                        app.dispatch_persisted_event(link_node, b"click");
+                    prevented = listener_prevented;
+                    if attr_mutated || listener_mutated {
+                        app.relayout_page();
+                    }
                 }
+                if !prevented {
+                    let dom = unsafe { &*core::ptr::addr_of!(PAGE_DOM) };
+                    if let Some(href) = dom.link_href(link) {
+                        app.navigate_href(href);
+                        return Tap::Redraw;
+                    }
+                }
+                return Tap::Redraw;
             }
 
             // 3. Background tapped in document area: blur field
@@ -13130,11 +13540,49 @@ fn handle_browser_key(app: &mut BrowserApp, key: std::InputKeyEvent) -> Dirty {
                 return Dirty::All;
             }
             input_key_code::BACKSPACE => {
+                let idx = app.field_focus as usize;
                 app.field_backspace();
+                app.sync_field_to_dom(idx);
+                let field_node = {
+                    let out = unsafe { &*core::ptr::addr_of!(PAGE_LAYOUT) };
+                    if idx < out.field_count {
+                        out.fields[idx].node
+                    } else {
+                        layout::NO_NODE
+                    }
+                };
+                if field_node != layout::NO_NODE {
+                    let attr_mutated =
+                        app.run_attr_script(field_node, b"oninput", "field oninput");
+                    let (listener_mutated, _) =
+                        app.dispatch_persisted_event(field_node, b"input");
+                    if attr_mutated || listener_mutated {
+                        app.relayout_page();
+                    }
+                }
                 return Dirty::All;
             }
             code if (32..=126).contains(&code) => {
+                let idx = app.field_focus as usize;
                 app.field_push(code as u8);
+                app.sync_field_to_dom(idx);
+                let field_node = {
+                    let out = unsafe { &*core::ptr::addr_of!(PAGE_LAYOUT) };
+                    if idx < out.field_count {
+                        out.fields[idx].node
+                    } else {
+                        layout::NO_NODE
+                    }
+                };
+                if field_node != layout::NO_NODE {
+                    let attr_mutated =
+                        app.run_attr_script(field_node, b"oninput", "field oninput");
+                    let (listener_mutated, _) =
+                        app.dispatch_persisted_event(field_node, b"input");
+                    if attr_mutated || listener_mutated {
+                        app.relayout_page();
+                    }
+                }
                 return Dirty::All;
             }
             _ => return Dirty::None,
@@ -13254,6 +13702,7 @@ pub extern "C" fn _start() -> ! {
     .ok();
 
     let mut browser = BrowserApp::new();
+    browser.handle_pending_intent();
 
     match browser.bookmarks.state() {
         BookmarkStoreState::Loaded => {
@@ -13436,7 +13885,14 @@ pub extern "C" fn _start() -> ! {
                     }
                 }
                 if events & std::EVENT_IPC_MSG != 0 {
-                    std::log("[BROWSER APP] IPC message event raised; no navigation intent was parsed from it.").ok();
+                    if browser.handle_pending_intent() {
+                        if surface > 0 {
+                            render_browser_ui(surface, &browser);
+                            let _ = std::surface_flip();
+                        }
+                    } else {
+                        std::log("[BROWSER APP] IPC message event raised; no navigation intent was parsed from it.").ok();
+                    }
                 }
                 if events & std::EVENT_NETWORK_PACKET != 0 {
                     match browser.active_socket_id {
@@ -13446,6 +13902,13 @@ pub extern "C" fn _start() -> ! {
                             if let Ok(n) = std::net_recvfrom(sock_id, &mut rx_buf) {
                                 if n > 0 {
                                     if let Some(http_resp) = browser::parse_http_response(&rx_buf[..n]) {
+                                        browser.response_csp = match browser::http::find_header(
+                                            &rx_buf[..n],
+                                            b"content-security-policy",
+                                        ) {
+                                            Some(h) => browser::http::CspPolicy::parse(h),
+                                            None => browser::http::CspPolicy::UNRESTRICTED,
+                                        };
                                         let mut loaded = false;
                                         if !http_resp.body.is_empty() {
                                             loaded = browser.load_html_document(http_resp.body);

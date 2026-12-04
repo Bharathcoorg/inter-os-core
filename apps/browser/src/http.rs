@@ -994,8 +994,13 @@ impl CookieJar {
                     same_site = SameSitePolicy::Strict;
                 } else if value.eq_ignore_ascii_case(b"lax") {
                     same_site = SameSitePolicy::Lax;
-                } else {
+                } else if value.eq_ignore_ascii_case(b"none") {
                     same_site = SameSitePolicy::None;
+                } else {
+                    // RFC 6265bis §5.4.7: unrecognized or malformed SameSite
+                    // values keep the default Lax policy rather than downgrading
+                    // to None.
+                    same_site = SameSitePolicy::Lax;
                 }
             } else if key.eq_ignore_ascii_case(b"domain") {
                 let mut candidate = value;
@@ -1685,6 +1690,152 @@ impl<'a> ProxyRequest<'a> {
     }
 }
 
+/// A direct HTTP/1.1 request to an origin server (over TLS or plaintext TCP).
+pub struct HttpRequest<'a> {
+    pub method: HttpMethod,
+    pub host: &'a [u8],
+    pub path: &'a [u8],
+    pub body: &'a [u8],
+    pub content_type: &'a [u8],
+    pub cookie: &'a [u8],
+    pub if_none_match: &'a [u8],
+    pub if_modified_since: &'a [u8],
+    pub accept_gzip: bool,
+}
+
+impl<'a> HttpRequest<'a> {
+    pub const fn get(host: &'a [u8], path: &'a [u8]) -> Self {
+        Self {
+            method: HttpMethod::Get,
+            host,
+            path,
+            body: b"",
+            content_type: b"",
+            cookie: b"",
+            if_none_match: b"",
+            if_modified_since: b"",
+            accept_gzip: true,
+        }
+    }
+}
+
+fn append_request_tail(
+    out: &mut [u8],
+    written: &mut usize,
+    method: HttpMethod,
+    accept_gzip: bool,
+    cookie: &[u8],
+    if_none_match: &[u8],
+    if_modified_since: &[u8],
+    content_type: &[u8],
+    body: &[u8],
+) -> bool {
+    if !append(
+        out,
+        written,
+        b"User-Agent: InterOS-Browser/1.0 (Mobile; Sovereign)\r\nAccept: text/html,text/gemini,text/plain,*/*\r\n",
+    ) {
+        return false;
+    }
+    if accept_gzip && !append(out, written, b"Accept-Encoding: gzip, deflate\r\n") {
+        return false;
+    }
+    if !cookie.is_empty()
+        && (!append(out, written, b"Cookie: ")
+            || !append_header_safe(out, written, cookie)
+            || !append(out, written, b"\r\n"))
+    {
+        return false;
+    }
+    if !if_none_match.is_empty()
+        && (!append(out, written, b"If-None-Match: ")
+            || !append_header_safe(out, written, if_none_match)
+            || !append(out, written, b"\r\n"))
+    {
+        return false;
+    }
+    if !if_modified_since.is_empty()
+        && (!append(out, written, b"If-Modified-Since: ")
+            || !append_header_safe(out, written, if_modified_since)
+            || !append(out, written, b"\r\n"))
+    {
+        return false;
+    }
+    if method == HttpMethod::Post {
+        if !content_type.is_empty()
+            && (!append(out, written, b"Content-Type: ")
+                || !append_header_safe(out, written, content_type)
+                || !append(out, written, b"\r\n"))
+        {
+            return false;
+        }
+        if !append(out, written, b"Content-Length: ") {
+            return false;
+        }
+        let mut digits = [0u8; 20];
+        let mut value = body.len();
+        let mut count = 0usize;
+        loop {
+            digits[count] = b'0' + (value % 10) as u8;
+            count += 1;
+            value /= 10;
+            if value == 0 {
+                break;
+            }
+        }
+        while count > 0 {
+            count -= 1;
+            if *written >= out.len() {
+                return false;
+            }
+            out[*written] = digits[count];
+            *written += 1;
+        }
+        if !append(out, written, b"\r\n") {
+            return false;
+        }
+    }
+    if !append(out, written, b"Connection: close\r\n\r\n") {
+        return false;
+    }
+    if method == HttpMethod::Post && !body.is_empty() {
+        append(out, written, body);
+    }
+    true
+}
+
+/// Formats a direct HTTP/1.1 request carrying method, host, path, cookies,
+/// validators, and optional POST body into `out` without heap allocation.
+pub fn format_http_request(request: &HttpRequest<'_>, out: &mut [u8]) -> usize {
+    let mut written = 0usize;
+    let clean_path = if request.path.is_empty() {
+        b"/" as &[u8]
+    } else {
+        request.path
+    };
+    if !append(out, &mut written, request.method.as_str())
+        || !append(out, &mut written, b" ")
+        || !append_header_safe(out, &mut written, clean_path)
+        || !append(out, &mut written, b" HTTP/1.1\r\nHost: ")
+        || !append_header_safe(out, &mut written, request.host)
+        || !append(out, &mut written, b"\r\n")
+    {
+        return written;
+    }
+    let _ = append_request_tail(
+        out,
+        &mut written,
+        request.method,
+        request.accept_gzip,
+        request.cookie,
+        request.if_none_match,
+        request.if_modified_since,
+        request.content_type,
+        request.body,
+    );
+    written
+}
+
 /// Formats a request to `/api/browser/proxy` carrying a method and body.
 ///
 /// The target URL is percent-encoded in the query; cookies and validators
@@ -1697,81 +1848,20 @@ pub fn format_proxy_request(request: &ProxyRequest<'_>, out: &mut [u8]) -> usize
         return written;
     }
     append_component_encoded(request.url, out, &mut written);
-    if !append(
+    if !append(out, &mut written, b" HTTP/1.1\r\nHost: 127.0.0.1:4300\r\n") {
+        return written;
+    }
+    let _ = append_request_tail(
         out,
         &mut written,
-        b" HTTP/1.1\r\nHost: 127.0.0.1:4300\r\nUser-Agent: InterOS-Browser/1.0 (Mobile; Sovereign)\r\nAccept: text/html,text/gemini,text/plain,*/*\r\n",
-    ) {
-        return written;
-    }
-    if request.accept_gzip && !append(out, &mut written, b"Accept-Encoding: gzip, deflate\r\n") {
-        return written;
-    }
-    if !request.cookie.is_empty() {
-        if !append(out, &mut written, b"Cookie: ")
-            || !append_header_safe(out, &mut written, request.cookie)
-            || !append(out, &mut written, b"\r\n")
-        {
-            return written;
-        }
-    }
-    if !request.if_none_match.is_empty() {
-        if !append(out, &mut written, b"If-None-Match: ")
-            || !append_header_safe(out, &mut written, request.if_none_match)
-            || !append(out, &mut written, b"\r\n")
-        {
-            return written;
-        }
-    }
-    if !request.if_modified_since.is_empty() {
-        if !append(out, &mut written, b"If-Modified-Since: ")
-            || !append_header_safe(out, &mut written, request.if_modified_since)
-            || !append(out, &mut written, b"\r\n")
-        {
-            return written;
-        }
-    }
-    if request.method == HttpMethod::Post {
-        if !request.content_type.is_empty() {
-            if !append(out, &mut written, b"Content-Type: ")
-                || !append_header_safe(out, &mut written, request.content_type)
-                || !append(out, &mut written, b"\r\n")
-            {
-                return written;
-            }
-        }
-        if !append(out, &mut written, b"Content-Length: ") {
-            return written;
-        }
-        let mut digits = [0u8; 20];
-        let mut value = request.body.len();
-        let mut count = 0usize;
-        loop {
-            digits[count] = b'0' + (value % 10) as u8;
-            count += 1;
-            value /= 10;
-            if value == 0 {
-                break;
-            }
-        }
-        while count > 0 {
-            count -= 1;
-            if written >= out.len() {
-                return written;
-            }
-            out[written] = digits[count];
-            written += 1;
-        }
-        if !append(out, &mut written, b"\r\n") {
-            return written;
-        }
-    }
-    if !append(out, &mut written, b"Connection: close\r\n\r\n") {
-        return written;
-    }
-    if request.method == HttpMethod::Post && !request.body.is_empty() {
-        append(out, &mut written, request.body);
-    }
+        request.method,
+        request.accept_gzip,
+        request.cookie,
+        request.if_none_match,
+        request.if_modified_since,
+        request.content_type,
+        request.body,
+    );
     written
 }
 
@@ -2477,6 +2567,579 @@ pub fn decode_chunked_body_in_place(buf: &mut [u8]) -> Result<usize, ()> {
             return Err(());
         }
         cursor += 1; // skip '\n'
+    }
+}
+
+// =============================================================================
+// Content-Security-Policy (CSP) parser and evaluator
+// =============================================================================
+
+pub const CSP_MAX_HOSTS: usize = 8;
+pub const CSP_MAX_HOST_LEN: usize = 64;
+
+/// A single parsed CSP fetch directive source list (`default-src`, `script-src`,
+/// `style-src`, `img-src`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CspDirective {
+    pub present: bool,
+    pub none: bool,
+    pub allow_self: bool,
+    pub unsafe_inline: bool,
+    pub allow_https: bool,
+    pub allow_http: bool,
+    pub allow_wildcard: bool,
+    pub hosts: [[u8; CSP_MAX_HOST_LEN]; CSP_MAX_HOSTS],
+    pub host_lens: [u8; CSP_MAX_HOSTS],
+    pub host_count: u8,
+}
+
+impl CspDirective {
+    pub const UNSET: Self = Self {
+        present: false,
+        none: false,
+        allow_self: false,
+        unsafe_inline: false,
+        allow_https: false,
+        allow_http: false,
+        allow_wildcard: false,
+        hosts: [[0; CSP_MAX_HOST_LEN]; CSP_MAX_HOSTS],
+        host_lens: [0; CSP_MAX_HOSTS],
+        host_count: 0,
+    };
+
+    fn push_host(&mut self, token: &[u8]) {
+        if token.is_empty() || token.len() > CSP_MAX_HOST_LEN {
+            return;
+        }
+        let count = (self.host_count as usize).min(CSP_MAX_HOSTS);
+        for index in 0..count {
+            let len = (self.host_lens[index] as usize).min(CSP_MAX_HOST_LEN);
+            if self.hosts[index][..len].eq_ignore_ascii_case(token) {
+                return;
+            }
+        }
+        if count >= CSP_MAX_HOSTS {
+            return;
+        }
+        self.hosts[count][..token.len()].copy_from_slice(token);
+        self.host_lens[count] = token.len() as u8;
+        self.host_count = (count + 1) as u8;
+    }
+
+    fn host_at(&self, index: usize) -> &[u8] {
+        let len = (self.host_lens[index] as usize).min(CSP_MAX_HOST_LEN);
+        &self.hosts[index][..len]
+    }
+}
+
+/// Zero-heap, bounded `Content-Security-Policy` evaluator covering
+/// `default-src`, `script-src`, `style-src`, and `img-src`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CspPolicy {
+    pub default_src: CspDirective,
+    pub script_src: CspDirective,
+    pub style_src: CspDirective,
+    pub img_src: CspDirective,
+}
+
+impl CspPolicy {
+    /// Policy used when neither an HTTP `Content-Security-Policy` header nor a
+    /// `<meta http-equiv="Content-Security-Policy">` element is present.
+    pub const UNRESTRICTED: Self = Self {
+        default_src: CspDirective::UNSET,
+        script_src: CspDirective::UNSET,
+        style_src: CspDirective::UNSET,
+        img_src: CspDirective::UNSET,
+    };
+
+    /// Parses a `Content-Security-Policy` header or meta `content` attribute.
+    ///
+    /// Duplicate directives in a single policy are ignored (first wins, per CSP §2.2.1).
+    pub fn parse(header: &[u8]) -> Self {
+        let mut policy = Self::UNRESTRICTED;
+        for raw_directive in header.split(|&b| b == b';') {
+            let directive = trim_csp_ascii(raw_directive);
+            if directive.is_empty() {
+                continue;
+            }
+            let (name, rest) = next_csp_token(directive);
+            let target = if name.eq_ignore_ascii_case(b"default-src") {
+                &mut policy.default_src
+            } else if name.eq_ignore_ascii_case(b"script-src") {
+                &mut policy.script_src
+            } else if name.eq_ignore_ascii_case(b"style-src") {
+                &mut policy.style_src
+            } else if name.eq_ignore_ascii_case(b"img-src") {
+                &mut policy.img_src
+            } else {
+                continue;
+            };
+            if target.present {
+                continue;
+            }
+            target.present = true;
+
+            let mut cursor = rest;
+            while !cursor.is_empty() {
+                let (token, tail) = next_csp_token(cursor);
+                cursor = tail;
+                if token.is_empty() {
+                    break;
+                }
+                if token.eq_ignore_ascii_case(b"'none'") {
+                    target.none = true;
+                } else if token.eq_ignore_ascii_case(b"'self'") {
+                    target.allow_self = true;
+                } else if token.eq_ignore_ascii_case(b"'unsafe-inline'") {
+                    target.unsafe_inline = true;
+                } else if token.eq_ignore_ascii_case(b"https:") {
+                    target.allow_https = true;
+                } else if token.eq_ignore_ascii_case(b"http:") {
+                    target.allow_http = true;
+                } else if token == b"*" {
+                    target.allow_wildcard = true;
+                } else if token.starts_with(b"'") {
+                    // Other quoted expressions ('unsafe-eval', 'strict-dynamic',
+                    // 'nonce-...', 'sha256-...') are not hostnames and must not
+                    // be stored as host tokens.
+                    continue;
+                } else if is_scheme_only_source(token) {
+                    // Unhandled scheme-only sources like data:, blob:, ws:
+                    continue;
+                } else {
+                    target.push_host(token);
+                }
+            }
+        }
+        policy
+    }
+
+    /// Tightens `self` with `other` by intersecting their effective directives
+    /// (e.g. when both an HTTP header and a `<meta>` CSP policy are present).
+    pub fn merge(&mut self, other: &Self) {
+        let merged_default = match (
+            self.default_src.present.then_some(self.default_src),
+            other.default_src.present.then_some(other.default_src),
+        ) {
+            (Some(a), Some(b)) => intersect_csp_directives(&a, &b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => CspDirective::UNSET,
+        };
+        let merged_script = merge_effective_directive(
+            self.effective_script(),
+            other.effective_script(),
+        );
+        let merged_style = merge_effective_directive(
+            self.effective_style(),
+            other.effective_style(),
+        );
+        let merged_img = merge_effective_directive(
+            self.effective_image(),
+            other.effective_image(),
+        );
+        self.default_src = merged_default;
+        self.script_src = merged_script;
+        self.style_src = merged_style;
+        self.img_src = merged_img;
+    }
+
+    fn effective_script(&self) -> Option<CspDirective> {
+        if self.script_src.present {
+            Some(self.script_src)
+        } else if self.default_src.present {
+            Some(self.default_src)
+        } else {
+            None
+        }
+    }
+
+    fn effective_style(&self) -> Option<CspDirective> {
+        if self.style_src.present {
+            Some(self.style_src)
+        } else if self.default_src.present {
+            Some(self.default_src)
+        } else {
+            None
+        }
+    }
+
+    fn effective_image(&self) -> Option<CspDirective> {
+        if self.img_src.present {
+            Some(self.img_src)
+        } else if self.default_src.present {
+            Some(self.default_src)
+        } else {
+            None
+        }
+    }
+
+    pub fn allows_inline_script(&self) -> bool {
+        let Some(dir) = self.effective_script() else {
+            return true;
+        };
+        if dir.none {
+            return false;
+        }
+        dir.unsafe_inline
+    }
+
+    pub fn allows_script_url(&self, page_url: &[u8], target_url: &[u8]) -> bool {
+        directive_allows_url(self.effective_script(), page_url, target_url)
+    }
+
+    pub fn allows_style_url(&self, page_url: &[u8], target_url: &[u8]) -> bool {
+        directive_allows_url(self.effective_style(), page_url, target_url)
+    }
+
+    pub fn allows_image_url(&self, page_url: &[u8], target_url: &[u8]) -> bool {
+        directive_allows_url(self.effective_image(), page_url, target_url)
+    }
+}
+
+fn trim_csp_ascii(raw: &[u8]) -> &[u8] {
+    let mut start = 0;
+    let mut end = raw.len();
+    while start < end && raw[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    while end > start && raw[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    &raw[start..end]
+}
+
+fn next_csp_token(raw: &[u8]) -> (&[u8], &[u8]) {
+    let trimmed = trim_csp_ascii(raw);
+    let end = trimmed
+        .iter()
+        .position(|&b| b.is_ascii_whitespace())
+        .unwrap_or(trimmed.len());
+    (&trimmed[..end], trim_csp_ascii(&trimmed[end..]))
+}
+
+fn is_scheme_only_source(token: &[u8]) -> bool {
+    if !token.ends_with(b":") || token.len() < 2 {
+        return false;
+    }
+    let scheme = &token[..token.len() - 1];
+    scheme[0].is_ascii_alphabetic()
+        && scheme
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn merge_effective_directive(
+    a: Option<CspDirective>,
+    b: Option<CspDirective>,
+) -> CspDirective {
+    match (a, b) {
+        (Some(da), Some(db)) => intersect_csp_directives(&da, &db),
+        (Some(da), None) => da,
+        (None, Some(db)) => db,
+        (None, None) => CspDirective::UNSET,
+    }
+}
+
+fn intersect_csp_directives(a: &CspDirective, b: &CspDirective) -> CspDirective {
+    let mut out = CspDirective::UNSET;
+    out.present = true;
+    if a.none || b.none {
+        out.none = true;
+        return out;
+    }
+    out.unsafe_inline = a.unsafe_inline && b.unsafe_inline;
+    out.allow_wildcard = a.allow_wildcard && b.allow_wildcard;
+    out.allow_self = (a.allow_self && (b.allow_self || b.allow_wildcard))
+        || (b.allow_self && a.allow_wildcard);
+    out.allow_https = (a.allow_https || a.allow_wildcard) && (b.allow_https || b.allow_wildcard);
+    out.allow_http = (a.allow_http || a.allow_wildcard) && (b.allow_http || b.allow_wildcard);
+
+    let a_count = (a.host_count as usize).min(CSP_MAX_HOSTS);
+    let b_count = (b.host_count as usize).min(CSP_MAX_HOSTS);
+    for i in 0..a_count {
+        let ha = a.host_at(i);
+        if directive_subsumes_host_token(b, ha) {
+            out.push_host(ha);
+        }
+    }
+    for j in 0..b_count {
+        let hb = b.host_at(j);
+        if directive_subsumes_host_token(a, hb) {
+            out.push_host(hb);
+        }
+    }
+    out
+}
+
+fn directive_subsumes_host_token(dir: &CspDirective, token: &[u8]) -> bool {
+    if dir.none {
+        return false;
+    }
+    if dir.allow_wildcard {
+        return true;
+    }
+    let (tok_scheme, _, _, _) = parse_csp_host_token(token);
+    if tok_scheme == Some(UriScheme::Https) && dir.allow_https {
+        return true;
+    }
+    if tok_scheme == Some(UriScheme::Http) && dir.allow_http {
+        return true;
+    }
+    let count = (dir.host_count as usize).min(CSP_MAX_HOSTS);
+    for i in 0..count {
+        let candidate = dir.host_at(i);
+        if host_token_subsumes(candidate, token) {
+            return true;
+        }
+    }
+    false
+}
+
+fn host_token_subsumes(broader: &[u8], narrower: &[u8]) -> bool {
+    let (b_scheme, b_host, b_port, b_path) = parse_csp_host_token(broader);
+    let (n_scheme, n_host, n_port, n_path) = parse_csp_host_token(narrower);
+    if b_host.is_empty() || n_host.is_empty() {
+        return false;
+    }
+    if let Some(bs) = b_scheme {
+        match n_scheme {
+            Some(ns) if ns != bs => return false,
+            None => return false,
+            _ => {}
+        }
+    }
+    match (b_port, n_port) {
+        (None, Some(Some(_))) | (Some(Some(_)), None) => return false,
+        (Some(Some(bp)), Some(Some(np))) if bp != np => return false,
+        (Some(Some(_)), Some(None)) => return false,
+        _ => {}
+    }
+    if let Some(bp) = b_path {
+        match n_path {
+            Some(np) if csp_path_matches(bp, np) => {}
+            _ => return false,
+        }
+    }
+    if b_host.starts_with(b"*.") {
+        let suffix = &b_host[2..];
+        if n_host.eq_ignore_ascii_case(b_host) {
+            return true;
+        }
+        if n_host.starts_with(b"*.") {
+            let n_suffix = &n_host[2..];
+            return n_suffix.len() > suffix.len() + 1
+                && n_suffix[n_suffix.len() - suffix.len() - 1] == b'.'
+                && n_suffix[n_suffix.len() - suffix.len()..].eq_ignore_ascii_case(suffix);
+        }
+        return n_host.len() > suffix.len() + 1
+            && n_host[n_host.len() - suffix.len() - 1] == b'.'
+            && n_host[n_host.len() - suffix.len()..].eq_ignore_ascii_case(suffix);
+    }
+    b_host.eq_ignore_ascii_case(n_host)
+}
+
+fn has_non_http_scheme(url: &[u8]) -> bool {
+    if (url.len() >= 7 && url[..7].eq_ignore_ascii_case(b"http://"))
+        || (url.len() >= 8 && url[..8].eq_ignore_ascii_case(b"https://"))
+    {
+        return false;
+    }
+    let Some(colon) = url.iter().position(|&b| b == b':') else {
+        return false;
+    };
+    let delim = url
+        .iter()
+        .position(|&b| matches!(b, b'/' | b'?' | b'#'))
+        .unwrap_or(url.len());
+    if colon == 0 || colon >= delim {
+        return false;
+    }
+    let scheme = &url[..colon];
+    scheme[0].is_ascii_alphabetic()
+        && scheme
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn directive_allows_url(dir: Option<CspDirective>, page_url: &[u8], target_url: &[u8]) -> bool {
+    let Some(dir) = dir else {
+        return true;
+    };
+    if dir.none {
+        return false;
+    }
+    let target_trimmed = trim_csp_ascii(target_url);
+    if target_trimmed.is_empty() || has_non_http_scheme(target_trimmed) {
+        return false;
+    }
+
+    let mut resolved = [0u8; MAX_URL_BYTES];
+    let effective_target = if (target_trimmed.len() >= 7
+        && target_trimmed[..7].eq_ignore_ascii_case(b"http://"))
+        || (target_trimmed.len() >= 8 && target_trimmed[..8].eq_ignore_ascii_case(b"https://"))
+    {
+        target_trimmed
+    } else {
+        let Some(len) = resolve_url(page_url, target_trimmed, &mut resolved) else {
+            return false;
+        };
+        &resolved[..len]
+    };
+
+    let page = parse_uri(page_url);
+    let target = parse_uri(effective_target);
+    if target.host.is_empty() || !matches!(target.scheme, UriScheme::Http | UriScheme::Https) {
+        return false;
+    }
+    if dir.allow_wildcard {
+        return true;
+    }
+    if dir.allow_self
+        && !page.host.is_empty()
+        && page.scheme == target.scheme
+        && page.host.eq_ignore_ascii_case(target.host)
+        && page.port == target.port
+    {
+        return true;
+    }
+    if dir.allow_https && target.scheme == UriScheme::Https {
+        return true;
+    }
+    if dir.allow_http && target.scheme == UriScheme::Http {
+        return true;
+    }
+    let count = (dir.host_count as usize).min(CSP_MAX_HOSTS);
+    for i in 0..count {
+        if host_token_matches_target(dir.host_at(i), &page, &target) {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_csp_host_token(token: &[u8]) -> (Option<UriScheme>, &[u8], Option<Option<u16>>, Option<&[u8]>) {
+    let (scheme, rest) = if token.len() >= 8 && token[..8].eq_ignore_ascii_case(b"https://") {
+        (Some(UriScheme::Https), &token[8..])
+    } else if token.len() >= 7 && token[..7].eq_ignore_ascii_case(b"http://") {
+        (Some(UriScheme::Http), &token[7..])
+    } else {
+        (None, token)
+    };
+    let (authority, path) = match rest.iter().position(|&b| matches!(b, b'/' | b'?' | b'#')) {
+        Some(pos) => {
+            let p = &rest[pos..];
+            (&rest[..pos], if p == b"/" { None } else { Some(p) })
+        }
+        None => (rest, None),
+    };
+    let (host, port) = if authority.starts_with(b"[") {
+        match authority.iter().position(|&b| b == b']') {
+            Some(close) => {
+                let host = &authority[..=close];
+                let after = &authority[close + 1..];
+                if let Some(port_bytes) = after.strip_prefix(b":") {
+                    (host, parse_csp_port(port_bytes))
+                } else {
+                    (host, None)
+                }
+            }
+            None => (authority, None),
+        }
+    } else if let Some(colon) = authority.iter().rposition(|&b| b == b':') {
+        (&authority[..colon], parse_csp_port(&authority[colon + 1..]))
+    } else {
+        (authority, None)
+    };
+    (scheme, host, port, path)
+}
+
+fn parse_csp_port(bytes: &[u8]) -> Option<Option<u16>> {
+    if bytes == b"*" {
+        return Some(None);
+    }
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut val = 0u32;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.saturating_mul(10).saturating_add((b - b'0') as u32);
+        if val > 65535 {
+            return None;
+        }
+    }
+    Some(Some(val as u16))
+}
+
+fn csp_path_matches(rule_path: &[u8], target_path: &[u8]) -> bool {
+    let target = if target_path.is_empty() {
+        b"/" as &[u8]
+    } else {
+        target_path
+    };
+    if rule_path.ends_with(b"/") {
+        target.starts_with(rule_path)
+    } else {
+        target == rule_path
+            || (target.starts_with(rule_path) && target.get(rule_path.len()) == Some(&b'/'))
+    }
+}
+
+fn host_token_matches_target(
+    token: &[u8],
+    page: &crate::ParsedUri<'_>,
+    target: &crate::ParsedUri<'_>,
+) -> bool {
+    let (token_scheme, token_host, token_port, token_path) = parse_csp_host_token(token);
+    if token_host.is_empty() {
+        return false;
+    }
+    match token_scheme {
+        Some(s) => {
+            if target.scheme != s {
+                return false;
+            }
+        }
+        None => {
+            if page.scheme == UriScheme::Https && target.scheme != UriScheme::Https {
+                return false;
+            }
+            if page.scheme == UriScheme::Http
+                && !matches!(target.scheme, UriScheme::Http | UriScheme::Https)
+            {
+                return false;
+            }
+        }
+    }
+    match token_port {
+        None => {
+            if target.port != target.scheme.default_port() {
+                return false;
+            }
+        }
+        Some(None) => {}
+        Some(Some(p)) => {
+            if target.port != p {
+                return false;
+            }
+        }
+    }
+    if let Some(rule_path) = token_path {
+        if !csp_path_matches(rule_path, target.path) {
+            return false;
+        }
+    }
+    if token_host.starts_with(b"*.") {
+        let suffix = &token_host[2..];
+        !suffix.is_empty()
+            && target.host.len() > suffix.len() + 1
+            && target.host[target.host.len() - suffix.len() - 1] == b'.'
+            && target.host[target.host.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+    } else {
+        target.host.eq_ignore_ascii_case(token_host)
     }
 }
 
@@ -3507,5 +4170,144 @@ mod tests {
 
         let mut unterminated = *b"5\r\nHello\r\n";
         assert_eq!(decode_chunked_body_in_place(&mut unterminated), Err(()));
+    }
+
+    #[test]
+    fn unrecognized_samesite_keeps_lax_default_instead_of_none() {
+        let mut jar = CookieJar::new();
+        assert_eq!(
+            jar.store(
+                b"http://service.example.com/",
+                b"c_bad=1; SameSite=bogus",
+                1000
+            ),
+            CookieOutcome::Stored,
+            "unrecognized SameSite must stay Lax (not downgrade to None which requires Secure)"
+        );
+        assert_eq!(jar.cookie(0).unwrap().same_site(), SameSitePolicy::Lax);
+
+        let mut jar2 = CookieJar::new();
+        assert_eq!(
+            jar2.store(
+                b"https://service.example.com/",
+                b"c_empty=1; SameSite=",
+                1000
+            ),
+            CookieOutcome::Stored
+        );
+        assert_eq!(jar2.cookie(0).unwrap().same_site(), SameSitePolicy::Lax);
+
+        // Cross-site subresource request must NOT send the Lax-defaulted cookie.
+        let mut out = [0u8; 128];
+        let n = jar2.header_for_request(
+            b"https://service.example.com/api",
+            true,
+            false,
+            true,
+            1000,
+            &mut out,
+        );
+        assert_eq!(n, 0);
+
+        // Cross-site top-level safe GET navigation MAY send the Lax cookie.
+        let n = jar2.header_for_request(
+            b"https://service.example.com/home",
+            true,
+            true,
+            true,
+            1000,
+            &mut out,
+        );
+        assert_eq!(&out[..n], b"c_empty=1");
+    }
+
+    #[test]
+    fn csp_policy_unrestricted_and_directive_fallback() {
+        let page = b"https://app.example.com/index.html";
+        let open = CspPolicy::UNRESTRICTED;
+        assert!(open.allows_inline_script());
+        assert!(open.allows_script_url(page, b"https://cdn.other.test/a.js"));
+        assert!(open.allows_style_url(page, b"https://cdn.other.test/a.css"));
+        assert!(open.allows_image_url(page, b"https://cdn.other.test/a.png"));
+
+        let policy = CspPolicy::parse(
+            b"default-src 'none'; script-src 'self' https://cdn.example.com; img-src https: *.img.test",
+        );
+        assert!(!policy.allows_inline_script());
+        assert!(policy.allows_script_url(page, b"/app.js"));
+        assert!(policy.allows_script_url(page, b"https://cdn.example.com/lib.js"));
+        assert!(!policy.allows_script_url(page, b"http://cdn.example.com/lib.js"));
+        assert!(!policy.allows_script_url(page, b"https://evil.test/x.js"));
+        assert!(!policy.allows_script_url(page, b"javascript:alert(1)"));
+
+        // style-src falls back to default-src ('none')
+        assert!(!policy.allows_style_url(page, b"https://app.example.com/site.css"));
+
+        // img-src allows https: and subdomains of img.test
+        assert!(policy.allows_image_url(page, b"https://anywhere.test/pic.png"));
+        assert!(policy.allows_image_url(page, b"https://a.img.test/pic.png"));
+        assert!(!policy.allows_image_url(page, b"http://anywhere.test/pic.png"));
+        assert!(!policy.allows_image_url(page, b"data:image/png;base64,AAAA"));
+    }
+
+    #[test]
+    fn csp_policy_unsafe_inline_and_merge_tightening() {
+        let page = b"https://app.example.com/";
+        let mut header_policy =
+            CspPolicy::parse(b"default-src 'self' 'unsafe-inline' https://a.test https://b.test");
+        assert!(header_policy.allows_inline_script());
+
+        let meta_policy = CspPolicy::parse(b"script-src 'self' https://b.test");
+        header_policy.merge(&meta_policy);
+
+        // Merged script-src drops 'unsafe-inline' and https://a.test, keeping 'self' and https://b.test.
+        assert!(!header_policy.allows_inline_script());
+        assert!(header_policy.allows_script_url(page, b"https://app.example.com/x.js"));
+        assert!(header_policy.allows_script_url(page, b"https://b.test/x.js"));
+        assert!(!header_policy.allows_script_url(page, b"https://a.test/x.js"));
+
+        // Image and style still keep header_policy's default-src restrictions.
+        assert!(header_policy.allows_image_url(page, b"https://a.test/i.png"));
+        assert!(!header_policy.allows_image_url(page, b"https://evil.test/i.png"));
+
+        // Merging with 'none' locks down even if the other policy had hosts.
+        let none_policy = CspPolicy::parse(b"default-src 'none'");
+        header_policy.merge(&none_policy);
+        assert!(!header_policy.allows_script_url(page, b"https://b.test/x.js"));
+        assert!(!header_policy.allows_image_url(page, b"https://a.test/i.png"));
+    }
+
+    #[test]
+    fn format_http_request_supports_cookies_validators_and_post_bodies() {
+        let mut out = [0u8; 1024];
+        let req = HttpRequest {
+            method: HttpMethod::Post,
+            host: b"api.example.com",
+            path: b"/submit?step=2",
+            body: b"name=ada&ok=1",
+            content_type: b"application/x-www-form-urlencoded",
+            cookie: b"sid=xyz; theme=dark\r\nEvil: injected",
+            if_none_match: b"\"etag-1\"",
+            if_modified_since: b"Wed, 21 Oct 2015 07:28:00 GMT",
+            accept_gzip: true,
+        };
+        let n = format_http_request(&req, &mut out);
+        let text = core::str::from_utf8(&out[..n]).unwrap();
+        assert!(text.starts_with("POST /submit?step=2 HTTP/1.1\r\nHost: api.example.com\r\n"));
+        assert!(text.contains("Accept-Encoding: gzip, deflate\r\n"));
+        assert!(text.contains("Cookie: sid=xyz; theme=darkEvil: injected\r\n"));
+        assert!(!text.contains("\r\nEvil:"));
+        assert!(text.contains("If-None-Match: \"etag-1\"\r\n"));
+        assert!(text.contains("If-Modified-Since: Wed, 21 Oct 2015 07:28:00 GMT\r\n"));
+        assert!(text.contains("Content-Type: application/x-www-form-urlencoded\r\n"));
+        assert!(text.contains("Content-Length: 13\r\n"));
+        assert!(text.ends_with("\r\n\r\nname=ada&ok=1"));
+
+        let get_req = HttpRequest::get(b"example.com", b"");
+        let n2 = format_http_request(&get_req, &mut out);
+        let text2 = core::str::from_utf8(&out[..n2]).unwrap();
+        assert!(text2.starts_with("GET / HTTP/1.1\r\nHost: example.com\r\n"));
+        assert!(!text2.contains("Content-Length:"));
+        assert!(text2.ends_with("\r\n\r\n"));
     }
 }

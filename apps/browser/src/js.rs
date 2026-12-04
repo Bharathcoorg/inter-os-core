@@ -84,6 +84,12 @@ struct JsTimer {
     cancelled: bool,
 }
 
+/// Maximum event listeners persisted across script runs for later user gestures.
+pub const MAX_PERSISTED_LISTENERS: usize = 32;
+
+/// Maximum retained script bytes for replaying persisted event listeners.
+pub const MAX_PERSISTED_SCRIPT_BYTES: usize = 4096;
+
 /// What one script run left behind.
 ///
 /// WHY the timers are reported: a timer with a delay outlives the run that
@@ -93,9 +99,204 @@ struct JsTimer {
 pub struct ScriptRun {
     pub value: JsValue,
     pub mutated: bool,
+    pub storage_mutated: bool,
     pub default_prevented: bool,
     pub timers: [ScheduledTimer; MAX_TIMERS],
     pub timer_count: usize,
+}
+
+/// One `addEventListener` registration persisted across script runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PersistedListener {
+    pub node: NodeId,
+    pub event: [u8; MAX_EVENT_NAME_LEN],
+    pub event_len: u8,
+    pub handler: [u8; 32],
+    pub handler_len: u8,
+    pub capture: bool,
+}
+
+impl PersistedListener {
+    pub const EMPTY: Self = Self {
+        node: NO_NODE,
+        event: [0; MAX_EVENT_NAME_LEN],
+        event_len: 0,
+        handler: [0; 32],
+        handler_len: 0,
+        capture: false,
+    };
+}
+
+/// Zero-heap, fixed-size store of DOM event listeners and top-level script
+/// state retained across runs for later user gestures (`click`, `submit`,
+/// `input`, `change`).
+#[derive(Clone, Copy)]
+pub struct PersistedListeners {
+    entries: [PersistedListener; MAX_PERSISTED_LISTENERS],
+    count: usize,
+    script: [u8; MAX_PERSISTED_SCRIPT_BYTES],
+    script_len: usize,
+    vars: [JsVar; MAX_VARS],
+    var_count: usize,
+    anon_count: u16,
+}
+
+impl PersistedListeners {
+    pub const fn new() -> Self {
+        Self {
+            entries: [PersistedListener::EMPTY; MAX_PERSISTED_LISTENERS],
+            count: 0,
+            script: [0; MAX_PERSISTED_SCRIPT_BYTES],
+            script_len: 0,
+            vars: [JsVar {
+                name: [0; 32],
+                name_len: 0,
+                val: JsValue::Undefined,
+            }; MAX_VARS],
+            var_count: 0,
+            anon_count: 0,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.entries = [PersistedListener::EMPTY; MAX_PERSISTED_LISTENERS];
+        self.count = 0;
+        self.script_len = 0;
+        self.var_count = 0;
+        self.anon_count = 0;
+    }
+
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    pub fn has_listener(&self, dom: &Dom, target: NodeId, event: &[u8]) -> bool {
+        if self.count == 0 || self.script_len == 0 || (target as usize) >= dom.node_count() {
+            return false;
+        }
+        let limit = dom.node_count();
+        let root = dom.root();
+        let mut cur = Some(target);
+        let mut guard = 0usize;
+        while let Some(nid) = cur {
+            for i in 0..self.count {
+                let entry = &self.entries[i];
+                let elen = entry.event_len as usize;
+                if entry.node == nid && elen == event.len() && &entry.event[..elen] == event {
+                    return true;
+                }
+            }
+            if nid == root || guard >= limit {
+                break;
+            }
+            guard += 1;
+            cur = dom.parent(nid);
+        }
+        false
+    }
+
+    fn sync_vars_from_runtime(&mut self, runtime: &JsRuntime<'_>) {
+        self.var_count = 0;
+        for i in 0..runtime.var_count {
+            let v = runtime.vars[i];
+            if matches!(
+                v.val,
+                JsValue::Function(_) | JsValue::Array(_) | JsValue::Event(_)
+            ) {
+                continue;
+            }
+            if self.var_count < MAX_VARS {
+                self.vars[self.var_count] = v;
+                self.var_count += 1;
+            }
+        }
+    }
+
+    fn capture_from_runtime(
+        &mut self,
+        runtime: &JsRuntime<'_>,
+        script: &[u8],
+        anon_count: u16,
+    ) -> Result<(), JsError> {
+        self.sync_vars_from_runtime(runtime);
+        if runtime.listener_count == 0 {
+            return Ok(());
+        }
+        let sep = usize::from(self.script_len > 0);
+        if sep + script.len() > MAX_PERSISTED_SCRIPT_BYTES.saturating_sub(self.script_len) {
+            return Err(JsError::CapacityExceeded);
+        }
+        if sep > 0 {
+            self.script[self.script_len] = b'\n';
+            self.script_len += 1;
+        }
+        self.script[self.script_len..self.script_len + script.len()].copy_from_slice(script);
+        self.script_len += script.len();
+        self.anon_count = anon_count;
+
+        for i in 0..runtime.listener_count {
+            let listener = runtime.listeners[i];
+            let fn_idx = listener.fn_id as usize;
+            if fn_idx >= runtime.function_count {
+                continue;
+            }
+            let fndef = runtime.functions[fn_idx];
+            if fndef.name_len == 0 {
+                continue;
+            }
+            let mut exists = false;
+            for k in 0..self.count {
+                let e = &self.entries[k];
+                if e.node == listener.node
+                    && e.event_len == listener.event_len
+                    && &e.event[..e.event_len as usize]
+                        == &listener.event[..listener.event_len as usize]
+                    && e.handler_len == fndef.name_len
+                    && &e.handler[..e.handler_len as usize]
+                        == &fndef.name[..fndef.name_len as usize]
+                    && e.capture == listener.capture
+                {
+                    exists = true;
+                    break;
+                }
+            }
+            if exists {
+                continue;
+            }
+            if self.count >= MAX_PERSISTED_LISTENERS {
+                return Err(JsError::CapacityExceeded);
+            }
+            self.entries[self.count] = PersistedListener {
+                node: listener.node,
+                event: listener.event,
+                event_len: listener.event_len,
+                handler: fndef.name,
+                handler_len: fndef.name_len,
+                capture: listener.capture,
+            };
+            self.count += 1;
+        }
+        Ok(())
+    }
+}
+
+impl Default for PersistedListeners {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Outcome of dispatching a persisted event listener against the DOM and storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PersistedDispatchResult {
+    pub fired: usize,
+    pub mutated: bool,
+    pub storage_mutated: bool,
+    pub default_prevented: bool,
 }
 
 /// Bounded JavaScript value.
@@ -609,6 +810,13 @@ pub enum ExprKind {
         elements_start: usize,
         elements_count: u8,
     },
+    FunctionExpr {
+        name: [u8; 32],
+        name_len: u8,
+        params_start: usize,
+        params_count: u8,
+        body: usize,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -672,6 +880,7 @@ pub struct Parser<'a> {
     params_lens: [u8; 32],
     params_count: usize,
     depth: usize,
+    anon_count: u16,
 }
 
 /// Nesting limit for expression parsing. Each paren/bracket level recurses
@@ -679,8 +888,74 @@ pub struct Parser<'a> {
 /// node pool could drive the stack past its budget.
 const MAX_PARSE_DEPTH: usize = 128;
 
+fn append_js_str(val: &JsValue, out: &mut [u8; MAX_STR_LEN], start: usize) -> usize {
+    if start >= out.len() {
+        return out.len();
+    }
+    if let JsValue::Number(n) = val {
+        let mut digits = [0u8; 24];
+        let mut dlen = 0usize;
+        let neg = *n < 0;
+        let mut mag = n.unsigned_abs();
+        if mag == 0 {
+            digits[0] = b'0';
+            dlen = 1;
+        } else {
+            while mag > 0 {
+                digits[dlen] = b'0' + (mag % 10) as u8;
+                dlen += 1;
+                mag /= 10;
+            }
+        }
+        let mut pos = start;
+        if neg && pos < out.len() {
+            out[pos] = b'-';
+            pos += 1;
+        }
+        while dlen > 0 && pos < out.len() {
+            dlen -= 1;
+            out[pos] = digits[dlen];
+            pos += 1;
+        }
+        return pos;
+    }
+    let bytes = val.as_str().as_bytes();
+    let take = bytes.len().min(out.len() - start);
+    out[start..start + take].copy_from_slice(&bytes[..take]);
+    start + take
+}
+
+fn format_anon_fn_name(id: u16, out: &mut [u8; 32]) -> u8 {
+    let prefix = b"__anon_";
+    out[..prefix.len()].copy_from_slice(prefix);
+    let mut digits = [0u8; 6];
+    let mut dlen = 0usize;
+    let mut n = id;
+    if n == 0 {
+        digits[0] = b'0';
+        dlen = 1;
+    } else {
+        while n > 0 {
+            digits[dlen] = b'0' + (n % 10) as u8;
+            dlen += 1;
+            n /= 10;
+        }
+    }
+    let mut pos = prefix.len();
+    while dlen > 0 {
+        dlen -= 1;
+        out[pos] = digits[dlen];
+        pos += 1;
+    }
+    pos as u8
+}
+
 impl<'a> Parser<'a> {
-    pub fn new(mut lexer: Lexer<'a>) -> Result<Self, JsError> {
+    pub fn new(lexer: Lexer<'a>) -> Result<Self, JsError> {
+        Self::new_with_anon_offset(lexer, 0)
+    }
+
+    fn new_with_anon_offset(mut lexer: Lexer<'a>, anon_offset: u16) -> Result<Self, JsError> {
         let curr = lexer.next_token()?;
         Ok(Self {
             lexer,
@@ -695,7 +970,47 @@ impl<'a> Parser<'a> {
             params_lens: [0; 32],
             params_count: 0,
             depth: 0,
+            anon_count: anon_offset,
         })
+    }
+
+    fn parse_function_params_and_body(&mut self) -> Result<(usize, u8, usize), JsError> {
+        if self.curr.kind != TokenKind::LParen {
+            return Err(JsError::UnexpectedToken);
+        }
+        self.advance()?;
+        let params_start = self.params_count;
+        let mut pcount = 0u8;
+        while self.curr.kind != TokenKind::RParen && self.curr.kind != TokenKind::Eof {
+            let ptok = self.advance()?;
+            if ptok.kind != TokenKind::Ident {
+                return Err(JsError::UnexpectedToken);
+            }
+            if self.params_count >= self.params_pool.len() {
+                return Err(JsError::CapacityExceeded);
+            }
+            let mut pname = [0u8; 32];
+            let plen = ptok.slice.len().min(32);
+            pname[..plen].copy_from_slice(&ptok.slice[..plen]);
+            self.params_pool[self.params_count] = pname;
+            self.params_lens[self.params_count] = plen as u8;
+            self.params_count += 1;
+            pcount += 1;
+            if self.curr.kind == TokenKind::Comma {
+                self.advance()?;
+            } else {
+                break;
+            }
+        }
+        if self.curr.kind != TokenKind::RParen {
+            return Err(JsError::UnexpectedToken);
+        }
+        self.advance()?;
+        if self.curr.kind != TokenKind::LBrace {
+            return Err(JsError::UnexpectedToken);
+        }
+        let body = self.parse_stmt()?;
+        Ok((params_start, pcount, body))
     }
 
     fn advance(&mut self) -> Result<Token<'a>, JsError> {
@@ -870,42 +1185,7 @@ impl<'a> Parser<'a> {
                 let mut name = [0u8; 32];
                 let nlen = tok.slice.len().min(32);
                 name[..nlen].copy_from_slice(&tok.slice[..nlen]);
-
-                if self.curr.kind != TokenKind::LParen {
-                    return Err(JsError::UnexpectedToken);
-                }
-                self.advance()?;
-                let params_start = self.params_count;
-                let mut pcount = 0u8;
-                while self.curr.kind != TokenKind::RParen && self.curr.kind != TokenKind::Eof {
-                    let ptok = self.advance()?;
-                    if ptok.kind != TokenKind::Ident {
-                        return Err(JsError::UnexpectedToken);
-                    }
-                    if self.params_count >= self.params_pool.len() {
-                        return Err(JsError::CapacityExceeded);
-                    }
-                    let mut pname = [0u8; 32];
-                    let plen = ptok.slice.len().min(32);
-                    pname[..plen].copy_from_slice(&ptok.slice[..plen]);
-                    self.params_pool[self.params_count] = pname;
-                    self.params_lens[self.params_count] = plen as u8;
-                    self.params_count += 1;
-                    pcount += 1;
-                    if self.curr.kind == TokenKind::Comma {
-                        self.advance()?;
-                    } else {
-                        break;
-                    }
-                }
-                if self.curr.kind != TokenKind::RParen {
-                    return Err(JsError::UnexpectedToken);
-                }
-                self.advance()?;
-                if self.curr.kind != TokenKind::LBrace {
-                    return Err(JsError::UnexpectedToken);
-                }
-                let body = self.parse_stmt()?;
+                let (params_start, pcount, body) = self.parse_function_params_and_body()?;
                 self.alloc_stmt(StmtKind::FunctionDecl {
                     name,
                     name_len: nlen as u8,
@@ -1078,15 +1358,14 @@ impl<'a> Parser<'a> {
                 })?;
             } else if self.curr.kind == TokenKind::LParen {
                 self.advance()?;
-                let args_start = self.args_count;
-                let mut count = 0u8;
+                let mut local_args = [0usize; MAX_ARGS];
+                let mut count = 0usize;
                 while self.curr.kind != TokenKind::RParen && self.curr.kind != TokenKind::Eof {
-                    let arg = self.parse_expr()?;
-                    if self.args_count >= self.args_pool.len() || count >= MAX_ARGS as u8 {
+                    if count >= MAX_ARGS {
                         return Err(JsError::CapacityExceeded);
                     }
-                    self.args_pool[self.args_count] = arg;
-                    self.args_count += 1;
+                    let arg = self.parse_expr()?;
+                    local_args[count] = arg;
                     count += 1;
                     if self.curr.kind == TokenKind::Comma {
                         self.advance()?;
@@ -1098,10 +1377,16 @@ impl<'a> Parser<'a> {
                     return Err(JsError::UnexpectedToken);
                 }
                 self.advance()?;
+                let args_start = self.args_count;
+                if self.args_count + count > self.args_pool.len() {
+                    return Err(JsError::CapacityExceeded);
+                }
+                self.args_pool[args_start..args_start + count].copy_from_slice(&local_args[..count]);
+                self.args_count += count;
                 expr = self.alloc_expr(ExprKind::Call {
                     callee: expr,
                     args_start,
-                    args_count: count,
+                    args_count: count as u8,
                 })?;
             } else if self.curr.kind == TokenKind::LBracket {
                 self.advance()?;
@@ -1169,15 +1454,15 @@ impl<'a> Parser<'a> {
             TokenKind::LBracket => {
                 self.enter_nested()?;
                 self.advance()?;
-                let start = self.args_count;
-                let mut count = 0u8;
+                let mut local_elems = [0usize; MAX_ARGS];
+                let mut count = 0usize;
                 while self.curr.kind != TokenKind::RBracket && self.curr.kind != TokenKind::Eof {
-                    let elem = self.parse_expr()?;
-                    if self.args_count >= self.args_pool.len() || count >= MAX_ARGS as u8 {
+                    if count >= MAX_ARGS {
+                        self.depth -= 1;
                         return Err(JsError::CapacityExceeded);
                     }
-                    self.args_pool[self.args_count] = elem;
-                    self.args_count += 1;
+                    let elem = self.parse_expr()?;
+                    local_elems[count] = elem;
                     count += 1;
                     if self.curr.kind == TokenKind::Comma {
                         self.advance()?;
@@ -1191,9 +1476,40 @@ impl<'a> Parser<'a> {
                 }
                 self.advance()?;
                 self.depth -= 1;
+                let start = self.args_count;
+                if self.args_count + count > self.args_pool.len() {
+                    return Err(JsError::CapacityExceeded);
+                }
+                self.args_pool[start..start + count].copy_from_slice(&local_elems[..count]);
+                self.args_count += count;
                 self.alloc_expr(ExprKind::Array {
                     elements_start: start,
-                    elements_count: count,
+                    elements_count: count as u8,
+                })
+            }
+            TokenKind::Function => {
+                self.enter_nested()?;
+                self.advance()?;
+                let mut name = [0u8; 32];
+                let nlen = if self.curr.kind == TokenKind::Ident {
+                    let tok = self.advance()?;
+                    let len = tok.slice.len().min(32);
+                    name[..len].copy_from_slice(&tok.slice[..len]);
+                    len as u8
+                } else {
+                    let len = format_anon_fn_name(self.anon_count, &mut name);
+                    self.anon_count = self.anon_count.wrapping_add(1);
+                    len
+                };
+                let parsed = self.parse_function_params_and_body();
+                self.depth -= 1;
+                let (params_start, params_count, body) = parsed?;
+                self.alloc_expr(ExprKind::FunctionExpr {
+                    name,
+                    name_len: nlen,
+                    params_start,
+                    params_count,
+                    body,
                 })
             }
             _ => Err(JsError::UnexpectedToken),
@@ -1311,6 +1627,7 @@ pub struct JsRuntime<'a> {
     dom: &'a mut Dom,
     remaining_steps: usize,
     mutated: bool,
+    storage_mutated: bool,
 }
 
 impl<'a> JsRuntime<'a> {
@@ -1360,11 +1677,16 @@ impl<'a> JsRuntime<'a> {
             dom,
             remaining_steps: step_budget,
             mutated: false,
+            storage_mutated: false,
         }
     }
 
     pub fn dom_mutated(&self) -> bool {
         self.mutated
+    }
+
+    pub fn storage_mutated(&self) -> bool {
+        self.storage_mutated
     }
 
     /// Builds a runtime whose page may reach `storage` under `origin`.
@@ -1520,6 +1842,62 @@ impl<'a> JsRuntime<'a> {
             };
             if matches!(stmt_node.stmt, Some(StmtKind::FunctionDecl { .. })) {
                 self.eval_stmt(parser, stmt_id)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Registers every function declaration and function expression in the
+    /// parsed AST without executing top-level imperative statements.
+    fn eval_persisted_functions(&mut self, parser: &Parser) -> Result<(), JsError> {
+        for idx in 0..parser.node_count {
+            let node = &parser.nodes[idx];
+            if let Some(StmtKind::FunctionDecl {
+                name,
+                name_len,
+                params_start,
+                params_count,
+                body,
+            }) = node.stmt
+            {
+                if self.function_by_name(&name[..name_len as usize]).is_none() {
+                    if self.function_count >= MAX_FUNCTIONS {
+                        return Err(JsError::CapacityExceeded);
+                    }
+                    let fn_id = self.function_count;
+                    self.functions[fn_id] = JsFunctionDef {
+                        name,
+                        name_len,
+                        params_start,
+                        params_count,
+                        body,
+                    };
+                    self.function_count += 1;
+                    self.set_var(&name[..name_len as usize], JsValue::Function(fn_id as u8))?;
+                }
+            }
+            if let Some(ExprKind::FunctionExpr {
+                name,
+                name_len,
+                params_start,
+                params_count,
+                body,
+            }) = node.expr
+            {
+                if self.function_by_name(&name[..name_len as usize]).is_none() {
+                    if self.function_count >= MAX_FUNCTIONS {
+                        return Err(JsError::CapacityExceeded);
+                    }
+                    let fn_id = self.function_count;
+                    self.functions[fn_id] = JsFunctionDef {
+                        name,
+                        name_len,
+                        params_start,
+                        params_count,
+                        body,
+                    };
+                    self.function_count += 1;
+                }
             }
         }
         Ok(())
@@ -1750,15 +2128,9 @@ impl<'a> JsRuntime<'a> {
                         // String concatenation if either is string
                         if let (JsValue::String(..), _) | (_, JsValue::String(..)) = (l, r) {
                             let mut buf = [0u8; MAX_STR_LEN];
-                            let s1 = l.as_str();
-                            let s2 = r.as_str();
-                            let b1 = s1.as_bytes();
-                            let b2 = s2.as_bytes();
-                            let len1 = b1.len().min(MAX_STR_LEN);
-                            let len2 = b2.len().min(MAX_STR_LEN - len1);
-                            buf[..len1].copy_from_slice(&b1[..len1]);
-                            buf[len1..len1 + len2].copy_from_slice(&b2[..len2]);
-                            Ok(JsValue::String(buf, (len1 + len2) as u8))
+                            let mut pos = append_js_str(&l, &mut buf, 0);
+                            pos = append_js_str(&r, &mut buf, pos);
+                            Ok(JsValue::String(buf, pos as u8))
                         } else {
                             Ok(JsValue::Number(l.to_number().wrapping_add(r.to_number())))
                         }
@@ -2014,6 +2386,9 @@ impl<'a> JsRuntime<'a> {
                                     if outcome == crate::StorageOutcome::Refused {
                                         return Err(JsError::CapacityExceeded);
                                     }
+                                    if !session {
+                                        self.storage_mutated = true;
+                                    }
                                     return Ok(JsValue::Undefined);
                                 }
                                 b"getItem" => {
@@ -2033,11 +2408,17 @@ impl<'a> JsRuntime<'a> {
                                     let Some(key) = first else {
                                         return Err(JsError::TypeError);
                                     };
-                                    storage.remove(origin, key.as_str().as_bytes(), session);
+                                    if storage.remove(origin, key.as_str().as_bytes(), session)
+                                        && !session
+                                    {
+                                        self.storage_mutated = true;
+                                    }
                                     return Ok(JsValue::Undefined);
                                 }
                                 b"clear" => {
-                                    storage.clear_origin(origin, session);
+                                    if storage.clear_origin(origin, session) > 0 && !session {
+                                        self.storage_mutated = true;
+                                    }
                                     return Ok(JsValue::Undefined);
                                 }
                                 b"key" => {
@@ -2347,6 +2728,27 @@ impl<'a> JsRuntime<'a> {
                 self.array_count += 1;
                 Ok(JsValue::Array(aid as u8))
             }
+            ExprKind::FunctionExpr {
+                name,
+                name_len,
+                params_start,
+                params_count,
+                body,
+            } => {
+                if self.function_count >= MAX_FUNCTIONS {
+                    return Err(JsError::CapacityExceeded);
+                }
+                let fn_id = self.function_count;
+                self.functions[fn_id] = JsFunctionDef {
+                    name: *name,
+                    name_len: *name_len,
+                    params_start: *params_start,
+                    params_count: *params_count,
+                    body: *body,
+                };
+                self.function_count += 1;
+                Ok(JsValue::Function(fn_id as u8))
+            }
         }
     }
 
@@ -2421,6 +2823,16 @@ impl<'a> JsRuntime<'a> {
         target: NodeId,
         event: &[u8],
     ) -> Result<bool, JsError> {
+        let (prevented, _) = self.dispatch_event_on_counted(parser, target, event)?;
+        Ok(prevented)
+    }
+
+    fn dispatch_event_on_counted(
+        &mut self,
+        parser: &Parser,
+        target: NodeId,
+        event: &[u8],
+    ) -> Result<(bool, usize), JsError> {
         // The path is collected first so a handler that mutates the tree cannot
         // change it mid-dispatch.
         let mut path = [NO_NODE; 64];
@@ -2445,7 +2857,7 @@ impl<'a> JsRuntime<'a> {
             cur = self.dom.parent(nid);
         }
         if depth == 0 {
-            return Ok(false);
+            return Ok((false, 0));
         }
 
         // The event object handed to every handler. It lives in the runtime's
@@ -2478,6 +2890,7 @@ impl<'a> JsRuntime<'a> {
             }
         }
 
+        let mut fired = 0usize;
         for (position, node) in nodes[..node_count].iter().enumerate() {
             let is_target = position + 1 == depth && *node == path[0];
             let in_capture_phase = position + 1 < depth;
@@ -2499,6 +2912,7 @@ impl<'a> JsRuntime<'a> {
             }
             for k in 0..count {
                 self.invoke_function(parser, ids[k], &[event_value])?;
+                fired += 1;
                 if self.event_immediate_stopped(event_value) {
                     break;
                 }
@@ -2510,7 +2924,7 @@ impl<'a> JsRuntime<'a> {
 
         let prevented = self.event_default_prevented(event_value);
         self.end_event();
-        Ok(prevented)
+        Ok((prevented, fired))
     }
 
     /// Opens an event object for a dispatch and returns the value a handler
@@ -2795,6 +3209,23 @@ pub fn execute_script_with_mutations(
 /// WHY the origin travels with the store: the script may only reach the
 /// entries its own origin wrote, so the runtime is told which origin the
 /// page was served from and asks the store for that origin alone.
+/// Executes a script with the page's storage attached and reports whether the
+/// DOM or persistent storage was mutated.
+pub fn execute_script_with_storage_status(
+    script: &[u8],
+    dom: &mut Dom,
+    step_budget: usize,
+    storage: &mut crate::WebStorage,
+    origin: &[u8],
+) -> Result<(JsValue, bool, bool), JsError> {
+    let lexer = Lexer::new(script);
+    let mut parser = Parser::new(lexer)?;
+    let root = parser.parse_program()?;
+    let mut runtime = JsRuntime::with_storage(dom, step_budget, storage, origin);
+    let val = runtime.eval_program(&parser, root)?;
+    Ok((val, runtime.dom_mutated(), runtime.storage_mutated()))
+}
+
 pub fn execute_script_with_mutations_and_storage(
     script: &[u8],
     dom: &mut Dom,
@@ -2802,12 +3233,8 @@ pub fn execute_script_with_mutations_and_storage(
     storage: &mut crate::WebStorage,
     origin: &[u8],
 ) -> Result<(JsValue, bool), JsError> {
-    let lexer = Lexer::new(script);
-    let mut parser = Parser::new(lexer)?;
-    let root = parser.parse_program()?;
-    let mut runtime = JsRuntime::with_storage(dom, step_budget, storage, origin);
-    let val = runtime.eval_program(&parser, root)?;
-    Ok((val, runtime.dom_mutated()))
+    execute_script_with_storage_status(script, dom, step_budget, storage, origin)
+        .map(|(v, mutated, _)| (v, mutated))
 }
 
 /// Executes an inline JavaScript snippet against the browser's DOM.
@@ -2878,6 +3305,7 @@ pub fn execute_script_reporting(
     Ok(ScriptRun {
         value,
         mutated: runtime.dom_mutated(),
+        storage_mutated: runtime.storage_mutated(),
         default_prevented,
         timers,
         timer_count,
@@ -2909,9 +3337,101 @@ pub fn execute_script_reporting_with_storage(
     Ok(ScriptRun {
         value,
         mutated: runtime.dom_mutated(),
+        storage_mutated: runtime.storage_mutated(),
         default_prevented,
         timers,
         timer_count,
+    })
+}
+
+/// Runs a script, optionally attaching storage, dispatches `event`, and
+/// captures any `addEventListener` registrations into `persisted` so later
+/// user interactions (`click`, `submit`, `input`, `change`) can replay them.
+pub fn execute_script_reporting_with_listeners(
+    script: &[u8],
+    dom: &mut Dom,
+    step_budget: usize,
+    event: &[u8],
+    storage: Option<(&mut crate::WebStorage, &[u8])>,
+    persisted: &mut PersistedListeners,
+) -> Result<ScriptRun, JsError> {
+    let lexer = Lexer::new(script);
+    let mut parser = Parser::new_with_anon_offset(lexer, persisted.anon_count)?;
+    let root = parser.parse_program()?;
+    let mut runtime = match storage {
+        Some((store, origin)) => JsRuntime::with_storage(dom, step_budget, store, origin),
+        None => JsRuntime::new(dom, step_budget),
+    };
+    let value = runtime.eval_program(&parser, root)?;
+    let default_prevented = runtime.dispatch_event(&parser, event)?;
+    runtime.fire_ready_timers(&parser)?;
+    let (timers, timer_count) = runtime.pending_timers();
+    persisted.capture_from_runtime(&runtime, script, parser.anon_count)?;
+    Ok(ScriptRun {
+        value,
+        mutated: runtime.dom_mutated(),
+        storage_mutated: runtime.storage_mutated(),
+        default_prevented,
+        timers,
+        timer_count,
+    })
+}
+
+/// Dispatches `event` (e.g. `b"click"`, `b"submit"`, `b"input"`, `b"change"`)
+/// on `target` against previously captured [`PersistedListeners`].
+pub fn dispatch_persisted_listener(
+    persisted: &mut PersistedListeners,
+    target: NodeId,
+    event: &[u8],
+    dom: &mut Dom,
+    step_budget: usize,
+    storage: Option<(&mut crate::WebStorage, &[u8])>,
+) -> Result<PersistedDispatchResult, JsError> {
+    if !persisted.has_listener(dom, target, event) {
+        return Ok(PersistedDispatchResult::default());
+    }
+    let script_slice = &persisted.script[..persisted.script_len];
+    let mut parser = Parser::new(Lexer::new(script_slice))?;
+    let _root = parser.parse_program()?;
+    let mut runtime = match storage {
+        Some((store, origin)) => JsRuntime::with_storage(dom, step_budget, store, origin),
+        None => JsRuntime::new(dom, step_budget),
+    };
+    for i in 0..persisted.var_count {
+        let v = persisted.vars[i];
+        runtime.set_var(&v.name[..v.name_len as usize], v.val)?;
+    }
+    runtime.eval_persisted_functions(&parser)?;
+    for i in 0..persisted.count {
+        let entry = persisted.entries[i];
+        let elen = entry.event_len as usize;
+        if elen != event.len() || &entry.event[..elen] != event {
+            continue;
+        }
+        let Some(fn_id) = runtime.function_by_name(&entry.handler[..entry.handler_len as usize])
+        else {
+            continue;
+        };
+        if runtime.listener_count >= MAX_LISTENERS {
+            break;
+        }
+        runtime.listeners[runtime.listener_count] = JsListener {
+            node: entry.node,
+            event: entry.event,
+            event_len: entry.event_len,
+            fn_id,
+            capture: entry.capture,
+        };
+        runtime.listener_count += 1;
+    }
+    let (default_prevented, fired) = runtime.dispatch_event_on_counted(&parser, target, event)?;
+    runtime.fire_ready_timers(&parser)?;
+    persisted.sync_vars_from_runtime(&runtime);
+    Ok(PersistedDispatchResult {
+        fired,
+        mutated: runtime.dom_mutated(),
+        storage_mutated: runtime.storage_mutated(),
+        default_prevented,
     })
 }
 
@@ -3631,5 +4151,132 @@ mod tests {
             .expect("the named callback runs");
         assert!(mutated, "the callback built its node");
         assert_eq!(dom.node_count(), before + 2, "the callback added its element and text");
+    }
+
+    #[test]
+    fn persisted_click_listener_survives_across_runs_and_mutates_dom_and_storage() {
+        let mut dom = Dom::new();
+        dom.parse(b"<html><body><button id=\"btn\">Tap</button><p id=\"out\">INIT</p></body></html>");
+        let mut storage = crate::WebStorage::new();
+        let mut persisted = PersistedListeners::new();
+        let origin = b"https://app.test";
+
+        let src = b"var taps = 0; \
+                    var btn = document.getElementById('btn'); \
+                    function onTap(e) { \
+                        taps = taps + 1; \
+                        var out = document.getElementById('out'); \
+                        out.textContent = 'TAPS:' + taps; \
+                        localStorage.setItem('taps', '' + taps); \
+                    } \
+                    btn.addEventListener('click', onTap);";
+        let run = execute_script_reporting_with_listeners(
+            src,
+            &mut dom,
+            DEFAULT_STEP_BUDGET,
+            b"DOMContentLoaded",
+            Some((&mut storage, origin)),
+            &mut persisted,
+        )
+        .expect("initial script succeeds");
+        assert!(!run.mutated, "click listener must not run on DOMContentLoaded");
+        assert_eq!(persisted.len(), 1, "click listener must be persisted");
+
+        let btn_node = (0..dom.node_count() as NodeId)
+            .find(|&id| dom.attr(id, b"id") == Some(&b"btn"[..]))
+            .expect("button exists");
+        let out_node = (0..dom.node_count() as NodeId)
+            .find(|&id| dom.attr(id, b"id") == Some(&b"out"[..]))
+            .expect("output exists");
+
+        // First simulated user tap in a fresh runtime
+        let res1 = dispatch_persisted_listener(
+            &mut persisted,
+            btn_node,
+            b"click",
+            &mut dom,
+            DEFAULT_STEP_BUDGET,
+            Some((&mut storage, origin)),
+        )
+        .expect("first click dispatch succeeds");
+        assert_eq!(res1.fired, 1);
+        assert!(res1.mutated);
+        assert!(res1.storage_mutated);
+        assert_eq!(storage.get(origin, b"taps", false), Some(&b"1"[..]));
+        let text1 = JsRuntime::new(&mut dom, 100).collect_text_content(out_node);
+        assert_eq!(text1.as_str(), "TAPS:1");
+
+        // Second simulated user tap retains incremented `taps` state
+        let res2 = dispatch_persisted_listener(
+            &mut persisted,
+            btn_node,
+            b"click",
+            &mut dom,
+            DEFAULT_STEP_BUDGET,
+            Some((&mut storage, origin)),
+        )
+        .expect("second click dispatch succeeds");
+        assert_eq!(res2.fired, 1);
+        assert!(res2.mutated);
+        assert!(res2.storage_mutated);
+        assert_eq!(storage.get(origin, b"taps", false), Some(&b"2"[..]));
+        let text2 = JsRuntime::new(&mut dom, 100).collect_text_content(out_node);
+        assert_eq!(text2.as_str(), "TAPS:2");
+    }
+
+    #[test]
+    fn persisted_anonymous_listener_supports_input_and_prevent_default() {
+        let mut dom = Dom::new();
+        dom.parse(b"<html><body><input id=\"q\" value=\"hi\"><a id=\"go\" href=\"https://x.test\">Go</a></body></html>");
+        let mut storage = crate::WebStorage::new();
+        let mut persisted = PersistedListeners::new();
+        let origin = b"https://app.test";
+
+        let src = b"var q = document.getElementById('q'); \
+                    var go = document.getElementById('go'); \
+                    q.addEventListener('input', function(e) { localStorage.setItem('q', q.value); }); \
+                    go.addEventListener('click', function(e) { e.preventDefault(); });";
+        execute_script_reporting_with_listeners(
+            src,
+            &mut dom,
+            DEFAULT_STEP_BUDGET,
+            b"DOMContentLoaded",
+            Some((&mut storage, origin)),
+            &mut persisted,
+        )
+        .expect("setup succeeds");
+        assert_eq!(persisted.len(), 2);
+
+        let q_node = (0..dom.node_count() as NodeId)
+            .find(|&id| dom.attr(id, b"id") == Some(&b"q"[..]))
+            .unwrap();
+        let go_node = (0..dom.node_count() as NodeId)
+            .find(|&id| dom.attr(id, b"id") == Some(&b"go"[..]))
+            .unwrap();
+
+        let input_res = dispatch_persisted_listener(
+            &mut persisted,
+            q_node,
+            b"input",
+            &mut dom,
+            DEFAULT_STEP_BUDGET,
+            Some((&mut storage, origin)),
+        )
+        .expect("input dispatch succeeds");
+        assert_eq!(input_res.fired, 1);
+        assert!(input_res.storage_mutated);
+        assert_eq!(storage.get(origin, b"q", false), Some(&b"hi"[..]));
+
+        let click_res = dispatch_persisted_listener(
+            &mut persisted,
+            go_node,
+            b"click",
+            &mut dom,
+            DEFAULT_STEP_BUDGET,
+            Some((&mut storage, origin)),
+        )
+        .expect("click dispatch succeeds");
+        assert_eq!(click_res.fired, 1);
+        assert!(click_res.default_prevented);
     }
 }

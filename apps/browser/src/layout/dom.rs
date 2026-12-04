@@ -205,6 +205,184 @@ pub const OVERFLOW_ATTRS: u32 = 1 << 2;
 pub const OVERFLOW_CSS: u32 = 1 << 3;
 pub const OVERFLOW_DEPTH: u32 = 1 << 4;
 
+/// Parsed `<meta name="viewport" content="...">` directives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewportMeta {
+    pub has_viewport: bool,
+    pub width_device_width: bool,
+    pub width_px: u16,
+    pub initial_scale_milli: u16,
+    pub minimum_scale_milli: u16,
+    pub maximum_scale_milli: u16,
+    pub user_scalable: bool,
+}
+
+impl ViewportMeta {
+    pub const EMPTY: Self = Self {
+        has_viewport: false,
+        width_device_width: false,
+        width_px: 0,
+        initial_scale_milli: 0,
+        minimum_scale_milli: 0,
+        maximum_scale_milli: 0,
+        user_scalable: true,
+    };
+
+    /// Parses comma- or semicolon-separated viewport directives.
+    pub fn parse(content: &[u8]) -> Self {
+        let mut meta = Self::EMPTY;
+        let mut any = false;
+        for part in content.split(|&b| b == b',' || b == b';') {
+            let part = trim_ascii_ws(part);
+            if part.is_empty() {
+                continue;
+            }
+            let Some(eq) = part.iter().position(|&b| b == b'=') else {
+                continue;
+            };
+            let key = trim_ascii_ws(&part[..eq]);
+            let val = trim_ascii_ws(&part[eq + 1..]);
+            if key.eq_ignore_ascii_case(b"width") {
+                if val.eq_ignore_ascii_case(b"device-width") {
+                    meta.width_device_width = true;
+                    meta.width_px = 0;
+                    any = true;
+                } else if val.eq_ignore_ascii_case(b"device-height") {
+                    any = true;
+                } else if let Some(px) = parse_viewport_px(val) {
+                    meta.width_px = px;
+                    meta.width_device_width = false;
+                    any = true;
+                }
+            } else if key.eq_ignore_ascii_case(b"initial-scale") {
+                if let Some(milli) = parse_scale_milli(val) {
+                    meta.initial_scale_milli = milli;
+                    any = true;
+                }
+            } else if key.eq_ignore_ascii_case(b"minimum-scale") {
+                if let Some(milli) = parse_scale_milli(val) {
+                    meta.minimum_scale_milli = milli;
+                    any = true;
+                }
+            } else if key.eq_ignore_ascii_case(b"maximum-scale") {
+                if let Some(milli) = parse_scale_milli(val) {
+                    meta.maximum_scale_milli = milli;
+                    any = true;
+                }
+            } else if key.eq_ignore_ascii_case(b"user-scalable") {
+                if val.eq_ignore_ascii_case(b"yes")
+                    || val == b"1"
+                    || val.eq_ignore_ascii_case(b"true")
+                {
+                    meta.user_scalable = true;
+                    any = true;
+                } else if val.eq_ignore_ascii_case(b"no")
+                    || val == b"0"
+                    || val.eq_ignore_ascii_case(b"false")
+                {
+                    meta.user_scalable = false;
+                    any = true;
+                }
+            }
+        }
+        meta.has_viewport = any;
+        meta
+    }
+
+    /// Computes the effective layout content width given the physical viewport
+    /// width and horizontal chrome padding.
+    ///
+    /// Returns `device_viewport_w.saturating_sub(padding_x)` when no viewport
+    /// meta is present or when `width=device-width` is set; otherwise returns
+    /// the explicit pixel width (or `base / initial_scale`) clamped to `[320..=2400]`.
+    pub fn effective_content_width(&self, device_viewport_w: usize, padding_x: usize) -> usize {
+        let base = device_viewport_w.saturating_sub(padding_x);
+        if !self.has_viewport || self.width_device_width {
+            return base;
+        }
+        let width = if self.width_px > 0 {
+            self.width_px as usize
+        } else if self.initial_scale_milli > 0 {
+            base.saturating_mul(1000) / (self.initial_scale_milli as usize)
+        } else {
+            return base;
+        };
+        width.clamp(320, 2400)
+    }
+}
+
+fn trim_ascii_ws(raw: &[u8]) -> &[u8] {
+    let mut start = 0usize;
+    let mut end = raw.len();
+    while start < end && raw[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    while end > start && raw[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    &raw[start..end]
+}
+
+fn parse_viewport_px(raw: &[u8]) -> Option<u16> {
+    let mut s = trim_ascii_ws(raw);
+    if s.len() >= 2 && s[s.len() - 2..].eq_ignore_ascii_case(b"px") {
+        s = trim_ascii_ws(&s[..s.len() - 2]);
+    }
+    if s.is_empty() {
+        return None;
+    }
+    let mut val = 0u32;
+    for &b in s {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.saturating_mul(10).saturating_add((b - b'0') as u32);
+    }
+    if val == 0 {
+        return None;
+    }
+    Some(val.min(u16::MAX as u32) as u16)
+}
+
+fn parse_scale_milli(raw: &[u8]) -> Option<u16> {
+    let s = trim_ascii_ws(raw);
+    if s.is_empty() {
+        return None;
+    }
+    let (int_part, frac_part) = match s.iter().position(|&b| b == b'.') {
+        Some(dot) => (&s[..dot], Some(&s[dot + 1..])),
+        None => (s, None),
+    };
+    if int_part.is_empty() && frac_part.map_or(true, |f| f.is_empty()) {
+        return None;
+    }
+    let mut whole = 0u32;
+    for &b in int_part {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        whole = whole.saturating_mul(10).saturating_add((b - b'0') as u32);
+    }
+    let mut frac_milli = 0u32;
+    if let Some(frac) = frac_part {
+        let mut scale = 100u32;
+        for &b in frac {
+            if !b.is_ascii_digit() {
+                return None;
+            }
+            if scale > 0 {
+                frac_milli += ((b - b'0') as u32) * scale;
+                scale /= 10;
+            }
+        }
+    }
+    let total = whole.saturating_mul(1000).saturating_add(frac_milli);
+    if total == 0 {
+        return None;
+    }
+    Some(total.min(10_000) as u16)
+}
+
 /// What a document says about itself.
 ///
 /// WHY this is kept beside the tree instead of in it: none of it is body
@@ -230,6 +408,11 @@ pub struct DocMeta {
     /// actually named.
     pub stylesheets: [StrRef; MAX_STYLESHEET_LINKS],
     pub stylesheet_count: u8,
+    /// Parsed `<meta name="viewport" content="...">`.
+    pub viewport: ViewportMeta,
+    /// Raw `<meta http-equiv="Content-Security-Policy" content="...">`.
+    pub csp: [u8; 256],
+    pub csp_len: usize,
 }
 
 impl DocMeta {
@@ -240,7 +423,14 @@ impl DocMeta {
         icon_count: 0,
         stylesheets: [StrRef::EMPTY; MAX_STYLESHEET_LINKS],
         stylesheet_count: 0,
+        viewport: ViewportMeta::EMPTY,
+        csp: [0; 256],
+        csp_len: 0,
     };
+
+    pub fn csp_header(&self) -> &[u8] {
+        &self.csp[..self.csp_len.min(self.csp.len())]
+    }
 }
 
 /// The bounded document tree.
@@ -1259,6 +1449,7 @@ impl Dom {
             return;
         }
         let mut key = [0u8; 32];
+        let mut http_equiv = [0u8; 48];
         let mut rel = [0u8; 64];
         let mut content = [0u8; 256];
         let mut href = [0u8; 256];
@@ -1268,6 +1459,11 @@ impl Dom {
             // `property` instead of `name`; either one means the same thing here.
             key_len = attr_into(self, node, b"property", &mut key);
         }
+        let http_equiv_len = if is_meta {
+            attr_into(self, node, b"http-equiv", &mut http_equiv)
+        } else {
+            0
+        };
         let rel_len = attr_into(self, node, b"rel", &mut rel);
         let content_len = attr_into(self, node, b"content", &mut content);
         let href_len = attr_into(self, node, b"href", &mut href);
@@ -1284,6 +1480,16 @@ impl Dom {
             } else if key.eq_ignore_ascii_case(b"og:title") && self.meta.title.is_empty() {
                 let title = self.decode_display(content);
                 self.meta.title = title;
+            } else if key.eq_ignore_ascii_case(b"viewport") {
+                self.meta.viewport = ViewportMeta::parse(content);
+            }
+            if http_equiv_len > 0
+                && http_equiv[..http_equiv_len].eq_ignore_ascii_case(b"Content-Security-Policy")
+                && self.meta.csp_len == 0
+            {
+                let copy_len = content.len().min(self.meta.csp.len());
+                self.meta.csp[..copy_len].copy_from_slice(&content[..copy_len]);
+                self.meta.csp_len = copy_len;
             }
         } else if href_len > 0 {
             let rel = &rel[..rel_len];
@@ -1891,6 +2097,7 @@ fn is_layout_attribute(name: &[u8]) -> bool {
             | b"content"
             | b"rel"
             | b"property"
+            | b"http-equiv"
             | b"charset"
             | b"checked"
             | b"selected"
@@ -2606,5 +2813,57 @@ mod tests {
         let mut dom = Dom::new();
         let el = dom.create_element(b"DiV").unwrap();
         assert_eq!(dom.tag(el), b"div");
+    }
+
+    #[test]
+    fn viewport_meta_parses_device_width_explicit_width_and_scales() {
+        let vp = ViewportMeta::parse(
+            b"width=device-width, initial-scale=1.0; minimum-scale=0.5, maximum-scale=3.0, user-scalable=no",
+        );
+        assert!(vp.has_viewport);
+        assert!(vp.width_device_width);
+        assert_eq!(vp.width_px, 0);
+        assert_eq!(vp.initial_scale_milli, 1000);
+        assert_eq!(vp.minimum_scale_milli, 500);
+        assert_eq!(vp.maximum_scale_milli, 3000);
+        assert!(!vp.user_scalable);
+        assert_eq!(vp.effective_content_width(720, 48), 672);
+
+        let fixed = ViewportMeta::parse(b"width=980, user-scalable=1");
+        assert!(fixed.has_viewport);
+        assert!(!fixed.width_device_width);
+        assert_eq!(fixed.width_px, 980);
+        assert!(fixed.user_scalable);
+        assert_eq!(fixed.effective_content_width(720, 48), 980);
+
+        let clamped_low = ViewportMeta::parse(b"width=120");
+        assert_eq!(clamped_low.effective_content_width(720, 48), 320);
+
+        let clamped_high = ViewportMeta::parse(b"width=5000");
+        assert_eq!(clamped_high.effective_content_width(720, 48), 2400);
+
+        let scaled_only = ViewportMeta::parse(b"initial-scale=0.5");
+        assert_eq!(scaled_only.effective_content_width(720, 48), 1344);
+    }
+
+    #[test]
+    fn dom_reads_viewport_and_csp_meta_tags() {
+        let mut dom = Dom::new();
+        dom.parse(
+            br#"<!doctype html>
+            <html><head>
+            <meta name="viewport" content="width=device-width, initial-scale=1.0">
+            <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src https:">
+            </head><body><p>Hello</p></body></html>"#,
+        );
+        let meta = dom.meta();
+        assert!(meta.viewport.has_viewport);
+        assert!(meta.viewport.width_device_width);
+        assert_eq!(meta.viewport.initial_scale_milli, 1000);
+        assert_eq!(meta.viewport.effective_content_width(720, 48), 672);
+        assert_eq!(
+            meta.csp_header(),
+            b"default-src 'self'; img-src https:"
+        );
     }
 }

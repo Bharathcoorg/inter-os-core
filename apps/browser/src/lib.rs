@@ -4198,6 +4198,174 @@ impl WebStorage {
         }
         None
     }
+
+    /// Serializes all persistent (`!entry.session`) `localStorage` entries into
+    /// `out` using the versioned `IWS1` binary format with trailing FNV-1a
+    /// checksum.
+    ///
+    /// Returns the total bytes written, or `0` if `out` is too small to hold
+    /// the complete framed blob.
+    pub fn serialize(&self, out: &mut [u8]) -> usize {
+        let mut persistent_count = 0usize;
+        let mut total_bytes = 5usize + 4usize; // "IWS1" (4) + count (1) + fnv1a_32 (4)
+        for entry in self.entries.iter().take(self.count) {
+            if entry.session {
+                continue;
+            }
+            let o_len = (entry.origin_len as usize).min(MAX_STORAGE_ORIGIN_LEN);
+            let k_len = (entry.key_len as usize).min(MAX_STORAGE_KEY_LEN);
+            let v_len = (entry.value_len as usize).min(MAX_STORAGE_VALUE_LEN);
+            if o_len == 0 || k_len == 0 {
+                continue;
+            }
+            persistent_count += 1;
+            total_bytes += 3 + o_len + k_len + v_len;
+        }
+        if out.len() < total_bytes || persistent_count > MAX_STORAGE_ENTRIES {
+            return 0;
+        }
+
+        out[0..4].copy_from_slice(b"IWS1");
+        out[4] = persistent_count as u8;
+        let mut pos = 5usize;
+        for entry in self.entries.iter().take(self.count) {
+            if entry.session {
+                continue;
+            }
+            let o_len = (entry.origin_len as usize).min(MAX_STORAGE_ORIGIN_LEN);
+            let k_len = (entry.key_len as usize).min(MAX_STORAGE_KEY_LEN);
+            let v_len = (entry.value_len as usize).min(MAX_STORAGE_VALUE_LEN);
+            if o_len == 0 || k_len == 0 {
+                continue;
+            }
+            out[pos] = o_len as u8;
+            out[pos + 1] = k_len as u8;
+            out[pos + 2] = v_len as u8;
+            pos += 3;
+            out[pos..pos + o_len].copy_from_slice(&entry.origin[..o_len]);
+            pos += o_len;
+            out[pos..pos + k_len].copy_from_slice(&entry.key[..k_len]);
+            pos += k_len;
+            out[pos..pos + v_len].copy_from_slice(&entry.value[..v_len]);
+            pos += v_len;
+        }
+
+        let checksum = web_storage_fnv1a32(&out[..pos]);
+        out[pos..pos + 4].copy_from_slice(&checksum.to_le_bytes());
+        pos + 4
+    }
+
+    /// Atomically validates and loads persistent (`!session`) entries from an
+    /// `IWS1` blob, keeping any live `session` entries intact.
+    ///
+    /// On any header mismatch, truncation, trailing bytes, invalid field
+    /// length, capacity overflow, or checksum mismatch, returns `false` without
+    /// modifying `self`.
+    pub fn deserialize_into(&mut self, data: &[u8]) -> bool {
+        if data.len() < 9 || &data[0..4] != b"IWS1" {
+            return false;
+        }
+        let payload_len = data.len() - 4;
+        let expected_checksum = u32::from_le_bytes([
+            data[payload_len],
+            data[payload_len + 1],
+            data[payload_len + 2],
+            data[payload_len + 3],
+        ]);
+        if web_storage_fnv1a32(&data[..payload_len]) != expected_checksum {
+            return false;
+        }
+
+        let count = data[4] as usize;
+        let session_count = self
+            .entries
+            .iter()
+            .take(self.count)
+            .filter(|e| e.session)
+            .count();
+        if count > MAX_STORAGE_ENTRIES || session_count + count > MAX_STORAGE_ENTRIES {
+            return false;
+        }
+
+        // Pass 1: validate every entry's framing and lengths before mutating self.
+        let mut cursor = 5usize;
+        for _ in 0..count {
+            if cursor + 3 > payload_len {
+                return false;
+            }
+            let o_len = data[cursor] as usize;
+            let k_len = data[cursor + 1] as usize;
+            let v_len = data[cursor + 2] as usize;
+            cursor += 3;
+            if o_len == 0
+                || o_len > MAX_STORAGE_ORIGIN_LEN
+                || k_len == 0
+                || k_len > MAX_STORAGE_KEY_LEN
+                || v_len > MAX_STORAGE_VALUE_LEN
+            {
+                return false;
+            }
+            let Some(next) = cursor.checked_add(o_len + k_len + v_len) else {
+                return false;
+            };
+            if next > payload_len {
+                return false;
+            }
+            cursor = next;
+        }
+        if cursor != payload_len {
+            return false;
+        }
+
+        // Pass 2: all validation passed; compact session entries and append
+        // deserialized persistent entries atomically.
+        let mut write_idx = 0usize;
+        for read_idx in 0..self.count {
+            if self.entries[read_idx].session {
+                if write_idx != read_idx {
+                    self.entries[write_idx] = self.entries[read_idx];
+                }
+                write_idx += 1;
+            }
+        }
+        for slot in write_idx..self.count {
+            self.entries[slot] = StorageEntry::EMPTY;
+        }
+        self.count = write_idx;
+
+        cursor = 5;
+        for _ in 0..count {
+            let o_len = data[cursor] as usize;
+            let k_len = data[cursor + 1] as usize;
+            let v_len = data[cursor + 2] as usize;
+            cursor += 3;
+
+            let mut entry = StorageEntry::EMPTY;
+            entry.origin[..o_len].copy_from_slice(&data[cursor..cursor + o_len]);
+            entry.origin_len = o_len as u8;
+            cursor += o_len;
+            entry.key[..k_len].copy_from_slice(&data[cursor..cursor + k_len]);
+            entry.key_len = k_len as u8;
+            cursor += k_len;
+            entry.value[..v_len].copy_from_slice(&data[cursor..cursor + v_len]);
+            entry.value_len = v_len as u8;
+            cursor += v_len;
+            entry.session = false;
+
+            self.entries[self.count] = entry;
+            self.count += 1;
+        }
+        true
+    }
+}
+
+fn web_storage_fnv1a32(bytes: &[u8]) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for &b in bytes {
+        hash ^= b as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
 }
 
 /// Normalizes a local `file://` path by stripping any `#fragment`, collapsing
@@ -4468,6 +4636,85 @@ mod tests {
             storage.get(b"https://one.test", b"k", false),
             None,
             "a refused write leaves no half-written value behind"
+        );
+    }
+
+    #[test]
+    fn web_storage_serialize_roundtrips_local_entries_and_excludes_session() {
+        let mut storage = WebStorage::new();
+        storage.set(b"https://one.test", b"theme", b"dark", false);
+        storage.set(b"https://two.test", b"empty", b"", false);
+        storage.set(b"https://one.test", b"tab_tok", b"ephemeral", true);
+
+        let mut buf = [0u8; 512];
+        let n = storage.serialize(&mut buf);
+        assert!(n > 9);
+        assert_eq!(&buf[..4], b"IWS1");
+        assert_eq!(buf[4], 2);
+
+        // Buffer one byte too small refuses partial output.
+        let mut small = [0u8; 32];
+        assert_eq!(storage.serialize(&mut small), 0);
+
+        let mut restored = WebStorage::new();
+        // Pre-existing session entry survives deserialization.
+        restored.set(b"https://one.test", b"live_tab", b"yes", true);
+        assert!(restored.deserialize_into(&buf[..n]));
+        assert_eq!(restored.len(), 3);
+        assert_eq!(
+            restored.get(b"https://one.test", b"theme", false),
+            Some(&b"dark"[..])
+        );
+        assert_eq!(
+            restored.get(b"https://two.test", b"empty", false),
+            Some(&b""[..])
+        );
+        assert_eq!(restored.get(b"https://one.test", b"tab_tok", true), None);
+        assert_eq!(
+            restored.get(b"https://one.test", b"live_tab", true),
+            Some(&b"yes"[..])
+        );
+    }
+
+    #[test]
+    fn web_storage_deserialize_rejects_corrupt_blobs_atomically() {
+        let mut src = WebStorage::new();
+        src.set(b"https://one.test", b"k1", b"v1", false);
+        let mut blob = [0u8; 256];
+        let n = src.serialize(&mut blob);
+        assert!(n > 9);
+
+        let mut target = WebStorage::new();
+        target.set(b"https://keep.test", b"existing", b"intact", false);
+        target.set(b"https://keep.test", b"tab", b"open", true);
+
+        // 1. Bad magic
+        let mut bad_magic = blob;
+        bad_magic[0] = b'X';
+        assert!(!target.deserialize_into(&bad_magic[..n]));
+
+        // 2. Truncated blob
+        assert!(!target.deserialize_into(&blob[..n - 1]));
+
+        // 3. Bad checksum
+        let mut bad_crc = blob;
+        bad_crc[n - 1] ^= 0xFF;
+        assert!(!target.deserialize_into(&bad_crc[..n]));
+
+        // 4. Corrupt payload byte
+        let mut flipped = blob;
+        flipped[10] ^= 0x01;
+        assert!(!target.deserialize_into(&flipped[..n]));
+
+        // Target store remained untouched across all rejections.
+        assert_eq!(target.len(), 2);
+        assert_eq!(
+            target.get(b"https://keep.test", b"existing", false),
+            Some(&b"intact"[..])
+        );
+        assert_eq!(
+            target.get(b"https://keep.test", b"tab", true),
+            Some(&b"open"[..])
         );
     }
 

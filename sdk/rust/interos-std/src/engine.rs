@@ -40,7 +40,7 @@ impl EngineCapabilities {
             supports_full_js: false, // Bounded AST interpreter
             supports_subframes: false,
             supports_cookies: true,
-            supports_storage: false,
+            supports_storage: true,
             supports_streaming_render: false,
         }
     }

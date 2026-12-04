@@ -25,6 +25,7 @@ const MAX_PAGE_SCRIPTS: usize = 16;
 pub struct ScriptRunReport {
     pub executed_count: usize,
     pub mutated: bool,
+    pub storage_mutated: bool,
     pub unsupported_module: bool,
     pub skipped_external: usize,
     pub truncated: bool,
@@ -49,7 +50,7 @@ pub struct ScriptRunReport {
 /// classic scripts, and inline scripts that exceed [`SCRIPT_BUF_BYTES`] are
 /// refused whole rather than truncated mid-statement.
 pub fn run_page_scripts(dom: &mut Dom) -> ScriptRunReport {
-    run_page_scripts_inner(dom, None, &[])
+    run_page_scripts_inner(dom, None, &[], None)
 }
 
 /// Runs a page's inline scripts with the page's storage attached.
@@ -62,7 +63,18 @@ pub fn run_page_scripts_with_storage(
     storage: &mut crate::WebStorage,
     origin: &[u8],
 ) -> ScriptRunReport {
-    run_page_scripts_inner(dom, Some(storage), origin)
+    run_page_scripts_inner(dom, Some(storage), origin, None)
+}
+
+/// Runs a page's inline scripts with storage and persists `addEventListener`
+/// registrations into `listeners` for later user interactions.
+pub fn run_page_scripts_with_storage_and_listeners(
+    dom: &mut Dom,
+    storage: &mut crate::WebStorage,
+    origin: &[u8],
+    listeners: &mut crate::js::PersistedListeners,
+) -> ScriptRunReport {
+    run_page_scripts_inner(dom, Some(storage), origin, Some(listeners))
 }
 
 /// Runs one script buffer with the store attached, or without one.
@@ -71,7 +83,19 @@ fn run_script_buffer(
     dom: &mut Dom,
     storage: &mut Option<&mut crate::WebStorage>,
     origin: &[u8],
+    listeners: &mut Option<&mut crate::js::PersistedListeners>,
 ) -> Result<crate::js::ScriptRun, crate::js::JsError> {
+    if let Some(persisted) = listeners.as_deref_mut() {
+        let store_pair = storage.as_deref_mut().map(|s| (s, origin));
+        return crate::js::execute_script_reporting_with_listeners(
+            script,
+            dom,
+            crate::js::DEFAULT_STEP_BUDGET,
+            b"DOMContentLoaded",
+            store_pair,
+            persisted,
+        );
+    }
     match storage.as_mut() {
         Some(store) => crate::js::execute_script_reporting_with_storage(
             script,
@@ -161,6 +185,7 @@ fn run_page_scripts_inner(
     dom: &mut Dom,
     mut storage: Option<&mut crate::WebStorage>,
     origin: &[u8],
+    mut listeners: Option<&mut crate::js::PersistedListeners>,
 ) -> ScriptRunReport {
     let mut report = ScriptRunReport::default();
     let node_count = dom.node_count();
@@ -225,10 +250,11 @@ fn run_page_scripts_inner(
     if len == 0 {
         return report;
     }
-    match run_script_buffer(&buf[..len], dom, &mut storage, origin) {
+    match run_script_buffer(&buf[..len], dom, &mut storage, origin, &mut listeners) {
         Ok(run) => {
             report.executed_count = included_count;
             report.mutated = run.mutated;
+            report.storage_mutated = run.storage_mutated;
             report.timers = run.timers;
             report.timer_count = run.timer_count;
         }
@@ -252,10 +278,11 @@ fn run_page_scripts_inner(
                         continue;
                     }
                     buf[..n].copy_from_slice(body);
-                    match run_script_buffer(&buf[..n], dom, &mut storage, origin) {
+                    match run_script_buffer(&buf[..n], dom, &mut storage, origin, &mut listeners) {
                         Ok(run) => {
                             report.executed_count += 1;
                             report.mutated |= run.mutated;
+                            report.storage_mutated |= run.storage_mutated;
                             report.timers = run.timers;
                             report.timer_count = run.timer_count;
                         }
@@ -285,6 +312,10 @@ pub struct NativeFlowEngine {
     /// origin it was served from, so the store has to outlive a single
     /// document and sit with the engine that loads them.
     storage: crate::WebStorage,
+    /// `addEventListener` registrations captured during document load.
+    listeners: crate::js::PersistedListeners,
+    /// Active Content-Security-Policy for the loaded document.
+    csp: crate::http::CspPolicy,
     title: [u8; 64],
     title_len: usize,
     status: EngineStatus,
@@ -302,11 +333,44 @@ impl NativeFlowEngine {
             current_url: [0u8; 256],
             current_url_len: 0,
             storage: crate::WebStorage::new(),
+            listeners: crate::js::PersistedListeners::new(),
+            csp: crate::http::CspPolicy::UNRESTRICTED,
             title: [0u8; 64],
             title_len: 0,
             status: EngineStatus::Ready,
             script_report: ScriptRunReport::default(),
         }
+    }
+
+    pub fn csp(&self) -> crate::http::CspPolicy {
+        self.csp
+    }
+
+    pub fn set_csp(&mut self, csp: crate::http::CspPolicy) {
+        self.csp = csp;
+    }
+
+    pub fn allows_style_url(&self, style_url: &[u8]) -> bool {
+        self.csp
+            .allows_style_url(&self.current_url[..self.current_url_len], style_url)
+    }
+
+    pub fn allows_image_url(&self, image_url: &[u8]) -> bool {
+        self.csp
+            .allows_image_url(&self.current_url[..self.current_url_len], image_url)
+    }
+
+    pub fn load_html_with_csp(
+        &mut self,
+        html: &str,
+        base_url: Option<&str>,
+        http_csp_header: Option<&[u8]>,
+    ) -> Result<(), &'static str> {
+        self.csp = match http_csp_header {
+            Some(header) if !header.is_empty() => crate::http::CspPolicy::parse(header),
+            _ => crate::http::CspPolicy::UNRESTRICTED,
+        };
+        self.load_html_inner(html, base_url, false)
     }
 
     pub fn dom(&self) -> &Dom {
@@ -339,7 +403,12 @@ impl NativeFlowEngine {
         self.layout = TextLayout::new();
         self.dom.collect_names();
         let sheet = crate::css::parse_stylesheet(self.dom.css(), self.dom.token_store());
-        let width = (self.viewport_w.saturating_sub(32) as usize).max(32);
+        let width = self
+            .dom
+            .meta()
+            .viewport
+            .effective_content_width(self.viewport_w as usize, 32)
+            .max(32);
         flow::build(&self.dom, &sheet, width, &mut self.layout);
         let max_scroll = (self.layout.height as i32)
             .saturating_sub(self.viewport_h as i32)
@@ -348,6 +417,9 @@ impl NativeFlowEngine {
     }
 
     fn run_node_onclick(&mut self, node: NodeId) -> bool {
+        if !self.csp.allows_inline_script() {
+            return false;
+        }
         let Some(onclick) = self.dom.attr(node, b"onclick") else {
             return false;
         };
@@ -358,10 +430,17 @@ impl NativeFlowEngine {
         }
         let n = onclick.len();
         buf[..n].copy_from_slice(&onclick[..n]);
-        match crate::js::execute_script_with_mutations(
+        let mut origin = [0u8; crate::MAX_STORAGE_ORIGIN_LEN];
+        let origin_len = crate::origin_of(
+            &self.current_url[..self.current_url_len],
+            &mut origin,
+        );
+        match crate::js::execute_script_with_mutations_and_storage(
             &buf[..n],
             &mut self.dom,
             crate::js::DEFAULT_STEP_BUDGET,
+            &mut self.storage,
+            &origin[..origin_len],
         ) {
             Ok((_, mutated)) => {
                 self.script_report.mutated |= mutated;
@@ -372,6 +451,92 @@ impl NativeFlowEngine {
                 false
             }
         }
+    }
+
+    fn dispatch_persisted_click(&mut self, node: NodeId) -> (bool, bool) {
+        if !self.csp.allows_inline_script() || self.listeners.is_empty() {
+            return (false, false);
+        }
+        let mut origin = [0u8; crate::MAX_STORAGE_ORIGIN_LEN];
+        let origin_len = crate::origin_of(
+            &self.current_url[..self.current_url_len],
+            &mut origin,
+        );
+        match crate::js::dispatch_persisted_listener(
+            &mut self.listeners,
+            node,
+            b"click",
+            &mut self.dom,
+            crate::js::DEFAULT_STEP_BUDGET,
+            Some((&mut self.storage, &origin[..origin_len])),
+        ) {
+            Ok(res) => {
+                self.script_report.mutated |= res.mutated;
+                self.script_report.storage_mutated |= res.storage_mutated;
+                (res.mutated, res.default_prevented)
+            }
+            Err(err) => {
+                self.script_report.last_error = Some(err);
+                (false, false)
+            }
+        }
+    }
+
+    fn load_html_inner(
+        &mut self,
+        html: &str,
+        base_url: Option<&str>,
+        reset_csp: bool,
+    ) -> Result<(), &'static str> {
+        if let Some(base) = base_url {
+            let bytes = base.as_bytes();
+            if bytes.len() > self.current_url.len() {
+                return Err("base address too long");
+            }
+            self.current_url[..bytes.len()].copy_from_slice(bytes);
+            self.current_url_len = bytes.len();
+        }
+
+        if let Some(t_start) = html.find("<title>") {
+            if let Some(t_end) = html[t_start..].find("</title>") {
+                let title_content = &html[t_start + 7..t_start + t_end];
+                let bytes = title_content.as_bytes();
+                let len = bytes.len().min(self.title.len());
+                self.title[..len].copy_from_slice(&bytes[..len]);
+                self.title_len = len;
+            }
+        }
+
+        self.dom = Dom::new();
+        self.listeners.clear();
+        if reset_csp {
+            self.csp = crate::http::CspPolicy::UNRESTRICTED;
+        }
+        self.dom.parse(html.as_bytes());
+        let meta_csp = self.dom.meta().csp_header();
+        if !meta_csp.is_empty() {
+            self.csp.merge(&crate::http::CspPolicy::parse(meta_csp));
+        }
+        let mut origin = [0u8; crate::MAX_STORAGE_ORIGIN_LEN];
+        let origin_len = crate::origin_of(
+            &self.current_url[..self.current_url_len],
+            &mut origin,
+        );
+        if self.csp.allows_inline_script() {
+            self.script_report = run_page_scripts_with_storage_and_listeners(
+                &mut self.dom,
+                &mut self.storage,
+                &origin[..origin_len],
+                &mut self.listeners,
+            );
+        } else {
+            self.script_report = ScriptRunReport::default();
+        }
+
+        self.scroll_y = 0;
+        self.relayout();
+        self.status = EngineStatus::Ready;
+        Ok(())
     }
 
     pub fn rect_color_at(&self, x: usize, doc_y: usize) -> Option<u32> {
@@ -445,6 +610,8 @@ impl BrowserEngine for NativeFlowEngine {
         // which would attribute stale content to the new origin.
         self.dom = Dom::new();
         self.layout = TextLayout::new();
+        self.listeners.clear();
+        self.csp = crate::http::CspPolicy::UNRESTRICTED;
         self.title_len = 0;
         self.script_report = ScriptRunReport::default();
         self.scroll_y = 0;
@@ -453,53 +620,7 @@ impl BrowserEngine for NativeFlowEngine {
     }
 
     fn load_html(&mut self, html: &str, base_url: Option<&str>) -> Result<(), &'static str> {
-        if let Some(base) = base_url {
-            let bytes = base.as_bytes();
-            // WHY the base address is refused rather than cut: a cut base
-            // address names a different page than the one the document came
-            // from, and every relative link on the page would then resolve
-            // against an address that was never asked for.
-            if bytes.len() > self.current_url.len() {
-                return Err("base address too long");
-            }
-            self.current_url[..bytes.len()].copy_from_slice(bytes);
-            self.current_url_len = bytes.len();
-        }
-
-        // Extract title from HTML before skipping it in DOM
-        if let Some(t_start) = html.find("<title>") {
-            if let Some(t_end) = html[t_start..].find("</title>") {
-                let title_content = &html[t_start + 7..t_start + t_end];
-                let bytes = title_content.as_bytes();
-                let len = bytes.len().min(self.title.len());
-                self.title[..len].copy_from_slice(&bytes[..len]);
-                self.title_len = len;
-            }
-        }
-
-        self.dom = Dom::new();
-        self.dom.parse(html.as_bytes());
-        // Scripts run before layout so a page that builds its own content is
-        // laid out as it will be seen, not as the bare markup arrived.
-        //
-        // WHY the origin is taken from the address the document was served
-        // from: the page's storage belongs to that origin, and a document
-        // with no address has no origin and so no storage.
-        let mut origin = [0u8; crate::MAX_STORAGE_ORIGIN_LEN];
-        let origin_len = crate::origin_of(
-            &self.current_url[..self.current_url_len],
-            &mut origin,
-        );
-        self.script_report = run_page_scripts_with_storage(
-            &mut self.dom,
-            &mut self.storage,
-            &origin[..origin_len],
-        );
-
-        self.scroll_y = 0;
-        self.relayout();
-        self.status = EngineStatus::Ready;
-        Ok(())
+        self.load_html_inner(html, base_url, true)
     }
 
     fn viewport(&self) -> (u32, u32) {
@@ -643,27 +764,36 @@ impl BrowserEngine for NativeFlowEngine {
 
         // Hit-test links
         if let Some(link_id) = self.layout.link_at(x as usize, doc_y as usize) {
+            let mut prevented = false;
             for nid in 0..self.dom.node_count() as NodeId {
                 if self.dom.node(nid).link == link_id {
-                    if self.run_node_onclick(nid) {
+                    let attr_mutated = self.run_node_onclick(nid);
+                    let (listener_mutated, listener_prevented) = self.dispatch_persisted_click(nid);
+                    prevented = listener_prevented;
+                    if attr_mutated || listener_mutated {
                         self.relayout();
                     }
                     break;
                 }
             }
-            if let Some(href) = self.dom.link_href(link_id) {
-                let mut buf = [0u8; 256];
-                let len = href.len().min(buf.len());
-                buf[..len].copy_from_slice(&href[..len]);
-                return EngineAction::Navigate(buf, len);
+            if !prevented {
+                if let Some(href) = self.dom.link_href(link_id) {
+                    let mut buf = [0u8; 256];
+                    let len = href.len().min(buf.len());
+                    buf[..len].copy_from_slice(&href[..len]);
+                    return EngineAction::Navigate(buf, len);
+                }
             }
+            return EngineAction::None;
         }
 
         // Hit-test form fields
         if let Some(field_idx) = self.layout.field_at(x as usize, doc_y as usize) {
             if field_idx < self.layout.field_count {
                 let field = self.layout.fields[field_idx];
-                if self.run_node_onclick(field.node) {
+                let attr_mutated = self.run_node_onclick(field.node);
+                let (listener_mutated, _) = self.dispatch_persisted_click(field.node);
+                if attr_mutated || listener_mutated {
                     self.relayout();
                 }
                 if field.kind == crate::layout::FieldKind::Button
@@ -680,6 +810,12 @@ impl BrowserEngine for NativeFlowEngine {
                 }
                 return EngineAction::FocusInput(field.node as u32);
             }
+        }
+
+        let root = self.dom.root();
+        let (listener_mutated, _) = self.dispatch_persisted_click(root);
+        if listener_mutated {
+            self.relayout();
         }
 
         EngineAction::None
@@ -1152,5 +1288,115 @@ document.addEventListener('DOMContentLoaded', init);\
             .iter()
             .any(|r| r.bytes(engine.dom()).windows(4).any(|w| w == b"SAFE"));
         assert!(has_safe, "subsequent fitting script runs without mid-statement syntax error");
+    }
+
+    #[test]
+    fn persisted_click_listener_runs_on_handle_touch_and_relayouts() {
+        let html = "<html><body>\
+<button id=\"btn\">Tap</button>\
+<p id=\"out\">BEFORE</p>\
+<script>\
+var btn = document.getElementById('btn');\
+function handleTap() {\
+  var out = document.getElementById('out');\
+  out.textContent = 'AFTER';\
+}\
+btn.addEventListener('click', handleTap);\
+</script></body></html>";
+        let mut engine = NativeFlowEngine::new(720, 1234);
+        assert!(engine.load_html(html, Some("https://app.test/")).is_ok());
+
+        let btn = engine.layout().fields[..engine.layout().field_count]
+            .iter()
+            .find(|f| f.kind == crate::layout::FieldKind::Button)
+            .expect("button field laid out");
+        let bx = (btn.x as u32) + (btn.w as u32) / 2;
+        let by = (btn.y as u32) + (btn.h as u32) / 2;
+
+        let action = engine.handle_touch(bx, by, 1);
+        assert_eq!(action, EngineAction::None);
+        assert_eq!(engine.script_report().last_error, None);
+        let has_after = engine.layout().runs[..engine.layout().run_count]
+            .iter()
+            .any(|r| r.bytes(engine.dom()).windows(5).any(|w| w == b"AFTER"));
+        assert!(has_after, "persisted click listener must mutate DOM and relayout");
+    }
+
+    #[test]
+    fn csp_blocks_inline_script_and_disallowed_subresource_urls() {
+        let html = "<html><head>\
+<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self'; style-src 'self'; img-src https://cdn.test\">\
+</head><body>\
+<button id=\"btn\" onclick=\"var out = document.getElementById('out'); out.textContent = 'HACKED';\">Tap</button>\
+<p id=\"out\">SAFE</p>\
+<script>var out = document.getElementById('out'); out.textContent = 'INJECTED';</script>\
+</body></html>";
+        let mut engine = NativeFlowEngine::new(720, 1234);
+        assert!(engine.load_html(html, Some("https://app.test/page")).is_ok());
+
+        assert!(!engine.csp().allows_inline_script());
+        assert!(engine.allows_style_url(b"https://app.test/site.css"));
+        assert!(!engine.allows_style_url(b"https://evil.test/site.css"));
+        assert!(engine.allows_image_url(b"https://cdn.test/pic.png"));
+        assert!(!engine.allows_image_url(b"https://app.test/pic.png"));
+
+        let has_injected = engine.layout().runs[..engine.layout().run_count]
+            .iter()
+            .any(|r| r.bytes(engine.dom()).windows(8).any(|w| w == b"INJECTED"));
+        assert!(!has_injected, "CSP without unsafe-inline must block <script>");
+
+        let btn = engine.layout().fields[..engine.layout().field_count]
+            .iter()
+            .find(|f| f.kind == crate::layout::FieldKind::Button)
+            .expect("button exists");
+        engine.handle_touch(
+            (btn.x as u32) + (btn.w as u32) / 2,
+            (btn.y as u32) + (btn.h as u32) / 2,
+            1,
+        );
+
+        let has_hacked = engine.layout().runs[..engine.layout().run_count]
+            .iter()
+            .any(|r| r.bytes(engine.dom()).windows(6).any(|w| w == b"HACKED"));
+        assert!(!has_hacked, "CSP without unsafe-inline must block onclick handler");
+    }
+
+    #[test]
+    fn meta_viewport_controls_effective_layout_width() {
+        let html_wide = "<html><head><meta name=\"viewport\" content=\"width=980\"></head>\
+<body><div style=\"background:#111111;border:1px solid #333333\">box</div></body></html>";
+        let mut engine_wide = NativeFlowEngine::new(720, 1234);
+        assert!(engine_wide.load_html(html_wide, None).is_ok());
+        assert_eq!(
+            engine_wide
+                .dom()
+                .meta()
+                .viewport
+                .effective_content_width(720, 32),
+            980
+        );
+        let max_w_wide = engine_wide.layout().rects[..engine_wide.layout().rect_count]
+            .iter()
+            .map(|r| r.w)
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_w_wide >= 900,
+            "width=980 viewport must lay out full-width block around 980px, got {max_w_wide}"
+        );
+
+        let html_device = "<html><head><meta name=\"viewport\" content=\"width=device-width\"></head>\
+<body><div style=\"background:#111111;border:1px solid #333333\">box</div></body></html>";
+        let mut engine_device = NativeFlowEngine::new(720, 1234);
+        assert!(engine_device.load_html(html_device, None).is_ok());
+        let max_w_device = engine_device.layout().rects[..engine_device.layout().rect_count]
+            .iter()
+            .map(|r| r.w)
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_w_device <= 688 && max_w_device >= 600,
+            "width=device-width must lay out near 688px, got {max_w_device}"
+        );
     }
 }
