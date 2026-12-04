@@ -13,7 +13,8 @@
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
-use super::manifest::AndroidManifest;
+use super::manifest::{AndroidManifest, LauncherActivity};
+use super::xml::{AxmlDocument, AxmlError};
 
 // PKZip Magic Signatures
 pub const ZIP_LOCAL_FILE_HEADER_SIG: u32 = 0x04034b50;
@@ -332,201 +333,29 @@ impl<'a> ZipArchive<'a> {
     }
 }
 
-/// Android Binary XML (AXML) string pool decoder.
-pub struct AxmlStringPool {
-    pub strings: Vec<String>,
-}
-
-impl AxmlStringPool {
-    /// Decodes a string pool chunk starting at `offset`.
-    pub fn decode(data: &[u8], offset: usize) -> Result<(Self, usize), ApkError> {
-        const MAX_STRINGS: usize = 65536;
-        let header_end = offset.checked_add(28).ok_or(ApkError::InvalidStringPool)?;
-        let header = data.get(offset..header_end).ok_or(ApkError::InvalidStringPool)?;
-        if u16::from_le_bytes([header[0], header[1]]) != RES_STRING_POOL_TYPE {
-            return Err(ApkError::InvalidStringPool);
-        }
-        let chunk_size = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
-        let string_count = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
-        let flags = u32::from_le_bytes(header[16..20].try_into().unwrap());
-        let strings_start = u32::from_le_bytes(header[20..24].try_into().unwrap()) as usize;
-        let chunk_end = offset.checked_add(chunk_size).ok_or(ApkError::InvalidStringPool)?;
-        if chunk_size < 28 || chunk_end > data.len() || string_count > MAX_STRINGS {
-            return Err(ApkError::InvalidStringPool);
-        }
-        let offsets_bytes = string_count.checked_mul(4).ok_or(ApkError::InvalidStringPool)?;
-        let offsets_end = header_end.checked_add(offsets_bytes).ok_or(ApkError::InvalidStringPool)?;
-        let strings_base = offset.checked_add(strings_start).ok_or(ApkError::InvalidStringPool)?;
-        if offsets_end > chunk_end || strings_start < 28 + offsets_bytes || strings_base > chunk_end {
-            return Err(ApkError::InvalidStringPool);
-        }
-
-        fn read_len8(data: &[u8], pos: &mut usize, end: usize) -> Result<usize, ApkError> {
-            let first = *data.get(*pos).filter(|_| *pos < end).ok_or(ApkError::InvalidStringPool)?;
-            *pos += 1;
-            if first & 0x80 == 0 { return Ok(first as usize); }
-            let second = *data.get(*pos).filter(|_| *pos < end).ok_or(ApkError::InvalidStringPool)?;
-            *pos += 1;
-            Ok((((first & 0x7f) as usize) << 8) | second as usize)
-        }
-        fn read_len16(data: &[u8], pos: &mut usize, end: usize) -> Result<usize, ApkError> {
-            let b = data.get(*pos..pos.checked_add(2).ok_or(ApkError::InvalidStringPool)?)
-                .filter(|_| *pos + 2 <= end).ok_or(ApkError::InvalidStringPool)?;
-            let first = u16::from_le_bytes([b[0], b[1]]);
-            *pos += 2;
-            if first & 0x8000 == 0 { return Ok(first as usize); }
-            let b = data.get(*pos..pos.checked_add(2).ok_or(ApkError::InvalidStringPool)?)
-                .filter(|_| *pos + 2 <= end).ok_or(ApkError::InvalidStringPool)?;
-            *pos += 2;
-            Ok((((first & 0x7fff) as usize) << 16) | u16::from_le_bytes([b[0], b[1]]) as usize)
-        }
-
-        let is_utf8 = flags & (1 << 8) != 0;
-        let mut strings = Vec::with_capacity(string_count);
-        for i in 0..string_count {
-            let off_pos = header_end.checked_add(i.checked_mul(4).ok_or(ApkError::InvalidStringPool)?)
-                .ok_or(ApkError::InvalidStringPool)?;
-            let off_bytes = data.get(off_pos..off_pos + 4).ok_or(ApkError::InvalidStringPool)?;
-            let string_offset = u32::from_le_bytes(off_bytes.try_into().unwrap()) as usize;
-            let mut pos = strings_base.checked_add(string_offset).ok_or(ApkError::InvalidStringPool)?;
-            if pos >= chunk_end { return Err(ApkError::InvalidStringPool); }
-
-            if is_utf8 {
-                let _utf16_len = read_len8(data, &mut pos, chunk_end)?;
-                let byte_len = read_len8(data, &mut pos, chunk_end)?;
-                let string_end = pos.checked_add(byte_len).ok_or(ApkError::InvalidStringPool)?;
-                if string_end >= chunk_end || data[string_end] != 0 {
-                    return Err(ApkError::InvalidStringPool);
-                }
-                let value = core::str::from_utf8(&data[pos..string_end])
-                    .map_err(|_| ApkError::InvalidStringPool)?;
-                strings.push(String::from(value));
-            } else {
-                let char_len = read_len16(data, &mut pos, chunk_end)?;
-                let byte_len = char_len.checked_mul(2).ok_or(ApkError::InvalidStringPool)?;
-                let string_end = pos.checked_add(byte_len).ok_or(ApkError::InvalidStringPool)?;
-                if string_end > chunk_end { return Err(ApkError::InvalidStringPool); }
-                let mut units = Vec::with_capacity(char_len);
-                for pair in data[pos..string_end].chunks_exact(2) {
-                    units.push(u16::from_le_bytes([pair[0], pair[1]]));
-                }
-                strings.push(String::from_utf16_lossy(&units));
-            }
-        }
-        Ok((Self { strings }, chunk_size))
-    }
-
-    /// Returns the string at index `idx` if valid.
-    pub fn get(&self, idx: usize) -> Option<&str> {
-        self.strings.get(idx).map(|s| s.as_str())
-    }
-}
-
 /// Decodes binary `AndroidManifest.xml` into a strongly typed `AndroidManifest`.
+///
+/// WHY the one AXML tree parser in the tree is used here: the binary manifest
+/// is read by [`AxmlDocument`], the same decoder the rest of the tree uses,
+/// and the manifest model is built from that document by
+/// [`AndroidManifest::from_axml_document`]. A second decoder walking the same
+/// chunks could read a different subset of the same bytes -- and did: it
+/// recovered the package and the permissions while never recovering the
+/// declared activities, so a package parsed that way carried no launcher
+/// activity at all.
 pub fn decode_axml_manifest(data: &[u8]) -> Result<AndroidManifest, ApkError> {
-    if data.len() < 8 {
-        return Err(ApkError::TooSmall);
-    }
-
-    let magic = u16::from_le_bytes(data[0..2].try_into().unwrap());
-    if magic != RES_XML_TYPE {
-        return Err(ApkError::InvalidAxmlHeader);
-    }
-
-    let header_size = u16::from_le_bytes(data[2..4].try_into().unwrap()) as usize;
-    let total_size = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
-    if header_size < 8 || total_size < header_size || total_size > data.len() {
-        return Err(ApkError::MalformedXmlChunk);
-    }
-
-    let mut cursor = header_size;
-    let mut string_pool = None;
-
-    let mut package_name = String::new();
-    let mut version_code = 1u32;
-    let mut target_sdk = 34u32;
-    let mut permissions = Vec::new();
-
-    while cursor.checked_add(8).filter(|end| *end <= total_size).is_some() {
-        let chunk_type = u16::from_le_bytes(data[cursor..cursor + 2].try_into().unwrap());
-        let chunk_header_size = u16::from_le_bytes(data[cursor + 2..cursor + 4].try_into().unwrap()) as usize;
-        let chunk_size = u32::from_le_bytes(data[cursor + 4..cursor + 8].try_into().unwrap()) as usize;
-        let chunk_end = cursor.checked_add(chunk_size).ok_or(ApkError::MalformedXmlChunk)?;
-        if chunk_header_size < 8 || chunk_size < chunk_header_size || chunk_end > total_size {
-            return Err(ApkError::MalformedXmlChunk);
-        }
-
-        match chunk_type {
-            RES_STRING_POOL_TYPE => {
-                let (pool, decoded_size) = AxmlStringPool::decode(data, cursor)?;
-                if decoded_size != chunk_size {
-                    return Err(ApkError::MalformedXmlChunk);
-                }
-                string_pool = Some(pool);
-            }
-            RES_XML_START_ELEMENT_TYPE => {
-                if let Some(ref pool) = string_pool {
-                    if cursor + 36 <= chunk_end {
-                        let name_idx = u32::from_le_bytes(data[cursor + 20..cursor + 24].try_into().unwrap()) as usize;
-                        let attr_count = u16::from_le_bytes(data[cursor + 28..cursor + 30].try_into().unwrap()) as usize;
-                        let tag_name = pool.get(name_idx).unwrap_or("");
-
-                        let attr_start = cursor + 36;
-                        for a in 0..attr_count {
-                            let a_offset = attr_start + a * 20;
-                            if a_offset.checked_add(20).filter(|end| *end <= chunk_end).is_none() {
-                                break;
-                            }
-                            let a_name_idx = u32::from_le_bytes(data[a_offset + 4..a_offset + 8].try_into().unwrap()) as usize;
-                            let a_val_idx = u32::from_le_bytes(data[a_offset + 8..a_offset + 12].try_into().unwrap()) as usize;
-                            let a_data_type = u8::from_le_bytes([data[a_offset + 15]]);
-                            let a_data = u32::from_le_bytes(data[a_offset + 16..a_offset + 20].try_into().unwrap());
-
-                            let attr_name = pool.get(a_name_idx).unwrap_or("");
-                            let attr_str_val = pool.get(a_val_idx).unwrap_or("");
-
-                            if tag_name == "manifest" {
-                                if attr_name == "package" {
-                                    package_name = String::from(attr_str_val);
-                                } else if attr_name == "versionCode" {
-                                    if a_data_type == 0x10 { // TYPE_INT_DEC
-                                        version_code = a_data;
-                                    }
-                                }
-                            } else if tag_name == "uses-permission" {
-                                if attr_name == "name" && !attr_str_val.is_empty() {
-                                    permissions.push(String::from(attr_str_val));
-                                }
-                            } else if tag_name == "uses-sdk" {
-                                if attr_name == "targetSdkVersion" && a_data_type == 0x10 {
-                                    target_sdk = a_data;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-
-        cursor = chunk_end;
-    }
-    if cursor != total_size {
-        return Err(ApkError::MalformedXmlChunk);
-    }
-
-    // Never invent an application identity when the binary manifest omitted
-    // its package attribute; downstream signing and sandbox policy must bind to
-    // the identity actually declared by the APK.
-    if package_name.is_empty() {
-        return Err(ApkError::MalformedXmlChunk);
-    }
-
-    let mut manifest = AndroidManifest::new(&package_name, version_code, target_sdk);
-    for p in permissions {
-        manifest.add_permission(&p);
-    }
-    Ok(manifest)
+    let document = AxmlDocument::parse(data).map_err(|error| match error {
+        AxmlError::TooSmall => ApkError::TooSmall,
+        AxmlError::InvalidHeader => ApkError::InvalidAxmlHeader,
+        AxmlError::MalformedChunk
+        | AxmlError::MalformedStringPool
+        | AxmlError::UnexpectedEof
+        | AxmlError::UnbalancedTags => ApkError::MalformedXmlChunk,
+    })?;
+    // A manifest that cannot be read as an Android manifest -- including one
+    // that declares no package -- is refused here rather than repaired: an
+    // application identity that was never declared must not be invented.
+    AndroidManifest::from_axml_document(&document).map_err(|_| ApkError::MalformedXmlChunk)
 }
 
 /// Parsed Android Application Package container with security metadata.
@@ -612,16 +441,20 @@ impl ApkPackage {
         let classes_dex = zip.extract_file("classes.dex").unwrap_or_default();
         let has_classes_dex = !classes_dex.is_empty();
 
-        // Extract secondary multidex files (classes2.dex, classes3.dex, ...)
+        // Extract every secondary multidex file (classes2.dex ... classes16.dex).
+        //
+        // WHY the scan does not stop at the first gap: a container may carry
+        // `classes.dex` and `classes3.dex` without `classes2.dex`, and a
+        // runtime that stopped at the gap would never reach the class the
+        // application put in the third file. Every slot is asked for, and the
+        // payloads are kept in container order.
         let mut secondary_dex = Vec::new();
-        for i in 2..=16 {
+        for i in 2..=16u32 {
             let name = alloc::format!("classes{}.dex", i);
             if let Ok(bytes) = zip.extract_file(&name) {
                 if !bytes.is_empty() {
                     secondary_dex.push(bytes);
                 }
-            } else {
-                break;
             }
         }
 
@@ -671,6 +504,40 @@ impl ApkPackage {
         } else {
             self.secondary_dex.get(idx - 1).map(|v| v.as_slice())
         }
+    }
+
+    /// Every DEX payload this container carries, in container order.
+    ///
+    /// WHY this exists: a class an application declares may live in any of the
+    /// DEX files it ships, so a runtime that only ever looked at `classes.dex`
+    /// could not run an application whose launcher activity was compiled into
+    /// a later file. The payloads are offered in the order the container lists
+    /// them, so the index of a payload is the index of the DEX file it came
+    /// from.
+    pub fn dex_payloads(&self) -> impl Iterator<Item = &[u8]> + '_ {
+        core::iter::once(self.classes_dex.as_slice())
+            .filter(|payload| !payload.is_empty())
+            .chain(self.secondary_dex.iter().map(|payload| payload.as_slice()))
+    }
+
+    /// The launcher activity this application's own manifest declares.
+    ///
+    /// WHY the manifest decides: an Android application says which activity
+    /// the launcher starts through a `MAIN`/`LAUNCHER` intent filter. A
+    /// platform that picks the entry class by convention launches an activity
+    /// the application never declared.
+    pub fn launcher_activity(&self) -> Option<LauncherActivity> {
+        self.manifest.launcher_activity()
+    }
+
+    /// The declared activity names of this application, as the manifest spells
+    /// them.
+    pub fn declared_activity_names(&self) -> Vec<String> {
+        self.manifest
+            .activities
+            .iter()
+            .map(|activity| activity.name.clone())
+            .collect()
     }
 
     /// Translates APK manifest declared permissions into an Inter OS ACR Container Profile.
@@ -1059,17 +926,36 @@ pub fn create_test_apk_with_dex_and_launcher(
     dex_bytes: &[u8],
     launcher_activity: Option<&str>,
 ) -> Vec<u8> {
+    create_test_apk_with_members(
+        package,
+        permissions,
+        &[("classes.dex", dex_bytes)],
+        launcher_activity,
+    )
+}
+
+/// Creates a deterministic, unsigned test APK carrying the named members.
+///
+/// WHY the members are named here: an application may ship more than one DEX
+/// file, and a fixture that could only carry `classes.dex` could never show
+/// what the runtime does with a class that lives in a later file.
+pub fn create_test_apk_with_members(
+    package: &str,
+    permissions: &[&str],
+    members: &[(&str, &[u8])],
+    launcher_activity: Option<&str>,
+) -> Vec<u8> {
     let mut apk = Vec::new();
 
     let axml = build_test_manifest_axml(package, permissions, launcher_activity);
 
-
     // This fixture deliberately has no signature material. Tests must not confuse
     // a filename or synthetic certificate-shaped bytes with cryptographic proof.
-    let files: [(&str, &[u8]); 2] = [
-        ("AndroidManifest.xml", &axml),
-        ("classes.dex", dex_bytes),
-    ];
+    let mut files: Vec<(&str, &[u8])> = Vec::with_capacity(members.len() + 1);
+    files.push(("AndroidManifest.xml", &axml));
+    for (name, payload) in members {
+        files.push((name, payload));
+    }
 
     let mut cd_entries = Vec::new();
 
@@ -1178,6 +1064,59 @@ pub fn create_signed_test_apk_with_dex_and_launcher(
     let unsigned_apk =
         create_test_apk_with_dex_and_launcher(package, permissions, dex_bytes, launcher_activity);
     sign_test_apk_with_cert(&unsigned_apk, b"INTEROS_ACR_DETERMINISTIC_TEST_SIGNER_CERTIFICATE_V2")
+}
+
+/// Creates a deterministically signed test APK carrying the named members.
+///
+/// WHY the members are the caller's: a multidex application puts some of its
+/// classes in a second DEX file, and a fixture that could only carry
+/// `classes.dex` could never show whether the runtime reaches that class.
+pub fn create_signed_test_apk_with_members(
+    package: &str,
+    permissions: &[&str],
+    members: &[(&str, &[u8])],
+    launcher_activity: Option<&str>,
+) -> Vec<u8> {
+    let unsigned_apk =
+        create_test_apk_with_members(package, permissions, members, launcher_activity);
+    sign_test_apk_with_cert(&unsigned_apk, b"INTEROS_ACR_DETERMINISTIC_TEST_SIGNER_CERTIFICATE_V2")
+}
+
+/// Creates a deterministically signed test APK whose DEX files are numbered in
+/// the order they are given: the first is `classes.dex`, the second is
+/// `classes2.dex`, and so on.
+pub fn create_signed_test_apk_with_multidex(
+    package: &str,
+    permissions: &[&str],
+    dexes: &[&[u8]],
+    launcher_activity: Option<&str>,
+) -> Vec<u8> {
+    const DEX_MEMBER_NAMES: [&str; 16] = [
+        "classes.dex",
+        "classes2.dex",
+        "classes3.dex",
+        "classes4.dex",
+        "classes5.dex",
+        "classes6.dex",
+        "classes7.dex",
+        "classes8.dex",
+        "classes9.dex",
+        "classes10.dex",
+        "classes11.dex",
+        "classes12.dex",
+        "classes13.dex",
+        "classes14.dex",
+        "classes15.dex",
+        "classes16.dex",
+    ];
+    let mut members: Vec<(&str, &[u8])> = Vec::with_capacity(dexes.len());
+    for (index, dex) in dexes.iter().enumerate() {
+        let Some(name) = DEX_MEMBER_NAMES.get(index) else {
+            break;
+        };
+        members.push((*name, dex));
+    }
+    create_signed_test_apk_with_members(package, permissions, &members, launcher_activity)
 }
 
 /// Creates a deterministically signed test APK containing a valid APK Signing Block v2
@@ -1587,5 +1526,108 @@ mod tests {
         assert_eq!(activity.get_attr_string("name"), Some(".MainActivity"));
         assert_eq!(activity.get_attr("exported").map(|a| a.data_type), Some(0x12));
         assert_eq!(activity.get_attr("exported").map(|a| a.data_value), Some(1));
+    }
+
+    /// The parsed package carries the activity its own manifest declares.
+    ///
+    /// WHY this matters: the package is what the runtime launches an
+    /// application from. A package whose manifest was read by a decoder that
+    /// stopped at the package name carried no activity at all, so the
+    /// launcher had nothing to start and fell back to guessing a class name.
+    #[test]
+    fn the_parsed_package_carries_the_declared_launcher_activity() {
+        let apk = create_test_apk_with_dex_and_launcher(
+            "org.interos.declared",
+            &["android.permission.INTERNET"],
+            &[],
+            Some(".activities.HomeActivity"),
+        );
+        let pkg = ApkPackage::parse(&apk).expect("fixture APK must parse");
+        assert_eq!(pkg.manifest.package_name, "org.interos.declared");
+        assert_eq!(pkg.manifest.version_code, 1);
+        assert_eq!(pkg.manifest.target_sdk, 34);
+        assert_eq!(pkg.manifest.permissions, alloc::vec![String::from("android.permission.INTERNET")]);
+        assert_eq!(
+            pkg.declared_activity_names(),
+            alloc::vec![String::from(".activities.HomeActivity")]
+        );
+        let launcher = pkg
+            .launcher_activity()
+            .expect("the package's own manifest declares a launcher activity");
+        assert_eq!(
+            launcher.class_name,
+            "Lorg/interos/declared/activities/HomeActivity;"
+        );
+        assert!(!launcher.via_alias);
+    }
+
+    /// A package whose manifest declares no launcher activity declares none.
+    ///
+    /// WHY this matters: an application the launcher cannot start must not be
+    /// started through a class name the platform invented.
+    #[test]
+    fn a_package_without_a_declared_launcher_activity_has_none() {
+        let apk = create_test_apk_with_dex_and_launcher("org.interos.undeclared", &[], &[], None);
+        let pkg = ApkPackage::parse(&apk).expect("fixture APK must parse");
+        assert!(pkg.launcher_activity().is_none());
+        assert!(pkg.declared_activity_names().is_empty());
+    }
+
+    /// Every DEX file the container ships is offered to the runtime.
+    ///
+    /// WHY the gap matters: a container may carry `classes.dex` and
+    /// `classes3.dex` without `classes2.dex`. A reader that stopped at the
+    /// first missing file would never reach the class the application put in
+    /// the third file.
+    #[test]
+    fn every_dex_file_is_collected_even_across_a_gap() {
+        let primary = super::super::dex::create_test_dex("Lorg/interos/gap/MainActivity;", "onCreate", "primary");
+        let tertiary = super::super::dex::create_test_dex("Lorg/interos/gap/OtherActivity;", "onCreate", "tertiary");
+        let apk = create_test_apk_with_members(
+            "org.interos.gap",
+            &[],
+            &[("classes.dex", &primary), ("classes3.dex", &tertiary)],
+            Some(".MainActivity"),
+        );
+        let pkg = ApkPackage::parse(&apk).expect("fixture APK must parse");
+        assert_eq!(pkg.multidex_count(), 2);
+        assert_eq!(pkg.get_dex_at(0), Some(primary.as_slice()));
+        assert_eq!(
+            pkg.get_dex_at(1),
+            Some(tertiary.as_slice()),
+            "the DEX file past the gap is still read"
+        );
+        assert_eq!(pkg.dex_payloads().count(), 2);
+    }
+
+    /// The DEX files are read in the order the container numbers them.
+    ///
+    /// WHY the order matters: `classes10.dex` is the tenth file, not the
+    /// second, and a reader that sorted the names as text would run the
+    /// tenth file's classes before the second file's.
+    #[test]
+    fn the_dex_files_are_read_in_numeric_order() {
+        let first = super::super::dex::create_test_dex("Lorg/interos/order/First;", "onCreate", "first");
+        let second = super::super::dex::create_test_dex("Lorg/interos/order/Second;", "onCreate", "second");
+        let tenth = super::super::dex::create_test_dex("Lorg/interos/order/Tenth;", "onCreate", "tenth");
+        let apk = create_test_apk_with_members(
+            "org.interos.order",
+            &[],
+            &[
+                ("classes.dex", &first),
+                ("classes2.dex", &second),
+                ("classes10.dex", &tenth),
+            ],
+            Some(".First"),
+        );
+        let pkg = ApkPackage::parse(&apk).expect("fixture APK must parse");
+        assert_eq!(pkg.multidex_count(), 3);
+        assert_eq!(pkg.get_dex_at(0), Some(first.as_slice()));
+        assert_eq!(pkg.get_dex_at(1), Some(second.as_slice()));
+        assert_eq!(
+            pkg.get_dex_at(2),
+            Some(tenth.as_slice()),
+            "classes10.dex is the tenth file and follows classes2.dex"
+        );
     }
 }

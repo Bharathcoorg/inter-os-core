@@ -470,15 +470,24 @@ fn manifest_component_class_name(package_name: &str, name: &str) -> Result<Strin
         if relative.is_empty() {
             return Err(ManifestParseError::InvalidComponentName);
         }
+        if relative.contains("..") {
+            return Err(ManifestParseError::InvalidComponentName);
+        }
         alloc::format!("{}.{}", package_name, relative)
     } else if name.contains('.') {
+        if name.contains("..") {
+            return Err(ManifestParseError::InvalidComponentName);
+        }
         name.to_string()
     } else {
         alloc::format!("{}.{}", package_name, name)
     };
-    if qualified.starts_with('.') || qualified.ends_with('.') || qualified.contains("..") {
-        return Err(ManifestParseError::InvalidComponentName);
-    }
+    // WHY the package name is not judged here: whether a package name can be
+    // an application identity is decided where an identity is accepted
+    // (`is_valid_package_name`, and again by the kernel before it makes a
+    // private directory). A manifest that was refused for an unusable package
+    // name would be reported as a malformed manifest instead of the identity
+    // problem it is, and the class name it carries is never used as a path.
     Ok(qualified)
 }
 

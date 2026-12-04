@@ -75,6 +75,86 @@ pub fn parse_android_manifest(apk_bytes: &[u8]) -> Result<AndroidManifest, AcrEr
     AndroidManifest::parse_axml(&manifest_bytes).map_err(|_| AcrError::ManifestParseFailed)
 }
 
+/// The entry activity an application declares, and the DEX file that defines it.
+///
+/// WHY the DEX file is carried with the class: an application may ship more
+/// than one DEX file, and the class the manifest names can live in any of
+/// them. A runtime that only ever looked at `classes.dex` would refuse an
+/// application whose launcher activity was compiled into a later file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedEntryActivity {
+    /// The DEX class descriptor of the activity, e.g. `Lcom/example/Home;`.
+    pub class_name: String,
+    /// Index into the application's DEX list: 0 is `classes.dex`.
+    pub dex_index: usize,
+}
+
+/// What one lifecycle step actually did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LifecycleStepOutcome {
+    /// The application's own bytecode ran the step.
+    ApplicationCode,
+    /// The application defines no such step, so the framework's default ran
+    /// in its place -- which is what Android does.
+    FrameworkDefault,
+}
+
+/// What the lifecycle actually ran, and the state it reached.
+///
+/// WHY the state is reported beside the steps: a state that is asserted
+/// rather than derived is a claim the runtime cannot back. The state here
+/// follows the steps that ran to completion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActivityLifecycleOutcome {
+    pub state: ActivityLifecycleState,
+    pub on_create: LifecycleStepOutcome,
+    pub on_start: LifecycleStepOutcome,
+    pub on_resume: LifecycleStepOutcome,
+}
+
+/// The DEX files an application runs.
+///
+/// WHY this is a trait and not a plain slice: the runtime is called both with
+/// the single DEX file of an application that ships one and with the whole
+/// set of an application that ships several, and both call sites have to
+/// reach the same implementation. One name, one behaviour: the caller says
+/// which DEX files the application runs, and the shared code searches all of
+/// them.
+pub trait DexCollection {
+    /// The DEX files of the application, in container order.
+    fn dex_files(&self) -> &[DexPackage];
+}
+
+impl DexCollection for DexPackage {
+    fn dex_files(&self) -> &[DexPackage] {
+        core::slice::from_ref(self)
+    }
+}
+
+impl DexCollection for [DexPackage] {
+    fn dex_files(&self) -> &[DexPackage] {
+        self
+    }
+}
+
+impl<const N: usize> DexCollection for [DexPackage; N] {
+    fn dex_files(&self) -> &[DexPackage] {
+        self.as_slice()
+    }
+}
+
+impl DexCollection for Vec<DexPackage> {
+    fn dex_files(&self) -> &[DexPackage] {
+        self.as_slice()
+    }
+}
+
+/// Whether a DEX file defines the named class.
+fn dex_defines_class(dex: &DexPackage, class_name: &str) -> bool {
+    dex.types.iter().any(|class| class == class_name)
+        || dex.methods.iter().any(|method| method.class_name == class_name)
+}
+
 /// Resolves the activity an application is started through.
 ///
 /// WHY this reads the manifest: an Android application states which activity
@@ -87,11 +167,25 @@ pub fn parse_android_manifest(apk_bytes: &[u8]) -> Result<AndroidManifest, AcrEr
 /// bytes, and those bytes must be the ones the audit approved. A manifest
 /// naming another package is refused rather than launched under an identity it
 /// does not own.
-pub fn resolve_entry_activity(
+///
+/// WHY every DEX file is searched: the class the manifest names may live in
+/// any of the DEX files the application ships.
+pub fn resolve_entry_activity<D: DexCollection>(
     apk_bytes: &[u8],
-    dex: &DexPackage,
+    dexes: &D,
     expected_package: &str,
 ) -> Result<String, AcrError> {
+    resolve_entry_activity_reporting(apk_bytes, dexes, expected_package)
+        .map(|entry| entry.class_name)
+}
+
+/// Resolves the activity an application is started through, and reports which
+/// DEX file defines it.
+pub fn resolve_entry_activity_reporting<D: DexCollection>(
+    apk_bytes: &[u8],
+    dexes: &D,
+    expected_package: &str,
+) -> Result<ResolvedEntryActivity, AcrError> {
     let manifest = parse_android_manifest(apk_bytes)?;
     if manifest.package_name != expected_package {
         return Err(AcrError::ManifestPackageMismatch);
@@ -99,15 +193,15 @@ pub fn resolve_entry_activity(
     let launcher = manifest
         .launcher_activity()
         .ok_or(AcrError::LauncherActivityNotFound)?;
-    let class_exists = dex.types.iter().any(|class| class == &launcher.class_name)
-        || dex
-            .methods
-            .iter()
-            .any(|method| method.class_name == launcher.class_name);
-    if !class_exists {
-        return Err(AcrError::ActivityClassNotFound);
-    }
-    Ok(launcher.class_name)
+    let dex_index = dexes
+        .dex_files()
+        .iter()
+        .position(|dex| dex_defines_class(dex, &launcher.class_name))
+        .ok_or(AcrError::ActivityClassNotFound)?;
+    Ok(ResolvedEntryActivity {
+        class_name: launcher.class_name,
+        dex_index,
+    })
 }
 
 /// Resolves the entry activity of an application artifact.
@@ -117,15 +211,26 @@ pub fn resolve_entry_activity(
 /// is resolved from the bytecode's own class list. An APK always carries a
 /// manifest, so an APK whose manifest cannot be read is refused rather than
 /// resolved by guesswork.
-pub fn resolve_entry_activity_for_artifact(
+pub fn resolve_entry_activity_for_artifact<D: DexCollection>(
     artifact: &[u8],
-    dex: &DexPackage,
+    dexes: &D,
     expected_package: &str,
 ) -> Result<String, AcrError> {
+    resolve_entry_activity_for_artifact_reporting(artifact, dexes, expected_package)
+        .map(|entry| entry.class_name)
+}
+
+/// Resolves the entry activity of an application artifact, searching every DEX
+/// file the artifact ships.
+pub fn resolve_entry_activity_for_artifact_reporting<D: DexCollection>(
+    artifact: &[u8],
+    dexes: &D,
+    expected_package: &str,
+) -> Result<ResolvedEntryActivity, AcrError> {
     if artifact.starts_with(b"PK\x03\x04") {
-        return resolve_entry_activity(artifact, dex, expected_package);
+        return resolve_entry_activity_reporting(artifact, dexes, expected_package);
     }
-    resolve_entry_activity_from_dex(dex, expected_package)
+    resolve_entry_activity_from_dexes(dexes.dex_files(), expected_package)
 }
 
 /// Resolves the entry activity from the bytecode's own class list.
@@ -137,6 +242,16 @@ pub fn resolve_entry_activity_from_dex(
     dex: &DexPackage,
     package_name: &str,
 ) -> Result<String, AcrError> {
+    resolve_entry_activity_from_dexes(core::slice::from_ref(dex), package_name)
+        .map(|entry| entry.class_name)
+}
+
+/// Resolves the entry activity from the bytecode's own class list, searching
+/// every DEX file the application ships.
+pub fn resolve_entry_activity_from_dexes(
+    dexes: &[DexPackage],
+    package_name: &str,
+) -> Result<ResolvedEntryActivity, AcrError> {
     let class_path = package_name.replace('.', "/");
     let candidates = [
         alloc::format!("L{}/activities/MainActivity;", class_path),
@@ -145,13 +260,14 @@ pub fn resolve_entry_activity_from_dex(
         alloc::format!("L{}/SplashActivity;", class_path),
     ];
     for candidate in candidates.iter() {
-        let defined = dex.types.iter().any(|class| class == candidate)
-            || dex
-                .methods
-                .iter()
-                .any(|method| &method.class_name == candidate);
-        if defined {
-            return Ok(candidate.clone());
+        if let Some(dex_index) = dexes
+            .iter()
+            .position(|dex| dex_defines_class(dex, candidate))
+        {
+            return Ok(ResolvedEntryActivity {
+                class_name: candidate.clone(),
+                dex_index,
+            });
         }
     }
     Err(AcrError::ActivityClassNotFound)
@@ -168,30 +284,113 @@ pub fn resolve_entry_activity_from_dex(
 /// default implementation in place of a step the application does not define,
 /// and the lifecycle still advances. A step that exists but cannot run to
 /// completion is a failure, and it is reported as one.
-pub fn run_activity_lifecycle(
+///
+/// WHY this is answered by [`run_activity_lifecycle_steps`]: the production
+/// path and this manager must run the same steps in the same order, so there
+/// is one implementation of the lifecycle and this entry point reports the
+/// state that implementation reached.
+pub fn run_activity_lifecycle<D: DexCollection>(
+    vm: &mut DalvikVmState,
+    dexes: &D,
+    activity_class: &str,
+) -> Result<ActivityLifecycleState, AcrError> {
+    run_activity_lifecycle_steps(vm, dexes, activity_class).map(|outcome| outcome.state)
+}
+
+/// Runs the application's own activity lifecycle steps, and reports what each
+/// step did.
+///
+/// WHY the class is looked up first: a class the application put in a later
+/// DEX file is not found in `classes.dex`, and a lookup that only ever read
+/// the first file would report a lifecycle method missing for an activity
+/// that is really there.
+///
+/// WHY the state is derived: the state follows the steps that ran to
+/// completion, so a reported `Resumed` means `onCreate`, `onStart` and
+/// `onResume` all ran -- as the application's own code, or as the framework's
+/// default for a step the application does not define.
+pub fn run_activity_lifecycle_steps<D: DexCollection>(
+    vm: &mut DalvikVmState,
+    dexes: &D,
+    activity_class: &str,
+) -> Result<ActivityLifecycleOutcome, AcrError> {
+    let dex = dexes
+        .dex_files()
+        .iter()
+        .find(|dex| dex_defines_class(dex, activity_class))
+        .ok_or(AcrError::ActivityClassNotFound)?;
+
+    let mut state = ActivityLifecycleState::Uninitialized;
+
+    let on_create = run_lifecycle_step(
+        vm,
+        dex,
+        activity_class,
+        "onCreate",
+        true,
+        ActivityLifecycleState::Created,
+        &mut state,
+    )?;
+    let on_start = run_lifecycle_step(
+        vm,
+        dex,
+        activity_class,
+        "onStart",
+        false,
+        ActivityLifecycleState::Started,
+        &mut state,
+    )?;
+    let on_resume = run_lifecycle_step(
+        vm,
+        dex,
+        activity_class,
+        "onResume",
+        false,
+        ActivityLifecycleState::Resumed,
+        &mut state,
+    )?;
+
+    Ok(ActivityLifecycleOutcome {
+        state,
+        on_create,
+        on_start,
+        on_resume,
+    })
+}
+
+/// Runs one lifecycle step and records the state that step leaves the
+/// activity in.
+///
+/// WHY the state is written as the step completes: the reported state has to
+/// follow the steps that actually ran, so it is updated by the steps
+/// themselves rather than asserted once at the end.
+///
+/// WHY a step that is not required still advances the state: Android runs the
+/// framework's default implementation in place of a step the application does
+/// not define, and the lifecycle advances through it.
+fn run_lifecycle_step(
     vm: &mut DalvikVmState,
     dex: &DexPackage,
     activity_class: &str,
-) -> Result<ActivityLifecycleState, AcrError> {
-    match vm.invoke_method(dex, activity_class, "onCreate") {
-        Ok(_) => {}
-        Err(DalvikVmError::MethodNotFound) => return Err(AcrError::LifecycleMethodMissing),
-        Err(_) => return Err(AcrError::MethodExecutionFailed),
+    method: &str,
+    required: bool,
+    state_after_step: ActivityLifecycleState,
+    state: &mut ActivityLifecycleState,
+) -> Result<LifecycleStepOutcome, AcrError> {
+    match vm.invoke_method(dex, activity_class, method) {
+        Ok(_) => {
+            *state = state_after_step;
+            Ok(LifecycleStepOutcome::ApplicationCode)
+        }
+        Err(DalvikVmError::MethodNotFound) => {
+            if required {
+                return Err(AcrError::LifecycleMethodMissing);
+            }
+            *state = state_after_step;
+            Ok(LifecycleStepOutcome::FrameworkDefault)
+        }
+        Err(_) => Err(AcrError::MethodExecutionFailed),
     }
-
-    match vm.invoke_method(dex, activity_class, "onStart") {
-        Ok(_) => {}
-        Err(DalvikVmError::MethodNotFound) => {}
-        Err(_) => return Err(AcrError::MethodExecutionFailed),
-    }
-
-    match vm.invoke_method(dex, activity_class, "onResume") {
-        Ok(_) => {}
-        Err(DalvikVmError::MethodNotFound) => {}
-        Err(_) => return Err(AcrError::MethodExecutionFailed),
-    }
-
-    Ok(ActivityLifecycleState::Resumed)
 }
 
 /// An isolated Android application instance managed by the Ring-3 ACR manager.
@@ -213,6 +412,13 @@ pub struct AcrAppInstance {
     /// The parsed, validated DEX, owned by the instance and dropped when the
     /// instance is replaced or torn down. `None` until a successful load.
     pub parsed_dex: Option<DexPackage>,
+    /// The parsed secondary DEX files (`classes2.dex`, ...) the application
+    /// ships.
+    ///
+    /// WHY the instance carries them: a class an application declares may
+    /// live in any DEX file it ships, so an instance that kept only the first
+    /// one could not run an activity the application put in a later file.
+    pub secondary_dex: Vec<DexPackage>,
     pub data_dir: String,
     /// The permissions the APK audit granted this application, by name.
     ///
@@ -250,6 +456,7 @@ impl AcrAppInstance {
             surface_id,
             classes_dex,
             parsed_dex: None,
+            secondary_dex: Vec::new(),
             data_dir,
             granted_permissions: Vec::new(),
         }
@@ -282,6 +489,7 @@ impl AcrAppInstance {
             surface_id,
             classes_dex,
             parsed_dex: None,
+            secondary_dex: Vec::new(),
             data_dir,
             granted_permissions: Vec::new(),
         }
@@ -296,6 +504,15 @@ impl AcrAppInstance {
     pub fn grant_permissions(&mut self, permissions: Vec<String>) {
         self.vm.set_granted_permissions(permissions.iter().cloned());
         self.granted_permissions = permissions;
+    }
+
+    /// Every DEX file this application runs, in container order.
+    ///
+    /// WHY this exists: a class an application declares may live in any DEX
+    /// file it ships, so a caller looking for one has to be able to reach all
+    /// of them.
+    pub fn dex_packages(&self) -> impl Iterator<Item = &DexPackage> {
+        self.parsed_dex.iter().chain(self.secondary_dex.iter())
     }
 
     /// Renders the root view hierarchy to a frame buffer surface.
@@ -376,8 +593,21 @@ impl AcrManager {
             return Err(AcrError::DexNotFound);
         }
         let dex_bytes = apk.classes_dex;
-        let parsed_dex = DexPackage::parse(&dex_bytes).map_err(|_| AcrError::DexParseFailed)?;
-        parsed_dex.audit_bytecode().map_err(|_| AcrError::DexParseFailed)?;
+
+        // WHY every DEX file is parsed: an application may ship more than one
+        // DEX file, and the class its manifest names as the launcher activity
+        // may live in any of them. A runtime that read only `classes.dex`
+        // would refuse an application whose entry activity was compiled into
+        // a later file.
+        let mut parsed_dexes: Vec<DexPackage> = Vec::with_capacity(1 + apk.secondary_dex.len());
+        let primary_dex = DexPackage::parse(&dex_bytes).map_err(|_| AcrError::DexParseFailed)?;
+        primary_dex.audit_bytecode().map_err(|_| AcrError::DexParseFailed)?;
+        parsed_dexes.push(primary_dex);
+        for secondary in &apk.secondary_dex {
+            let dex = DexPackage::parse(secondary).map_err(|_| AcrError::DexParseFailed)?;
+            dex.audit_bytecode().map_err(|_| AcrError::DexParseFailed)?;
+            parsed_dexes.push(dex);
+        }
 
         let pid = self.next_pid;
         self.next_pid += 1;
@@ -392,10 +622,11 @@ impl AcrManager {
         let mut vm = DalvikVmState::new();
         let main_activity_class = resolve_entry_activity(
             apk_bytes,
-            &parsed_dex,
+            &parsed_dexes,
             &profile.package_name,
         )?;
-        let activity_state = run_activity_lifecycle(&mut vm, &parsed_dex, &main_activity_class)?;
+        let lifecycle = run_activity_lifecycle_steps(&mut vm, &parsed_dexes, &main_activity_class)?;
+        let activity_state = lifecycle.state;
 
         let mut instance = AcrAppInstance::new(
             pid,
@@ -407,7 +638,16 @@ impl AcrManager {
             dex_bytes,
         );
         instance.vm = vm;
-        instance.parsed_dex = Some(parsed_dex);
+        // WHY the primary DEX is kept apart from the secondary ones: the
+        // instance's own `classes.dex` is the one the audit bound, and the
+        // secondary files are the rest of the application.
+        let primary_dex = if parsed_dexes.is_empty() {
+            None
+        } else {
+            Some(parsed_dexes.remove(0))
+        };
+        instance.parsed_dex = primary_dex;
+        instance.secondary_dex = parsed_dexes;
         instance.activity_state = activity_state;
         // WHY the VM is told what the audit granted and which directory the
         // application owns: both come from the platform's own audit of the
@@ -918,5 +1158,111 @@ mod tests {
         let app = manager.apps.get_mut(&pid).expect("app");
         assert_eq!(app.vm.private_data_dir, "/data/data/org.example.privatefiles");
         assert_eq!(app.data_dir, app.vm.private_data_dir);
+    }
+
+    /// An application whose launcher activity lives in a second DEX file is
+    /// launched through that activity.
+    ///
+    /// WHY this matters: the manifest names the activity, and the class it
+    /// names may be compiled into any DEX file the application ships. A
+    /// runtime that read only `classes.dex` would refuse this application and
+    /// report that the activity class is missing, although the application
+    /// ships it.
+    #[test]
+    fn an_activity_in_a_second_dex_file_is_launched() {
+        let package = "org.example.multidex";
+        let activity_class = alloc::format!("L{}/activities/HomeActivity;", package.replace('.', "/"));
+        let helper_class = alloc::format!("L{}/Helper;", package.replace('.', "/"));
+
+        let primary = interos_android_format::dex::create_test_dex(&helper_class, "onCreate", "helper");
+        let secondary =
+            interos_android_format::dex::create_lifecycle_test_dex(&activity_class, None);
+        let apk = interos_android_format::apk::create_signed_test_apk_with_multidex(
+            package,
+            &[],
+            &[&primary, &secondary],
+            Some(".activities.HomeActivity"),
+        );
+
+        let mut manager = AcrManager::new();
+        let pid = manager
+            .install_and_launch(&apk, 1, 1024 * 1024)
+            .expect("an activity the application ships in a second DEX file launches");
+        let app = manager.apps.get(&pid).expect("app");
+        assert_eq!(app.activity_state, ActivityLifecycleState::Resumed);
+        assert_eq!(
+            app.secondary_dex.len(),
+            1,
+            "the application runs every DEX file it ships"
+        );
+        assert_eq!(app.dex_packages().count(), 2);
+    }
+
+    /// The reported state follows the steps that actually ran.
+    ///
+    /// WHY this matters: a state that is asserted rather than derived is a
+    /// claim about the application that the runtime cannot back. Here the
+    /// application defines `onCreate` only, so the framework's default runs
+    /// for the two steps it does not define -- and the outcome says so.
+    #[test]
+    fn the_lifecycle_state_follows_the_steps_that_ran() {
+        let package = "org.example.steps";
+        let main_class = alloc::format!("L{}/MainActivity;", package.replace('.', "/"));
+        let dex = interos_android_format::dex::create_test_dex(&main_class, "onCreate", "hello");
+        let parsed = DexPackage::parse(&dex).expect("the dex the application runs");
+
+        let mut vm = DalvikVmState::new();
+        let outcome = run_activity_lifecycle_steps(&mut vm, &[parsed], &main_class)
+            .expect("an activity that defines onCreate runs its lifecycle");
+        assert_eq!(outcome.on_create, LifecycleStepOutcome::ApplicationCode);
+        assert_eq!(
+            outcome.on_start,
+            LifecycleStepOutcome::FrameworkDefault,
+            "a step the application does not define is run by the framework"
+        );
+        assert_eq!(outcome.on_resume, LifecycleStepOutcome::FrameworkDefault);
+        assert_eq!(outcome.state, ActivityLifecycleState::Resumed);
+    }
+
+    /// An activity with no `onCreate` is refused.
+    ///
+    /// WHY this matters: an activity that defines no `onCreate` has no state
+    /// to show, and reporting it as created would be a claim its own
+    /// bytecode does not support.
+    #[test]
+    fn an_activity_without_an_on_create_is_refused() {
+        let package = "org.example.nocreate";
+        let main_class = alloc::format!("L{}/MainActivity;", package.replace('.', "/"));
+        let dex = interos_android_format::dex::create_test_dex(&main_class, "onStart", "hello");
+        let parsed = DexPackage::parse(&dex).expect("the dex the application runs");
+
+        let mut vm = DalvikVmState::new();
+        assert_eq!(
+            run_activity_lifecycle_steps(&mut vm, &[parsed], &main_class),
+            Err(AcrError::LifecycleMethodMissing)
+        );
+    }
+
+    /// An activity no DEX file defines is refused.
+    ///
+    /// WHY this matters: a class that is not there cannot run a lifecycle,
+    /// and the reason has to name the missing class rather than a method of
+    /// it.
+    #[test]
+    fn an_activity_no_dex_file_defines_is_refused() {
+        let package = "org.example.noclass";
+        let main_class = alloc::format!("L{}/MainActivity;", package.replace('.', "/"));
+        let dex = interos_android_format::dex::create_test_dex(
+            &alloc::format!("L{}/Other;", package.replace('.', "/")),
+            "onCreate",
+            "hello",
+        );
+        let parsed = DexPackage::parse(&dex).expect("the dex the application runs");
+
+        let mut vm = DalvikVmState::new();
+        assert_eq!(
+            run_activity_lifecycle_steps(&mut vm, &[parsed], &main_class),
+            Err(AcrError::ActivityClassNotFound)
+        );
     }
 }
