@@ -64,6 +64,9 @@ pub enum RegistryRefusal {
     /// The same version code was already registered with a different code
     /// digest.
     DigestMismatch,
+    /// The update was signed by a different publisher key than the existing
+    /// installed record.
+    SignerMismatch,
     /// No Android application UID is available.
     UidExhausted,
 }
@@ -112,6 +115,8 @@ pub struct PackageRegistry {
     next_android_uid: u32,
     next_principal_id: u64,
     restored: bool,
+    #[cfg(test)]
+    persist_mode: core::cell::Cell<u8>,
 }
 
 impl PackageRegistry {
@@ -122,6 +127,8 @@ impl PackageRegistry {
             next_android_uid: 10000,
             next_principal_id: 10000,
             restored: false,
+            #[cfg(test)]
+            persist_mode: core::cell::Cell::new(0),
         }
     }
 
@@ -147,13 +154,35 @@ impl PackageRegistry {
         Err(())
     }
 
+    /// Allocates a non-colliding native RAPP application UID in range 2001..=9999.
+    fn allocate_native_uid(&self) -> Result<u32, RegistryRefusal> {
+        let max_uid = self
+            .entries
+            .iter()
+            .map(|e| e.app_uid)
+            .filter(|&uid| (2001..10000).contains(&uid))
+            .max()
+            .unwrap_or(2000);
+        let mut candidate = if max_uid >= 9999 { 2001 } else { max_uid + 1 };
+        for _ in 2001..=9999 {
+            if !self.entries.iter().any(|e| e.app_uid == candidate) {
+                return Ok(candidate);
+            }
+            candidate = if candidate >= 9999 { 2001 } else { candidate + 1 };
+        }
+        Err(RegistryRefusal::UidExhausted)
+    }
+
     /// Allocates a stable principal identifier across application lifecycles.
     pub fn allocate_principal_id(&mut self) -> u64 {
         let mut candidate = self.next_principal_id.max(10000);
-        while self.entries.iter().any(|e| e.principal_id == candidate) {
-            candidate = candidate.saturating_add(1);
+        for _ in 0..=self.entries.len() {
+            if !self.entries.iter().any(|e| e.principal_id == candidate) {
+                self.next_principal_id = candidate.checked_add(1).unwrap_or(10000);
+                return candidate;
+            }
+            candidate = candidate.checked_add(1).unwrap_or(10000);
         }
-        self.next_principal_id = candidate.saturating_add(1);
         candidate
     }
 
@@ -208,27 +237,31 @@ impl PackageRegistry {
         let mut buf = [0u8; 8192];
         let loaded = crate::storage::persistent::load_latest_kind(&mut buf, 1);
         let Ok(Some((_generation, len))) = loaded else { return false; };
+        self.restore_from_image(&buf[..len])
+    }
+
+    fn restore_from_image(&mut self, buf: &[u8]) -> bool {
+        let len = buf.len();
         if len < 5 { return false; }
         let is_v3 = len >= 17 && &buf[..4] == b"PRG3";
         let is_v2 = &buf[..4] == b"PRG2";
         let is_v1 = &buf[..4] == b"PRG1";
         if !is_v1 && !is_v2 && !is_v3 { return false; }
 
-        let count = (buf[4] as usize).min(MAX_ENTRIES);
-        let mut pos = if is_v3 {
-            self.next_android_uid = u32::from_le_bytes([buf[5], buf[6], buf[7], buf[8]]);
-            self.next_principal_id = u64::from_le_bytes([
-                buf[9], buf[10], buf[11], buf[12],
-                buf[13], buf[14], buf[15], buf[16],
-            ]);
-            17usize
+        let count = buf[4] as usize;
+        if count > MAX_ENTRIES { return false; }
+        let (mut next_android_uid, mut next_principal_id, mut pos) = if is_v3 {
+            (
+                u32::from_le_bytes([buf[5], buf[6], buf[7], buf[8]]),
+                u64::from_le_bytes([
+                    buf[9], buf[10], buf[11], buf[12],
+                    buf[13], buf[14], buf[15], buf[16],
+                ]),
+                17usize,
+            )
         } else {
-            self.next_android_uid = 10000;
-            self.next_principal_id = 10000;
-            5usize
+            (10000u32, 10000u64, 5usize)
         };
-        self.entries.clear();
-        self.generation = 0;
 
         let record_size = if is_v3 {
             RECORD_SIZE_V3
@@ -238,20 +271,18 @@ impl PackageRegistry {
             RECORD_SIZE_V1
         };
 
+        let mut entries: Vec<PackageEntry> = Vec::with_capacity(count);
+        let mut max_generation = 0u64;
+
         for i in 0..count {
-            if pos + record_size > len { self.entries.clear(); return false; }
+            if pos + record_size > len { return false; }
             let raw_id = &buf[pos..pos + 32];
             let end = raw_id.iter().position(|b| *b == 0).unwrap_or(32);
-            if end == 0 || end > crate::package::rapp::RAPP_MAX_PACKAGE_ID_LEN {
-                self.entries.clear();
-                return false;
-            }
             let id = match core::str::from_utf8(&raw_id[..end]).ok() {
-                Some(v) if !v.contains('/') && !v.contains('\\') && !v.contains("..") => v,
-                _ => { self.entries.clear(); return false; }
+                Some(v) if crate::package::rapp::is_valid_package_id(v) => v,
+                _ => return false,
             };
-            if self.entries.iter().any(|entry| entry.package_id == id) {
-                self.entries.clear();
+            if entries.iter().any(|entry| entry.package_id == id) {
                 return false;
             }
             pos += 32;
@@ -264,7 +295,7 @@ impl PackageRegistry {
                 0 => PackageState::Staged,
                 1 => PackageState::Active,
                 2 => PackageState::RolledBack,
-                _ => { self.entries.clear(); return false; }
+                _ => return false,
             };
             pos += 1;
             let major = u16::from_le_bytes([buf[pos],buf[pos+1]]); pos += 2;
@@ -325,12 +356,12 @@ impl PackageRegistry {
                 )
             };
 
-            self.generation = self.generation.max(generation);
+            max_generation = max_generation.max(generation);
             if app_uid >= 10000 && app_uid < 20000 {
-                self.next_android_uid = self.next_android_uid.max(app_uid + 1);
+                next_android_uid = next_android_uid.max(app_uid.saturating_add(1));
             }
-            self.next_principal_id = self.next_principal_id.max(principal_id + 1);
-            self.entries.push(PackageEntry {
+            next_principal_id = next_principal_id.max(principal_id.saturating_add(1));
+            entries.push(PackageEntry {
                 package_id: id.to_string(),
                 generation,
                 state,
@@ -346,17 +377,53 @@ impl PackageRegistry {
             });
         }
         if pos != len {
-            self.entries.clear();
-            self.generation = 0;
             return false;
         }
+        self.entries = entries;
+        self.generation = max_generation;
+        self.next_android_uid = next_android_uid;
+        self.next_principal_id = next_principal_id;
         count > 0
     }
 
     fn persist(&self) -> Result<(), ()> {
+        #[cfg(test)]
+        match self.persist_mode.get() {
+            1 => return Ok(()),
+            2 => return Err(()),
+            _ => {}
+        }
         let mut buf = [0u8; 8192];
         let len = self.encode(&mut buf);
         crate::storage::persistent::commit_kind(&buf[..len], 1).map(|_| ()).map_err(|_| ())
+    }
+
+    fn backfill_first_party_entries(&mut self) -> bool {
+        let mut added = false;
+        for (idx, pkg) in crate::package::FIRST_PARTY_PACKAGES.iter().enumerate() {
+            if !self.entries.iter().any(|e| e.package_id == pkg.package_id) {
+                if self.entries.len() >= MAX_ENTRIES {
+                    break;
+                }
+                let uid = 1000 + (idx as u32);
+                self.entries.push(PackageEntry {
+                    package_id: String::from(pkg.package_id),
+                    generation: 0,
+                    state: PackageState::Active,
+                    version: (1, 0, 0),
+                    kind: PackageKind::NativeRapp,
+                    app_uid: uid,
+                    code_digest: crate::crypto::Sha256::digest(pkg.package_id.as_bytes()),
+                    version_code: 1,
+                    min_sdk: 0,
+                    target_sdk: 0,
+                    signer_identity: [0u8; 32],
+                    principal_id: uid as u64,
+                });
+                added = true;
+            }
+        }
+        added
     }
 
     pub fn seed(&mut self) {
@@ -373,25 +440,8 @@ impl PackageRegistry {
                     migrated = true;
                 }
             }
-            for (idx, pkg) in crate::package::FIRST_PARTY_PACKAGES.iter().enumerate() {
-                if !self.entries.iter().any(|e| e.package_id == pkg.package_id) {
-                    let uid = 1000 + (idx as u32);
-                    self.entries.push(PackageEntry {
-                        package_id: String::from(pkg.package_id),
-                        generation: 0,
-                        state: PackageState::Active,
-                        version: (1, 0, 0),
-                        kind: PackageKind::NativeRapp,
-                        app_uid: uid,
-                        code_digest: crate::crypto::Sha256::digest(pkg.package_id.as_bytes()),
-                        version_code: 1,
-                        min_sdk: 0,
-                        target_sdk: 0,
-                        signer_identity: [0u8; 32],
-                        principal_id: uid as u64,
-                    });
-                    migrated = true;
-                }
+            if self.backfill_first_party_entries() {
+                migrated = true;
             }
             if migrated {
                 let _ = self.persist();
@@ -402,23 +452,7 @@ impl PackageRegistry {
         }
         if !self.entries.is_empty() { return; }
 
-        for (idx, pkg) in crate::package::FIRST_PARTY_PACKAGES.iter().enumerate() {
-            let uid = 1000 + (idx as u32);
-            self.entries.push(PackageEntry {
-                package_id: String::from(pkg.package_id),
-                generation: 0,
-                state: PackageState::Active,
-                version: (1, 0, 0),
-                kind: PackageKind::NativeRapp,
-                app_uid: uid,
-                code_digest: crate::crypto::Sha256::digest(pkg.package_id.as_bytes()),
-                version_code: 1,
-                min_sdk: 0,
-                target_sdk: 0,
-                signer_identity: [0u8; 32],
-                principal_id: uid as u64,
-            });
-        }
+        let _ = self.backfill_first_party_entries();
 
         if self.persist().is_err() {
             crate::serial_println!("[PACKAGE] registry persistence unavailable; runtime registry remains active.");
@@ -458,6 +492,9 @@ impl PackageRegistry {
         if manifest.publisher_key == [0u8; 32] {
             return Err(RegistryRefusal::MissingPublisher);
         }
+        if crate::package::first_party_package(&manifest.package_id).is_some() {
+            return Err(RegistryRefusal::FirstPartyConflict);
+        }
         {
             let crl = crate::package::REVOCATION_REGISTRY.lock();
             if crl.is_package_revoked(&manifest.package_id) {
@@ -474,16 +511,32 @@ impl PackageRegistry {
         }
 
         let old = self.entries.clone();
+        let old_gen = self.generation;
+        let old_pid = self.next_principal_id;
         let existing = self.entries.iter().position(|entry| entry.package_id == manifest.package_id);
         if existing.is_none() && self.entries.len() >= MAX_ENTRIES { return Err(RegistryRefusal::RegistryFull); }
 
         if let Some(idx) = existing {
             let previous = self.entries[idx].clone();
+            if crate::package::first_party_package(&manifest.package_id).is_some() {
+                return Err(RegistryRefusal::FirstPartyConflict);
+            }
+            if previous.kind != PackageKind::NativeRapp {
+                return Err(RegistryRefusal::KindMismatch);
+            }
+            if previous.signer_identity != [0u8; 32] && previous.signer_identity != manifest.publisher_key {
+                return Err(RegistryRefusal::SignerMismatch);
+            }
             if manifest.version < previous.version {
                 return Err(RegistryRefusal::VersionRejected); // Strict monotonic anti-rollback invariant
             }
-            if manifest.version == previous.version && matches!(previous.state, PackageState::Staged | PackageState::Active) {
-                return Ok(());
+            if manifest.version == previous.version {
+                if previous.code_digest != manifest.payload_digest {
+                    return Err(RegistryRefusal::DigestMismatch);
+                }
+                if matches!(previous.state, PackageState::Staged | PackageState::Active) {
+                    return Ok(());
+                }
             }
             self.generation = self.generation.saturating_add(1);
             let uid = self.entries[idx].app_uid;
@@ -504,9 +557,9 @@ impl PackageRegistry {
                 principal_id: pid,
             };
         } else {
-            self.generation = self.generation.saturating_add(1);
-            let uid = 2000 + (self.entries.len() as u32) + 1;
+            let uid = self.allocate_native_uid()?;
             let pid = self.allocate_principal_id();
+            self.generation = self.generation.saturating_add(1);
             let ver_code = ((manifest.version.0 as u64) << 32) | ((manifest.version.1 as u64) << 16) | (manifest.version.2 as u64);
             self.entries.push(PackageEntry {
                 package_id: manifest.package_id.clone(),
@@ -526,7 +579,8 @@ impl PackageRegistry {
 
         if self.persist().is_err() {
             self.entries = old;
-            self.generation = self.entries.iter().map(|entry| entry.generation).max().unwrap_or(0);
+            self.generation = old_gen;
+            self.next_principal_id = old_pid;
             return Err(RegistryRefusal::PersistenceFailed);
         }
         Ok(())
@@ -638,15 +692,24 @@ impl PackageRegistry {
     }
 
 
-    /// Removes an installed package record transactionally.
+    /// Restores an installed package record transactionally.
     pub fn restore_entry(&mut self, entry: PackageEntry) -> Result<(), ()> {
-        if let Some(existing) = self.entries.iter_mut().find(|e| e.package_id == entry.package_id) {
-            *existing = entry;
+        let existing_idx = self.entries.iter().position(|e| e.package_id == entry.package_id);
+        if existing_idx.is_none() && self.entries.len() >= MAX_ENTRIES {
+            return Err(());
+        }
+        let old = self.entries.clone();
+        let old_gen = self.generation;
+        if let Some(idx) = existing_idx {
+            self.entries[idx] = entry;
         } else {
-            if self.entries.len() >= MAX_ENTRIES { return Err(()); }
             self.entries.push(entry);
         }
-        if self.persist().is_err() { return Err(()); }
+        if self.persist().is_err() {
+            self.entries = old;
+            self.generation = old_gen;
+            return Err(());
+        }
         self.generation = self.entries.iter().map(|e| e.generation).max().unwrap_or(0);
         Ok(())
     }
@@ -786,7 +849,7 @@ impl PackageRegistry {
             // Signer continuity check: unrelated signers cannot overwrite existing packages
             if prev.signer_identity != signer_identity {
                 crate::serial_println!("[PACKAGE] update rejected: signer identity mismatch for '{}'", package_id);
-                return Err(RegistryRefusal::KindMismatch);
+                return Err(RegistryRefusal::SignerMismatch);
             }
             // Anti-rollback check: monotonic version progression
             if version_code < prev.version_code {
@@ -1277,5 +1340,156 @@ mod tests {
 
         crate::package::REVOCATION_REGISTRY.lock().revoked_packages.remove(package_id);
         crate::package::REVOCATION_REGISTRY.lock().trusted_keys.remove(&signer);
+    }
+
+    #[test]
+    fn stage_verified_enforces_first_party_kind_signer_and_digest_continuity() {
+        let signer_a = [0x91u8; 32];
+        let signer_b = [0x92u8; 32];
+        let mut registry = PackageRegistry::new();
+        registry.persist_mode.set(1);
+
+        // 1. First-party package cannot be overwritten by a third-party RAPP install.
+        let mut fp = manifest_for("org.interos.settings", signer_a);
+        fp.version = (2, 0, 0);
+        assert_eq!(registry.stage_verified(&fp).unwrap_err(), RegistryRefusal::FirstPartyConflict);
+
+        // 2. AndroidApk entry cannot be overwritten by a RAPP.
+        registry.insert_active_with_signer_for_test("com.example.apk", (1, 0, 0), signer_a);
+        let mut apk_overwrite = manifest_for("com.example.apk", signer_a);
+        apk_overwrite.version = (2, 0, 0);
+        assert_eq!(registry.stage_verified(&apk_overwrite).unwrap_err(), RegistryRefusal::KindMismatch);
+
+        // 3. Install a RAPP, then verify signer continuity and same-version digest continuity.
+        let mut rapp_v1 = manifest_for("com.example.rapp", signer_a);
+        rapp_v1.payload_digest = [0x11u8; 32];
+        assert!(registry.stage_verified(&rapp_v1).is_ok());
+
+        // Same version + same digest is idempotent Ok(())
+        assert!(registry.stage_verified(&rapp_v1).is_ok());
+
+        // Same version + different digest -> DigestMismatch
+        let mut rapp_v1_tamper = rapp_v1.clone();
+        rapp_v1_tamper.payload_digest = [0x22u8; 32];
+        assert_eq!(registry.stage_verified(&rapp_v1_tamper).unwrap_err(), RegistryRefusal::DigestMismatch);
+
+        // Higher version + different signer -> SignerMismatch
+        let mut rapp_v2_other_signer = manifest_for("com.example.rapp", signer_b);
+        rapp_v2_other_signer.version = (2, 0, 0);
+        rapp_v2_other_signer.payload_digest = [0x33u8; 32];
+        assert_eq!(registry.stage_verified(&rapp_v2_other_signer).unwrap_err(), RegistryRefusal::SignerMismatch);
+    }
+
+    #[test]
+    fn stage_verified_allocates_non_colliding_uid_after_uninstall() {
+        let signer = [0x93u8; 32];
+        let mut registry = PackageRegistry::new();
+        registry.persist_mode.set(1);
+
+        registry.stage_verified(&manifest_for("com.example.one", signer)).unwrap();
+        registry.stage_verified(&manifest_for("com.example.two", signer)).unwrap();
+        let uid_two = registry.entries().iter().find(|e| e.package_id == "com.example.two").unwrap().app_uid;
+
+        assert!(registry.uninstall("com.example.one").is_ok());
+        registry.stage_verified(&manifest_for("com.example.three", signer)).unwrap();
+        let uid_three = registry.entries().iter().find(|e| e.package_id == "com.example.three").unwrap().app_uid;
+
+        assert_ne!(uid_three, uid_two, "uninstalling an earlier package must not cause UID collision");
+        assert!((2001..10000).contains(&uid_three));
+    }
+
+    #[test]
+    fn restore_entry_rolls_back_entries_and_generation_on_persist_failure() {
+        let mut registry = PackageRegistry::new();
+        registry.insert_active_for_test("com.example.keep", (1, 0, 0));
+        registry.generation = 7;
+        registry.persist_mode.set(2);
+
+        let replacement = PackageEntry {
+            package_id: String::from("com.example.keep"),
+            generation: 99,
+            state: PackageState::Staged,
+            version: (9, 0, 0),
+            kind: PackageKind::NativeRapp,
+            app_uid: 2050,
+            code_digest: [0x44u8; 32],
+            version_code: 9,
+            min_sdk: 0,
+            target_sdk: 0,
+            signer_identity: [0x55u8; 32],
+            principal_id: 2050,
+        };
+        assert!(registry.restore_entry(replacement).is_err());
+        assert_eq!(registry.generation, 7);
+        assert_eq!(registry.entries()[0].version, (1, 0, 0));
+
+        let new_entry = PackageEntry {
+            package_id: String::from("com.example.added"),
+            generation: 100,
+            state: PackageState::Active,
+            version: (1, 0, 0),
+            kind: PackageKind::NativeRapp,
+            app_uid: 2051,
+            code_digest: [0x66u8; 32],
+            version_code: 1,
+            min_sdk: 0,
+            target_sdk: 0,
+            signer_identity: [0x55u8; 32],
+            principal_id: 2051,
+        };
+        assert!(registry.restore_entry(new_entry).is_err());
+        assert!(registry.entries().iter().all(|e| e.package_id != "com.example.added"));
+    }
+
+    #[test]
+    fn allocate_principal_id_and_restore_handle_u64_max_without_panic_or_hang() {
+        let mut registry = PackageRegistry::new();
+        registry.entries.push(PackageEntry {
+            package_id: String::from("com.example.maxpid"),
+            generation: 1,
+            state: PackageState::Active,
+            version: (1, 0, 0),
+            kind: PackageKind::NativeRapp,
+            app_uid: 2001,
+            code_digest: [0x77u8; 32],
+            version_code: 1,
+            min_sdk: 0,
+            target_sdk: 0,
+            signer_identity: [0x77u8; 32],
+            principal_id: u64::MAX,
+        });
+        registry.next_principal_id = u64::MAX;
+
+        // Encode to PRG3 and restore: must not panic on u64::MAX + 1.
+        let mut buf = [0u8; 8192];
+        let len = registry.encode(&mut buf);
+        let mut restored = PackageRegistry::new();
+        assert!(restored.restore_from_image(&buf[..len]));
+        assert_eq!(restored.entries()[0].principal_id, u64::MAX);
+
+        // Allocation must not hang or collide when u64::MAX is already present.
+        let pid = restored.allocate_principal_id();
+        assert_ne!(pid, u64::MAX);
+        assert!(pid >= 10000);
+    }
+
+    #[test]
+    fn seed_respects_max_entries_bound() {
+        let mut registry = PackageRegistry::new();
+        registry.persist_mode.set(1);
+        for i in 0..MAX_ENTRIES {
+            registry.insert_active_for_test(&alloc::format!("com.example.full{i}"), (1, 0, 0));
+        }
+        assert_eq!(registry.entries().len(), MAX_ENTRIES);
+
+        // Simulate restored=false with full entries; backfill must not exceed MAX_ENTRIES.
+        registry.restored = false;
+        let mut buf = [0u8; 8192];
+        let len = registry.encode(&mut buf);
+        let mut target = PackageRegistry::new();
+        assert!(target.restore_from_image(&buf[..len]));
+        assert_eq!(target.entries().len(), MAX_ENTRIES);
+        assert!(!target.backfill_first_party_entries());
+        assert_eq!(target.entries().len(), MAX_ENTRIES);
     }
 }

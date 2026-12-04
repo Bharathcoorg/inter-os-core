@@ -30,6 +30,7 @@ impl PackageBlobStore {
   self.blobs.iter().fold(0usize,|acc,b|acc.saturating_add(b.bytes.len()))
  }
  pub fn put(&mut self,package_id:&str,version:(u16,u16,u16),bytes:&[u8])->Result<(),()>{
+  if !crate::package::rapp::is_valid_package_id(package_id){return Err(());}
   if bytes.is_empty()||bytes.len()>MAX_BLOB_SIZE{return Err(());}
   let code_digest = crate::crypto::Sha256::digest(bytes);
   let previous=self.blobs.clone();
@@ -42,6 +43,7 @@ impl PackageBlobStore {
   Ok(())
  }
  pub fn put_verified(&mut self,package_id:&str,version:(u16,u16,u16),code_digest:[u8;32],bytes:&[u8])->Result<(),()>{
+  if !crate::package::rapp::is_valid_package_id(package_id){return Err(());}
   if bytes.is_empty()||bytes.len()>MAX_RUNTIME_ARTIFACT_SIZE{return Err(());}
   let existing_len=self.blobs.iter().find(|b|b.package_id==package_id).map(|b|b.bytes.len()).unwrap_or(0);
   if existing_len==0 && self.blobs.len()>=MAX_BLOBS{return Err(());}
@@ -59,6 +61,7 @@ impl PackageBlobStore {
   Ok(())
  }
   pub fn put_runtime(&mut self,package_id:&str,version:(u16,u16,u16),bytes:&[u8])->Result<(),()>{
+   if !crate::package::rapp::is_valid_package_id(package_id){return Err(());}
    // Accept only what the PKG1 journal can persist; a larger payload cannot be
    // encoded and is refused rather than accepted as a non-durable drift.
    if bytes.is_empty()||bytes.len()>MAX_BLOB_SIZE{return Err(());}
@@ -83,6 +86,7 @@ impl PackageBlobStore {
    Ok(())
   }
   pub fn append_runtime(&mut self,package_id:&str,chunk:&[u8])->Result<(),()>{
+   if !crate::package::rapp::is_valid_package_id(package_id){return Err(());}
    if chunk.is_empty(){return Err(());}
    let idx=self.blobs.iter().position(|b|b.package_id==package_id).ok_or(())?;
    let new_blob_len=self.blobs[idx].bytes.len().checked_add(chunk.len()).ok_or(())?;
@@ -107,7 +111,7 @@ impl PackageBlobStore {
   fn persist(&self)->Result<(),()>{
    #[cfg(test)] match self.persist_mode.get() { 1=>return Ok(()), 2=>return Err(()), _=>{} }
    let mut out=Vec::with_capacity(65472); out.resize(65472,0);out[..4].copy_from_slice(b"PKG1");out[4]=self.blobs.len()as u8;let mut p=5;
-  for b in &self.blobs{let id=b.package_id.as_bytes();if id.len()>63||p+1+id.len()+6+4+b.bytes.len()>out.len(){return Err(());}
+  for b in &self.blobs{let id=b.package_id.as_bytes();if !crate::package::rapp::is_valid_package_id(&b.package_id)||p+1+id.len()+6+4+b.bytes.len()>out.len(){return Err(());}
    out[p]=id.len()as u8;p+=1;out[p..p+id.len()].copy_from_slice(id);p+=id.len();
    out[p..p+2].copy_from_slice(&b.version.0.to_le_bytes());out[p+2..p+4].copy_from_slice(&b.version.1.to_le_bytes());out[p+4..p+6].copy_from_slice(&b.version.2.to_le_bytes());p+=6;
    out[p..p+4].copy_from_slice(&(b.bytes.len()as u32).to_le_bytes());p+=4;out[p..p+b.bytes.len()].copy_from_slice(&b.bytes);p+=b.bytes.len();
@@ -151,7 +155,7 @@ impl PackageBlobStore {
    if il==0 || il>crate::package::rapp::RAPP_MAX_PACKAGE_ID_LEN { return; }
    if p.checked_add(il+10).map(|end|end>len).unwrap_or(true) { return; }
    let id=match core::str::from_utf8(&b[p..p+il]).ok(){Some(v)=>v,None=>return};
-   if id.contains('/') || id.contains('\\') || id.contains("..") { return; }
+   if !crate::package::rapp::is_valid_package_id(id) { return; }
    if restored.iter().any(|entry: &PackageBlob| entry.package_id==id) { return; }
    p+=il;
 
@@ -224,13 +228,29 @@ impl CandidateArtifactStore {
         }
     }
 
+    /// Allocates a non-zero handle that does not collide with any live candidate.
+    fn alloc_handle(&mut self) -> Result<u32, CandidateError> {
+        let mut candidate = if self.next_handle == 0 { 1 } else { self.next_handle };
+        for _ in 0..=self.candidates.len() {
+            if !self.candidates.iter().any(|c| c.handle == candidate) {
+                let next = candidate.wrapping_add(1);
+                self.next_handle = if next == 0 { 1 } else { next };
+                return Ok(candidate);
+            }
+            candidate = candidate.wrapping_add(1);
+            if candidate == 0 {
+                candidate = 1;
+            }
+        }
+        Err(CandidateError::Refused)
+    }
+
     /// Allocates an out-of-band candidate staging session.
     pub fn allocate_session(&mut self, package_name: &str, expected_len: usize) -> Result<u32, ()> {
         if self.candidates.len() >= 8 || expected_len == 0 || expected_len > MAX_RUNTIME_ARTIFACT_SIZE {
             return Err(());
         }
-        let h = self.next_handle;
-        self.next_handle = self.next_handle.wrapping_add(1).max(1);
+        let h = self.alloc_handle().map_err(|_| ())?;
         self.candidates.push(CandidateArtifact {
             handle: h,
             caller_task_id: 0,
@@ -294,8 +314,7 @@ impl CandidateArtifactStore {
             if chunk.len() > MAX_RUNTIME_ARTIFACT_SIZE {
                 return Err(CandidateError::Refused);
             }
-            let h = self.next_handle;
-            self.next_handle = self.next_handle.wrapping_add(1).max(1);
+            let h = self.alloc_handle()?;
             self.candidates.push(CandidateArtifact {
                 handle: h,
                 caller_task_id,
@@ -557,5 +576,45 @@ mod tests {
         let mut out = [0u8; 4];
         assert!(store.read_chunk(handle, 8, 0, &mut out).is_err());
         assert_eq!(store.read_chunk(handle, 7, 0, &mut out).unwrap(), 4);
+    }
+
+    #[test]
+    fn put_methods_reject_invalid_and_oversized_package_ids() {
+        let mut store = PackageBlobStore::new();
+        store.set_persist_for_test(1);
+        let payload = b"valid-blob";
+        let digest = crate::crypto::Sha256::digest(payload);
+
+        for bad_id in ["", "org/evil", "org\\evil", "org..evil", "org\0evil", "org.interos.this_package_id_is_33"] {
+            assert!(store.put(bad_id, (1, 0, 0), payload).is_err());
+            assert!(store.put_verified(bad_id, (1, 0, 0), digest, payload).is_err());
+            assert!(store.put_runtime(bad_id, (1, 0, 0), payload).is_err());
+            assert!(store.append_runtime(bad_id, payload).is_err());
+        }
+
+        let max_id = "org.interos.valid_32_byte_pkg_id";
+        assert_eq!(max_id.len(), crate::package::rapp::RAPP_MAX_PACKAGE_ID_LEN);
+        assert!(store.put(max_id, (1, 0, 0), payload).is_ok());
+        assert!(store.get(max_id).is_some());
+    }
+
+    #[test]
+    fn candidate_handle_wraparound_skips_live_handles() {
+        let mut store = CandidateArtifactStore::new();
+        let h1 = store.stage_chunk(0, 10, b"first", false).unwrap();
+        let h2 = store.stage_chunk(0, 10, b"second", false).unwrap();
+        assert_eq!(h1, 1);
+        assert_eq!(h2, 2);
+
+        // Simulate handle counter wrapping back around to u32::MAX -> 1 -> 2.
+        store.next_handle = u32::MAX;
+        let h_max = store.stage_chunk(0, 10, b"max", false).unwrap();
+        assert_eq!(h_max, u32::MAX);
+
+        let h_next = store.stage_chunk(0, 10, b"wrapped", false).unwrap();
+        assert_eq!(h_next, 3, "wraparound must skip live handles 1 and 2");
+
+        let h_sess = store.allocate_session("pkg.wrap", 4).unwrap();
+        assert_eq!(h_sess, 4);
     }
 }

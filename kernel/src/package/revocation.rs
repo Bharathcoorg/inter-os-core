@@ -37,6 +37,17 @@ const TRUST_MAGIC: &[u8; 4] = b"TRS1";
 const UPDATE_TRUST_MAGIC: &[u8; 4] = b"UTK1";
 const TRUST_RECORD_SIZE: usize = 64;
 
+/// Copies `value` into a 32-byte zero-padded slot without splitting a UTF-8 code point.
+fn write_fixed_utf8_slot(slot: &mut [u8], value: &str) {
+    slot.fill(0);
+    let bytes = value.as_bytes();
+    let mut n = bytes.len().min(32);
+    while n > 0 && !value.is_char_boundary(n) {
+        n -= 1;
+    }
+    slot[..n].copy_from_slice(&bytes[..n]);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RevocationReason {
     KeyCompromised = 1,
@@ -100,6 +111,11 @@ pub struct RevocationRegistry {
     /// by the same owner's act, on the same channel, and it says only one
     /// thing: this key may sign an image for this device.
     pub trusted_update_keys: BTreeMap<[u8; 32], String>,
+    /// Test-only per-instance persist overrides (0=real device, 1=succeed, 2=fail, 3=succeed once then fail).
+    #[cfg(test)]
+    persist_crl_mode: core::cell::Cell<u8>,
+    #[cfg(test)]
+    persist_trust_mode: core::cell::Cell<u8>,
 }
 
 impl RevocationRegistry {
@@ -110,6 +126,10 @@ impl RevocationRegistry {
             rotated_keys: BTreeMap::new(),
             trusted_keys: BTreeMap::new(),
             trusted_update_keys: BTreeMap::new(),
+            #[cfg(test)]
+            persist_crl_mode: core::cell::Cell::new(0),
+            #[cfg(test)]
+            persist_trust_mode: core::cell::Cell::new(0),
         }
     }
 
@@ -125,6 +145,16 @@ impl RevocationRegistry {
     fn persist(&self) -> Result<(), ()> {
         let mut buf = [0u8; 4096];
         let len = self.journal_image(&mut buf)?;
+        #[cfg(test)]
+        match self.persist_crl_mode.get() {
+            1 => return Ok(()),
+            2 => return Err(()),
+            3 => {
+                self.persist_crl_mode.set(2);
+                return Ok(());
+            }
+            _ => {}
+        }
         crate::storage::persistent::commit_kind(&buf[..len], 2).map(|_| ()).map_err(|_| ())
     }
 
@@ -155,17 +185,16 @@ impl RevocationRegistry {
 
         for (id, rec) in self.revoked_packages.iter().take(MAX_PERSISTED_RECORDS) {
             if pos + RECORD_SIZE > buf.len() { break; }
-            buf[pos..pos + 32].fill(0);
             let idb = id.as_bytes();
-            let n = idb.len().min(32);
-            buf[pos..pos + n].copy_from_slice(&idb[..n]);
+            if idb.is_empty() || idb.len() > 32 || idb.contains(&0) {
+                return Err(());
+            }
+            buf[pos..pos + 32].fill(0);
+            buf[pos..pos + idb.len()].copy_from_slice(idb);
             pos += 32;
             buf[pos] = rec.reason as u8; pos += 1;
             buf[pos..pos + 8].copy_from_slice(&rec.revoked_at_epoch.to_le_bytes()); pos += 8;
-            buf[pos..pos + 32].fill(0);
-            let ib = rec.issuer.as_bytes();
-            let n = ib.len().min(32);
-            buf[pos..pos + n].copy_from_slice(&ib[..n]);
+            write_fixed_utf8_slot(&mut buf[pos..pos + 32], &rec.issuer);
             pos += 32;
             buf[pos..pos + 32].fill(0); pos += 32;
             count += 1;
@@ -177,10 +206,7 @@ impl RevocationRegistry {
             pos += 32;
             buf[pos] = 0x80 | rec.reason as u8; pos += 1;
             buf[pos..pos + 8].copy_from_slice(&rec.revoked_at_epoch.to_le_bytes()); pos += 8;
-            buf[pos..pos + 32].fill(0);
-            let ib = rec.issuer.as_bytes();
-            let n = ib.len().min(32);
-            buf[pos..pos + n].copy_from_slice(&ib[..n]);
+            write_fixed_utf8_slot(&mut buf[pos..pos + 32], &rec.issuer);
             pos += 32;
             buf[pos..pos + 32].fill(0); pos += 32;
             count += 1;
@@ -202,14 +228,19 @@ impl RevocationRegistry {
         let mut buf = [0u8; 4096];
         let Ok(Some((_generation, len))) =
             crate::storage::persistent::load_latest_kind(&mut buf, 2) else { return false; };
-        if len < 5 || &buf[..4] != REVOCATION_MAGIC { return false; }
+        self.restore_from_image(&buf[..len])
+    }
 
-        self.revoked_packages.clear();
-        self.revoked_keys.clear();
-        let count = (buf[4] as usize).min(MAX_PERSISTED_RECORDS);
+    fn restore_from_image(&mut self, buf: &[u8]) -> bool {
+        if buf.len() < 5 || &buf[..4] != REVOCATION_MAGIC { return false; }
+
+        let count = buf[4] as usize;
+        if count > MAX_PERSISTED_RECORDS { return false; }
+        let mut packages = BTreeMap::new();
+        let mut keys = BTreeMap::new();
         let mut pos = 5usize;
         for _ in 0..count {
-            if pos + RECORD_SIZE > len { return false; }
+            if pos + RECORD_SIZE > buf.len() { return false; }
             let target = &buf[pos..pos + 32];
             let target_len = target.iter().position(|b| *b == 0).unwrap_or(32);
             pos += 32;
@@ -234,39 +265,49 @@ impl RevocationRegistry {
             };
 
             if kind & 0x80 == 0 {
+                if target_len == 0 { return false; }
                 let id = match core::str::from_utf8(&target[..target_len]) {
                     Ok(v) => v.to_string(), Err(_) => return false
                 };
-                self.revoked_packages.insert(id.clone(), RevocationRecord {
+                packages.insert(id.clone(), RevocationRecord {
                     target_id: id, reason, revoked_at_epoch: epoch, issuer,
                 });
-            } else if kind & 0x80 != 0 {
+            } else {
                 let mut key = [0u8; 32];
                 key.copy_from_slice(target);
-                self.revoked_keys.insert(key, RevocationRecord {
+                keys.insert(key, RevocationRecord {
                     target_id: String::from("KEY_REVOCATION"),
                     reason, revoked_at_epoch: epoch, issuer,
                 });
-            } else { return false; }
+            }
         }
+        if pos != buf.len() { return false; }
+        self.revoked_packages = packages;
+        self.revoked_keys = keys;
         true
     }
 
     fn persist_trusted_keys(&self) -> Result<(), ()> {
+        if self.trusted_keys.len() > MAX_PERSISTED_RECORDS {
+            return Err(());
+        }
         let mut buf = [0u8; 4096];
         buf[0..4].copy_from_slice(TRUST_MAGIC);
-        let count = self.trusted_keys.len().min(MAX_PERSISTED_RECORDS);
+        let count = self.trusted_keys.len();
         buf[4] = count as u8;
         let mut pos = 5usize;
-        for (key, publisher) in self.trusted_keys.iter().take(count) {
-            if pos + TRUST_RECORD_SIZE > buf.len() { break; }
+        for (key, publisher) in self.trusted_keys.iter() {
+            if pos + TRUST_RECORD_SIZE > buf.len() { return Err(()); }
             buf[pos..pos + 32].copy_from_slice(key);
             pos += 32;
-            buf[pos..pos + 32].fill(0);
-            let bytes = publisher.as_bytes();
-            let n = bytes.len().min(32);
-            buf[pos..pos + n].copy_from_slice(&bytes[..n]);
+            write_fixed_utf8_slot(&mut buf[pos..pos + 32], publisher);
             pos += 32;
+        }
+        #[cfg(test)]
+        match self.persist_trust_mode.get() {
+            1 => return Ok(()),
+            2 => return Err(()),
+            _ => {}
         }
         crate::storage::persistent::commit_kind(&buf[..pos], 3).map(|_| ()).map_err(|_| ())
     }
@@ -275,12 +316,17 @@ impl RevocationRegistry {
         let mut buf = [0u8; 4096];
         let Ok(Some((_generation, len))) =
             crate::storage::persistent::load_latest_kind(&mut buf, 3) else { return false; };
-        if len < 5 || &buf[..4] != TRUST_MAGIC { return false; }
-        self.trusted_keys.clear();
-        let count = (buf[4] as usize).min(MAX_PERSISTED_RECORDS);
+        self.restore_trusted_keys_from_image(&buf[..len])
+    }
+
+    fn restore_trusted_keys_from_image(&mut self, buf: &[u8]) -> bool {
+        if buf.len() < 5 || &buf[..4] != TRUST_MAGIC { return false; }
+        let count = buf[4] as usize;
+        if count > MAX_PERSISTED_RECORDS { return false; }
+        let mut restored = BTreeMap::new();
         let mut pos = 5usize;
         for _ in 0..count {
-            if pos + TRUST_RECORD_SIZE > len { return false; }
+            if pos + TRUST_RECORD_SIZE > buf.len() { return false; }
             let mut key = [0u8; 32];
             key.copy_from_slice(&buf[pos..pos + 32]);
             pos += 32;
@@ -291,8 +337,10 @@ impl RevocationRegistry {
                 Err(_) => return false,
             };
             pos += 32;
-            self.trusted_keys.insert(key, publisher);
+            restored.insert(key, publisher);
         }
+        if pos != buf.len() { return false; }
+        self.trusted_keys = restored;
         true
     }
 
@@ -336,19 +384,19 @@ impl RevocationRegistry {
     /// and a device that restored one of them as the other would trust a
     /// publisher for the wrong thing. The kind is 9; kinds 1 to 8 are taken.
     fn persist_trusted_update_keys(&self) -> Result<(), ()> {
+        if self.trusted_update_keys.len() > MAX_PERSISTED_RECORDS {
+            return Err(());
+        }
         let mut buf = [0u8; 4096];
         buf[0..4].copy_from_slice(UPDATE_TRUST_MAGIC);
-        let count = self.trusted_update_keys.len().min(MAX_PERSISTED_RECORDS);
+        let count = self.trusted_update_keys.len();
         buf[4] = count as u8;
         let mut pos = 5usize;
-        for (key, publisher) in self.trusted_update_keys.iter().take(count) {
-            if pos + TRUST_RECORD_SIZE > buf.len() { break; }
+        for (key, publisher) in self.trusted_update_keys.iter() {
+            if pos + TRUST_RECORD_SIZE > buf.len() { return Err(()); }
             buf[pos..pos + 32].copy_from_slice(key);
             pos += 32;
-            buf[pos..pos + 32].fill(0);
-            let bytes = publisher.as_bytes();
-            let n = bytes.len().min(32);
-            buf[pos..pos + n].copy_from_slice(&bytes[..n]);
+            write_fixed_utf8_slot(&mut buf[pos..pos + 32], publisher);
             pos += 32;
         }
         crate::storage::persistent::commit_kind(&buf[..pos], 9).map(|_| ()).map_err(|_| ())
@@ -359,12 +407,17 @@ impl RevocationRegistry {
         let mut buf = [0u8; 4096];
         let Ok(Some((_generation, len))) =
             crate::storage::persistent::load_latest_kind(&mut buf, 9) else { return false; };
-        if len < 5 || &buf[..4] != UPDATE_TRUST_MAGIC { return false; }
-        self.trusted_update_keys.clear();
-        let count = (buf[4] as usize).min(MAX_PERSISTED_RECORDS);
+        self.restore_trusted_update_keys_from_image(&buf[..len])
+    }
+
+    fn restore_trusted_update_keys_from_image(&mut self, buf: &[u8]) -> bool {
+        if buf.len() < 5 || &buf[..4] != UPDATE_TRUST_MAGIC { return false; }
+        let count = buf[4] as usize;
+        if count > MAX_PERSISTED_RECORDS { return false; }
+        let mut restored = BTreeMap::new();
         let mut pos = 5usize;
         for _ in 0..count {
-            if pos + TRUST_RECORD_SIZE > len { return false; }
+            if pos + TRUST_RECORD_SIZE > buf.len() { return false; }
             let mut key = [0u8; 32];
             key.copy_from_slice(&buf[pos..pos + 32]);
             pos += 32;
@@ -375,8 +428,10 @@ impl RevocationRegistry {
                 Err(_) => return false,
             };
             pos += 32;
-            self.trusted_update_keys.insert(key, publisher);
+            restored.insert(key, publisher);
         }
+        if pos != buf.len() { return false; }
+        self.trusted_update_keys = restored;
         true
     }
 
@@ -418,6 +473,9 @@ impl RevocationRegistry {
     }
 
     pub fn revoke_package(&mut self, package_id: &str, reason: RevocationReason, epoch: u64, issuer: &str) -> Result<(), &'static str> {
+        if package_id.is_empty() || package_id.as_bytes().len() > 32 || package_id.as_bytes().contains(&0) {
+            return Err("package id exceeds revocation slot capacity");
+        }
         let previous = self.revoked_packages.get(package_id).cloned();
         self.place_package_on_crl(package_id, reason, epoch, issuer)?;
         if self.persist().is_err() {
@@ -643,37 +701,47 @@ impl RevocationRegistry {
         if !proof.verify() { return Err("Invalid key rotation cryptographic proof"); }
         if !self.is_key_trusted(&proof.old_key) { return Err("Old key is not a trusted publisher root"); }
         if self.is_key_revoked(&proof.old_key) { return Err("Old key is revoked; cannot be rotated"); }
+        if proof.old_key == proof.new_key { return Err("New key must differ from old key"); }
         let publisher = self.rotation_publisher(&proof.old_key)?;
+        if !self.trusted_keys.contains_key(&proof.new_key) && self.trusted_keys.len() >= MAX_PERSISTED_RECORDS {
+            return Err("publisher trust store is full");
+        }
 
         let previous_rotated = self.rotated_keys.get(&publisher).copied();
-        let previous_new_trust = self.trusted_keys.get(&proof.new_key).cloned();
         let previous_old_revocation = self.revoked_keys.get(&proof.old_key).cloned();
 
         self.rotated_keys.insert(publisher.clone(), proof.new_key);
-        if self.revoke_key(&proof.old_key, RevocationReason::SupersededByRotation, proof.epoch, &publisher).is_err()
-            || self.install_root(proof.new_key, &publisher).is_err()
-        {
+        if self.revoke_key(&proof.old_key, RevocationReason::SupersededByRotation, proof.epoch, &publisher).is_err() {
             match previous_rotated {
                 Some(old) => { self.rotated_keys.insert(publisher.clone(), old); }
                 None => { self.rotated_keys.remove(&publisher); }
             }
-            match previous_new_trust {
-                Some(old) => { self.trusted_keys.insert(proof.new_key, old); }
-                None => { self.trusted_keys.remove(&proof.new_key); }
-            }
+            return Err("failed to persist key rotation");
+        }
+
+        if self.install_root(proof.new_key, &publisher).is_err() {
+            let persisted_revocation = self.revoked_keys.get(&proof.old_key).cloned();
             match previous_old_revocation {
                 Some(old) => { self.revoked_keys.insert(proof.old_key, old); }
                 None => { self.revoked_keys.remove(&proof.old_key); }
             }
-            // WHY these two commits are best-effort and not reported: they run
-            // only while already returning a failure, and if they fail too the
-            // outcome is fail-closed — the journal keeps whatever the individual
-            // `revoke_key`/`install_root` transactions had already undone, and the
-            // publisher is left with its previous root rather than with a
-            // half-applied rotation. There is no state to fall back *to* that the
-            // caller could act on, so the refusal below is the whole answer.
-            let _ = self.persist_trusted_keys();
-            let _ = self.persist();
+            if self.persist().is_err() {
+                // Rollback to disk failed: keep RAM aligned with the persisted CRL on disk.
+                match persisted_revocation {
+                    Some(persisted) => { self.revoked_keys.insert(proof.old_key, persisted); }
+                    None => { self.revoked_keys.remove(&proof.old_key); }
+                }
+                match previous_rotated {
+                    Some(old) => { self.rotated_keys.insert(publisher.clone(), old); }
+                    None => { self.rotated_keys.remove(&publisher); }
+                }
+                serial_println!("[KEY ROTATION] Rollback persistence failed for '{}'; keeping fail-closed revocation state.", publisher);
+                return Err("failed to persist key rotation rollback");
+            }
+            match previous_rotated {
+                Some(old) => { self.rotated_keys.insert(publisher.clone(), old); }
+                None => { self.rotated_keys.remove(&publisher); }
+            }
             return Err("failed to persist key rotation");
         }
 
@@ -1153,5 +1221,102 @@ mod tests {
             "the image must count every record on the list");
         assert_eq!(len, 5 + MAX_PERSISTED_RECORDS * RECORD_SIZE,
             "the image must hold every record on the list");
+    }
+
+    #[test]
+    fn revoke_package_and_journal_reject_oversized_package_id_and_keep_utf8_boundaries() {
+        let mut r = RevocationRegistry::new();
+        let over_id = "org.interos.this_package_id_is_33";
+        assert_eq!(over_id.len(), 33);
+        assert_eq!(
+            r.revoke_package(over_id, RevocationReason::MaliciousBehavior, 1, "root").unwrap_err(),
+            "package id exceeds revocation slot capacity"
+        );
+
+        // Even if placed in memory directly, journal_image refuses silent truncation.
+        r.place_package_on_crl(over_id, RevocationReason::MaliciousBehavior, 1, "root").unwrap();
+        assert!(r.journal_image(&mut [0u8; 4096]).is_err());
+
+        // Multi-byte UTF-8 issuer > 32 bytes truncates on a char boundary so restore succeeds.
+        let mut r2 = RevocationRegistry::new();
+        let utf8_issuer = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\u{00E9}\u{00E9}"; // 31 ASCII + 2x2-byte UTF-8
+        r2.place_package_on_crl("com.example.utf8", RevocationReason::Expired, 7, utf8_issuer).unwrap();
+        let mut buf = [0u8; 4096];
+        let len = r2.journal_image(&mut buf).expect("valid package_id with long UTF-8 issuer serializes");
+        let mut restored = RevocationRegistry::new();
+        assert!(restored.restore_from_image(&buf[..len]));
+        assert!(restored.is_package_revoked("com.example.utf8"));
+        assert_eq!(restored.revoked_packages["com.example.utf8"].issuer, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    }
+
+    #[test]
+    fn corrupt_journal_restore_preserves_existing_ram_state() {
+        let mut r = RevocationRegistry::new();
+        let key = [0x91u8; 32];
+        r.place_package_on_crl("com.example.keep", RevocationReason::MaliciousBehavior, 1, "root").unwrap();
+        r.grant_trust_root(key, "keep-publisher").unwrap();
+        r.trusted_update_keys.insert(key, String::from("keep-updater"));
+
+        // Corrupt CRL image (claims 2 records, only 1 present)
+        let mut crl_buf = [0u8; 5 + RECORD_SIZE];
+        crl_buf[..4].copy_from_slice(REVOCATION_MAGIC);
+        crl_buf[4] = 2;
+        assert!(!r.restore_from_image(&crl_buf));
+        assert!(r.is_package_revoked("com.example.keep"), "corrupt CRL must not wipe RAM");
+
+        // Corrupt trust store image (invalid UTF-8 in publisher)
+        let mut trust_buf = [0u8; 5 + TRUST_RECORD_SIZE];
+        trust_buf[..4].copy_from_slice(TRUST_MAGIC);
+        trust_buf[4] = 1;
+        trust_buf[5..37].copy_from_slice(&[0x92u8; 32]);
+        trust_buf[37] = 0xFF;
+        assert!(!r.restore_trusted_keys_from_image(&trust_buf));
+        assert!(r.is_key_trusted(&key), "corrupt trust store must not wipe RAM");
+
+        // Corrupt update trust store image (truncated)
+        let mut upd_buf = [0u8; 5 + 10];
+        upd_buf[..4].copy_from_slice(UPDATE_TRUST_MAGIC);
+        upd_buf[4] = 1;
+        assert!(!r.restore_trusted_update_keys_from_image(&upd_buf));
+        assert!(r.is_update_key_trusted(&key), "corrupt update trust store must not wipe RAM");
+    }
+
+    #[test]
+    fn apply_key_rotation_reports_and_reconciles_rollback_persistence_failure() {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let old_signing = SigningKey::from_bytes(&[0x5Au8; 32]);
+        let old_key = old_signing.verifying_key().to_bytes();
+        let new_key = [0x5Bu8; 32];
+        let mut proof = KeyRotationProof {
+            publisher: String::from("com.example.vendor"),
+            old_key,
+            new_key,
+            epoch: 42,
+            proof_signature: [0u8; 64],
+        };
+        let sig = old_signing.sign(&proof.message());
+        proof.proof_signature = sig.to_bytes();
+
+        // Case 1: revoke_key succeeds, install_root fails, rollback persist succeeds -> restored cleanly
+        let mut r1 = RevocationRegistry::new();
+        r1.grant_trust_root(old_key, "com.example.vendor").unwrap();
+        r1.persist_crl_mode.set(1);
+        r1.persist_trust_mode.set(2);
+        assert_eq!(r1.apply_key_rotation(&proof).unwrap_err(), "failed to persist key rotation");
+        assert!(r1.is_key_trusted(&old_key));
+        assert!(!r1.is_key_revoked(&old_key));
+        assert!(!r1.is_key_trusted(&new_key));
+
+        // Case 2: revoke_key succeeds on disk, install_root fails, rollback persist ALSO fails ->
+        // RAM must retain the persisted revocation (fail-closed) and report rollback failure.
+        let mut r2 = RevocationRegistry::new();
+        r2.grant_trust_root(old_key, "com.example.vendor").unwrap();
+        r2.persist_crl_mode.set(3); // first persist (revoke) succeeds, second persist (rollback) fails
+        r2.persist_trust_mode.set(2);
+        assert_eq!(r2.apply_key_rotation(&proof).unwrap_err(), "failed to persist key rotation rollback");
+        assert!(r2.is_key_revoked(&old_key), "RAM must stay aligned with persisted CRL when rollback fails");
+        assert!(!r2.is_key_trusted(&old_key));
+        assert!(!r2.is_key_trusted(&new_key));
     }
 }

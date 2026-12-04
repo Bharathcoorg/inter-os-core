@@ -106,6 +106,21 @@ pub struct RappManifest {
     pub trust_state: TrustState,
 }
 
+/// Validates a package identifier for kernel storage, parsing, and path safety.
+///
+/// Enforces non-empty UTF-8 within `1..=RAPP_MAX_PACKAGE_ID_LEN` bytes,
+/// rejecting path separators (`/`, `\`), parent traversal (`..`), and
+/// embedded NUL bytes (`\0`).
+pub fn is_valid_package_id(package_id: &str) -> bool {
+    let bytes = package_id.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= RAPP_MAX_PACKAGE_ID_LEN
+        && !bytes.contains(&0)
+        && !package_id.contains('/')
+        && !package_id.contains('\\')
+        && !package_id.contains("..")
+}
+
 fn fixed_utf8(data:&[u8])->Result<String,RappError>{
     let end=data.iter().position(|&b|b==0).unwrap_or(data.len());
     core::str::from_utf8(&data[..end]).map(|s|s.to_string()).map_err(|_|RappError::InvalidPackageId)
@@ -203,6 +218,9 @@ fn parse_dependency_table(section:&[u8])->Result<Vec<Dependency>,RappError>{
             return Err(RappError::InvalidDependency);
         }
         let package_id=core::str::from_utf8(&section[cursor..cursor+id_len]).map_err(|_|RappError::InvalidDependency)?.to_string();
+        if !is_valid_package_id(&package_id) {
+            return Err(RappError::InvalidDependency);
+        }
         cursor+=id_len;
         let kind=section[cursor]; cursor+=1;
         let major=u16::from_le_bytes([section[cursor],section[cursor+1]]);
@@ -270,7 +288,7 @@ pub fn parse_rapp(data:&[u8])->Result<RappManifest,RappError>{
     if data.len()<header_end{return Err(RappError::BufferTooShort)}
     let arch=RappArch::from_u16(u16::from_le_bytes([data[6],data[7]])).ok_or(RappError::UnsupportedArch)?;
     let package_id=fixed_utf8(&data[8..40])?;
-    if package_id.is_empty(){return Err(RappError::InvalidPackageId)}
+    if !is_valid_package_id(&package_id){return Err(RappError::InvalidPackageId)}
     let mut publisher_key=[0u8;32]; publisher_key.copy_from_slice(&data[40..72]);
     if publisher_key.iter().all(|&b|b==0){return Err(RappError::InvalidPublisherKey)}
     let version=(u16::from_le_bytes([data[72],data[73]]),u16::from_le_bytes([data[74],data[75]]),u16::from_le_bytes([data[76],data[77]]));
@@ -963,5 +981,23 @@ mod tests {
             verify_rapp_signature(&pkg, &pub_key, &sig, pkg.len(), 1),
             Err(RappError::PayloadOverflow)
         );
+    }
+
+    #[test]
+    fn parse_rapp_rejects_unsafe_package_ids() {
+        assert!(!is_valid_package_id(""));
+        assert!(!is_valid_package_id("org.interos/evil"));
+        assert!(!is_valid_package_id("org.interos\\evil"));
+        assert!(!is_valid_package_id("org..interos"));
+        assert!(!is_valid_package_id("org.interos\0evil"));
+        assert!(!is_valid_package_id("org.interos.this_package_id_is_33"));
+        assert!(is_valid_package_id("org.interos.valid_32_byte_pkg_id"));
+
+        for bad_id in ["org.interos/evil", "org.interos\\evil", "org..evil", ""] {
+            let (pkg, pub_key, _) = create_signed_test_package_with_id(bad_id, &[1], 94);
+            REVOCATION_REGISTRY.lock().grant_trust_root(pub_key, "bad_id_test").unwrap();
+            assert_eq!(parse_rapp(&pkg).unwrap_err(), RappError::InvalidPackageId);
+            REVOCATION_REGISTRY.lock().trusted_keys.remove(&pub_key);
+        }
     }
 }
