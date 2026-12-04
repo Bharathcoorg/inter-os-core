@@ -551,15 +551,18 @@ def test_the_descriptor_table_is_walked_through_a_window_or_it_never_arrives():
     to pass 262,144 length-prefixed strings to find `general.alignment` and then the
     descriptors, and a string array states no total size -- each element's own prefix
     says where the next begins. Over `GgufStream::Buffered` that is one request per
-    512-byte window, counted on the real file at 12,755 pulls. Over a bare
-    `GgufStream::File` it is one request per string, and on a device where every read
-    is a syscall the walk does not reach the table. The loader cannot choose for its
-    caller -- the source is the caller's -- so what this pins is that the walk says
-    so, and that the windowed arm is host-proved rather than assumed.
+    metadata window, counted on the real file at 399 pulls through the 16 KiB window
+    the device uses (it was 12,755 through the 512-byte window the file first shipped
+    with: every pull is a syscall into the kernel, and on the emulated device each one
+    costs milliseconds). Over a bare `GgufStream::File` it is one request per string,
+    and on a device where every read is a syscall the walk does not reach the table.
+    The loader cannot choose for its caller -- the source is the caller's -- so what
+    this pins is that the walk says so, and that the windowed arm is host-proved
+    rather than assumed.
     """
     weights = read("weights.rs")
     doc = doc_block_above(weights, "pub fn walk(stream: &mut crate::gguf::GgufStream<'_>)")
-    for truth in ("262,144", "512", "Buffered", "File"):
+    for truth in ("262,144", "16 KiB", "399 window pulls", "Buffered", "File"):
         assert truth in doc, f"the walk no longer names {truth!r} in its own description"
     assert "WHAT THE CALLER HAS TO CARRY" in doc, (
         "the walk stopped telling its caller that a bare descriptor source never "

@@ -39,6 +39,38 @@ pub mod rag;
 pub mod tokenizer;
 pub mod weights;
 
+/// The device's monotonic clock, in milliseconds, or `None` where there is no
+/// device clock to read.
+///
+/// WHY the host answers `None` rather than a number: the host's own clock is
+/// the host's, and a report that mixed the host's milliseconds with the
+/// device's would read as a device measurement it never was. The host measures
+/// its own timings in the case that asks for them; this helper is what the
+/// device's notice quotes.
+///
+/// WHY the device's clock at all: a run's cost is not one number. The time to
+/// open the file, the time to pass its metadata, the time spent reading
+/// weights and the time spent multiplying them are four different problems
+/// with four different fixes, and a report that quoted only the total could
+/// not say which one it was.
+pub(crate) fn monotonic_ms() -> Option<u64> {
+    #[cfg(target_os = "none")]
+    {
+        let mut ts = std::Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        match std::clock_gettime(std::CLOCK_MONOTONIC, &mut ts) {
+            Ok(()) => Some((ts.tv_sec as u64) * 1_000 + (ts.tv_nsec as u64) / 1_000_000),
+            Err(_) => None,
+        }
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        None
+    }
+}
+
 /// Where the host keeps the published model artifacts, and how a test finds one.
 ///
 /// WHY this is one place: eight cases in four modules each named the same file
@@ -4737,6 +4769,22 @@ pub(crate) struct FileEmbedReport {
     /// vectors from the same blocks, and a reader told only "a head was
     /// applied" cannot tell which one the number came from.
     pub(crate) output_projection: bool,
+    /// Milliseconds spent passing the file's metadata to reach its tensor
+    /// table, or `None` where there was no clock to measure it with.
+    pub(crate) metadata_ms: Option<u64>,
+    /// How many times the metadata window touched the file to pass it.
+    ///
+    /// WHY it is reported: the walk's cost is a count of requests, and a
+    /// request is a syscall on the device. The number says what the fix was
+    /// worth in requests, which is the unit the platform is charged in.
+    pub(crate) metadata_pulls: usize,
+    /// Milliseconds spent reading the blocks' weights from the file.
+    pub(crate) weights_ms: Option<u64>,
+    /// Milliseconds spent multiplying what the file said.
+    pub(crate) compute_ms: Option<u64>,
+    /// The bytes the run held at once: the block slot, the head, the cache and
+    /// the scratch, priced by the engine rather than guessed.
+    pub(crate) peak_held_bytes: u64,
 }
 
 /// Why the installed file did not answer.
@@ -4924,9 +4972,20 @@ pub(crate) fn run_installed_embedding(
     let fd = std::fs_open(path, std::FS_READ).map_err(|_| FileEmbedError::Open)?;
     let source = weights::ModelFileDescriptor { fd };
 
+    // The metadata phase's cost, when there was a clock to measure it with and
+    // when the walk was not already cached from an earlier request.
+    let mut metadata_ms: Option<(u64, u64)> = None;
     let (table, info) = if let Some((cached_table, cached_info)) = get_resident_model_cache(path) {
         (cached_table, cached_info)
     } else {
+        // The time to pass the file's metadata, counted where it is spent.
+        //
+        // WHY it is counted separately from the run: on the published file the
+        // metadata is a 262,144-entry vocabulary in front of the tensor table,
+        // and the walk's cost is a count of requests into the platform. A
+        // report that quoted only the run's total could not say whether the
+        // time had gone into passing the file or into computing with it.
+        let metadata_started = monotonic_ms();
         let walked = {
             let mut stream = GgufStream::buffered_from_file(fd);
             weights::TensorTable::walk(&mut stream)
@@ -4955,6 +5014,10 @@ pub(crate) fn run_installed_embedding(
         // and the resident description of a file is what the platform knows
         // about it.
         info.merge_identity(&table.identity);
+        // The metadata phase is over: the table is reached and the keys are read.
+        if let Some(started) = metadata_started {
+            metadata_ms = Some((started, monotonic_ms().unwrap_or(started)));
+        }
         // WHY the cache's refusal does not stop the run: the table this route
         // walked is the file's whole table, and the cache is the device's fast
         // path to it. A file whose table is longer than the cache holds is
@@ -4999,6 +5062,9 @@ pub(crate) fn run_installed_embedding(
         return Err(FileEmbedError::Config(InferenceError::BufferTooSmall));
     }
 
+    // The walk's request count, taken before the table is handed to the reader
+    // that owns it.
+    let metadata_pulls = table.window_pulls;
     let mut reader = weights::WeightReader::new(table, source);
     let final_norm = match reader.load_final_norm(config.hidden_dim) {
         Ok(norm) => norm,
@@ -5043,6 +5109,11 @@ pub(crate) fn run_installed_embedding(
             bytes_read: run.bytes_read,
             head_applied,
             output_projection: config.embedding_length_out.is_some(),
+            metadata_ms: metadata_ms.map(|(started, ended)| ended.saturating_sub(started)),
+            metadata_pulls,
+            weights_ms: if run.timed { Some(run.weights_ms) } else { None },
+            compute_ms: if run.timed { Some(run.compute_ms) } else { None },
+            peak_held_bytes: run.peak_held_bytes,
         }),
         Err(error) => Err(FileEmbedError::Load(error)),
     }
@@ -7371,6 +7442,30 @@ pub fn handle_ipc_inference_query(
     notice.word(b" blocks over ");
     notice.number(report.hidden_dim as u32);
     notice.word(b" wide, ");
+    // The phases, where the device had a clock to measure them with.
+    //
+    // WHY they are reported next to the vector: a run's cost is either spent
+    // waiting for the file or spent multiplying what the file said, and the
+    // two have different fixes. A reader told only the total cannot say which
+    // one to work on, and the request count says how many of the waits were
+    // requests into the platform.
+    if let Some(metadata_ms) = report.metadata_ms {
+        notice.word(b"metadata ");
+        notice.number(metadata_ms as u32);
+        notice.word(b" ms over ");
+        notice.number(report.metadata_pulls as u32);
+        notice.word(b" pulls, ");
+    }
+    if let (Some(weights_ms), Some(compute_ms)) = (report.weights_ms, report.compute_ms) {
+        notice.word(b"weights ");
+        notice.number(weights_ms as u32);
+        notice.word(b" ms, compute ");
+        notice.number(compute_ms as u32);
+        notice.word(b" ms, ");
+    }
+    notice.word(b"peak ");
+    notice.byte_count(report.peak_held_bytes);
+    notice.word(b" held, ");
     if report.head_applied {
         if report.output_projection {
             notice.word(b"output projection applied, L2-normalised]");

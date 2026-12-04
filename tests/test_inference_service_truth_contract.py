@@ -140,7 +140,7 @@ def test_the_walk_counts_a_vocabulary_it_refuses_to_load():
     gguf = read("gguf.rs")
     assert "pub const MAX_TOKENIZER_PRE_LEN: usize = 32;" in gguf
     assert "pub const MAX_CHAT_TEMPLATE_LEN: usize = 1024;" in gguf
-    assert "pub const METADATA_WINDOW_BYTES: usize = 512;" in gguf
+    assert "pub const METADATA_WINDOW_BYTES: usize = 16 * 1024;" in gguf
     assert "pub enum VocabReading {" in gguf
     for outcome in (
         "Absent,",

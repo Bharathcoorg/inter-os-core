@@ -831,7 +831,10 @@ def test_point_12_streaming_walk_machinery_and_bounded_reads(gguf):
     loop = function_body(weights, "pub fn read_in_bounded_chunks<")
     assert "&mut into[filled..filled + wanted]" in loop
     gguf_src = read("gguf.rs")
-    assert const_value(gguf_src, "METADATA_WINDOW_BYTES") == 512
+    # The window is a quarter of the kernel's own 64 KiB read bound and a
+    # sixteenth of the user task's 256 KiB stack: passing the 256,000-entry
+    # vocabulary used to cost 12,755 requests because the window was 512 bytes.
+    assert const_value(gguf_src, "METADATA_WINDOW_BYTES") == 16 * 1024
     assert const_value(gguf_src, "MAX_STRING_ARRAY_ELEMENTS") == 4096
     assert VOCAB > 4096
     assert "ARRAY of 35 INT32" in gguf_src

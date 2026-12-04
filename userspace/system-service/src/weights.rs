@@ -462,7 +462,7 @@ pub struct TensorRef {
 /// WHY a table and not a lookup per tensor: `locate_tensor_stream` re-walks the
 /// whole descriptor list to resolve one name, and a run reads 24 blocks x 13
 /// tensors -- 312 lookups over 316 descriptors each, every one of them behind the
-/// same 512-byte metadata window. One pass costs the walk once and holds the
+/// same 16 KiB metadata window. One pass costs the walk once and holds the
 /// descriptors, which is bytes of name and number and not the weights.
 ///
 /// The table is the only thing this loader holds across blocks, and its size is
@@ -497,11 +497,11 @@ impl TensorTable {
     /// needed to place a tensor, and the published file's metadata carries a
     /// 262,144-entry vocabulary. The skip counts each string's length prefix and
     /// steps past its bytes, which is why this walk reaches the table at all on a
-    /// 512-byte window.
+    /// 16 KiB window.
     ///
     /// WHAT THE CALLER HAS TO CARRY: that window is not this walk's to make. A
     /// `GgufStream::Buffered` source hands out the prefixes from bytes it already
-    /// pulled, so the published file's vocabulary is passed in 12,755 window pulls
+    /// pulled, so the published file's vocabulary is passed in 399 window pulls
     /// (`the_descriptor_table_walks_through_the_metadata_window_the_device_uses`
     /// counts them on the real file, host-measured). A bare `GgufStream::File`
     /// source cannot over-read, so every one of those prefix counts is a request
@@ -2050,6 +2050,18 @@ pub struct StreamedRun {
     /// Bytes held by the cache, the streams, the slot and the head at once, from
     /// the numbers the engine prices rather than from a guess.
     pub peak_held_bytes: u64,
+    /// Milliseconds spent reading the blocks' weights from the file.
+    ///
+    /// WHY it is separate from the compute: a run's time is either spent
+    /// waiting for the file or spent multiplying what the file said, and the
+    /// two have different fixes.
+    pub weights_ms: u64,
+    /// Milliseconds spent multiplying what the file said.
+    pub compute_ms: u64,
+    /// Whether the run had a clock to measure itself with. `false` means the
+    /// two times above are zero because nothing was measured, not because the
+    /// run was free.
+    pub timed: bool,
 }
 
 /// The model's own per-layer input tensors, read once for the run.
@@ -2310,6 +2322,9 @@ pub fn run_streamed_embedding<S: PositionRead>(
                 peak_slot_bytes: 0,
                 head_held_bytes: 0,
                 peak_held_bytes: 0,
+                weights_ms: 0,
+                compute_ms: 0,
+                timed: false,
             },
             false,
         ));
@@ -2432,6 +2447,26 @@ pub fn run_streamed_embedding<S: PositionRead>(
         projection_values = zeroed_floats(model.width)?;
     }
 
+    // The two costs of a run, counted apart.
+    //
+    // WHY they are counted apart: a run's time is either spent waiting for the
+    // file or spent multiplying what the file said. The first is a storage
+    // problem -- a page cache, a bigger read, a model that is not read twice --
+    // and the second is an arithmetic problem -- a dequantisation done once
+    // instead of per position, a wider multiply. A report that quoted only the
+    // total could not say which of the two to fix, so the two are timed where
+    // they happen: the read of a block is the read, and everything after it is
+    // the arithmetic.
+    //
+    // WHY the clock may be absent: the host has no InterOS clock to read, and
+    // the host's own timing belongs to the case that asks for it. A run with no
+    // clock reports no time rather than a made-up one.
+    let mut weights_ms: u64 = 0;
+    let mut compute_ms: u64 = 0;
+    // Whether the device had a clock at all, so a run that finished inside a
+    // millisecond is not reported as untimed.
+    let clocked = crate::monotonic_ms().is_some();
+
     // Hoisted block loop: load each layer once, running all token positions through it.
     // This cuts `load_block` operations from (positions * layers) to (1 * layers).
     // One operation reads the block's thirteen tensors, and `read_in_bounded_chunks`
@@ -2439,7 +2474,14 @@ pub fn run_streamed_embedding<S: PositionRead>(
     // ATA-level read count falls by the same factor as the block count, `positions`,
     // which is up to 512x on a 512-token prompt pass.
     for block in 0..config.num_layers {
+        let load_started = crate::monotonic_ms();
         reader.load_block(block)?;
+        if let Some(started) = load_started {
+            if let Some(ended) = crate::monotonic_ms() {
+                weights_ms = weights_ms.saturating_add(ended.saturating_sub(started));
+            }
+        }
+        let compute_started = crate::monotonic_ms();
         let lw = reader.block();
         if config.is_bidirectional() {
             // The bidirectional graph: every position attends to the positions
@@ -2538,6 +2580,11 @@ pub fn run_streamed_embedding<S: PositionRead>(
                 kv_cache.len = pos + 1;
             }
         }
+        if let Some(started) = compute_started {
+            if let Some(ended) = crate::monotonic_ms() {
+                compute_ms = compute_ms.saturating_add(ended.saturating_sub(started));
+            }
+        }
     }
 
     // Post-layer final norm and mean accumulation across all token positions
@@ -2600,6 +2647,9 @@ pub fn run_streamed_embedding<S: PositionRead>(
                 + head_held_bytes
                 + config.kv_cache_bytes() as u64
                 + Scratch::bytes_for(config) as u64),
+            weights_ms,
+            compute_ms,
+            timed: clocked,
         },
         head_applied,
     ))
@@ -3108,7 +3158,7 @@ pub mod tests {
     /// construction, and every descriptor number this module has reported so far
     /// came from a walk that did not touch a window. The device has no image to
     /// point at. It reads the same bytes through `Buffered`, where the
-    /// 262,144-entry vocabulary ahead of the table is passed one 512-byte window at
+    /// 262,144-entry vocabulary ahead of the table is passed one 16 KiB window at
     /// a time, and the whole reason `skip_metadata_value_stream` counts a string's
     /// length prefix instead of guessing its size only pays off over that window.
     ///
@@ -3549,6 +3599,9 @@ pub mod tests {
                 peak_slot_bytes: 0,
                 head_held_bytes: 0,
                 peak_held_bytes: 0,
+                weights_ms: 0,
+                compute_ms: 0,
+                timed: false,
             },
             StreamedRun {
                 blocks_run: 0,
@@ -3558,6 +3611,9 @@ pub mod tests {
                 peak_slot_bytes: 0,
                 head_held_bytes: 0,
                 peak_held_bytes: 0,
+                weights_ms: 0,
+                compute_ms: 0,
+                timed: false,
             },
         ];
         let mut head_applied = false;

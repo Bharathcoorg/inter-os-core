@@ -153,7 +153,18 @@ pub const MAX_CHAT_TEMPLATE_LEN: usize = 1024;
 /// from the source and serves every prefix read and every step past it out of
 /// them, so the array is passed by size arithmetic in memory and the source is
 /// touched once per window.
-pub const METADATA_WINDOW_BYTES: usize = 512;
+///
+/// WHY 16 KiB and not 512: the window's cost is paid once per pull, and every
+/// pull is a syscall into the kernel's own file path -- on the emulated device
+/// each one costs milliseconds, so a 512-byte window turned passing the
+/// vocabulary into 12,755 requests and the model's first open into a minute of
+/// waiting before any arithmetic began. The window is a quarter of the
+/// platform's own 64 KiB read bound (`MAX_FS_IO_BYTES`), so one pull still asks
+/// the kernel for a single request, and it is a sixteenth of the user task's
+/// 256 KiB stack, so the walk's own frame stays inside the stack it was given.
+/// The window still holds the vocabulary by arithmetic rather than by memory:
+/// the array is counted, not loaded.
+pub const METADATA_WINDOW_BYTES: usize = 16 * 1024;
 
 /// Error types for GGUF parsing and model probing.
 ///
@@ -4300,14 +4311,25 @@ pub(crate) mod tests {
         stream.skip(100).expect("a step is served from the window");
         assert_eq!(stream.position(), 104);
 
-        // The whole source is 1576 bytes; the window touches it a handful of times.
-        let mut rest = [0u8; 1_000];
-        stream
-            .read_exact(&mut rest)
-            .expect("a request past the window still reads");
-        assert_eq!(stream.position(), 1_104);
-        // Between the requests a full window per pull allows and a small margin:
-        // a reader that asked for one value at a time would be off by two orders.
+        // The whole source is served, and the window touches it once per window of
+        // bytes: the count is a property of the window's size, not of how many
+        // values the reader asked for.
+        //
+        // WHY the whole source and not a prefix: a prefix's pull count says
+        // nothing about the window's size when the prefix fits inside one
+        // window, and a reader that asked for one value at a time would then
+        // pass the same assertion the windowed reader passes.
+        let mut rest = [0u8; 4_096];
+        while stream.position() < data.len() {
+            let want = core::cmp::min(rest.len(), data.len() - stream.position());
+            stream
+                .read_exact(&mut rest[..want])
+                .expect("the window serves the whole source");
+            assert!(rest[..want].iter().all(|b| *b == 7));
+        }
+        assert_eq!(stream.position(), data.len());
+        // Between one pull per window and a small margin: a reader that asked for
+        // one value at a time would be off by two orders.
         assert!(
             stream.pulls() >= data.len() / METADATA_WINDOW_BYTES
                 && stream.pulls() <= data.len() / METADATA_WINDOW_BYTES + 2,

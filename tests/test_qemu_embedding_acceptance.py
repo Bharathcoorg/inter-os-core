@@ -126,9 +126,13 @@ COMPOSER_IDLE = (300, 1246)
 FAB_INSTALL = (652, 1240)
 EMBED_PLATE = (530, 1326)
 
+# WHY the phases are optional in the pattern: the device quotes what it measured
+# (metadata, weights, compute, peak bytes) between the width and the head, and a
+# device whose clock could not be read leaves those out. The numbers the journey
+# checks are the ones that are always there.
 FILE_BACKED_RE = re.compile(
     r"\[file-backed embedding: (\d+) bytes, (\d+) positions x (\d+) blocks over "
-    r"(\d+) wide, (pooling head|output projection) applied, L2-normalised\]"
+    r"(\d+) wide, (?:.*?, )?(pooling head|output projection) applied, L2-normalised\]"
 )
 
 
