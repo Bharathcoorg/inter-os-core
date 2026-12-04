@@ -52,10 +52,11 @@ use agent_manager::{
     granted_capability_count, load_saved_provider, probe_capability_grants, providers,
     read_embed_reply, record_tool_refusal_bubble, resolve_inference_service, save_preferred_provider, service_name,
     write_refusal_without_words, AgentTool, AgentToolOutcome, CapabilityGrant, ChatRole,
-    ChatSession, ConsentOutcome, DeviceState, EmbedProbe, GenerationAnswer, InstallState,
+    ChatSession, ConsentOutcome, DeviceState, EmbedProbe, GenerationAnswer,
+    InstallState,
     ModelProbeStatus, PackageInstallOutcome, PackageRemoveOutcome, ProbeStage, ProbeState,
     ProbeStatus, Provider, RegistryPackageState, RuntimeBinding, RuntimeDiagnostics,
-    SearchConfiguration, SearchSource, SelfTest, ServiceState, Surface, ToolAuthority,
+    SearchConfiguration, SearchSource, SelfTest, ServiceRegistry, ServiceState, Surface, ToolAuthority,
     WeightState, transact_package_install, transact_package_remove, CAPABILITY_COUNT, CHAT_PROMPT_MAX,
     CHAT_TEXT_MAX, EMBED_NOTICE_TEXT_MAX, MAILBOX_PAYLOAD_MAX, MATRYOSHKA_DEFAULT_DIM,
     MAX_RESULTS_DEFAULT, MODEL_DIRECTORIES, MODEL_DIRECTORY_COUNT, PROBE_REQUEST_TEXT_MAX,
@@ -1299,6 +1300,14 @@ pub struct AgentManagerApp {
     /// whether an answer has been read, so a request that is still standing is
     /// never painted as one that was answered.
     pub probe: EmbedProbe,
+    /// A probe the person asked for while the app was still busy with another
+    /// exchange.
+    ///
+    /// WHY it is remembered rather than dropped: the plate is a person's tap,
+    /// and a tap that answers nothing is a tap the platform never heard. The
+    /// request waits here until the exchange in flight is over, and then it
+    /// goes out with the text the composer holds at that moment.
+    pub probe_pending: bool,
     /// On-screen virtual keyboard for touch prompt typing.
     pub keyboard: AgentKeyboard,
 }
@@ -1374,6 +1383,7 @@ impl AgentManagerApp {
             clock: [b' '; CLOCK_LEN],
             clock_ok: false,
             probe: EmbedProbe::new(),
+            probe_pending: false,
             keyboard: AgentKeyboard::new(),
         };
         let _ = agent_manager::restore_transcript(
@@ -3599,6 +3609,13 @@ impl AgentManagerApp {
         self.chat.push(ChatRole::User, &prompt[..len]);
         self.chat.clear_prompt();
 
+        // WHY the listing is read again here: the registry reports the
+        // services the platform is running now, and this app's snapshot was
+        // taken when the app opened. A service that started after that
+        // snapshot is a service this device has, and a request refused on a
+        // stale reading would report the app's own memory instead of the
+        // platform's state.
+        self.device.services = ServiceRegistry::measure();
         let availability = resolve_inference_service(&self.device.services);
         if !availability.is_available() {
             // WHY the reason is the reply: there is no model to answer, and
@@ -3931,18 +3948,27 @@ impl AgentManagerApp {
     /// answer as this one's.
     pub fn run_embedding_probe(&mut self) {
         if self.chat.is_streaming || self.install_deadline != 0 {
-            // WHY the plate stands aside: an answer is already being waited for,
-            // and a second reader of the same queue would take the message that
-            // belongs to the exchange in flight.
+            // WHY the request waits instead of being dropped: the plate is a
+            // person's tap, and a tap that answers nothing is a tap the
+            // platform never heard. The request is held here and sent as soon
+            // as the exchange in flight is over.
+            self.probe_pending = true;
             self.set_action(b"An answer is already being waited for.", Tone::Muted);
+            std::log("[AGENT_MGR] the embedding probe waits for the exchange in flight.").ok();
+            self.rebuild();
             return;
         }
-        let typed = self.chat.prompt_text();
-        let typed_len = typed.len();
+        let typed_len = self.chat.prompt_text().len();
         if typed_len == 0 {
             self.set_action(b"Nothing typed to embed.", Tone::Muted);
+            std::log("[AGENT_MGR] the embedding probe had no text to send.").ok();
+            self.rebuild();
             return;
         }
+        // WHY the listing is read again here: the snapshot this app holds was
+        // taken when it opened, and a service that started since then is a
+        // service this device has. The platform's live listing decides.
+        self.device.services = ServiceRegistry::measure();
         let availability = resolve_inference_service(&self.device.services);
         if !availability.is_available() {
             // WHY the platform's reason is the whole answer: nothing was sent, so
@@ -3951,6 +3977,8 @@ impl AgentManagerApp {
             // `send_prompt` gives a prompt the device cannot answer.
             self.probe = EmbedProbe::new();
             self.set_action(availability.reason().as_bytes(), Tone::Unavailable);
+            std::log("[AGENT_MGR] the embedding probe did not send the request.").ok();
+            std::log(availability.reason()).ok();
             self.rebuild();
             return;
         }
@@ -3958,7 +3986,7 @@ impl AgentManagerApp {
         // conversation, and the request outlives the borrow of it.
         let mut text = [0u8; PROBE_REQUEST_TEXT_MAX];
         let take = typed_len.min(PROBE_REQUEST_TEXT_MAX);
-        text[..take].copy_from_slice(&typed[..take]);
+        text[..take].copy_from_slice(&self.chat.prompt_text()[..take]);
         let mut request = [0u8; MAILBOX_PAYLOAD_MAX];
         let Some(len) = build_embed_request(&text[..take], None, &mut request) else {
             // WHY this cannot happen and is still answered: the buffer is built
@@ -4004,6 +4032,7 @@ impl AgentManagerApp {
             b"Embedding requested: waiting for the platform's answer.",
             Tone::Accent,
         );
+        std::log("[AGENT_MGR] the embedding request left for the platform.").ok();
         self.rebuild();
     }
 
@@ -6182,6 +6211,19 @@ pub extern "C" fn _start() -> ! {
                 // Nothing was waiting: sleep until something arrives.
                 let _ = std::event_poll(std::EVENT_IPC_MSG | std::EVENT_TOUCH_INPUT, 100);
             }
+        }
+        // WHY the held probe is sent here and not at the tap: the exchange that
+        // was in flight has just ended, and the person who asked for the
+        // embedding is still waiting for it. The request goes out with the text
+        // the composer holds now.
+        if app.probe_pending
+            && !app.chat.is_streaming
+            && app.install_deadline == 0
+            && app.probe.state != agent_manager::ProbeState::Awaiting
+        {
+            app.probe_pending = false;
+            app.run_embedding_probe();
+            dirty = Dirty::All;
         }
         // WHY the clock is read here and not in the rasteriser: the band is a
         // few glyphs, the read is a syscall, and the screen is 720x1440 pixels.
