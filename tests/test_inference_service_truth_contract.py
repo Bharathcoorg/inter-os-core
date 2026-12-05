@@ -2000,6 +2000,22 @@ def search_arm(source: str) -> str:
     return dispatch[dispatch.index(SEARCH_START) : dispatch.index(EMBEDDING_START)]
 
 
+SEARCH_REPLY_WRITER = "fn write_search_reply("
+
+
+def search_reply_writer(source: str) -> str:
+    """The body of the writer every service that answers a query uses.
+
+    WHY the relay is read here and not in the dispatch arm: the inference service
+    and the search service now write their retrieval frame with one writer, so
+    there is one place the `is_neural` field is stamped. A gate that read the
+    dispatch arm would pass on a label the writer had stopped writing, and the
+    writer is where the frame's layout -- and the flag that says what ran -- are
+    decided.
+    """
+    return function_body(source, SEARCH_REPLY_WRITER)
+
+
 def test_the_embedding_arm_labels_its_lexical_baseline():
     """A hash of the prompt may never again be reported as a reply from weights.
 
@@ -2054,7 +2070,8 @@ def test_a_file_on_the_device_earns_no_neural_claim_by_existing():
 
     # Search: the flag comes off the index that scored the match.
     retrieval = search_arm(lib)
-    assert "is_neural: m.is_neural as u8" in retrieval, (
+    writer = search_reply_writer(without_comments(lib))
+    assert "is_neural: m.is_neural as u8" in writer, (
         "the search hit no longer relays the index's own flag"
     )
     assert "rag::RagIndex::new(false)" in retrieval, (
@@ -2950,14 +2967,14 @@ def test_the_embedding_contract_can_fail():
     # 4. The wire field computed from the install instead of the index.
     relayed = mutate_function(
         lib,
-        "pub fn handle_ipc_inference_query(",
+        SEARCH_REPLY_WRITER,
         "is_neural: m.is_neural as u8",
         "is_neural: if probed_models.embedding.is_some() { 1 } else { 0 }",
     )
-    assert "is_neural: m.is_neural as u8" not in search_arm(without_comments(relayed)), (
+    assert "is_neural: m.is_neural as u8" not in search_reply_writer(without_comments(relayed)), (
         "the relay the gate pins is no longer the thing it reads"
     )
-    # The gate's site loop reads the dispatch, so a live-file check closes it.
+    # The gate's site loop reads the writer, so a live-file check closes it.
     assert "if probed_models.embedding.is_some() { 1 } else { 0 }" not in lib
 
     # 5. The probe replaced by a constant, so the branch stops being a decision.
@@ -3083,7 +3100,7 @@ def test_the_embedding_contract_can_fail():
     assert "Refuse" in function_body(lib, "fn plan_embedding_run(")
     assert "fs_open" not in function_body(lib, "fn plan_embedding_run(")
     assert "rag::RagIndex::new(false)" in search_arm(without_comments(lib))
-    assert "is_neural: m.is_neural as u8" in search_arm(without_comments(lib))
+    assert "is_neural: m.is_neural as u8" in search_reply_writer(without_comments(lib))
     assert len(set(status_codes(sdk))) == len(status_codes(sdk))
 
 

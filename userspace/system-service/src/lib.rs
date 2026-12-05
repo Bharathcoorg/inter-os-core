@@ -1509,7 +1509,14 @@ pub fn run_search() -> ! {
         if let Some(_) = ipc_slot {
             while let Ok((sender_task_id, msg_type, len)) = std::ipc::receive_any(&mut rx_buf) {
                 if len > 0 && sender_task_id != 0 {
-                    handle_search_ipc(sender_task_id, msg_type, &rx_buf[..len], &mut index, &mut tx_buf);
+                    handle_search_ipc(
+                        sender_task_id,
+                        msg_type,
+                        &rx_buf[..len],
+                        &mut index,
+                        &mut tx_buf,
+                        search_handle,
+                    );
                 }
             }
         }
@@ -1571,12 +1578,331 @@ fn keystore_failure_line(error: std::keystore::KeystoreError) -> &'static str {
     }
 }
 
+/// How many chunks the search service embeds in one corpus build.
+///
+/// WHY the bound is small: every chunk is embedded by running the device's own
+/// file-backed engine over it, and one such run reads the whole model file
+/// again. The service has no address space to keep the weights resident in, so
+/// a corpus of many chunks would cost many model passes before the first query
+/// could be answered. The bound is stated in the service's own log line rather
+/// than hidden, because a corpus of eight chunks is a smaller corpus than a
+/// person might expect.
+const SEARCH_CORPUS_CHUNK_BUDGET: usize = 8;
+
+/// How many bytes of a document the corpus builder reads.
+const SEARCH_CORPUS_DOCUMENT_BYTES: usize = 2048;
+
+/// A fixed-size line for the service's own reports.
+///
+/// WHY a buffer and not `format!`: the search service's answer path reports
+/// refusals, and a refusal must not be able to fail for a second reason -- a
+/// heap that cannot hand out the string would turn "the model did not answer"
+/// into a panic with no explanation. Every line the service prints about a
+/// retrieval is written into one of these, so the answer path allocates
+/// nothing.
+struct LogLine<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> LogLine<N> {
+    const fn new() -> Self {
+        LogLine { buf: [0u8; N], len: 0 }
+    }
+
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl<const N: usize> core::fmt::Write for LogLine<N> {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        for byte in text.bytes() {
+            if self.len >= N {
+                return Err(core::fmt::Error);
+            }
+            self.buf[self.len] = byte;
+            self.len += 1;
+        }
+        Ok(())
+    }
+}
+
+/// The embedding model the search service embeds with, if the device holds one.
+///
+/// WHY the probe and not a hard-coded path: the install flow writes any offered
+/// file into the platform's own model slot, and a path this service named
+/// itself would answer "no weights" about a file that is there.
+fn installed_embedding_model_path() -> Option<&'static str> {
+    gguf::probe_all_models().embedding.map(|(_header, path)| path)
+}
+
+/// Embeds a text with the device's own file-backed engine, and returns the
+/// first 256 components as the Q7 vector this index stores.
+///
+/// WHY 256 and not the file's own width: the index stores 256 components per
+/// chunk, and the Matryoshka convention a prefix embedding model is trained
+/// for says that a prefix of the vector is itself a vector. Both sides of
+/// every comparison are cut the same way, so the two are comparable.
+fn embed_text_for_search(path: &str, text: &[u8]) -> Option<[i8; rag::RAG_VECTOR_DIM]> {
+    if path.is_empty() || text.is_empty() {
+        return None;
+    }
+    let table = match get_or_build_resident_tokenizer(path) {
+        Ok(table) => table,
+        Err(error) => {
+            report_embedding_refusal(tokenizer_refusal_word(error));
+            return None;
+        }
+    };
+    let mut ids = [0u32; EMBED_TOKEN_IDS_MAX];
+    let len = match table.encode(text, &mut ids) {
+        Ok(len) => len,
+        Err(_) => {
+            report_embedding_refusal("the text did not fit the tokenizer's buffer");
+            return None;
+        }
+    };
+    let mut vector = [0.0f32; 768];
+    let report = match run_installed_embedding(path, &ids[..len], &mut vector) {
+        Ok(report) => report,
+        Err(FileEmbedError::Open) => {
+            report_embedding_refusal("the model file could not be opened by this service");
+            return None;
+        }
+        Err(FileEmbedError::Config(error)) => {
+            report_embedding_refusal(search_engine_error_word(error));
+            return None;
+        }
+        Err(FileEmbedError::Load(_)) => {
+            report_embedding_refusal("the model's tensors could not be read");
+            return None;
+        }
+    };
+    let dim = report.hidden_dim.min(rag::RAG_VECTOR_DIM);
+    if dim < 128 {
+        report_embedding_refusal("the model's output width is too narrow to index");
+        return None;
+    }
+    let mut q7 = [0i8; rag::RAG_VECTOR_DIM];
+    std::ai::quantize_f32_to_q7(&vector[..dim], &mut q7[..dim]);
+    Some(q7)
+}
+
+/// Says, in the service's own words, why a chunk could not be embedded.
+///
+/// WHY a refusal is printed and not swallowed: a corpus that comes back empty
+/// is a fact about the device, and a reader of the transcript has to be able to
+/// tell an empty corpus from a corpus the engine could not build.
+fn report_embedding_refusal(reason: &str) {
+    use core::fmt::Write;
+    let mut line = LogLine::<160>::new();
+    let _ = writeln!(
+        line,
+        "[searchd] embed: a chunk could not be embedded: {reason} (scratch budget {} bytes).",
+        inference::dynamic_scratch_byte_budget()
+    );
+    let _ = std::log(line.as_str());
+}
+
+/// The name of an engine refusal, in one word per kind.
+fn search_engine_error_word(error: inference::InferenceError) -> &'static str {
+    match error {
+        inference::InferenceError::UnsupportedQuantization(_) => {
+            "the model's quantization is not one this engine reads"
+        }
+        inference::InferenceError::CorruptedWeights => "the model's weights were refused as corrupted",
+        inference::InferenceError::BufferTooSmall => {
+            "the answer buffer is narrower than the model's own width"
+        }
+        inference::InferenceError::ContextLengthExceeded => {
+            "the question is longer than the model's context"
+        }
+        inference::InferenceError::TokenOutOfVocabulary(_, _) => {
+            "the question named a token the model's vocabulary does not hold"
+        }
+        inference::InferenceError::Cancelled => "the run was cancelled",
+        inference::InferenceError::ModelUnavailable => "the model was unavailable",
+        inference::InferenceError::ModelDeclaration(_, _, _) => {
+            "the model's own declaration is not one this engine is built for"
+        }
+        inference::InferenceError::ScratchTooLarge(_, _) => {
+            "the model's shape needs more scratch than the device offers"
+        }
+        inference::InferenceError::ScratchUnavailable => {
+            "the heap refused the scratch the shape was accepted for"
+        }
+    }
+}
+
+/// The name of a tokenizer refusal, in one word per kind.
+fn tokenizer_refusal_word(error: tokenizer::TokenizerError) -> &'static str {
+    match error {
+        tokenizer::TokenizerError::Reader(_) => "the model's metadata could not be read",
+        tokenizer::TokenizerError::NoVocabulary => "the model declares no vocabulary",
+        tokenizer::TokenizerError::FileNotFound => "the model file was not found",
+        tokenizer::TokenizerError::VocabTooLarge(_, _) => "the vocabulary is larger than the budget",
+        tokenizer::TokenizerError::VocabHeldTooLarge(_, _) => "the vocabulary outgrew the budget",
+        tokenizer::TokenizerError::PieceTooLong(_, _, _) => "a vocabulary piece is too long",
+        _ => "the vocabulary was refused",
+    }
+}
+
+/// Builds the search corpus from the platform's own record of the documents
+/// under `/storage`, embedding each chunk with the device's file-backed engine.
+///
+/// WHY the content index and not a walk of the storage tree: the index is the
+/// platform's own record of what has been published, and the service that owns
+/// the corpus reads that record rather than walking storage itself.
+///
+/// Returns the number of documents and chunks the corpus holds.
+fn build_search_corpus(index: &mut rag::RagIndex) -> (usize, usize) {
+    let Some(model_path) = installed_embedding_model_path() else {
+        let _ = std::log("[searchd] index: the device holds no embedding model, so no chunk was embedded.");
+        return (0, 0);
+    };
+
+    let mut listing = [0u8; 4096];
+    let listed = match std::content::content_index_list(&mut listing) {
+        Ok(len) => len,
+        Err(_) => {
+            let _ = std::log("[searchd] index: the document index did not answer, so no chunk was embedded.");
+            return (0, 0);
+        }
+    };
+    let mut records: [std::content::DocumentRecord<'_>; 16] = core::array::from_fn(|_| {
+        std::content::DocumentRecord {
+            id: 0,
+            path: "",
+            mime: "",
+            provenance: "",
+            length: 0,
+            mtime: 0,
+        }
+    });
+    let listed_count = std::content::parse_index(&listing[..listed], &mut records);
+    {
+        use core::fmt::Write;
+        let mut line = LogLine::<160>::new();
+        let _ = writeln!(line, "[searchd] index: the index listed {listed_count} document(s).");
+        let _ = std::log(line.as_str());
+        for record in records.iter().take(listed_count) {
+            let mut line = LogLine::<160>::new();
+            let _ = writeln!(line, "[searchd] index: document {} ({})", record.path, record.mime);
+            let _ = std::log(line.as_str());
+        }
+    }
+
+    let mut documents = 0usize;
+    let mut chunks = 0usize;
+    for record in records.iter().take(listed_count) {
+        if chunks >= SEARCH_CORPUS_CHUNK_BUDGET {
+            break;
+        }
+        // WHY only text: the corpus embeds text, and a document whose bytes are
+        // not text would be embedded as noise. A media file is left to the
+        // applications that know what it is.
+        if !record.mime.starts_with("text/") {
+            continue;
+        }
+        let fd = match std::fs_open(record.path, std::FS_READ) {
+            Ok(fd) => fd,
+            Err(_) => continue,
+        };
+        let mut content = [0u8; SEARCH_CORPUS_DOCUMENT_BYTES];
+        let read = std::fs_read(fd, &mut content).unwrap_or(0);
+        let _ = std::fs_close(fd);
+        if read == 0 {
+            continue;
+        }
+        let added = index.ingest_document_neural(
+            record.path.as_bytes(),
+            &content[..read],
+            &mut |chunk| {
+                let vector = embed_text_for_search(model_path, chunk);
+                vector
+            },
+        );
+        if added > 0 {
+            documents += 1;
+            chunks += added;
+        }
+    }
+
+    (documents, chunks)
+}
+
+/// Writes a retrieval reply -- the response header, then each hit with its path
+/// and its snippet -- and returns how many bytes it wrote.
+///
+/// WHY one writer for every service that answers a query: the inference service
+/// and the search service both answer with this frame, and a reader that had to
+/// parse two layouts would be a reader that could be handed the wrong one.
+fn write_search_reply(
+    matches: &[rag::RagMatch],
+    found_count: usize,
+    status: u32,
+    latency_micros: u64,
+    tx_buf: &mut [u8; 1024],
+) -> usize {
+    let resp_hdr = std::ai::AiInferenceResponse {
+        status,
+        output_dim: found_count as u32,
+        latency_micros,
+        output_offset: core::mem::size_of::<std::ai::AiInferenceResponse>() as u64,
+    };
+    let resp_hdr_len = core::mem::size_of::<std::ai::AiInferenceResponse>();
+    if resp_hdr_len > tx_buf.len() {
+        return 0;
+    }
+    let resp_bytes = unsafe {
+        core::slice::from_raw_parts(&resp_hdr as *const _ as *const u8, resp_hdr_len)
+    };
+    tx_buf[..resp_hdr_len].copy_from_slice(resp_bytes);
+
+    let mut cursor = resp_hdr_len;
+    for m in matches.iter().take(found_count) {
+        let hit = std::ai::AiSearchHit {
+            chunk_id: m.chunk_id,
+            start_offset: m.start_offset,
+            end_offset: m.end_offset,
+            score_q15: m.score_q15,
+            confidence_percent: m.confidence_percent,
+            // The index's own flag, which is the flag the scoring ran under,
+            // not a second reading of the model namespace.
+            is_neural: m.is_neural as u8,
+            path_len: m.source_path_len as u16,
+            snippet_len: m.snippet_len,
+        };
+        let hit_len = core::mem::size_of::<std::ai::AiSearchHit>();
+        let path_len = m.source_path_len as usize;
+        let snip_len = m.snippet_len as usize;
+        if cursor + hit_len + path_len + snip_len > tx_buf.len() {
+            break;
+        }
+        let hit_bytes = unsafe {
+            core::slice::from_raw_parts(&hit as *const _ as *const u8, hit_len)
+        };
+        tx_buf[cursor..cursor + hit_len].copy_from_slice(hit_bytes);
+        cursor += hit_len;
+
+        tx_buf[cursor..cursor + path_len].copy_from_slice(&m.source_path[..path_len]);
+        cursor += path_len;
+
+        tx_buf[cursor..cursor + snip_len].copy_from_slice(&m.snippet[..snip_len]);
+        cursor += snip_len;
+    }
+
+    cursor
+}
+
 fn handle_search_ipc(
     sender_task_id: u64,
     msg_type: u32,
     payload: &[u8],
     index: &mut rag::RagIndex,
     tx_buf: &mut [u8; 1024],
+    search_handle: Option<std::keystore::KeyHandle>,
 ) {
     if sender_task_id == 0 {
         return;
@@ -1612,57 +1938,131 @@ fn handle_search_ipc(
         query_text = &payload[4..];
     }
 
-    let mut matches = [rag::RagMatch::default(); 8];
-    let found_count = index.search(query_text, target_dim, top_k, min_confidence, &mut matches);
+    // The corpus: the platform's own record of the documents under `/storage`,
+    // embedded with the device's own engine.
+    //
+    // WHY it is built on the first query and not at boot: a build is one model
+    // pass per chunk, and a device with no model file -- or with nothing
+    // published -- must not pay for it before anyone has asked it anything. The
+    // index the build produces is persisted, so the next query pays only for
+    // its own embedding.
+    if index.count == 0 {
+        let started = monotonic_ms();
+        let (documents, chunks) = build_search_corpus(index);
+        let elapsed = monotonic_ms()
+            .map(|now| now.saturating_sub(started.unwrap_or(now)))
+            .unwrap_or(0);
+        {
+            use core::fmt::Write;
+            let mut line = LogLine::<160>::new();
+            let _ = writeln!(
+                line,
+                "[searchd] corpus: {documents} documents, {chunks} chunks embedded with the device's own engine in {elapsed} ms (budget {SEARCH_CORPUS_CHUNK_BUDGET} chunks)."
+            );
+            let _ = std::log(line.as_str());
+        }
+        if let Some(handle) = search_handle {
+            let _ = index.save_to_disk_with_handle(
+                rag::PATH_SEARCH_INDEX_STORAGE,
+                handle,
+                std::ai::SERVICE_KEYSTORE_TASK_ID,
+            );
+        }
+    }
 
+    let start_tick = std::cap_lookup(std::cap_type::TIMER_TICK_READ, 0)
+        .ok()
+        .and_then(|_| std::get_ticks().ok())
+        .unwrap_or(0);
+
+    // The query is embedded by the same engine that embedded the corpus, so the
+    // two sides of every cosine are vectors from one model file and one
+    // arithmetic. A query the engine could not embed is not scored against the
+    // corpus in some other space: it is not scored at all.
+    let mut matches = [rag::RagMatch::default(); 8];
+    let found_count = match installed_embedding_model_path() {
+        Some(model_path) => match embed_text_for_search(model_path, query_text) {
+            Some(query_vector) => index.search_with_vector(
+                &query_vector,
+                rag::VectorSpace::NeuralGemmaQ7,
+                target_dim.min(rag::RAG_VECTOR_DIM),
+                top_k,
+                min_confidence,
+                &mut matches,
+            ),
+            None => 0,
+        },
+        None => 0,
+    };
+
+    let end_tick = std::cap_lookup(std::cap_type::TIMER_TICK_READ, 0)
+        .ok()
+        .and_then(|_| std::get_ticks().ok())
+        .unwrap_or(start_tick);
+    // The platform timer exposes millisecond-resolution ticks; multiplying by
+    // 1000 converts elapsed milliseconds to nominal microseconds for the wire
+    // descriptor `AiInferenceResponse.latency_micros`.
+    let latency_micros = end_tick.saturating_sub(start_tick).saturating_mul(1000);
+
+    // The daemon's own account of the answer it is about to send.
+    //
+    // WHY this line and not only the frame: the frame is a structure the
+    // caller parses, and a reader of the device's transcript has to be able
+    // to see that the retrieval ran, how many hits it found, and how long the
+    // engine took, without a parser in hand.
+    {
+        use core::fmt::Write;
+        let query_len = query_text.len().min(64);
+        let mut line = LogLine::<160>::new();
+        let _ = writeln!(
+            line,
+            "[searchd] retrieval: {found_count} hits for the query '{}' in {} ms.",
+            core::str::from_utf8(&query_text[..query_len]).unwrap_or(""),
+            latency_micros / 1000
+        );
+        let _ = std::log(line.as_str());
+    }
+
+    // WHY each hit is named: the count says how many, and a reader of the
+    // device's transcript needs to see which documents those were and how
+    // strongly the engine scored them -- a count of four is not evidence of
+    // anything a reader can check, and the score is what says whether the
+    // engine found this document or merely returned it.
+    for hit in matches.iter().take(found_count) {
+        use core::fmt::Write;
+        let path_len = hit.source_path_len as usize;
+        let mut line = LogLine::<160>::new();
+        let _ = writeln!(
+            line,
+            "[searchd] hit: {} (score {} of 32767, confidence {}%).",
+            core::str::from_utf8(&hit.source_path[..path_len]).unwrap_or(""),
+            hit.score_q15,
+            hit.confidence_percent
+        );
+        let _ = std::log(line.as_str());
+    }
+
+    // WHY zero hits is not a success: `output_dim` counts the matches this
+    // frame carries, and a retrieval that matched nothing must not read as one
+    // that found what the caller asked for.
     let status = if found_count == 0 {
         STATUS_UNAVAILABLE
     } else {
         STATUS_SUCCESS
     };
 
-    let resp = std::ai::AiInferenceResponse {
+    let cursor = write_search_reply(&matches, found_count, status, latency_micros, tx_buf);
+
+    // WHY the frame goes over the channel whole and framed: the mailbox cuts a
+    // message at sixty-four bytes, and a ranked result is a record followed by
+    // a path and a snippet, so every reply that carried text arrived cut.
+    if !stream_answer(
+        sender_task_id,
         status,
-        output_dim: found_count as u32,
-        latency_micros: 0,
-        output_offset: core::mem::size_of::<std::ai::AiInferenceResponse>() as u64,
-    };
-    let resp_hdr_len = core::mem::size_of::<std::ai::AiInferenceResponse>();
-    let resp_bytes = unsafe {
-        core::slice::from_raw_parts(&resp as *const _ as *const u8, resp_hdr_len)
-    };
-    tx_buf[..resp_hdr_len].copy_from_slice(resp_bytes);
-    let mut cursor = resp_hdr_len;
-
-    for i in 0..found_count.min(8) {
-        let m = &matches[i];
-        let path_str = m.source_path_str();
-        let text_str = m.snippet_str();
-        let p_len = path_str.len().min(64);
-        let t_len = text_str.len().min(128);
-
-        if cursor + 4 + p_len + t_len + 8 > tx_buf.len() {
-            break;
-        }
-        tx_buf[cursor..cursor + 2].copy_from_slice(&(p_len as u16).to_le_bytes());
-        cursor += 2;
-        tx_buf[cursor..cursor + p_len].copy_from_slice(&path_str.as_bytes()[..p_len]);
-        cursor += p_len;
-
-        tx_buf[cursor..cursor + 2].copy_from_slice(&(t_len as u16).to_le_bytes());
-        cursor += 2;
-        tx_buf[cursor..cursor + t_len].copy_from_slice(&text_str.as_bytes()[..t_len]);
-        cursor += t_len;
-
-        tx_buf[cursor..cursor + 2].copy_from_slice(&m.score_q15.to_le_bytes());
-        cursor += 2;
-        tx_buf[cursor] = m.confidence_percent;
-        cursor += 1;
-        tx_buf[cursor] = if m.is_neural { 1 } else { 0 };
-        cursor += 1;
-    }
-
-    if sender_task_id != 0 {
+        MSG_TYPE_SEARCH_CHUNK,
+        &tx_buf[..cursor],
+    ) && sender_task_id != 0
+    {
         let _ = std::ipc_send(sender_task_id, MSG_TYPE_SEARCH, &tx_buf[..cursor]);
     }
 }
@@ -5127,11 +5527,33 @@ pub(crate) fn run_installed_embedding(
         let _ = std::fs_close(fd);
         return Err(FileEmbedError::Config(error));
     }
+    // WHY the depth is cut to the work and not left at the ceiling the budget
+    // allows: the depth prices the key/value cache, and this run attends only
+    // over the positions its own tokens name. A cache sized for the ceiling
+    // maps a quarter of a gigabyte for a question a dozen tokens long, and the
+    // mapping is charged against the service's address space -- which is how a
+    // service that may run the engine still answers "the heap refused the
+    // scratch". The cut changes no dimension of the answer: the host parity
+    // case proves that the depth the budget allows is not part of the vector.
+    let visited = tokens.len().max(1);
+    if config.seq_len > visited {
+        config.seq_len = visited;
+    }
     if config.seq_len < config.declared_seq_len {
-        let _ = std::log(&alloc::format!(
-            "[aid] embedding route: the context was cut to {} positions of the {} the file declared.",
-            config.seq_len, config.declared_seq_len
-        ));
+        // WHY a fixed buffer and not `format!`: this route is also the search
+        // service's route, and a service whose heap is exhausted must still be
+        // able to say what it did.
+        let mut line = LogLine::<160>::new();
+        {
+            use core::fmt::Write;
+            let _ = writeln!(
+                line,
+                "[aid] embedding route: the run holds {} position(s) of the {} the file declared.",
+                config.seq_len,
+                config.declared_seq_len
+            );
+        }
+        let _ = std::log(line.as_str());
     }
     // The width the file's own output head produces. A file that declares
     // `embedding_length_out` answers in that width over a narrower stream, and
@@ -7139,54 +7561,10 @@ pub fn handle_ipc_inference_query(
         } else {
             std::ai::STATUS_SUCCESS
         };
-        let resp_hdr = std::ai::AiInferenceResponse {
-            status,
-            output_dim: found_count as u32,
-            latency_micros,
-            output_offset: core::mem::size_of::<std::ai::AiInferenceResponse>() as u64,
-        };
-        let resp_hdr_len = core::mem::size_of::<std::ai::AiInferenceResponse>();
-        let resp_bytes = unsafe {
-            core::slice::from_raw_parts(&resp_hdr as *const _ as *const u8, resp_hdr_len)
-        };
-        tx_buf[..resp_hdr_len].copy_from_slice(resp_bytes);
-
-        let mut cursor = resp_hdr_len;
-        for i in 0..found_count {
-            let m = &matches[i];
-            let hit = std::ai::AiSearchHit {
-                chunk_id: m.chunk_id,
-                start_offset: m.start_offset,
-                end_offset: m.end_offset,
-                score_q15: m.score_q15,
-                confidence_percent: m.confidence_percent,
-                // The index's own flag, which is the flag the scoring ran under,
-                // not a second reading of the probe. `STATUS_SUCCESS` on the frame
-                // header means this retrieval ran and these matches are real; it
-                // has never meant "neural", and a reader that needs that question
-                // asks `is_neural`, which is now answerable.
-                is_neural: m.is_neural as u8,
-                path_len: m.source_path_len as u16,
-                snippet_len: m.snippet_len,
-            };
-            let hit_len = core::mem::size_of::<std::ai::AiSearchHit>();
-            let path_len = m.source_path_len as usize;
-            let snip_len = m.snippet_len as usize;
-            if cursor + hit_len + path_len + snip_len > tx_buf.len() {
-                break;
-            }
-            let hit_bytes = unsafe {
-                core::slice::from_raw_parts(&hit as *const _ as *const u8, hit_len)
-            };
-            tx_buf[cursor..cursor + hit_len].copy_from_slice(hit_bytes);
-            cursor += hit_len;
-
-            tx_buf[cursor..cursor + path_len].copy_from_slice(&m.source_path[..path_len]);
-            cursor += path_len;
-
-            tx_buf[cursor..cursor + snip_len].copy_from_slice(&m.snippet[..snip_len]);
-            cursor += snip_len;
-        }
+        // The frame is written by the writer every service that answers a query
+        // uses, so the inference service and the search service cannot drift
+        // into two layouts for the same reader.
+        let cursor = write_search_reply(&matches, found_count, status, latency_micros, tx_buf);
 
         // WHY the frame goes over the channel whole and framed: the mailbox cuts
         // a message at sixty-four bytes, and a ranked result is 24 bytes of
@@ -10729,24 +11107,37 @@ mod tests {
 #[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    let _ = std::log("[PANIC in system-service]");
+    // WHY one line and not three: the handler is about to exit, and the lines
+    // after the first are the ones a reader of the device's transcript needs --
+    // the file and the line the panic happened on. Written separately they can
+    // be lost to the exit, and a panic without a place is a panic without a
+    // cause.
+    let mut buf = [0u8; 192];
+    let prefix = b"[PANIC in system-service] ";
+    buf[..prefix.len()].copy_from_slice(prefix);
+    let mut cursor = prefix.len();
     if let Some(loc) = info.location() {
-        let _ = std::log(loc.file());
+        let file = loc.file().as_bytes();
+        let room = buf.len().saturating_sub(cursor + 12);
+        let take = file.len().min(room);
+        buf[cursor..cursor + take].copy_from_slice(&file[..take]);
+        cursor += take;
+        buf[cursor] = b':';
+        cursor += 1;
         let mut line = loc.line();
-        let mut buf = [0u8; 16];
-        let mut i = 15;
-        if line == 0 {
-            let _ = std::log("line: 0");
-        } else {
-            while line > 0 {
-                buf[i] = b'0' + (line % 10) as u8;
-                line /= 10;
-                i -= 1;
-            }
-            if let Ok(s) = core::str::from_utf8(&buf[i + 1..16]) {
-                let _ = std::log(s);
-            }
+        let mut digits = [0u8; 12];
+        let mut index = digits.len();
+        while line > 0 {
+            index -= 1;
+            digits[index] = b'0' + (line % 10) as u8;
+            line /= 10;
         }
+        let digits = &digits[index..];
+        buf[cursor..cursor + digits.len()].copy_from_slice(digits);
+        cursor += digits.len();
     }
+    let _ = std::log(
+        core::str::from_utf8(&buf[..cursor]).unwrap_or("[PANIC in system-service]"),
+    );
     std::exit_with_code(139);
 }

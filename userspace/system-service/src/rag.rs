@@ -305,6 +305,170 @@ impl RagIndex {
         true
     }
 
+    /// Ingests a document whose chunks are embedded by the caller's own engine.
+    ///
+    /// WHY the caller embeds rather than this index: the chunk's vector comes
+    /// from a model file the device holds, and only the caller knows which
+    /// file, which vocabulary and which arithmetic produced it. The index
+    /// stores the vector and the space it belongs to; it does not invent one.
+    ///
+    /// WHY a chunk whose embedding failed is left out rather than stored with a
+    /// projection in its place: an index that mixes a model's vectors with a
+    /// hash projection holds two different vector spaces under one name, and a
+    /// cosine across the two is a number that means nothing. The chunk is
+    /// dropped, and the index says only what it actually holds.
+    ///
+    /// Returns the number of chunks added.
+    pub fn ingest_document_neural(
+        &mut self,
+        path: &[u8],
+        content: &[u8],
+        embed: &mut dyn FnMut(&[u8]) -> Option<[i8; RAG_VECTOR_DIM]>,
+    ) -> usize {
+        if content.is_empty() || path.is_empty() || is_path_excluded(path) {
+            return 0;
+        }
+
+        let mut chunks_added = 0usize;
+        let mut offset = 0usize;
+        let mut chunk_idx = 0u16;
+
+        let path_len = path.len().min(MAX_DOC_PATH_LEN);
+
+        while offset < content.len() && self.count < MAX_RAG_CHUNKS {
+            let remaining = content.len() - offset;
+            let target_chunk_len = 140usize.min(MAX_CHUNK_TEXT_LEN).min(remaining);
+
+            let mut actual_len = target_chunk_len;
+            if remaining > target_chunk_len {
+                let search_window_start = (target_chunk_len.saturating_sub(40)).max(1);
+                let window = &content[offset + search_window_start..offset + target_chunk_len];
+                if let Some(pos) = window.iter().rposition(|&b| b == b'\n' || b == b'.' || b == b' ') {
+                    actual_len = search_window_start + pos + 1;
+                }
+            }
+
+            let chunk_slice = &content[offset..offset + actual_len];
+
+            let text_copy_len = actual_len.min(MAX_CHUNK_TEXT_LEN);
+            let Some(vector) = embed(&chunk_slice[..text_copy_len]) else {
+                // The engine could not answer for this chunk. The chunk is not
+                // stored, and the offset moves on: a document with one unreadable
+                // chunk still contributes the chunks the engine could read.
+                offset += actual_len;
+                chunk_idx = chunk_idx.saturating_add(1);
+                continue;
+            };
+
+            let mut chunk = RagChunk::default();
+            chunk.source_path[..path_len].copy_from_slice(&path[..path_len]);
+            chunk.source_path_len = path_len as u8;
+            chunk.start_offset = offset as u32;
+            chunk.end_offset = (offset + actual_len) as u32;
+            chunk.chunk_index = chunk_idx;
+            chunk.id = compute_chunk_id(path, chunk_idx, chunk.start_offset);
+            chunk.text[..text_copy_len].copy_from_slice(&chunk_slice[..text_copy_len]);
+            chunk.text_len = text_copy_len as u16;
+            chunk.embedding = vector;
+            chunk.vector_space = VectorSpace::NeuralGemmaQ7;
+
+            self.chunks[self.count] = chunk;
+            self.count += 1;
+            chunks_added += 1;
+
+            self.is_neural = true;
+            self.vector_space = VectorSpace::NeuralGemmaQ7;
+            self.identity.norm = 1;
+            self.identity.format = 1;
+            self.identity.dimension = RAG_VECTOR_DIM as u16;
+            self.identity.backend_version = 2;
+            self.identity.artifact_digest = *b"GEMMA_2_EMBEDDING_256D_Q7_V1__\0\0";
+
+            offset += actual_len;
+            chunk_idx = chunk_idx.saturating_add(1);
+        }
+
+        chunks_added
+    }
+
+    /// Scores a query vector against the chunks that live in the same vector
+    /// space, and returns nothing at all when the spaces differ.
+    ///
+    /// WHY the query arrives as a vector: the caller's text was embedded by the
+    /// engine the corpus was embedded with, and a query embedded in one space
+    /// compared against chunks in another is a number that means nothing. The
+    /// caller states the space its vector came from, and a mismatch is refused
+    /// rather than scored.
+    pub fn search_with_vector(
+        &self,
+        query: &[i8],
+        space: VectorSpace,
+        dim: usize,
+        top_k: usize,
+        min_confidence: u8,
+        out_matches: &mut [RagMatch],
+    ) -> usize {
+        if query.is_empty() || self.count == 0 || out_matches.is_empty() || top_k == 0 {
+            return 0;
+        }
+
+        let dim = dim.clamp(128, RAG_VECTOR_DIM).min(query.len());
+        let max_results = top_k.min(out_matches.len());
+        let mut found_count = 0usize;
+
+        for i in 0..self.count {
+            let chunk = &self.chunks[i];
+            if chunk.vector_space != space {
+                continue;
+            }
+
+            let score_q15 = std::ai::cosine_similarity_q7(
+                &query[..dim],
+                &chunk.embedding[..dim],
+            );
+
+            let confidence = if score_q15 <= 0 {
+                0u8
+            } else {
+                ((score_q15 as u32 * 100) / 32767).min(100) as u8
+            };
+
+            if confidence < min_confidence {
+                continue;
+            }
+
+            let item = RagMatch {
+                chunk_id: chunk.id,
+                source_path: chunk.source_path,
+                source_path_len: chunk.source_path_len,
+                start_offset: chunk.start_offset,
+                end_offset: chunk.end_offset,
+                score_q15,
+                confidence_percent: confidence,
+                is_neural: true,
+                snippet: chunk.text,
+                snippet_len: chunk.text_len,
+            };
+
+            let mut insert_pos = found_count;
+            while insert_pos > 0 && out_matches[insert_pos - 1].score_q15 < score_q15 {
+                if insert_pos < max_results {
+                    out_matches[insert_pos] = out_matches[insert_pos - 1];
+                }
+                insert_pos -= 1;
+            }
+
+            if insert_pos < max_results {
+                out_matches[insert_pos] = item;
+                if found_count < max_results {
+                    found_count += 1;
+                }
+            }
+        }
+
+        found_count
+    }
+
     /// Parses and ingests a document by splitting into bounded chunks, generating
     /// Matryoshka vector embeddings, and indexing them with stable IDs and offsets.
     ///
@@ -1383,6 +1547,128 @@ pub(crate) fn format_u32(mut val: u32, buf: &mut [u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A vector that points along one axis, so a test can say which chunk a
+    /// query should land on.
+    fn axis_vector(axis: usize) -> [i8; RAG_VECTOR_DIM] {
+        let mut vector = [0i8; RAG_VECTOR_DIM];
+        vector[axis] = 127;
+        vector
+    }
+
+    #[test]
+    fn test_neural_ingest_keeps_only_the_chunks_the_engine_answered() {
+        let mut index = RagIndex::new(false);
+        let doc = b"The device embeds a document with its own engine, one chunk at a time, \
+and every chunk it embeds is a vector in the same space as the query it will be scored against. \
+A chunk the engine could not read is left out of the index rather than stored with a projection \
+in its place, because an index that mixes two spaces under one name holds a number that means \
+nothing. The document below is long enough to be cut into more than one chunk, so the refusal \
+below is a refusal of one chunk and not of the whole document.";
+
+        let mut calls = 0usize;
+        let mut refused = 0usize;
+        let added = index.ingest_document_neural(b"/storage/notes/three.txt", doc, &mut |_chunk| {
+            calls += 1;
+            // The engine refuses the second chunk only.
+            if calls == 2 {
+                refused += 1;
+                None
+            } else {
+                Some(axis_vector(calls))
+            }
+        });
+
+        assert!(calls >= 3, "the document is cut into more than one chunk");
+        assert_eq!(added, calls - refused, "a chunk the engine could not answer is not stored");
+        assert_eq!(index.count, added);
+        assert_eq!(index.chunks[0].vector_space, VectorSpace::NeuralGemmaQ7);
+        assert_eq!(
+            &index.chunks[0].source_path[..index.chunks[0].source_path_len as usize],
+            b"/storage/notes/three.txt"
+        );
+        assert!(
+            index.chunks[1].start_offset > index.chunks[0].start_offset,
+            "the refused chunk leaves a gap; the chunk after it keeps its own place"
+        );
+    }
+
+    #[test]
+    fn test_neural_search_scores_the_neural_chunks_and_refuses_another_space() {
+        let mut index = RagIndex::new(false);
+        index.ingest_document_neural(
+            b"/storage/notes/axis0.txt",
+            b"A document whose chunks were embedded along the first axis.",
+            &mut |_chunk| Some(axis_vector(0)),
+        );
+        index.ingest_document_neural(
+            b"/storage/notes/axis1.txt",
+            b"A document whose chunks were embedded along the second axis.",
+            &mut |_chunk| Some(axis_vector(1)),
+        );
+
+        let mut matches = [RagMatch::default(); 4];
+        let count = index.search_with_vector(
+            &axis_vector(0),
+            VectorSpace::NeuralGemmaQ7,
+            RAG_VECTOR_DIM,
+            2,
+            0,
+            &mut matches,
+        );
+
+        assert_eq!(count, 2, "both neural chunks are scored");
+        assert_eq!(
+            &matches[0].source_path[..matches[0].source_path_len as usize],
+            b"/storage/notes/axis0.txt",
+            "the chunk the query points at comes first"
+        );
+        assert!(matches[0].is_neural, "a scored chunk reports that it was scored neurally");
+
+        let mut refused = [RagMatch::default(); 4];
+        let refused_count = index.search_with_vector(
+            &axis_vector(0),
+            VectorSpace::LexicalQ7,
+            RAG_VECTOR_DIM,
+            2,
+            0,
+            &mut refused,
+        );
+        assert_eq!(
+            refused_count, 0,
+            "a vector from another space is refused rather than scored"
+        );
+    }
+
+    #[test]
+    fn test_neural_search_leaves_the_lexical_chunks_alone() {
+        let mut index = RagIndex::new(false);
+        index.ingest_document(
+            b"/storage/notes/lexical.txt",
+            b"Wi-Fi wireless network settings configuration WPA3 security password.",
+        );
+        index.ingest_document_neural(
+            b"/storage/notes/neural.txt",
+            b"A document whose chunks were embedded by the device's own engine.",
+            &mut |_chunk| Some(axis_vector(0)),
+        );
+
+        let mut matches = [RagMatch::default(); 4];
+        let count = index.search_with_vector(
+            &axis_vector(0),
+            VectorSpace::NeuralGemmaQ7,
+            RAG_VECTOR_DIM,
+            4,
+            0,
+            &mut matches,
+        );
+
+        assert_eq!(count, 1, "only the chunk in the query's own space is scored");
+        assert_eq!(
+            &matches[0].source_path[..matches[0].source_path_len as usize],
+            b"/storage/notes/neural.txt"
+        );
+    }
 
     #[test]
     fn test_compute_chunk_id_stability() {
