@@ -953,11 +953,12 @@ impl<P: UpdatePlatform> UpdateAgent<P> {
     }
 }
 
-/// Real Ring-3 platform implementation backed by `interos-std` syscalls.
+/// Real Ring-3 platform implementation backed by `interos-std` syscalls and
+/// on-device RFC 8032 Ed25519 verification (`interos_std::tls::ed25519`).
 ///
 /// Honestly reports `UpdateError::NotImplemented` for primitives not yet
-/// exposed to Ring 3 (such as raw OTA block-device write/commit or Ring-3
-/// Ed25519 verification), rather than faking slot writes or signatures.
+/// exposed to Ring 3 (such as raw OTA block-device write/commit or live Ring-3
+/// OTA trust-store query), rather than faking slot writes or trust decisions.
 pub struct SyscallPlatform;
 
 impl UpdatePlatform for SyscallPlatform {
@@ -996,13 +997,11 @@ impl UpdatePlatform for SyscallPlatform {
 
     fn verify_ed25519(
         &self,
-        _pubkey: &[u8; 32],
-        _sig: &[u8; 64],
-        _msg: &[u8],
+        pubkey: &[u8; 32],
+        sig: &[u8; 64],
+        msg: &[u8],
     ) -> Result<bool, UpdateError> {
-        Err(UpdateError::NotImplemented(
-            "NOT IMPLEMENTED: Ring-3 Ed25519 verification unavailable",
-        ))
+        Ok(ios::tls::ed25519::verify_ed25519(pubkey, msg, sig).is_ok())
     }
 
     fn is_trusted_publisher(&self, _pubkey: &[u8; 32]) -> Result<bool, UpdateError> {
@@ -1180,10 +1179,153 @@ mod tests {
         }
     }
 
+    // Test-only RFC 8032 Ed25519 signer built on interos-std primitives so tests
+    // exercise real Ed25519 verification end-to-end without third-party crates.
+    const TEST_PUBLISHER_SEED: [u8; 32] = [
+        0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c, 0xc4,
+        0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae, 0x7f, 0x60,
+    ];
+    const TEST_UNTRUSTED_SEED: [u8; 32] = [
+        0x4c, 0xcd, 0x08, 0x9b, 0x28, 0xff, 0x96, 0xda, 0x9d, 0xb6, 0xc3, 0x46, 0xec, 0x11, 0x4e, 0x0f,
+        0x5b, 0x8a, 0x31, 0x9f, 0x35, 0xab, 0xa6, 0x24, 0xda, 0x8c, 0xf6, 0xed, 0x4f, 0xb8, 0xa6, 0xfb,
+    ];
+
+    const L_LIMBS_LE: [u64; 4] = [
+        0x5812631a5cf5d3ed,
+        0x14def9dea2f79cd6,
+        0x0000000000000000,
+        0x1000000000000000,
+    ];
+
+    fn gte_256(a: &[u64; 4], b: &[u64; 4]) -> bool {
+        for i in (0..4).rev() {
+            if a[i] > b[i] {
+                return true;
+            }
+            if a[i] < b[i] {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn sub_256(a: &mut [u64; 4], b: &[u64; 4]) {
+        let mut borrow = 0u64;
+        for i in 0..4 {
+            let (d1, b1) = a[i].overflowing_sub(b[i]);
+            let (d2, b2) = d1.overflowing_sub(borrow);
+            a[i] = d2;
+            borrow = (b1 as u64) + (b2 as u64);
+        }
+    }
+
+    fn reduce_mod_l_test(h: &[u8; 64]) -> [u8; 32] {
+        let mut rem = [0u64; 4];
+        for bit_idx in (0..512).rev() {
+            let bit = ((h[bit_idx / 8] >> (bit_idx % 8)) & 1) as u64;
+            let mut carry = bit;
+            for limb in &mut rem {
+                let next = *limb >> 63;
+                *limb = (*limb << 1) | carry;
+                carry = next;
+            }
+            if carry != 0 || gte_256(&rem, &L_LIMBS_LE) {
+                sub_256(&mut rem, &L_LIMBS_LE);
+            }
+        }
+        let mut out = [0u8; 32];
+        for i in 0..4 {
+            out[i * 8..(i + 1) * 8].copy_from_slice(&rem[i].to_le_bytes());
+        }
+        out
+    }
+
+    fn encode_ed25519_point(p: &ios::tls::ed25519::Point) -> [u8; 32] {
+        let z_inv = p.z.invert();
+        let x = p.x.mul(&z_inv);
+        let y = p.y.mul(&z_inv);
+        let mut out = y.to_bytes();
+        out[31] |= (x.to_bytes()[0] & 1) << 7;
+        out
+    }
+
+    fn ed25519_pubkey_from_seed(seed: &[u8; 32]) -> [u8; 32] {
+        let h = ios::tls::ed25519::Sha512::digest(seed);
+        let mut a = [0u8; 32];
+        a.copy_from_slice(&h[..32]);
+        a[0] &= 248;
+        a[31] &= 127;
+        a[31] |= 64;
+        let pt = ios::tls::ed25519::Point::base().scalar_mul(&a);
+        encode_ed25519_point(&pt)
+    }
+
+    fn ed25519_sign_test(seed: &[u8; 32], msg: &[u8]) -> [u8; 64] {
+        let h = ios::tls::ed25519::Sha512::digest(seed);
+        let mut a = [0u8; 32];
+        a.copy_from_slice(&h[..32]);
+        a[0] &= 248;
+        a[31] &= 127;
+        a[31] |= 64;
+        let pk = encode_ed25519_point(&ios::tls::ed25519::Point::base().scalar_mul(&a));
+
+        let mut r_hasher = ios::tls::ed25519::Sha512::new();
+        r_hasher.update(&h[32..64]);
+        r_hasher.update(msg);
+        let r = reduce_mod_l_test(&r_hasher.finalize());
+        let r_enc = encode_ed25519_point(&ios::tls::ed25519::Point::base().scalar_mul(&r));
+
+        let mut k_hasher = ios::tls::ed25519::Sha512::new();
+        k_hasher.update(&r_enc);
+        k_hasher.update(&pk);
+        k_hasher.update(msg);
+        let k = reduce_mod_l_test(&k_hasher.finalize());
+
+        // Compute S = (r + k * a) mod L in 512-bit little-endian arithmetic.
+        let mut wide = [0u64; 8];
+        for i in 0..4 {
+            let ki = u64::from_le_bytes(k[i * 8..(i + 1) * 8].try_into().unwrap());
+            let mut carry = 0u128;
+            for j in 0..4 {
+                let aj = u64::from_le_bytes(a[j * 8..(j + 1) * 8].try_into().unwrap());
+                let prod = (ki as u128) * (aj as u128) + (wide[i + j] as u128) + carry;
+                wide[i + j] = prod as u64;
+                carry = prod >> 64;
+            }
+            wide[i + 4] = wide[i + 4].wrapping_add(carry as u64);
+        }
+        let mut r_carry = 0u128;
+        for i in 0..4 {
+            let ri = u64::from_le_bytes(r[i * 8..(i + 1) * 8].try_into().unwrap());
+            let sum = (wide[i] as u128) + (ri as u128) + r_carry;
+            wide[i] = sum as u64;
+            r_carry = sum >> 64;
+        }
+        for i in 4..8 {
+            if r_carry == 0 {
+                break;
+            }
+            let sum = (wide[i] as u128) + r_carry;
+            wide[i] = sum as u64;
+            r_carry = sum >> 64;
+        }
+        let mut wide_bytes = [0u8; 64];
+        for i in 0..8 {
+            wide_bytes[i * 8..(i + 1) * 8].copy_from_slice(&wide[i].to_le_bytes());
+        }
+        let s = reduce_mod_l_test(&wide_bytes);
+
+        let mut sig = [0u8; 64];
+        sig[..32].copy_from_slice(&r_enc);
+        sig[32..].copy_from_slice(&s);
+        sig
+    }
+
     struct TestPlatform {
         engine: OtaEngine<BlockDeviceOtaStore<MemBlockDevice>>,
         staged: Option<Vec<u8>>,
-        trusted_key: [u8; 32],
+        signing_seed: [u8; 32],
+        trusted_keys: Vec<[u8; 32]>,
         settings: core::cell::RefCell<BTreeMap<String, Vec<u8>>>,
     }
 
@@ -1194,35 +1336,52 @@ mod tests {
             let store = BlockDeviceOtaStore::new(dev, layout);
             let mut engine = OtaEngine::open(store, initial_version).expect("open ota engine");
             engine.reconcile().expect("reconcile baseline");
+            let trusted_pub = ed25519_pubkey_from_seed(&TEST_PUBLISHER_SEED);
             Self {
                 engine,
                 staged: None,
-                trusted_key: [0xA5; 32],
+                signing_seed: TEST_PUBLISHER_SEED,
+                trusted_keys: alloc_vec_one(trusted_pub),
                 settings: core::cell::RefCell::new(BTreeMap::new()),
             }
         }
 
-        fn sign_manifest(&self, m: &mut PackageManifest) {
-            m.publisher_key = self.trusted_key;
+        fn sign_manifest_with_seed(seed: &[u8; 32], m: &mut PackageManifest) {
+            m.publisher_key = ed25519_pubkey_from_seed(seed);
             let signed = m.signed_bytes();
-            let digest = sha256(&signed);
-            m.signature[..32].copy_from_slice(&digest);
-            m.signature[32..].copy_from_slice(&self.trusted_key);
+            m.signature = ed25519_sign_test(seed, &signed);
         }
 
-        fn make_signed_package(&self, version: u32, board: u32, arch: u32, image: &[u8]) -> Vec<u8> {
+        fn make_signed_package_with_seed(
+            &self,
+            seed: &[u8; 32],
+            version: u32,
+            board: u32,
+            arch: u32,
+            image: &[u8],
+        ) -> Vec<u8> {
             let mut m = PackageManifest {
                 board,
                 architecture: arch,
                 version,
                 image_len: image.len() as u32,
                 image_digest: sha256(image),
-                publisher_key: self.trusted_key,
+                publisher_key: [0u8; 32],
                 signature: [0u8; 64],
             };
-            self.sign_manifest(&mut m);
+            Self::sign_manifest_with_seed(seed, &mut m);
             build_package(&m, image)
         }
+
+        fn make_signed_package(&self, version: u32, board: u32, arch: u32, image: &[u8]) -> Vec<u8> {
+            self.make_signed_package_with_seed(&self.signing_seed, version, board, arch, image)
+        }
+    }
+
+    fn alloc_vec_one(key: [u8; 32]) -> Vec<[u8; 32]> {
+        let mut v = Vec::new();
+        v.push(key);
+        v
     }
 
     impl UpdatePlatform for TestPlatform {
@@ -1250,12 +1409,11 @@ mod tests {
             sig: &[u8; 64],
             msg: &[u8],
         ) -> Result<bool, UpdateError> {
-            let expected_digest = sha256(msg);
-            Ok(&sig[..32] == expected_digest.as_slice() && &sig[32..] == pubkey.as_slice())
+            SyscallPlatform.verify_ed25519(pubkey, sig, msg)
         }
 
         fn is_trusted_publisher(&self, pubkey: &[u8; 32]) -> Result<bool, UpdateError> {
-            Ok(pubkey == &self.trusted_key)
+            Ok(self.trusted_keys.iter().any(|k| k == pubkey))
         }
 
         fn stage_verified_package(
@@ -1266,13 +1424,12 @@ mod tests {
             on_progress: &mut dyn FnMut(u8),
         ) -> Result<(Slot, u32), UpdateError> {
             on_progress(40);
-            let trusted = self.trusted_key;
+            let trusted_keys = self.trusted_keys.clone();
             let slot = self
                 .engine
                 .stage_package(package, expected_board, expected_arch, |pk, sig, msg| {
-                    pk == &trusted
-                        && &sig[..32] == sha256(msg).as_slice()
-                        && &sig[32..] == pk.as_slice()
+                    trusted_keys.iter().any(|k| k == pk)
+                        && SyscallPlatform.verify_ed25519(pk, sig, msg).unwrap_or(false)
                 })
                 .map_err(UpdateError::Ota)?;
             on_progress(95);
@@ -1508,5 +1665,106 @@ mod tests {
 
         let rb_err = agent.rollback().expect_err("must not fake rollback");
         assert!(matches!(rb_err, UpdateError::NotImplemented(_)));
+
+        // Ring-3 trust store query still reports NotImplemented until a kernel syscall exists.
+        let pk = ed25519_pubkey_from_seed(&TEST_PUBLISHER_SEED);
+        let trust_err = SyscallPlatform
+            .is_trusted_publisher(&pk)
+            .expect_err("must not fake Ring-3 OTA trust store");
+        assert!(matches!(trust_err, UpdateError::NotImplemented(_)));
+    }
+
+    #[test]
+    fn ed25519_real_verification_accepts_valid_and_rejects_forgeries() {
+        // 1. Genuinely signed OTA package accepted
+        let mut p_ok = TestPlatform::new(1);
+        let image = b"interos-real-ed25519-v2";
+        p_ok.staged = Some(p_ok.make_signed_package(2, BOARD_X86_QEMU_PHONE, ARCH_X86_64, image));
+        let mut agent_ok = UpdateAgent::new(p_ok, full_caps(), 1);
+        assert_eq!(agent_ok.check_for_update(), Ok(Some(2)));
+        assert_eq!(agent_ok.apply_update(), Ok((Slot::SlotB, 2)));
+
+        // 2. Tampered payload rejected
+        let mut p_tampered = TestPlatform::new(1);
+        let mut pkg_tampered =
+            p_tampered.make_signed_package(2, BOARD_X86_QEMU_PHONE, ARCH_X86_64, image);
+        let last = pkg_tampered.len() - 1;
+        pkg_tampered[last] ^= 0x01;
+        p_tampered.staged = Some(pkg_tampered);
+        let mut agent_tampered = UpdateAgent::new(p_tampered, full_caps(), 1);
+        assert_eq!(
+            agent_tampered.check_for_update(),
+            Err(UpdateError::PackageInvalid(PackageError::DigestMismatch))
+        );
+
+        // 3. Signature over a different message rejected
+        let mut p_diff_msg = TestPlatform::new(1);
+        let pkg_a =
+            p_diff_msg.make_signed_package(2, BOARD_X86_QEMU_PHONE, ARCH_X86_64, b"payload-a");
+        let pkg_b =
+            p_diff_msg.make_signed_package(2, BOARD_X86_QEMU_PHONE, ARCH_X86_64, b"payload-b");
+        let mut transplanted = pkg_a.clone();
+        // Copy signature (bytes 96..160) from pkg_b onto pkg_a's header/payload.
+        transplanted[96..160].copy_from_slice(&pkg_b[96..160]);
+        p_diff_msg.staged = Some(transplanted);
+        let mut agent_diff = UpdateAgent::new(p_diff_msg, full_caps(), 1);
+        assert_eq!(
+            agent_diff.check_for_update(),
+            Err(UpdateError::PackageInvalid(PackageError::SignatureInvalid))
+        );
+
+        // 4. Untrusted key (with a valid Ed25519 signature under that untrusted key) rejected
+        let mut p_untrusted = TestPlatform::new(1);
+        p_untrusted.staged = Some(p_untrusted.make_signed_package_with_seed(
+            &TEST_UNTRUSTED_SEED,
+            2,
+            BOARD_X86_QEMU_PHONE,
+            ARCH_X86_64,
+            image,
+        ));
+        let mut agent_untrusted = UpdateAgent::new(p_untrusted, full_caps(), 1);
+        assert_eq!(
+            agent_untrusted.check_for_update(),
+            Err(UpdateError::PublisherNotTrusted)
+        );
+
+        // 5. Corrupted signature rejected
+        let mut p_corrupt = TestPlatform::new(1);
+        let mut pkg_corrupt =
+            p_corrupt.make_signed_package(2, BOARD_X86_QEMU_PHONE, ARCH_X86_64, image);
+        pkg_corrupt[100] ^= 0x80;
+        p_corrupt.staged = Some(pkg_corrupt);
+        let mut agent_corrupt = UpdateAgent::new(p_corrupt, full_caps(), 1);
+        assert_eq!(
+            agent_corrupt.check_for_update(),
+            Err(UpdateError::PackageInvalid(PackageError::SignatureInvalid))
+        );
+
+        // 6. Regression: former fake `sig[..32] == sha256(msg) && sig[32..] == pubkey` shape fails
+        let mut p_fake_sig = TestPlatform::new(1);
+        let trusted_pub = ed25519_pubkey_from_seed(&TEST_PUBLISHER_SEED);
+        let mut fake_manifest = PackageManifest {
+            board: BOARD_X86_QEMU_PHONE,
+            architecture: ARCH_X86_64,
+            version: 2,
+            image_len: image.len() as u32,
+            image_digest: sha256(image),
+            publisher_key: trusted_pub,
+            signature: [0u8; 64],
+        };
+        let signed = fake_manifest.signed_bytes();
+        let digest = sha256(&signed);
+        fake_manifest.signature[..32].copy_from_slice(&digest);
+        fake_manifest.signature[32..].copy_from_slice(&trusted_pub);
+        assert_eq!(
+            SyscallPlatform.verify_ed25519(&trusted_pub, &fake_manifest.signature, &signed),
+            Ok(false)
+        );
+        p_fake_sig.staged = Some(build_package(&fake_manifest, image));
+        let mut agent_fake = UpdateAgent::new(p_fake_sig, full_caps(), 1);
+        assert_eq!(
+            agent_fake.check_for_update(),
+            Err(UpdateError::PackageInvalid(PackageError::SignatureInvalid))
+        );
     }
 }
