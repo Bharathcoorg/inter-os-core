@@ -938,3 +938,21 @@ impl HandshakeClient {
         Ok(record_len)
     }
 }
+
+impl Drop for HandshakeClient {
+    fn drop(&mut self) {
+        crate::crypto::zeroize_slice(&mut self.client_private_key);
+        crate::crypto::zeroize_slice(&mut self.client_handshake_traffic_secret);
+        crate::crypto::zeroize_slice(&mut self.server_handshake_traffic_secret);
+        crate::crypto::zeroize_slice(&mut self.client_application_traffic_secret);
+        crate::crypto::zeroize_slice(&mut self.server_application_traffic_secret);
+        crate::crypto::zeroize_slice(&mut self.client_handshake_key);
+        crate::crypto::zeroize_slice(&mut self.client_handshake_iv);
+        crate::crypto::zeroize_slice(&mut self.server_handshake_key);
+        crate::crypto::zeroize_slice(&mut self.server_handshake_iv);
+        crate::crypto::zeroize_slice(&mut self.client_application_key);
+        crate::crypto::zeroize_slice(&mut self.client_application_iv);
+        crate::crypto::zeroize_slice(&mut self.server_application_key);
+        crate::crypto::zeroize_slice(&mut self.server_application_iv);
+    }
+}

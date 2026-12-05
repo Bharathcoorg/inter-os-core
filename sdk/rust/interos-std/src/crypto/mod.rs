@@ -34,3 +34,16 @@ pub use hmac::HmacSha256;
 pub use sha256::Sha256;
 pub use sha384::Sha384;
 pub use x25519::{x25519, x25519_base, BASE_POINT};
+
+/// Securely wipes a memory slice with zeros using volatile writes and memory barriers,
+/// guaranteeing that LLVM cannot eliminate the operation via Dead Store Elimination (DSE).
+#[inline(never)]
+pub fn zeroize_slice(buffer: &mut [u8]) {
+    for byte in buffer.iter_mut() {
+        unsafe {
+            core::ptr::write_volatile(byte, 0);
+        }
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    core::hint::black_box(buffer.as_mut_ptr());
+}

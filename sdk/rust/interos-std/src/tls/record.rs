@@ -298,3 +298,10 @@ impl RecordCipher {
         Ok((inner_type, idx - 1))
     }
 }
+
+impl Drop for RecordCipher {
+    fn drop(&mut self) {
+        crate::crypto::zeroize_slice(&mut self.key);
+        crate::crypto::zeroize_slice(&mut self.iv);
+    }
+}

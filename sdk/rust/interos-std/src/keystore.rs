@@ -142,10 +142,12 @@ impl KeySlot {
     }
 
     pub fn zeroize(&mut self) {
-        for b in self.key.iter_mut() {
-            *b = 0;
+        crate::crypto::zeroize_slice(&mut self.key);
+        self.active = false;
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.generation = 1;
         }
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -249,9 +251,7 @@ impl<const SLOTS: usize> KeystoreTable<SLOTS> {
         slot.rights = rights;
         slot.key.copy_from_slice(&derived);
 
-        for b in derived.iter_mut() {
-            *b = 0;
-        }
+        crate::crypto::zeroize_slice(&mut derived);
 
         Ok(KeyHandle::new(idx as u16, slot.generation, domain, rights))
     }
@@ -394,11 +394,6 @@ impl<const SLOTS: usize> KeystoreTable<SLOTS> {
         }
 
         slot.zeroize();
-        slot.active = false;
-        slot.generation = slot.generation.wrapping_add(1);
-        if slot.generation == 0 {
-            slot.generation = 1;
-        }
         Ok(())
     }
 }
