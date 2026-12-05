@@ -23,8 +23,6 @@
 //! published known-answer vectors in the tests below and by the differential
 //! checks against the post-quantum algorithms that use it.
 
-#![no_std]
-
 /// The round constants of the Keccak-f[1600] permutation (FIPS 202, §3.2.5).
 const ROUND_CONSTANTS: [u64; 24] = [
     0x0000_0000_0000_0001,
