@@ -908,13 +908,42 @@ fn registered_service_task(sid: crate::services::ServiceId) -> Option<TaskId> {
 
 /// AI protocol types are reserved for exchanges with the registered `aid` task.
 /// Both requests and replies use these types, so either endpoint may be `aid`.
+///
+/// WHY the search service is an endpoint for the search verbs: the search
+/// service owns the corpus, and a retrieval request addressed to it is the
+/// request that reaches the documents. The authority over that request is
+/// unchanged -- a caller still needs the search capability, and the search
+/// capability is checked on every send -- but the endpoint rule is not the
+/// place that authority belongs.
 fn inference_ipc_allowed(msg_type: u32, sender: TaskId, receiver: TaskId) -> bool {
+    inference_ipc_allowed_with(
+        msg_type,
+        sender,
+        receiver,
+        registered_service_task(crate::services::ServiceId::Inference),
+        registered_service_task(crate::services::ServiceId::Search),
+    )
+}
+
+/// The endpoint rule, with the registry's answer passed in.
+///
+/// WHY the registry's answer is a parameter: the rule asks whether a task is
+/// one of the AI services, and only the lifecycle manager knows that. Taking
+/// the answer as an argument lets the rule be said about a named service
+/// without a test having to stand up a worker to name one.
+fn inference_ipc_allowed_with(
+    msg_type: u32,
+    sender: TaskId,
+    receiver: TaskId,
+    inference: Option<TaskId>,
+    search: Option<TaskId>,
+) -> bool {
     match &msg_type.to_be_bytes() {
         b"EMBD" | b"EMCK" | b"GGUF" | b"GENR" | b"GENE" | b"GENC" | b"SRCH"
         | b"SRCK" | b"INSL" | b"INSC" | b"CANC" | b"MDLS" | b"MDIN" | b"MDUN"
         | b"MDLD" | b"MDUL" | b"MDCK" => {
-            registered_service_task(crate::services::ServiceId::Inference)
-                .is_some_and(|service| service == sender || service == receiver)
+            inference.is_some_and(|service| service == sender || service == receiver)
+                || search.is_some_and(|service| service == sender || service == receiver)
         }
         _ => true,
     }
@@ -11276,6 +11305,42 @@ fn test_inference_ipc_security_denial_without_capability() {
 
     assert!(table.holds_capability_type(CapabilityType::InferenceService, Rights::INVOKE));
     assert!(table.holds_capability_type(CapabilityType::InferenceService, Rights::READ));
+}
+
+#[test]
+fn the_search_service_is_an_endpoint_for_a_retrieval_request() {
+    let srch = u32::from_be_bytes(*b"SRCH");
+    let srck = u32::from_be_bytes(*b"SRCK");
+    let search = TaskId(9201);
+    let shell = TaskId(9202);
+    let stranger = TaskId(9203);
+
+    // WHY the search service is an endpoint: the search service owns the
+    // corpus, and a retrieval request addressed to it is the request that
+    // reaches the documents. The authority over that request is unchanged --
+    // the caller still needs the search capability, and the capability is
+    // checked on every send -- but the endpoint rule is not the place that
+    // authority belongs.
+    assert!(
+        inference_ipc_allowed_with(srch, shell, search, None, Some(search)),
+        "a retrieval request addressed to the search service is the request that reaches the documents"
+    );
+    assert!(
+        inference_ipc_allowed_with(srck, search, shell, None, Some(search)),
+        "the search service's answer travels back the same way"
+    );
+    assert!(
+        inference_ipc_allowed_with(srch, shell, TaskId(9204), Some(TaskId(9204)), Some(search)),
+        "the inference service remains an endpoint for a retrieval request"
+    );
+    assert!(
+        !inference_ipc_allowed_with(srch, shell, stranger, None, Some(search)),
+        "a retrieval request to a task that is neither AI service is refused"
+    );
+    assert!(
+        !inference_ipc_allowed_with(srch, shell, stranger, None, None),
+        "with no AI service registered, a retrieval request has no endpoint"
+    );
 }
 
 #[test]

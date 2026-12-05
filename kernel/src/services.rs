@@ -373,6 +373,17 @@ pub fn capability_policy(id: ServiceId, parent_id: TaskId) -> Result<Vec<Service
             policy.push(ServiceCapabilitySpec { cap_type: CapabilityType::InferenceService, rights: Rights::READ | Rights::INVOKE, object_id: 0 });
             policy.push(ServiceCapabilitySpec { cap_type: CapabilityType::SearchService, rights: Rights::READ | Rights::INVOKE, object_id: 0 });
             policy.push(ServiceCapabilitySpec { cap_type: CapabilityType::ContentIndexRead, rights: Rights::READ, object_id: 0 });
+            // WHY the shell may read a bulk channel: a retrieval frame is a
+            // record per hit followed by the document's path and its snippet,
+            // and the mailbox carries sixty-four bytes, so the service streams
+            // the frame over a shared-memory channel and posts a notice naming
+            // it. Without the consumer authority the shell receives the notice
+            // and cannot read the bytes it names -- the answer lands where the
+            // shell cannot reach it, and the shell reports the retrieval it
+            // never received as empty. Consumer only: the kernel checks the
+            // channel's named consumer against the reader, so this grant opens
+            // no other task's channel and lets the shell put no bytes on any.
+            policy.push(ServiceCapabilitySpec { cap_type: CapabilityType::ShmConsumer, rights: Rights::READ, object_id: 0 });
         }
         ServiceId::Display => policy.push(ServiceCapabilitySpec { cap_type: CapabilityType::FrameBufferDirect, rights: Rights::WRITE, object_id: 1 }),
         ServiceId::Storage => {
@@ -420,6 +431,21 @@ pub fn capability_policy(id: ServiceId, parent_id: TaskId) -> Result<Vec<Service
             policy.push(ServiceCapabilitySpec { cap_type: CapabilityType::ContentIndexRead, rights: Rights::READ, object_id: 0 });
             policy.push(ServiceCapabilitySpec { cap_type: CapabilityType::IpcSend, rights: Rights::WRITE, object_id: 0 });
             policy.push(ServiceCapabilitySpec { cap_type: CapabilityType::SearchService, rights: Rights::READ | Rights::WRITE | Rights::INVOKE, object_id: 0 });
+            // WHY the search service holds the heap: it embeds the corpus with
+            // the device's own engine, and that run allocates the model's tensor
+            // table and its scratch exactly as the inference service's run does.
+            // Without the grant the allocation is refused, and the corpus comes
+            // back empty for a reason that has nothing to do with the documents
+            // -- a service that cannot run the model cannot answer with it.
+            policy.push(ServiceCapabilitySpec { cap_type: CapabilityType::MemoryHeap, rights: Rights::READ | Rights::WRITE | Rights::INVOKE, object_id: 0 });
+            // WHY the search service may claim a bulk channel: a retrieval reply
+            // is a record per hit followed by the document's path and its
+            // snippet, and the mailbox carries sixty-four bytes. A reply sent by
+            // mailbox alone arrives cut, and the reader then walks the hits the
+            // header counted and reads whatever lay past the bytes that had
+            // arrived. Producer only, and only over a channel this service
+            // claims for the caller that asked.
+            policy.push(ServiceCapabilitySpec { cap_type: CapabilityType::ShmProducer, rights: Rights::WRITE, object_id: 0 });
         }
         ServiceId::Agent => {
             policy.push(ServiceCapabilitySpec { cap_type: CapabilityType::FileSystemRead, rights: Rights::READ, object_id: 0 });
@@ -610,6 +636,22 @@ pub fn resource_limits(id: ServiceId) -> ResourceLimits {
             ..ResourceLimits::default()
         },
         ServiceId::Inference => ResourceLimits {
+            max_threads: 4,
+            max_open_files: 32,
+            max_ipc_endpoints: 32,
+            max_address_space_bytes: crate::task::user::user_address_space_limit() as u64,
+            ..ResourceLimits::default()
+        },
+        // WHY the search service is budgeted like the inference service: it runs
+        // the same file-backed engine, over the corpus and over the query, and
+        // the platform charges that engine's key/value cache and scratch
+        // against the service's own address space. A budget that cannot hold
+        // the run makes the platform refuse the engine's own scratch and the
+        // service answer "no model here" about a model the device holds -- a
+        // refusal that names a missing file where the truth is a missing
+        // budget. The limit is a ceiling on what the process may map, and the
+        // kernel accounts what it actually maps.
+        ServiceId::Search => ResourceLimits {
             max_threads: 4,
             max_open_files: 32,
             max_ipc_endpoints: 32,
@@ -1173,17 +1215,18 @@ mod tests {
     }
 
     /// The inference service must be able to hand a whole answer to the app that
-    /// asked for it.
+    /// asked for it, and so must the search service hand a whole retrieval.
     ///
     /// WHY this is its own test: the grant exists only because the mailbox is small.
     /// Without producer authority the service can still answer, but everything past
     /// the first 64 bytes of the reply is dropped by the kernel while the response
     /// header goes on reporting the full length -- which is a device that tells the
-    /// app it sent an answer it did not send. The second assertion keeps the grant to
-    /// one service, because a channel another service could claim is a channel whose
+    /// app it sent an answer it did not send. The third assertion keeps the grant
+    /// to the two services that answer a caller with bytes the mailbox cannot
+    /// carry, because a channel another service could claim is a channel whose
     /// bytes could be pointed at the wrong task.
     #[test]
-    fn the_inference_service_can_stream_a_whole_answer() {
+    fn the_inference_and_search_services_can_stream_a_whole_answer() {
         let inference = capability_policy(ServiceId::Inference, TaskId(1)).expect("inference policy");
         assert!(
             inference
@@ -1198,6 +1241,27 @@ mod tests {
             "answering a query does not need the authority to consume a pipe"
         );
 
+        let search = capability_policy(ServiceId::Search, TaskId(1)).expect("search policy");
+        assert!(
+            search
+                .iter()
+                .any(|c| c.cap_type == CapabilityType::ShmProducer && c.rights.contains(Rights::WRITE)),
+            "the search service cannot deliver a ranked retrieval longer than a mailbox message"
+        );
+        assert!(
+            !search
+                .iter()
+                .any(|c| c.cap_type == CapabilityType::ShmConsumer),
+            "answering a query does not need the authority to consume a pipe"
+        );
+        assert!(
+            search
+                .iter()
+                .any(|c| c.cap_type == CapabilityType::MemoryHeap && c.rights.contains(Rights::WRITE)),
+            "the search service cannot run the device's own embedding engine over the corpus, \
+             so every retrieval it answers is empty"
+        );
+
         for id in [
             ServiceId::Display,
             ServiceId::Input,
@@ -1210,7 +1274,6 @@ mod tests {
             ServiceId::Compositor,
             ServiceId::Launcher,
             ServiceId::Sensor,
-            ServiceId::Search,
             ServiceId::Agent,
             ServiceId::Voice,
         ] {
@@ -1223,6 +1286,70 @@ mod tests {
                 id
             );
         }
+    }
+
+    /// The shell must be able to read the answer the service streams to it.
+    ///
+    /// WHY this is pinned: a retrieval frame is longer than the sixty-four bytes
+    /// a mailbox message carries, so the service streams it over a shared-memory
+    /// channel and posts a notice naming that channel. The notice alone is not
+    /// the answer -- the shell received it and still had no authority to read
+    /// the bytes it named, so the shell reported the retrieval it never received
+    /// as empty. The grant is consumer-only and read-only: the kernel checks
+    /// the channel's named consumer against the reader, so the shell cannot read
+    /// another task's channel, and it cannot put bytes on any channel at all.
+    #[test]
+    fn the_launcher_can_read_a_streamed_answer_and_cannot_produce_one() {
+        let launcher = capability_policy(ServiceId::Launcher, TaskId(1)).expect("launcher policy");
+        assert!(
+            launcher
+                .iter()
+                .any(|c| c.cap_type == CapabilityType::ShmConsumer && c.rights.contains(Rights::READ)),
+            "the shell cannot read the answer the service streams to it, so every retrieval \
+             reaches it as an empty frame"
+        );
+        assert!(
+            !launcher
+                .iter()
+                .any(|c| c.cap_type == CapabilityType::ShmProducer),
+            "the shell must not be able to put bytes on a channel any service reads"
+        );
+    }
+
+    /// The search service runs the same engine as the inference service, so the
+    /// platform must budget it the same way.
+    ///
+    /// WHY this is pinned: the budget is what the kernel charges the engine's
+    /// key/value cache and scratch against. A search service held to the
+    /// default 32 MiB refuses the engine's own scratch before the run starts,
+    /// and the service then reports the model as unavailable -- a refusal that
+    /// names a missing file where the truth is a missing budget. The budget is
+    /// a ceiling on what the process may map, and the kernel accounts what it
+    /// actually maps, so the grant does not reserve anything.
+    #[test]
+    fn the_search_service_is_budgeted_for_the_engine_it_runs() {
+        let search = resource_limits(ServiceId::Search);
+        let inference = resource_limits(ServiceId::Inference);
+        assert_eq!(
+            search.max_address_space_bytes, inference.max_address_space_bytes,
+            "the search service runs the same file-backed engine as the inference service, so \
+             the platform must not refuse that engine's scratch for want of a budget"
+        );
+        assert_eq!(
+            search.max_address_space_bytes,
+            crate::task::user::user_address_space_limit() as u64,
+            "the search service's budget is the platform's own user address-space limit"
+        );
+        assert!(
+            search.max_address_space_bytes > 32 * 1024 * 1024,
+            "the search service fell back to the default service budget, which cannot hold the \
+             engine's key/value cache"
+        );
+        assert!(
+            resource_limits(ServiceId::Storage).max_address_space_bytes
+                < search.max_address_space_bytes,
+            "the engine's budget must stay wider than a storage service's"
+        );
     }
 
     /// No other service may acquire clock authority by accident.
