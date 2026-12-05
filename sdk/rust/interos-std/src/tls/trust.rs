@@ -106,3 +106,16 @@ pub fn load() -> Result<&'static [&'static [u8]], ReadError> {
     let loaded = unsafe { &*core::ptr::addr_of!(ANCHOR_VIEWS) };
     Ok(&loaded[..count])
 }
+
+/// Builds a [`crate::tls::DefaultCertVerifier`] backed by a fresh live read of
+/// the kernel trust store so console anchor installs/revocations take effect
+/// without reboot.
+///
+/// NOTE: OCSP is out of scope; use `verify_chain_with_crls` with DER CRLs for
+/// revocation checking.
+pub fn verifier_for_host<'a>(
+    hostname: &'a str,
+) -> Result<crate::tls::DefaultCertVerifier<'a>, ReadError> {
+    let roots = load()?;
+    Ok(crate::tls::DefaultCertVerifier::for_host(hostname).with_roots(roots))
+}

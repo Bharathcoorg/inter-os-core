@@ -1595,6 +1595,12 @@ impl<'a> CertificateVerifier for DefaultCertVerifier<'a> {
                 continue;
             }
             verify_link(cert, &root_cert)?;
+            // If `cert` is an intermediate CA (rather than a leaf directly
+            // under the root), at least one intermediate sits below `root_cert`.
+            let intermediates_below = usize::from(
+                cert.basic_constraints.is_some_and(|bc| bc.ca),
+            );
+            enforce_ca_constraints(&root_cert, intermediates_below)?;
             return Ok(());
         }
 
@@ -1689,5 +1695,1013 @@ mod extension_critical_tests {
     #[test]
     fn critical_subject_alt_name_is_accepted() {
         assert_eq!(walk(SAN_CRITICAL), Ok(()));
+    }
+}
+
+/// Validity-window status reported separately from generic verification errors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClockStatus {
+    /// The certificate validity window was checked against the supplied clock and passed.
+    Valid,
+    /// No clock was supplied, so the validity window could not be evaluated.
+    NoClockAvailable,
+    /// The certificate's `notAfter` instant is behind the supplied clock.
+    Expired,
+    /// The certificate's `notBefore` instant is ahead of the supplied clock.
+    NotYetValid,
+}
+
+impl ClockStatus {
+    pub const fn message(self) -> &'static str {
+        match self {
+            ClockStatus::Valid => "valid",
+            ClockStatus::NoClockAvailable => "No clock available",
+            ClockStatus::Expired => "expired",
+            ClockStatus::NotYetValid => "not yet valid",
+        }
+    }
+}
+
+/// Revocation status from DER-encoded X.509 CRLs.
+///
+/// NOTE: OCSP (Online Certificate Status Protocol) is explicitly OUT OF SCOPE;
+/// revocation checking uses DER-encoded CRLs only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrlStatus {
+    /// A matching, valid CRL was checked and the certificate serial is not listed.
+    Good,
+    /// A matching, valid CRL lists the certificate serial as revoked.
+    Revoked,
+    /// No CRL was available for the certificate's issuer.
+    NoCrlAvailable,
+}
+
+impl CrlStatus {
+    pub const fn message(self) -> &'static str {
+        match self {
+            CrlStatus::Good => "not revoked",
+            CrlStatus::Revoked => "revoked",
+            CrlStatus::NoCrlAvailable => "No CRL available",
+        }
+    }
+}
+
+/// Combined clock and CRL status produced by [`DefaultCertVerifier::verify_chain_with_crls`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChainCheckOutcome {
+    pub clock_status: ClockStatus,
+    pub crl_status: CrlStatus,
+}
+
+/// Zero-allocation DER-encoded X.509 Certificate Revocation List (RFC 5280 §5.1).
+///
+/// NOTE: OCSP is out of scope; only DER CRLs are parsed and checked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParsedCrl<'a> {
+    pub raw: &'a [u8],
+    pub tbs_raw: &'a [u8],
+    pub version: u32,
+    pub sig_alg_oid: &'a [u8],
+    pub issuer_raw: &'a [u8],
+    pub this_update: &'a [u8],
+    pub next_update: Option<&'a [u8]>,
+    pub revoked_certs_raw: &'a [u8],
+    pub signature_value: &'a [u8],
+}
+
+impl<'a> ParsedCrl<'a> {
+    /// Parses a DER-encoded X.509 `CertificateList`.
+    pub fn parse(raw: &'a [u8]) -> Result<Self, TlsError> {
+        let (list_content, outer_rem) = read_sequence(raw)?;
+        if !outer_rem.is_empty() {
+            return Err(TlsError::CertificateParsingError);
+        }
+
+        // 1. tbsCertList SEQUENCE
+        let (tbs_tag, tbs_value, rem1) = read_tlv(list_content)?;
+        if tbs_tag != TAG_SEQUENCE {
+            return Err(TlsError::CertificateParsingError);
+        }
+        let tbs_len = list_content.len() - rem1.len();
+        let tbs_raw = &list_content[..tbs_len];
+
+        // 2. signatureAlgorithm AlgorithmIdentifier
+        let (alg_tag, alg_val, rem2) = read_tlv(rem1)?;
+        if alg_tag != TAG_SEQUENCE {
+            return Err(TlsError::CertificateParsingError);
+        }
+        let (oid_tag, sig_alg_oid, _) = read_tlv(alg_val)?;
+        if oid_tag != TAG_OID || sig_alg_oid.is_empty() {
+            return Err(TlsError::CertificateParsingError);
+        }
+
+        // 3. signatureValue BIT STRING
+        let (sig_tag, sig_val_raw, rem3) = read_tlv(rem2)?;
+        if sig_tag != TAG_BIT_STRING || sig_val_raw.is_empty() || !rem3.is_empty() {
+            return Err(TlsError::CertificateParsingError);
+        }
+        if sig_val_raw[0] != 0 {
+            return Err(TlsError::CertificateParsingError);
+        }
+        let signature_value = &sig_val_raw[1..];
+
+        // Inside TBSCertList:
+        let mut cur = tbs_value;
+
+        // Optional version INTEGER (v2 = 1; absent = v1).
+        let mut version = 1u32;
+        if let Ok((tag, ver_val, rem)) = read_tlv(cur) {
+            if tag == TAG_INTEGER {
+                if ver_val.len() != 1 || ver_val[0] > 1 {
+                    return Err(TlsError::CertificateParsingError);
+                }
+                version = (ver_val[0] as u32) + 1;
+                cur = rem;
+            }
+        }
+
+        // signature AlgorithmIdentifier
+        let (tag, _, rem) = read_tlv(cur)?;
+        if tag != TAG_SEQUENCE {
+            return Err(TlsError::CertificateParsingError);
+        }
+        cur = rem;
+
+        // issuer Name
+        let (tag, issuer_raw, rem) = read_tlv(cur)?;
+        if tag != TAG_SEQUENCE {
+            return Err(TlsError::CertificateParsingError);
+        }
+        cur = rem;
+
+        // thisUpdate Time
+        let (tag, this_update, rem) = read_tlv(cur)?;
+        if (tag != TAG_UTC_TIME && tag != TAG_GENERALIZED_TIME)
+            || asn1_time_to_unix(this_update).is_none()
+        {
+            return Err(TlsError::CertificateParsingError);
+        }
+        cur = rem;
+
+        // Optional nextUpdate Time
+        let mut next_update = None;
+        if let Ok((tag, val, rem)) = read_tlv(cur) {
+            if tag == TAG_UTC_TIME || tag == TAG_GENERALIZED_TIME {
+                if asn1_time_to_unix(val).is_none() {
+                    return Err(TlsError::CertificateParsingError);
+                }
+                next_update = Some(val);
+                cur = rem;
+            }
+        }
+
+        // Optional revokedCertificates SEQUENCE OF SEQUENCE
+        let mut revoked_certs_raw: &'a [u8] = &[];
+        if let Ok((tag, val, rem)) = read_tlv(cur) {
+            if tag == TAG_SEQUENCE {
+                let mut entries = val;
+                while !entries.is_empty() {
+                    let (etag, eval, erem) = read_tlv(entries)?;
+                    if etag != TAG_SEQUENCE {
+                        return Err(TlsError::CertificateParsingError);
+                    }
+                    entries = erem;
+
+                    let (stag, sval, srem) = read_tlv(eval)?;
+                    if stag != TAG_INTEGER || sval.is_empty() {
+                        return Err(TlsError::CertificateParsingError);
+                    }
+                    let (dtag, dval, drem) = read_tlv(srem)?;
+                    if (dtag != TAG_UTC_TIME && dtag != TAG_GENERALIZED_TIME)
+                        || asn1_time_to_unix(dval).is_none()
+                    {
+                        return Err(TlsError::CertificateParsingError);
+                    }
+                    if !drem.is_empty() {
+                        let (xtag, _, xrem) = read_tlv(drem)?;
+                        if xtag != TAG_SEQUENCE || !xrem.is_empty() {
+                            return Err(TlsError::CertificateParsingError);
+                        }
+                    }
+                }
+                revoked_certs_raw = val;
+                cur = rem;
+            }
+        }
+
+        // Optional [0] EXPLICIT crlExtensions
+        if !cur.is_empty() {
+            let (tag, val, rem) = read_tlv(cur)?;
+            if tag != 0xa0 || !rem.is_empty() {
+                return Err(TlsError::CertificateParsingError);
+            }
+            let (_, ext_rem) = read_sequence(val)?;
+            if !ext_rem.is_empty() {
+                return Err(TlsError::CertificateParsingError);
+            }
+        }
+
+        Ok(Self {
+            raw,
+            tbs_raw,
+            version,
+            sig_alg_oid,
+            issuer_raw,
+            this_update,
+            next_update,
+            revoked_certs_raw,
+            signature_value,
+        })
+    }
+
+    /// Verifies this CRL's signature against its `issuer` certificate.
+    pub fn verify_signature(&self, issuer: &ParsedCertificate<'_>) -> Result<(), TlsError> {
+        let scheme = scheme_for_sig_oid(self.sig_alg_oid)
+            .filter(|s| is_supported_sig_scheme(*s))
+            .ok_or(TlsError::UnsupportedSignatureScheme)?;
+        verify_signed_by(
+            issuer.spki_public_key,
+            issuer.spki_algorithm_oid,
+            issuer.spki_params,
+            scheme,
+            self.tbs_raw,
+            self.signature_value,
+        )
+    }
+
+    /// Returns `true` if `serial_number` appears in `revokedCertificates`.
+    pub fn contains_serial(&self, serial_number: &[u8]) -> bool {
+        let target = unsigned_integer(serial_number);
+        let mut entries = self.revoked_certs_raw;
+        while !entries.is_empty() {
+            let Ok((etag, eval, erem)) = read_tlv(entries) else {
+                return false;
+            };
+            entries = erem;
+            if etag != TAG_SEQUENCE {
+                return false;
+            }
+            let Ok((stag, sval, _)) = read_tlv(eval) else {
+                return false;
+            };
+            if stag == TAG_INTEGER && unsigned_integer(sval) == target {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Checks `thisUpdate` and optional `nextUpdate` against `now_unix`.
+    pub fn check_freshness(&self, now_unix: i64) -> Result<(), TlsError> {
+        let this_update =
+            asn1_time_to_unix(self.this_update).ok_or(TlsError::CertificateVerificationFailed)?;
+        if now_unix < this_update {
+            return Err(TlsError::CertificateNotYetValid);
+        }
+        if let Some(nu) = self.next_update {
+            let next_update =
+                asn1_time_to_unix(nu).ok_or(TlsError::CertificateVerificationFailed)?;
+            if now_unix > next_update {
+                return Err(TlsError::CertificateExpired);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Checks `cert` against `crls` using `issuer` to verify any matching CRL signature.
+///
+/// Returns `Ok(CrlStatus::NoCrlAvailable)` when no CRL for `cert.issuer_raw` is loaded,
+/// rather than silently passing or silently failing.
+pub fn check_certificate_crl_status(
+    cert: &ParsedCertificate<'_>,
+    issuer: &ParsedCertificate<'_>,
+    crls: &[&[u8]],
+    now_unix: Option<i64>,
+) -> Result<CrlStatus, TlsError> {
+    for crl_der in crls {
+        let crl = ParsedCrl::parse(crl_der)?;
+        if crl.issuer_raw != cert.issuer_raw {
+            continue;
+        }
+        crl.verify_signature(issuer)?;
+        if let Some(now) = now_unix {
+            crl.check_freshness(now)?;
+        }
+        if crl.contains_serial(cert.serial_number) {
+            return Ok(CrlStatus::Revoked);
+        }
+        return Ok(CrlStatus::Good);
+    }
+    Ok(CrlStatus::NoCrlAvailable)
+}
+
+impl<'a> DefaultCertVerifier<'a> {
+    /// Evaluates `cert`'s validity window and returns a named [`ClockStatus`].
+    ///
+    /// Keeps `"No clock available"` distinct from `"expired"`, `"not yet valid"`,
+    /// and `"valid"`.
+    pub fn check_validity_status(&self, cert: &ParsedCertificate<'_>) -> Result<ClockStatus, TlsError> {
+        cert.check_validity()?;
+        let _ =
+            asn1_time_to_unix(cert.not_before).ok_or(TlsError::CertificateVerificationFailed)?;
+        let _ =
+            asn1_time_to_unix(cert.not_after).ok_or(TlsError::CertificateVerificationFailed)?;
+        match self.now_unix {
+            None => Ok(ClockStatus::NoClockAvailable),
+            Some(now) => match cert.check_validity_at(now) {
+                Ok(()) => Ok(ClockStatus::Valid),
+                Err(TlsError::CertificateExpired) => Ok(ClockStatus::Expired),
+                Err(TlsError::CertificateNotYetValid) => Ok(ClockStatus::NotYetValid),
+                Err(err) => Err(err),
+            },
+        }
+    }
+
+    /// Validates an ordered DER certificate chain (`[leaf, intermediate..., (optional root)]`)
+    /// against `trusted_roots`, `expected_hostname`, `now_unix`, and `crls`.
+    ///
+    /// Enforces `pathLenConstraint` for every issuer including the trust anchor,
+    /// checks DER CRLs, and reports [`ClockStatus::NoClockAvailable`] /
+    /// [`CrlStatus::NoCrlAvailable`] explicitly when absent.
+    pub fn verify_chain_with_crls(
+        &self,
+        chain_der: &[&[u8]],
+        crls: &[&[u8]],
+    ) -> Result<ChainCheckOutcome, TlsError> {
+        if chain_der.is_empty() {
+            return Err(TlsError::CertificateVerificationFailed);
+        }
+
+        let leaf = ParsedCertificate::parse(chain_der[0])?;
+        if !spki_is_verifiable(&leaf) || !declares_advertised_scheme(&leaf) {
+            return Err(TlsError::UnsupportedSignatureScheme);
+        }
+        let expected_host = self
+            .expected_hostname
+            .filter(|h| !h.is_empty())
+            .ok_or(TlsError::CertificateVerificationFailed)?;
+        if !leaf.matches_hostname(expected_host) {
+            return Err(TlsError::CertificateVerificationFailed);
+        }
+
+        let mut clock_status = match self.check_validity_status(&leaf)? {
+            ClockStatus::Expired => return Err(TlsError::CertificateExpired),
+            ClockStatus::NotYetValid => return Err(TlsError::CertificateNotYetValid),
+            other => other,
+        };
+
+        let mut saw_good_crl = false;
+        let mut saw_missing_crl = false;
+        let mut intermediates_below: usize = 0;
+        let mut prev = leaf;
+
+        for cert_der in &chain_der[1..] {
+            let issuer = ParsedCertificate::parse(cert_der)?;
+            if !spki_is_verifiable(&issuer) || !declares_advertised_scheme(&issuer) {
+                return Err(TlsError::UnsupportedSignatureScheme);
+            }
+            match self.check_validity_status(&issuer)? {
+                ClockStatus::Expired => return Err(TlsError::CertificateExpired),
+                ClockStatus::NotYetValid => return Err(TlsError::CertificateNotYetValid),
+                ClockStatus::NoClockAvailable => clock_status = ClockStatus::NoClockAvailable,
+                ClockStatus::Valid => {}
+            }
+            if prev.issuer_raw != issuer.subject_raw {
+                return Err(TlsError::CertificateVerificationFailed);
+            }
+            verify_link(&prev, &issuer)?;
+            enforce_ca_constraints(&issuer, intermediates_below)?;
+            match check_certificate_crl_status(&prev, &issuer, crls, self.now_unix)? {
+                CrlStatus::Revoked => return Err(TlsError::CertificateVerificationFailed),
+                CrlStatus::Good => saw_good_crl = true,
+                CrlStatus::NoCrlAvailable => saw_missing_crl = true,
+            }
+            if !issuer.is_self_signed() {
+                intermediates_below += 1;
+            }
+            prev = issuer;
+        }
+
+        if prev.is_self_signed() {
+            self.verify_trust_anchor(&prev)?;
+        } else {
+            let mut matched = false;
+            for root_der in self.trusted_roots {
+                let Ok(root_cert) = ParsedCertificate::parse(root_der) else {
+                    continue;
+                };
+                if !root_cert.is_self_signed() || !spki_is_verifiable(&root_cert) {
+                    continue;
+                }
+                if root_cert.subject_raw == prev.subject_raw
+                    && root_cert.spki_public_key == prev.spki_public_key
+                {
+                    enforce_ca_constraints(&root_cert, intermediates_below.saturating_sub(1))?;
+                    matched = true;
+                    break;
+                }
+                if root_cert.subject_raw == prev.issuer_raw {
+                    verify_link(&prev, &root_cert)?;
+                    enforce_ca_constraints(&root_cert, intermediates_below)?;
+                    match check_certificate_crl_status(&prev, &root_cert, crls, self.now_unix)? {
+                        CrlStatus::Revoked => return Err(TlsError::CertificateVerificationFailed),
+                        CrlStatus::Good => saw_good_crl = true,
+                        CrlStatus::NoCrlAvailable => saw_missing_crl = true,
+                    }
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                return Err(TlsError::CertificateVerificationFailed);
+            }
+        }
+
+        let crl_status = if saw_missing_crl || !saw_good_crl {
+            CrlStatus::NoCrlAvailable
+        } else {
+            CrlStatus::Good
+        };
+
+        Ok(ChainCheckOutcome {
+            clock_status,
+            crl_status,
+        })
+    }
+}
+
+#[cfg(test)]
+mod trust_crl_clock_tests {
+    use super::*;
+    use crate::crypto::x25519::Fe;
+    use crate::tls::ed25519::{Point, Sha512};
+    extern crate alloc;
+    use alloc::vec::Vec;
+
+    fn fe_invert(z: &Fe) -> Fe {
+        // Compute z^(p - 2) = z^(2^255 - 21) via standard square-and-multiply.
+        let mut t0 = z.sq(); // 2
+        let mut t1 = t0.sq().sq(); // 8
+        t1 = t1.mul(z); // 9
+        t0 = t0.mul(&t1); // 11
+        let mut t2 = t0.sq(); // 22
+        t1 = t1.mul(&t2); // 31 = 2^5 - 1
+        t2 = t1;
+        for _ in 0..5 { t2 = t2.sq(); }
+        t1 = t2.mul(&t1); // 2^10 - 1
+        t2 = t1;
+        for _ in 0..10 { t2 = t2.sq(); }
+        t2 = t2.mul(&t1); // 2^20 - 1
+        let mut t3 = t2;
+        for _ in 0..20 { t3 = t3.sq(); }
+        t2 = t3.mul(&t2); // 2^40 - 1
+        t3 = t2;
+        for _ in 0..10 { t3 = t3.sq(); }
+        t1 = t3.mul(&t1); // 2^50 - 1
+        t2 = t1;
+        for _ in 0..50 { t2 = t2.sq(); }
+        t2 = t2.mul(&t1); // 2^100 - 1
+        t3 = t2;
+        for _ in 0..100 { t3 = t3.sq(); }
+        t2 = t3.mul(&t2); // 2^200 - 1
+        for _ in 0..50 { t2 = t2.sq(); }
+        t1 = t2.mul(&t1); // 2^250 - 1
+        for _ in 0..5 { t1 = t1.sq(); }
+        t1.mul(&t0) // 2^255 - 21
+    }
+
+    fn encode_point(p: &Point) -> [u8; 32] {
+        let z_inv = fe_invert(&p.z);
+        let x = p.x.mul(&z_inv).to_bytes();
+        let mut y = p.y.mul(&z_inv).to_bytes();
+        y[31] |= (x[0] & 1) << 7;
+        y
+    }
+
+    const ED25519_L: [u8; 32] = [
+        0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde,
+        0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x10,
+    ];
+
+    fn reduce_mod_l(in64: &[u8; 64]) -> [u8; 32] {
+        // Long division of little-endian 512-bit integer by L.
+        let mut rem = [0u8; 33];
+        for bit in (0..512).rev() {
+            // rem <<= 1
+            let mut carry = (in64[bit / 8] >> (bit % 8)) & 1;
+            for b in rem.iter_mut() {
+                let next = (*b >> 7) & 1;
+                *b = (*b << 1) | carry;
+                carry = next;
+            }
+            // if rem >= L { rem -= L }
+            let mut ge = rem[32] != 0;
+            if !ge {
+                ge = true;
+                for i in (0..32).rev() {
+                    if rem[i] != ED25519_L[i] {
+                        ge = rem[i] > ED25519_L[i];
+                        break;
+                    }
+                }
+            }
+            if ge {
+                let mut borrow = 0u16;
+                for i in 0..32 {
+                    let sub = (ED25519_L[i] as u16) + borrow;
+                    if (rem[i] as u16) >= sub {
+                        rem[i] = ((rem[i] as u16) - sub) as u8;
+                        borrow = 0;
+                    } else {
+                        rem[i] = ((rem[i] as u16) + 256 - sub) as u8;
+                        borrow = 1;
+                    }
+                }
+                rem[32] = rem[32].wrapping_sub(borrow as u8);
+            }
+        }
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&rem[..32]);
+        out
+    }
+
+    fn ed25519_keypair(seed: &[u8; 32]) -> ([u8; 32], [u8; 32], [u8; 32]) {
+        let h = Sha512::digest(seed);
+        let mut a = [0u8; 32];
+        a.copy_from_slice(&h[..32]);
+        a[0] &= 248;
+        a[31] &= 63;
+        a[31] |= 64;
+        let mut prefix = [0u8; 32];
+        prefix.copy_from_slice(&h[32..64]);
+        let pk = encode_point(&Point::base().scalar_mul(&a));
+        (a, prefix, pk)
+    }
+
+    fn ed25519_sign(seed: &[u8; 32], msg: &[u8]) -> [u8; 64] {
+        let (a, prefix, pk) = ed25519_keypair(seed);
+        let mut h_r = Sha512::new();
+        h_r.update(&prefix);
+        h_r.update(msg);
+        let r = reduce_mod_l(&h_r.finalize());
+        let r_enc = encode_point(&Point::base().scalar_mul(&r));
+
+        let mut h_k = Sha512::new();
+        h_k.update(&r_enc);
+        h_k.update(&pk);
+        h_k.update(msg);
+        let k = reduce_mod_l(&h_k.finalize());
+
+        // s = (r + k * a) mod L
+        let mut ka = [0u8; 64];
+        for i in 0..32 {
+            let mut carry = 0u16;
+            for j in 0..32 {
+                let prod = (k[i] as u16) * (a[j] as u16) + (ka[i + j] as u16) + carry;
+                ka[i + j] = (prod & 0xff) as u8;
+                carry = prod >> 8;
+            }
+            ka[i + 32] = ka[i + 32].wrapping_add(carry as u8);
+        }
+        let mut carry = 0u16;
+        for i in 0..32 {
+            let sum = (ka[i] as u16) + (r[i] as u16) + carry;
+            ka[i] = (sum & 0xff) as u8;
+            carry = sum >> 8;
+        }
+        for i in 32..64 {
+            if carry == 0 {
+                break;
+            }
+            let sum = (ka[i] as u16) + carry;
+            ka[i] = (sum & 0xff) as u8;
+            carry = sum >> 8;
+        }
+        let s = reduce_mod_l(&ka);
+        let mut sig = [0u8; 64];
+        sig[..32].copy_from_slice(&r_enc);
+        sig[32..].copy_from_slice(&s);
+        sig
+    }
+
+    fn tlv(tag: u8, val: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.push(tag);
+        if val.len() < 0x80 {
+            out.push(val.len() as u8);
+        } else if val.len() <= 0xff {
+            out.push(0x81);
+            out.push(val.len() as u8);
+        } else {
+            out.push(0x82);
+            out.push((val.len() >> 8) as u8);
+            out.push((val.len() & 0xff) as u8);
+        }
+        out.extend_from_slice(val);
+        out
+    }
+
+    fn der_seq(parts: &[Vec<u8>]) -> Vec<u8> {
+        let mut inner = Vec::new();
+        for p in parts {
+            inner.extend_from_slice(p);
+        }
+        tlv(0x30, &inner)
+    }
+
+    fn cn_name(cn: &str) -> Vec<u8> {
+        let attr = der_seq(&[tlv(0x06, &[0x55, 0x04, 0x03]), tlv(0x0c, cn.as_bytes())]);
+        der_seq(&[tlv(0x31, &attr)])
+    }
+
+    fn ed25519_alg_id() -> Vec<u8> {
+        der_seq(&[tlv(0x06, &[0x2b, 0x65, 0x70])])
+    }
+
+    fn basic_constraints_ext(ca: bool, path_len: Option<u32>) -> Vec<u8> {
+        let mut bc = Vec::new();
+        bc.extend_from_slice(&tlv(0x01, &[if ca { 0xff } else { 0x00 }]));
+        if let Some(n) = path_len {
+            let bytes = n.to_be_bytes();
+            let start = bytes.iter().position(|&b| b != 0).unwrap_or(3);
+            let mut int_val = Vec::new();
+            if bytes[start] & 0x80 != 0 {
+                int_val.push(0x00);
+            }
+            int_val.extend_from_slice(&bytes[start..]);
+            bc.extend_from_slice(&tlv(0x02, &int_val));
+        }
+        let inner = tlv(0x30, &bc);
+        der_seq(&[
+            tlv(0x06, &BASIC_CONSTRAINTS_OID),
+            tlv(0x01, &[0xff]),
+            tlv(0x04, &inner),
+        ])
+    }
+
+    fn san_dns_ext(dns: &str) -> Vec<u8> {
+        let gn = der_seq(&[tlv(0x82, dns.as_bytes())]);
+        der_seq(&[tlv(0x06, &[0x55, 0x1d, 0x11]), tlv(0x04, &gn)])
+    }
+
+    fn build_signed_cert(
+        serial: u8,
+        issuer_cn: &str,
+        subject_cn: &str,
+        subject_seed: &[u8; 32],
+        issuer_seed: &[u8; 32],
+        exts: Vec<Vec<u8>>,
+    ) -> Vec<u8> {
+        let (_, _, pk) = ed25519_keypair(subject_seed);
+        let mut spki_bs = Vec::with_capacity(33);
+        spki_bs.push(0x00);
+        spki_bs.extend_from_slice(&pk);
+
+        let validity = der_seq(&[
+            tlv(0x17, b"260101000000Z"),
+            tlv(0x17, b"351231235959Z"),
+        ]);
+        let spki = der_seq(&[ed25519_alg_id(), tlv(0x03, &spki_bs)]);
+        let mut tbs_fields = Vec::new();
+        tbs_fields.push(tlv(0xa0, &tlv(0x02, &[0x02]))); // v3
+        tbs_fields.push(tlv(0x02, &[serial]));
+        tbs_fields.push(ed25519_alg_id());
+        tbs_fields.push(cn_name(issuer_cn));
+        tbs_fields.push(validity);
+        tbs_fields.push(cn_name(subject_cn));
+        tbs_fields.push(spki);
+        if !exts.is_empty() {
+            tbs_fields.push(tlv(0xa3, &der_seq(&exts)));
+        }
+        let tbs = der_seq(&tbs_fields);
+        let sig = ed25519_sign(issuer_seed, &tbs);
+        let mut sig_bs = Vec::with_capacity(65);
+        sig_bs.push(0x00);
+        sig_bs.extend_from_slice(&sig);
+        der_seq(&[tbs, ed25519_alg_id(), tlv(0x03, &sig_bs)])
+    }
+
+    fn build_signed_crl(
+        issuer_cn: &str,
+        issuer_seed: &[u8; 32],
+        revoked_serials: &[u8],
+    ) -> Vec<u8> {
+        let mut tbs_fields = Vec::new();
+        tbs_fields.push(tlv(0x02, &[0x01])); // v2
+        tbs_fields.push(ed25519_alg_id());
+        tbs_fields.push(cn_name(issuer_cn));
+        tbs_fields.push(tlv(0x17, b"260101000000Z")); // thisUpdate
+        tbs_fields.push(tlv(0x17, b"351231235959Z")); // nextUpdate
+        if !revoked_serials.is_empty() {
+            let mut entries = Vec::new();
+            for &s in revoked_serials {
+                entries.push(der_seq(&[
+                    tlv(0x02, &[s]),
+                    tlv(0x17, b"260601000000Z"),
+                ]));
+            }
+            tbs_fields.push(der_seq(&entries));
+        }
+        let tbs = der_seq(&tbs_fields);
+        let sig = ed25519_sign(issuer_seed, &tbs);
+        let mut sig_bs = Vec::with_capacity(65);
+        sig_bs.push(0x00);
+        sig_bs.extend_from_slice(&sig);
+        der_seq(&[tbs, ed25519_alg_id(), tlv(0x03, &sig_bs)])
+    }
+
+    const ROOT_SEED: [u8; 32] = [0x11; 32];
+    const INTER_SEED: [u8; 32] = [0x22; 32];
+    const LEAF_SEED: [u8; 32] = [0x33; 32];
+    const VALID_NOW: i64 = 1_800_000_000; // 2027-01-15
+
+    #[test]
+    fn ca_with_path_len_zero_refused_when_certifying_intermediate() {
+        let root_p0 = build_signed_cert(
+            1,
+            "Root CA",
+            "Root CA",
+            &ROOT_SEED,
+            &ROOT_SEED,
+            alloc::vec![basic_constraints_ext(true, Some(0))],
+        );
+        let inter = build_signed_cert(
+            2,
+            "Root CA",
+            "Inter CA",
+            &INTER_SEED,
+            &ROOT_SEED,
+            alloc::vec![basic_constraints_ext(true, None)],
+        );
+        let leaf = build_signed_cert(
+            3,
+            "Inter CA",
+            "docs.interos.dev",
+            &LEAF_SEED,
+            &INTER_SEED,
+            alloc::vec![
+                basic_constraints_ext(false, None),
+                san_dns_ext("docs.interos.dev"),
+            ],
+        );
+
+        let roots: [&[u8]; 1] = [&root_p0];
+        let verifier = DefaultCertVerifier::for_host("docs.interos.dev")
+            .with_roots(&roots)
+            .with_clock(VALID_NOW);
+
+        // Chain walk refuses root with pathLenConstraint=0 certifying an intermediate.
+        assert_eq!(
+            verifier.verify_chain_with_crls(&[&leaf, &inter], &[]),
+            Err(TlsError::CertificateVerificationFailed)
+        );
+        // Direct verify_reaches_trust_store on the intermediate also refuses it.
+        let parsed_inter = ParsedCertificate::parse(&inter).unwrap();
+        assert_eq!(
+            verifier.verify_reaches_trust_store(&parsed_inter),
+            Err(TlsError::CertificateVerificationFailed)
+        );
+    }
+
+    #[test]
+    fn ca_with_sufficient_path_len_accepted() {
+        let root_p1 = build_signed_cert(
+            1,
+            "Root CA",
+            "Root CA",
+            &ROOT_SEED,
+            &ROOT_SEED,
+            alloc::vec![basic_constraints_ext(true, Some(1))],
+        );
+        let inter = build_signed_cert(
+            2,
+            "Root CA",
+            "Inter CA",
+            &INTER_SEED,
+            &ROOT_SEED,
+            alloc::vec![basic_constraints_ext(true, Some(0))],
+        );
+        let leaf = build_signed_cert(
+            3,
+            "Inter CA",
+            "docs.interos.dev",
+            &LEAF_SEED,
+            &INTER_SEED,
+            alloc::vec![
+                basic_constraints_ext(false, None),
+                san_dns_ext("docs.interos.dev"),
+            ],
+        );
+
+        let roots: [&[u8]; 1] = [&root_p1];
+        let verifier = DefaultCertVerifier::for_host("docs.interos.dev")
+            .with_roots(&roots)
+            .with_clock(VALID_NOW);
+
+        assert_eq!(
+            verifier.verify_chain_with_crls(&[&leaf, &inter], &[]),
+            Ok(ChainCheckOutcome {
+                clock_status: ClockStatus::Valid,
+                crl_status: CrlStatus::NoCrlAvailable,
+            })
+        );
+
+        // pathLenConstraint=0 still accepts a leaf directly under the root.
+        let root_p0 = build_signed_cert(
+            1,
+            "Root CA",
+            "Root CA",
+            &ROOT_SEED,
+            &ROOT_SEED,
+            alloc::vec![basic_constraints_ext(true, Some(0))],
+        );
+        let direct_leaf = build_signed_cert(
+            4,
+            "Root CA",
+            "docs.interos.dev",
+            &LEAF_SEED,
+            &ROOT_SEED,
+            alloc::vec![
+                basic_constraints_ext(false, None),
+                san_dns_ext("docs.interos.dev"),
+            ],
+        );
+        let roots_p0: [&[u8]; 1] = [&root_p0];
+        let verifier_p0 = DefaultCertVerifier::for_host("docs.interos.dev")
+            .with_roots(&roots_p0)
+            .with_clock(VALID_NOW);
+        assert_eq!(
+            verifier_p0.verify_chain_with_crls(&[&direct_leaf], &[]),
+            Ok(ChainCheckOutcome {
+                clock_status: ClockStatus::Valid,
+                crl_status: CrlStatus::NoCrlAvailable,
+            })
+        );
+    }
+
+    #[test]
+    fn certificate_listed_in_crl_refused() {
+        let root = build_signed_cert(
+            1,
+            "Root CA",
+            "Root CA",
+            &ROOT_SEED,
+            &ROOT_SEED,
+            alloc::vec![basic_constraints_ext(true, None)],
+        );
+        let leaf = build_signed_cert(
+            42,
+            "Root CA",
+            "docs.interos.dev",
+            &LEAF_SEED,
+            &ROOT_SEED,
+            alloc::vec![
+                basic_constraints_ext(false, None),
+                san_dns_ext("docs.interos.dev"),
+            ],
+        );
+        let crl = build_signed_crl("Root CA", &ROOT_SEED, &[42]);
+
+        let parsed_root = ParsedCertificate::parse(&root).unwrap();
+        let parsed_leaf = ParsedCertificate::parse(&leaf).unwrap();
+        assert_eq!(
+            check_certificate_crl_status(&parsed_leaf, &parsed_root, &[&crl], Some(VALID_NOW)),
+            Ok(CrlStatus::Revoked)
+        );
+
+        let roots: [&[u8]; 1] = [&root];
+        let verifier = DefaultCertVerifier::for_host("docs.interos.dev")
+            .with_roots(&roots)
+            .with_clock(VALID_NOW);
+        assert_eq!(
+            verifier.verify_chain_with_crls(&[&leaf], &[&crl]),
+            Err(TlsError::CertificateVerificationFailed)
+        );
+    }
+
+    #[test]
+    fn certificate_absent_from_loaded_crl_accepted() {
+        let root = build_signed_cert(
+            1,
+            "Root CA",
+            "Root CA",
+            &ROOT_SEED,
+            &ROOT_SEED,
+            alloc::vec![basic_constraints_ext(true, None)],
+        );
+        let leaf = build_signed_cert(
+            42,
+            "Root CA",
+            "docs.interos.dev",
+            &LEAF_SEED,
+            &ROOT_SEED,
+            alloc::vec![
+                basic_constraints_ext(false, None),
+                san_dns_ext("docs.interos.dev"),
+            ],
+        );
+        let crl = build_signed_crl("Root CA", &ROOT_SEED, &[99]);
+
+        let roots: [&[u8]; 1] = [&root];
+        let verifier = DefaultCertVerifier::for_host("docs.interos.dev")
+            .with_roots(&roots)
+            .with_clock(VALID_NOW);
+        assert_eq!(
+            verifier.verify_chain_with_crls(&[&leaf], &[&crl]),
+            Ok(ChainCheckOutcome {
+                clock_status: ClockStatus::Valid,
+                crl_status: CrlStatus::Good,
+            })
+        );
+    }
+
+    #[test]
+    fn no_crl_available_reported_as_itself() {
+        let root = build_signed_cert(
+            1,
+            "Root CA",
+            "Root CA",
+            &ROOT_SEED,
+            &ROOT_SEED,
+            alloc::vec![basic_constraints_ext(true, None)],
+        );
+        let leaf = build_signed_cert(
+            42,
+            "Root CA",
+            "docs.interos.dev",
+            &LEAF_SEED,
+            &ROOT_SEED,
+            alloc::vec![
+                basic_constraints_ext(false, None),
+                san_dns_ext("docs.interos.dev"),
+            ],
+        );
+
+        let parsed_root = ParsedCertificate::parse(&root).unwrap();
+        let parsed_leaf = ParsedCertificate::parse(&leaf).unwrap();
+        let status =
+            check_certificate_crl_status(&parsed_leaf, &parsed_root, &[], Some(VALID_NOW)).unwrap();
+        assert_eq!(status, CrlStatus::NoCrlAvailable);
+        assert_eq!(status.message(), "No CRL available");
+        assert_ne!(status, CrlStatus::Good);
+        assert_ne!(status, CrlStatus::Revoked);
+
+        let roots: [&[u8]; 1] = [&root];
+        let verifier = DefaultCertVerifier::for_host("docs.interos.dev")
+            .with_roots(&roots)
+            .with_clock(VALID_NOW);
+        let outcome = verifier.verify_chain_with_crls(&[&leaf], &[]).unwrap();
+        assert_eq!(outcome.crl_status, CrlStatus::NoCrlAvailable);
+        assert_eq!(outcome.crl_status.message(), "No CRL available");
+    }
+
+    #[test]
+    fn no_clock_reported_as_itself_not_as_valid() {
+        let root = build_signed_cert(
+            1,
+            "Root CA",
+            "Root CA",
+            &ROOT_SEED,
+            &ROOT_SEED,
+            alloc::vec![basic_constraints_ext(true, None)],
+        );
+        let leaf = build_signed_cert(
+            42,
+            "Root CA",
+            "docs.interos.dev",
+            &LEAF_SEED,
+            &ROOT_SEED,
+            alloc::vec![
+                basic_constraints_ext(false, None),
+                san_dns_ext("docs.interos.dev"),
+            ],
+        );
+        let parsed_leaf = ParsedCertificate::parse(&leaf).unwrap();
+
+        let no_clock = DefaultCertVerifier::for_host("docs.interos.dev");
+        let status = no_clock.check_validity_status(&parsed_leaf).unwrap();
+        assert_eq!(status, ClockStatus::NoClockAvailable);
+        assert_eq!(status.message(), "No clock available");
+        assert_ne!(status, ClockStatus::Valid);
+
+        let expired = DefaultCertVerifier::for_host("docs.interos.dev").with_clock(2_200_000_000);
+        let exp_status = expired.check_validity_status(&parsed_leaf).unwrap();
+        assert_eq!(exp_status, ClockStatus::Expired);
+        assert_eq!(exp_status.message(), "expired");
+
+        let early = DefaultCertVerifier::for_host("docs.interos.dev").with_clock(1_700_000_000);
+        let early_status = early.check_validity_status(&parsed_leaf).unwrap();
+        assert_eq!(early_status, ClockStatus::NotYetValid);
+        assert_eq!(early_status.message(), "not yet valid");
+
+        let roots: [&[u8]; 1] = [&root];
+        let outcome = DefaultCertVerifier::for_host("docs.interos.dev")
+            .with_roots(&roots)
+            .verify_chain_with_crls(&[&leaf], &[])
+            .unwrap();
+        assert_eq!(outcome.clock_status, ClockStatus::NoClockAvailable);
+        assert_eq!(outcome.clock_status.message(), "No clock available");
     }
 }

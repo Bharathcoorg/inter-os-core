@@ -140,6 +140,9 @@ struct Anchor {
     len: usize,
     label: [u8; ANCHOR_LABEL_BYTES],
     label_len: usize,
+    /// `basicConstraints.pathLenConstraint` recorded at install time (`None` when
+    /// unconstrained).
+    path_len_constraint: Option<u32>,
 }
 
 impl Anchor {
@@ -149,6 +152,7 @@ impl Anchor {
             len: 0,
             label: [0u8; ANCHOR_LABEL_BYTES],
             label_len: 0,
+            path_len_constraint: None,
         }
     }
 
@@ -184,6 +188,12 @@ impl Anchor {
 /// CA with keyCertSign. The structural guarantees above (complete DER sequence, no
 /// trailing garbage, BER refused, size bound) are unchanged; this ADDS enforcement.
 pub fn check_anchor_shape(der: &[u8]) -> Result<(), TrustError> {
+    check_anchor_shape_with_path_len(der).map(|_| ())
+}
+
+/// Validates an anchor's DER shape and CA constraints and returns its recorded
+/// `pathLenConstraint` (`None` when `basicConstraints` omits `pathLenConstraint`).
+fn check_anchor_shape_with_path_len(der: &[u8]) -> Result<Option<u32>, TrustError> {
     if der.is_empty() {
         return Err(TrustError::EmptyAnchor);
     }
@@ -228,8 +238,7 @@ pub fn check_anchor_shape(der: &[u8]) -> Result<(), TrustError> {
     if !names_verifiable_key(der) {
         return Err(TrustError::NoVerifiableKey);
     }
-    enforce_anchor_is_ca(der)?;
-    Ok(())
+    enforce_anchor_is_ca(der)
 }
 
 /// Whether this certificate names a key the client can check a signature with:
@@ -470,16 +479,12 @@ fn walk_extensions(
 /// `Certificate -> TBSCertificate -> [3] extensions` -- with no recursion; every
 /// loop consumes bytes from a slice no larger than [`MAX_ANCHOR_DER_BYTES`].
 ///
-/// pathLenConstraint is parsed and validated here (non-negative, <= 4 bytes,
-/// meaningless without cA TRUE) but NOT recorded on the anchor. The Ring-3 walk
-/// already enforces pathLen for every wire issuer, and the SDK re-parses the pinned
-/// anchor's own DER (`ParsedCertificate::parse(root_der)`), so it can read pathLen
-/// itself whenever the anchor appears on the wire. When the anchor does NOT appear
-/// on the wire (a leaf directly under it) there are zero non-self-issued
-/// intermediates between them, so any valid pathLen is trivially satisfied.
-/// Recording it in the kernel would need a new kernel->SDK metadata channel that
-/// does not exist today; no such mechanism is invented here.
-fn enforce_anchor_is_ca(der: &[u8]) -> Result<(), TrustError> {
+/// `pathLenConstraint` is parsed, validated (non-negative, <= 4 bytes,
+/// meaningless without cA TRUE), and recorded on the installed [`Anchor`] so
+/// the store preserves the anchor's depth bound alongside its DER bytes.
+///
+/// NOTE: OCSP is out of scope; revocation checking uses DER-encoded CRLs in Ring 3.
+fn enforce_anchor_is_ca(der: &[u8]) -> Result<Option<u32>, TrustError> {
     let (content, rest) = read_sequence(der)?;
     if !rest.is_empty() {
         return Err(TrustError::MalformedCertificate);
@@ -588,7 +593,7 @@ fn enforce_anchor_is_ca(der: &[u8]) -> Result<(), TrustError> {
         return Err(TrustError::MalformedCertificate);
     }
 
-    let (ca, _path_len) = basic_constraints.ok_or(TrustError::NoBasicConstraints)?;
+    let (ca, path_len) = basic_constraints.ok_or(TrustError::NoBasicConstraints)?;
     if !ca {
         return Err(TrustError::NotCaCertificate);
     }
@@ -597,7 +602,7 @@ fn enforce_anchor_is_ca(der: &[u8]) -> Result<(), TrustError> {
             return Err(TrustError::KeyUsageWithoutCertSign);
         }
     }
-    Ok(())
+    Ok(path_len)
 }
 
 /// The anchors this device's operator installed.
@@ -620,7 +625,7 @@ impl TlsTrustStore {
     /// hole would read as the end of the store and the anchors behind it would go
     /// unused. Revoking therefore closes the gap rather than leaving a tombstone.
     pub fn install(&mut self, der: &[u8], label: &str) -> Result<usize, TrustError> {
-        check_anchor_shape(der)?;
+        let path_len = check_anchor_shape_with_path_len(der)?;
         if self.count >= MAX_TRUSTED_ANCHORS {
             return Err(TrustError::StoreFull);
         }
@@ -634,6 +639,7 @@ impl TlsTrustStore {
         let n = bytes.len().min(ANCHOR_LABEL_BYTES);
         slot.label[..n].copy_from_slice(&bytes[..n]);
         slot.label_len = n;
+        slot.path_len_constraint = path_len;
         self.anchors[self.count] = slot;
         self.count += 1;
         Ok(self.count - 1)
@@ -673,6 +679,15 @@ impl TlsTrustStore {
             return None;
         }
         Some(self.anchors[position].label())
+    }
+
+    /// Returns the recorded `pathLenConstraint` for the anchor at `position`,
+    /// or `None` if `position` is out of bounds.
+    pub fn anchor_path_len(&self, position: usize) -> Option<Option<u32>> {
+        if position >= self.count {
+            return None;
+        }
+        Some(self.anchors[position].path_len_constraint)
     }
 
     /// Removes every anchor. This is the state a reboot leaves the device in, and
@@ -1250,14 +1265,24 @@ mod tests {
     #[test]
     fn a_ca_with_path_len_constraint_installs() {
         let mut store = TlsTrustStore::new();
-        // Valid pathLenConstraint with CA:TRUE is accepted (parsed, not recorded).
+        // Valid pathLenConstraint with CA:TRUE is accepted and recorded on the anchor.
         for (i, n) in [0u32, 1, 3, 256].iter().enumerate() {
             let der = certificate(&ed25519_fixture(
                 i as u8 + 1,
                 vec![basic_constraints_ext(true, Some(*n), true)],
             ));
             assert_eq!(store.install(&der, "pathLen CA"), Ok(i));
+            assert_eq!(store.anchor_path_len(i), Some(Some(*n)));
         }
+        assert_eq!(store.anchor_path_len(4), None);
+
+        let mut unconstrained_store = TlsTrustStore::new();
+        let unconstrained = certificate(&ed25519_fixture(
+            9,
+            vec![basic_constraints_ext(true, None, true)],
+        ));
+        assert_eq!(unconstrained_store.install(&unconstrained, "unconstrained"), Ok(0));
+        assert_eq!(unconstrained_store.anchor_path_len(0), Some(None));
     }
 
     #[test]
