@@ -570,9 +570,6 @@ const TCP_RESPONSE_STALL_TICKS: u64 = 10_000;
 /// reported the refusal as an empty transport. Reads advance in chunks.
 const TCP_READ_CHUNK: usize = 2048;
 
-/// BSS-allocated static session storage for TLS 1.3 client connections (allocation-free).
-static mut TLS_SESSION_STORAGE: Option<tls::TlsClientSession<'static>> = None;
-
 /// BSS-allocated static verifier for TLS 1.3 certificate trust validation.
 static mut TLS_VERIFIER: tls::DefaultCertVerifier<'static> = tls::DefaultCertVerifier::new();
 
@@ -838,21 +835,16 @@ fn fetch_over_tls(
     ) {
         Ok(c) => c,
         Err(_) => {
+            std::crypto::zeroize_slice(&mut private_key);
             outcome.kind = FetchErrorKind::TlsHandshakeFailed;
             let _ = std::tcp_close(connection);
             return outcome;
         }
     };
-
-    let config_session = tls::TlsConfig {
-        server_name: Some(host_str),
-        random,
-        private_key,
-        verifier: unsafe { &*core::ptr::addr_of!(TLS_VERIFIER) },
-    };
-    unsafe {
-        *core::ptr::addr_of_mut!(TLS_SESSION_STORAGE) = Some(tls::TlsClientSession::new(config_session));
-    }
+    // The configuration owns its own copy of the key and wipes it when it is
+    // dropped. This one has no further use, so it is wiped here instead of
+    // being left on the stack until the frame is reused.
+    std::crypto::zeroize_slice(&mut private_key);
 
     let stream = TcpSocketStream::new(connection, TCP_RESPONSE_STALL_TICKS);
     let mut tls_client = tls::TlsClient::new(stream, config);

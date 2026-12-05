@@ -117,7 +117,9 @@ impl KeyHandle {
 }
 
 /// In-memory internal key slot.
-#[derive(Clone, Copy)]
+///
+/// This type is deliberately neither `Copy` nor `Clone`: a copied slot would
+/// leave a second copy of the key outside the table's destruction path.
 pub struct KeySlot {
     pub active: bool,
     pub generation: u16,
@@ -151,15 +153,25 @@ impl KeySlot {
     }
 }
 
+impl Drop for KeySlot {
+    fn drop(&mut self) {
+        crate::crypto::zeroize_slice(&mut self.key);
+    }
+}
+
 /// Keystore state table managing opaque keys for up to `SLOTS` entries.
 pub struct KeystoreTable<const SLOTS: usize> {
     slots: [KeySlot; SLOTS],
 }
 
 impl<const SLOTS: usize> KeystoreTable<SLOTS> {
-    pub const fn new() -> Self {
+    /// Creates an empty key table.
+    ///
+    /// WHY this is not a `const fn`: a slot owns secret bytes and cannot be
+    /// copied to fill an array, so every slot must be constructed separately.
+    pub fn new() -> Self {
         Self {
-            slots: [KeySlot::empty(); SLOTS],
+            slots: core::array::from_fn(|_| KeySlot::empty()),
         }
     }
 
@@ -395,6 +407,14 @@ impl<const SLOTS: usize> KeystoreTable<SLOTS> {
 
         slot.zeroize();
         Ok(())
+    }
+}
+
+impl<const SLOTS: usize> Drop for KeystoreTable<SLOTS> {
+    fn drop(&mut self) {
+        for slot in &mut self.slots {
+            slot.zeroize();
+        }
     }
 }
 
@@ -711,6 +731,26 @@ mod tests {
             table.encrypt(handle, 1000, 10, &nonce, b"", b"test", &mut ct),
             Err(KeystoreError::SlotNotFound)
         );
+    }
+
+    #[test]
+    fn test_keystore_table_drop_wipes_every_slot() {
+        let secret_root = [0x6Du8; 32];
+        let mut table = core::mem::ManuallyDrop::new(KeystoreTable::<2>::new());
+        let handle = table
+            .derive_key(1000, 10, DOMAIN_APP_STORAGE, b"app-key", RIGHT_ENCRYPT, &secret_root)
+            .expect("derive should succeed");
+        let slot_idx = handle.slot as usize;
+
+        assert!(table.slots[slot_idx].key.iter().any(|&byte| byte != 0));
+
+        // WHY this is safe here: `ManuallyDrop` prevents a second automatic drop,
+        // while the explicit call runs the table's destructor exactly once.
+        unsafe {
+            core::mem::ManuallyDrop::drop(&mut table);
+        }
+
+        assert!(table.slots[slot_idx].key.iter().all(|&byte| byte == 0));
     }
 
     #[test]

@@ -254,6 +254,16 @@ impl<'a> Default for TlsConfig<'a> {
     }
 }
 
+/// WHY the key is wiped here: the configuration owns a copy of the client's
+/// private key, and a copy that outlives the session is a copy that can be
+/// read out of memory long after the connection is gone. The session holds
+/// the configuration, so dropping the session drops this copy too.
+impl Drop for TlsConfig<'_> {
+    fn drop(&mut self) {
+        crate::crypto::zeroize_slice(&mut self.private_key);
+    }
+}
+
 /// Sans-I/O TLS 1.3 Client Session state machine.
 pub struct TlsClientSession<'a> {
     pub handshake: HandshakeClient,
