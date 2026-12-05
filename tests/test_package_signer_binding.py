@@ -135,19 +135,22 @@ def test_launch_rechecks_the_publisher_state():
     )
 
 
-def test_the_kernel_verifier_is_not_reported_as_a_signature_verifier():
-    """The kernel verifier is digest-only; the cryptographic check is userspace."""
+def test_the_kernel_verifier_is_a_real_signature_verifier():
+    """The kernel verifier verifies APK signatures and separates authenticity from integrity."""
     kernel_signing = read_source("kernel/src/compat/android/signing.rs")
-    assert "it does not verify the certificate signature" in kernel_signing, (
-        "the kernel signing module must state that it does not verify the certificate signature"
+    assert "verify_apk_admission" in kernel_signing, (
+        "the kernel signing module must perform full cryptographic APK admission verification"
     )
-    assert "digest-only" in kernel_signing and "not a signature verifier" in kernel_signing, (
-        "the kernel signing module must distinguish itself from the userspace cryptographic verifier"
+    assert "verify_rsa_pkcs1_v1_5" in kernel_signing and "verify_ecdsa_p256" in kernel_signing, (
+        "the kernel signing module must verify RSA and ECDSA P-256 signatures"
+    )
+    assert "SignatureVerificationFailed" in kernel_signing and "ContentDigestMismatch" in kernel_signing, (
+        "the kernel signing module must distinguish signature authenticity from content-digest integrity"
     )
 
     userspace_signing = read_source("crates/interos-android-format/src/signing.rs")
     assert "parse_and_verify_v2_or_v3_payload" in userspace_signing, (
-        "the userspace verifier must remain the implementation that verifies signatures"
+        "the userspace verifier must remain an independent signature verifier"
     )
 
 

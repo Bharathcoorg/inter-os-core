@@ -6889,17 +6889,28 @@ pub fn sys_package_register_apk(
         return Err(SyscallResult::InvalidArguments);
     }
 
-    // The signer identity is read out of the artifact, not believed from the
-    // caller. The kernel's own verifier is digest-only (it proves the artifact
-    // carries the signing block whose content digest matches these bytes and
-    // reports the certificate the block claims); the coordinator has already
-    // proven cryptographically that the claimed certificate signed these bytes
-    // with the userspace verifier. Comparing the two identities is what makes
-    // the registration record refer to the artifact that was verified.
-    let artifact_signer = crate::compat::android::signing::apk_signer_identity(&candidate.bytes)
-        .map_err(|_| {
-            crate::serial_println!("[PACKAGE] registration rejected: artifact carries no verifiable signing block for '{}'", package_id);
-            SyscallResult::IntegrityViolation
+    // The signer identity is derived from the artifact and cryptographically
+    // verified in-kernel (RSA PKCS#1 v1.5 / ECDSA P-256 over SignedData with
+    // certificate-to-SPKI binding, plus 1 MiB Merkle content-digest integrity).
+    // Authenticity failures are refused distinctly from content-integrity failures.
+    let artifact_signer = crate::compat::android::signing::apk_signer_identity_checked(&candidate.bytes)
+        .map_err(|err| match err {
+            crate::compat::android::signing::ApkAdmissionError::SignatureVerificationFailed
+            | crate::compat::android::signing::ApkAdmissionError::UnsupportedSignatureAlgorithm => {
+                crate::serial_println!(
+                    "[PACKAGE] registration rejected (authenticity): cryptographic signature verification failed for '{}'",
+                    package_id
+                );
+                SyscallResult::PermissionDenied
+            }
+            crate::compat::android::signing::ApkAdmissionError::ContentDigestMismatch
+            | crate::compat::android::signing::ApkAdmissionError::MalformedArtifact(_) => {
+                crate::serial_println!(
+                    "[PACKAGE] registration rejected (integrity): content digest or signing block verification failed for '{}'",
+                    package_id
+                );
+                SyscallResult::IntegrityViolation
+            }
         })?;
     if artifact_signer != signer_identity {
         crate::serial_println!("[PACKAGE] registration rejected: declared signer does not match the artifact for '{}'", package_id);
@@ -9386,6 +9397,29 @@ fn launch_registered_package(app_id: &str, parent_id: TaskId) -> Result<crate::t
         if !crate::package::PACKAGE_REGISTRY.lock().launch_allowed(app_id, registered.version) {
             serial_println!("[PACKAGE] launch refused: registry does not allow '{}'", app_id);
             return Err(SyscallResult::PermissionDenied);
+        }
+        if let Some(blob) = crate::package::PACKAGE_BLOB_STORE.lock().get(app_id).cloned() {
+            if crate::crypto::Sha256::digest(&blob.bytes) != registered.code_digest {
+                serial_println!("[PACKAGE] launch refused (integrity): stored APK digest mismatch for '{}'", app_id);
+                return Err(SyscallResult::IntegrityViolation);
+            }
+            match crate::compat::android::signing::apk_signer_identity_checked(&blob.bytes) {
+                Ok(signer) if signer == registered.signer_identity => {}
+                Ok(_) => {
+                    serial_println!("[PACKAGE] launch refused (authenticity): stored APK signer mismatch for '{}'", app_id);
+                    return Err(SyscallResult::PermissionDenied);
+                }
+                Err(crate::compat::android::signing::ApkAdmissionError::SignatureVerificationFailed)
+                | Err(crate::compat::android::signing::ApkAdmissionError::UnsupportedSignatureAlgorithm) => {
+                    serial_println!("[PACKAGE] launch refused (authenticity): stored APK signature verification failed for '{}'", app_id);
+                    return Err(SyscallResult::PermissionDenied);
+                }
+                Err(crate::compat::android::signing::ApkAdmissionError::ContentDigestMismatch)
+                | Err(crate::compat::android::signing::ApkAdmissionError::MalformedArtifact(_)) => {
+                    serial_println!("[PACKAGE] launch refused (integrity): stored APK content digest verification failed for '{}'", app_id);
+                    return Err(SyscallResult::IntegrityViolation);
+                }
+            }
         }
         let tid = crate::task::user::spawn_android_app_process(
             app_id,

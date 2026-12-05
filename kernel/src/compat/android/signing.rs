@@ -3,28 +3,23 @@
 
 //! Android APK Signature Scheme (v2, v3, v4) & Signing Block Parser
 //!
-//! Implements strict, fail-closed parsing of the Android APK Signing Block
-//! according to the Android Open Source Project (AOSP) specifications:
+//! Implements strict, fail-closed parsing and cryptographic verification of the
+//! Android APK Signing Block according to the Android Open Source Project (AOSP)
+//! specifications:
 //! - APK Signing Block format (v2/v3 magic: "APK Sig Block 42")
 //! - ID-value pairs:
 //!     * 0x7109871a (APK Signature Scheme v2)
 //!     * 0xf05368c0 (APK Signature Scheme v3)
 //! - Multi-chunk 1 MiB Merkle-tree content digest verification (SHA-256)
-//! - Signer sequence, certificate extraction, and fingerprint computation
-//!
-//! WHAT THIS MODULE DOES NOT DO: it does not verify the certificate signature.
-//! The kernel has no asymmetric-signature verifier, so this module proves that
-//! the signing block declares a content digest that matches the artifact's
-//! bytes and reports which certificate the block claims. It is a digest-only
-//! verifier, not a signature verifier. The cryptographic signature check lives
-//! in the userspace verifier (`crates/interos-android-format/src/signing.rs`),
-//! which the coordinator runs before the kernel is asked to register anything.
-//! The two are deliberately distinct: this module answers "which signer does
-//! this artifact claim, and are its bytes the bytes the block describes?", and
-//! the userspace verifier answers "did that signer actually sign these bytes?".
+//! - Pure-Rust `no_std` cryptographic signature verification over `SignedData`
+//!   using the public key extracted from the X.509 certificate's
+//!   SubjectPublicKeyInfo (RSASSA-PKCS1-v1_5 with SHA-256 and ECDSA NIST P-256
+//!   with SHA-256), with strict certificate-to-SPKI binding
+//! - Distinct reporting of content-integrity failures (`ContentDigestMismatch`)
+//!   versus signature-authenticity failures (`SignatureVerificationFailed`)
 //!
 //! Enforces Zone 4 security invariants:
-//! - Zero ambient authority: unsigned or tampered packages strictly fail closed.
+//! - Zero ambient authority: unsigned, dummy, or tampered packages strictly fail closed.
 //! - Bounds-checked integer arithmetic on all offset calculations.
 //! - Strict rejection of overlapping or misaligned signing blocks.
 
@@ -76,6 +71,37 @@ pub struct ApkSigningDetails {
     pub algorithm_id: u32,
     pub signing_block_offset: usize,
     pub signing_block_size: usize,
+}
+
+/// Distinct failure reasons for kernel APK admission.
+///
+/// Content integrity (`ContentDigestMismatch`) and signature authenticity
+/// (`SignatureVerificationFailed`) are kept strictly separate so callers and
+/// audit logs can distinguish archive-byte tampering from forged or invalid
+/// cryptographic signatures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApkAdmissionError {
+    /// Archive or signing block structure is malformed or missing.
+    MalformedArtifact(ApkError),
+    /// Content integrity failure: the declared Merkle content digest does not
+    /// match the actual APK bytes.
+    ContentDigestMismatch,
+    /// Signature authenticity failure: missing, dummy, or cryptographically
+    /// invalid signature, or certificate-to-SPKI binding mismatch.
+    SignatureVerificationFailed,
+    /// Signature algorithm is not supported by the kernel verifier.
+    UnsupportedSignatureAlgorithm,
+}
+
+impl From<ApkAdmissionError> for ApkError {
+    fn from(err: ApkAdmissionError) -> Self {
+        match err {
+            ApkAdmissionError::MalformedArtifact(e) => e,
+            ApkAdmissionError::ContentDigestMismatch
+            | ApkAdmissionError::SignatureVerificationFailed
+            | ApkAdmissionError::UnsupportedSignatureAlgorithm => ApkError::InvalidSignature,
+        }
+    }
 }
 
 /// Raw ID-value pair extracted from the APK Signing Block.
@@ -527,15 +553,298 @@ fn parse_signer_data(signer_bytes: &[u8]) -> Result<(u32, [u8; 32], [u8; 32]), A
     Ok((primary_algo, primary_digest, cert_fingerprint))
 }
 
-/// Verifies whether the APK binary contains an APK Signature Scheme v2 or v3
-/// signing block whose declared content digest matches the artifact's bytes.
+fn read_u32_le_bounded(bytes: &[u8], cursor: &mut usize, limit: usize) -> Result<u32, ApkAdmissionError> {
+    let end = cursor
+        .checked_add(4)
+        .ok_or(ApkAdmissionError::MalformedArtifact(ApkError::MalformedSigningBlock))?;
+    if end > limit || end > bytes.len() {
+        return Err(ApkAdmissionError::MalformedArtifact(ApkError::MalformedSigningBlock));
+    }
+    let val = u32::from_le_bytes([
+        bytes[*cursor],
+        bytes[*cursor + 1],
+        bytes[*cursor + 2],
+        bytes[*cursor + 3],
+    ]);
+    *cursor = end;
+    Ok(val)
+}
+
+/// Parses and cryptographically verifies an APK Signature Scheme v2 or v3 payload.
 ///
-/// This is a digest-only check: it does not verify the certificate signature.
-/// See the module documentation for the division of labour between this
-/// verifier and the userspace cryptographic verifier.
-pub fn verify_apk_signing_block(apk_bytes: &[u8]) -> Result<ApkSigningDetails, ApkError> {
-    let bounds = find_apk_signing_block(apk_bytes)?;
-    let pairs = parse_signing_block_pairs(apk_bytes, &bounds)?;
+/// Authenticity (certificate-to-SPKI binding and cryptographic signature over
+/// `SignedData`) is verified independently from content integrity (`expected_content_digest`),
+/// returning `SignatureVerificationFailed` on authenticity failure and
+/// `ContentDigestMismatch` on content-digest mismatch.
+fn parse_and_verify_v2_or_v3_payload_checked(
+    payload: &[u8],
+    scheme: ApkSignatureScheme,
+    expected_content_digest: &[u8; 32],
+) -> Result<(u32, [u8; 32], [u8; 32], usize), ApkAdmissionError> {
+    if scheme == ApkSignatureScheme::V4 || payload.len() < 8 {
+        return Err(ApkAdmissionError::MalformedArtifact(ApkError::MalformedSigningBlock));
+    }
+
+    let is_v3 = scheme == ApkSignatureScheme::V3;
+    let mut cursor = 0usize;
+    let signers_len = read_u32_le_bounded(payload, &mut cursor, payload.len())? as usize;
+    if signers_len == 0 {
+        return Err(ApkAdmissionError::SignatureVerificationFailed);
+    }
+    let signers_end = cursor
+        .checked_add(signers_len)
+        .ok_or(ApkAdmissionError::MalformedArtifact(ApkError::MalformedSigningBlock))?;
+    if signers_end != payload.len() {
+        return Err(ApkAdmissionError::MalformedArtifact(ApkError::MalformedSigningBlock));
+    }
+
+    let mut signers_count = 0usize;
+    let mut chosen_algo = None;
+    let mut verified_cert_fp = None;
+    let mut verified_content_digest = None;
+
+    while cursor < signers_end {
+        signers_count += 1;
+        let signer_len = read_u32_le_bounded(payload, &mut cursor, signers_end)? as usize;
+        let signer_end = cursor
+            .checked_add(signer_len)
+            .ok_or(ApkAdmissionError::MalformedArtifact(ApkError::MalformedSigningBlock))?;
+        if signer_end > signers_end {
+            return Err(ApkAdmissionError::MalformedArtifact(ApkError::MalformedSigningBlock));
+        }
+
+        // 1. SignedData
+        let signed_data_len = read_u32_le_bounded(payload, &mut cursor, signer_end)? as usize;
+        let signed_data_start = cursor;
+        let signed_data_end = cursor
+            .checked_add(signed_data_len)
+            .ok_or(ApkAdmissionError::MalformedArtifact(ApkError::MalformedSigningBlock))?;
+        if signed_data_end > signer_end {
+            return Err(ApkAdmissionError::MalformedArtifact(ApkError::MalformedSigningBlock));
+        }
+        let signed_data_bytes = &payload[signed_data_start..signed_data_end];
+
+        // Digests sequence
+        let digests_len = read_u32_le_bounded(payload, &mut cursor, signed_data_end)? as usize;
+        let digests_end = cursor
+            .checked_add(digests_len)
+            .ok_or(ApkAdmissionError::MalformedArtifact(ApkError::MalformedSigningBlock))?;
+        if digests_end > signed_data_end {
+            return Err(ApkAdmissionError::MalformedArtifact(ApkError::MalformedSigningBlock));
+        }
+
+        let mut declared_digests = Vec::new();
+        while cursor < digests_end {
+            let entry_len = read_u32_le_bounded(payload, &mut cursor, digests_end)? as usize;
+            let entry_end = cursor
+                .checked_add(entry_len)
+                .ok_or(ApkAdmissionError::MalformedArtifact(ApkError::MalformedSigningBlock))?;
+            if entry_end > digests_end {
+                return Err(ApkAdmissionError::MalformedArtifact(ApkError::MalformedSigningBlock));
+            }
+            let algo = read_u32_le_bounded(payload, &mut cursor, entry_end)?;
+            let digest_len = read_u32_le_bounded(payload, &mut cursor, entry_end)? as usize;
+            if digest_len != 32 || cursor.checked_add(digest_len) != Some(entry_end) {
+                return Err(ApkAdmissionError::MalformedArtifact(ApkError::MalformedSigningBlock));
+            }
+            let mut d = [0u8; 32];
+            d.copy_from_slice(&payload[cursor..entry_end]);
+            cursor = entry_end;
+            declared_digests.push((algo, d));
+        }
+
+        // Certificates sequence
+        let certs_len = read_u32_le_bounded(payload, &mut cursor, signed_data_end)? as usize;
+        let certs_end = cursor
+            .checked_add(certs_len)
+            .ok_or(ApkAdmissionError::MalformedArtifact(ApkError::MalformedSigningBlock))?;
+        if certs_end > signed_data_end {
+            return Err(ApkAdmissionError::MalformedArtifact(ApkError::MalformedSigningBlock));
+        }
+
+        let mut first_cert_bytes = None;
+        let mut first_cert_fp = None;
+        while cursor < certs_end {
+            let cert_len = read_u32_le_bounded(payload, &mut cursor, certs_end)? as usize;
+            let cert_end = cursor
+                .checked_add(cert_len)
+                .ok_or(ApkAdmissionError::MalformedArtifact(ApkError::MalformedSigningBlock))?;
+            if cert_end > certs_end {
+                return Err(ApkAdmissionError::MalformedArtifact(ApkError::MalformedSigningBlock));
+            }
+            let cert_slice = &payload[cursor..cert_end];
+            if first_cert_bytes.is_none() {
+                first_cert_bytes = Some(cert_slice);
+                let fp = Sha256::digest(cert_slice);
+                let mut fp_arr = [0u8; 32];
+                fp_arr.copy_from_slice(&fp);
+                first_cert_fp = Some(fp_arr);
+            }
+            cursor = cert_end;
+        }
+
+        // For v3, SignedData encodes minSdkVersion and maxSdkVersion before attributes.
+        let sd_sdk_bounds = if is_v3 {
+            let min_sdk = read_u32_le_bounded(payload, &mut cursor, signed_data_end)?;
+            let max_sdk = read_u32_le_bounded(payload, &mut cursor, signed_data_end)?;
+            if min_sdk > max_sdk {
+                return Err(ApkAdmissionError::MalformedArtifact(ApkError::MalformedSigningBlock));
+            }
+            Some((min_sdk, max_sdk))
+        } else {
+            None
+        };
+
+        // Additional attributes sequence must consume SignedData (allowing AOSP apksigner's
+        // 4-byte zero trailing field in v2 SignedData, which remains covered by the signature).
+        let attrs_len = read_u32_le_bounded(payload, &mut cursor, signed_data_end)? as usize;
+        let attrs_end = cursor
+            .checked_add(attrs_len)
+            .ok_or(ApkAdmissionError::MalformedArtifact(ApkError::MalformedSigningBlock))?;
+        if attrs_end > signed_data_end {
+            return Err(ApkAdmissionError::MalformedArtifact(ApkError::MalformedSigningBlock));
+        }
+        if attrs_end != signed_data_end
+            && (is_v3 || &payload[attrs_end..signed_data_end] != [0, 0, 0, 0])
+        {
+            return Err(ApkAdmissionError::MalformedArtifact(ApkError::MalformedSigningBlock));
+        }
+        cursor = signed_data_end;
+
+        // For v3, Signer encodes minSdkVersion and maxSdkVersion matching SignedData.
+        if let Some((sd_min_sdk, sd_max_sdk)) = sd_sdk_bounds {
+            let signer_min_sdk = read_u32_le_bounded(payload, &mut cursor, signer_end)?;
+            let signer_max_sdk = read_u32_le_bounded(payload, &mut cursor, signer_end)?;
+            if signer_min_sdk != sd_min_sdk || signer_max_sdk != sd_max_sdk {
+                return Err(ApkAdmissionError::MalformedArtifact(ApkError::MalformedSigningBlock));
+            }
+        }
+
+        // 2. Signatures sequence
+        let sigs_len = read_u32_le_bounded(payload, &mut cursor, signer_end)? as usize;
+        let sigs_end = cursor
+            .checked_add(sigs_len)
+            .ok_or(ApkAdmissionError::MalformedArtifact(ApkError::MalformedSigningBlock))?;
+        if sigs_end > signer_end {
+            return Err(ApkAdmissionError::MalformedArtifact(ApkError::MalformedSigningBlock));
+        }
+
+        let mut signatures = Vec::new();
+        while cursor < sigs_end {
+            let sig_entry_len = read_u32_le_bounded(payload, &mut cursor, sigs_end)? as usize;
+            let sig_entry_end = cursor
+                .checked_add(sig_entry_len)
+                .ok_or(ApkAdmissionError::MalformedArtifact(ApkError::MalformedSigningBlock))?;
+            if sig_entry_end > sigs_end {
+                return Err(ApkAdmissionError::MalformedArtifact(ApkError::MalformedSigningBlock));
+            }
+            let algo = read_u32_le_bounded(payload, &mut cursor, sig_entry_end)?;
+            let raw_sig_len = read_u32_le_bounded(payload, &mut cursor, sig_entry_end)? as usize;
+            if cursor.checked_add(raw_sig_len) != Some(sig_entry_end) {
+                return Err(ApkAdmissionError::MalformedArtifact(ApkError::MalformedSigningBlock));
+            }
+            let sig_slice = &payload[cursor..sig_entry_end];
+            cursor = sig_entry_end;
+            signatures.push((algo, sig_slice));
+        }
+
+        // 3. Public Key bytes (SubjectPublicKeyInfo) must consume Signer exactly
+        let pubkey_len = read_u32_le_bounded(payload, &mut cursor, signer_end)? as usize;
+        let pubkey_end = cursor
+            .checked_add(pubkey_len)
+            .ok_or(ApkAdmissionError::MalformedArtifact(ApkError::MalformedSigningBlock))?;
+        if pubkey_end != signer_end {
+            return Err(ApkAdmissionError::MalformedArtifact(ApkError::MalformedSigningBlock));
+        }
+        let spki_bytes = &payload[cursor..pubkey_end];
+        cursor = pubkey_end;
+
+        // Verify Certificate-to-PublicKey Binding:
+        // The first certificate in SignedData must have a SubjectPublicKeyInfo
+        // matching `spki_bytes` byte-for-byte.
+        let first_cert = first_cert_bytes.ok_or(ApkAdmissionError::SignatureVerificationFailed)?;
+        let cert_spki = pk_verify::extract_spki_from_certificate(first_cert)
+            .ok_or(ApkAdmissionError::SignatureVerificationFailed)?;
+        if cert_spki != spki_bytes {
+            return Err(ApkAdmissionError::SignatureVerificationFailed);
+        }
+
+        let parsed_pk = pk_verify::parse_spki(spki_bytes)
+            .ok_or(ApkAdmissionError::SignatureVerificationFailed)?;
+
+        // Verify cryptographic signature authenticity over SignedData before
+        // trusting declared content digests inside SignedData.
+        let signed_data_hash = Sha256::digest(signed_data_bytes);
+        let mut verified_algo_digest: Option<(u32, [u8; 32])> = None;
+
+        for &(algo, sig_bytes) in &signatures {
+            let declared_content_digest = match declared_digests.iter().find(|(a, _)| *a == algo) {
+                Some((_, d)) => *d,
+                None => continue,
+            };
+
+            if sig_bytes.is_empty() || sig_bytes.iter().all(|&b| b == 0x7A || b == 0x00) {
+                return Err(ApkAdmissionError::SignatureVerificationFailed);
+            }
+
+            let valid = match (algo, &parsed_pk) {
+                (SIG_ALGO_RSA_PKCS1_V1_5_WITH_SHA256, pk_verify::ParsedPublicKey::Rsa { n, e }) => {
+                    pk_verify::verify_rsa_pkcs1_v1_5(n, e, sig_bytes, &signed_data_hash)
+                }
+                (SIG_ALGO_ECDSA_WITH_SHA256, pk_verify::ParsedPublicKey::EcdsaP256 { x, y }) => {
+                    if sig_bytes.len() == 64 {
+                        pk_verify::verify_ecdsa_p256(
+                            x,
+                            y,
+                            &sig_bytes[..32],
+                            &sig_bytes[32..],
+                            &signed_data_hash,
+                        )
+                    } else {
+                        false
+                    }
+                }
+                (0x0203, _) => return Err(ApkAdmissionError::UnsupportedSignatureAlgorithm),
+                _ => false,
+            };
+
+            if valid {
+                verified_algo_digest = Some((algo, declared_content_digest));
+                break;
+            }
+        }
+
+        let (algo, declared_content_digest) =
+            verified_algo_digest.ok_or(ApkAdmissionError::SignatureVerificationFailed)?;
+
+        // Content integrity check: distinct from signature authenticity above.
+        if &declared_content_digest != expected_content_digest {
+            return Err(ApkAdmissionError::ContentDigestMismatch);
+        }
+
+        if chosen_algo.is_none() {
+            chosen_algo = Some(algo);
+            verified_content_digest = Some(declared_content_digest);
+            verified_cert_fp = first_cert_fp;
+        }
+    }
+
+    if signers_count == 0 || cursor != signers_end {
+        return Err(ApkAdmissionError::MalformedArtifact(ApkError::MalformedSigningBlock));
+    }
+
+    let algo = chosen_algo.ok_or(ApkAdmissionError::SignatureVerificationFailed)?;
+    let cert_fp = verified_cert_fp.ok_or(ApkAdmissionError::SignatureVerificationFailed)?;
+    let content_digest = verified_content_digest.ok_or(ApkAdmissionError::ContentDigestMismatch)?;
+
+    Ok((algo, content_digest, cert_fp, signers_count))
+}
+
+/// Cryptographically verifies an APK's v2/v3 signing block and content digest,
+/// returning distinct authenticity vs. content-integrity refusal reasons.
+pub fn verify_apk_admission(apk_bytes: &[u8]) -> Result<ApkSigningDetails, ApkAdmissionError> {
+    let bounds = find_apk_signing_block(apk_bytes).map_err(ApkAdmissionError::MalformedArtifact)?;
+    let pairs = parse_signing_block_pairs(apk_bytes, &bounds).map_err(ApkAdmissionError::MalformedArtifact)?;
 
     // Prefer v3, then v2. Never treat VERITY_PADDING_BLOCK_ID (0x42726577) as a signature scheme,
     // and reject duplicate v2 or v3 scheme blocks.
@@ -545,12 +854,12 @@ pub fn verify_apk_signing_block(apk_bytes: &[u8]) -> Result<ApkSigningDetails, A
     for pair in &pairs {
         if pair.id == APK_SIGNATURE_SCHEME_V3_BLOCK_ID {
             if v3_payload.is_some() {
-                return Err(ApkError::InvalidSignature);
+                return Err(ApkAdmissionError::SignatureVerificationFailed);
             }
             v3_payload = Some(pair.value);
         } else if pair.id == APK_SIGNATURE_SCHEME_V2_BLOCK_ID {
             if v2_payload.is_some() {
-                return Err(ApkError::InvalidSignature);
+                return Err(ApkAdmissionError::SignatureVerificationFailed);
             }
             v2_payload = Some(pair.value);
         }
@@ -561,18 +870,14 @@ pub fn verify_apk_signing_block(apk_bytes: &[u8]) -> Result<ApkSigningDetails, A
     } else if let Some(p) = v2_payload {
         (ApkSignatureScheme::V2, p)
     } else {
-        return Err(ApkError::InvalidSignature);
+        return Err(ApkAdmissionError::SignatureVerificationFailed);
     };
 
-    let (algo, declared_digest, cert_fp, signers_count) =
-        parse_v2_or_v3_payload(payload, scheme)?;
+    let actual_digest =
+        compute_apk_content_digest(apk_bytes, &bounds).map_err(ApkAdmissionError::MalformedArtifact)?;
 
-    // Calculate actual content digest
-    let actual_digest = compute_apk_content_digest(apk_bytes, &bounds)?;
-
-    if declared_digest != actual_digest {
-        return Err(ApkError::InvalidSignature);
-    }
+    let (algo, _declared_digest, cert_fp, signers_count) =
+        parse_and_verify_v2_or_v3_payload_checked(payload, scheme, &actual_digest)?;
 
     Ok(ApkSigningDetails {
         scheme,
@@ -585,83 +890,145 @@ pub fn verify_apk_signing_block(apk_bytes: &[u8]) -> Result<ApkSigningDetails, A
     })
 }
 
-/// Derives the publisher identity an APK artifact claims for itself.
+/// Verifies whether the APK binary contains an APK Signature Scheme v2 or v3
+/// signing block whose cryptographic signature and content digest both validate.
+pub fn verify_apk_signing_block(apk_bytes: &[u8]) -> Result<ApkSigningDetails, ApkError> {
+    verify_apk_admission(apk_bytes).map_err(ApkError::from)
+}
+
+/// Derives and cryptographically verifies the publisher identity an APK artifact carries.
 ///
-/// WHY this exists: registration must bind a package to the signer of the
-/// artifact that was actually verified, and the caller is not allowed to name
-/// that signer on the kernel's behalf. The identity is therefore read out of
-/// the artifact's own signing block -- the SHA-256 digest of the DER
-/// certificate the block carries -- so a caller that declares a different
-/// signer than the artifact contains is caught by comparison rather than
-/// believed.
-///
-/// WHAT IT IS NOT: this is not a signature verification. It reports which
-/// certificate the artifact claims; whether that certificate actually signed
-/// the artifact is answered by the userspace cryptographic verifier, and
-/// whether the device accepts that publisher is answered by the device's
-/// publisher trust store.
-pub fn apk_signer_identity(apk_bytes: &[u8]) -> Result<[u8; 32], ApkError> {
-    let details = verify_apk_signing_block(apk_bytes)?;
+/// Distinguishes signature authenticity failures from content-digest integrity failures.
+pub fn apk_signer_identity_checked(apk_bytes: &[u8]) -> Result<[u8; 32], ApkAdmissionError> {
+    let details = verify_apk_admission(apk_bytes)?;
     if details.primary_cert_fingerprint == [0u8; 32] {
-        return Err(ApkError::InvalidSignature);
+        return Err(ApkAdmissionError::SignatureVerificationFailed);
     }
     Ok(details.primary_cert_fingerprint)
 }
 
-/// Constructs a valid deterministic APK Signing Block v2 for testing and signed APK fixtures.
+/// Derives and cryptographically verifies the publisher identity an APK artifact carries.
+pub fn apk_signer_identity(apk_bytes: &[u8]) -> Result<[u8; 32], ApkError> {
+    apk_signer_identity_checked(apk_bytes).map_err(ApkError::from)
+}
+
+/// Deterministic ECDSA P-256 test private key for signed APK test fixtures.
+const TEST_ECDSA_PRIVKEY: [u8; 32] = [
+    0xc9, 0xaf, 0xa9, 0xd8, 0x45, 0xba, 0x75, 0x16, 0x6b, 0x5c, 0x21, 0x36, 0x2a, 0x37, 0x77, 0x52,
+    0x19, 0xf2, 0x84, 0xf7, 0x1e, 0x07, 0x1f, 0x10, 0x18, 0x7f, 0x33, 0xe4, 0x7c, 0x78, 0xe1, 0xcd,
+];
+
+const TEST_ECDSA_K: [u8; 32] = [
+    0xae, 0xa0, 0xf3, 0x60, 0x82, 0x88, 0x76, 0x3c, 0xfb, 0x81, 0x26, 0x65, 0x43, 0x10, 0xe5, 0xb5,
+    0x5b, 0x45, 0x57, 0x55, 0x18, 0x97, 0x44, 0x62, 0xad, 0x18, 0x56, 0x60, 0xcb, 0x73, 0xc9, 0xac,
+];
+
+/// Constructs a cryptographically signed APK Signing Block v2 for testing and signed APK fixtures.
 pub fn create_test_v2_signing_block(
     pre_block_bytes: &[u8],
     central_dir: &[u8],
     eocd_template: &[u8],
     certificate: &[u8],
 ) -> Vec<u8> {
-    let pre_len = pre_block_bytes.len();
-    let cd_len = central_dir.len();
-
-    // 1. Build SignedData with a dummy digest first to measure length
     let algo_id = SIG_ALGO_ECDSA_WITH_SHA256;
-    let cert_fingerprint = Sha256::digest(certificate);
+    let is_primary_test_cert = certificate == b"INTEROS_ACR_DETERMINISTIC_TEST_SIGNER_CERTIFICATE_V2";
+    let (priv_key, (pub_x, pub_y)) = if !is_primary_test_cert && !certificate.starts_with(&[0x30]) {
+        let mut alt_key = TEST_ECDSA_PRIVKEY;
+        for (i, b) in certificate.iter().enumerate() {
+            alt_key[i % 32] ^= *b;
+        }
+        let pt = pk_verify::public_key_from_private_p256(&alt_key);
+        (alt_key, pt)
+    } else {
+        (
+            TEST_ECDSA_PRIVKEY,
+            pk_verify::public_key_from_private_p256(&TEST_ECDSA_PRIVKEY),
+        )
+    };
 
-    // Build SignedData payload
+    // Build SPKI: 30 59 30 13 06 07 2a 86 48 ce 3d 02 01 06 08 2a 86 48 ce 3d 03 01 07 03 42 00 04 || x || y
+    let mut spki = Vec::new();
+    let ec_spki_header = [
+        0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
+        0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04,
+    ];
+    spki.extend_from_slice(&ec_spki_header);
+    spki.extend_from_slice(&pub_x);
+    spki.extend_from_slice(&pub_y);
+
+    let cert_der = if certificate.starts_with(&[0x30]) {
+        certificate.to_vec()
+    } else {
+        pk_verify::build_test_certificate_der(&spki)
+    };
+
+    let cert_entry_len = 4 + cert_der.len();
+    let signed_data_len = 4 + (4 + 4 + 4 + 32) + 4 + cert_entry_len + 4;
+    let signer_len = 4 + signed_data_len + 4 + 76 + 4 + spki.len();
+    let signers_len = 4 + signer_len;
+    let v2_pair_len = 8 + 4 + signers_len;
+    let total_block_len = 8 + v2_pair_len + 8 + 16;
+
+    let start_offset = pre_block_bytes.len();
+    let cd_offset = start_offset + total_block_len;
+    let eocd_offset = cd_offset + central_dir.len();
+
+    let bounds = SigningBlockBounds {
+        start_offset,
+        size: total_block_len,
+        central_dir_offset: cd_offset,
+        eocd_offset,
+    };
+
+    let mut apk_mock = Vec::new();
+    apk_mock.extend_from_slice(pre_block_bytes);
+    apk_mock.extend_from_slice(&alloc::vec![0u8; total_block_len]);
+    apk_mock.extend_from_slice(central_dir);
+    apk_mock.extend_from_slice(eocd_template);
+
+    let content_digest = compute_apk_content_digest(&apk_mock, &bounds).unwrap_or([0u8; 32]);
+
     let mut digests_bytes = Vec::new();
-    digests_bytes.extend_from_slice(&(40u32).to_le_bytes()); // entry len: 4 algo + 4 len + 32 digest = 40
+    digests_bytes.extend_from_slice(&(40u32).to_le_bytes());
     digests_bytes.extend_from_slice(&algo_id.to_le_bytes());
     digests_bytes.extend_from_slice(&(32u32).to_le_bytes());
-    digests_bytes.extend_from_slice(&[0u8; 32]); // placeholder digest
+    digests_bytes.extend_from_slice(&content_digest);
 
     let mut certs_bytes = Vec::new();
-    certs_bytes.extend_from_slice(&(certificate.len() as u32).to_le_bytes());
-    certs_bytes.extend_from_slice(certificate);
+    certs_bytes.extend_from_slice(&(cert_der.len() as u32).to_le_bytes());
+    certs_bytes.extend_from_slice(&cert_der);
 
     let mut signed_data = Vec::new();
-    // Digests sequence
     signed_data.extend_from_slice(&(digests_bytes.len() as u32).to_le_bytes());
     signed_data.extend_from_slice(&digests_bytes);
-    // Certs sequence
     signed_data.extend_from_slice(&(certs_bytes.len() as u32).to_le_bytes());
     signed_data.extend_from_slice(&certs_bytes);
-    // Additional attributes sequence (empty)
     signed_data.extend_from_slice(&0u32.to_le_bytes());
 
-    // Build Signer
+    let sd_hash = Sha256::digest(&signed_data);
+    let mut sd_hash_arr = [0u8; 32];
+    sd_hash_arr.copy_from_slice(&sd_hash);
+
+    let (sig_r, sig_s) = pk_verify::sign_ecdsa_p256(&priv_key, &TEST_ECDSA_K, &sd_hash_arr)
+        .expect("deterministic test ECDSA signature");
+    let mut sig_64 = Vec::with_capacity(64);
+    sig_64.extend_from_slice(&sig_r);
+    sig_64.extend_from_slice(&sig_s);
+
+    let mut sigs = Vec::new();
+    sigs.extend_from_slice(&(72u32).to_le_bytes());
+    sigs.extend_from_slice(&algo_id.to_le_bytes());
+    sigs.extend_from_slice(&(64u32).to_le_bytes());
+    sigs.extend_from_slice(&sig_64);
+
     let mut signer = Vec::new();
     signer.extend_from_slice(&(signed_data.len() as u32).to_le_bytes());
     signer.extend_from_slice(&signed_data);
-    // Signatures sequence: 1 signature
-    let mut sigs = Vec::new();
-    sigs.extend_from_slice(&(68u32).to_le_bytes()); // 4 algo + 64 sig
-    sigs.extend_from_slice(&algo_id.to_le_bytes());
-    sigs.extend_from_slice(&(64u32).to_le_bytes());
-    sigs.extend_from_slice(&[0x7A; 64]); // deterministic dummy signature
     signer.extend_from_slice(&(sigs.len() as u32).to_le_bytes());
     signer.extend_from_slice(&sigs);
-    // Public key
-    let mut pubkey = Vec::new();
-    pubkey.extend_from_slice(&cert_fingerprint);
-    signer.extend_from_slice(&(pubkey.len() as u32).to_le_bytes());
-    signer.extend_from_slice(&pubkey);
+    signer.extend_from_slice(&(spki.len() as u32).to_le_bytes());
+    signer.extend_from_slice(&spki);
 
-    // Signers sequence
     let mut signers = Vec::new();
     signers.extend_from_slice(&(signer.len() as u32).to_le_bytes());
     signers.extend_from_slice(&signer);
@@ -670,59 +1037,889 @@ pub fn create_test_v2_signing_block(
     v2_payload.extend_from_slice(&(signers.len() as u32).to_le_bytes());
     v2_payload.extend_from_slice(&signers);
 
-    // ID-value pair: [len: 8][id: 4][value]
-    let pair_len = 4 + v2_payload.len();
-    let mut pairs_data = Vec::new();
-    pairs_data.extend_from_slice(&(pair_len as u64).to_le_bytes());
-    pairs_data.extend_from_slice(&APK_SIGNATURE_SCHEME_V2_BLOCK_ID.to_le_bytes());
-    pairs_data.extend_from_slice(&v2_payload);
+    let mut block = Vec::new();
+    let block_size_u64 = (v2_payload.len() + 12 + 24) as u64;
+    block.extend_from_slice(&block_size_u64.to_le_bytes());
 
-    // APK Signing Block layout:
-    // [size1: 8][pairs_data][size2: 8][magic: 16]
-    // Total block len = 8 + pairs_data.len() + 8 + 16 = pairs_data.len() + 32
-    // size1 = size2 = pairs_data.len() + 24
-    let block_size = pairs_data.len() + 24;
-    let total_block_len = block_size + 8;
-    let cd_offset = pre_len + total_block_len;
-    let eocd_offset = cd_offset + cd_len;
+    let entry_len_u64 = (v2_payload.len() + 4) as u64;
+    block.extend_from_slice(&entry_len_u64.to_le_bytes());
+    block.extend_from_slice(&APK_SIGNATURE_SCHEME_V2_BLOCK_ID.to_le_bytes());
+    block.extend_from_slice(&v2_payload);
 
-    // Now calculate exact Merkle digest with known bounds
-    let bounds = SigningBlockBounds {
-        start_offset: pre_len,
-        size: total_block_len,
-        central_dir_offset: cd_offset,
-        eocd_offset,
-    };
-
-    let mut full_temp = Vec::new();
-    full_temp.extend_from_slice(pre_block_bytes);
-    full_temp.extend_from_slice(&[0u8; 8]); // placeholder size1
-    full_temp.extend_from_slice(&pairs_data);
-    full_temp.extend_from_slice(&[0u8; 8]); // placeholder size2
-    full_temp.extend_from_slice(APK_SIG_BLOCK_MAGIC);
-    full_temp.extend_from_slice(central_dir);
-    full_temp.extend_from_slice(eocd_template);
-
-    let calculated_digest = compute_apk_content_digest(&full_temp, &bounds).unwrap_or([0u8; 32]);
-
-    // Replace the digest placeholder in v2_payload
-    // The placeholder is at: 4 (signers_len) + 4 (signer_len) + 4 (signed_data_len) + 4 (digests_seq_len) + 4 (entry_len) + 4 (algo) + 4 (len) = 28
-    let digest_offset = 28;
-    v2_payload[digest_offset..digest_offset + 32].copy_from_slice(&calculated_digest);
-
-    // Rebuild pairs_data
-    let mut pairs_data_final = Vec::new();
-    pairs_data_final.extend_from_slice(&(pair_len as u64).to_le_bytes());
-    pairs_data_final.extend_from_slice(&APK_SIGNATURE_SCHEME_V2_BLOCK_ID.to_le_bytes());
-    pairs_data_final.extend_from_slice(&v2_payload);
-
-    let mut block = Vec::with_capacity(total_block_len);
-    block.extend_from_slice(&(block_size as u64).to_le_bytes());
-    block.extend_from_slice(&pairs_data_final);
-    block.extend_from_slice(&(block_size as u64).to_le_bytes());
+    block.extend_from_slice(&block_size_u64.to_le_bytes());
     block.extend_from_slice(APK_SIG_BLOCK_MAGIC);
 
     block
+}
+
+/// Pure `#![no_std]` verification-only public-key math (RSA PKCS#1 v1.5, ECDSA P-256,
+/// ASN.1 DER SPKI, and X.509 certificate SPKI extraction) ported from
+/// `crates/interos-android-format/src/crypto.rs`.
+mod pk_verify {
+    use alloc::vec::Vec;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum ParsedPublicKey {
+        Rsa { n: Vec<u8>, e: Vec<u8> },
+        EcdsaP256 { x: [u8; 32], y: [u8; 32] },
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct BigUint {
+        limbs: Vec<u64>,
+    }
+
+    impl BigUint {
+        const fn zero() -> Self {
+            Self { limbs: Vec::new() }
+        }
+
+        fn from_u64(val: u64) -> Self {
+            if val == 0 {
+                Self::zero()
+            } else {
+                let mut limbs = Vec::with_capacity(1);
+                limbs.push(val);
+                Self { limbs }
+            }
+        }
+
+        fn from_be_bytes(bytes: &[u8]) -> Self {
+            let mut limbs = Vec::new();
+            let mut i = bytes.len();
+            while i > 0 {
+                let start = i.saturating_sub(8);
+                let mut limb = 0u64;
+                for &b in &bytes[start..i] {
+                    limb = (limb << 8) | (b as u64);
+                }
+                limbs.push(limb);
+                i = start;
+            }
+            let mut res = Self { limbs };
+            res.trim();
+            res
+        }
+
+        fn to_be_bytes(&self, target_len: usize) -> Vec<u8> {
+            let mut out = alloc::vec![0u8; target_len];
+            let mut byte_idx = target_len;
+            for &limb in &self.limbs {
+                let mut l = limb;
+                for _ in 0..8 {
+                    if byte_idx == 0 {
+                        break;
+                    }
+                    byte_idx -= 1;
+                    out[byte_idx] = (l & 0xFF) as u8;
+                    l >>= 8;
+                }
+                if byte_idx == 0 {
+                    break;
+                }
+            }
+            out
+        }
+
+        fn is_zero(&self) -> bool {
+            self.limbs.is_empty() || self.limbs.iter().all(|&l| l == 0)
+        }
+
+        fn trim(&mut self) {
+            while let Some(&0) = self.limbs.last() {
+                self.limbs.pop();
+            }
+        }
+
+        fn cmp_val(&self, other: &Self) -> core::cmp::Ordering {
+            if self.limbs.len() != other.limbs.len() {
+                return self.limbs.len().cmp(&other.limbs.len());
+            }
+            for (a, b) in self.limbs.iter().rev().zip(other.limbs.iter().rev()) {
+                if a != b {
+                    return a.cmp(b);
+                }
+            }
+            core::cmp::Ordering::Equal
+        }
+
+        fn add_val(&self, other: &Self) -> Self {
+            let max_len = core::cmp::max(self.limbs.len(), other.limbs.len());
+            let mut limbs = Vec::with_capacity(max_len + 1);
+            let mut carry = 0u64;
+            for i in 0..max_len {
+                let a = self.limbs.get(i).copied().unwrap_or(0);
+                let b = other.limbs.get(i).copied().unwrap_or(0);
+                let sum1 = a.wrapping_add(carry);
+                let c1 = (sum1 < a) as u64;
+                let sum2 = sum1.wrapping_add(b);
+                let c2 = (sum2 < sum1) as u64;
+                limbs.push(sum2);
+                carry = c1 + c2;
+            }
+            if carry > 0 {
+                limbs.push(carry);
+            }
+            let mut res = Self { limbs };
+            res.trim();
+            res
+        }
+
+        fn sub_val(&self, other: &Self) -> Option<Self> {
+            if self.cmp_val(other) == core::cmp::Ordering::Less {
+                return None;
+            }
+            let mut limbs = Vec::with_capacity(self.limbs.len());
+            let mut borrow = 0u64;
+            for i in 0..self.limbs.len() {
+                let a = self.limbs[i];
+                let b = other.limbs.get(i).copied().unwrap_or(0);
+                let sub1 = a.wrapping_sub(borrow);
+                let b1 = (sub1 > a) as u64;
+                let sub2 = sub1.wrapping_sub(b);
+                let b2 = (sub2 > sub1) as u64;
+                limbs.push(sub2);
+                borrow = b1 + b2;
+            }
+            let mut res = Self { limbs };
+            res.trim();
+            Some(res)
+        }
+
+        fn mul_val(&self, other: &Self) -> Self {
+            if self.is_zero() || other.is_zero() {
+                return Self::zero();
+            }
+            let n = self.limbs.len();
+            let m = other.limbs.len();
+            let mut res = alloc::vec![0u64; n + m];
+
+            for i in 0..n {
+                let mut carry = 0u128;
+                let a = self.limbs[i] as u128;
+                for j in 0..m {
+                    let b = other.limbs[j] as u128;
+                    let cur = res[i + j] as u128 + a * b + carry;
+                    res[i + j] = cur as u64;
+                    carry = cur >> 64;
+                }
+                let mut k = i + m;
+                while carry > 0 && k < res.len() {
+                    let cur = res[k] as u128 + carry;
+                    res[k] = cur as u64;
+                    carry = cur >> 64;
+                    k += 1;
+                }
+            }
+            let mut r = Self { limbs: res };
+            r.trim();
+            r
+        }
+
+        fn bit_len(&self) -> usize {
+            if self.is_zero() {
+                return 0;
+            }
+            let top = *self.limbs.last().unwrap();
+            (self.limbs.len() - 1) * 64 + (64 - top.leading_zeros() as usize)
+        }
+
+        fn test_bit(&self, bit: usize) -> bool {
+            let limb_idx = bit / 64;
+            let bit_idx = bit % 64;
+            if limb_idx >= self.limbs.len() {
+                false
+            } else {
+                (self.limbs[limb_idx] & (1u64 << bit_idx)) != 0
+            }
+        }
+
+        fn shl1(&mut self) {
+            let mut carry = 0u64;
+            for l in self.limbs.iter_mut() {
+                let next_carry = *l >> 63;
+                *l = (*l << 1) | carry;
+                carry = next_carry;
+            }
+            if carry != 0 {
+                self.limbs.push(carry);
+            }
+        }
+
+        fn div_rem(&self, divisor: &Self) -> Option<(Self, Self)> {
+            if divisor.is_zero() {
+                return None;
+            }
+            if self.cmp_val(divisor) == core::cmp::Ordering::Less {
+                return Some((Self::zero(), self.clone()));
+            }
+
+            let mut quotient = Self::zero();
+            let mut remainder = Self::zero();
+
+            for bit in (0..self.bit_len()).rev() {
+                remainder.shl1();
+                if self.test_bit(bit) {
+                    if remainder.limbs.is_empty() {
+                        remainder.limbs.push(1);
+                    } else {
+                        remainder.limbs[0] |= 1;
+                    }
+                }
+                remainder.trim();
+
+                if remainder.cmp_val(divisor) != core::cmp::Ordering::Less {
+                    remainder = remainder.sub_val(divisor).unwrap();
+                    let q_limb = bit / 64;
+                    let q_bit = bit % 64;
+                    while quotient.limbs.len() <= q_limb {
+                        quotient.limbs.push(0);
+                    }
+                    quotient.limbs[q_limb] |= 1u64 << q_bit;
+                }
+            }
+            quotient.trim();
+            remainder.trim();
+            Some((quotient, remainder))
+        }
+
+        fn rem_val(&self, divisor: &Self) -> Option<Self> {
+            self.div_rem(divisor).map(|(_, r)| r)
+        }
+
+        fn mod_pow(&self, exp: &Self, modulus: &Self) -> Option<Self> {
+            if modulus.is_zero() {
+                return None;
+            }
+            let mut base = self.rem_val(modulus)?;
+            let mut res = Self::from_u64(1).rem_val(modulus)?;
+
+            let exp_bits = exp.bit_len();
+            for bit in 0..exp_bits {
+                if exp.test_bit(bit) {
+                    res = res.mul_val(&base).rem_val(modulus)?;
+                }
+                base = base.mul_val(&base).rem_val(modulus)?;
+            }
+            Some(res)
+        }
+    }
+
+    const SHA256_DIGEST_INFO: [u8; 19] = [
+        0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01,
+        0x05, 0x00, 0x04, 0x20,
+    ];
+
+    pub fn verify_rsa_pkcs1_v1_5(
+        n_bytes: &[u8],
+        e_bytes: &[u8],
+        sig_bytes: &[u8],
+        digest: &[u8],
+    ) -> bool {
+        if digest.len() != 32 || sig_bytes.is_empty() || n_bytes.is_empty() || e_bytes.is_empty() {
+            return false;
+        }
+        let k = n_bytes.len();
+        if sig_bytes.len() != k || k < 64 {
+            return false;
+        }
+
+        let n = BigUint::from_be_bytes(n_bytes);
+        let e = BigUint::from_be_bytes(e_bytes);
+        let s = BigUint::from_be_bytes(sig_bytes);
+
+        if s.cmp_val(&n) != core::cmp::Ordering::Less {
+            return false;
+        }
+
+        let m = match s.mod_pow(&e, &n) {
+            Some(m) => m,
+            None => return false,
+        };
+
+        let em = m.to_be_bytes(k);
+        if em[0] != 0x00 || em[1] != 0x01 {
+            return false;
+        }
+
+        let t_len = SHA256_DIGEST_INFO.len() + 32;
+        if k < t_len + 11 {
+            return false;
+        }
+
+        let mut sep_idx = 2;
+        while sep_idx < k && em[sep_idx] == 0xFF {
+            sep_idx += 1;
+        }
+        if sep_idx < 10 || sep_idx >= k || em[sep_idx] != 0x00 {
+            return false;
+        }
+
+        let t = &em[sep_idx + 1..];
+        if t.len() != t_len {
+            return false;
+        }
+
+        &t[..SHA256_DIGEST_INFO.len()] == &SHA256_DIGEST_INFO
+            && &t[SHA256_DIGEST_INFO.len()..] == digest
+    }
+
+    const P256_P_BYTES: [u8; 32] = [
+        0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    ];
+    const P256_N_BYTES: [u8; 32] = [
+        0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51,
+    ];
+    const P256_GX_BYTES: [u8; 32] = [
+        0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63, 0xa4, 0x40, 0xf2,
+        0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0, 0xf4, 0xa1, 0x39, 0x45, 0xd8, 0x98, 0xc2, 0x96,
+    ];
+    const P256_GY_BYTES: [u8; 32] = [
+        0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b, 0x8e, 0xe7, 0xeb, 0x4a, 0x7c, 0x0f, 0x9e, 0x16,
+        0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce, 0xcb, 0xb6, 0x40, 0x68, 0x37, 0xbf, 0x51, 0xf5,
+    ];
+    const P256_B_BYTES: [u8; 32] = [
+        0x5a, 0xc6, 0x35, 0xd8, 0xaa, 0x3a, 0x93, 0xe7, 0xb3, 0xeb, 0xbd, 0x55, 0x76, 0x98, 0x86, 0xbc,
+        0x65, 0x1d, 0x06, 0xb0, 0xcc, 0x53, 0xb0, 0xf6, 0x3b, 0xce, 0x3c, 0x3e, 0x27, 0xd2, 0x60, 0x4b,
+    ];
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct AffinePoint {
+        x: BigUint,
+        y: BigUint,
+        is_infinity: bool,
+    }
+
+    impl AffinePoint {
+        fn infinity() -> Self {
+            Self {
+                x: BigUint::zero(),
+                y: BigUint::zero(),
+                is_infinity: true,
+            }
+        }
+    }
+
+    fn mod_add(a: &BigUint, b: &BigUint, m: &BigUint) -> BigUint {
+        let sum = a.add_val(b);
+        if sum.cmp_val(m) != core::cmp::Ordering::Less {
+            sum.sub_val(m).unwrap()
+        } else {
+            sum
+        }
+    }
+
+    fn mod_sub(a: &BigUint, b: &BigUint, m: &BigUint) -> BigUint {
+        if a.cmp_val(b) != core::cmp::Ordering::Less {
+            a.sub_val(b).unwrap()
+        } else {
+            a.add_val(m).sub_val(b).unwrap()
+        }
+    }
+
+    fn mod_mul(a: &BigUint, b: &BigUint, m: &BigUint) -> BigUint {
+        a.mul_val(b).rem_val(m).unwrap_or(BigUint::zero())
+    }
+
+    fn mod_inv(a: &BigUint, m: &BigUint) -> Option<BigUint> {
+        if a.is_zero() {
+            return None;
+        }
+        let two = BigUint::from_u64(2);
+        let exp = m.sub_val(&two)?;
+        a.mod_pow(&exp, m)
+    }
+
+    #[derive(Clone)]
+    struct JacobianPoint {
+        x: BigUint,
+        y: BigUint,
+        z: BigUint,
+    }
+
+    impl JacobianPoint {
+        fn infinity() -> Self {
+            Self {
+                x: BigUint::from_u64(1),
+                y: BigUint::from_u64(1),
+                z: BigUint::zero(),
+            }
+        }
+
+        fn from_affine(pt: &AffinePoint) -> Self {
+            if pt.is_infinity {
+                Self::infinity()
+            } else {
+                Self {
+                    x: pt.x.clone(),
+                    y: pt.y.clone(),
+                    z: BigUint::from_u64(1),
+                }
+            }
+        }
+
+        fn to_affine(&self, p: &BigUint) -> AffinePoint {
+            if self.z.is_zero() {
+                return AffinePoint::infinity();
+            }
+            let z_inv = match mod_inv(&self.z, p) {
+                Some(inv) => inv,
+                None => return AffinePoint::infinity(),
+            };
+            let z2 = mod_mul(&z_inv, &z_inv, p);
+            let z3 = mod_mul(&z2, &z_inv, p);
+            let x = mod_mul(&self.x, &z2, p);
+            let y = mod_mul(&self.y, &z3, p);
+            AffinePoint {
+                x,
+                y,
+                is_infinity: false,
+            }
+        }
+
+        fn double(&self, p: &BigUint) -> Self {
+            if self.z.is_zero() || self.y.is_zero() {
+                return Self::infinity();
+            }
+            let delta = mod_mul(&self.z, &self.z, p);
+            let gamma = mod_mul(&self.y, &self.y, p);
+            let beta = mod_mul(&self.x, &gamma, p);
+
+            let t1 = mod_sub(&self.x, &delta, p);
+            let t2 = mod_add(&self.x, &delta, p);
+            let t3 = mod_mul(&t1, &t2, p);
+            let alpha = mod_mul(&BigUint::from_u64(3), &t3, p);
+
+            let alpha_sq = mod_mul(&alpha, &alpha, p);
+            let eight_beta = mod_mul(&BigUint::from_u64(8), &beta, p);
+            let x3 = mod_sub(&alpha_sq, &eight_beta, p);
+
+            let two = BigUint::from_u64(2);
+            let z3 = mod_mul(&mod_mul(&two, &self.y, p), &self.z, p);
+
+            let four_beta = mod_mul(&BigUint::from_u64(4), &beta, p);
+            let diff = mod_sub(&four_beta, &x3, p);
+            let y3_term1 = mod_mul(&alpha, &diff, p);
+            let gamma_sq = mod_mul(&gamma, &gamma, p);
+            let eight_gamma_sq = mod_mul(&BigUint::from_u64(8), &gamma_sq, p);
+            let y3 = mod_sub(&y3_term1, &eight_gamma_sq, p);
+
+            Self { x: x3, y: y3, z: z3 }
+        }
+
+        fn add_affine(&self, pt: &AffinePoint, p: &BigUint) -> Self {
+            if pt.is_infinity {
+                return self.clone();
+            }
+            if self.z.is_zero() {
+                return Self::from_affine(pt);
+            }
+            let z1_sq = mod_mul(&self.z, &self.z, p);
+            let z1_cu = mod_mul(&z1_sq, &self.z, p);
+            let u2 = mod_mul(&pt.x, &z1_sq, p);
+            let s2 = mod_mul(&pt.y, &z1_cu, p);
+
+            if self.x == u2 {
+                if self.y == s2 {
+                    return self.double(p);
+                } else {
+                    return Self::infinity();
+                }
+            }
+
+            let h = mod_sub(&u2, &self.x, p);
+            let r = mod_sub(&s2, &self.y, p);
+            let h_sq = mod_mul(&h, &h, p);
+            let h_cu = mod_mul(&h_sq, &h, p);
+            let u1_h_sq = mod_mul(&self.x, &h_sq, p);
+
+            let r_sq = mod_mul(&r, &r, p);
+            let two_u1_h_sq = mod_mul(&BigUint::from_u64(2), &u1_h_sq, p);
+            let x3_temp = mod_sub(&r_sq, &h_cu, p);
+            let x3 = mod_sub(&x3_temp, &two_u1_h_sq, p);
+
+            let y3_diff = mod_sub(&u1_h_sq, &x3, p);
+            let y3_term1 = mod_mul(&r, &y3_diff, p);
+            let y3_term2 = mod_mul(&self.y, &h_cu, p);
+            let y3 = mod_sub(&y3_term1, &y3_term2, p);
+            let z3 = mod_mul(&self.z, &h, p);
+
+            Self { x: x3, y: y3, z: z3 }
+        }
+    }
+
+    fn point_mul(pt: &AffinePoint, scalar: &BigUint, p: &BigUint) -> AffinePoint {
+        if pt.is_infinity || scalar.is_zero() {
+            return AffinePoint::infinity();
+        }
+        let mut res = JacobianPoint::infinity();
+        let bits = scalar.bit_len();
+        for bit in (0..bits).rev() {
+            res = res.double(p);
+            if scalar.test_bit(bit) {
+                res = res.add_affine(pt, p);
+            }
+        }
+        res.to_affine(p)
+    }
+
+    fn point_add(p1: &AffinePoint, p2: &AffinePoint, p: &BigUint) -> AffinePoint {
+        JacobianPoint::from_affine(p1).add_affine(p2, p).to_affine(p)
+    }
+
+    pub fn verify_ecdsa_p256(
+        pub_x: &[u8],
+        pub_y: &[u8],
+        sig_r: &[u8],
+        sig_s: &[u8],
+        digest: &[u8],
+    ) -> bool {
+        if pub_x.len() != 32
+            || pub_y.len() != 32
+            || sig_r.is_empty()
+            || sig_s.is_empty()
+            || digest.len() != 32
+        {
+            return false;
+        }
+
+        let p = BigUint::from_be_bytes(&P256_P_BYTES);
+        let n = BigUint::from_be_bytes(&P256_N_BYTES);
+
+        let r = BigUint::from_be_bytes(sig_r);
+        let s = BigUint::from_be_bytes(sig_s);
+
+        if r.is_zero() || r.cmp_val(&n) != core::cmp::Ordering::Less {
+            return false;
+        }
+        if s.is_zero() || s.cmp_val(&n) != core::cmp::Ordering::Less {
+            return false;
+        }
+
+        let qx = BigUint::from_be_bytes(pub_x);
+        let qy = BigUint::from_be_bytes(pub_y);
+
+        if qx.cmp_val(&p) != core::cmp::Ordering::Less
+            || qy.cmp_val(&p) != core::cmp::Ordering::Less
+        {
+            return false;
+        }
+
+        let y_sq = mod_mul(&qy, &qy, &p);
+        let x_cu = mod_mul(&mod_mul(&qx, &qx, &p), &qx, &p);
+        let three_x = mod_mul(&BigUint::from_u64(3), &qx, &p);
+        let rhs_temp = mod_sub(&x_cu, &three_x, &p);
+        let b = BigUint::from_be_bytes(&P256_B_BYTES);
+        let rhs = mod_add(&rhs_temp, &b, &p);
+        if y_sq != rhs {
+            return false;
+        }
+
+        let q = AffinePoint {
+            x: qx,
+            y: qy,
+            is_infinity: false,
+        };
+        let g = AffinePoint {
+            x: BigUint::from_be_bytes(&P256_GX_BYTES),
+            y: BigUint::from_be_bytes(&P256_GY_BYTES),
+            is_infinity: false,
+        };
+
+        let w = match mod_inv(&s, &n) {
+            Some(w) => w,
+            None => return false,
+        };
+
+        let e = BigUint::from_be_bytes(digest);
+        let u1 = mod_mul(&e, &w, &n);
+        let u2 = mod_mul(&r, &w, &n);
+
+        let pt1 = point_mul(&g, &u1, &p);
+        let pt2 = point_mul(&q, &u2, &p);
+        let pt_r = point_add(&pt1, &pt2, &p);
+
+        if pt_r.is_infinity {
+            return false;
+        }
+
+        let rx_mod_n = pt_r.x.rem_val(&n).unwrap_or(BigUint::zero());
+        rx_mod_n == r
+    }
+
+    pub fn sign_ecdsa_p256(
+        priv_d: &[u8; 32],
+        k_bytes: &[u8; 32],
+        digest: &[u8; 32],
+    ) -> Option<([u8; 32], [u8; 32])> {
+        let p = BigUint::from_be_bytes(&P256_P_BYTES);
+        let n = BigUint::from_be_bytes(&P256_N_BYTES);
+        let g = AffinePoint {
+            x: BigUint::from_be_bytes(&P256_GX_BYTES),
+            y: BigUint::from_be_bytes(&P256_GY_BYTES),
+            is_infinity: false,
+        };
+
+        let d = BigUint::from_be_bytes(priv_d);
+        let k = BigUint::from_be_bytes(k_bytes);
+        let k_inv = mod_inv(&k, &n)?;
+
+        let r_pt = point_mul(&g, &k, &p);
+        let r = r_pt.x.rem_val(&n)?;
+        if r.is_zero() {
+            return None;
+        }
+
+        let e = BigUint::from_be_bytes(digest);
+        let dr = mod_mul(&d, &r, &n);
+        let e_plus_dr = mod_add(&e, &dr, &n);
+        let s = mod_mul(&k_inv, &e_plus_dr, &n);
+        if s.is_zero() {
+            return None;
+        }
+
+        let mut r_out = [0u8; 32];
+        let mut s_out = [0u8; 32];
+        r_out.copy_from_slice(&r.to_be_bytes(32));
+        s_out.copy_from_slice(&s.to_be_bytes(32));
+        Some((r_out, s_out))
+    }
+
+    pub fn public_key_from_private_p256(priv_d: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
+        let p = BigUint::from_be_bytes(&P256_P_BYTES);
+        let g = AffinePoint {
+            x: BigUint::from_be_bytes(&P256_GX_BYTES),
+            y: BigUint::from_be_bytes(&P256_GY_BYTES),
+            is_infinity: false,
+        };
+        let d = BigUint::from_be_bytes(priv_d);
+        let q = point_mul(&g, &d, &p);
+        let mut x_out = [0u8; 32];
+        let mut y_out = [0u8; 32];
+        x_out.copy_from_slice(&q.x.to_be_bytes(32));
+        y_out.copy_from_slice(&q.y.to_be_bytes(32));
+        (x_out, y_out)
+    }
+
+    fn parse_der_len(bytes: &[u8]) -> Option<(usize, usize)> {
+        if bytes.is_empty() {
+            return None;
+        }
+        let first = bytes[0];
+        if first < 0x80 {
+            Some((first as usize, 1))
+        } else {
+            let count = (first & 0x7F) as usize;
+            if count == 0 || count > 4 || bytes.len() < 1 + count {
+                return None;
+            }
+            let mut len = 0usize;
+            for i in 0..count {
+                len = (len << 8) | (bytes[1 + i] as usize);
+            }
+            Some((len, 1 + count))
+        }
+    }
+
+    fn parse_der_element(slice: &[u8]) -> Option<(u8, &[u8], usize)> {
+        if slice.len() < 2 {
+            return None;
+        }
+        let tag = slice[0];
+        let (len, len_bytes) = parse_der_len(&slice[1..])?;
+        let header_len = 1 + len_bytes;
+        let total_len = header_len.checked_add(len)?;
+        if total_len > slice.len() {
+            return None;
+        }
+        Some((tag, &slice[header_len..total_len], total_len))
+    }
+
+    pub fn parse_spki(spki_bytes: &[u8]) -> Option<ParsedPublicKey> {
+        let (spki_tag, spki_body, spki_total) = parse_der_element(spki_bytes)?;
+        if spki_tag != 0x30 || spki_total != spki_bytes.len() {
+            return None;
+        }
+
+        let (alg_tag, alg_body, alg_len) = parse_der_element(spki_body)?;
+        if alg_tag != 0x30 {
+            return None;
+        }
+        let (oid_tag, oid_val, oid_len) = parse_der_element(alg_body)?;
+        if oid_tag != 0x06 {
+            return None;
+        }
+        let alg_params = alg_body.get(oid_len..)?;
+
+        let rest = spki_body.get(alg_len..)?;
+        let (bs_tag, bs_val, bs_total) = parse_der_element(rest)?;
+        if bs_tag != 0x03 || bs_total != rest.len() {
+            return None;
+        }
+        if bs_val.first().copied() != Some(0x00) {
+            return None;
+        }
+        let key_bytes = bs_val.get(1..)?;
+
+        const RSA_OID: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+        const EC_OID: [u8; 7] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+        const P256_CURVE_OID: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+
+        if oid_val == RSA_OID {
+            if !(alg_params.is_empty() || alg_params == [0x05, 0x00]) {
+                return None;
+            }
+            let (rsa_tag, rsa_body, rsa_total) = parse_der_element(key_bytes)?;
+            if rsa_tag != 0x30 || rsa_total != key_bytes.len() {
+                return None;
+            }
+
+            let (mod_tag, mut mod_bytes, mod_total) = parse_der_element(rsa_body)?;
+            if mod_tag != 0x02 || mod_bytes.is_empty() {
+                return None;
+            }
+            if mod_bytes[0] == 0x00 {
+                mod_bytes = mod_bytes.get(1..)?;
+                if mod_bytes.is_empty() {
+                    return None;
+                }
+            }
+
+            let rest_rsa = rsa_body.get(mod_total..)?;
+            let (exp_tag, mut exp_bytes, exp_total) = parse_der_element(rest_rsa)?;
+            if exp_tag != 0x02 || exp_total != rest_rsa.len() || exp_bytes.is_empty() {
+                return None;
+            }
+            if exp_bytes[0] == 0x00 {
+                exp_bytes = exp_bytes.get(1..)?;
+                if exp_bytes.is_empty() {
+                    return None;
+                }
+            }
+
+            return Some(ParsedPublicKey::Rsa {
+                n: mod_bytes.to_vec(),
+                e: exp_bytes.to_vec(),
+            });
+        }
+
+        if oid_val == EC_OID {
+            let (curve_tag, curve_oid, curve_total) = parse_der_element(alg_params)?;
+            if curve_tag != 0x06 || curve_total != alg_params.len() || curve_oid != P256_CURVE_OID {
+                return None;
+            }
+            if key_bytes.len() != 65 || key_bytes[0] != 0x04 {
+                return None;
+            }
+            let mut x = [0u8; 32];
+            let mut y = [0u8; 32];
+            x.copy_from_slice(key_bytes.get(1..33)?);
+            y.copy_from_slice(key_bytes.get(33..65)?);
+            return Some(ParsedPublicKey::EcdsaP256 { x, y });
+        }
+
+        None
+    }
+
+    pub fn extract_spki_from_certificate(cert_der: &[u8]) -> Option<&[u8]> {
+        let (tag, cert_body, _) = parse_der_element(cert_der)?;
+        if tag != 0x30 {
+            return None;
+        }
+        let (tbs_tag, tbs_body, _) = parse_der_element(cert_body)?;
+        if tbs_tag != 0x30 {
+            return None;
+        }
+
+        let mut cursor = 0;
+        if cursor >= tbs_body.len() {
+            return None;
+        }
+        if tbs_body[cursor] == 0xA0 {
+            let (_, _, elem_len) = parse_der_element(&tbs_body[cursor..])?;
+            cursor += elem_len;
+        }
+        for expected_tag in [0x02u8, 0x30, 0x30, 0x30, 0x30] {
+            let (elem_tag, _, elem_len) = parse_der_element(tbs_body.get(cursor..)?)?;
+            if elem_tag != expected_tag {
+                return None;
+            }
+            cursor += elem_len;
+        }
+        let spki_slice = tbs_body.get(cursor..)?;
+        let (spki_tag, _, spki_len) = parse_der_element(spki_slice)?;
+        if spki_tag != 0x30 {
+            return None;
+        }
+        Some(&spki_slice[..spki_len])
+    }
+
+    pub fn build_test_certificate_der(spki: &[u8]) -> Vec<u8> {
+        let serial = [0x02, 0x01, 0x01];
+        let sig_algo = [
+            0x30, 0x0A, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02,
+        ];
+        let name = [
+            0x30, 0x0F, 0x31, 0x0D, 0x30, 0x0B, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0C, 0x04, b'T', b'e',
+            b's', b't',
+        ];
+        let validity = [
+            0x30, 0x1E, 0x17, 0x0D, b'2', b'4', b'0', b'1', b'0', b'1', b'0', b'0', b'0', b'0',
+            b'0', b'0', b'Z', 0x17, 0x0D, b'3', b'4', b'0', b'1', b'0', b'1', b'0', b'0', b'0',
+            b'0', b'0', b'0', b'Z',
+        ];
+
+        let mut tbs_body = Vec::new();
+        tbs_body.extend_from_slice(&serial);
+        tbs_body.extend_from_slice(&sig_algo);
+        tbs_body.extend_from_slice(&name);
+        tbs_body.extend_from_slice(&validity);
+        tbs_body.extend_from_slice(&name);
+        tbs_body.extend_from_slice(spki);
+
+        let mut tbs = Vec::new();
+        tbs.push(0x30);
+        append_der_len(&mut tbs, tbs_body.len());
+        tbs.extend_from_slice(&tbs_body);
+
+        let mut sig_val = Vec::new();
+        sig_val.push(0x03);
+        sig_val.push(65);
+        sig_val.push(0x00);
+        sig_val.resize(sig_val.len() + 64, 0xAA);
+
+        let mut cert_body = Vec::new();
+        cert_body.extend_from_slice(&tbs);
+        cert_body.extend_from_slice(&sig_algo);
+        cert_body.extend_from_slice(&sig_val);
+
+        let mut cert = Vec::new();
+        cert.push(0x30);
+        append_der_len(&mut cert, cert_body.len());
+        cert.extend_from_slice(&cert_body);
+        cert
+    }
+
+    fn append_der_len(buf: &mut Vec<u8>, len: usize) {
+        if len < 0x80 {
+            buf.push(len as u8);
+        } else if len <= 0xFF {
+            buf.push(0x81);
+            buf.push(len as u8);
+        } else if len <= 0xFFFF {
+            buf.push(0x82);
+            buf.push((len >> 8) as u8);
+            buf.push(len as u8);
+        } else {
+            buf.push(0x84);
+            buf.push((len >> 24) as u8);
+            buf.push((len >> 16) as u8);
+            buf.push((len >> 8) as u8);
+            buf.push(len as u8);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -779,10 +1976,20 @@ mod tests {
     /// artifact yields no identity either.
     #[test]
     fn the_signer_identity_is_the_digest_of_the_cert_the_artifact_carries() {
-        let cert = b"INTEROS_ACR_DETERMINISTIC_TEST_SIGNER_CERTIFICATE_V2";
         let signed_apk = create_signed_test_apk("org.whispersystems.signal", &["android.permission.INTERNET"]);
 
-        let expected = Sha256::digest(cert);
+        let (pub_x, pub_y) = pk_verify::public_key_from_private_p256(&TEST_ECDSA_PRIVKEY);
+        let mut spki = Vec::new();
+        let ec_spki_header = [
+            0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06,
+            0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04,
+        ];
+        spki.extend_from_slice(&ec_spki_header);
+        spki.extend_from_slice(&pub_x);
+        spki.extend_from_slice(&pub_y);
+        let cert_der = pk_verify::build_test_certificate_der(&spki);
+
+        let expected = Sha256::digest(&cert_der);
         let mut expected_fp = [0u8; 32];
         expected_fp.copy_from_slice(&expected);
         assert_eq!(
@@ -985,6 +2192,74 @@ mod tests {
         assert_eq!(
             parse_v2_or_v3_payload(&payload_ok, ApkSignatureScheme::V2).unwrap_err(),
             ApkError::MalformedSigningBlock
+        );
+    }
+
+    #[test]
+    fn apk_with_valid_signature_admitted() {
+        let signed_apk = create_signed_test_apk("org.whispersystems.signal", &["android.permission.INTERNET"]);
+        let details = verify_apk_admission(&signed_apk).expect("validly signed APK must be admitted");
+        assert_eq!(details.scheme, ApkSignatureScheme::V2);
+        assert_eq!(details.signers_count, 1);
+        assert_eq!(details.algorithm_id, SIG_ALGO_ECDSA_WITH_SHA256);
+
+        let signer = apk_signer_identity_checked(&signed_apk)
+            .expect("validly signed APK must yield verified signer identity");
+        assert_eq!(signer, details.primary_cert_fingerprint);
+    }
+
+    #[test]
+    fn apk_with_invalid_signature_refused_with_authenticity_reason() {
+        let mut signed_apk = create_signed_test_apk("org.whispersystems.signal", &["android.permission.INTERNET"]);
+        let bounds = find_apk_signing_block(&signed_apk).expect("signing block bounds");
+        // Corrupt the ECDSA signature bytes inside the signing block without touching
+        // the ZIP content or SignedData digest. The signature sits before the trailing
+        // SPKI (91 bytes + 4-byte len) and block footer (24 bytes).
+        let sig_byte_offset = bounds.start_offset + bounds.size - 24 - 95 - 10;
+        signed_apk[sig_byte_offset] ^= 0xFF;
+
+        let err = verify_apk_admission(&signed_apk).unwrap_err();
+        assert_eq!(err, ApkAdmissionError::SignatureVerificationFailed);
+        assert_eq!(
+            apk_signer_identity_checked(&signed_apk).unwrap_err(),
+            ApkAdmissionError::SignatureVerificationFailed
+        );
+    }
+
+    #[test]
+    fn apk_with_mismatched_content_digest_refused_with_integrity_reason() {
+        let mut signed_apk = create_signed_test_apk("org.whispersystems.signal", &["android.permission.INTERNET"]);
+        // Tamper a ZIP entry byte outside the signing block: SignedData and its
+        // cryptographic signature remain valid, so authenticity passes and content
+        // integrity fails with ContentDigestMismatch.
+        signed_apk[10] ^= 0xFF;
+
+        let err = verify_apk_admission(&signed_apk).unwrap_err();
+        assert_eq!(err, ApkAdmissionError::ContentDigestMismatch);
+        assert_eq!(
+            apk_signer_identity_checked(&signed_apk).unwrap_err(),
+            ApkAdmissionError::ContentDigestMismatch
+        );
+    }
+
+    #[test]
+    fn authenticity_and_integrity_refusal_reasons_are_distinguishable() {
+        let mut bad_sig_apk = create_signed_test_apk("org.whispersystems.signal", &["android.permission.INTERNET"]);
+        let bounds = find_apk_signing_block(&bad_sig_apk).expect("signing block bounds");
+        let sig_byte_offset = bounds.start_offset + bounds.size - 24 - 95 - 10;
+        bad_sig_apk[sig_byte_offset] ^= 0x01;
+
+        let mut bad_digest_apk = create_signed_test_apk("org.whispersystems.signal", &["android.permission.INTERNET"]);
+        bad_digest_apk[10] ^= 0x01;
+
+        let auth_err = verify_apk_admission(&bad_sig_apk).unwrap_err();
+        let integrity_err = verify_apk_admission(&bad_digest_apk).unwrap_err();
+
+        assert_eq!(auth_err, ApkAdmissionError::SignatureVerificationFailed);
+        assert_eq!(integrity_err, ApkAdmissionError::ContentDigestMismatch);
+        assert_ne!(
+            auth_err, integrity_err,
+            "signature authenticity refusal and content-digest integrity refusal must be distinct"
         );
     }
 }
