@@ -479,6 +479,29 @@ pub struct LauncherState {
     pub search_index: launcher::search::Index,
     /// What the last ranking found.
     pub search_results: launcher::search::Results,
+    /// The retrieval frame the service last answered, and the query it answered.
+    ///
+    /// WHY the query travels with the frame: a frame carries the scores the
+    /// service computed for one question. A frame answered for another question
+    /// would attribute that question's score to this one's results, so the
+    /// frame is used only for the exact query it was fetched for.
+    pub ai_frame: [u8; launcher::search::SEARCH_FRAME_MAX],
+    pub ai_frame_len: usize,
+    pub ai_frame_query: [u8; 32],
+    pub ai_frame_query_len: usize,
+    /// The query a retrieval was asked and has not answered yet.
+    pub ai_pending_query: [u8; 32],
+    pub ai_pending_query_len: usize,
+    pub ai_pending: bool,
+    /// The query the person has typed, and the tick it last changed at.
+    ///
+    /// WHY the shell remembers the typed query: a request costs one model pass
+    /// on the device, and a shell that asked on every keystroke would spend a
+    /// pass on every prefix of the question. The typed query is what says the
+    /// person has stopped typing.
+    pub ai_typed_query: [u8; 32],
+    pub ai_typed_query_len: usize,
+    pub ai_typed_tick: u64,
     /// The running tasks the switcher shows.
     pub recents_cards: [launcher::recents::Card; launcher::recents::MAX_CARDS],
     /// How many of those cards there are.
@@ -608,6 +631,16 @@ impl LauncherState {
             planned_status: 0,
             search_index: launcher::search::Index::new(),
             search_results: launcher::search::Results::new(),
+            ai_frame: [0u8; launcher::search::SEARCH_FRAME_MAX],
+            ai_frame_len: 0,
+            ai_frame_query: [0u8; 32],
+            ai_frame_query_len: 0,
+            ai_pending_query: [0u8; 32],
+            ai_pending_query_len: 0,
+            ai_pending: false,
+            ai_typed_query: [0u8; 32],
+            ai_typed_query_len: 0,
+            ai_typed_tick: 0,
             recents_cards: [launcher::recents::Card::EMPTY; launcher::recents::MAX_CARDS],
             recents_count: 0,
             activity_focus: 0,
@@ -1592,6 +1625,12 @@ fn probe_system_ai_status() -> launcher::search::AiEmbeddingStatus {
         return launcher::search::AiEmbeddingStatus::Unavailable("no VFS read authority; token prefix matching");
     }
 
+    // WHY any file counts and not only a file whose name says "embed": the
+    // install flow writes an offered file into the platform's own model slot,
+    // and the service reads the file's own declaration to decide what it is.
+    // A shell that looked for a name would call a device with a model in it
+    // weightless, and the person would see a search that cannot answer for a
+    // reason the device does not have.
     let mut model_buf = [0u8; 1024];
     let mut has_weights = false;
     for &dir in &["/system/models", "/data/models"] {
@@ -1603,10 +1642,11 @@ fn probe_system_ai_status() -> launcher::search::AiEmbeddingStatus {
                 }
                 let end = line.iter().position(|&b| b == b'|').unwrap_or(line.len());
                 let name = &line[..end];
-                if launcher::search::contains_ignore_case(name, b"embed") {
-                    has_weights = true;
-                    break;
+                if name.is_empty() {
+                    continue;
                 }
+                has_weights = true;
+                break;
             }
             if has_weights {
                 break;
@@ -1808,6 +1848,12 @@ fn rank_search_results(state: &mut LauncherState) {
         },
     );
     state.command_mode = mode;
+    // The query is copied out of the state so that the retrieval step can take
+    // the state mutably while the query is still in hand.
+    let mut owned_query = [0u8; 32];
+    let owned_len = query.len().min(owned_query.len());
+    owned_query[..owned_len].copy_from_slice(&query[..owned_len]);
+    let query = &owned_query[..owned_len];
     let ai_status = cached_ai_status();
     match ai_status {
         launcher::search::AiEmbeddingStatus::Available { .. } => {
@@ -1817,15 +1863,36 @@ fn rank_search_results(state: &mut LauncherState) {
             state.search_index.set_ai_state(launcher::search::SourceState::Unavailable(reason));
         }
     }
-    let ranker = if ai_status.is_available() && !query.is_empty() {
-        let mut frame = [0u8; launcher::search::SEARCH_FRAME_MAX];
-        if let Some(len) = launcher::search::query_service_search_frame(query, &mut frame) {
-            launcher::search::SemanticRanker::with_cached_frame(ai_status, &frame[..len])
-        } else {
-            search_ranker(ai_status)
-        }
+    let ranker = if ai_status.is_available()
+        && !query.is_empty()
+        && state.command_mode == launcher::search::CommandMode::Find
+    {
+        update_semantic_retrieval(state);
+        search_ranker(ai_status)
     } else {
         search_ranker(ai_status)
+    };
+    // WHY the frame is consulted after the retrieval step and not through the
+    // probe's availability: the frame in hand is the service's own answer for
+    // this question, and the device's own model pass takes longer than the
+    // probe's staleness bound. A shell that ranked on the probe alone would
+    // throw away every answer it received -- the answer arrives, the probe has
+    // expired, and the rows stay empty.
+    let raw_len = state.search_query_len;
+    let frame_answers = state.ai_frame_len > 0
+        && frame_answers_query(state, &state.search_query[..raw_len]);
+    let ranker = if frame_answers {
+        // WHY the AI source is ready here: the service answered this question
+        // with this frame. The source is the service, and it is here.
+        state
+            .search_index
+            .set_ai_state(launcher::search::SourceState::Ready);
+        launcher::search::SemanticRanker::with_cached_frame(
+            ai_status,
+            &state.ai_frame[..state.ai_frame_len],
+        )
+    } else {
+        ranker
     };
     state.search_results = state.search_index.search(query, &ranker);
 
@@ -1867,6 +1934,126 @@ fn rank_search_results(state: &mut LauncherState) {
         state.planned_args_len = 0;
         state.planned_status = 0;
     }
+}
+
+/// Whether the retrieval frame in hand answers the query in hand.
+///
+/// WHY the question is asked of the frame and not of the service: the frame
+/// carries the scores for one question, and a frame from another question
+/// would put this question's name on that question's numbers.
+fn frame_answers_query(state: &LauncherState, query: &[u8]) -> bool {
+    state.ai_frame_query_len == query.len()
+        && state.ai_frame_query[..state.ai_frame_query_len] == *query
+}
+
+/// The quiet period between the last keystroke and a retrieval request, in
+/// kernel ticks (1 ms each).
+///
+/// WHY a quiet period at all: the service embeds the query with the device's
+/// own engine, and every retrieval costs one model pass. Asking again while
+/// the person is still typing would spend a pass on every prefix of the
+/// question -- a question of eighteen letters would cost eighteen passes, and
+/// every one of them but the last would answer a question nobody asked.
+const AI_RETRIEVAL_QUIET_TICKS: u64 = 1500;
+
+/// Collects the retrieval answer, if it has landed, and says whether the
+/// ranking has to be run again.
+///
+/// WHY the answer is collected and not waited for: the service embeds the
+/// query with the device's own engine, which reads the whole model file again,
+/// and a shell that blocked on that would stop answering taps for the length
+/// of a model pass.
+fn poll_semantic_retrieval(state: &mut LauncherState) -> bool {
+    if !state.ai_pending {
+        return false;
+    }
+    let mut frame = [0u8; launcher::search::SEARCH_FRAME_MAX];
+    let Some(len) = launcher::search::collect_service_search_frame(&mut frame) else {
+        return false;
+    };
+    state.ai_frame[..len].copy_from_slice(&frame[..len]);
+    state.ai_frame_len = len;
+    state.ai_frame_query[..state.ai_pending_query_len]
+        .copy_from_slice(&state.ai_pending_query[..state.ai_pending_query_len]);
+    state.ai_frame_query_len = state.ai_pending_query_len;
+    state.ai_pending = false;
+    // The shell's own account of what the retrieval brought back.
+    //
+    // WHY this line and not a count in the paint: the rows the retrieval
+    // re-ranks are the platform's own entries, and the number of hits the
+    // service found is a fact about the service's answer. It is printed so
+    // that a reader of the device's transcript can see the answer arrive.
+    {
+        use core::fmt::Write;
+        let mut line = LineBuf::<160>::new();
+        let hits = launcher::search::frame_hit_count(&state.ai_frame[..len]);
+        let query_len = state.ai_frame_query_len.min(32);
+        let _ = writeln!(
+            line,
+            "[LAUNCHER] retrieval: {hits} hits for the query '{}'.",
+            core::str::from_utf8(&state.ai_frame_query[..query_len]).unwrap_or("")
+        );
+        std::log(line.as_str()).ok();
+    }
+    true
+}
+
+/// Keeps the shell's one outstanding retrieval in step with the query, and
+/// says whether an answer landed.
+///
+/// WHY the request goes out and the answer is collected later: the service
+/// embeds the query with the device's own engine, which reads the whole model
+/// file again, and a shell that blocked on that would stop answering taps for
+/// the length of a model pass. The ranking therefore continues on the lexical
+/// path until the answer lands, and the answer is used only for the question it
+/// was asked.
+fn update_semantic_retrieval(state: &mut LauncherState) -> bool {
+    let landed = poll_semantic_retrieval(state);
+
+    let query_len = state.search_query_len.min(32);
+    let mut query = [0u8; 32];
+    query[..query_len].copy_from_slice(&state.search_query[..query_len]);
+
+    if query_len == 0 {
+        state.ai_frame_len = 0;
+        state.ai_pending = false;
+        return landed;
+    }
+
+    // A query the person is still typing: the request waits for the typing to
+    // settle rather than spending a model pass on a prefix of the question.
+    if state.ai_typed_query_len != query_len
+        || state.ai_typed_query[..query_len] != query[..query_len]
+    {
+        state.ai_typed_query[..query_len].copy_from_slice(&query[..query_len]);
+        state.ai_typed_query_len = query_len;
+        state.ai_typed_tick = current_ticks();
+        return landed;
+    }
+
+    // The frame in hand already answers this question.
+    if frame_answers_query(state, &query[..query_len]) {
+        return landed;
+    }
+
+    // One request at a time: a second request would be a second model pass
+    // for a question the first one is already answering.
+    if state.ai_pending {
+        return landed;
+    }
+
+    let now = current_ticks();
+    if now.saturating_sub(state.ai_typed_tick) < AI_RETRIEVAL_QUIET_TICKS {
+        return landed;
+    }
+
+    if launcher::search::send_service_search_request(&query[..query_len]) {
+        state.ai_pending_query[..query_len].copy_from_slice(&query[..query_len]);
+        state.ai_pending_query_len = query_len;
+        state.ai_pending = true;
+    }
+
+    landed
 }
 
 /// Whether a package is one of the shell's own parts.
@@ -6085,6 +6272,22 @@ pub extern "C" fn _start() -> ! {
                 }
                 refresh_notifications(&mut state);
                 refresh_open_shade(surface, &mut state);
+                // The retrieval answer, when it lands, re-ranks the search.
+                //
+                // WHY this is on the tick and not only on a keystroke: the
+                // service's answer arrives after the person stopped typing, and
+                // a shell that only asked on a keystroke would leave the answer
+                // on the floor -- the results would keep the lexical ordering
+                // for as long as the field was open.
+                //
+                // WHY the tick also asks: the request waits for the typing to
+                // settle, and a person who stops typing does not press a key.
+                // The shell asks on the beat after the quiet period, not on the
+                // keystroke that ended the question.
+                if state.current_view == ViewMode::Search && update_semantic_retrieval(&mut state) {
+                    rank_search_results(&mut state);
+                    present_dirty(surface, &state, Dirty::SearchQuery);
+                }
                 if refresh_ticks % 10 == 0 {
                     if let Ok(volume) = std::audio_query_volume() {
                         let volume_now = volume.min(100) as u8;

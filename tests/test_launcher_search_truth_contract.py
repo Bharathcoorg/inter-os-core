@@ -421,3 +421,117 @@ def test_the_placeholder_line_contract_can_fail():
         assert any(f.startswith(f"{tag}:") for f in faults), (
             f"the detector does not catch a surface that {label}: {faults}"
         )
+
+
+# -----------------------------------------------------------------------------
+# The retrieval the launcher asks the platform for
+# -----------------------------------------------------------------------------
+#
+# Three claims the launcher made about its own retrieval that it had not earned.
+# It asked the inference service for every search, because the test it used to
+# decide whether the search service was there compared a peer id with an alias,
+# and an alias is never a peer -- so the check was always false and the search
+# service that holds the corpus was never asked. It asked the service for a
+# fresh answer on every keystroke, and waited for it, so a shell that a person
+# typed into stopped answering taps for the length of a model pass. And it read
+# the model's weights only from files whose name said "embed", so a device with
+# a model installed in the platform's own slot was told it had no weights.
+
+
+def test_the_search_service_is_asked_by_what_the_registry_says_is_running():
+    entries = code(ENTRIES)
+    assert "pub fn service_can_answer(service_id: u8) -> bool" in entries, (
+        "the launcher has to be able to ask the registry whether a service is "
+        "there to answer; that is the question the alias could not answer"
+    )
+    assert "service_list" in entries, (
+        "the registry's service list is what publishes a service's state"
+    )
+    assert "service_can_answer(interos_std::ai::SERVICE_SEARCH)" in entries, (
+        "the search service holds the corpus, so the launcher has to ask it "
+        "when the registry says it is there"
+    )
+    assert (
+        "service_peer_matches(interos_std::ai::SERVICE_SEARCH, "
+        "interos_std::ai::SERVICE_SEARCH_TASK_ID)"
+    ) not in entries, (
+        "a peer match compares a task id with the task a service is registered "
+        "as, and the search service's id is an alias; the check is always false"
+    )
+
+
+def test_the_keystroke_path_does_not_wait_for_the_service():
+    shell = code(INDEX)
+    ranking = re.search(r"fn rank_search_results\(.*?\n\}", shell, re.DOTALL)
+    assert ranking, "the shell no longer has one ranking function"
+    body = ranking.group(0)
+    assert "update_semantic_retrieval" in body, (
+        "the ranking has to keep the shell's one outstanding retrieval in step "
+        "with the query"
+    )
+    assert "event_poll" not in body, (
+        "the ranking may not wait for the service: a shell that waited would "
+        "stop answering taps for the length of a model pass"
+    )
+    assert "receive_any" not in body, (
+        "the ranking may not block on the service's answer; the answer is "
+        "collected when it lands"
+    )
+
+
+def test_a_frame_is_used_only_for_the_query_it_was_asked_for():
+    shell = code(INDEX)
+    assert "fn frame_answers_query(" in shell, (
+        "the frame carries the scores for one question, so the shell has to be "
+        "able to say which question a frame in hand answered"
+    )
+    assert "frame_answers_query(state," in shell, (
+        "the ranking has to ask the question before it ranks with a frame"
+    )
+    assert "ai_frame_query" in shell, (
+        "the frame has to travel with the query it answered"
+    )
+
+
+def test_the_answer_is_collected_when_it_lands_and_not_only_on_a_keystroke():
+    shell = code(INDEX)
+    assert "fn poll_semantic_retrieval(" in shell, (
+        "the answer arrives after the person stopped typing, so the shell has "
+        "to be able to collect it without a keystroke"
+    )
+    assert "update_semantic_retrieval(&mut state)" in shell, (
+        "the tick has to collect the answer; a shell that only asked on a "
+        "keystroke would leave the answer on the floor"
+    )
+
+
+def test_the_request_waits_for_the_typing_to_settle():
+    shell = code(INDEX)
+    assert "ai_typed_query" in shell, (
+        "a request costs one model pass on the device, so the shell has to "
+        "know what the person has typed and when it last changed"
+    )
+    assert "AI_RETRIEVAL_QUIET_TICKS" in shell, (
+        "the request waits for the typing to settle rather than spending a "
+        "model pass on every prefix of the question"
+    )
+    assert "if state.ai_pending {" in shell, (
+        "one request at a time: a second request would be a second model pass "
+        "for a question the first one is already answering"
+    )
+
+
+def test_a_model_in_the_platform_slot_counts_as_weights():
+    shell = code(INDEX)
+    probe = re.search(r"fn probe_system_ai_status\(.*?\n\}", shell, re.DOTALL)
+    assert probe, "the shell no longer probes the platform for model weights"
+    body = probe.group(0)
+    assert 'contains_ignore_case(name, b"embed")' not in body, (
+        "a file's name is not what says what the file is; the install flow "
+        "writes any offered file into the platform's own model slot, and a "
+        "shell that looked for a name called a device with a model in it "
+        "weightless"
+    )
+    assert "/data/models" in body, (
+        "the platform's own model slot is where an installed model lives"
+    )

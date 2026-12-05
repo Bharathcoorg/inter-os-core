@@ -467,9 +467,6 @@ pub const SEARCH_FRAME_MAX: usize =
 /// The Matryoshka width the query asks for, matching the lexical fallback's 128-D
 /// projection so a service score and a lexical score share one scale.
 const SEARCH_TARGET_DIM: u32 = 128;
-/// The cooperative wait, in kernel ticks, for the service's reply to land before
-/// the ranking falls back to the lexical path.
-const SEARCH_REPLY_POLL_TICKS: u32 = 50;
 
 /// Frames a real `AiSearchRequest` -- the four-field header the service parses,
 /// then the query bytes -- into `out`, returning the length written.
@@ -498,6 +495,24 @@ pub fn frame_search_request(query: &[u8], out: &mut [u8]) -> usize {
     out[SEARCH_REQUEST_HDR..SEARCH_REQUEST_HDR + query_len]
         .copy_from_slice(&query[..query_len]);
     SEARCH_REQUEST_HDR + query_len
+}
+
+/// How many hits a reply frame carries, or zero when it carries none.
+///
+/// WHY the count is read from the frame and not remembered: the count is the
+/// service's own answer, and a shell that kept its own copy of it would be
+/// reporting a number it made up rather than one the service sent.
+pub fn frame_hit_count(frame: &[u8]) -> usize {
+    if frame.len() < SEARCH_REPLY_HDR {
+        return 0;
+    }
+    let resp = unsafe {
+        core::ptr::read_unaligned(frame.as_ptr() as *const interos_std::ai::AiInferenceResponse)
+    };
+    if resp.status != interos_std::ai::STATUS_SUCCESS {
+        return 0;
+    }
+    (resp.output_dim as usize).min(SEARCH_MAX_HITS)
 }
 
 /// The real per-entry similarity the service reported for `entry`, or `None`.
@@ -586,6 +601,23 @@ pub fn lexical_similarity(query: &[u8], entry: &Entry) -> i16 {
 impl Ranker for SemanticRanker {
     fn score(&self, query: &[u8], entry: &Entry) -> Option<u32> {
         let base_score = self.exact.score(query, entry);
+        // WHY the frame is consulted before the status: a frame in hand is the
+        // service's own answer for one question. A probe that has gone stale
+        // says the device may no longer hold a model; it does not un-answer an
+        // answer that has already arrived. The device's own model pass reads
+        // the whole model file again and takes longer than the probe's
+        // staleness bound, so an answer that arrived on time would be thrown
+        // away by a shell that ranked on the probe alone.
+        if self.frame_len > 0 {
+            // When a frame was pre-fetched for this query generation, score against the frame
+            // in-memory with zero IPC roundtrips! This enforces the rule: ONE semantic retrieval
+            // request per query generation, never one per candidate.
+            let sim = match service_hit_score(&self.frame[..self.frame_len], entry) {
+                Some(sim) => sim,
+                None => lexical_similarity(query, entry),
+            };
+            return semantic_score(base_score, sim);
+        }
         if !self.ai_status.is_available() {
             // Under the Platform Truth Contract, when the AI daemon or weights are absent,
             // we must never fabricate synthetic embeddings or scores. We honestly execute
@@ -593,58 +625,82 @@ impl Ranker for SemanticRanker {
             return base_score;
         }
 
-        // When a frame was pre-fetched for this query generation, score against the frame
-        // in-memory with zero IPC roundtrips! This enforces the rule: ONE semantic retrieval
-        // request per query generation, never one per candidate.
-        let sim = if self.frame_len > 0 {
-            match service_hit_score(&self.frame[..self.frame_len], entry) {
-                Some(sim) => sim,
-                None => lexical_similarity(query, entry),
-            }
-        } else {
-            // Under the Platform Truth Contract and strict interactive frame budget,
-            // we NEVER perform synchronous per-candidate IPC calls inside the inner ranking loop.
-            // When no pre-fetched semantic frame is available yet, score using fast in-memory
-            // lexical similarity and await the background async frame response.
-            lexical_similarity(query, entry)
-        };
-        semantic_score(base_score, sim)
+        // Under the Platform Truth Contract and strict interactive frame budget,
+        // we NEVER perform synchronous per-candidate IPC calls inside the inner ranking loop.
+        // When no pre-fetched semantic frame is available yet, score using fast in-memory
+        // lexical similarity and await the background async frame response.
+        semantic_score(base_score, lexical_similarity(query, entry))
     }
 }
 
-/// Sends a single framed search request for the query to the search/inference service
-/// and receives the complete hit frame into `out_frame`.
-pub fn query_service_search_frame(query: &[u8], out_frame: &mut [u8; SEARCH_FRAME_MAX]) -> Option<usize> {
+/// Whether the registry says the service is there to answer a question.
+///
+/// WHY the service list and not a peer match: a peer match compares a task id
+/// with the task a service is registered as, and the registry does not publish
+/// task ids. The list publishes the state, which is the question this asks.
+///
+/// WHY "failed" counts as there: a service that is busy for longer than the
+/// heartbeat's window is marked failed by the supervisor while it works -- one
+/// embedding pass over a published file takes far longer than that -- and it
+/// revives itself with its next heartbeat. A shell that read "failed" as
+/// "gone" would answer the query from a service that holds no corpus at all:
+/// the one service that cannot answer it.
+pub fn service_can_answer(service_id: u8) -> bool {
+    let mut service_buf = [0u8; 1024];
+    let Ok(n) = interos_std::service_list(&mut service_buf) else {
+        return false;
+    };
+    let payload = &service_buf[..n.min(service_buf.len())];
+    for line in payload.split(|&b| b == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split(|&b| b == b'|');
+        let Some(id_bytes) = parts.next() else { continue };
+        let Some(_abi_bytes) = parts.next() else { continue };
+        let Some(state_bytes) = parts.next() else { continue };
+        let Ok(id_str) = core::str::from_utf8(id_bytes) else { continue };
+        let Ok(id) = id_str.trim().parse::<u8>() else { continue };
+        if id != service_id {
+            continue;
+        }
+        return state_bytes == b"Running"
+            || state_bytes == b"running"
+            || state_bytes == b"Failed"
+            || state_bytes == b"failed";
+    }
+    false
+}
+
+/// Sends one framed search request to the service that owns the corpus.
+///
+/// WHY the search service first: it holds the documents and answers with the
+/// corpus it embedded. The inference service is the fallback, and the two
+/// answer with the same frame.
+pub fn send_service_search_request(query: &[u8]) -> bool {
     let mut req_buf = [0u8; 64];
     let req_len = frame_search_request(query, &mut req_buf);
     if req_len == 0 {
-        return None;
+        return false;
     }
 
-    // Try searchd first (ServiceId 13), fallback to aid (ServiceId 12)
-    let target = if interos_std::service_peer_matches(interos_std::ai::SERVICE_SEARCH, interos_std::ai::SERVICE_SEARCH_TASK_ID) {
+    let target = if service_can_answer(interos_std::ai::SERVICE_SEARCH) {
         interos_std::ai::SERVICE_SEARCH_TASK_ID
     } else {
         interos_std::ai::SERVICE_INFERENCE_TASK_ID
     };
 
-    if interos_std::ipc_send(
-        target,
-        interos_std::ai::MSG_TYPE_SEARCH,
-        &req_buf[..req_len],
-    )
-    .is_err()
-    {
-        return None;
-    }
+    interos_std::ipc_send(target, interos_std::ai::MSG_TYPE_SEARCH, &req_buf[..req_len]).is_ok()
+}
 
-    // Give the service a bounded moment to answer; the wait is cooperative and
-    // returns at once when the platform reports no event (as on a host test).
-    let _ = interos_std::event_poll(
-        interos_std::EVENT_IPC_MSG | interos_std::EVENT_SHM_READABLE,
-        SEARCH_REPLY_POLL_TICKS,
-    );
-
+/// Collects a retrieval frame that has arrived, without waiting for one.
+///
+/// WHY the answer is collected and not waited for: the service embeds the
+/// query with the device's own engine, and that run reads the whole model file
+/// again. A shell that blocked on it would stop answering taps for the length
+/// of a model pass, so the request goes out, the shell keeps ranking with what
+/// it has, and the answer is collected when it lands.
+pub fn collect_service_search_frame(out_frame: &mut [u8; SEARCH_FRAME_MAX]) -> Option<usize> {
     let mut rx_buf = [0u8; 64];
     let (sender, msg_type, rx_len) = interos_std::ipc::receive_any(&mut rx_buf).ok()?;
     if !interos_std::service_peer_matches(interos_std::ai::SERVICE_INFERENCE, sender)
@@ -682,14 +738,6 @@ pub fn query_service_search_frame(query: &[u8], out_frame: &mut [u8; SEARCH_FRAM
     };
 
     Some(frame_len)
-}
-
-/// Sends a framed search query to the search service and returns the score for `entry`.
-#[allow(dead_code)]
-fn query_service_similarity(query: &[u8], entry: &Entry) -> Option<i16> {
-    let mut frame = [0u8; SEARCH_FRAME_MAX];
-    let frame_len = query_service_search_frame(query, &mut frame)?;
-    service_hit_score(&frame[..frame_len], entry)
 }
 
 /// Maps an action query into a tool ID and its argument slice for Do mode.

@@ -1163,6 +1163,34 @@ fn a_reply_with_no_per_entry_score_falls_back_to_lexical_not_a_constant() {
 }
 
 #[test]
+fn an_answer_that_has_arrived_outranks_a_probe_that_has_gone_stale() {
+    use crate::search::{AiEmbeddingStatus, SemanticRanker};
+
+    let (frame, len) = search_reply_frame(&[(b"/storage/alpha.txt", 23065)]);
+    let frame = &frame[..len];
+    let entry = Entry::new(SearchKind::File, b"alpha.txt", b"", b"/storage/alpha.txt");
+    let query = b"a question the lexical path cannot answer";
+
+    // WHY the probe is expired here: the device's own model pass reads the whole
+    // model file again and takes longer than the probe's staleness bound, so an
+    // answer that arrives on time finds the probe expired. The frame is the
+    // service's own answer, and it must still be used.
+    let stale = AiEmbeddingStatus::Unavailable(
+        "no answered AI probe within the staleness bound; token prefix matching",
+    );
+    let answered = SemanticRanker::with_cached_frame(stale, frame);
+    let score = answered
+        .score(query, &entry)
+        .expect("the service's own score must be used");
+    assert!(score > 0, "the frame's score must reach the row");
+
+    // Without the frame the same expired probe leaves the labelled exact path,
+    // which this question does not answer.
+    let unanswered = SemanticRanker::new(stale);
+    assert_eq!(unanswered.score(query, &entry), None);
+}
+
+#[test]
 fn the_search_request_carries_a_real_header() {
     use crate::search::frame_search_request;
     use interos_std::ai::AiSearchRequest;
