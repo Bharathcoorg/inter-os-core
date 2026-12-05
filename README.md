@@ -297,6 +297,7 @@ For experimental bring-up and image documentation, see [docs/PHYSICAL_HARDWARE_F
 
 ### Reliability & Platform Specifications
 - [Platform Reality Contract](docs/PLATFORM_REALITY_CONTRACT.md) — canonical implementation vs. verification terminology.
+- [Cryptography Architecture](docs/CRYPTOGRAPHY_ARCHITECTURE.md) — post-quantum readiness, hybrid signature envelope, and key exchange architecture.
 - [System Architecture](docs/ARCHITECTURE.md) — deep-dive into microkernel isolation, IPC, and security.
 - [QEMU Phone Platform](docs/QEMU_PHONE_PLATFORM.md) — virtual hardware and transport specification.
 - [RAPP Package Format](docs/RAPP_FORMAT.md) — deterministic binary package specification.
