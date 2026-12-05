@@ -24,6 +24,10 @@ use crate::crypto::hmac::HmacSha256;
 use crate::crypto::sha256::Sha256;
 use crate::crypto::sha384::Sha384;
 use crate::crypto::x25519::{x25519, x25519_base};
+use interos_pqc::{
+    ml_kem_768_decapsulate, ml_kem_768_keygen, ML_KEM_768_CT_LEN, ML_KEM_768_DK_LEN,
+    ML_KEM_768_EK_LEN, ML_KEM_768_SS_LEN,
+};
 
 pub const HANDSHAKE_CLIENT_HELLO: u8 = 1;
 pub const HANDSHAKE_SERVER_HELLO: u8 = 2;
@@ -40,12 +44,25 @@ pub const EXT_KEY_SHARE: u16 = 0x0033;
 
 pub const TLS_CIPHER_CHACHA20_POLY1305_SHA256: u16 = 0x1303;
 pub const GROUP_X25519: u16 = 0x001d;
+/// Hybrid post-quantum / classical key exchange group X25519MLKEM768 (IANA 0x11EC = 4588,
+/// RFC 10024 / RFC 9954).
+///
+/// Harvest-now-decrypt-later caveat: negotiating X25519MLKEM768 protects new
+/// sessions' key exchange against future quantum decryption of recorded
+/// handshakes, but it does NOT retroactively protect traffic recorded before
+/// hybrid key exchange was enabled. Session authentication also remains
+/// classical until post-quantum signature schemes are implemented.
+pub const GROUP_X25519_MLKEM768: u16 = 0x11ec;
+pub const X25519_KEY_LEN: usize = 32;
+pub const X25519_MLKEM768_CLIENT_SHARE_LEN: usize = ML_KEM_768_EK_LEN + X25519_KEY_LEN;
+pub const X25519_MLKEM768_SERVER_SHARE_LEN: usize = ML_KEM_768_CT_LEN + X25519_KEY_LEN;
 pub const TLS_VERSION_1_3: u16 = 0x0304;
 
 /// One source of truth for the groups: this exact list is what the ClientHello
 /// writes into `supported_groups` and what a ServerHello `key_share` is checked
-/// against. A group here is a group we can do X25519 math for, and vice versa.
-pub const SUPPORTED_GROUPS: [u16; 1] = [GROUP_X25519];
+/// against. `GROUP_X25519_MLKEM768` (`0x11EC`) is preferred, with
+/// `GROUP_X25519` (`0x001D`) fallback if the peer only supports classical X25519.
+pub const SUPPORTED_GROUPS: [u16; 2] = [GROUP_X25519_MLKEM768, GROUP_X25519];
 
 /// One source of truth for the cipher suites: advertised and accepted from the
 /// same list.
@@ -55,15 +72,11 @@ pub const SUPPORTED_CIPHER_SUITES: [u16; 1] = [TLS_CIPHER_CHACHA20_POLY1305_SHA2
 /// and required of a ServerHello.
 pub const SUPPORTED_VERSIONS: [u16; 1] = [TLS_VERSION_1_3];
 
-/// The ClientHello carries exactly one `key_share` entry, derived from the
-/// single X25519 private key of this client. Adding a group to the advertised
-/// list requires a matching key share, so it is refused at compile time.
-const _: () = assert!(SUPPORTED_GROUPS.len() == 1);
-
 /// Worst-case ClientHello body length: every fixed field, every extension
-/// this client writes, and a maximum-length SNI name.
+/// this client writes (including both X25519MLKEM768 and X25519 key shares),
+/// and a maximum-length SNI name.
 ///
-/// WHY this exists: the body is written into a fixed 512-byte stack buffer. A
+/// WHY this exists: the body is written into a fixed 2048-byte stack buffer. A
 /// future extension that pushed the encoding past that buffer would panic the
 /// guest mid-handshake instead of refusing the connection, so the bound is
 /// checked at compile time rather than discovered on a device.
@@ -77,16 +90,18 @@ const MAX_CLIENT_HELLO_BODY_LEN: usize = 2 /* legacy_version */
     + 1 /* compression method */
     + 2 /* extensions length */
     + 4 /* supported_versions extension */
+    + 1 /* supported_versions list length */
     + 2 * SUPPORTED_VERSIONS.len()
     + 4 /* supported_groups extension */
+    + 2 /* supported_groups list length */
     + 2 * SUPPORTED_GROUPS.len()
     + 4 /* signature_algorithms extension */
+    + 2 /* signature_algorithms list length */
     + 2 * SUPPORTED_SIG_SCHEMES.len()
     + 4 /* key_share extension */
     + 2 /* key_share list length */
-    + 2 /* key_share group */
-    + 2 /* key_share key length */
-    + 32 /* key_share key */
+    + (2 + 2 + X25519_MLKEM768_CLIENT_SHARE_LEN) /* X25519MLKEM768 key_share entry */
+    + (2 + 2 + X25519_KEY_LEN) /* X25519 fallback key_share entry */
     + 4 /* server_name extension */
     + 2 /* server_name list length */
     + 1 /* host_name type */
@@ -94,7 +109,7 @@ const MAX_CLIENT_HELLO_BODY_LEN: usize = 2 /* legacy_version */
     + MAX_REFERENCE_IDENTITY_LEN;
 
 /// The ClientHello body buffer must be able to hold the worst case.
-const _: () = assert!(MAX_CLIENT_HELLO_BODY_LEN <= 512);
+const _: () = assert!(MAX_CLIENT_HELLO_BODY_LEN <= 2048);
 
 /// Deepest certificate chain this client will walk before failing closed.
 pub const MAX_CHAIN_DEPTH: usize = 4;
@@ -134,6 +149,11 @@ pub struct HandshakeClient {
     pub client_private_key: [u8; 32],
     pub client_public_key: [u8; 32],
     pub server_public_key: [u8; 32],
+    pub mlkem_ek: [u8; ML_KEM_768_EK_LEN],
+    mlkem_dk: [u8; ML_KEM_768_DK_LEN],
+    mlkem_ct: [u8; ML_KEM_768_CT_LEN],
+    mlkem_ready: bool,
+    pub negotiated_group: u16,
     pub client_handshake_traffic_secret: [u8; 32],
     pub server_handshake_traffic_secret: [u8; 32],
     pub client_application_traffic_secret: [u8; 32],
@@ -149,8 +169,49 @@ pub struct HandshakeClient {
 }
 
 impl HandshakeClient {
-    /// Creates a new handshake state machine with the given client private key.
+    /// Creates a new handshake state machine with the given client X25519 private key
+    /// and fresh TRNG entropy for the ML-KEM-768 keypair.
     pub fn new(client_private_key: [u8; 32]) -> Self {
+        let mut seed = [0u8; 64];
+        let entropy_ok = crate::get_random(&mut seed).is_ok() && seed != [0u8; 64];
+        let mut d = [0u8; 32];
+        let mut z = [0u8; 32];
+        d.copy_from_slice(&seed[..32]);
+        z.copy_from_slice(&seed[32..64]);
+        crate::crypto::zeroize_slice(&mut seed);
+
+        let (mlkem_ek, mlkem_dk, mlkem_ready) = if entropy_ok {
+            match ml_kem_768_keygen(&d, &z) {
+                Ok((ek, dk)) => (ek, dk, true),
+                Err(_) => ([0u8; ML_KEM_768_EK_LEN], [0u8; ML_KEM_768_DK_LEN], false),
+            }
+        } else {
+            ([0u8; ML_KEM_768_EK_LEN], [0u8; ML_KEM_768_DK_LEN], false)
+        };
+        crate::crypto::zeroize_slice(&mut d);
+        crate::crypto::zeroize_slice(&mut z);
+
+        Self::from_parts(client_private_key, mlkem_ek, mlkem_dk, mlkem_ready)
+    }
+
+    /// Creates a handshake state machine with explicit ML-KEM-768 `(d, z)` keygen seeds
+    /// (for deterministic testing).
+    pub fn new_with_mlkem_seed(
+        client_private_key: [u8; 32],
+        d: &[u8; 32],
+        z: &[u8; 32],
+    ) -> Result<Self, TlsError> {
+        let (mlkem_ek, mlkem_dk) =
+            ml_kem_768_keygen(d, z).map_err(|_| TlsError::KeyDerivationError)?;
+        Ok(Self::from_parts(client_private_key, mlkem_ek, mlkem_dk, true))
+    }
+
+    fn from_parts(
+        client_private_key: [u8; 32],
+        mlkem_ek: [u8; ML_KEM_768_EK_LEN],
+        mlkem_dk: [u8; ML_KEM_768_DK_LEN],
+        mlkem_ready: bool,
+    ) -> Self {
         let client_public_key = x25519_base(&client_private_key);
         Self {
             state: HandshakeState::Initial,
@@ -162,6 +223,11 @@ impl HandshakeClient {
             client_private_key,
             client_public_key,
             server_public_key: [0u8; 32],
+            mlkem_ek,
+            mlkem_dk,
+            mlkem_ct: [0u8; ML_KEM_768_CT_LEN],
+            mlkem_ready,
+            negotiated_group: 0,
             client_handshake_traffic_secret: [0u8; 32],
             server_handshake_traffic_secret: [0u8; 32],
             client_application_traffic_secret: [0u8; 32],
@@ -198,12 +264,36 @@ impl HandshakeClient {
     /// so the client can never advertise a scheme it cannot verify nor accept
     /// one it did not advertise. A hostname that is empty or longer than the
     /// wire field allows is rejected instead of being silently dropped from SNI.
+    /// Writes one `KeyShareEntry` for `group` into `out` and returns bytes written.
+    fn write_key_share_entry(&self, group: u16, out: &mut [u8]) -> usize {
+        match group {
+            GROUP_X25519_MLKEM768 => {
+                out[0..2].copy_from_slice(&GROUP_X25519_MLKEM768.to_be_bytes());
+                out[2..4].copy_from_slice(&(X25519_MLKEM768_CLIENT_SHARE_LEN as u16).to_be_bytes());
+                out[4..4 + ML_KEM_768_EK_LEN].copy_from_slice(&self.mlkem_ek);
+                out[4 + ML_KEM_768_EK_LEN..4 + X25519_MLKEM768_CLIENT_SHARE_LEN]
+                    .copy_from_slice(&self.client_public_key);
+                4 + X25519_MLKEM768_CLIENT_SHARE_LEN
+            }
+            GROUP_X25519 => {
+                out[0..2].copy_from_slice(&GROUP_X25519.to_be_bytes());
+                out[2..4].copy_from_slice(&(X25519_KEY_LEN as u16).to_be_bytes());
+                out[4..4 + X25519_KEY_LEN].copy_from_slice(&self.client_public_key);
+                4 + X25519_KEY_LEN
+            }
+            _ => 0,
+        }
+    }
+
     pub fn encode_client_hello(
         &mut self,
         random: &[u8; 32],
         sni_hostname: Option<&str>,
         out: &mut [u8],
     ) -> Result<usize, TlsError> {
+        if !self.mlkem_ready {
+            return Err(TlsError::Unavailable);
+        }
         let host_bytes: &[u8] = match sni_hostname {
             Some(host) => {
                 if host.is_empty() || host.len() > MAX_REFERENCE_IDENTITY_LEN {
@@ -214,7 +304,7 @@ impl HandshakeClient {
             None => &[],
         };
 
-        let mut body = [0u8; 512];
+        let mut body = [0u8; 2048];
         let mut pos = 0;
 
         // legacy_version = 0x0303
@@ -292,28 +382,28 @@ impl HandshakeClient {
             pos += 2;
         }
 
-        // 4. key_share: exactly one entry for the single advertised group
+        // 4. key_share: one entry per advertised group (X25519MLKEM768 + X25519 fallback).
         //
         // RFC 8446 Section 4.2.8 declares this extension's content as
         // `KeyShareEntry client_shares<1..2^16-1>`. The vector's two prefix
         // bytes belong to the extension's content but NOT to the vector's own
-        // length, so the entry's size is the vector length and the content is
-        // that size plus the prefix. Counting the prefix in both made a peer
-        // read a 34-byte key, step over the next extension's header and refuse
-        // the hello with illegal_parameter before looking at any set we advertise.
-        let ks_entry_len = 2 + 2 + self.client_public_key.len();
+        // length, so the vector length is the sum of the entry sizes and the
+        // extension content length is that size plus the 2-byte prefix.
         body[pos..pos + 2].copy_from_slice(&EXT_KEY_SHARE.to_be_bytes());
         pos += 2;
-        body[pos..pos + 2].copy_from_slice(&(2 + ks_entry_len as u16).to_be_bytes());
+        let ks_ext_len_offset = pos;
         pos += 2;
-        body[pos..pos + 2].copy_from_slice(&(ks_entry_len as u16).to_be_bytes());
+        let ks_list_len_offset = pos;
         pos += 2;
-        body[pos..pos + 2].copy_from_slice(&SUPPORTED_GROUPS[0].to_be_bytes());
-        pos += 2;
-        body[pos..pos + 2].copy_from_slice(&(self.client_public_key.len() as u16).to_be_bytes());
-        pos += 2;
-        body[pos..pos + self.client_public_key.len()].copy_from_slice(&self.client_public_key);
-        pos += self.client_public_key.len();
+        let ks_entries_start = pos;
+        for &group in SUPPORTED_GROUPS.iter() {
+            pos += self.write_key_share_entry(group, &mut body[pos..]);
+        }
+        let ks_list_len = pos - ks_entries_start;
+        body[ks_list_len_offset..ks_list_len_offset + 2]
+            .copy_from_slice(&(ks_list_len as u16).to_be_bytes());
+        body[ks_ext_len_offset..ks_ext_len_offset + 2]
+            .copy_from_slice(&((2 + ks_list_len) as u16).to_be_bytes());
 
         // 5. Optional SNI: the reference identity we will verify names against
         if !host_bytes.is_empty() {
@@ -341,7 +431,7 @@ impl HandshakeClient {
         let body_len = pos;
 
         // Handshake header: msg_type (1 byte) + length (3 bytes)
-        let mut hs_msg = [0u8; 516];
+        let mut hs_msg = [0u8; 2052];
         hs_msg[0] = HANDSHAKE_CLIENT_HELLO;
         hs_msg[1] = (body_len >> 16) as u8;
         hs_msg[2] = (body_len >> 8) as u8;
@@ -457,26 +547,51 @@ impl HandshakeClient {
                     found_version = true;
                 }
             } else if ext_type == EXT_KEY_SHARE {
-                // KeyShareEntry: group (2 bytes) + key_exchange length (2 bytes) + key (32 bytes)
-                if ext_data.len() >= 36 {
+                // KeyShareEntry: group (2 bytes) + key_exchange length (2 bytes) + key_exchange
+                if ext_data.len() >= 4 {
                     let group = u16::from_be_bytes([ext_data[0], ext_data[1]]);
                     let key_len = u16::from_be_bytes([ext_data[2], ext_data[3]]) as usize;
                     // A server picking a group we never advertised is a hard
                     // rejection: accepted groups == advertised groups.
-                    if SUPPORTED_GROUPS.contains(&group) && key_len == self.server_public_key.len()
-                    {
-                        // Reject a small-order/zero peer share before any state
-                        // changes: the DHE output would carry no entropy, and a
-                        // refused handshake must leave no trace.
-                        let candidate: [u8; 32] = ext_data[4..4 + key_len]
-                            .try_into()
-                            .map_err(|_| TlsError::BadHandshakeMessage)?;
-                        if x25519(&self.client_private_key, &candidate) == [0u8; 32] {
-                            return Err(TlsError::KeyDerivationError);
+                    if SUPPORTED_GROUPS.contains(&group) && ext_data.len() == 4 + key_len {
+                        match group {
+                            GROUP_X25519_MLKEM768
+                                if key_len == X25519_MLKEM768_SERVER_SHARE_LEN =>
+                            {
+                                let ct_slice = &ext_data[4..4 + ML_KEM_768_CT_LEN];
+                                let x25519_slice = &ext_data[4 + ML_KEM_768_CT_LEN..4 + key_len];
+                                let candidate: [u8; 32] = x25519_slice
+                                    .try_into()
+                                    .map_err(|_| TlsError::BadHandshakeMessage)?;
+                                // Reject a small-order/zero X25519 peer share before any state
+                                // changes: the ECDH component would carry no entropy.
+                                let mut check_dhe = x25519(&self.client_private_key, &candidate);
+                                let is_zero = check_dhe == [0u8; 32];
+                                crate::crypto::zeroize_slice(&mut check_dhe);
+                                if is_zero {
+                                    return Err(TlsError::KeyDerivationError);
+                                }
+                                self.mlkem_ct.copy_from_slice(ct_slice);
+                                self.server_public_key.copy_from_slice(&candidate);
+                                self.negotiated_group = GROUP_X25519_MLKEM768;
+                                found_key_share = true;
+                            }
+                            GROUP_X25519 if key_len == X25519_KEY_LEN => {
+                                let candidate: [u8; 32] = ext_data[4..4 + key_len]
+                                    .try_into()
+                                    .map_err(|_| TlsError::BadHandshakeMessage)?;
+                                let mut check_dhe = x25519(&self.client_private_key, &candidate);
+                                let is_zero = check_dhe == [0u8; 32];
+                                crate::crypto::zeroize_slice(&mut check_dhe);
+                                if is_zero {
+                                    return Err(TlsError::KeyDerivationError);
+                                }
+                                self.server_public_key.copy_from_slice(&candidate);
+                                self.negotiated_group = GROUP_X25519;
+                                found_key_share = true;
+                            }
+                            _ => {}
                         }
-                        self.server_public_key
-                            .copy_from_slice(&ext_data[4..4 + key_len]);
-                        found_key_share = true;
                     }
                 }
             } else {
@@ -500,21 +615,46 @@ impl HandshakeClient {
     }
 
     fn derive_handshake_keys(&mut self) -> Result<(), TlsError> {
-        // 1. Shared secret via X25519. An all-zero result means the peer's
+        // 1. Classical X25519 shared secret. An all-zero result means the peer's
         // share was a small-order point (or the zero key): the ECDH output
         // carries no entropy, so the handshake aborts before any derivation
         // rather than building keys an attacker can also compute.
-        let dhe = x25519(&self.client_private_key, &self.server_public_key);
+        let mut dhe = x25519(&self.client_private_key, &self.server_public_key);
         if dhe == [0u8; 32] {
+            crate::crypto::zeroize_slice(&mut dhe);
             return Err(TlsError::KeyDerivationError);
         }
 
         // 2. Early Secret = HKDF-Extract(0, 0)
-        let early_secret = hkdf_extract(&[0u8; 32], &[0u8; 32]);
+        let mut early_secret = hkdf_extract(&[0u8; 32], &[0u8; 32]);
 
-        // 3. Handshake Secret = HKDF-Extract(Derive-Secret(Early Secret, "derived", ""), DHE)
-        let derived_early = derive_secret(&early_secret, b"derived", &empty_hash());
-        let handshake_secret = hkdf_extract(&derived_early, &dhe);
+        // 3. Handshake Secret = HKDF-Extract(Derive-Secret(Early Secret, "derived", ""), IKM)
+        // For X25519MLKEM768 (0x11EC), IKM is 64 bytes: mlkem_ss[32] || x25519_ss[32] (ML-KEM first).
+        // For X25519 fallback (0x001D), IKM is 32 bytes: x25519_ss[32].
+        let mut derived_early = derive_secret(&early_secret, b"derived", &empty_hash());
+        let mut handshake_secret = if self.negotiated_group == GROUP_X25519_MLKEM768 {
+            let mut mlkem_ss = match ml_kem_768_decapsulate(&self.mlkem_dk, &self.mlkem_ct) {
+                Ok(ss) => ss,
+                Err(_) => {
+                    crate::crypto::zeroize_slice(&mut dhe);
+                    crate::crypto::zeroize_slice(&mut early_secret);
+                    crate::crypto::zeroize_slice(&mut derived_early);
+                    return Err(TlsError::KeyDerivationError);
+                }
+            };
+            let mut hybrid_ikm = [0u8; ML_KEM_768_SS_LEN + X25519_KEY_LEN];
+            hybrid_ikm[..ML_KEM_768_SS_LEN].copy_from_slice(&mlkem_ss);
+            hybrid_ikm[ML_KEM_768_SS_LEN..].copy_from_slice(&dhe);
+            let hs = hkdf_extract(&derived_early, &hybrid_ikm);
+            crate::crypto::zeroize_slice(&mut mlkem_ss);
+            crate::crypto::zeroize_slice(&mut hybrid_ikm);
+            hs
+        } else {
+            hkdf_extract(&derived_early, &dhe)
+        };
+        crate::crypto::zeroize_slice(&mut dhe);
+        crate::crypto::zeroize_slice(&mut early_secret);
+        crate::crypto::zeroize_slice(&mut derived_early);
 
         // 4. Traffic secrets derived with Transcript-Hash(ClientHello || ServerHello)
         let th = self.transcript.finalize();
@@ -556,10 +696,14 @@ impl HandshakeClient {
 
         // Store handshake secret in temporary slot for master secret derivation later
         // We can store master secret derivation base:
-        let derived_hs = derive_secret(&handshake_secret, b"derived", &empty_hash());
-        let master_secret = hkdf_extract(&derived_hs, &[0u8; 32]);
+        let mut derived_hs = derive_secret(&handshake_secret, b"derived", &empty_hash());
+        let mut master_secret = hkdf_extract(&derived_hs, &[0u8; 32]);
         // We cache master secret in self.client_application_traffic_secret temporarily
         self.client_application_traffic_secret = master_secret;
+
+        crate::crypto::zeroize_slice(&mut handshake_secret);
+        crate::crypto::zeroize_slice(&mut derived_hs);
+        crate::crypto::zeroize_slice(&mut master_secret);
 
         Ok(())
     }
@@ -942,6 +1086,8 @@ impl HandshakeClient {
 impl Drop for HandshakeClient {
     fn drop(&mut self) {
         crate::crypto::zeroize_slice(&mut self.client_private_key);
+        crate::crypto::zeroize_slice(&mut self.mlkem_dk);
+        crate::crypto::zeroize_slice(&mut self.mlkem_ct);
         crate::crypto::zeroize_slice(&mut self.client_handshake_traffic_secret);
         crate::crypto::zeroize_slice(&mut self.server_handshake_traffic_secret);
         crate::crypto::zeroize_slice(&mut self.client_application_traffic_secret);
@@ -954,5 +1100,523 @@ impl Drop for HandshakeClient {
         crate::crypto::zeroize_slice(&mut self.client_application_iv);
         crate::crypto::zeroize_slice(&mut self.server_application_key);
         crate::crypto::zeroize_slice(&mut self.server_application_iv);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tls::certificate::{
+        CertificateVerifier, ParsedCertificate, SIG_SCHEME_ED25519,
+    };
+    use interos_pqc::{ml_kem_768_check_ek, ml_kem_768_encapsulate};
+
+    struct PinnedHybridVerifier<'a> {
+        expected_cert_der: &'a [u8],
+    }
+
+    impl<'a> CertificateVerifier for PinnedHybridVerifier<'a> {
+        fn verify_certificate(&self, cert: &ParsedCertificate) -> Result<(), TlsError> {
+            if cert.raw == self.expected_cert_der {
+                Ok(())
+            } else {
+                Err(TlsError::CertificateVerificationFailed)
+            }
+        }
+        fn check_validity_window(&self, cert: &ParsedCertificate) -> Result<(), TlsError> {
+            cert.check_validity_at(1_750_000_000)
+        }
+        fn verify_trust_anchor(&self, cert: &ParsedCertificate) -> Result<(), TlsError> {
+            self.verify_certificate(cert)
+        }
+        fn verify_reaches_trust_store(&self, cert: &ParsedCertificate) -> Result<(), TlsError> {
+            self.verify_certificate(cert)
+        }
+        fn reference_identity(&self) -> Option<&str> {
+            Some("hybrid.test")
+        }
+        fn verify_server_signature(
+            &self,
+            public_key: &[u8],
+            algorithm: u16,
+            context_and_hash: &[u8],
+            signature: &[u8],
+        ) -> Result<(), TlsError> {
+            if algorithm == SIG_SCHEME_ED25519
+                && public_key.len() == 32
+                && signature.len() == 64
+                && !context_and_hash.is_empty()
+            {
+                Ok(())
+            } else {
+                Err(TlsError::InvalidSignature)
+            }
+        }
+    }
+
+    fn build_server_hello_msg(group: u16, key_share: &[u8], out: &mut [u8]) -> usize {
+        let mut body = [0u8; 1280];
+        let mut pos = 0;
+        body[pos..pos + 2].copy_from_slice(&0x0303u16.to_be_bytes());
+        pos += 2;
+        body[pos..pos + 32].fill(0x5au8);
+        pos += 32;
+        body[pos] = 0;
+        pos += 1;
+        body[pos..pos + 2].copy_from_slice(&TLS_CIPHER_CHACHA20_POLY1305_SHA256.to_be_bytes());
+        pos += 2;
+        body[pos] = 0;
+        pos += 1;
+
+        let ext_len_offset = pos;
+        pos += 2;
+
+        // supported_versions = TLS 1.3
+        body[pos..pos + 2].copy_from_slice(&EXT_SUPPORTED_VERSIONS.to_be_bytes());
+        pos += 2;
+        body[pos..pos + 2].copy_from_slice(&2u16.to_be_bytes());
+        pos += 2;
+        body[pos..pos + 2].copy_from_slice(&TLS_VERSION_1_3.to_be_bytes());
+        pos += 2;
+
+        // key_share
+        let ks_ext_len = 4 + key_share.len();
+        body[pos..pos + 2].copy_from_slice(&EXT_KEY_SHARE.to_be_bytes());
+        pos += 2;
+        body[pos..pos + 2].copy_from_slice(&(ks_ext_len as u16).to_be_bytes());
+        pos += 2;
+        body[pos..pos + 2].copy_from_slice(&group.to_be_bytes());
+        pos += 2;
+        body[pos..pos + 2].copy_from_slice(&(key_share.len() as u16).to_be_bytes());
+        pos += 2;
+        body[pos..pos + key_share.len()].copy_from_slice(key_share);
+        pos += key_share.len();
+
+        let ext_len = pos - ext_len_offset - 2;
+        body[ext_len_offset..ext_len_offset + 2].copy_from_slice(&(ext_len as u16).to_be_bytes());
+
+        out[0] = HANDSHAKE_SERVER_HELLO;
+        out[1] = (pos >> 16) as u8;
+        out[2] = (pos >> 8) as u8;
+        out[3] = (pos & 0xff) as u8;
+        out[4..4 + pos].copy_from_slice(&body[..pos]);
+        4 + pos
+    }
+
+    fn extract_hybrid_client_share(ch_record: &[u8]) -> ([u8; ML_KEM_768_EK_LEN], [u8; 32]) {
+        // Record header (5) + Handshake header (4) + legacy_version (2) + random (32) + session_id (33)
+        let hs = &ch_record[5..];
+        let body = &hs[4..];
+        let mut cur = 2 + 32 + 1 + body[34] as usize;
+        let cs_len = u16::from_be_bytes([body[cur], body[cur + 1]]) as usize;
+        cur += 2 + cs_len;
+        let comp_len = body[cur] as usize;
+        cur += 1 + comp_len;
+        let ext_total = u16::from_be_bytes([body[cur], body[cur + 1]]) as usize;
+        cur += 2;
+        let ext_end = cur + ext_total;
+        while cur + 4 <= ext_end {
+            let ext_type = u16::from_be_bytes([body[cur], body[cur + 1]]);
+            let ext_len = u16::from_be_bytes([body[cur + 2], body[cur + 3]]) as usize;
+            cur += 4;
+            if ext_type == EXT_KEY_SHARE {
+                let list_len = u16::from_be_bytes([body[cur], body[cur + 1]]) as usize;
+                let mut pos = cur + 2;
+                let list_end = pos + list_len;
+                while pos + 4 <= list_end {
+                    let group = u16::from_be_bytes([body[pos], body[pos + 1]]);
+                    let key_len = u16::from_be_bytes([body[pos + 2], body[pos + 3]]) as usize;
+                    pos += 4;
+                    if group == GROUP_X25519_MLKEM768 {
+                        assert_eq!(key_len, X25519_MLKEM768_CLIENT_SHARE_LEN);
+                        let mut ek = [0u8; ML_KEM_768_EK_LEN];
+                        let mut x_pub = [0u8; 32];
+                        ek.copy_from_slice(&body[pos..pos + ML_KEM_768_EK_LEN]);
+                        x_pub.copy_from_slice(
+                            &body[pos + ML_KEM_768_EK_LEN..pos + X25519_MLKEM768_CLIENT_SHARE_LEN],
+                        );
+                        return (ek, x_pub);
+                    }
+                    pos += key_len;
+                }
+            }
+            cur += ext_len;
+        }
+        panic!("X25519MLKEM768 key_share not found in ClientHello");
+    }
+
+    fn build_test_cert_der() -> ([u8; 256], usize) {
+        let mut tbs = [0u8; 200];
+        let mut p = 0;
+        // [0] v3
+        tbs[p..p + 5].copy_from_slice(&[0xa0, 0x03, 0x02, 0x01, 0x02]);
+        p += 5;
+        // serial 1
+        tbs[p..p + 3].copy_from_slice(&[0x02, 0x01, 0x01]);
+        p += 3;
+        // sig alg Ed25519
+        tbs[p..p + 7].copy_from_slice(&[0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70]);
+        p += 7;
+        // issuer: CN=hybrid.test
+        let cn = b"hybrid.test";
+        let atv_len = 5 + 2 + cn.len();
+        let rdn_len = 2 + atv_len;
+        let name_len = 2 + rdn_len;
+        tbs[p..p + 6].copy_from_slice(&[0x30, name_len as u8, 0x31, rdn_len as u8, 0x30, atv_len as u8]);
+        p += 6;
+        tbs[p..p + 5].copy_from_slice(&[0x06, 0x03, 0x55, 0x04, 0x03]);
+        p += 5;
+        tbs[p] = 0x0c; // UTF8String
+        tbs[p + 1] = cn.len() as u8;
+        p += 2;
+        tbs[p..p + cn.len()].copy_from_slice(cn);
+        p += cn.len();
+        // validity: 2020-01-01 to 2035-01-01
+        let t1 = b"200101000000Z";
+        let t2 = b"350101000000Z";
+        tbs[p..p + 2].copy_from_slice(&[0x30, (2 + t1.len() + 2 + t2.len()) as u8]);
+        p += 2;
+        tbs[p..p + 2].copy_from_slice(&[0x17, t1.len() as u8]);
+        p += 2;
+        tbs[p..p + t1.len()].copy_from_slice(t1);
+        p += t1.len();
+        tbs[p..p + 2].copy_from_slice(&[0x17, t2.len() as u8]);
+        p += 2;
+        tbs[p..p + t2.len()].copy_from_slice(t2);
+        p += t2.len();
+        // subject: same as issuer
+        tbs[p..p + 6].copy_from_slice(&[0x30, name_len as u8, 0x31, rdn_len as u8, 0x30, atv_len as u8]);
+        p += 6;
+        tbs[p..p + 5].copy_from_slice(&[0x06, 0x03, 0x55, 0x04, 0x03]);
+        p += 5;
+        tbs[p] = 0x0c;
+        tbs[p + 1] = cn.len() as u8;
+        p += 2;
+        tbs[p..p + cn.len()].copy_from_slice(cn);
+        p += cn.len();
+        // subjectPublicKeyInfo: Ed25519 + 32-byte key
+        tbs[p..p + 12].copy_from_slice(&[
+            0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+        ]);
+        p += 12;
+        tbs[p..p + 32].fill(0x44);
+        p += 32;
+        // extensions [3] EXPLICIT SEQUENCE { SAN { dNSName "hybrid.test" } }
+        let san_val_len = 2 + cn.len();
+        let san_seq_len = 2 + san_val_len;
+        let ext_len = 5 + 2 + san_seq_len;
+        let exts_seq_len = 2 + ext_len;
+        let exts_tag_len = 2 + exts_seq_len;
+        tbs[p..p + 6].copy_from_slice(&[
+            0xa3,
+            exts_tag_len as u8,
+            0x30,
+            exts_seq_len as u8,
+            0x30,
+            ext_len as u8,
+        ]);
+        p += 6;
+        tbs[p..p + 5].copy_from_slice(&[0x06, 0x03, 0x55, 0x1d, 0x11]); // 2.5.29.17 SAN
+        p += 5;
+        tbs[p..p + 4].copy_from_slice(&[0x04, san_seq_len as u8, 0x30, san_val_len as u8]);
+        p += 4;
+        tbs[p..p + 2].copy_from_slice(&[0x82, cn.len() as u8]);
+        p += 2;
+        tbs[p..p + cn.len()].copy_from_slice(cn);
+        p += cn.len();
+
+        // Wrap in outer Certificate SEQUENCE: tbs + sigAlg(7) + sigBitString(67)
+        // Use 0x81 1-byte long length for tbs and outer cert!
+        let mut cert = [0u8; 256];
+        let mut cp = 0;
+        let tbs_tl = 3 + p;
+        let outer_content = tbs_tl + 7 + 67;
+        cert[cp..cp + 3].copy_from_slice(&[0x30, 0x81, outer_content as u8]);
+        cp += 3;
+        cert[cp..cp + 3].copy_from_slice(&[0x30, 0x81, p as u8]);
+        cp += 3;
+        cert[cp..cp + p].copy_from_slice(&tbs[..p]);
+        cp += p;
+        cert[cp..cp + 7].copy_from_slice(&[0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70]);
+        cp += 7;
+        cert[cp..cp + 3].copy_from_slice(&[0x03, 0x41, 0x00]);
+        cp += 3;
+        cert[cp..cp + 64].fill(0x22);
+        cp += 64;
+        (cert, cp)
+    }
+
+    fn build_cert_hs_msg(cert_der: &[u8], out: &mut [u8]) -> usize {
+        let list_len = 3 + cert_der.len() + 2;
+        let body_len = 1 + 3 + list_len;
+        out[0] = HANDSHAKE_CERTIFICATE;
+        out[1] = (body_len >> 16) as u8;
+        out[2] = (body_len >> 8) as u8;
+        out[3] = (body_len & 0xff) as u8;
+        out[4] = 0;
+        out[5] = (list_len >> 16) as u8;
+        out[6] = (list_len >> 8) as u8;
+        out[7] = (list_len & 0xff) as u8;
+        out[8] = (cert_der.len() >> 16) as u8;
+        out[9] = (cert_der.len() >> 8) as u8;
+        out[10] = (cert_der.len() & 0xff) as u8;
+        out[11..11 + cert_der.len()].copy_from_slice(cert_der);
+        out[11 + cert_der.len()] = 0;
+        out[12 + cert_der.len()] = 0;
+        4 + body_len
+    }
+
+    #[test]
+    fn hybrid_x25519_mlkem768_handshake_and_1rtt_finished_succeeds() {
+        let d = [0x11u8; 32];
+        let z = [0x22u8; 32];
+        let mut hs = HandshakeClient::new_with_mlkem_seed([0x33u8; 32], &d, &z).unwrap();
+
+        let mut ch_record = [0u8; 2060];
+        let ch_len = hs
+            .encode_client_hello(&[0x44u8; 32], Some("hybrid.test"), &mut ch_record)
+            .expect("ClientHello must encode");
+
+        let (ek, client_x_pub) = extract_hybrid_client_share(&ch_record[..ch_len]);
+        assert_eq!(ek, hs.mlkem_ek);
+        assert_eq!(client_x_pub, hs.client_public_key);
+
+        // Server-side helper: validate ek per FIPS 203 §7.2, encapsulate, and compute X25519
+        ml_kem_768_check_ek(&ek).expect("server must accept valid client ek");
+        let coins = [0x55u8; 32];
+        let (ct, mlkem_ss) = ml_kem_768_encapsulate(&ek, &coins).unwrap();
+        let server_x_priv = [0x66u8; 32];
+        let server_x_pub = x25519_base(&server_x_priv);
+        let x25519_ss = x25519(&server_x_priv, &client_x_pub);
+        assert_ne!(x25519_ss, [0u8; 32]);
+
+        let mut server_share = [0u8; X25519_MLKEM768_SERVER_SHARE_LEN];
+        server_share[..ML_KEM_768_CT_LEN].copy_from_slice(&ct);
+        server_share[ML_KEM_768_CT_LEN..].copy_from_slice(&server_x_pub);
+
+        let mut sh_msg = [0u8; 1300];
+        let sh_len = build_server_hello_msg(GROUP_X25519_MLKEM768, &server_share, &mut sh_msg);
+        hs.process_server_hello(&sh_msg[..sh_len])
+            .expect("ServerHello with 0x11EC must succeed");
+        assert_eq!(hs.negotiated_group, GROUP_X25519_MLKEM768);
+
+        // Server-side key schedule: 64-byte IKM = mlkem_ss[32] || x25519_ss[32] (ML-KEM FIRST!)
+        let mut server_transcript = Sha256::new();
+        server_transcript.update(&ch_record[5..ch_len]);
+        server_transcript.update(&sh_msg[..sh_len]);
+        let th_sh = server_transcript.finalize();
+
+        let mut expected_ikm = [0u8; 64];
+        expected_ikm[..32].copy_from_slice(&mlkem_ss);
+        expected_ikm[32..].copy_from_slice(&x25519_ss);
+
+        let early_secret = hkdf_extract(&[0u8; 32], &[0u8; 32]);
+        let derived_early = derive_secret(&early_secret, b"derived", &empty_hash());
+        let handshake_secret = hkdf_extract(&derived_early, &expected_ikm);
+        let server_c_hs = derive_secret(&handshake_secret, b"c hs traffic", &th_sh);
+        let server_s_hs = derive_secret(&handshake_secret, b"s hs traffic", &th_sh);
+
+        assert_eq!(hs.client_handshake_traffic_secret, server_c_hs);
+        assert_eq!(hs.server_handshake_traffic_secret, server_s_hs);
+
+        // Complete 1-RTT handshake through Server Finished & Client Finished
+        let ee_msg = [HANDSHAKE_ENCRYPTED_EXTENSIONS, 0, 0, 2, 0, 0];
+        server_transcript.update(&ee_msg);
+        hs.process_encrypted_extensions(&ee_msg).unwrap();
+
+        let (cert_der, cert_der_len) = build_test_cert_der();
+        let verifier = PinnedHybridVerifier {
+            expected_cert_der: &cert_der[..cert_der_len],
+        };
+        let mut cert_msg = [0u8; 300];
+        let cert_msg_len = build_cert_hs_msg(&cert_der[..cert_der_len], &mut cert_msg);
+        server_transcript.update(&cert_msg[..cert_msg_len]);
+        let leaf = hs
+            .process_certificate(&cert_msg[..cert_msg_len], &verifier, "hybrid.test")
+            .unwrap();
+
+        let mut cv_msg = [0u8; 72];
+        cv_msg[0] = HANDSHAKE_CERTIFICATE_VERIFY;
+        cv_msg[3] = 68;
+        cv_msg[4..6].copy_from_slice(&SIG_SCHEME_ED25519.to_be_bytes());
+        cv_msg[6..8].copy_from_slice(&64u16.to_be_bytes());
+        cv_msg[8..72].fill(0x77);
+        server_transcript.update(&cv_msg);
+        hs.process_certificate_verify(&cv_msg, leaf.spki_public_key, &verifier)
+            .unwrap();
+
+        // Server Finished
+        let mut s_fin_key = [0u8; 32];
+        hkdf_expand_label(&server_s_hs, b"finished", &[], &mut s_fin_key).unwrap();
+        let th_cv = server_transcript.finalize();
+        let s_verify = HmacSha256::compute(&s_fin_key, &th_cv);
+        let mut s_fin_msg = [0u8; 36];
+        s_fin_msg[0] = HANDSHAKE_FINISHED;
+        s_fin_msg[3] = 32;
+        s_fin_msg[4..36].copy_from_slice(&s_verify);
+        server_transcript.update(&s_fin_msg);
+        hs.process_server_finished(&s_fin_msg)
+            .expect("Server Finished must verify under hybrid 64-byte IKM");
+        assert_eq!(hs.state, HandshakeState::ServerFinishedReceived);
+
+        // Client Finished (1-RTT)
+        let mut c_hs_cipher = RecordCipher::new(hs.client_handshake_key, hs.client_handshake_iv);
+        let mut c_fin_record = [0u8; 128];
+        let c_fin_len = hs
+            .encode_client_finished(&mut c_hs_cipher, &mut c_fin_record)
+            .unwrap();
+        assert_eq!(hs.state, HandshakeState::Connected);
+
+        let mut server_c_key = [0u8; 32];
+        let mut server_c_iv = [0u8; 12];
+        hkdf_expand_label(&server_c_hs, b"key", &[], &mut server_c_key).unwrap();
+        hkdf_expand_label(&server_c_hs, b"iv", &[], &mut server_c_iv).unwrap();
+        let mut server_recv_hs = RecordCipher::new(server_c_key, server_c_iv);
+        let mut plain = [0u8; 64];
+        let (ct_type, plain_len) = server_recv_hs
+            .decrypt_record(&c_fin_record[..c_fin_len], &mut plain)
+            .expect("server must decrypt Client Finished");
+        assert_eq!(ct_type, ContentType::Handshake);
+        assert_eq!(plain_len, 36);
+    }
+
+    #[test]
+    fn hybrid_corrupted_mlkem_ciphertext_causes_implicit_rejection_and_finished_failure() {
+        let mut hs = HandshakeClient::new_with_mlkem_seed(
+            [0x33u8; 32],
+            &[0x11u8; 32],
+            &[0x22u8; 32],
+        )
+        .unwrap();
+        let mut ch_record = [0u8; 2060];
+        let ch_len = hs
+            .encode_client_hello(&[0x44u8; 32], Some("hybrid.test"), &mut ch_record)
+            .unwrap();
+        let (ek, client_x_pub) = extract_hybrid_client_share(&ch_record[..ch_len]);
+
+        let (mut ct, mlkem_ss) = ml_kem_768_encapsulate(&ek, &[0x55u8; 32]).unwrap();
+        let server_x_priv = [0x66u8; 32];
+        let server_x_pub = x25519_base(&server_x_priv);
+        let x25519_ss = x25519(&server_x_priv, &client_x_pub);
+
+        // Corrupt ciphertext -> client decapsulates via implicit rejection to a different secret
+        ct[0] ^= 0xff;
+        let mut server_share = [0u8; X25519_MLKEM768_SERVER_SHARE_LEN];
+        server_share[..ML_KEM_768_CT_LEN].copy_from_slice(&ct);
+        server_share[ML_KEM_768_CT_LEN..].copy_from_slice(&server_x_pub);
+
+        let mut sh_msg = [0u8; 1300];
+        let sh_len = build_server_hello_msg(GROUP_X25519_MLKEM768, &server_share, &mut sh_msg);
+        hs.process_server_hello(&sh_msg[..sh_len]).unwrap();
+
+        let mut server_transcript = Sha256::new();
+        server_transcript.update(&ch_record[5..ch_len]);
+        server_transcript.update(&sh_msg[..sh_len]);
+        let th_sh = server_transcript.finalize();
+
+        let mut server_ikm = [0u8; 64];
+        server_ikm[..32].copy_from_slice(&mlkem_ss);
+        server_ikm[32..].copy_from_slice(&x25519_ss);
+        let early_secret = hkdf_extract(&[0u8; 32], &[0u8; 32]);
+        let derived_early = derive_secret(&early_secret, b"derived", &empty_hash());
+        let handshake_secret = hkdf_extract(&derived_early, &server_ikm);
+        let server_s_hs = derive_secret(&handshake_secret, b"s hs traffic", &th_sh);
+        assert_ne!(hs.server_handshake_traffic_secret, server_s_hs);
+
+        let ee_msg = [HANDSHAKE_ENCRYPTED_EXTENSIONS, 0, 0, 2, 0, 0];
+        server_transcript.update(&ee_msg);
+        hs.process_encrypted_extensions(&ee_msg).unwrap();
+
+        let (cert_der, cert_der_len) = build_test_cert_der();
+        let verifier = PinnedHybridVerifier {
+            expected_cert_der: &cert_der[..cert_der_len],
+        };
+        let mut cert_msg = [0u8; 300];
+        let cert_msg_len = build_cert_hs_msg(&cert_der[..cert_der_len], &mut cert_msg);
+        server_transcript.update(&cert_msg[..cert_msg_len]);
+        let leaf = hs
+            .process_certificate(&cert_msg[..cert_msg_len], &verifier, "hybrid.test")
+            .unwrap();
+
+        let mut cv_msg = [0u8; 72];
+        cv_msg[0] = HANDSHAKE_CERTIFICATE_VERIFY;
+        cv_msg[3] = 68;
+        cv_msg[4..6].copy_from_slice(&SIG_SCHEME_ED25519.to_be_bytes());
+        cv_msg[6..8].copy_from_slice(&64u16.to_be_bytes());
+        cv_msg[8..72].fill(0x77);
+        server_transcript.update(&cv_msg);
+        hs.process_certificate_verify(&cv_msg, leaf.spki_public_key, &verifier)
+            .unwrap();
+
+        let mut s_fin_key = [0u8; 32];
+        hkdf_expand_label(&server_s_hs, b"finished", &[], &mut s_fin_key).unwrap();
+        let th_cv = server_transcript.finalize();
+        let s_verify = HmacSha256::compute(&s_fin_key, &th_cv);
+        let mut s_fin_msg = [0u8; 36];
+        s_fin_msg[0] = HANDSHAKE_FINISHED;
+        s_fin_msg[3] = 32;
+        s_fin_msg[4..36].copy_from_slice(&s_verify);
+
+        assert_eq!(
+            hs.process_server_finished(&s_fin_msg),
+            Err(TlsError::VerifyDataMismatch)
+        );
+    }
+
+    #[test]
+    fn hybrid_all_zero_x25519_shared_secret_is_refused() {
+        let mut hs = HandshakeClient::new_with_mlkem_seed(
+            [0x33u8; 32],
+            &[0x11u8; 32],
+            &[0x22u8; 32],
+        )
+        .unwrap();
+        let mut ch_record = [0u8; 2060];
+        let ch_len = hs
+            .encode_client_hello(&[0x44u8; 32], Some("hybrid.test"), &mut ch_record)
+            .unwrap();
+        let (ek, _) = extract_hybrid_client_share(&ch_record[..ch_len]);
+        let (ct, _) = ml_kem_768_encapsulate(&ek, &[0x55u8; 32]).unwrap();
+
+        // All-zero X25519 peer public key forces an all-zero X25519 shared secret
+        let mut server_share = [0u8; X25519_MLKEM768_SERVER_SHARE_LEN];
+        server_share[..ML_KEM_768_CT_LEN].copy_from_slice(&ct);
+        // server_share[ML_KEM_768_CT_LEN..] stays [0u8; 32]
+
+        let mut sh_msg = [0u8; 1300];
+        let sh_len = build_server_hello_msg(GROUP_X25519_MLKEM768, &server_share, &mut sh_msg);
+        assert_eq!(
+            hs.process_server_hello(&sh_msg[..sh_len]),
+            Err(TlsError::KeyDerivationError)
+        );
+        assert_eq!(hs.state, HandshakeState::ClientHelloSent);
+    }
+
+    #[test]
+    fn hybrid_unrequested_or_wrong_group_is_refused() {
+        let mut hs = HandshakeClient::new_with_mlkem_seed(
+            [0x33u8; 32],
+            &[0x11u8; 32],
+            &[0x22u8; 32],
+        )
+        .unwrap();
+        let mut ch_record = [0u8; 2060];
+        hs.encode_client_hello(&[0x44u8; 32], Some("hybrid.test"), &mut ch_record)
+            .unwrap();
+
+        // Unrequested group 0x001E (X448)
+        let mut sh_msg = [0u8; 256];
+        let sh_len = build_server_hello_msg(0x001e, &[0x99u8; 56], &mut sh_msg);
+        assert_eq!(
+            hs.process_server_hello(&sh_msg[..sh_len]),
+            Err(TlsError::BadHandshakeMessage)
+        );
+
+        // Wrong key_share length for 0x11EC (32 bytes instead of 1120)
+        let sh_len_bad = build_server_hello_msg(GROUP_X25519_MLKEM768, &[0x99u8; 32], &mut sh_msg);
+        assert_eq!(
+            hs.process_server_hello(&sh_msg[..sh_len_bad]),
+            Err(TlsError::BadHandshakeMessage)
+        );
     }
 }

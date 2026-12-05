@@ -818,6 +818,17 @@ fn fetch_over_tls(
         let _ = std::tcp_close(connection);
         return outcome;
     }
+    // Draw 64 bytes of TRNG entropy for the hybrid X25519MLKEM768 key exchange
+    // (d || z seeds for ML-KEM-768 keygen) and refuse if the TRNG is unavailable.
+    let mut hybrid_entropy = [0u8; 64];
+    if std::get_random(&mut hybrid_entropy).is_err() || hybrid_entropy == [0u8; 64] {
+        std::crypto::zeroize_slice(&mut hybrid_entropy);
+        std::crypto::zeroize_slice(&mut private_key);
+        outcome.kind = FetchErrorKind::TlsEntropyRefused;
+        let _ = std::tcp_close(connection);
+        return outcome;
+    }
+    std::crypto::zeroize_slice(&mut hybrid_entropy);
 
     let config = match tls::TlsConfig::new(
         host_str,

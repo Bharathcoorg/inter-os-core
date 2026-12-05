@@ -14,9 +14,9 @@ use super::certificate::{
 use super::client::{TlsClientSession, TlsConfig};
 use super::ed25519::Sha512;
 use super::handshake::{
-    HandshakeClient, HandshakeState, HANDSHAKE_CERTIFICATE, HANDSHAKE_CERTIFICATE_VERIFY,
-    HANDSHAKE_ENCRYPTED_EXTENSIONS, HANDSHAKE_FINISHED, MAX_CHAIN_DEPTH, SUPPORTED_GROUPS,
-    TLS_CIPHER_CHACHA20_POLY1305_SHA256, TLS_VERSION_1_3,
+    HandshakeClient, HandshakeState, GROUP_X25519, HANDSHAKE_CERTIFICATE,
+    HANDSHAKE_CERTIFICATE_VERIFY, HANDSHAKE_ENCRYPTED_EXTENSIONS, HANDSHAKE_FINISHED,
+    MAX_CHAIN_DEPTH, SUPPORTED_GROUPS, TLS_CIPHER_CHACHA20_POLY1305_SHA256, TLS_VERSION_1_3,
 };
 use super::TlsError;
 
@@ -593,7 +593,7 @@ fn tls_client_hello_advertises_the_supported_scheme_list() {
         private_key: [0x77; 32],
         verifier: &verifier,
     });
-    let mut out = [0u8; 512];
+    let mut out = [0u8; 2048];
     let len = session.start_handshake(&mut out).unwrap();
     assert!(len > 0);
 
@@ -743,7 +743,7 @@ fn tls_client_hello_advertises_exactly_the_verifiable_sets() {
         private_key: [0x77; 32],
         verifier: &verifier,
     });
-    let mut out = [0u8; 1024];
+    let mut out = [0u8; 2048];
     let len = session.start_handshake(&mut out).unwrap();
     let record = &out[..len];
 
@@ -824,7 +824,7 @@ fn tls_client_hello_extension_lengths_cover_exactly_their_bytes() {
         private_key: [0x77; 32],
         verifier: &verifier,
     });
-    let mut out = [0u8; 1024];
+    let mut out = [0u8; 2048];
     let len = session.start_handshake(&mut out).unwrap();
     let record = &out[..len];
 
@@ -871,21 +871,28 @@ fn tls_client_hello_extension_lengths_cover_exactly_their_bytes() {
 
     let ks = key_share_at.expect("the hello must advertise a key_share");
     assert!(
-        ks + 38 <= record.len(),
+        ks + 1258 <= record.len(),
         "the key_share content the hello declares is not in the record"
     );
     let vector_len = u16::from_be_bytes([record[ks], record[ks + 1]]) as usize;
-    let key_len = u16::from_be_bytes([record[ks + 4], record[ks + 5]]) as usize;
+    let first_key_len = u16::from_be_bytes([record[ks + 4], record[ks + 5]]) as usize;
+    let second_key_len =
+        u16::from_be_bytes([record[ks + 6 + first_key_len + 2], record[ks + 6 + first_key_len + 3]])
+            as usize;
     assert_eq!(
-        key_len, 32,
-        "the advertised group is x25519, whose share is 32 bytes"
+        first_key_len, 1216,
+        "the preferred group is X25519MLKEM768, whose client share is 1216 bytes"
     );
     assert_eq!(
-        vector_len, 36,
-        "client_shares counts its entries (2+2+32), not its own two prefix bytes"
+        second_key_len, 32,
+        "the fallback group is x25519, whose share is 32 bytes"
     );
     assert_eq!(
-        key_share_declared, 38,
+        vector_len, 1256,
+        "client_shares counts its entries ((2+2+1216)+(2+2+32)), not its own two prefix bytes"
+    );
+    assert_eq!(
+        key_share_declared, 1258,
         "the key_share extension covers the vector prefix once"
     );
 }
@@ -905,7 +912,7 @@ fn tls_rejects_server_key_share_for_unadvertised_group() {
 fn tls_accepts_server_key_share_for_advertised_group() {
     let mut hs = HandshakeClient::new([0x11u8; 32]);
     hs.state = HandshakeState::ClientHelloSent;
-    let (msg, len) = build_server_hello(SUPPORTED_GROUPS[0]);
+    let (msg, len) = build_server_hello(GROUP_X25519);
     assert!(hs.process_server_hello(&msg[..len]).is_ok());
 }
 
@@ -1489,7 +1496,7 @@ fn tls_client_hello_omits_server_name_for_an_ip_reference_identity() {
         private_key: [0x77; 32],
         verifier: &verifier,
     });
-    let mut out = [0u8; 1024];
+    let mut out = [0u8; 2048];
     let len = session
         .start_handshake(&mut out)
         .expect("an IP reference identity may still start a handshake");
@@ -1505,7 +1512,7 @@ fn tls_client_hello_omits_server_name_for_an_ip_reference_identity() {
         private_key: [0x77; 32],
         verifier: &dns_verifier,
     });
-    let mut dns_out = [0u8; 1024];
+    let mut dns_out = [0u8; 2048];
     let dns_len = dns_session.start_handshake(&mut dns_out).unwrap();
     assert!(dns_out[..dns_len].windows(11).any(|w| w == b"interos.org"));
 }
@@ -1617,7 +1624,7 @@ fn tls_client_hello_requires_the_whole_record_to_fit_the_buffer() {
         private_key: [0x77; 32],
         verifier: &verifier,
     });
-    let mut buf = [0u8; 1024];
+    let mut buf = [0u8; 2048];
     let needed = session
         .start_handshake(&mut buf)
         .expect("a full-size buffer must emit a ClientHello");
@@ -1631,7 +1638,7 @@ fn tls_client_hello_requires_the_whole_record_to_fit_the_buffer() {
         private_key: [0x77; 32],
         verifier: &verifier,
     });
-    let mut scratch = [0u8; 1024];
+    let mut scratch = [0u8; 2048];
     assert_eq!(
         s2.start_handshake(&mut scratch[..needed - 1]),
         Err(TlsError::BufferTooSmall)
@@ -1839,7 +1846,7 @@ fn tls_rejects_server_hello_for_an_unadvertised_cipher_suite_or_version() {
     let mut hs3 = HandshakeClient::new([0x11u8; 32]);
     hs3.state = HandshakeState::ClientHelloSent;
     let (msg3, len3) = build_server_hello_with(
-        SUPPORTED_GROUPS[0],
+        GROUP_X25519,
         TLS_CIPHER_CHACHA20_POLY1305_SHA256,
         TLS_VERSION_1_3,
     );
@@ -2940,16 +2947,16 @@ mod zero_shared_secret {
     /// The standard ServerHello fixture with an explicit 32-byte key_share,
     /// so refusal can be attributed to the key alone.
     fn server_hello_with_key(server_key: &[u8; 32]) -> ([u8; 180], usize) {
-        let (mut msg, len) = build_server_hello(SUPPORTED_GROUPS[0]);
+        let (mut msg, len) = build_server_hello(GROUP_X25519);
         // The key_exchange bytes are the last 32 bytes of the message body.
         msg[len - 32..len].copy_from_slice(server_key);
         (msg, len)
     }
 
     /// A client that has sent a real ClientHello, plus the record it emitted.
-    fn client_after_hello() -> (HandshakeClient, [u8; 512], usize) {
+    fn client_after_hello() -> (HandshakeClient, [u8; 2048], usize) {
         let mut hs = HandshakeClient::new([0x11u8; 32]);
-        let mut record = [0u8; 512];
+        let mut record = [0u8; 2048];
         let len = hs
             .encode_client_hello(&[0x22u8; 32], Some("example.com"), &mut record)
             .expect("ClientHello must encode");

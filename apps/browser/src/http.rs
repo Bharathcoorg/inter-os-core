@@ -186,12 +186,10 @@ impl TlsStream for TcpSocketStream {
 pub fn perform_tls_handshake<S: TlsStream>(
     client: &mut TlsClient<'_, S>,
 ) -> Result<(), FetchErrorKind> {
-    // WHY this frame only ever carries a write: the client's own request is a
-    // few hundred bytes, and everything it reads is gathered by the client into
-    // the record-sized buffer it already owns. Reading into a frame of this
-    // size is what refused a public certificate chain -- measured, the answer to
-    // `https://developer.mozilla.org/` puts 4130 bytes in one record.
-    let mut out_buf = [0u8; 2048];
+    // WHY 4096 bytes: a hybrid X25519MLKEM768 ClientHello carries a 1216-byte
+    // key_share (plus X25519 fallback and SNI, ~1.6 KiB total), and ServerHello
+    // / Finished writes also pass through this frame.
+    let mut out_buf = [0u8; 4096];
 
     // 1. Emit and send ClientHello
     let hello_len = client
@@ -4068,11 +4066,11 @@ mod tests {
         let config = TlsConfig::new("interos.org", [0x33; 32], [0x55; 32], &verifier).unwrap();
 
         let read_buf = [0u8; 64];
-        let mut write_buf = [0u8; 512];
+        let mut write_buf = [0u8; 2048];
         let stream = MemoryStream::new(&read_buf, &mut write_buf);
         let mut client = TlsClient::new(stream, config);
 
-        let mut out = [0u8; 512];
+        let mut out = [0u8; 2048];
         let len = client.session.start_handshake(&mut out).unwrap();
         assert!(len >= 5);
         // TLS record header: content type 0x16 (Handshake), legacy version 0x0301 or 0x0303
@@ -4090,7 +4088,7 @@ mod tests {
 
         // Server sends corrupt/truncated record
         let server_reply = [0x16, 0x03, 0x03, 0x00, 0x02, 0xff, 0xff];
-        let mut write_buf = [0u8; 512];
+        let mut write_buf = [0u8; 2048];
         let stream = MemoryStream::new(&server_reply, &mut write_buf);
         let mut client = TlsClient::new(stream, config);
 
