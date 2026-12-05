@@ -1637,6 +1637,85 @@ fn installed_embedding_model_path() -> Option<&'static str> {
     gguf::probe_all_models().embedding.map(|(_header, path)| path)
 }
 
+/// What the device can say about the model file without reading it.
+///
+/// WHY this is separate from the digest: the kernel keeps no SHA-256 for a
+/// payload whose bytes live on the device, so the stat record hands back a
+/// zero digest for the model file, and a zero digest names nothing. The
+/// inode, the length and the modification time are what the device can read
+/// cheaply, and they are what says "this file may have changed since the
+/// corpus was built".
+#[derive(Clone, Copy)]
+struct ModelFileObservation {
+    inode: u64,
+    size: u64,
+    mtime: u64,
+}
+
+fn installed_embedding_model_observation(model_path: &str) -> Option<ModelFileObservation> {
+    let mut stat_buf = [0u8; std::FILE_STAT_BYTES];
+    let written = std::fs_stat(model_path, &mut stat_buf).ok()?;
+    if written < std::FILE_STAT_BYTES {
+        return None;
+    }
+    let record = std::FileStatRecord::parse(&stat_buf)?;
+    Some(ModelFileObservation {
+        inode: record.inode,
+        size: record.size,
+        mtime: record.mtime,
+    })
+}
+
+/// The window the model file is hashed through.
+///
+/// WHY this size: the kernel answers a positioned read of at most 64 KiB
+/// (`MAX_FS_IO_BYTES`), and the service's own stack is 256 KiB, so a window
+/// under both bounds is the one that is legal everywhere. The hash is over
+/// the bytes, not over the windows, so the window size changes the number of
+/// reads and nothing else.
+const MODEL_DIGEST_WINDOW_BYTES: usize = 16 * 1024;
+
+/// The digest of the embedding model file's bytes, hashed by this service.
+///
+/// WHY the file's own digest and not a label: two model files produce two
+/// vector spaces under the same name, and an index that does not say which
+/// one it holds cannot be compared with a query embedded by the other. The
+/// digest is what makes the two tellable apart.
+///
+/// WHY the bytes are hashed here and not read from the stat record: the
+/// kernel keeps no digest for a file whose bytes live on the device, so the
+/// stat record's digest is zero for the model file, and an index that named
+/// zeroes would name nothing.
+///
+/// WHY this is expensive and only called when it has to be: hashing the
+/// installed 333 MB model costs one full pass over the file, which is a
+/// price a corpus rebuild can pay and a query cannot.
+fn installed_embedding_model_digest(model_path: &str) -> Option<[u8; 32]> {
+    let fd = std::fs_open(model_path, std::FS_READ).ok()?;
+    let mut hasher = std::crypto::Sha256::new();
+    let mut window = [0u8; MODEL_DIGEST_WINDOW_BYTES];
+    let mut offset = 0u64;
+    let mut refused = false;
+    loop {
+        match std::fs_read_at(fd, offset, &mut window) {
+            Ok(0) => break,
+            Ok(read) => {
+                hasher.update(&window[..read]);
+                offset += read as u64;
+            }
+            Err(_) => {
+                refused = true;
+                break;
+            }
+        }
+    }
+    let _ = std::fs_close(fd);
+    if refused {
+        return None;
+    }
+    Some(hasher.finalize())
+}
+
 /// Embeds a text with the device's own file-backed engine, and returns the
 /// first 256 components as the Q7 vector this index stores.
 ///
@@ -1761,6 +1840,28 @@ fn build_search_corpus(index: &mut rag::RagIndex) -> (usize, usize) {
         let _ = std::log("[searchd] index: the device holds no embedding model, so no chunk was embedded.");
         return (0, 0);
     };
+    let Some(model_digest) = installed_embedding_model_digest(model_path) else {
+        let _ = std::log("[searchd] index: the embedding model's bytes could not be hashed, so no chunk was embedded.");
+        return (0, 0);
+    };
+    let Some(observation) = installed_embedding_model_observation(model_path) else {
+        let _ = std::log("[searchd] index: the embedding model's file record could not be read, so no chunk was embedded.");
+        return (0, 0);
+    };
+    // WHY the corpus is bound to the model's digest before a single chunk is
+    // embedded: the index's vectors are that file's vectors, and an index
+    // that did not name the file could not say which space a query has to
+    // come from. The binding also means a corpus built from another model is
+    // rebuilt rather than compared across two spaces.
+    if !index.bind_neural_artifact(
+        model_digest,
+        observation.inode,
+        observation.size,
+        observation.mtime,
+    ) {
+        let _ = std::log("[searchd] index: the corpus could not be bound to the embedding model, so no chunk was embedded.");
+        return (0, 0);
+    }
 
     let mut listing = [0u8; 4096];
     let listed = match std::content::content_index_list(&mut listing) {
@@ -1946,7 +2047,36 @@ fn handle_search_ipc(
     // published -- must not pay for it before anyone has asked it anything. The
     // index the build produces is persisted, so the next query pays only for
     // its own embedding.
-    if index.count == 0 {
+    //
+    // WHY a restored index that names another model is rebuilt: its chunks
+    // are that model's vectors, and a query embedded by the model the device
+    // holds now would be compared against vectors from a different space.
+    //
+    // WHY the file is compared by its inode, length and modification time
+    // rather than by hashing it again: the installed model is 333 MB, and
+    // hashing it on every query would cost a full pass over the file for an
+    // answer the corpus already carries. The digest in the index's identity
+    // is what the vectors came from -- it was taken when the corpus was
+    // built, and it is taken again on the rebuild this check asks for -- and
+    // these three are the detector that says the file may have changed since.
+    //
+    // WHAT THE DETECTOR DOES NOT CATCH: a write that replaces the file's
+    // bytes and restores its length and its modification time. The digest is
+    // what would catch it, and the price of asking for the digest on every
+    // query is a pass over the whole model.
+    let model_path = installed_embedding_model_path();
+    let observation = model_path.and_then(installed_embedding_model_observation);
+    let index_matches_the_model = match observation {
+        Some(observed) => {
+            index.vector_space == rag::VectorSpace::NeuralGemmaQ7
+                && index.identity.artifact_inode == observed.inode
+                && index.identity.artifact_size == observed.size
+                && index.identity.artifact_mtime == observed.mtime
+        }
+        None => index.count == 0,
+    };
+    if !index_matches_the_model {
+        index.clear();
         let started = monotonic_ms();
         let (documents, chunks) = build_search_corpus(index);
         let elapsed = monotonic_ms()
@@ -1980,7 +2110,7 @@ fn handle_search_ipc(
     // arithmetic. A query the engine could not embed is not scored against the
     // corpus in some other space: it is not scored at all.
     let mut matches = [rag::RagMatch::default(); 8];
-    let found_count = match installed_embedding_model_path() {
+    let found_count = match model_path {
         Some(model_path) => match embed_text_for_search(model_path, query_text) {
             Some(query_vector) => index.search_with_vector(
                 &query_vector,
@@ -7539,6 +7669,48 @@ pub fn handle_ipc_inference_query(
                     &mut *litert_backend,
                     sess,
                 )
+            } else if index.vector_space == rag::VectorSpace::NeuralGemmaQ7 {
+                // WHY the query is embedded by the model here: the index holds
+                // that model's vectors, and the lexical projection this arm
+                // would otherwise use is a different space. A query in the
+                // wrong space is not scored at all.
+                //
+                // WHY the file has to be the one the index names: the index's
+                // vectors came from the file it was built with, and a query
+                // embedded by a file that has replaced it would be compared
+                // against vectors from a different space. This arm does not
+                // rebuild the corpus -- the search daemon owns that -- so it
+                // refuses rather than answering across two spaces.
+                let model_path = installed_embedding_model_path();
+                let model_matches_the_index = match (
+                    model_path,
+                    model_path.and_then(installed_embedding_model_observation),
+                ) {
+                    (Some(_), Some(observed)) => {
+                        index.identity.artifact_inode == observed.inode
+                            && index.identity.artifact_size == observed.size
+                            && index.identity.artifact_mtime == observed.mtime
+                    }
+                    _ => false,
+                };
+                if !model_matches_the_index {
+                    0
+                } else {
+                    match model_path {
+                        Some(model_path) => match embed_text_for_search(model_path, query_text) {
+                            Some(query_vector) => index.search_with_vector(
+                                &query_vector,
+                                rag::VectorSpace::NeuralGemmaQ7,
+                                target_dim.min(rag::RAG_VECTOR_DIM),
+                                top_k,
+                                min_confidence,
+                                &mut matches,
+                            ),
+                            None => 0,
+                        },
+                        None => 0,
+                    }
+                }
             } else {
                 index.search(query_text, target_dim, top_k, min_confidence, &mut matches)
             }

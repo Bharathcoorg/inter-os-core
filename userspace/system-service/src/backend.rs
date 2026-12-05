@@ -708,6 +708,17 @@ pub trait InferenceBackend {
     fn cancel(&mut self, session: u64) -> Result<(), BackendError>;
     fn destroy_session(&mut self, session: u64) -> Result<(), BackendError>;
     fn unload_model(&mut self, model_handle: u64) -> Result<(), BackendError>;
+
+    /// The digest of the model file this session runs, when the backend knows it.
+    ///
+    /// WHY it is asked for and not assumed: a query embedded by one model's
+    /// weights is not comparable with chunks another model's weights
+    /// produced, and a backend that cannot name the file it runs cannot say
+    /// which space the vector it returns belongs to. `None` means "I cannot
+    /// tell", and a caller that needs the answer refuses rather than guesses.
+    fn session_artifact_digest(&self, _session: u64) -> Option<[u8; 32]> {
+        None
+    }
 }
 
 pub const NATIVE_GGUF_INFO: BackendInfo = BackendInfo {
@@ -1611,6 +1622,19 @@ impl InferenceBackend for NativeGgufBackend {
         }
         Ok(())
     }
+
+    fn session_artifact_digest(&self, session: u64) -> Option<[u8; 32]> {
+        let model_handle = self
+            .sessions
+            .iter()
+            .find(|s| s.active && s.id == session)
+            .map(|s| s.model_handle)?;
+        let record = self
+            .models
+            .iter()
+            .find(|m| m.active && m.handle == model_handle)?;
+        Some(record.sha256)
+    }
 }
 
 pub const NATIVE_LITERTLM_INFO: BackendInfo = BackendInfo {
@@ -2085,6 +2109,19 @@ impl InferenceBackend for NativeLiteRtLmBackend {
             }
         }
         Ok(())
+    }
+
+    fn session_artifact_digest(&self, session: u64) -> Option<[u8; 32]> {
+        let model_handle = self
+            .sessions
+            .iter()
+            .find(|s| s.active && s.id == session)
+            .map(|s| s.model_handle)?;
+        let record = self
+            .models
+            .iter()
+            .find(|m| m.active && m.handle == model_handle)?;
+        Some(record.sha256)
     }
 }
 

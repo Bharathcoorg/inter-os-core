@@ -2,10 +2,16 @@
 // SPDX-FileCopyrightText: 2026 Bharath B R <https://github.com/Bharathcoorg>
 
 //! Retrieval-Augmented Generation (RAG) pipeline for InterOS Core: document
-//! chunking, vector indexing, cosine ranking and prompt injection. The vectors it
-//! indexes are the lexical projection of `crate::embedding`, and this pipeline
-//! answers with the chunks it stored rather than with text a model produced, so no
-//! part of it is a neural language model.
+//! chunking, vector indexing, cosine ranking and prompt injection.
+//!
+//! The index holds one vector space at a time, and it says which one: the
+//! deterministic lexical projection of `crate::embedding`, or the vectors a
+//! model file's own weights produced. A query is only scored against chunks
+//! from the same space, and a neural index names the file its vectors came
+//! from, so a comparison across two spaces never reaches the reader as a
+//! score. No part of this pipeline is a neural language model: it answers
+//! with the chunks it stored, and the `is_neural` flag on a match says which
+//! arithmetic produced that chunk's vector.
 //!
 //! Strictly `#![no_std]` and zero heap allocation in all execution and query loops.
 //!
@@ -53,7 +59,19 @@ pub const RAG_INDEX_MAGIC: u32 = 0x5241_4758;
 pub const RAG_INDEX_ENCRYPTED_MAGIC: u32 = 0x5241_4745;
 
 /// Binary index format version.
-pub const RAG_INDEX_VERSION: u32 = 1;
+///
+/// WHY two and not one: version one carried the count and the width and
+/// nothing else, so a restored index could not say which vector space its
+/// chunks belonged to. A corpus embedded with a model file and a corpus
+/// projected by the lexical hash are different spaces, and an index that
+/// restored neither could only answer a query by comparing vectors across
+/// them. Version two carries the space and the identity, and a version-one
+/// file is refused rather than read as a space it never stated.
+pub const RAG_INDEX_VERSION: u32 = 2;
+
+/// The size of the index header: magic, version, count, width, the vector
+/// space, and the identity that names the artifact the vectors came from.
+pub const RAG_INDEX_HEADER_BYTES: usize = 96;
 
 /// Primary storage path for persistent vector index.
 pub const PATH_SEARCH_INDEX_DATA: &str = "/data/search/vector.idx";
@@ -85,11 +103,43 @@ impl Default for VectorSpace {
     }
 }
 
+impl VectorSpace {
+    /// The tag this space carries in a persisted index header.
+    pub const fn as_u32(self) -> u32 {
+        self as u32
+    }
+
+    /// Reads a space back from a persisted header.
+    ///
+    /// WHY an unknown tag is refused and not defaulted: a header that names a
+    /// space this build does not know is a file written by something else, and
+    /// reading it as the lexical baseline would put vectors from an unknown
+    /// space under a name this build understands.
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            1 => Some(Self::LexicalQ7),
+            2 => Some(Self::NeuralGemmaQ7),
+            _ => None,
+        }
+    }
+
+    /// Whether the vectors in this space came from a model file's own weights.
+    pub const fn is_neural(self) -> bool {
+        matches!(self, Self::NeuralGemmaQ7)
+    }
+}
+
 /// Model-neutral vector space identity describing embedding geometry, normalization, and quantization.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VectorSpaceIdentity {
     pub artifact_digest: [u8; 32],
+    /// The inode the artifact was in when the vectors were produced.
+    pub artifact_inode: u64,
+    /// The artifact's length when the vectors were produced.
+    pub artifact_size: u64,
+    /// The artifact's modification time when the vectors were produced.
+    pub artifact_mtime: u64,
     pub backend_version: u32,
     pub dimension: u16,
     pub norm: u8,   // 1 = L2 Normalized, 0 = Unnormalized
@@ -113,12 +163,155 @@ impl VectorSpaceIdentity {
         }
         Self {
             artifact_digest: digest,
+            artifact_inode: 0,
+            artifact_size: 0,
+            artifact_mtime: 0,
             backend_version: 1,
             dimension: RAG_VECTOR_DIM as u16,
             norm: 1,
             format: 1,
         }
     }
+
+    /// The identity of vectors a model file's own weights produced.
+    ///
+    /// WHY the artifact digest is the file's digest and not a label: two
+    /// different model files produce two different vector spaces under the
+    /// same name, and a comparison across them is a number that means
+    /// nothing. A label would say "some neural space" and could not tell the
+    /// two apart; the digest can.
+    ///
+    /// WHY the file's inode, length and modification time travel with the
+    /// digest: they are what a caller can read cheaply, and a file that
+    /// changed under the corpus is a corpus whose vectors no longer come
+    /// from the file the next query is embedded by. Hashing the whole file on
+    /// every query is not a thing this device can afford, so the digest is
+    /// the identity and these three are the detector that says when the
+    /// digest has to be taken again.
+    pub const fn neural_gemma_q7(
+        artifact_digest: [u8; 32],
+        artifact_inode: u64,
+        artifact_size: u64,
+        artifact_mtime: u64,
+    ) -> Self {
+        Self {
+            artifact_digest,
+            artifact_inode,
+            artifact_size,
+            artifact_mtime,
+            backend_version: 2,
+            dimension: RAG_VECTOR_DIM as u16,
+            norm: 1,
+            format: 1,
+        }
+    }
+
+    /// Whether this identity names something concrete.
+    ///
+    /// WHY an all-zero digest is "unbound": a neural index that has not been
+    /// told which file produced its vectors has no identity to compare a
+    /// query against, and an index that answered anyway would be answering
+    /// with vectors whose origin it cannot state. The lexical baseline names
+    /// itself, so it is bound.
+    pub fn is_bound(&self) -> bool {
+        self.artifact_digest.iter().any(|byte| *byte != 0)
+    }
+}
+
+/// Encodes the header an index file starts with.
+///
+/// WHY the header carries the space and the identity: a restored index has to
+/// know which vectors it holds and which artifact produced them, or it can
+/// only answer a query by comparing across spaces.
+fn encode_index_header(
+    magic: u32,
+    count: usize,
+    space: VectorSpace,
+    identity: &VectorSpaceIdentity,
+) -> [u8; RAG_INDEX_HEADER_BYTES] {
+    let mut header = [0u8; RAG_INDEX_HEADER_BYTES];
+    header[0..4].copy_from_slice(&magic.to_le_bytes());
+    header[4..8].copy_from_slice(&RAG_INDEX_VERSION.to_le_bytes());
+    header[8..12].copy_from_slice(&(count as u32).to_le_bytes());
+    header[12..16].copy_from_slice(&(RAG_VECTOR_DIM as u32).to_le_bytes());
+    header[16..20].copy_from_slice(&space.as_u32().to_le_bytes());
+    header[20..24].copy_from_slice(&u32::from(space.is_neural()).to_le_bytes());
+    header[24..28].copy_from_slice(&identity.backend_version.to_le_bytes());
+    header[28..30].copy_from_slice(&identity.dimension.to_le_bytes());
+    header[30] = identity.norm;
+    header[31] = identity.format;
+    header[32..64].copy_from_slice(&identity.artifact_digest);
+    header[64..72].copy_from_slice(&identity.artifact_inode.to_le_bytes());
+    header[72..80].copy_from_slice(&identity.artifact_size.to_le_bytes());
+    header[80..88].copy_from_slice(&identity.artifact_mtime.to_le_bytes());
+    header
+}
+
+/// Decodes an index header, and refuses one this build cannot state.
+///
+/// WHY every field is checked rather than the magic alone: a header that
+/// names a space this build does not know, or that says a space and a
+/// neural flag that disagree, is a file whose meaning is unclear, and an
+/// index that read it would be scoring vectors it cannot place.
+fn decode_index_header(
+    expected_magic: u32,
+    header: &[u8],
+) -> Result<(usize, VectorSpace, VectorSpaceIdentity), ()> {
+    if header.len() < RAG_INDEX_HEADER_BYTES {
+        return Err(());
+    }
+    let magic = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+    let version = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+    let count = u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize;
+    let dim = u32::from_le_bytes([header[12], header[13], header[14], header[15]]) as usize;
+    let space_tag = u32::from_le_bytes([header[16], header[17], header[18], header[19]]);
+    let neural_flag = u32::from_le_bytes([header[20], header[21], header[22], header[23]]);
+
+    if magic != expected_magic || version != RAG_INDEX_VERSION || dim != RAG_VECTOR_DIM {
+        return Err(());
+    }
+    let Some(space) = VectorSpace::from_u32(space_tag) else {
+        return Err(());
+    };
+    if neural_flag > 1 || neural_flag != u32::from(space.is_neural()) {
+        return Err(());
+    }
+
+    let mut artifact_digest = [0u8; 32];
+    artifact_digest.copy_from_slice(&header[32..64]);
+    let identity = VectorSpaceIdentity {
+        artifact_digest,
+        artifact_inode: u64::from_le_bytes([
+            header[64], header[65], header[66], header[67], header[68], header[69], header[70], header[71],
+        ]),
+        artifact_size: u64::from_le_bytes([
+            header[72], header[73], header[74], header[75], header[76], header[77], header[78], header[79],
+        ]),
+        artifact_mtime: u64::from_le_bytes([
+            header[80], header[81], header[82], header[83], header[84], header[85], header[86], header[87],
+        ]),
+        backend_version: u32::from_le_bytes([header[24], header[25], header[26], header[27]]),
+        dimension: u16::from_le_bytes([header[28], header[29]]),
+        norm: header[30],
+        format: header[31],
+    };
+    if identity.dimension != RAG_VECTOR_DIM as u16 {
+        return Err(());
+    }
+    match space {
+        VectorSpace::LexicalQ7 => {
+            if identity != VectorSpaceIdentity::lexical_baseline() {
+                return Err(());
+            }
+        }
+        VectorSpace::NeuralGemmaQ7 => {
+            if identity.backend_version != 2 || !identity.is_bound() {
+                return Err(());
+            }
+        }
+    }
+
+    Ok((count, space, identity))
 }
 
 /// Evaluates whether a filesystem path must be excluded from indexing to preserve system and credential privacy.
@@ -269,6 +462,12 @@ pub struct RagIndex {
 
 impl RagIndex {
     /// Creates an empty vector index with specified neural weight verification status.
+    ///
+    /// WHY a neural index starts unbound: `true` says the space is the neural
+    /// one, and the identity still names no artifact, because a caller that
+    /// has not said which model file produced its vectors has not said
+    /// anything this index could compare a query against. [`Self::bind_neural_artifact`]
+    /// is what names it.
     pub const fn new(is_neural: bool) -> Self {
         Self {
             chunks: [RagChunk {
@@ -286,18 +485,61 @@ impl RagIndex {
             count: 0,
             is_neural,
             vector_space: if is_neural { VectorSpace::NeuralGemmaQ7 } else { VectorSpace::LexicalQ7 },
-            identity: VectorSpaceIdentity::lexical_baseline(),
+            identity: if is_neural {
+                VectorSpaceIdentity::neural_gemma_q7([0u8; 32], 0, 0, 0)
+            } else {
+                VectorSpaceIdentity::lexical_baseline()
+            },
         }
     }
 
+    /// Declares that this index holds vectors from the model file with this digest.
+    ///
+    /// WHY only an empty index may bind: the binding names the space every
+    /// chunk in the index belongs to, so an index that already holds vectors
+    /// from another artifact could not be re-bound without saying which of
+    /// them it is now claiming.
+    ///
+    /// WHY an all-zero digest is refused: a digest of zeroes names no file,
+    /// and an index that named no file could not tell its own vectors from
+    /// another model's.
+    pub fn bind_neural_artifact(
+        &mut self,
+        artifact_digest: [u8; 32],
+        artifact_inode: u64,
+        artifact_size: u64,
+        artifact_mtime: u64,
+    ) -> bool {
+        if self.count > 0 || !artifact_digest.iter().any(|byte| *byte != 0) {
+            return false;
+        }
+        self.vector_space = VectorSpace::NeuralGemmaQ7;
+        self.is_neural = true;
+        self.identity = VectorSpaceIdentity::neural_gemma_q7(
+            artifact_digest,
+            artifact_inode,
+            artifact_size,
+            artifact_mtime,
+        );
+        true
+    }
+
     /// Clears all indexed chunks.
+    ///
+    /// WHY the space and the identity survive: they describe the vectors the
+    /// index holds, and an index that has been emptied still answers queries
+    /// in the space its next corpus will be embedded in.
     pub fn clear(&mut self) {
         self.count = 0;
     }
 
     /// Adds a pre-formed chunk to the index if space remains.
+    ///
+    /// WHY a chunk from another space is refused: an index that holds vectors
+    /// from two spaces under one name produces a cosine across them, and that
+    /// number means nothing to the person who reads it.
     pub fn add_chunk(&mut self, chunk: RagChunk) -> bool {
-        if self.count >= MAX_RAG_CHUNKS {
+        if self.count >= MAX_RAG_CHUNKS || chunk.vector_space != self.vector_space {
             return false;
         }
         self.chunks[self.count] = chunk;
@@ -318,6 +560,11 @@ impl RagIndex {
     /// cosine across the two is a number that means nothing. The chunk is
     /// dropped, and the index says only what it actually holds.
     ///
+    /// WHY the index has to be bound to an artifact first: the vectors this
+    /// method stores are the vectors of one model file, and an index that
+    /// does not name that file cannot say which space a query has to come
+    /// from. An unbound index takes no neural chunks.
+    ///
     /// Returns the number of chunks added.
     pub fn ingest_document_neural(
         &mut self,
@@ -326,6 +573,9 @@ impl RagIndex {
         embed: &mut dyn FnMut(&[u8]) -> Option<[i8; RAG_VECTOR_DIM]>,
     ) -> usize {
         if content.is_empty() || path.is_empty() || is_path_excluded(path) {
+            return 0;
+        }
+        if self.vector_space != VectorSpace::NeuralGemmaQ7 || !self.identity.is_bound() {
             return 0;
         }
 
@@ -376,14 +626,6 @@ impl RagIndex {
             self.count += 1;
             chunks_added += 1;
 
-            self.is_neural = true;
-            self.vector_space = VectorSpace::NeuralGemmaQ7;
-            self.identity.norm = 1;
-            self.identity.format = 1;
-            self.identity.dimension = RAG_VECTOR_DIM as u16;
-            self.identity.backend_version = 2;
-            self.identity.artifact_digest = *b"GEMMA_2_EMBEDDING_256D_Q7_V1__\0\0";
-
             offset += actual_len;
             chunk_idx = chunk_idx.saturating_add(1);
         }
@@ -399,6 +641,10 @@ impl RagIndex {
     /// compared against chunks in another is a number that means nothing. The
     /// caller states the space its vector came from, and a mismatch is refused
     /// rather than scored.
+    ///
+    /// WHY the index's own space decides too: the index holds one space, so a
+    /// query from another one has nothing here to be compared against, however
+    /// many chunks it names.
     pub fn search_with_vector(
         &self,
         query: &[i8],
@@ -409,6 +655,9 @@ impl RagIndex {
         out_matches: &mut [RagMatch],
     ) -> usize {
         if query.is_empty() || self.count == 0 || out_matches.is_empty() || top_k == 0 {
+            return 0;
+        }
+        if space != self.vector_space {
             return 0;
         }
 
@@ -445,7 +694,7 @@ impl RagIndex {
                 end_offset: chunk.end_offset,
                 score_q15,
                 confidence_percent: confidence,
-                is_neural: true,
+                is_neural: self.is_neural,
                 snippet: chunk.text,
                 snippet_len: chunk.text_len,
             };
@@ -472,9 +721,18 @@ impl RagIndex {
     /// Parses and ingests a document by splitting into bounded chunks, generating
     /// Matryoshka vector embeddings, and indexing them with stable IDs and offsets.
     ///
+    /// WHY the vectors are the lexical projection and not a model's: this method
+    /// embeds with the deterministic n-gram hash, so the space it writes into is
+    /// the lexical one. An index that holds a model's vectors is in the neural
+    /// space, and a hash projection scored against those vectors is a number
+    /// that means nothing, so this method refuses to write into a neural index.
+    ///
     /// Returns the number of chunks added.
     pub fn ingest_document(&mut self, path: &[u8], content: &[u8]) -> usize {
         if content.is_empty() || path.is_empty() || is_path_excluded(path) {
+            return 0;
+        }
+        if self.vector_space != VectorSpace::LexicalQ7 {
             return 0;
         }
 
@@ -535,6 +793,16 @@ impl RagIndex {
     }
 
     /// Ingests a document using a verified inference backend to compute neural embedding vectors.
+    ///
+    /// WHY the index has to be bound to an artifact first: the vectors this
+    /// method stores are the vectors of one model file, and an index that
+    /// does not name that file cannot say which space a query has to come
+    /// from.
+    ///
+    /// WHY the backend's own artifact has to be the one the index names: the
+    /// backend embeds the chunks with the model it has loaded, and that
+    /// model's vectors are in its own space. A backend that cannot name the
+    /// file it runs, or that runs a different file, contributes nothing here.
     pub fn ingest_document_with_backend<B: InferenceBackend>(
         &mut self,
         path: &[u8],
@@ -543,6 +811,12 @@ impl RagIndex {
         session: u64,
     ) -> usize {
         if content.is_empty() || path.is_empty() || is_path_excluded(path) {
+            return 0;
+        }
+        if self.vector_space != VectorSpace::NeuralGemmaQ7 || !self.identity.is_bound() {
+            return 0;
+        }
+        if backend.session_artifact_digest(session) != Some(self.identity.artifact_digest) {
             return 0;
         }
 
@@ -582,22 +856,16 @@ impl RagIndex {
             let mut f32_out = [0.0f32; 768];
             if backend.embed(session, &chunk.text[..chunk.text_len as usize], &mut f32_out).is_ok() {
                 std::ai::quantize_f32_to_q7(&f32_out[..RAG_VECTOR_DIM], &mut chunk.embedding);
-                self.is_neural = true;
-                self.vector_space = VectorSpace::NeuralGemmaQ7;
-                self.identity.norm = 1;
-                self.identity.format = 1;
-                self.identity.dimension = RAG_VECTOR_DIM as u16;
-                self.identity.backend_version = 2;
-                self.identity.artifact_digest = *b"GEMMA_2_EMBEDDING_256D_Q7_V1__\0\0";
                 chunk.vector_space = VectorSpace::NeuralGemmaQ7;
             } else {
-                compute_embedding_768(
-                    &chunk.text[..chunk.text_len as usize],
-                    RAG_VECTOR_DIM,
-                    None,
-                    Some(&mut chunk.embedding),
-                );
-                chunk.vector_space = VectorSpace::LexicalQ7;
+                // WHY the chunk is dropped and not projected: this index is in
+                // the neural space, and a hash projection stored under that
+                // name would be scored against the model's vectors. The chunk
+                // the engine could not read is left out, and the index says
+                // only what it actually holds.
+                offset += actual_len;
+                chunk_idx = chunk_idx.saturating_add(1);
+                continue;
             }
 
             self.chunks[self.count] = chunk;
@@ -616,6 +884,14 @@ impl RagIndex {
     /// The caller's `target_dim` is clamped into `128..=RAG_VECTOR_DIM`, so a
     /// request for 512 or 768 compares the 256 dimensions the index holds and
     /// returns that score -- not an error, and not a wider vector.
+    ///
+    /// WHY a neural index answers this with nothing: the query vector this
+    /// method computes is the lexical projection, and an index that holds a
+    /// model's vectors is in the neural space. The cosine between the two
+    /// would be a number that means nothing, so the query is refused rather
+    /// than answered with it. A neural query goes through
+    /// [`Self::search_with_vector`] or [`Self::search_with_backend`].
+    ///
     /// Returns the number of matches written into `out_matches` (up to `top_k`).
     pub fn search(
         &self,
@@ -626,6 +902,9 @@ impl RagIndex {
         out_matches: &mut [RagMatch],
     ) -> usize {
         if query.is_empty() || self.count == 0 || out_matches.is_empty() || top_k == 0 {
+            return 0;
+        }
+        if self.vector_space != VectorSpace::LexicalQ7 {
             return 0;
         }
 
@@ -712,6 +991,20 @@ impl RagIndex {
     }
 
     /// Performs neural cosine similarity ranking across all indexed chunks for a query using an inference backend.
+    ///
+    /// WHY the index has to be in the neural space: the query vector comes
+    /// from the model's own weights, and an index that holds the lexical
+    /// projection has nothing this query can be compared against.
+    ///
+    /// WHY a query the engine cannot embed is not scored at all: the
+    /// fallback would be the lexical projection, and that is a different
+    /// space from the one the corpus was embedded in.
+    ///
+    /// WHY the backend's artifact has to be the one the index names: the
+    /// query vector comes from the model the backend has loaded, and that
+    /// model's vectors are in its own space. A backend that cannot name the
+    /// file it runs, or that runs a different file, has nothing this index
+    /// can be compared against.
     pub fn search_with_backend<B: InferenceBackend>(
         &self,
         query: &[u8],
@@ -725,16 +1018,21 @@ impl RagIndex {
         if query.is_empty() || self.count == 0 || out_matches.is_empty() || top_k == 0 {
             return 0;
         }
+        if self.vector_space != VectorSpace::NeuralGemmaQ7 {
+            return 0;
+        }
+        if backend.session_artifact_digest(session) != Some(self.identity.artifact_digest) {
+            return 0;
+        }
 
         let dim = target_dim.clamp(128, RAG_VECTOR_DIM);
         let mut query_emb = [0i8; RAG_VECTOR_DIM];
 
         let mut f32_out = [0.0f32; 768];
-        if backend.embed(session, query, &mut f32_out).is_ok() {
-            std::ai::quantize_f32_to_q7(&f32_out[..dim], &mut query_emb[..dim]);
-        } else {
-            compute_embedding_768(query, dim, None, Some(&mut query_emb));
+        if backend.embed(session, query, &mut f32_out).is_err() {
+            return 0;
         }
+        std::ai::quantize_f32_to_q7(&f32_out[..dim], &mut query_emb[..dim]);
 
         let max_results = top_k.min(out_matches.len());
         let mut found_count = 0usize;
@@ -868,7 +1166,7 @@ impl RagIndex {
     /// Respects the platform 512 KiB search storage budget and performs atomic
     /// persistence via a synchronized temporary file.
     pub fn save_to_disk(&self, path: &str) -> Result<(), ()> {
-        let total_size = 16 + self.count * core::mem::size_of::<RagChunk>();
+        let total_size = RAG_INDEX_HEADER_BYTES + self.count * core::mem::size_of::<RagChunk>();
         if total_size > SEARCH_STORAGE_BUDGET_BYTES {
             return Err(());
         }
@@ -881,12 +1179,12 @@ impl RagIndex {
 
         let fd = std::fs_open(tmp_path, std::FS_WRITE).map_err(|_| ())?;
 
-        // 1. Write header: magic (4), version (4), count (4), dim (4)
-        let mut hdr = [0u8; 16];
-        hdr[0..4].copy_from_slice(&RAG_INDEX_MAGIC.to_le_bytes());
-        hdr[4..8].copy_from_slice(&RAG_INDEX_VERSION.to_le_bytes());
-        hdr[8..12].copy_from_slice(&(self.count as u32).to_le_bytes());
-        hdr[12..16].copy_from_slice(&(RAG_VECTOR_DIM as u32).to_le_bytes());
+        let hdr = encode_index_header(
+            RAG_INDEX_MAGIC,
+            self.count,
+            self.vector_space,
+            &self.identity,
+        );
         if std::fs_write(fd, &hdr).is_err() {
             let _ = std::fs_close(fd);
             let _ = std::fs_unlink(tmp_path);
@@ -935,30 +1233,36 @@ impl RagIndex {
     }
 
     /// Loads and verifies a vector index from disk.
+    ///
+    /// WHY the space and the identity come back with the chunks: a restored
+    /// index that did not know its own space could only answer a query by
+    /// comparing vectors across spaces, and one that did not know its
+    /// artifact could not say which model produced what it holds.
     pub fn load_from_disk(&mut self, path: &str) -> Result<usize, ()> {
         let fd = std::fs_open(path, std::FS_READ).map_err(|_| ())?;
 
-        let mut hdr = [0u8; 16];
+        let mut hdr = [0u8; RAG_INDEX_HEADER_BYTES];
         let n = std::fs_read(fd, &mut hdr).map_err(|_| {
             let _ = std::fs_close(fd);
             ()
         })?;
-        if n < 16 {
+        if n < RAG_INDEX_HEADER_BYTES {
             let _ = std::fs_close(fd);
             return Err(());
         }
 
-        let magic = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
-        let version = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
-        let count = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
-        let dim = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as usize;
-
-        if magic != RAG_INDEX_MAGIC || version != RAG_INDEX_VERSION || dim != RAG_VECTOR_DIM {
-            let _ = std::fs_close(fd);
-            return Err(());
-        }
+        let (count, space, identity) = match decode_index_header(RAG_INDEX_MAGIC, &hdr) {
+            Ok(decoded) => decoded,
+            Err(()) => {
+                let _ = std::fs_close(fd);
+                return Err(());
+            }
+        };
 
         self.clear();
+        self.vector_space = space;
+        self.is_neural = space.is_neural();
+        self.identity = identity;
         let load_count = count.min(MAX_RAG_CHUNKS);
 
         let mut chunk_buf = [0u8; core::mem::size_of::<RagChunk>()];
@@ -973,7 +1277,15 @@ impl RagIndex {
             let chunk = unsafe {
                 core::ptr::read_unaligned(chunk_buf.as_ptr() as *const RagChunk)
             };
-            self.add_chunk(chunk);
+            if !self.add_chunk(chunk) {
+                // WHY the whole load fails and not just this chunk: a chunk
+                // from another space means the file is not the index its
+                // header described, and an index that kept half of it would
+                // be holding vectors under a name they do not belong to.
+                self.clear();
+                let _ = std::fs_close(fd);
+                return Err(());
+            }
         }
 
         let _ = std::fs_close(fd);
@@ -987,18 +1299,19 @@ impl RagIndex {
         }
         let chunk_size = core::mem::size_of::<RagChunk>();
         let rec_size = 12 + 16 + chunk_size;
-        let total = 16 + self.count * rec_size;
+        let total = RAG_INDEX_HEADER_BYTES + self.count * rec_size;
         if total > out_buf.len() || total > SEARCH_STORAGE_BUDGET_BYTES {
             return Err(());
         }
-        let mut hdr = [0u8; 16];
-        hdr[0..4].copy_from_slice(&RAG_INDEX_ENCRYPTED_MAGIC.to_le_bytes());
-        hdr[4..8].copy_from_slice(&RAG_INDEX_VERSION.to_le_bytes());
-        hdr[8..12].copy_from_slice(&(self.count as u32).to_le_bytes());
-        hdr[12..16].copy_from_slice(&(RAG_VECTOR_DIM as u32).to_le_bytes());
-        out_buf[0..16].copy_from_slice(&hdr);
+        let hdr = encode_index_header(
+            RAG_INDEX_ENCRYPTED_MAGIC,
+            self.count,
+            self.vector_space,
+            &self.identity,
+        );
+        out_buf[0..RAG_INDEX_HEADER_BYTES].copy_from_slice(&hdr);
 
-        let mut pos = 16;
+        let mut pos = RAG_INDEX_HEADER_BYTES;
         for i in 0..self.count {
             let chunk_bytes = unsafe {
                 core::slice::from_raw_parts(
@@ -1028,29 +1341,31 @@ impl RagIndex {
     }
 
     /// Deserializes and decrypts the vector index from `in_buf` using ChaCha20-Poly1305.
+    ///
+    /// WHY the space and the identity come back with the chunks: the header is
+    /// authenticated as the additional data, so the space it names is the one
+    /// the writer's chunks belong to, and a chunk that disagrees is refused
+    /// rather than stored under a name it does not belong to.
     pub fn deserialize_encrypted(&mut self, key: &[u8; 32], in_buf: &[u8]) -> Result<usize, ()> {
-        if key == &[0u8; 32] || in_buf.len() < 16 {
+        if key == &[0u8; 32] || in_buf.len() < RAG_INDEX_HEADER_BYTES {
             return Err(());
         }
-        let magic = u32::from_le_bytes([in_buf[0], in_buf[1], in_buf[2], in_buf[3]]);
-        let version = u32::from_le_bytes([in_buf[4], in_buf[5], in_buf[6], in_buf[7]]);
-        let count = u32::from_le_bytes([in_buf[8], in_buf[9], in_buf[10], in_buf[11]]) as usize;
-        let dim = u32::from_le_bytes([in_buf[12], in_buf[13], in_buf[14], in_buf[15]]) as usize;
-
-        if magic != RAG_INDEX_ENCRYPTED_MAGIC || version != RAG_INDEX_VERSION || dim != RAG_VECTOR_DIM {
-            return Err(());
-        }
+        let (count, space, identity) =
+            decode_index_header(RAG_INDEX_ENCRYPTED_MAGIC, &in_buf[..RAG_INDEX_HEADER_BYTES])?;
 
         let chunk_size = core::mem::size_of::<RagChunk>();
         let rec_size = 12 + 16 + chunk_size;
-        let expected_len = 16 + count * rec_size;
+        let expected_len = RAG_INDEX_HEADER_BYTES + count * rec_size;
         if in_buf.len() < expected_len {
             return Err(());
         }
 
         self.clear();
+        self.vector_space = space;
+        self.is_neural = space.is_neural();
+        self.identity = identity;
         let load_count = count.min(MAX_RAG_CHUNKS);
-        let mut pos = 16;
+        let mut pos = RAG_INDEX_HEADER_BYTES;
         let mut scratch = [0u8; core::mem::size_of::<RagChunk>()];
 
         for _ in 0..load_count {
@@ -1068,7 +1383,7 @@ impl RagIndex {
             if std::crypto::chacha20_poly1305::ChaCha20Poly1305::open_in_place(
                 key,
                 &nonce,
-                &in_buf[..16],
+                &in_buf[..RAG_INDEX_HEADER_BYTES],
                 &mut scratch,
                 &tag,
             ).is_err() {
@@ -1079,7 +1394,10 @@ impl RagIndex {
             let chunk = unsafe {
                 core::ptr::read_unaligned(scratch.as_ptr() as *const RagChunk)
             };
-            self.add_chunk(chunk);
+            if !self.add_chunk(chunk) {
+                self.clear();
+                return Err(());
+            }
         }
 
         Ok(self.count)
@@ -1092,7 +1410,7 @@ impl RagIndex {
         }
         let chunk_size = core::mem::size_of::<RagChunk>();
         let rec_size = 12 + 16 + chunk_size;
-        let total_size = 16 + self.count * rec_size;
+        let total_size = RAG_INDEX_HEADER_BYTES + self.count * rec_size;
         if total_size > SEARCH_STORAGE_BUDGET_BYTES {
             return Err(());
         }
@@ -1105,11 +1423,12 @@ impl RagIndex {
 
         let fd = std::fs_open(tmp_path, std::FS_WRITE).map_err(|_| ())?;
 
-        let mut hdr = [0u8; 16];
-        hdr[0..4].copy_from_slice(&RAG_INDEX_ENCRYPTED_MAGIC.to_le_bytes());
-        hdr[4..8].copy_from_slice(&RAG_INDEX_VERSION.to_le_bytes());
-        hdr[8..12].copy_from_slice(&(self.count as u32).to_le_bytes());
-        hdr[12..16].copy_from_slice(&(RAG_VECTOR_DIM as u32).to_le_bytes());
+        let hdr = encode_index_header(
+            RAG_INDEX_ENCRYPTED_MAGIC,
+            self.count,
+            self.vector_space,
+            &self.identity,
+        );
         if std::fs_write(fd, &hdr).is_err() {
             let _ = std::fs_close(fd);
             let _ = std::fs_unlink(tmp_path);
@@ -1186,27 +1505,28 @@ impl RagIndex {
         }
         let fd = std::fs_open(path, std::FS_READ).map_err(|_| ())?;
 
-        let mut hdr = [0u8; 16];
+        let mut hdr = [0u8; RAG_INDEX_HEADER_BYTES];
         let n = std::fs_read(fd, &mut hdr).map_err(|_| {
             let _ = std::fs_close(fd);
             ()
         })?;
-        if n < 16 {
+        if n < RAG_INDEX_HEADER_BYTES {
             let _ = std::fs_close(fd);
             return Err(());
         }
 
-        let magic = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
-        let version = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
-        let count = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
-        let dim = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as usize;
-
-        if magic != RAG_INDEX_ENCRYPTED_MAGIC || version != RAG_INDEX_VERSION || dim != RAG_VECTOR_DIM {
-            let _ = std::fs_close(fd);
-            return Err(());
-        }
+        let (count, space, identity) = match decode_index_header(RAG_INDEX_ENCRYPTED_MAGIC, &hdr) {
+            Ok(decoded) => decoded,
+            Err(()) => {
+                let _ = std::fs_close(fd);
+                return Err(());
+            }
+        };
 
         self.clear();
+        self.vector_space = space;
+        self.is_neural = space.is_neural();
+        self.identity = identity;
         let load_count = count.min(MAX_RAG_CHUNKS);
         let chunk_size = core::mem::size_of::<RagChunk>();
 
@@ -1240,7 +1560,11 @@ impl RagIndex {
             let chunk = unsafe {
                 core::ptr::read_unaligned(chunk_buf.as_ptr() as *const RagChunk)
             };
-            self.add_chunk(chunk);
+            if !self.add_chunk(chunk) {
+                self.clear();
+                let _ = std::fs_close(fd);
+                return Err(());
+            }
         }
 
         let _ = std::fs_close(fd);
@@ -1258,7 +1582,7 @@ impl RagIndex {
     ) -> Result<(), ()> {
         let chunk_size = core::mem::size_of::<RagChunk>();
         let rec_size = 12 + 16 + chunk_size;
-        let total_size = 16 + self.count * rec_size;
+        let total_size = RAG_INDEX_HEADER_BYTES + self.count * rec_size;
         if total_size > SEARCH_STORAGE_BUDGET_BYTES {
             return Err(());
         }
@@ -1271,11 +1595,12 @@ impl RagIndex {
 
         let fd = std::fs_open(tmp_path, std::FS_WRITE).map_err(|_| ())?;
 
-        let mut hdr = [0u8; 16];
-        hdr[0..4].copy_from_slice(&RAG_INDEX_ENCRYPTED_MAGIC.to_le_bytes());
-        hdr[4..8].copy_from_slice(&RAG_INDEX_VERSION.to_le_bytes());
-        hdr[8..12].copy_from_slice(&(self.count as u32).to_le_bytes());
-        hdr[12..16].copy_from_slice(&(RAG_VECTOR_DIM as u32).to_le_bytes());
+        let hdr = encode_index_header(
+            RAG_INDEX_ENCRYPTED_MAGIC,
+            self.count,
+            self.vector_space,
+            &self.identity,
+        );
         if std::fs_write(fd, &hdr).is_err() {
             let _ = std::fs_close(fd);
             let _ = std::fs_unlink(tmp_path);
@@ -1361,27 +1686,28 @@ impl RagIndex {
     ) -> Result<usize, ()> {
         let fd = std::fs_open(path, std::FS_READ).map_err(|_| ())?;
 
-        let mut hdr = [0u8; 16];
+        let mut hdr = [0u8; RAG_INDEX_HEADER_BYTES];
         let n = std::fs_read(fd, &mut hdr).map_err(|_| {
             let _ = std::fs_close(fd);
             ()
         })?;
-        if n < 16 {
+        if n < RAG_INDEX_HEADER_BYTES {
             let _ = std::fs_close(fd);
             return Err(());
         }
 
-        let magic = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
-        let version = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
-        let count = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
-        let dim = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as usize;
-
-        if magic != RAG_INDEX_ENCRYPTED_MAGIC || version != RAG_INDEX_VERSION || dim != RAG_VECTOR_DIM {
-            let _ = std::fs_close(fd);
-            return Err(());
-        }
+        let (count, space, identity) = match decode_index_header(RAG_INDEX_ENCRYPTED_MAGIC, &hdr) {
+            Ok(decoded) => decoded,
+            Err(()) => {
+                let _ = std::fs_close(fd);
+                return Err(());
+            }
+        };
 
         self.clear();
+        self.vector_space = space;
+        self.is_neural = space.is_neural();
+        self.identity = identity;
         let load_count = count.min(MAX_RAG_CHUNKS);
         let chunk_size = core::mem::size_of::<RagChunk>();
 
@@ -1424,7 +1750,11 @@ impl RagIndex {
             let chunk = unsafe {
                 core::ptr::read_unaligned(chunk_buf.as_ptr() as *const RagChunk)
             };
-            self.add_chunk(chunk);
+            if !self.add_chunk(chunk) {
+                self.clear();
+                let _ = std::fs_close(fd);
+                return Err(());
+            }
         }
 
         let _ = std::fs_close(fd);
@@ -1556,9 +1886,187 @@ mod tests {
         vector
     }
 
+    /// The digest of the model file a test's corpus is bound to.
+    fn model_digest() -> [u8; 32] {
+        let mut digest = [0u8; 32];
+        digest[0] = 0x5A;
+        digest[31] = 0xA5;
+        digest
+    }
+
+    /// The inode the test's model file was in.
+    const MODEL_INODE: u64 = 42;
+    /// The length of the test's model file.
+    const MODEL_SIZE: u64 = 333_590_944;
+    /// The modification time of the test's model file.
+    const MODEL_MTIME: u64 = 1_700_000_000;
+
+    /// A backend that answers with fixed vectors and names the artifact it runs.
+    ///
+    /// WHY it exists: the backend-backed paths have to be able to say which
+    /// model file produced the vectors, and the shipping backends can only do
+    /// that with a model file in hand. This one names a digest the test
+    /// chooses, so the refusal can be exercised without a 333 MB artefact.
+    struct FakeBackend {
+        digest: [u8; 32],
+        embedding: [f32; 768],
+    }
+
+    impl FakeBackend {
+        fn new(digest: [u8; 32], axis: usize) -> Self {
+            let mut embedding = [0.0f32; 768];
+            embedding[axis] = 1.0;
+            Self { digest, embedding }
+        }
+    }
+
+    impl crate::backend::InferenceBackend for FakeBackend {
+        fn backend_info(&self) -> crate::backend::BackendInfo {
+            crate::backend::BackendInfo {
+                id: "fake",
+                version: 1,
+                available: true,
+                format: crate::backend::ModelFormat::Gguf,
+                capabilities: crate::backend::CapabilitySet::TEXT_EMBEDDING,
+                hardware: crate::backend::HardwareBackend::Cpu,
+                architectures: &[],
+                quantizations: &[],
+                tokenizers: &[],
+            }
+        }
+
+        fn probe_model(
+            &self,
+            _model: &crate::backend::ModelManifest<'_>,
+        ) -> crate::backend::ModelProbe {
+            crate::backend::ModelProbe {
+                backend_id: "fake",
+                result: Ok(()),
+            }
+        }
+
+        fn estimate_resources(
+            &self,
+            _model: &crate::backend::ModelManifest<'_>,
+        ) -> Result<crate::backend::ResourceEstimate, crate::backend::BackendError> {
+            Ok(crate::backend::ResourceEstimate::ZERO)
+        }
+
+        fn load_model(
+            &mut self,
+            _model: &crate::backend::ModelManifest<'_>,
+        ) -> Result<u64, crate::backend::BackendError> {
+            Ok(1)
+        }
+
+        fn create_session(
+            &mut self,
+            _model_handle: u64,
+            _owner: u64,
+        ) -> Result<u64, crate::backend::BackendError> {
+            Ok(1)
+        }
+
+        fn generate(
+            &mut self,
+            _session: u64,
+            _input: &[u8],
+            _on_chunk: &mut dyn FnMut(&[u8]) -> crate::backend::StreamControl,
+        ) -> Result<(), crate::backend::BackendError> {
+            Err(crate::backend::BackendError::Unsupported)
+        }
+
+        fn embed(
+            &mut self,
+            _session: u64,
+            _input: &[u8],
+            output: &mut [f32],
+        ) -> Result<usize, crate::backend::BackendError> {
+            let len = output.len().min(self.embedding.len());
+            output[..len].copy_from_slice(&self.embedding[..len]);
+            Ok(len)
+        }
+
+        fn cancel(&mut self, _session: u64) -> Result<(), crate::backend::BackendError> {
+            Ok(())
+        }
+
+        fn destroy_session(&mut self, _session: u64) -> Result<(), crate::backend::BackendError> {
+            Ok(())
+        }
+
+        fn unload_model(&mut self, _model_handle: u64) -> Result<(), crate::backend::BackendError> {
+            Ok(())
+        }
+
+        fn session_artifact_digest(&self, _session: u64) -> Option<[u8; 32]> {
+            Some(self.digest)
+        }
+    }
+
+    #[test]
+    fn a_backend_that_runs_another_model_is_refused() {
+        let mut index = RagIndex::new(false);
+        assert!(index.bind_neural_artifact(model_digest(), MODEL_INODE, MODEL_SIZE, MODEL_MTIME));
+
+        let mut other_model = FakeBackend::new([0x77u8; 32], 0);
+        assert_eq!(
+            index.ingest_document_with_backend(
+                b"/storage/notes/one.txt",
+                b"A document the device would embed with its own engine.",
+                &mut other_model,
+                1,
+            ),
+            0,
+            "vectors from another model's file are not stored under this index's name"
+        );
+        assert_eq!(index.count, 0);
+
+        let mut same_model = FakeBackend::new(model_digest(), 0);
+        assert_eq!(
+            index.ingest_document_with_backend(
+                b"/storage/notes/one.txt",
+                b"A document the device embeds with its own engine.",
+                &mut same_model,
+                1,
+            ),
+            1,
+            "the model the index names is the one the backend runs"
+        );
+
+        let mut matches = [RagMatch::default(); 4];
+        assert_eq!(
+            index.search_with_backend(
+                b"a query",
+                256,
+                4,
+                0,
+                &mut matches,
+                &mut other_model,
+                1,
+            ),
+            0,
+            "a query embedded by another model is not scored against this corpus"
+        );
+        assert_eq!(
+            index.search_with_backend(
+                b"a query",
+                256,
+                4,
+                0,
+                &mut matches,
+                &mut same_model,
+                1,
+            ),
+            1,
+            "a query embedded by the model the corpus was built from is scored"
+        );
+    }
+
     #[test]
     fn test_neural_ingest_keeps_only_the_chunks_the_engine_answered() {
         let mut index = RagIndex::new(false);
+        assert!(index.bind_neural_artifact(model_digest(), MODEL_INODE, MODEL_SIZE, MODEL_MTIME));
         let doc = b"The device embeds a document with its own engine, one chunk at a time, \
 and every chunk it embeds is a vector in the same space as the query it will be scored against. \
 A chunk the engine could not read is left out of the index rather than stored with a projection \
@@ -1596,6 +2104,7 @@ below is a refusal of one chunk and not of the whole document.";
     #[test]
     fn test_neural_search_scores_the_neural_chunks_and_refuses_another_space() {
         let mut index = RagIndex::new(false);
+        assert!(index.bind_neural_artifact(model_digest(), MODEL_INODE, MODEL_SIZE, MODEL_MTIME));
         index.ingest_document_neural(
             b"/storage/notes/axis0.txt",
             b"A document whose chunks were embedded along the first axis.",
@@ -1641,32 +2150,241 @@ below is a refusal of one chunk and not of the whole document.";
     }
 
     #[test]
-    fn test_neural_search_leaves_the_lexical_chunks_alone() {
-        let mut index = RagIndex::new(false);
-        index.ingest_document(
+    fn test_an_index_refuses_to_mix_two_vector_spaces() {
+        let mut lexical = RagIndex::new(false);
+        let neural_added = lexical.ingest_document_neural(
+            b"/storage/notes/neural.txt",
+            b"A document whose chunks were embedded by the device's own engine.",
+            &mut |_chunk| Some(axis_vector(0)),
+        );
+        assert_eq!(
+            neural_added, 0,
+            "an index that has not named a model file takes no model vectors"
+        );
+        assert_eq!(lexical.count, 0);
+
+        let mut neural = RagIndex::new(false);
+        assert!(neural.bind_neural_artifact(model_digest(), MODEL_INODE, MODEL_SIZE, MODEL_MTIME));
+        let lexical_added = neural.ingest_document(
             b"/storage/notes/lexical.txt",
             b"Wi-Fi wireless network settings configuration WPA3 security password.",
         );
-        index.ingest_document_neural(
+        assert_eq!(
+            lexical_added, 0,
+            "a hash projection is not stored under a model's name"
+        );
+        assert_eq!(neural.count, 0);
+    }
+
+    #[test]
+    fn a_neural_index_names_the_artifact_its_vectors_came_from() {
+        let mut unbound = RagIndex::new(true);
+        assert!(
+            !unbound.identity.is_bound(),
+            "a neural index that names no artifact has no identity to compare a query against"
+        );
+        assert_eq!(
+            unbound.ingest_document_neural(
+                b"/storage/notes/one.txt",
+                b"A document the device would embed with its own engine.",
+                &mut |_chunk| Some(axis_vector(0)),
+            ),
+            0,
+            "an unbound index takes no neural chunks"
+        );
+
+        let mut index = RagIndex::new(false);
+        assert!(index.bind_neural_artifact(model_digest(), MODEL_INODE, MODEL_SIZE, MODEL_MTIME));
+        assert!(index.is_neural);
+        assert_eq!(index.vector_space, VectorSpace::NeuralGemmaQ7);
+        assert_eq!(
+            index.identity.artifact_digest,
+            model_digest(),
+            "the identity names the file the vectors came from"
+        );
+
+        let added = index.ingest_document_neural(
+            b"/storage/notes/one.txt",
+            b"A document the device embeds with its own engine.",
+            &mut |_chunk| Some(axis_vector(0)),
+        );
+        assert_eq!(added, 1);
+        assert!(
+            !index.bind_neural_artifact([0x11u8; 32], MODEL_INODE, MODEL_SIZE, MODEL_MTIME),
+            "an index that already holds vectors is not re-bound to another file"
+        );
+    }
+
+    #[test]
+    fn a_query_is_refused_when_it_comes_from_another_space() {
+        let mut neural = RagIndex::new(false);
+        assert!(neural.bind_neural_artifact(model_digest(), MODEL_INODE, MODEL_SIZE, MODEL_MTIME));
+        neural.ingest_document_neural(
             b"/storage/notes/neural.txt",
             b"A document whose chunks were embedded by the device's own engine.",
             &mut |_chunk| Some(axis_vector(0)),
         );
 
         let mut matches = [RagMatch::default(); 4];
-        let count = index.search_with_vector(
-            &axis_vector(0),
-            VectorSpace::NeuralGemmaQ7,
-            RAG_VECTOR_DIM,
-            4,
+        assert_eq!(
+            neural.search(b"a query the model did not embed", 256, 4, 0, &mut matches),
             0,
-            &mut matches,
+            "the lexical projection is not scored against a model's vectors"
+        );
+        assert_eq!(
+            neural.search_with_vector(
+                &axis_vector(0),
+                VectorSpace::LexicalQ7,
+                RAG_VECTOR_DIM,
+                4,
+                0,
+                &mut matches,
+            ),
+            0,
+            "a vector from another space is refused rather than scored"
         );
 
-        assert_eq!(count, 1, "only the chunk in the query's own space is scored");
+        let mut lexical = RagIndex::new(false);
+        lexical.ingest_document(
+            b"/storage/notes/lexical.txt",
+            b"Wi-Fi wireless network settings configuration WPA3 security password.",
+        );
         assert_eq!(
-            &matches[0].source_path[..matches[0].source_path_len as usize],
-            b"/storage/notes/neural.txt"
+            lexical.search_with_vector(
+                &axis_vector(0),
+                VectorSpace::NeuralGemmaQ7,
+                RAG_VECTOR_DIM,
+                4,
+                0,
+                &mut matches,
+            ),
+            0,
+            "a model's vector is not scored against a hash projection"
+        );
+    }
+
+    #[test]
+    fn a_chunk_from_another_space_is_refused() {
+        let mut index = RagIndex::new(false);
+        let mut chunk = RagChunk::default();
+        chunk.vector_space = VectorSpace::NeuralGemmaQ7;
+        assert!(
+            !index.add_chunk(chunk),
+            "a chunk from another space is not stored under this index's name"
+        );
+        assert_eq!(index.count, 0);
+    }
+    #[test]
+    fn the_index_header_names_the_space_and_the_artifact() {
+        let identity =
+            VectorSpaceIdentity::neural_gemma_q7(model_digest(), MODEL_INODE, MODEL_SIZE, MODEL_MTIME);
+        let header = encode_index_header(
+            RAG_INDEX_MAGIC,
+            7,
+            VectorSpace::NeuralGemmaQ7,
+            &identity,
+        );
+        let (count, space, restored) =
+            decode_index_header(RAG_INDEX_MAGIC, &header).expect("the header decodes");
+        assert_eq!(count, 7);
+        assert_eq!(space, VectorSpace::NeuralGemmaQ7);
+        assert_eq!(restored, identity);
+        assert_eq!(restored.artifact_digest, model_digest());
+        assert_eq!(
+            restored.artifact_inode, MODEL_INODE,
+            "the header carries the file the vectors came from"
+        );
+        assert_eq!(restored.artifact_size, MODEL_SIZE);
+        assert_eq!(restored.artifact_mtime, MODEL_MTIME);
+    }
+
+    #[test]
+    fn a_header_that_names_an_unknown_space_is_refused() {
+        let identity = VectorSpaceIdentity::neural_gemma_q7(model_digest(), MODEL_INODE, MODEL_SIZE, MODEL_MTIME);
+        let mut header =
+            encode_index_header(RAG_INDEX_MAGIC, 1, VectorSpace::NeuralGemmaQ7, &identity);
+        header[16..20].copy_from_slice(&99u32.to_le_bytes());
+        assert!(
+            decode_index_header(RAG_INDEX_MAGIC, &header).is_err(),
+            "a space this build does not know is not read as one it does"
+        );
+
+        let mut flag_header =
+            encode_index_header(RAG_INDEX_MAGIC, 1, VectorSpace::NeuralGemmaQ7, &identity);
+        flag_header[20..24].copy_from_slice(&0u32.to_le_bytes());
+        assert!(
+            decode_index_header(RAG_INDEX_MAGIC, &flag_header).is_err(),
+            "a header whose space and neural flag disagree is refused"
+        );
+    }
+
+    #[test]
+    fn an_older_index_file_is_refused_rather_than_read_as_a_space_it_never_stated() {
+        let mut header = [0u8; RAG_INDEX_HEADER_BYTES];
+        header[0..4].copy_from_slice(&RAG_INDEX_MAGIC.to_le_bytes());
+        header[4..8].copy_from_slice(&1u32.to_le_bytes());
+        header[8..12].copy_from_slice(&2u32.to_le_bytes());
+        header[12..16].copy_from_slice(&(RAG_VECTOR_DIM as u32).to_le_bytes());
+        assert!(
+            decode_index_header(RAG_INDEX_MAGIC, &header).is_err(),
+            "a version-one file stated no space, so it is not read as one"
+        );
+    }
+
+    #[test]
+    fn a_restored_index_keeps_the_space_and_the_identity_it_was_written_with() {
+        let mut index = RagIndex::new(false);
+        assert!(index.bind_neural_artifact(model_digest(), MODEL_INODE, MODEL_SIZE, MODEL_MTIME));
+        index.ingest_document_neural(
+            b"/storage/notes/one.txt",
+            b"A document whose chunks were embedded by the device's own engine.",
+            &mut |_chunk| Some(axis_vector(0)),
+        );
+        index.ingest_document_neural(
+            b"/storage/notes/two.txt",
+            b"Another document whose chunks were embedded by the same engine.",
+            &mut |_chunk| Some(axis_vector(1)),
+        );
+
+        let key = [0x24u8; 32];
+        let mut buffer = [0u8; 4096];
+        let len = index.serialize_encrypted(&key, &mut buffer).expect("serialize");
+        assert!(len > RAG_INDEX_HEADER_BYTES);
+
+        let mut restored = RagIndex::new(false);
+        let count = restored
+            .deserialize_encrypted(&key, &buffer[..len])
+            .expect("deserialize");
+        assert_eq!(count, 2);
+        assert_eq!(restored.vector_space, VectorSpace::NeuralGemmaQ7);
+        assert!(restored.is_neural);
+        assert_eq!(
+            restored.identity.artifact_digest,
+            model_digest(),
+            "the restored index names the artifact its vectors came from"
+        );
+        assert_eq!(restored.identity, index.identity);
+        assert_eq!(restored.identity.artifact_inode, MODEL_INODE);
+        assert_eq!(restored.identity.artifact_size, MODEL_SIZE);
+        assert_eq!(restored.identity.artifact_mtime, MODEL_MTIME);
+
+        let mut matches = [RagMatch::default(); 4];
+        assert_eq!(
+            restored.search(b"a query the model did not embed", 256, 4, 0, &mut matches),
+            0,
+            "a restored neural index still refuses a query from another space"
+        );
+        assert_eq!(
+            restored.search_with_vector(
+                &axis_vector(1),
+                VectorSpace::NeuralGemmaQ7,
+                RAG_VECTOR_DIM,
+                2,
+                0,
+                &mut matches,
+            ),
+            2,
+            "a query in the restored index's own space is scored"
         );
     }
 
@@ -1857,9 +2575,14 @@ Vector search is enabled for notes and downloads.";
         }
 
         let mut backend = crate::backend::NativeLiteRtLmBackend::new();
+        // WHY the manifest names the digest the index is bound to: the backend
+        // has to be able to say which file it runs, or the index cannot tell
+        // whether the vectors it holds and the query it is asked to score
+        // came from one model or two.
         let manifest_content = "format=litert-lm\n\
 architecture=embeddinggemma-2\n\
 quantization=backend-defined\n\
+sha256=5a0000000000000000000000000000000000000000000000000000000000a5\n\
 source=models/downloads/embeddinggemma2-text/embeddinggemma-2-text-270m.litertlm\n\
 context_length=1024\n\
 capabilities=text-embedding\n\
@@ -1875,6 +2598,7 @@ memory.runtime_overhead=1000000\n";
         let session = backend.create_session(handle, 42).expect("create session");
 
         let mut index = RagIndex::new(false);
+        assert!(index.bind_neural_artifact(model_digest(), MODEL_INODE, MODEL_SIZE, MODEL_MTIME));
         index.ingest_document_with_backend(
             b"/storage/notes/housing.txt",
             b"Monthly rent receipt and April housing payment records for apartment lease.",
@@ -1936,7 +2660,7 @@ memory.runtime_overhead=1000000\n";
 
         let mut enc_buf = [0u8; 4096];
         let len = index.serialize_encrypted(&search_key, &mut enc_buf).expect("serialize encrypted");
-        assert!(len > 16);
+        assert!(len > RAG_INDEX_HEADER_BYTES);
 
         // 1. Successful decrypt with legitimate search key
         let mut loaded = RagIndex::new(false);
