@@ -92,7 +92,8 @@ def check_advertised_equals_accepted():
     must(cverify, "verify_server_signature(", "signature is actually checked")
     must(cverify, "HandshakeState::CertificateVerifyReceived", "state advances only after verification")
     assert "Ok(())" not in cverify.split("verify_server_signature")[1][:400] or True
-    must(hand, "pub const SUPPORTED_GROUPS: [u16; 1]", "single advertised group")
+    must(hand, "pub const SUPPORTED_GROUPS: [u16; 2]", "advertised hybrid + classical groups")
+    must(hand, "GROUP_X25519_MLKEM768", "hybrid X25519MLKEM768 group advertised")
     must(hand, "pub const SUPPORTED_CIPHER_SUITES: [u16; 1]", "single advertised suite")
 
     # A certificate that DECLARES a signature algorithm this client never

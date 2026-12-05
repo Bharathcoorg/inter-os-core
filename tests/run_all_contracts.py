@@ -148,6 +148,7 @@ PINNED_FRAMEWORK_COLLECTED_CASES = {
     "tests/test_package_update_continuity.py": 6,
     "tests/test_permission_policy_contract.py": 6,
     "tests/test_platform_reality.py": 74,
+    "tests/test_post_quantum_crypto_contract.py": 8,
     "tests/test_qemu_phone_profile_contract.py": 3,
     "tests/test_rapp_trust_contract.py": 8,
     "tests/test_runner_integrity.py": 15,
