@@ -12,6 +12,7 @@ pub mod hmac;
 pub mod keystore;
 pub mod rng;
 pub mod sha256;
+pub mod signature_envelope;
 pub mod tls_trust;
 
 pub use chacha20poly1305::{chacha20_block, chacha20_xor, poly1305_mac, AeadError, ChaCha20Poly1305};
@@ -23,6 +24,11 @@ pub use rng::{
     HardwareRng, PlatformEntropyProvider, register_platform_entropy_provider, TRNG,
 };
 pub use sha256::{Sha256, SHA256_BLOCK_SIZE, SHA256_DIGEST_LENGTH};
+pub use signature_envelope::{
+    is_algorithm_supported, key_id_for_ed25519_key, policy_for, supported_algorithms,
+    target_policy_for, unsupported_required_algorithms, verify_envelope,
+    verify_envelope_with_policy, ArtifactClass, KernelSignatureVerifier, VerificationError,
+};
 
 /// Constant-time 32-byte array equality comparison preventing timing attacks.
 #[inline(never)]

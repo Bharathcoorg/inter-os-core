@@ -71,6 +71,13 @@ interos-android-shared = { path = "src/compat/android/shared" }
 # the boot area. It is first-party code; no third-party crate enters the
 # constrained core.
 interos-ota = { path = "../crates/interos-ota" }
+# WHY this dependency: the post-quantum envelope and algorithm policy crate is
+# the repository's own crate, `no_std` and free of third-party dependencies,
+# and the kernel needs its versioned signature envelope, algorithm identifiers,
+# and device-owned `SignaturePolicy` to verify artifacts and fail closed on
+# unimplemented post-quantum schemes. It is first-party code; no third-party
+# crate enters the constrained core.
+interos-pqc = { path = "../crates/interos-pqc", features = ["alloc"] }
 
 [build-dependencies]
 sha2 = "0.10.9"
