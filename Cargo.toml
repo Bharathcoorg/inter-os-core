@@ -23,6 +23,7 @@ members = [
     "crates/interos-android-format",
     "crates/interos-acr",
     "crates/interos-ota",
+    "crates/interos-pqc",
     "crates/ota-qemu-tool",
 ]
 exclude = [

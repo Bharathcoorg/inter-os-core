@@ -1,0 +1,842 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Bharath B R <https://github.com/Bharathcoorg>
+
+//! The versioned hybrid signature envelope.
+//!
+//! WHY AN ENVELOPE AND NOT A SECOND SIGNATURE FIELD: a device that has to
+//! survive the arrival of a post-quantum signature scheme needs one format
+//! that can carry a classical signature, a post-quantum signature, or both,
+//! and that says which is which without the reader guessing from a length. It
+//! also needs the *device* -- not the artifact -- to decide what must verify,
+//! because an artifact that names its own protection level is an artifact that
+//! can ask to be checked less strictly.
+//!
+//! THE FORMAT (version 1), all integers little-endian:
+//!
+//! ```text
+//! offset  size  field
+//!      0     4  magic "IOSQ"
+//!      4     1  format version (1)
+//!      5     1  algorithm count (1..=4)
+//!      6     2  flags (must be zero)
+//!      8    32  payload digest (SHA-256 of the signed payload)
+//!     40   ..  one entry per signature:
+//!                  2  algorithm identifier
+//!                 32  key identifier (the publisher key or a key id)
+//!                  2  signature length
+//!              ..  ..  signature bytes
+//! ```
+//!
+//! WHAT EACH SIGNATURE COVERS: the domain separator, the header above, and
+//! the *headers* of every entry -- algorithm identifier, key identifier and
+//! signature length -- but not the signature bytes themselves. That binds the
+//! algorithm list and the key list into every signature, so an attacker who
+//! removes a signature, swaps an algorithm identifier or redirects a signature
+//! at another key invalidates every signature in the envelope.
+//!
+//! WHY THE POLICY IS NOT PART OF THE ENVELOPE: the envelope states what the
+//! signer produced. The device states what it will accept. A policy of
+//! "classical and post-quantum" that travelled inside the artifact would be a
+//! policy the artifact chooses, and a downgrade would be a matter of editing
+//! four bytes. Here the policy is a value the verification site constructs,
+//! and an envelope that does not satisfy it is refused.
+
+#![no_std]
+
+extern crate alloc;
+
+use alloc::vec::Vec;
+
+/// The magic that opens every envelope.
+pub const ENVELOPE_MAGIC: [u8; 4] = *b"IOSQ";
+
+/// The envelope format version this implementation reads.
+pub const ENVELOPE_VERSION: u8 = 1;
+
+/// The size of the fixed header.
+pub const ENVELOPE_HEADER_LEN: usize = 40;
+
+/// The largest number of signatures one envelope may carry.
+pub const MAX_SIGNATURES: usize = 4;
+
+/// The length of the payload digest.
+pub const DIGEST_LEN: usize = 32;
+
+/// The length of a key identifier.
+pub const KEY_ID_LEN: usize = 32;
+
+/// The largest signature this envelope will carry (a SLH-DSA signature is the
+/// largest signature any current standard produces).
+pub const MAX_SIGNATURE_LEN: usize = 8192;
+
+/// The domain separator every signature in an envelope is computed over.
+pub const SIGNING_DOMAIN: &[u8] = b"INTEROS-SIG-ENV-V1";
+
+/// The signature schemes an envelope may name.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SignatureAlgorithm {
+    /// Ed25519 (RFC 8032): the classical scheme the repository already used.
+    Ed25519 = 1,
+    /// ML-DSA-65 (NIST FIPS 204): the post-quantum scheme chosen for package
+    /// and update signing.
+    MlDsa65 = 2,
+    /// SLH-DSA-SHA2-128s (NIST FIPS 205): the hash-based post-quantum scheme
+    /// considered for long-lived offline signing roots, where a signature has
+    /// to stay verifiable for decades.
+    SlhDsa128s = 3,
+    /// ML-DSA-87 (NIST FIPS 204): the higher-security parameter set.
+    MlDsa87 = 4,
+    /// ECDSA over P-256 with SHA-256: the classical scheme Android APK
+    /// interoperability needs.
+    EcdsaP256Sha256 = 5,
+}
+
+impl SignatureAlgorithm {
+    /// The identifier this algorithm carries in an envelope.
+    pub const fn id(self) -> u16 {
+        self as u16
+    }
+
+    /// The algorithm an identifier names, if this implementation knows it.
+    pub const fn from_id(id: u16) -> Option<Self> {
+        match id {
+            1 => Some(SignatureAlgorithm::Ed25519),
+            2 => Some(SignatureAlgorithm::MlDsa65),
+            3 => Some(SignatureAlgorithm::SlhDsa128s),
+            4 => Some(SignatureAlgorithm::MlDsa87),
+            5 => Some(SignatureAlgorithm::EcdsaP256Sha256),
+            _ => None,
+        }
+    }
+
+    /// Whether the algorithm is a post-quantum one.
+    pub const fn is_post_quantum(self) -> bool {
+        matches!(
+            self,
+            SignatureAlgorithm::MlDsa65 | SignatureAlgorithm::SlhDsa128s | SignatureAlgorithm::MlDsa87
+        )
+    }
+
+    /// Whether the algorithm is a classical one.
+    pub const fn is_classical(self) -> bool {
+        !self.is_post_quantum()
+    }
+
+    /// The name of the algorithm, for the device's own reports.
+    pub const fn name(self) -> &'static str {
+        match self {
+            SignatureAlgorithm::Ed25519 => "Ed25519",
+            SignatureAlgorithm::MlDsa65 => "ML-DSA-65",
+            SignatureAlgorithm::SlhDsa128s => "SLH-DSA-SHA2-128s",
+            SignatureAlgorithm::MlDsa87 => "ML-DSA-87",
+            SignatureAlgorithm::EcdsaP256Sha256 => "ECDSA-P256-SHA256",
+        }
+    }
+}
+
+/// A set of algorithms, held as a bitmask over the algorithm identifiers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct AlgorithmSet(u8);
+
+impl AlgorithmSet {
+    /// An empty set.
+    pub const fn empty() -> Self {
+        AlgorithmSet(0)
+    }
+
+    /// Adds an algorithm to the set.
+    pub fn insert(&mut self, algorithm: SignatureAlgorithm) {
+        self.0 |= 1u8 << (algorithm.id() - 1);
+    }
+
+    /// Whether the set holds the algorithm.
+    pub const fn contains(self, algorithm: SignatureAlgorithm) -> bool {
+        self.0 & (1u8 << (algorithm.id() - 1)) != 0
+    }
+
+    /// Whether the set holds nothing.
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// The number of algorithms in the set.
+    pub const fn len(self) -> u32 {
+        self.0.count_ones()
+    }
+}
+
+/// What an envelope's signatures add up to, as the device reports it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ProtectionLevel {
+    /// Only classical signatures were required and verified.
+    ClassicalOnly,
+    /// Only post-quantum signatures were required and verified.
+    PostQuantumOnly,
+    /// A classical and a post-quantum signature were both required and verified.
+    Hybrid,
+}
+
+impl ProtectionLevel {
+    /// The name of the level, for the device's own reports.
+    pub const fn name(self) -> &'static str {
+        match self {
+            ProtectionLevel::ClassicalOnly => "classical only",
+            ProtectionLevel::PostQuantumOnly => "post-quantum only",
+            ProtectionLevel::Hybrid => "hybrid classical and post-quantum",
+        }
+    }
+}
+
+/// What a successful verification established.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ProtectionReport {
+    /// The protection the required set asks for and the signatures deliver.
+    pub level: ProtectionLevel,
+    /// The algorithms that were required and verified.
+    pub verified: AlgorithmSet,
+    /// The algorithms the envelope carried, verified or not.
+    pub present: AlgorithmSet,
+}
+
+/// Why an envelope was refused.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SignatureError {
+    /// The bytes do not hold a whole envelope.
+    TooShort,
+    /// The bytes do not open with the envelope magic.
+    BadMagic,
+    /// The envelope names a format version this implementation does not read.
+    UnsupportedVersion,
+    /// The flags field carries bits this implementation does not define.
+    BadFlags,
+    /// The algorithm count is zero or larger than the format allows.
+    BadAlgorithmCount,
+    /// The envelope names an algorithm this implementation does not know.
+    UnknownAlgorithm,
+    /// The envelope names the same algorithm twice.
+    DuplicateAlgorithm,
+    /// A signature is larger than the format allows.
+    SignatureTooLong,
+    /// The bytes continue past the end of the envelope.
+    TrailingBytes,
+    /// The envelope carries an algorithm the device's policy does not permit.
+    AlgorithmNotPermitted,
+    /// The envelope does not carry an algorithm the device's policy requires.
+    MissingRequiredAlgorithm,
+    /// A required signature did not verify.
+    SignatureInvalid,
+    /// The envelope's digest is not the digest of the payload.
+    PayloadDigestMismatch,
+}
+
+impl SignatureError {
+    /// A short, stable name for the refusal, for the device's own reports.
+    pub const fn name(self) -> &'static str {
+        match self {
+            SignatureError::TooShort => "the envelope is shorter than its header",
+            SignatureError::BadMagic => "the envelope does not begin with its magic",
+            SignatureError::UnsupportedVersion => "the envelope names an unknown format version",
+            SignatureError::BadFlags => "the envelope sets a flag this implementation does not define",
+            SignatureError::BadAlgorithmCount => "the envelope names no algorithm or too many",
+            SignatureError::UnknownAlgorithm => "the envelope names an algorithm this device does not know",
+            SignatureError::DuplicateAlgorithm => "the envelope names one algorithm twice",
+            SignatureError::SignatureTooLong => "a signature is larger than the format allows",
+            SignatureError::TrailingBytes => "the bytes continue past the end of the envelope",
+            SignatureError::AlgorithmNotPermitted => "the envelope carries an algorithm this device does not permit",
+            SignatureError::MissingRequiredAlgorithm => "the envelope is missing a signature this device requires",
+            SignatureError::SignatureInvalid => "a required signature did not verify",
+            SignatureError::PayloadDigestMismatch => "the envelope names a different payload",
+        }
+    }
+}
+
+/// One signature inside an envelope.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SignatureEntry {
+    /// The algorithm that produced the signature.
+    pub algorithm: SignatureAlgorithm,
+    /// The identifier of the key that produced it.
+    pub key_id: [u8; KEY_ID_LEN],
+    /// The signature bytes.
+    pub signature: Vec<u8>,
+}
+
+/// A parsed signature envelope.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SignatureEnvelope {
+    /// The digest of the payload these signatures cover.
+    pub payload_digest: [u8; DIGEST_LEN],
+    /// The signatures the envelope carries.
+    pub entries: Vec<SignatureEntry>,
+}
+
+/// The verifier the device injects: the kernel's Ed25519 verifier today, and
+/// the post-quantum verifiers as they land.
+pub trait SignatureVerifier {
+    /// Whether the signature is good for the message under the named key.
+    fn verify(
+        &self,
+        algorithm: SignatureAlgorithm,
+        key_id: &[u8; KEY_ID_LEN],
+        message: &[u8],
+        signature: &[u8],
+    ) -> bool;
+}
+
+impl SignatureEnvelope {
+    /// Parses an envelope from bytes.
+    ///
+    /// WHY THE PARSER IS TOTAL AND EXACT: an envelope is attacker-controlled
+    /// input, so every field is bounds-checked, the count of signatures is
+    /// bounded, and bytes after the last signature are a refusal rather than
+    /// something to ignore.
+    pub fn parse(bytes: &[u8]) -> Result<Self, SignatureError> {
+        if bytes.len() < ENVELOPE_HEADER_LEN {
+            return Err(SignatureError::TooShort);
+        }
+        if bytes[..4] != ENVELOPE_MAGIC {
+            return Err(SignatureError::BadMagic);
+        }
+        let version = bytes[4];
+        if version != ENVELOPE_VERSION {
+            return Err(SignatureError::UnsupportedVersion);
+        }
+        let count = bytes[5] as usize;
+        if count == 0 || count > MAX_SIGNATURES {
+            return Err(SignatureError::BadAlgorithmCount);
+        }
+        let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
+        if flags != 0 {
+            return Err(SignatureError::BadFlags);
+        }
+        let mut payload_digest = [0u8; DIGEST_LEN];
+        payload_digest.copy_from_slice(&bytes[8..40]);
+
+        let mut entries: Vec<SignatureEntry> = Vec::new();
+        let mut cursor = ENVELOPE_HEADER_LEN;
+        for _ in 0..count {
+            if cursor + 2 + KEY_ID_LEN + 2 > bytes.len() {
+                return Err(SignatureError::TooShort);
+            }
+            let algorithm = match SignatureAlgorithm::from_id(u16::from_le_bytes([
+                bytes[cursor],
+                bytes[cursor + 1],
+            ])) {
+                Some(algorithm) => algorithm,
+                None => return Err(SignatureError::UnknownAlgorithm),
+            };
+            let mut key_id = [0u8; KEY_ID_LEN];
+            key_id.copy_from_slice(&bytes[cursor + 2..cursor + 2 + KEY_ID_LEN]);
+            cursor += 2 + KEY_ID_LEN;
+            let signature_len = u16::from_le_bytes([bytes[cursor], bytes[cursor + 1]]) as usize;
+            cursor += 2;
+            if signature_len > MAX_SIGNATURE_LEN {
+                return Err(SignatureError::SignatureTooLong);
+            }
+            if cursor + signature_len > bytes.len() {
+                return Err(SignatureError::TooShort);
+            }
+            let signature = bytes[cursor..cursor + signature_len].to_vec();
+            cursor += signature_len;
+            if entries
+                .iter()
+                .any(|entry| entry.algorithm == algorithm)
+            {
+                return Err(SignatureError::DuplicateAlgorithm);
+            }
+            entries.push(SignatureEntry {
+                algorithm,
+                key_id,
+                signature,
+            });
+        }
+        if cursor != bytes.len() {
+            return Err(SignatureError::TrailingBytes);
+        }
+        Ok(SignatureEnvelope {
+            payload_digest,
+            entries,
+        })
+    }
+
+    /// Writes the envelope as bytes.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(ENVELOPE_HEADER_LEN + self.entries.len() * 64);
+        out.extend_from_slice(&ENVELOPE_MAGIC);
+        out.push(ENVELOPE_VERSION);
+        out.push(self.entries.len() as u8);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&self.payload_digest);
+        for entry in &self.entries {
+            out.extend_from_slice(&entry.algorithm.id().to_le_bytes());
+            out.extend_from_slice(&entry.key_id);
+            out.extend_from_slice(&(entry.signature.len() as u16).to_le_bytes());
+            out.extend_from_slice(&entry.signature);
+        }
+        out
+    }
+
+    /// The message every signature in this envelope is computed over.
+    pub fn signed_message(&self) -> Vec<u8> {
+        let mut message = Vec::with_capacity(SIGNING_DOMAIN.len() + ENVELOPE_HEADER_LEN + 64);
+        message.extend_from_slice(SIGNING_DOMAIN);
+        message.push(0u8);
+        message.extend_from_slice(&ENVELOPE_MAGIC);
+        message.push(ENVELOPE_VERSION);
+        message.push(self.entries.len() as u8);
+        message.extend_from_slice(&0u16.to_le_bytes());
+        message.extend_from_slice(&self.payload_digest);
+        for entry in &self.entries {
+            message.extend_from_slice(&entry.algorithm.id().to_le_bytes());
+            message.extend_from_slice(&entry.key_id);
+            message.extend_from_slice(&(entry.signature.len() as u16).to_le_bytes());
+        }
+        message
+    }
+
+    /// The algorithms the envelope carries.
+    pub fn present_algorithms(&self) -> AlgorithmSet {
+        let mut set = AlgorithmSet::empty();
+        for entry in &self.entries {
+            set.insert(entry.algorithm);
+        }
+        set
+    }
+}
+
+/// What the device will accept.
+///
+/// WHY THE POLICY IS A VALUE AND NOT A FLAG ON THE ENVELOPE: the policy is the
+/// device's answer to "what must be true of an artifact before I run it". An
+/// artifact that carried its own policy would be an artifact that decides how
+/// carefully it is checked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SignaturePolicy {
+    required: AlgorithmSet,
+    allowed: AlgorithmSet,
+}
+
+impl SignaturePolicy {
+    /// Builds a policy from the algorithms that must verify and the algorithms
+    /// the device is willing to see.
+    pub fn new(required: &[SignatureAlgorithm], allowed: &[SignatureAlgorithm]) -> Self {
+        let mut required_set = AlgorithmSet::empty();
+        for algorithm in required {
+            required_set.insert(*algorithm);
+        }
+        let mut allowed_set = AlgorithmSet::empty();
+        for algorithm in allowed {
+            allowed_set.insert(*algorithm);
+        }
+        SignaturePolicy {
+            required: required_set,
+            allowed: allowed_set,
+        }
+    }
+
+    /// A policy that accepts a classical Ed25519 signature and nothing else.
+    pub const fn classical_only() -> Self {
+        SignaturePolicy {
+            required: AlgorithmSet(1u8 << 0),
+            allowed: AlgorithmSet(1u8 << 0),
+        }
+    }
+
+    /// A policy that requires one classical and one post-quantum signature,
+    /// and permits the classical schemes the platform interoperates with.
+    pub fn hybrid(classical: SignatureAlgorithm, post_quantum: SignatureAlgorithm) -> Self {
+        SignaturePolicy::new(
+            &[classical, post_quantum],
+            &[
+                classical,
+                post_quantum,
+                SignatureAlgorithm::Ed25519,
+                SignatureAlgorithm::EcdsaP256Sha256,
+                SignatureAlgorithm::MlDsa87,
+                SignatureAlgorithm::SlhDsa128s,
+            ],
+        )
+    }
+
+    /// The algorithms that must verify.
+    pub const fn required(&self) -> AlgorithmSet {
+        self.required
+    }
+
+    /// The algorithms the device is willing to see.
+    pub const fn allowed(&self) -> AlgorithmSet {
+        self.allowed
+    }
+
+    /// Checks an envelope against this policy.
+    ///
+    /// WHY EVERY REQUIRED ALGORITHM IS CHECKED INDEPENDENTLY: a policy that
+    /// asks for both a classical and a post-quantum signature has to fail when
+    /// the post-quantum one is bad even if the classical one is good, because
+    /// accepting the good one alone is exactly the downgrade this policy
+    /// exists to refuse.
+    pub fn verify(
+        &self,
+        envelope: &SignatureEnvelope,
+        expected_digest: &[u8; DIGEST_LEN],
+        verifier: &dyn SignatureVerifier,
+    ) -> Result<ProtectionReport, SignatureError> {
+        if &envelope.payload_digest != expected_digest {
+            return Err(SignatureError::PayloadDigestMismatch);
+        }
+        for entry in &envelope.entries {
+            if !self.allowed.contains(entry.algorithm) {
+                return Err(SignatureError::AlgorithmNotPermitted);
+            }
+        }
+        for algorithm in algorithm_list(self.required) {
+            let Some(entry) = envelope
+                .entries
+                .iter()
+                .find(|entry| entry.algorithm == algorithm)
+            else {
+                return Err(SignatureError::MissingRequiredAlgorithm);
+            };
+            let message = envelope.signed_message();
+            if !verifier.verify(algorithm, &entry.key_id, &message, &entry.signature) {
+                return Err(SignatureError::SignatureInvalid);
+            }
+        }
+        let mut verified = AlgorithmSet::empty();
+        for algorithm in algorithm_list(self.required) {
+            verified.insert(algorithm);
+        }
+        Ok(ProtectionReport {
+            level: protection_level(self.required),
+            verified,
+            present: envelope.present_algorithms(),
+        })
+    }
+}
+
+/// The algorithms in a set, in identifier order.
+fn algorithm_list(set: AlgorithmSet) -> Vec<SignatureAlgorithm> {
+    let mut out = Vec::new();
+    for algorithm in [
+        SignatureAlgorithm::Ed25519,
+        SignatureAlgorithm::MlDsa65,
+        SignatureAlgorithm::SlhDsa128s,
+        SignatureAlgorithm::MlDsa87,
+        SignatureAlgorithm::EcdsaP256Sha256,
+    ] {
+        if set.contains(algorithm) {
+            out.push(algorithm);
+        }
+    }
+    out
+}
+
+/// The protection level a required set asks for.
+fn protection_level(required: AlgorithmSet) -> ProtectionLevel {
+    let mut classical = false;
+    let mut post_quantum = false;
+    for algorithm in algorithm_list(required) {
+        if algorithm.is_post_quantum() {
+            post_quantum = true;
+        } else {
+            classical = true;
+        }
+    }
+    match (classical, post_quantum) {
+        (true, true) => ProtectionLevel::Hybrid,
+        (false, true) => ProtectionLevel::PostQuantumOnly,
+        (true, false) => ProtectionLevel::ClassicalOnly,
+        (false, false) => ProtectionLevel::ClassicalOnly,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    /// A verifier that accepts a signature made of the message's own bytes
+    /// with the algorithm's own byte appended, so a test can produce a valid
+    /// signature without a signature scheme in the way.
+    struct TestVerifier;
+
+    impl SignatureVerifier for TestVerifier {
+        fn verify(
+            &self,
+            algorithm: SignatureAlgorithm,
+            key_id: &[u8; KEY_ID_LEN],
+            message: &[u8],
+            signature: &[u8],
+        ) -> bool {
+            let mut expected = Vec::with_capacity(message.len() + 1);
+            expected.extend_from_slice(message);
+            expected.push(algorithm.id() as u8);
+            expected.extend_from_slice(key_id);
+            if expected.len() != signature.len() {
+                return false;
+            }
+            let mut difference = 0u8;
+            for (left, right) in expected.iter().zip(signature.iter()) {
+                difference |= left ^ right;
+            }
+            difference == 0
+        }
+    }
+
+    /// Builds an envelope whose entries are signed over the envelope's final
+    /// message.
+    ///
+    /// WHY THE SIGNATURES ARE COMPUTED LAST: the signed message includes the
+    /// header of every entry, so an entry signed before the others were added
+    /// covers a message the finished envelope does not have. The signature
+    /// length is therefore fixed first -- it is a field of the signed message
+    /// -- and the signatures are filled in once the message is final.
+    fn envelope_with(algorithms: &[SignatureAlgorithm]) -> SignatureEnvelope {
+        let message_len = SIGNING_DOMAIN.len()
+            + 1
+            + ENVELOPE_HEADER_LEN
+            + algorithms.len() * (2 + KEY_ID_LEN + 2);
+        let signature_len = message_len + 1 + KEY_ID_LEN;
+        let mut envelope = SignatureEnvelope {
+            payload_digest: [0x5au8; DIGEST_LEN],
+            entries: Vec::new(),
+        };
+        for (index, algorithm) in algorithms.iter().enumerate() {
+            let mut key_id = [0u8; KEY_ID_LEN];
+            key_id[0] = index as u8 + 1;
+            envelope.entries.push(SignatureEntry {
+                algorithm: *algorithm,
+                key_id,
+                signature: vec![0u8; signature_len],
+            });
+        }
+        let message = envelope.signed_message();
+        for entry in envelope.entries.iter_mut() {
+            let mut signature = message.clone();
+            signature.push(entry.algorithm.id() as u8);
+            signature.extend_from_slice(&entry.key_id);
+            entry.signature = signature;
+        }
+        envelope
+    }
+
+    /// The envelope survives a round trip through its own bytes.
+    #[test]
+    fn an_envelope_round_trips() {
+        let envelope = envelope_with(&[
+            SignatureAlgorithm::Ed25519,
+            SignatureAlgorithm::MlDsa65,
+        ]);
+        let bytes = envelope.to_bytes();
+        let parsed = SignatureEnvelope::parse(&bytes).expect("the envelope parses");
+        assert_eq!(parsed, envelope);
+        assert_eq!(parsed.entries.len(), 2);
+    }
+
+    /// A policy that requires both algorithms refuses an envelope that carries
+    /// only the classical one. This is the downgrade the envelope exists to
+    /// make impossible.
+    #[test]
+    fn a_missing_post_quantum_signature_is_refused() {
+        let policy = SignaturePolicy::hybrid(
+            SignatureAlgorithm::Ed25519,
+            SignatureAlgorithm::MlDsa65,
+        );
+        let envelope = envelope_with(&[SignatureAlgorithm::Ed25519]);
+        let error = policy
+            .verify(&envelope, &envelope.payload_digest, &TestVerifier)
+            .expect_err("a classical-only envelope must not satisfy a hybrid policy");
+        assert_eq!(error, SignatureError::MissingRequiredAlgorithm);
+    }
+
+    /// A policy that requires both algorithms refuses an envelope whose
+    /// post-quantum signature does not verify, even though its classical
+    /// signature does.
+    #[test]
+    fn a_bad_post_quantum_signature_is_refused_even_when_the_classical_one_is_good() {
+        let policy = SignaturePolicy::hybrid(
+            SignatureAlgorithm::Ed25519,
+            SignatureAlgorithm::MlDsa65,
+        );
+        let mut envelope = envelope_with(&[
+            SignatureAlgorithm::Ed25519,
+            SignatureAlgorithm::MlDsa65,
+        ]);
+        let last = envelope.entries.len() - 1;
+        envelope.entries[last].signature[0] ^= 0xff;
+        let error = policy
+            .verify(&envelope, &envelope.payload_digest, &TestVerifier)
+            .expect_err("a bad post-quantum signature must not be substituted away");
+        assert_eq!(error, SignatureError::SignatureInvalid);
+    }
+
+    /// The envelope's algorithm list is inside every signature, so an attacker
+    /// who downgrades the list invalidates the signatures that were left.
+    #[test]
+    fn editing_the_algorithm_list_invalidates_the_signatures() {
+        let policy = SignaturePolicy::hybrid(
+            SignatureAlgorithm::Ed25519,
+            SignatureAlgorithm::MlDsa65,
+        );
+        let mut envelope = envelope_with(&[
+            SignatureAlgorithm::Ed25519,
+            SignatureAlgorithm::MlDsa65,
+        ]);
+        // Claim the envelope is classical only, without re-signing it.
+        envelope.entries.retain(|entry| entry.algorithm == SignatureAlgorithm::Ed25519);
+        let error = policy
+            .verify(&envelope, &envelope.payload_digest, &TestVerifier)
+            .expect_err("an edited algorithm list must not verify");
+        assert_eq!(
+            error,
+            SignatureError::SignatureInvalid,
+            "the classical signature no longer covers the edited algorithm list"
+        );
+    }
+
+    /// The envelope names the payload it covers, and a payload that is not the
+    /// one the device holds is refused.
+    #[test]
+    fn an_envelope_for_another_payload_is_refused() {
+        let policy = SignaturePolicy::classical_only();
+        let envelope = envelope_with(&[SignatureAlgorithm::Ed25519]);
+        let error = policy
+            .verify(&envelope, &[0x11u8; DIGEST_LEN], &TestVerifier)
+            .expect_err("an envelope for another payload must not verify");
+        assert_eq!(error, SignatureError::PayloadDigestMismatch);
+    }
+
+    /// An algorithm the device does not permit is refused, even when it is
+    /// not one the policy requires.
+    #[test]
+    fn an_algorithm_outside_the_policy_is_refused() {
+        let policy = SignaturePolicy::classical_only();
+        let envelope = envelope_with(&[
+            SignatureAlgorithm::Ed25519,
+            SignatureAlgorithm::MlDsa65,
+        ]);
+        let error = policy
+            .verify(&envelope, &envelope.payload_digest, &TestVerifier)
+            .expect_err("an unpermitted algorithm must not be tolerated");
+        assert_eq!(error, SignatureError::AlgorithmNotPermitted);
+    }
+
+    /// A successful hybrid verification reports the protection it established.
+    #[test]
+    fn a_hybrid_envelope_reports_hybrid_protection() {
+        let policy = SignaturePolicy::hybrid(
+            SignatureAlgorithm::Ed25519,
+            SignatureAlgorithm::MlDsa65,
+        );
+        let envelope = envelope_with(&[
+            SignatureAlgorithm::Ed25519,
+            SignatureAlgorithm::MlDsa65,
+        ]);
+        let report = policy
+            .verify(&envelope, &envelope.payload_digest, &TestVerifier)
+            .expect("the hybrid envelope verifies");
+        assert_eq!(report.level, ProtectionLevel::Hybrid);
+        assert!(report.verified.contains(SignatureAlgorithm::Ed25519));
+        assert!(report.verified.contains(SignatureAlgorithm::MlDsa65));
+        assert!(report.present.contains(SignatureAlgorithm::Ed25519));
+    }
+
+    /// A classical-only verification reports classical protection, so the
+    /// device can tell legacy compatibility from post-quantum protection.
+    #[test]
+    fn a_classical_envelope_reports_classical_protection() {
+        let policy = SignaturePolicy::classical_only();
+        let envelope = envelope_with(&[SignatureAlgorithm::Ed25519]);
+        let report = policy
+            .verify(&envelope, &envelope.payload_digest, &TestVerifier)
+            .expect("the classical envelope verifies");
+        assert_eq!(report.level, ProtectionLevel::ClassicalOnly);
+    }
+
+    /// The parser refuses the ways an envelope can be malformed.
+    #[test]
+    fn malformed_envelopes_are_refused() {
+        let envelope = envelope_with(&[SignatureAlgorithm::Ed25519]);
+        let bytes = envelope.to_bytes();
+
+        assert_eq!(
+            SignatureEnvelope::parse(&bytes[..bytes.len() - 1]).expect_err("a short envelope"),
+            SignatureError::TooShort
+        );
+
+        let mut wrong_magic = bytes.clone();
+        wrong_magic[0] = b'X';
+        assert_eq!(
+            SignatureEnvelope::parse(&wrong_magic).expect_err("a wrong magic"),
+            SignatureError::BadMagic
+        );
+
+        let mut wrong_version = bytes.clone();
+        wrong_version[4] = ENVELOPE_VERSION + 1;
+        assert_eq!(
+            SignatureEnvelope::parse(&wrong_version).expect_err("an unknown version"),
+            SignatureError::UnsupportedVersion
+        );
+
+        let mut wrong_flags = bytes.clone();
+        wrong_flags[6] = 1;
+        assert_eq!(
+            SignatureEnvelope::parse(&wrong_flags).expect_err("an undefined flag"),
+            SignatureError::BadFlags
+        );
+
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert_eq!(
+            SignatureEnvelope::parse(&trailing).expect_err("trailing bytes"),
+            SignatureError::TrailingBytes
+        );
+
+        let mut unknown_algorithm = bytes.clone();
+        unknown_algorithm[40] = 0xfe;
+        unknown_algorithm[41] = 0xff;
+        assert_eq!(
+            SignatureEnvelope::parse(&unknown_algorithm).expect_err("an unknown algorithm"),
+            SignatureError::UnknownAlgorithm
+        );
+
+        let mut no_algorithms = bytes.clone();
+        no_algorithms[5] = 0;
+        assert_eq!(
+            SignatureEnvelope::parse(&no_algorithms).expect_err("no algorithms"),
+            SignatureError::BadAlgorithmCount
+        );
+    }
+
+    /// The same algorithm twice is refused: an envelope that names a scheme
+    /// twice has two answers to one question.
+    #[test]
+    fn a_duplicated_algorithm_is_refused() {
+        let envelope = envelope_with(&[SignatureAlgorithm::Ed25519]);
+        let mut bytes = envelope.to_bytes();
+        bytes[5] = 2;
+        let entry = envelope.entries[0].clone();
+        bytes.extend_from_slice(&entry.algorithm.id().to_le_bytes());
+        bytes.extend_from_slice(&entry.key_id);
+        bytes.extend_from_slice(&(entry.signature.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(&entry.signature);
+        assert_eq!(
+            SignatureEnvelope::parse(&bytes).expect_err("a duplicated algorithm"),
+            SignatureError::DuplicateAlgorithm
+        );
+    }
+
+    /// A signature larger than the format allows is refused before it is
+    /// copied.
+    #[test]
+    fn an_oversized_signature_is_refused() {
+        let envelope = envelope_with(&[SignatureAlgorithm::Ed25519]);
+        let mut bytes = envelope.to_bytes();
+        bytes[40 + 2 + KEY_ID_LEN] = 0xff;
+        bytes[40 + 2 + KEY_ID_LEN + 1] = 0xff;
+        assert_eq!(
+            SignatureEnvelope::parse(&bytes).expect_err("an oversized signature"),
+            SignatureError::SignatureTooLong
+        );
+    }
+}

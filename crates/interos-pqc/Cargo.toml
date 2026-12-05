@@ -1,0 +1,35 @@
+[package]
+license = "AGPL-3.0-only"
+name = "interos-pqc"
+version = "0.1.0"
+edition = "2021"
+authors = ["Inter OS Contributors"]
+description = "Post-quantum algorithms and the versioned hybrid signature envelope for InterOS"
+
+[lib]
+name = "interos_pqc"
+path = "src/lib.rs"
+
+[dependencies]
+# WHY this crate has no dependencies: it is first-party code that the
+# constrained kernel links, so every primitive it carries is either implemented
+# here from a published standard or injected by the caller as a trait object.
+# A cryptographic primitive that arrives as a dependency arrives with a
+# dependency tree, a licence and an update policy that the kernel then has to
+# trust. The standards themselves (FIPS 202 for SHA-3/SHAKE, FIPS 203 for
+# ML-KEM, FIPS 204 for ML-DSA) are public specifications, and the vectors that
+# validate an implementation of them are public too.
+
+[features]
+default = []
+alloc = []
+# WHY `alloc` is opt-in rather than default: Cargo unifies features across
+# workspace members during `cargo check --workspace`. Because `apps/*` link
+# `mlkem` and `sha3` via `interos-std` without a `#[global_allocator]`, `alloc`
+# must stay off by default so `extern crate alloc;` is not pulled into `apps/*`.
+# The kernel (which supplies a global allocator) enables `features = ["alloc"]`
+# for `envelope`.
+
+# WHY there are no `[profile]` sections here: Cargo ignores profiles declared by
+# a package that is not the workspace root. The optimization settings for this
+# crate live in the root `Cargo.toml`.

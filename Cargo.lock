@@ -221,10 +221,15 @@ name = "interos-ota"
 version = "0.1.0"
 
 [[package]]
+name = "interos-pqc"
+version = "0.1.0"
+
+[[package]]
 name = "interos-std"
 version = "0.1.0"
 dependencies = [
  "embedded-graphics-core",
+ "interos-pqc",
 ]
 
 [[package]]
