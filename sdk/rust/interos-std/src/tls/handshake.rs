@@ -13,8 +13,8 @@
 
 use super::certificate::{
     declares_advertised_scheme, enforce_ca_constraints, is_supported_sig_scheme,
-    spki_is_verifiable, transcript_hash_len, verify_link, CertificateVerifier, ParsedCertificate,
-    MAX_REFERENCE_IDENTITY_LEN, SUPPORTED_SIG_SCHEMES,
+    spki_is_verifiable, transcript_hash_len, verify_link, CertificateVerifier, CrlStatus,
+    ParsedCertificate, MAX_REFERENCE_IDENTITY_LEN, SUPPORTED_SIG_SCHEMES,
 };
 use super::ed25519::Sha512;
 use super::record::{ContentType, RecordCipher, RECORD_HEADER_LEN};
@@ -166,6 +166,13 @@ pub struct HandshakeClient {
     pub client_application_iv: [u8; 12],
     pub server_application_key: [u8; 32],
     pub server_application_iv: [u8; 12],
+    /// The revocation status the certificate walk ended with.
+    ///
+    /// WHY it is reported rather than assumed: a handshake that says "verified"
+    /// must also be able to say whether a revocation list was consulted. The
+    /// absence of a list is its own answer ([`CrlStatus::NoCrlAvailable`]) and
+    /// is never presented as "not revoked".
+    pub crl_status: CrlStatus,
 }
 
 impl HandshakeClient {
@@ -240,6 +247,7 @@ impl HandshakeClient {
             client_application_iv: [0u8; 12],
             server_application_key: [0u8; 32],
             server_application_iv: [0u8; 12],
+            crl_status: CrlStatus::NoCrlAvailable,
         }
     }
 
@@ -791,6 +799,8 @@ impl HandshakeClient {
         let mut previous: Option<ParsedCertificate<'a>> = None;
         let mut depth = 0usize;
         let mut issuer_count = 0usize;
+        let mut saw_good_crl = false;
+        let mut saw_missing_crl = false;
 
         while !chain.is_empty() {
             if depth >= MAX_CHAIN_DEPTH {
@@ -859,7 +869,11 @@ impl HandshakeClient {
                     // would refuse every public chain that ships an
                     // intermediate.
                     if chain.is_empty() {
-                        verifier.verify_certificate(&parsed)?;
+                        // A server that sends the leaf alone leaves no link to
+                        // prove, so the verifier's own end-entity policy --
+                        // identity plus trust -- decides, and it reports the
+                        // revocation status it used.
+                        self.crl_status = verifier.verify_leaf_with_revocation_status(&parsed)?;
                     }
                     leaf = Some(parsed);
                 }
@@ -873,11 +887,25 @@ impl HandshakeClient {
                     // pathLenConstraint of the CAs above it -- enforced by the
                     // walk itself, so no verifier can wave it through.
                     enforce_ca_constraints(&parsed, issuer_count)?;
+                    // The intermediate certificates below this issuer. The
+                    // anchor's own depth bound is judged against this count,
+                    // so the walk has to report what it actually walked.
+                    let below_head = issuer_count;
                     issuer_count += 1;
+                    // Revocation: the certificate this issuer signed must not
+                    // be on a list the issuer itself signed. A revoked
+                    // certificate is a refusal, and the absence of a list is
+                    // reported instead of being read as a pass.
+                    match verifier.check_crl_status(&prev, &parsed)? {
+                        CrlStatus::Revoked => return Err(TlsError::CertificateVerificationFailed),
+                        CrlStatus::Good => saw_good_crl = true,
+                        CrlStatus::NoCrlAvailable => saw_missing_crl = true,
+                    }
                     if chain.is_empty() {
                         // The head of the path must reach the trust store, whether
                         // the server sent a root or stopped at an intermediate.
-                        verifier.verify_reaches_trust_store(&parsed)?;
+                        verifier
+                            .verify_reaches_trust_store_with_intermediates(&parsed, below_head)?;
                     }
                 }
             }
@@ -885,6 +913,17 @@ impl HandshakeClient {
         }
 
         let leaf = leaf.ok_or(TlsError::BadHandshakeMessage)?;
+
+        // The revocation status the walk ended with. A link whose issuer had
+        // no list is an absence, and an absence is reported as such: it is
+        // never presented as "not revoked".
+        if saw_good_crl || saw_missing_crl {
+            self.crl_status = if saw_missing_crl {
+                CrlStatus::NoCrlAvailable
+            } else {
+                CrlStatus::Good
+            };
+        }
 
         self.update_transcripts(&payload[..4 + hs_len]);
         self.state = HandshakeState::CertificateReceived;

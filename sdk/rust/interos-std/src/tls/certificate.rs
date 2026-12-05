@@ -525,6 +525,41 @@ pub fn enforce_ca_constraints(
     Ok(())
 }
 
+/// Enforces the constraints a PINNED trust anchor states.
+///
+/// WHY this is not [`enforce_ca_constraints`]: a trust anchor is trusted by the
+/// pin the operator installed, not by the extensions of the copy the server
+/// sends. RFC 5280 §6.1.4 keeps the anchor's information outside the path
+/// validation proper, so a pinned certificate that carries no basicConstraints
+/// at all is still a legal anchor — refusing it would reject every anchor older
+/// than the extension.
+///
+/// WHAT it does enforce: the depth bound the pinned copy states. The copy on
+/// the wire is judged by the walk as well, and a server may present a
+/// rewritten copy that omits the pathLenConstraint, so without this check a
+/// path deeper than the anchor allows would be accepted whenever the anchor
+/// was presented in a form that drops the bound.
+///
+/// The anchor is also refused when it states CA:FALSE while the path puts
+/// intermediate certificates below it: such an anchor says it issues no
+/// certificates, so a path with certificates under it contradicts the pin.
+pub fn enforce_anchor_constraints(
+    anchor: &ParsedCertificate<'_>,
+    intermediates_below: usize,
+) -> Result<(), TlsError> {
+    if let Some(bc) = anchor.basic_constraints {
+        if !bc.ca && intermediates_below > 0 {
+            return Err(TlsError::CertificateVerificationFailed);
+        }
+        if let Some(limit) = bc.path_len {
+            if intermediates_below > limit as usize {
+                return Err(TlsError::CertificateVerificationFailed);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Decodes a single ASN.1 DER TLV (Tag, Length, Value) from `input`.
 /// Returns `(tag, value, remainder)`.
 pub fn read_tlv<'a>(input: &'a [u8]) -> Result<(u8, &'a [u8], &'a [u8]), TlsError> {
@@ -1371,6 +1406,80 @@ pub trait CertificateVerifier {
     /// anchor signed it refuses the path at the last step.
     fn verify_reaches_trust_store(&self, cert: &ParsedCertificate) -> Result<(), TlsError>;
 
+    /// Judges the chain head with the number of intermediate certificates the
+    /// walk actually found below it.
+    ///
+    /// WHY the count is an argument: the trust anchor's pathLenConstraint
+    /// bounds every non-self-issued intermediate below it, not merely whether
+    /// the head happens to be a CA. A walk that reports the count it used keeps
+    /// the anchor's own depth bound enforceable.
+    ///
+    /// WHAT the count means: the number of intermediate CA certificates that
+    /// lie strictly between the end-entity leaf and this head — the head
+    /// itself and the leaf are not counted. The verifier turns it into the
+    /// anchor's own bound, because only the verifier knows whether the head is
+    /// the anchor (a self-signed or cross-signed copy) or an intermediate that
+    /// sits below one.
+    fn verify_reaches_trust_store_with_intermediates(
+        &self,
+        cert: &ParsedCertificate,
+        intermediates_below_head: usize,
+    ) -> Result<(), TlsError> {
+        let _ = intermediates_below_head;
+        self.verify_reaches_trust_store(cert)
+    }
+
+    /// Validates a trust-anchor position with the number of intermediate
+    /// certificates the walk found below the anchor.
+    ///
+    /// `intermediates_below` counts the intermediate CA certificates between
+    /// the end-entity leaf and the anchor itself; the leaf is never counted.
+    fn verify_trust_anchor_with_intermediates(
+        &self,
+        cert: &ParsedCertificate,
+        intermediates_below: usize,
+    ) -> Result<(), TlsError> {
+        let _ = intermediates_below;
+        self.verify_trust_anchor(cert)
+    }
+
+    /// Checks one certificate below its issuer against the configured CRLs.
+    ///
+    /// WHY this has a default answer: a verifier without revocation data must
+    /// report that absence, not manufacture a "good" result.
+    fn check_crl_status(
+        &self,
+        _cert: &ParsedCertificate,
+        _issuer: &ParsedCertificate,
+    ) -> Result<CrlStatus, TlsError> {
+        Ok(CrlStatus::NoCrlAvailable)
+    }
+
+    /// Verifies a lone leaf and reports the revocation status it used.
+    ///
+    /// WHY the name does not begin with the leaf verifier's own name: the
+    /// transport contract reads the source between the trait's clock hook and
+    /// the leaf verifier to prove which arms the clock decision has. A method
+    /// whose name merely begins with that string would sit inside that window
+    /// and cut the proof in half.
+    fn verify_leaf_with_revocation_status(
+        &self,
+        cert: &ParsedCertificate,
+    ) -> Result<CrlStatus, TlsError> {
+        self.verify_certificate(cert)?;
+        Ok(CrlStatus::NoCrlAvailable)
+    }
+
+    /// Verifies the chain head and reports the revocation status it used.
+    fn verify_chain_head_with_revocation_status(
+        &self,
+        cert: &ParsedCertificate,
+        intermediates_below_head: usize,
+    ) -> Result<CrlStatus, TlsError> {
+        self.verify_reaches_trust_store_with_intermediates(cert, intermediates_below_head)?;
+        Ok(CrlStatus::NoCrlAvailable)
+    }
+
     /// The reference identity (RFC 6125) this verifier pins names against.
     ///
     /// `None` means the verifier declares no identity, so it can never drive a
@@ -1460,6 +1569,13 @@ pub struct DefaultCertVerifier<'a> {
     /// The instant validity windows are judged against, or `None` when the
     /// caller has not supplied one.
     pub now_unix: Option<i64>,
+    /// The DER-encoded revocation lists this verifier consults.
+    ///
+    /// WHY the list lives here and not only in the caller: revocation that is
+    /// checked somewhere other than the handshake is revocation that is not
+    /// checked at all. The live walk asks this verifier about every link it
+    /// proves, so a CRL the platform loaded is a CRL the handshake sees.
+    pub crls: &'a [&'a [u8]],
 }
 
 impl<'a> DefaultCertVerifier<'a> {
@@ -1468,6 +1584,7 @@ impl<'a> DefaultCertVerifier<'a> {
             expected_hostname: None,
             trusted_roots: DEFAULT_TRUSTED_ROOTS,
             now_unix: None,
+            crls: &[],
         }
     }
 
@@ -1477,6 +1594,7 @@ impl<'a> DefaultCertVerifier<'a> {
             expected_hostname: Some(hostname),
             trusted_roots: DEFAULT_TRUSTED_ROOTS,
             now_unix: None,
+            crls: &[],
         }
     }
 
@@ -1498,6 +1616,18 @@ impl<'a> DefaultCertVerifier<'a> {
     /// this keeps only the structural check, which accepts an expired certificate.
     pub const fn with_clock(mut self, now_unix: i64) -> Self {
         self.now_unix = Some(now_unix);
+        self
+    }
+
+    /// Installs the DER-encoded revocation lists this verifier consults.
+    ///
+    /// WHY the caller supplies them: a CRL is signed by the issuer of the
+    /// certificates it lists, so only the platform that holds the issuer's key
+    /// can decide which lists are authentic. The verifier checks the
+    /// signature, the freshness window and the serial — it never trusts a
+    /// list because it was handed over.
+    pub const fn with_crls(mut self, crls: &'a [&'a [u8]]) -> Self {
+        self.crls = crls;
         self
     }
 }
@@ -1538,7 +1668,9 @@ impl<'a> CertificateVerifier for DefaultCertVerifier<'a> {
             return Err(TlsError::CertificateVerificationFailed);
         }
 
-        self.verify_reaches_trust_store(cert)
+        // The end-entity position: nothing lies between the leaf and the
+        // anchor, so the anchor's depth bound has nothing to count.
+        self.verify_reaches_trust_store_with_intermediates(cert, 0)
     }
 
     /// Trust, without any identity policy attached.
@@ -1550,13 +1682,32 @@ impl<'a> CertificateVerifier for DefaultCertVerifier<'a> {
     /// `signatureAlgorithm` declares. That verification is never skipped for an
     /// inconvenient algorithm and its result is never discarded: any failure
     /// aborts here.
+    ///
+    /// This entry point is the one for a caller that does not say how many
+    /// intermediates the walk found.
+    ///
+    /// WHY the conservative assumption: a caller that cannot count the path
+    /// cannot prove the anchor's depth bound either, so this entry point
+    /// assumes the head is the only certificate between the leaf and the
+    /// anchor. The live walk counts for real and calls
+    /// [`CertificateVerifier::verify_reaches_trust_store_with_intermediates`].
     fn verify_reaches_trust_store(&self, cert: &ParsedCertificate) -> Result<(), TlsError> {
+        self.verify_reaches_trust_store_with_intermediates(cert, 0)
+    }
+
+    fn verify_reaches_trust_store_with_intermediates(
+        &self,
+        cert: &ParsedCertificate,
+        intermediates_below_head: usize,
+    ) -> Result<(), TlsError> {
         self.check_validity_window(cert)?;
         if !spki_is_verifiable(cert) {
             return Err(TlsError::UnsupportedSignatureScheme);
         }
         if cert.is_self_signed() {
-            return self.verify_trust_anchor(cert);
+            // The head IS the anchor, so the certificates the walk found below
+            // it are the ones the anchor's depth bound has to cover.
+            return self.verify_trust_anchor_with_intermediates(cert, intermediates_below_head);
         }
 
         // The cross-signed copy of a pinned root: same name and same key, but
@@ -1580,6 +1731,11 @@ impl<'a> CertificateVerifier for DefaultCertVerifier<'a> {
             if root_cert.subject_raw == cert.subject_raw
                 && root_cert.spki_public_key == cert.spki_public_key
             {
+                // The cross-signed copy occupies the anchor position, so the
+                // PINNED copy's depth bound is the one that governs the path
+                // below it -- not the bound the copy on the wire happens to
+                // state.
+                enforce_anchor_constraints(&root_cert, intermediates_below_head)?;
                 return Ok(());
             }
         }
@@ -1595,12 +1751,17 @@ impl<'a> CertificateVerifier for DefaultCertVerifier<'a> {
                 continue;
             }
             verify_link(cert, &root_cert)?;
-            // If `cert` is an intermediate CA (rather than a leaf directly
-            // under the root), at least one intermediate sits below `root_cert`.
-            let intermediates_below = usize::from(
-                cert.basic_constraints.is_some_and(|bc| bc.ca),
-            );
-            enforce_ca_constraints(&root_cert, intermediates_below)?;
+            // The anchor sits below this head, so the head is one more
+            // intermediate under it than the walk reported. The end-entity
+            // leaf is not an intermediate and is never counted.
+            let intermediates_below_anchor = intermediates_below_head
+                + usize::from(cert.basic_constraints.is_some_and(|bc| bc.ca));
+            enforce_ca_constraints(&root_cert, intermediates_below_anchor)?;
+            // Revocation: the certificate this anchor issued must not be on a
+            // list the anchor itself signed.
+            if self.check_crl_status(cert, &root_cert)? == CrlStatus::Revoked {
+                return Err(TlsError::CertificateVerificationFailed);
+            }
             return Ok(());
         }
 
@@ -1612,6 +1773,14 @@ impl<'a> CertificateVerifier for DefaultCertVerifier<'a> {
     }
 
     fn verify_trust_anchor(&self, cert: &ParsedCertificate) -> Result<(), TlsError> {
+        self.verify_trust_anchor_with_intermediates(cert, 0)
+    }
+
+    fn verify_trust_anchor_with_intermediates(
+        &self,
+        cert: &ParsedCertificate,
+        intermediates_below: usize,
+    ) -> Result<(), TlsError> {
         self.check_validity_window(cert)?;
         if !cert.is_self_signed() {
             return Err(TlsError::CertificateVerificationFailed);
@@ -1621,17 +1790,65 @@ impl<'a> CertificateVerifier for DefaultCertVerifier<'a> {
         }
         for root_der in self.trusted_roots {
             if *root_der == cert.raw {
+                // The exact pinned bytes: the pin IS the proof.
+                let Ok(root_cert) = ParsedCertificate::parse(root_der) else {
+                    continue;
+                };
+                enforce_anchor_constraints(&root_cert, intermediates_below)?;
                 return Ok(());
             }
             if let Ok(root_cert) = ParsedCertificate::parse(root_der) {
                 if root_cert.subject_raw == cert.subject_raw
                     && root_cert.spki_public_key == cert.spki_public_key
                 {
+                    // A re-issued copy of the pinned key. The pin still speaks
+                    // for the key, and the PINNED copy's depth bound is the one
+                    // that governs the path below it: the copy the server sent
+                    // may state no bound at all, and that must not widen what
+                    // the operator pinned.
+                    enforce_anchor_constraints(&root_cert, intermediates_below)?;
                     return Ok(());
                 }
             }
         }
         Err(TlsError::CertificateVerificationFailed)
+    }
+
+    /// Checks one certificate below its issuer against the configured CRLs.
+    ///
+    /// WHY the signature is verified here: a list is only evidence about the
+    /// certificates of the issuer that signed it, so a list that does not
+    /// verify under the issuer's key says nothing about this certificate.
+    fn check_crl_status(
+        &self,
+        cert: &ParsedCertificate,
+        issuer: &ParsedCertificate,
+    ) -> Result<CrlStatus, TlsError> {
+        check_certificate_crl_status(cert, issuer, self.crls, self.now_unix)
+    }
+
+    /// Verifies a lone leaf and reports the revocation status it used.
+    fn verify_leaf_with_revocation_status(
+        &self,
+        cert: &ParsedCertificate,
+    ) -> Result<CrlStatus, TlsError> {
+        self.verify_certificate(cert)?;
+        // The trust decision above already refused a revoked leaf, so the
+        // status reported here is the one the lists actually gave.
+        match self.pinned_issuer_of(cert) {
+            Some(issuer) => self.check_crl_status(cert, &issuer),
+            None => Ok(CrlStatus::NoCrlAvailable),
+        }
+    }
+
+    /// Verifies the chain head and reports the revocation status it used.
+    fn verify_chain_head_with_revocation_status(
+        &self,
+        cert: &ParsedCertificate,
+        intermediates_below_head: usize,
+    ) -> Result<CrlStatus, TlsError> {
+        self.verify_reaches_trust_store_with_intermediates(cert, intermediates_below_head)?;
+        Ok(CrlStatus::NoCrlAvailable)
     }
 
     fn verify_server_signature(
@@ -1997,6 +2214,27 @@ pub fn check_certificate_crl_status(
 }
 
 impl<'a> DefaultCertVerifier<'a> {
+    /// The pinned anchor that issued `cert`, when the store holds one.
+    ///
+    /// WHY this exists: the revocation status of a certificate is only
+    /// meaningful against the issuer that signed the list, and the issuer is
+    /// the anchor this verifier matched. Reporting a status without naming
+    /// that issuer would report a number nobody can check.
+    fn pinned_issuer_of(&self, cert: &ParsedCertificate<'_>) -> Option<ParsedCertificate<'a>> {
+        for root_der in self.trusted_roots {
+            let Ok(root_cert) = ParsedCertificate::parse(root_der) else {
+                continue;
+            };
+            if !root_cert.is_self_signed() || !spki_is_verifiable(&root_cert) {
+                continue;
+            }
+            if root_cert.subject_raw == cert.issuer_raw {
+                return Some(root_cert);
+            }
+        }
+        None
+    }
+
     /// Evaluates `cert`'s validity window and returns a named [`ClockStatus`].
     ///
     /// Keeps `"No clock available"` distinct from `"expired"`, `"not yet valid"`,
@@ -2053,7 +2291,12 @@ impl<'a> DefaultCertVerifier<'a> {
 
         let mut saw_good_crl = false;
         let mut saw_missing_crl = false;
+        // The intermediate certificates between the leaf and the certificate
+        // being judged; the end-entity leaf is never counted.
         let mut intermediates_below: usize = 0;
+        // The same count for the head of the path, which is what the anchor's
+        // own depth bound has to cover.
+        let mut below_head: usize = 0;
         let mut prev = leaf;
 
         for cert_der in &chain_der[1..] {
@@ -2077,6 +2320,7 @@ impl<'a> DefaultCertVerifier<'a> {
                 CrlStatus::Good => saw_good_crl = true,
                 CrlStatus::NoCrlAvailable => saw_missing_crl = true,
             }
+            below_head = intermediates_below;
             if !issuer.is_self_signed() {
                 intermediates_below += 1;
             }
@@ -2084,7 +2328,9 @@ impl<'a> DefaultCertVerifier<'a> {
         }
 
         if prev.is_self_signed() {
-            self.verify_trust_anchor(&prev)?;
+            // The head is the anchor: the certificates below it are the ones
+            // the walk found between the leaf and the anchor.
+            self.verify_trust_anchor_with_intermediates(&prev, below_head)?;
         } else {
             let mut matched = false;
             for root_der in self.trusted_roots {
@@ -2097,13 +2343,20 @@ impl<'a> DefaultCertVerifier<'a> {
                 if root_cert.subject_raw == prev.subject_raw
                     && root_cert.spki_public_key == prev.spki_public_key
                 {
-                    enforce_ca_constraints(&root_cert, intermediates_below.saturating_sub(1))?;
+                    // A re-issued copy of the anchor: the pinned copy's depth
+                    // bound governs the path below it.
+                    enforce_anchor_constraints(&root_cert, below_head)?;
                     matched = true;
                     break;
                 }
                 if root_cert.subject_raw == prev.issuer_raw {
                     verify_link(&prev, &root_cert)?;
-                    enforce_ca_constraints(&root_cert, intermediates_below)?;
+                    // The anchor sits below the head, so a head that is itself
+                    // an intermediate counts once more; the end-entity leaf
+                    // never does.
+                    let head_is_intermediate =
+                        usize::from(prev.basic_constraints.is_some_and(|bc| bc.ca));
+                    enforce_ca_constraints(&root_cert, below_head + head_is_intermediate)?;
                     match check_certificate_crl_status(&prev, &root_cert, crls, self.now_unix)? {
                         CrlStatus::Revoked => return Err(TlsError::CertificateVerificationFailed),
                         CrlStatus::Good => saw_good_crl = true,
@@ -2703,5 +2956,298 @@ mod trust_crl_clock_tests {
             .unwrap();
         assert_eq!(outcome.clock_status, ClockStatus::NoClockAvailable);
         assert_eq!(outcome.clock_status.message(), "No clock available");
+    }
+
+    /// Builds a TLS 1.3 Certificate handshake message from raw DER entries.
+    fn certificate_message(entries: &[&[u8]], out: &mut [u8]) -> usize {
+        let mut list_len = 0usize;
+        for entry in entries {
+            list_len += 3 + entry.len() + 2;
+        }
+        let body_len = 1 + 3 + list_len;
+        let mut pos = 0;
+        out[pos] = crate::tls::handshake::HANDSHAKE_CERTIFICATE;
+        pos += 1;
+        out[1] = (body_len >> 16) as u8;
+        out[2] = (body_len >> 8) as u8;
+        out[3] = (body_len & 0xff) as u8;
+        pos += 3;
+        out[pos] = 0;
+        pos += 1;
+        out[pos] = (list_len >> 16) as u8;
+        out[pos + 1] = (list_len >> 8) as u8;
+        out[pos + 2] = (list_len & 0xff) as u8;
+        pos += 3;
+        for entry in entries {
+            let n = entry.len();
+            out[pos] = (n >> 16) as u8;
+            out[pos + 1] = (n >> 8) as u8;
+            out[pos + 2] = (n & 0xff) as u8;
+            pos += 3;
+            out[pos..pos + n].copy_from_slice(entry);
+            pos += n;
+            out[pos] = 0;
+            out[pos + 1] = 0;
+            pos += 2;
+        }
+        pos
+    }
+
+    fn walk_handshake() -> crate::tls::handshake::HandshakeClient {
+        let mut hs = crate::tls::handshake::HandshakeClient::new([0x11u8; 32]);
+        hs.state = crate::tls::handshake::HandshakeState::EncryptedExtensionsReceived;
+        hs
+    }
+
+    /// The pinned anchor's own depth bound governs the path below it.
+    ///
+    /// WHY this matters: the copy of the anchor the server sends can state no
+    /// depth bound at all, and the walk judges that copy. Without the pinned
+    /// copy's bound being enforced here, an anchor that allows no
+    /// intermediate at all would accept a path that puts one underneath it.
+    #[test]
+    fn the_pinned_anchors_depth_bound_governs_the_path_below_it() {
+        // The pinned anchor: CA:TRUE with pathLenConstraint 0.
+        let root_pinned = build_signed_cert(
+            1,
+            "Root CA",
+            "Root CA",
+            &ROOT_SEED,
+            &ROOT_SEED,
+            alloc::vec![basic_constraints_ext(true, Some(0))],
+        );
+        // The same name and the same key, re-issued without the depth bound.
+        let root_rewritten = build_signed_cert(
+            1,
+            "Root CA",
+            "Root CA",
+            &ROOT_SEED,
+            &ROOT_SEED,
+            alloc::vec![basic_constraints_ext(true, None)],
+        );
+        let inter = build_signed_cert(
+            2,
+            "Root CA",
+            "Inter CA",
+            &INTER_SEED,
+            &ROOT_SEED,
+            alloc::vec![basic_constraints_ext(true, None)],
+        );
+        let leaf = build_signed_cert(
+            3,
+            "Inter CA",
+            "docs.interos.dev",
+            &LEAF_SEED,
+            &INTER_SEED,
+            alloc::vec![
+                basic_constraints_ext(false, None),
+                san_dns_ext("docs.interos.dev"),
+            ],
+        );
+
+        let roots: [&[u8]; 1] = [&root_pinned];
+        let verifier = DefaultCertVerifier::for_host("docs.interos.dev")
+            .with_roots(&roots)
+            .with_clock(VALID_NOW);
+
+        let mut msg = [0u8; 4096];
+        // The rewritten anchor drops the bound on the wire; the pinned copy
+        // still states it, so the path with one intermediate under the anchor
+        // is refused.
+        let len = certificate_message(&[&leaf, &inter, &root_rewritten], &mut msg);
+        let mut hs = walk_handshake();
+        assert_eq!(
+            hs.process_certificate(&msg[..len], &verifier, "docs.interos.dev")
+                .err(),
+            Some(TlsError::CertificateVerificationFailed)
+        );
+
+        // The pinned anchor itself presented on the wire states the same
+        // bound, so it is refused for the same reason.
+        let len = certificate_message(&[&leaf, &inter, &root_pinned], &mut msg);
+        let mut hs = walk_handshake();
+        assert_eq!(
+            hs.process_certificate(&msg[..len], &verifier, "docs.interos.dev")
+                .err(),
+            Some(TlsError::CertificateVerificationFailed)
+        );
+
+        // An anchor that allows one intermediate accepts the same path.
+        let root_p1 = build_signed_cert(
+            1,
+            "Root CA",
+            "Root CA",
+            &ROOT_SEED,
+            &ROOT_SEED,
+            alloc::vec![basic_constraints_ext(true, Some(1))],
+        );
+        let roots_p1: [&[u8]; 1] = [&root_p1];
+        let verifier_p1 = DefaultCertVerifier::for_host("docs.interos.dev")
+            .with_roots(&roots_p1)
+            .with_clock(VALID_NOW);
+        let len = certificate_message(&[&leaf, &inter, &root_p1], &mut msg);
+        let mut hs = walk_handshake();
+        assert!(hs
+            .process_certificate(&msg[..len], &verifier_p1, "docs.interos.dev")
+            .is_ok());
+    }
+
+    /// The count the walk reports is the count it walked.
+    ///
+    /// WHY this matters: the anchor's depth bound covers every intermediate
+    /// below it, not just the one nearest the leaf. A verifier that assumed
+    /// "one intermediate" accepted a path two levels deeper than the anchor
+    /// allows.
+    #[test]
+    fn the_anchor_depth_bound_counts_every_intermediate_below_it() {
+        let root_p1 = build_signed_cert(
+            1,
+            "Root CA",
+            "Root CA",
+            &ROOT_SEED,
+            &ROOT_SEED,
+            alloc::vec![basic_constraints_ext(true, Some(1))],
+        );
+        let root_p2 = build_signed_cert(
+            1,
+            "Root CA",
+            "Root CA",
+            &ROOT_SEED,
+            &ROOT_SEED,
+            alloc::vec![basic_constraints_ext(true, Some(2))],
+        );
+        let mid = build_signed_cert(
+            2,
+            "Root CA",
+            "Mid CA",
+            &INTER_SEED,
+            &ROOT_SEED,
+            alloc::vec![basic_constraints_ext(true, None)],
+        );
+        let low = build_signed_cert(
+            3,
+            "Mid CA",
+            "Low CA",
+            &[0x44u8; 32],
+            &INTER_SEED,
+            alloc::vec![basic_constraints_ext(true, None)],
+        );
+        let leaf = build_signed_cert(
+            4,
+            "Low CA",
+            "docs.interos.dev",
+            &LEAF_SEED,
+            &[0x44u8; 32],
+            alloc::vec![
+                basic_constraints_ext(false, None),
+                san_dns_ext("docs.interos.dev"),
+            ],
+        );
+
+        let mut msg = [0u8; 4096];
+        // Two intermediates sit below the anchor, so an anchor bounded to one
+        // has to refuse this path.
+        let roots_p1: [&[u8]; 1] = [&root_p1];
+        let verifier_p1 = DefaultCertVerifier::for_host("docs.interos.dev")
+            .with_roots(&roots_p1)
+            .with_clock(VALID_NOW);
+        let len = certificate_message(&[&leaf, &low, &mid, &root_p1], &mut msg);
+        let mut hs = walk_handshake();
+        assert_eq!(
+            hs.process_certificate(&msg[..len], &verifier_p1, "docs.interos.dev")
+                .err(),
+            Some(TlsError::CertificateVerificationFailed)
+        );
+
+        // The same path under an anchor bounded to two is accepted.
+        let roots_p2: [&[u8]; 1] = [&root_p2];
+        let verifier_p2 = DefaultCertVerifier::for_host("docs.interos.dev")
+            .with_roots(&roots_p2)
+            .with_clock(VALID_NOW);
+        let len = certificate_message(&[&leaf, &low, &mid, &root_p2], &mut msg);
+        let mut hs = walk_handshake();
+        assert!(hs
+            .process_certificate(&msg[..len], &verifier_p2, "docs.interos.dev")
+            .is_ok());
+    }
+
+    /// A revoked certificate is refused on the live path, and the status the
+    /// handshake used is reported.
+    #[test]
+    fn a_revoked_certificate_is_refused_by_the_live_walk() {
+        let root = build_signed_cert(
+            1,
+            "Root CA",
+            "Root CA",
+            &ROOT_SEED,
+            &ROOT_SEED,
+            alloc::vec![basic_constraints_ext(true, None)],
+        );
+        let leaf = build_signed_cert(
+            42,
+            "Root CA",
+            "docs.interos.dev",
+            &LEAF_SEED,
+            &ROOT_SEED,
+            alloc::vec![
+                basic_constraints_ext(false, None),
+                san_dns_ext("docs.interos.dev"),
+            ],
+        );
+        let revoked = build_signed_crl("Root CA", &ROOT_SEED, &[42]);
+        let clean = build_signed_crl("Root CA", &ROOT_SEED, &[]);
+
+        let roots: [&[u8]; 1] = [&root];
+        let crls: [&[u8]; 1] = [&revoked];
+        let verifier = DefaultCertVerifier::for_host("docs.interos.dev")
+            .with_roots(&roots)
+            .with_clock(VALID_NOW)
+            .with_crls(&crls);
+
+        let mut msg = [0u8; 4096];
+        // The server sends the leaf and the anchor: the link is checked, and
+        // the list that anchor signed names the leaf.
+        let len = certificate_message(&[&leaf, &root], &mut msg);
+        let mut hs = walk_handshake();
+        assert_eq!(
+            hs.process_certificate(&msg[..len], &verifier, "docs.interos.dev")
+                .err(),
+            Some(TlsError::CertificateVerificationFailed)
+        );
+
+        // A leaf on its own is refused for the same reason.
+        let len = certificate_message(&[&leaf], &mut msg);
+        let mut hs = walk_handshake();
+        assert_eq!(
+            hs.process_certificate(&msg[..len], &verifier, "docs.interos.dev")
+                .err(),
+            Some(TlsError::CertificateVerificationFailed)
+        );
+
+        // With a list that does not name the leaf, the path is accepted and
+        // the status the walk used is reported as a check that happened.
+        let clean_crls: [&[u8]; 1] = [&clean];
+        let verifier_clean = DefaultCertVerifier::for_host("docs.interos.dev")
+            .with_roots(&roots)
+            .with_clock(VALID_NOW)
+            .with_crls(&clean_crls);
+        let len = certificate_message(&[&leaf, &root], &mut msg);
+        let mut hs = walk_handshake();
+        assert!(hs
+            .process_certificate(&msg[..len], &verifier_clean, "docs.interos.dev")
+            .is_ok());
+        assert_eq!(hs.crl_status, CrlStatus::Good);
+
+        // Without any list the path is accepted, and the absence is reported
+        // as an absence rather than as "not revoked".
+        let verifier_none = DefaultCertVerifier::for_host("docs.interos.dev")
+            .with_roots(&roots)
+            .with_clock(VALID_NOW);
+        let len = certificate_message(&[&leaf, &root], &mut msg);
+        let mut hs = walk_handshake();
+        assert!(hs
+            .process_certificate(&msg[..len], &verifier_none, "docs.interos.dev")
+            .is_ok());
+        assert_eq!(hs.crl_status, CrlStatus::NoCrlAvailable);
     }
 }

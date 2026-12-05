@@ -1602,6 +1602,7 @@ fn tls_client_hello_rejects_empty_and_oversized_peer_name() {
         expected_hostname: Some(""),
         trusted_roots: super::certificate::DEFAULT_TRUSTED_ROOTS,
         now_unix: None,
+        crls: &[],
     };
     let mut empty_session = TlsClientSession::new(TlsConfig {
         server_name: Some("interos.org"),
@@ -1793,6 +1794,7 @@ fn tls_empty_and_oversized_reference_identity_fail_closed_at_every_position() {
         expected_hostname: Some(""),
         trusted_roots: super::certificate::DEFAULT_TRUSTED_ROOTS,
         now_unix: None,
+        crls: &[],
     };
     assert_eq!(EMPTY.reference_identity(), None);
     let cert = ParsedCertificate::parse(LEAF_GOOD_DER).unwrap();
@@ -1806,6 +1808,7 @@ fn tls_empty_and_oversized_reference_identity_fail_closed_at_every_position() {
         expected_hostname: Some(LONG_SNI_NAME),
         trusted_roots: super::certificate::DEFAULT_TRUSTED_ROOTS,
         now_unix: None,
+        crls: &[],
     };
     assert_eq!(LONG.reference_identity(), Some(LONG_SNI_NAME));
     assert_eq!(
