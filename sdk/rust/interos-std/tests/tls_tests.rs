@@ -342,7 +342,11 @@ fn test_mock_tls13_handshake_and_traffic() {
     let mut client_session = TlsClientSession::new(config);
 
     // 2. Client emits ClientHello
-    let mut ch_record = [0u8; 512];
+    //
+    // WHY the buffer is this size: the ClientHello carries the hybrid
+    // X25519MLKEM768 key share, so the record is larger than a classical
+    // one. The browser uses the same 4 KiB budget for the same message.
+    let mut ch_record = [0u8; 4096];
     let ch_len = client_session.start_handshake(&mut ch_record).unwrap();
     assert!(ch_len > 0);
     assert_eq!(ch_record[0], ContentType::Handshake as u8);
