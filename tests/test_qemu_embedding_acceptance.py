@@ -145,7 +145,7 @@ EMBED_PLATE = (530, 1326)
 FILE_BACKED_RE = re.compile(
     r"\[file-backed embedding: (\d+) bytes, (\d+) positions x (\d+) blocks over "
     r"(\d+) wide, (?:.*?, )?prompt (\d+(?: \d+)*), components "
-    r"((?:0x[0-9a-f]{8} ){3}0x[0-9a-f]{8}), "
+    r"((?:0x[0-9a-f]{8} ){3}0x[0-9a-f]{8}), digest 0x[0-9a-f]{16} over (\d+) components, "
     r"(pooling head|output projection) applied, L2-normalised\]"
 )
 # The host's own answer, in the same shape the device prints.
@@ -224,11 +224,16 @@ def bits_to_float(bits: str) -> float:
     return struct.unpack("<f", struct.pack("<I", int(bits, 16)))[0]
 
 
-def host_embedding_components(workspace: str, ids: list) -> tuple:
+def host_embedding_components(workspace: str, ids: list, width: int) -> tuple:
     """The host's own first four components and its digest for the named ids.
 
     WHY the host is asked with the device's ids: the vector is the answer to
     those ids, and a run over other ids would answer a different question.
+
+    WHY the host is asked for the device's width: a caller that asked for a
+    narrower answer got a narrower vector, and the host's own run has to cut
+    and renormalise its vector the same way the device did, or the two sides
+    are answering two different questions over one file.
 
     WHY this is the host and not a stored transcript: a stored number says what
     the host answered once; a run says what the host answers now, over the file
@@ -242,6 +247,7 @@ def host_embedding_components(workspace: str, ids: list) -> tuple:
     env = dict(os.environ)
     env["INTEROS_REAL_GGUF_PATH"] = MODEL_HOST_FILE
     env["INTEROS_REAL_GGUF_PROMPT"] = ",".join(ids)
+    env["INTEROS_REAL_GGUF_DIM"] = str(width)
     finished = subprocess.run(
         [
             "cargo", "test", "-p", "interos-system-service", "--release",
@@ -607,10 +613,17 @@ def run_embedding_acceptance_test():
         # question with the same ids over the same bytes.
         device_ids = match.group(5).split()
         device_bits = match.group(6).split()
+        answered_width = int(match.group(7))
         assert len(device_ids) == positions, (
             f"The device reported {positions} positions but named {len(device_ids)} ids"
         )
-        host_bits, host_digest, host_width = host_embedding_components(workspace, device_ids)
+        assert answered_width <= width, (
+            f"The device answered {answered_width} components where the file's own width "
+            f"is {width}"
+        )
+        host_bits, host_digest, host_width = host_embedding_components(
+            workspace, device_ids, answered_width
+        )
         device_values = [bits_to_float(bits) for bits in device_bits]
         host_values = [bits_to_float(bits) for bits in host_bits]
         worst = max(
@@ -650,8 +663,8 @@ def run_embedding_acceptance_test():
             f"[ACCEPTANCE TEST] [OK] The host's digest over the same file and ids: "
             f"0x{host_digest}"
         )
-        assert host_width == width, (
-            f"The device answered {width} components where the host answered "
+        assert host_width == answered_width, (
+            f"The device answered {answered_width} components where the host answered "
             f"{host_width} over the same file"
         )
         assert device_digest == host_digest, (
@@ -689,7 +702,8 @@ def run_embedding_acceptance_test():
         )
         print(f"[ACCEPTANCE TEST]   read: {bytes_read:,} bytes, {positions} positions, {blocks} blocks")
         print(
-            f"[ACCEPTANCE TEST]   vector: {width} wide, {match.group(7)} applied, L2-normalised"
+            f"[ACCEPTANCE TEST]   vector: {answered_width} of {width} components, "
+            f"{match.group(8)} applied, L2-normalised"
         )
         print("[ACCEPTANCE TEST]   device: emulated x86_64 under QEMU, not hardware")
         print(f"[ACCEPTANCE TEST]   accelerator: {accelerator}")

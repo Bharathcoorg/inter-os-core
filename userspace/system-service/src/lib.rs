@@ -4856,13 +4856,6 @@ pub(crate) struct FileEmbedReport {
     /// The bytes the run held at once: the block slot, the head, the cache and
     /// the scratch, priced by the engine rather than guessed.
     pub(crate) peak_held_bytes: u64,
-    /// The first four components of the vector, as their raw f32 bit patterns.
-    ///
-    /// WHY the bits travel: a printed decimal is a rounding of the number the
-    /// engine produced, and a reader that compares this run against another
-    /// run -- the host's, say -- needs the number itself. The bits are what
-    /// the engine held.
-    pub(crate) vector_bits: [u32; 4],
     /// The token ids the run stepped, in order, up to the eight the notice
     /// carries.
     ///
@@ -5190,12 +5183,6 @@ pub(crate) fn run_installed_embedding(
 
     match ran {
         Ok((run, head_applied)) => {
-            // The vector's own numbers, taken from the buffer the run filled, so
-            // what the notice reports is the run's output and not a copy of it.
-            let mut vector_bits = [0u32; 4];
-            for (slot, value) in vector_bits.iter_mut().zip(out[..out_width].iter()) {
-                *slot = value.to_bits();
-            }
             let mut prompt_ids = [0u32; 8];
             for (slot, id) in prompt_ids.iter_mut().zip(tokens.iter()) {
                 *slot = *id;
@@ -5213,7 +5200,6 @@ pub(crate) fn run_installed_embedding(
                 weights_ms: if run.timed { Some(run.weights_ms) } else { None },
                 compute_ms: if run.timed { Some(run.compute_ms) } else { None },
                 peak_held_bytes: run.peak_held_bytes,
-                vector_bits,
                 prompt_ids,
                 prompt_len: tokens.len(),
             })
@@ -7482,8 +7468,26 @@ pub fn handle_ipc_inference_query(
                     // `inference::extract_embedding` applies when it pools a
                     // stream into `dim` components, so a truncated neural vector
                     // and a truncated in-memory one are cut by one rule, not two.
-                    let dim = target_dim.min(report.hidden_dim);
-                    inference::l2_normalise(&mut vector[..dim]);
+                    //
+                    // WHY a request for no dimension is the file's own width: a
+                    // width of zero is not an answer in any width, and the
+                    // caller that names no dimension is asking for the model's
+                    // own answer.
+                    let dim = if target_dim == 0 {
+                        report.hidden_dim
+                    } else {
+                        target_dim.min(report.hidden_dim)
+                    };
+                    // WHY the full vector is not normalised again: the run
+                    // applied the file's own pooling head and its L2 step
+                    // before it returned, so a second pass over the whole
+                    // vector moves bits the host's own run never moves, and
+                    // the two sides would answer the same question with two
+                    // different numbers. A truncated prefix is a different
+                    // vector, and it follows the prefix convention.
+                    if dim < report.hidden_dim {
+                        inference::l2_normalise(&mut vector[..dim]);
+                    }
                     (report, dim, vector)
                 }
                 Err(error) => {
@@ -7584,14 +7588,35 @@ pub fn handle_ipc_inference_query(
         notice.number(report.prompt_ids[index]);
     }
     notice.word(b", components ");
-    for (index, bits) in report.vector_bits.iter().enumerate() {
+    // The components of the vector this answer carries.
+    //
+    // WHY they are taken from the answered vector and not from the run's
+    // report: a caller that asked for a narrower answer got a narrower
+    // vector, and a notice that quoted the full-width numbers would report
+    // a vector the caller never received.
+    for (index, component) in vector[..dim].iter().take(4).enumerate() {
         if index > 0 {
             notice.word(b" ");
         }
         notice.word(b"0x");
-        notice.hex32(*bits);
+        notice.hex32(component.to_bits());
     }
-    notice.word(b", ");
+    // The digest over the whole vector.
+    //
+    // WHY it is here and not only the four components: the four are a sample of
+    // the answer, and a defect in the arithmetic can leave the first four
+    // right and the rest wrong. The digest covers every component of the
+    // vector the run produced, so the device's answer and a host run of the
+    // same file over the same ids can be compared as one number rather than
+    // as a sample.
+    let whole_vector_digest = embedding::vector_digest(dim, &vector[..dim]);
+    let mut whole_vector_hex = [0u8; 16];
+    embedding::format_digest_hex(whole_vector_digest, &mut whole_vector_hex);
+    notice.word(b", digest 0x");
+    notice.word(&whole_vector_hex);
+    notice.word(b" over ");
+    notice.number(dim as u32);
+    notice.word(b" components, ");
     if report.head_applied {
         if report.output_projection {
             notice.word(b"output projection applied, L2-normalised]");

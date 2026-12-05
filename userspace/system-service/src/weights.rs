@@ -4351,8 +4351,23 @@ pub mod tests {
 
         // The digest the device's own notice prints, computed the same way: over
         // the width the run answered in and every component's bit pattern.
-        let width = out.len();
-        let digest = crate::embedding::vector_digest(width, &out);
+        //
+        // WHY the answer can be narrower than the file: a caller that asks for
+        // a Matryoshka prefix gets that prefix, renormalised by the convention
+        // the device applies to one. The host is asked for the width the
+        // device answered in, so both sides answer the same question rather
+        // than two questions that happen to share a file.
+        let full_width = out.len();
+        let asked: usize = rust_std::env::var("INTEROS_REAL_GGUF_DIM")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        let width = if asked == 0 { full_width } else { asked.min(full_width) };
+        let mut answered = out.clone();
+        if width < full_width {
+            l2_normalise(&mut answered[..width]);
+        }
+        let digest = crate::embedding::vector_digest(width, &answered[..width]);
         let mut digest_hex = [0u8; 16];
         crate::embedding::format_digest_hex(digest, &mut digest_hex);
         let ids = prompt
@@ -4362,10 +4377,10 @@ pub mod tests {
             .join(" ");
         rust_std::println!(
             "HOST EMBEDDING: prompt {ids}, components 0x{:08x} 0x{:08x} 0x{:08x} 0x{:08x}",
-            out[0].to_bits(),
-            out[1].to_bits(),
-            out[2].to_bits(),
-            out[3].to_bits(),
+            answered[0].to_bits(),
+            answered[1].to_bits(),
+            answered[2].to_bits(),
+            answered[3].to_bits(),
         );
         rust_std::println!(
             "HOST EMBEDDING DIGEST: prompt {ids}, width {width}, digest 0x{}, prefix bytes \
