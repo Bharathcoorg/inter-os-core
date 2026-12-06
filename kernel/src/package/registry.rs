@@ -776,10 +776,20 @@ impl PackageRegistry {
         self.entries.iter()
             .find(|e| e.package_id == package_id)
             .map(|e| {
+                let publisher_allowed = match e.kind {
+                    PackageKind::NativeRapp => crate::package::publisher_may_launch(&e.signer_identity),
+                    PackageKind::AndroidApk => {
+                        if e.signer_identity == [0u8; 32] {
+                            false
+                        } else {
+                            crate::package::REVOCATION_REGISTRY.lock().is_key_trusted(&e.signer_identity)
+                        }
+                    }
+                };
                 matches!(e.state, PackageState::Active)
                     && version == e.version
                     && !package_revoked
-                    && crate::package::publisher_may_launch(&e.signer_identity)
+                    && publisher_allowed
             })
             .unwrap_or(false)
     }
@@ -1339,6 +1349,119 @@ mod tests {
         );
 
         crate::package::REVOCATION_REGISTRY.lock().revoked_packages.remove(package_id);
+        crate::package::REVOCATION_REGISTRY.lock().trusted_keys.remove(&signer);
+    }
+
+    #[test]
+    fn a_trusted_unrevoked_apk_registers_and_launches() {
+        let signer = [0x86u8; 32];
+        let package_id = "org.interos.registry_trusted_apk_launch_test";
+        let digest = crate::crypto::Sha256::digest(package_id.as_bytes());
+
+        crate::package::REVOCATION_REGISTRY
+            .lock()
+            .trusted_keys
+            .insert(signer, "com.example.registry_test".to_string());
+
+        let mut registry = PackageRegistry::new();
+        registry.persist_mode.set(1);
+        let uid = registry
+            .register_verified_apk(package_id, (1, 0, 0), 1, 21, 34, digest, signer)
+            .expect("a trusted, unrevoked APK must register");
+        assert!((10000..20000).contains(&uid));
+        assert!(
+            registry.launch_allowed(package_id, (1, 0, 0)),
+            "a trusted, unrevoked APK must be launchable"
+        );
+
+        crate::package::REVOCATION_REGISTRY.lock().trusted_keys.remove(&signer);
+    }
+
+    #[test]
+    fn a_revocation_after_apk_registration_blocks_the_next_launch() {
+        let signer = [0x87u8; 32];
+        let package_id = "org.interos.registry_late_revoked_apk_launch_test";
+        let digest = crate::crypto::Sha256::digest(package_id.as_bytes());
+
+        crate::package::REVOCATION_REGISTRY
+            .lock()
+            .trusted_keys
+            .insert(signer, "com.example.registry_test".to_string());
+
+        let mut registry = PackageRegistry::new();
+        registry.persist_mode.set(1);
+        registry
+            .register_verified_apk(package_id, (1, 0, 0), 1, 21, 34, digest, signer)
+            .expect("a trusted, unrevoked APK must register");
+        assert!(
+            registry.launch_allowed(package_id, (1, 0, 0)),
+            "an APK must be launchable before its publisher is revoked"
+        );
+
+        crate::package::REVOCATION_REGISTRY
+            .lock()
+            .place_key_on_crl(&signer, RevocationReason::MaliciousBehavior, 53, "registry-test")
+            .expect("the CRL has room");
+        assert!(
+            !registry.launch_allowed(package_id, (1, 0, 0)),
+            "a publisher revoked after registration must block the next launch"
+        );
+
+        crate::package::REVOCATION_REGISTRY.lock().revoked_keys.remove(&signer);
+        crate::package::REVOCATION_REGISTRY.lock().trusted_keys.remove(&signer);
+    }
+
+    #[test]
+    fn an_apk_without_a_publisher_identity_is_refused() {
+        let package_id = "org.interos.registry_missing_publisher_apk_test";
+        let digest = crate::crypto::Sha256::digest(package_id.as_bytes());
+        let mut registry = PackageRegistry::new();
+
+        let refusal = registry
+            .register_verified_apk(package_id, (1, 0, 0), 1, 21, 34, digest, [0u8; 32])
+            .expect_err("an APK with no publisher identity must not register");
+        assert_eq!(refusal, RegistryRefusal::MissingPublisher);
+        assert!(
+            registry.entries().iter().all(|e| e.package_id != package_id),
+            "a refused registration must leave no record behind"
+        );
+
+        registry.insert_active_with_signer_for_test(package_id, (1, 0, 0), [0u8; 32]);
+        assert!(
+            !registry.launch_allowed(package_id, (1, 0, 0)),
+            "an APK with no publisher identity must never be launchable"
+        );
+    }
+
+    #[test]
+    fn native_rapp_launch_policy_is_unchanged() {
+        let signer = [0x88u8; 32];
+        let package_id = "com.example.registry_native_launch_test";
+
+        crate::package::REVOCATION_REGISTRY
+            .lock()
+            .trusted_keys
+            .insert(signer, "com.example.registry_test".to_string());
+
+        let mut registry = PackageRegistry::new();
+        registry.persist_mode.set(1);
+        registry
+            .stage_verified(&manifest_for(package_id, signer))
+            .expect("a trusted native RAPP must stage");
+        registry
+            .activate_version(package_id, (1, 0, 0))
+            .expect("a trusted native RAPP must activate");
+        assert!(
+            registry.launch_allowed(package_id, (1, 0, 0)),
+            "a trusted native RAPP must remain launchable"
+        );
+
+        registry.insert_active_for_test("org.interos.settings", (1, 0, 0));
+        assert!(
+            registry.launch_allowed("org.interos.settings", (1, 0, 0)),
+            "the seeded first-party native RAPP policy must remain unchanged"
+        );
+
         crate::package::REVOCATION_REGISTRY.lock().trusted_keys.remove(&signer);
     }
 
