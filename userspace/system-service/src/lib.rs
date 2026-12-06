@@ -1773,6 +1773,24 @@ const SEARCH_CORPUS_CHUNK_BUDGET: usize = 8;
 /// How many bytes of a document the corpus builder reads.
 const SEARCH_CORPUS_DOCUMENT_BYTES: usize = 2048;
 
+/// How many chunks each document may contribute to the corpus.
+///
+/// WHY the corpus is shared out instead of filled in order: the budget is the
+/// corpus's, and one document that hands over more chunks than the budget
+/// holds takes that budget for itself -- the documents after it are then
+/// published but invisible to the search, and a person cannot tell that from
+/// the answer. Every text document gets an equal share of the budget, and
+/// every one of them gets a chunk while the budget has room for a chunk.
+///
+/// WHY a document with no text is not counted: only text is embedded, so a
+/// media file in the index takes no share of the corpus.
+fn corpus_share_per_document(text_documents: usize) -> usize {
+    if text_documents == 0 {
+        return 0;
+    }
+    (SEARCH_CORPUS_CHUNK_BUDGET / text_documents).max(1)
+}
+
 /// A fixed-size line for the service's own reports.
 ///
 /// WHY a buffer and not `format!`: the search service's answer path reports
@@ -2077,6 +2095,17 @@ fn build_search_corpus(index: &mut rag::RagIndex) -> (usize, usize) {
 
     let mut documents = 0usize;
     let mut chunks = 0usize;
+    // WHY the share is computed before the first chunk is embedded: the budget
+    // is the corpus's, and the documents that come first in the index are not
+    // more important than the ones that come after it. Each text document
+    // gets an equal share of the budget, so a long document cannot take the
+    // corpus for itself and leave the others unsearchable.
+    let text_documents = records
+        .iter()
+        .take(listed_count)
+        .filter(|record| record.mime.starts_with("text/"))
+        .count();
+    let share = corpus_share_per_document(text_documents);
     for record in records.iter().take(listed_count) {
         if chunks >= SEARCH_CORPUS_CHUNK_BUDGET {
             break;
@@ -2097,9 +2126,10 @@ fn build_search_corpus(index: &mut rag::RagIndex) -> (usize, usize) {
         if read == 0 {
             continue;
         }
-        let added = index.ingest_document_neural(
+        let added = index.ingest_document_neural_bounded(
             record.path.as_bytes(),
             &content[..read],
+            share,
             &mut |chunk| {
                 let vector = embed_text_for_search(model_path, chunk);
                 vector
@@ -8397,6 +8427,34 @@ mod tests {
     use super::*;
     extern crate std as rust_std;
     static TEST_CANCEL_LOCK: rust_std::sync::Mutex<()> = rust_std::sync::Mutex::new(());
+
+    #[test]
+    fn test_the_corpus_budget_is_shared_out_among_the_text_documents() {
+        assert_eq!(
+            corpus_share_per_document(0),
+            0,
+            "a corpus with no text document has no share to give"
+        );
+        assert_eq!(
+            corpus_share_per_document(1),
+            SEARCH_CORPUS_CHUNK_BUDGET,
+            "one document may hold the whole budget when it is the only one"
+        );
+        assert_eq!(
+            corpus_share_per_document(2),
+            SEARCH_CORPUS_CHUNK_BUDGET / 2,
+            "two documents split the budget between them"
+        );
+        assert_eq!(
+            corpus_share_per_document(SEARCH_CORPUS_CHUNK_BUDGET * 4),
+            1,
+            "more documents than the budget holds still each get a chunk"
+        );
+        assert!(
+            corpus_share_per_document(3) * 3 <= SEARCH_CORPUS_CHUNK_BUDGET,
+            "the shares add up to no more than the budget"
+        );
+    }
 
     #[test]
     fn test_handle_ipc_gguf_probe_when_absent() {

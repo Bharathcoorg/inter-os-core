@@ -39,6 +39,13 @@ pub const MAX_DOC_PATH_LEN: usize = 64;
 /// Maximum byte length for a chunk text snippet.
 pub const MAX_CHUNK_TEXT_LEN: usize = 192;
 
+/// The text one chunk carries before the boundary search shortens it.
+///
+/// WHY it is a named constant and not a number at each use: the corpus
+/// builder counts chunks when it shares the corpus's budget out among the
+/// documents, and a chunk's length has to be the same number in both places.
+pub const RAG_CHUNK_TARGET_LEN: usize = 140;
+
 /// The width one chunk's stored vector occupies: the first 256 dimensions of
 /// `crate::embedding`'s projection, held as Q7 fixed-point.
 ///
@@ -572,6 +579,24 @@ impl RagIndex {
         content: &[u8],
         embed: &mut dyn FnMut(&[u8]) -> Option<[i8; RAG_VECTOR_DIM]>,
     ) -> usize {
+        self.ingest_document_neural_bounded(path, content, usize::MAX, embed)
+    }
+
+    /// Ingests a document's chunks, but no more than `max_chunks` of them.
+    ///
+    /// WHY the bound is a parameter and not a rule of this method: the corpus
+    /// builder has a budget for the whole corpus, and a document that hands
+    /// over more chunks than the budget holds takes that budget for itself
+    /// and leaves every document after it published but invisible to the
+    /// search. The bound is the caller's share of the corpus, and this method
+    /// keeps to it.
+    pub fn ingest_document_neural_bounded(
+        &mut self,
+        path: &[u8],
+        content: &[u8],
+        max_chunks: usize,
+        embed: &mut dyn FnMut(&[u8]) -> Option<[i8; RAG_VECTOR_DIM]>,
+    ) -> usize {
         if content.is_empty() || path.is_empty() || is_path_excluded(path) {
             return 0;
         }
@@ -585,9 +610,9 @@ impl RagIndex {
 
         let path_len = path.len().min(MAX_DOC_PATH_LEN);
 
-        while offset < content.len() && self.count < MAX_RAG_CHUNKS {
+        while offset < content.len() && self.count < MAX_RAG_CHUNKS && chunks_added < max_chunks {
             let remaining = content.len() - offset;
-            let target_chunk_len = 140usize.min(MAX_CHUNK_TEXT_LEN).min(remaining);
+            let target_chunk_len = RAG_CHUNK_TARGET_LEN.min(MAX_CHUNK_TEXT_LEN).min(remaining);
 
             let mut actual_len = target_chunk_len;
             if remaining > target_chunk_len {
@@ -2099,6 +2124,55 @@ below is a refusal of one chunk and not of the whole document.";
             index.chunks[1].start_offset > index.chunks[0].start_offset,
             "the refused chunk leaves a gap; the chunk after it keeps its own place"
         );
+    }
+
+    #[test]
+    fn test_a_bounded_ingest_keeps_to_the_caller_s_share() {
+        let mut index = RagIndex::new(false);
+        assert!(index.bind_neural_artifact(model_digest(), MODEL_INODE, MODEL_SIZE, MODEL_MTIME));
+        // A document long enough to be cut into several chunks.
+        let doc = b"The device embeds a document with its own engine, one chunk at a time, \
+and every chunk it embeds is a vector in the same space as the query it will be scored against. \
+A chunk the engine could not read is left out of the index rather than stored with a projection \
+in its place, because an index that mixes two spaces under one name holds a number that means \
+nothing. The document below is long enough to be cut into more than one chunk, so the refusal \
+below is a refusal of one chunk and not of the whole document.";
+
+        let mut calls = 0usize;
+        let added = index.ingest_document_neural_bounded(
+            b"/storage/notes/shared.txt",
+            doc,
+            2,
+            &mut |_chunk| {
+                calls += 1;
+                Some(axis_vector(calls))
+            },
+        );
+
+        assert_eq!(added, 2, "the document contributes no more than the caller's share");
+        assert_eq!(index.count, 2, "the index holds the share and nothing more");
+        assert_eq!(calls, 2, "the engine was not asked for chunks the share does not hold");
+    }
+
+    #[test]
+    fn test_an_unbounded_ingest_still_takes_every_chunk() {
+        let mut index = RagIndex::new(false);
+        assert!(index.bind_neural_artifact(model_digest(), MODEL_INODE, MODEL_SIZE, MODEL_MTIME));
+        let doc = b"The device embeds a document with its own engine, one chunk at a time, \
+and every chunk it embeds is a vector in the same space as the query it will be scored against. \
+A chunk the engine could not read is left out of the index rather than stored with a projection \
+in its place, because an index that mixes two spaces under one name holds a number that means \
+nothing. The document below is long enough to be cut into more than one chunk, so the refusal \
+below is a refusal of one chunk and not of the whole document.";
+
+        let mut calls = 0usize;
+        let added = index.ingest_document_neural(b"/storage/notes/shared.txt", doc, &mut |_chunk| {
+            calls += 1;
+            Some(axis_vector(calls))
+        });
+
+        assert!(calls >= 3, "the document is cut into more than one chunk");
+        assert_eq!(added, calls, "the unbounded ingest keeps every chunk the engine answered");
     }
 
     #[test]
