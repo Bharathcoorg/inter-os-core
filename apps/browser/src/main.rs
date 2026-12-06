@@ -146,8 +146,8 @@ static mut WEB_STORAGE: browser::WebStorage = browser::WebStorage::new();
 /// App-private filename for persisted origin-scoped `localStorage` entries.
 const WEB_STORAGE_FILE: &str = "webstorage.bin";
 
-/// Bounded serialization buffer for `WEB_STORAGE` (worst-case `IWS1` size is
-/// `9 + 32 * 227 = 7273` bytes, well within 32 KiB).
+/// Bounded serialization buffer for `WEB_STORAGE` (worst-case `IWS2` size is
+/// `13 + 32 * 227 = 7277` bytes, well within 32 KiB).
 static mut WEB_STORAGE_BLOB: [u8; 32768] = [0; 32768];
 
 fn current_unix_seconds() -> u64 {

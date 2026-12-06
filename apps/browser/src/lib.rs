@@ -4200,14 +4200,14 @@ impl WebStorage {
     }
 
     /// Serializes all persistent (`!entry.session`) `localStorage` entries into
-    /// `out` using the versioned `IWS1` binary format with trailing FNV-1a
-    /// checksum.
+    /// `out` using the versioned `IWS2` binary format with an explicit frame
+    /// length and trailing FNV-1a checksum.
     ///
     /// Returns the total bytes written, or `0` if `out` is too small to hold
     /// the complete framed blob.
     pub fn serialize(&self, out: &mut [u8]) -> usize {
         let mut persistent_count = 0usize;
-        let mut total_bytes = 5usize + 4usize; // "IWS1" (4) + count (1) + fnv1a_32 (4)
+        let mut payload_len = 1usize;
         for entry in self.entries.iter().take(self.count) {
             if entry.session {
                 continue;
@@ -4219,15 +4219,17 @@ impl WebStorage {
                 continue;
             }
             persistent_count += 1;
-            total_bytes += 3 + o_len + k_len + v_len;
+            payload_len += 3 + o_len + k_len + v_len;
         }
+        let total_bytes = 8usize + payload_len + 4usize;
         if out.len() < total_bytes || persistent_count > MAX_STORAGE_ENTRIES {
             return 0;
         }
 
-        out[0..4].copy_from_slice(b"IWS1");
-        out[4] = persistent_count as u8;
-        let mut pos = 5usize;
+        out[0..4].copy_from_slice(b"IWS2");
+        out[4..8].copy_from_slice(&(payload_len as u32).to_le_bytes());
+        out[8] = persistent_count as u8;
+        let mut pos = 9usize;
         for entry in self.entries.iter().take(self.count) {
             if entry.session {
                 continue;
@@ -4256,13 +4258,27 @@ impl WebStorage {
     }
 
     /// Atomically validates and loads persistent (`!session`) entries from an
-    /// `IWS1` blob, keeping any live `session` entries intact.
+    /// `IWS2` blob, keeping any live `session` entries intact.
     ///
-    /// On any header mismatch, truncation, trailing bytes, invalid field
-    /// length, capacity overflow, or checksum mismatch, returns `false` without
-    /// modifying `self`.
+    /// `IWS1` blobs written by earlier browser versions are still accepted.
+    /// An `IWS2` frame carries its own length, so bytes left behind by a
+    /// shorter rewrite of an older file are outside the frame and ignored.
+    /// On any header mismatch, truncation, invalid field length, capacity
+    /// overflow, or checksum mismatch, returns `false` without modifying
+    /// `self`.
     pub fn deserialize_into(&mut self, data: &[u8]) -> bool {
-        if data.len() < 9 || &data[0..4] != b"IWS1" {
+        if data.len() < 4 {
+            return false;
+        }
+        match &data[0..4] {
+            b"IWS2" => self.deserialize_iws2(data),
+            b"IWS1" => self.deserialize_iws1(data),
+            _ => false,
+        }
+    }
+
+    fn deserialize_iws1(&mut self, data: &[u8]) -> bool {
+        if data.len() < 9 {
             return false;
         }
         let payload_len = data.len() - 4;
@@ -4275,22 +4291,62 @@ impl WebStorage {
         if web_storage_fnv1a32(&data[..payload_len]) != expected_checksum {
             return false;
         }
-
         let count = data[4] as usize;
+        if !self.validate_storage_frame(data, 5, count, payload_len) {
+            return false;
+        }
+        self.commit_storage_frame(data, 5, count)
+    }
+
+    fn deserialize_iws2(&mut self, data: &[u8]) -> bool {
+        if data.len() < 12 {
+            return false;
+        }
+        let payload_len = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
+        let Some(payload_end) = payload_len.checked_add(8) else {
+            return false;
+        };
+        let Some(frame_end) = payload_end.checked_add(4) else {
+            return false;
+        };
+        if frame_end > data.len() {
+            return false;
+        }
+        let expected_checksum = u32::from_le_bytes([
+            data[payload_end],
+            data[payload_end + 1],
+            data[payload_end + 2],
+            data[payload_end + 3],
+        ]);
+        if web_storage_fnv1a32(&data[..payload_end]) != expected_checksum {
+            return false;
+        }
+        let count = data[8] as usize;
+        if !self.validate_storage_frame(data, 9, count, payload_end) {
+            return false;
+        }
+        self.commit_storage_frame(data, 9, count)
+    }
+
+    fn validate_storage_frame(
+        &self,
+        data: &[u8],
+        cursor_start: usize,
+        count: usize,
+        payload_end: usize,
+    ) -> bool {
         let session_count = self
             .entries
             .iter()
             .take(self.count)
-            .filter(|e| e.session)
+            .filter(|entry| entry.session)
             .count();
         if count > MAX_STORAGE_ENTRIES || session_count + count > MAX_STORAGE_ENTRIES {
             return false;
         }
-
-        // Pass 1: validate every entry's framing and lengths before mutating self.
-        let mut cursor = 5usize;
+        let mut cursor = cursor_start;
         for _ in 0..count {
-            if cursor + 3 > payload_len {
+            if cursor + 3 > payload_end {
                 return false;
             }
             let o_len = data[cursor] as usize;
@@ -4308,17 +4364,15 @@ impl WebStorage {
             let Some(next) = cursor.checked_add(o_len + k_len + v_len) else {
                 return false;
             };
-            if next > payload_len {
+            if next > payload_end {
                 return false;
             }
             cursor = next;
         }
-        if cursor != payload_len {
-            return false;
-        }
+        cursor == payload_end
+    }
 
-        // Pass 2: all validation passed; compact session entries and append
-        // deserialized persistent entries atomically.
+    fn commit_storage_frame(&mut self, data: &[u8], cursor_start: usize, count: usize) -> bool {
         let mut write_idx = 0usize;
         for read_idx in 0..self.count {
             if self.entries[read_idx].session {
@@ -4333,7 +4387,7 @@ impl WebStorage {
         }
         self.count = write_idx;
 
-        cursor = 5;
+        let mut cursor = cursor_start;
         for _ in 0..count {
             let o_len = data[cursor] as usize;
             let k_len = data[cursor + 1] as usize;
@@ -4648,9 +4702,11 @@ mod tests {
 
         let mut buf = [0u8; 512];
         let n = storage.serialize(&mut buf);
-        assert!(n > 9);
-        assert_eq!(&buf[..4], b"IWS1");
-        assert_eq!(buf[4], 2);
+        assert!(n > 12);
+        assert_eq!(&buf[..4], b"IWS2");
+        let payload_len = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
+        assert_eq!(n, 12 + payload_len);
+        assert_eq!(buf[8], 2);
 
         // Buffer one byte too small refuses partial output.
         let mut small = [0u8; 32];
@@ -4682,7 +4738,7 @@ mod tests {
         src.set(b"https://one.test", b"k1", b"v1", false);
         let mut blob = [0u8; 256];
         let n = src.serialize(&mut blob);
-        assert!(n > 9);
+        assert!(n > 12);
 
         let mut target = WebStorage::new();
         target.set(b"https://keep.test", b"existing", b"intact", false);
@@ -4715,6 +4771,56 @@ mod tests {
         assert_eq!(
             target.get(b"https://keep.test", b"tab", true),
             Some(&b"open"[..])
+        );
+    }
+
+    #[test]
+    fn a_shorter_rewrite_replaces_an_older_longer_snapshot() {
+        let mut longer = WebStorage::new();
+        longer.set(b"https://one.test", b"first", b"a-long-value", false);
+        longer.set(b"https://two.test", b"second", b"another-long-value", false);
+        let mut file = [0u8; 512];
+        let longer_len = longer.serialize(&mut file);
+        assert!(longer_len > 12);
+
+        let mut shorter = WebStorage::new();
+        shorter.set(b"https://one.test", b"first", b"x", false);
+        let mut shorter_blob = [0u8; 512];
+        let shorter_len = shorter.serialize(&mut shorter_blob);
+        assert!(shorter_len < longer_len);
+        file[..shorter_len].copy_from_slice(&shorter_blob[..shorter_len]);
+
+        let mut restored = WebStorage::new();
+        assert!(
+            restored.deserialize_into(&file[..longer_len]),
+            "bytes left beyond the current frame belong to the older snapshot"
+        );
+        assert_eq!(
+            restored.get(b"https://one.test", b"first", false),
+            Some(&b"x"[..])
+        );
+        assert_eq!(restored.get(b"https://two.test", b"second", false), None);
+    }
+
+    #[test]
+    fn a_legacy_iws1_snapshot_is_still_readable() {
+        let mut blob = [0u8; 64];
+        blob[0..4].copy_from_slice(b"IWS1");
+        blob[4] = 1;
+        blob[5] = 13;
+        blob[6] = 1;
+        blob[7] = 1;
+        blob[8..21].copy_from_slice(b"https://one.t");
+        blob[21] = b'k';
+        blob[22] = b'v';
+        let checksum = web_storage_fnv1a32(&blob[..23]);
+        blob[23..27].copy_from_slice(&checksum.to_le_bytes());
+
+        let mut restored = WebStorage::new();
+        assert!(restored.deserialize_into(&blob[..27]));
+        assert_eq!(
+            restored.get(b"https://one.t", b"k", false),
+            Some(&b"v"[..])
         );
     }
 
