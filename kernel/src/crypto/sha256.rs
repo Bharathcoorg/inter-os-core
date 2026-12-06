@@ -96,7 +96,7 @@ impl Sha256 {
             if data.len() >= needed {
                 self.buffer[self.buffer_len..SHA256_BLOCK_SIZE]
                     .copy_from_slice(&data[..needed]);
-                self.process_block(&self.buffer.clone());
+                Self::process_block(&mut self.h, &self.buffer);
                 self.buffer_len = 0;
                 offset = needed;
             } else {
@@ -109,9 +109,7 @@ impl Sha256 {
 
         // Process 64-byte chunks directly
         while offset + SHA256_BLOCK_SIZE <= data.len() {
-            let mut chunk = [0u8; SHA256_BLOCK_SIZE];
-            chunk.copy_from_slice(&data[offset..offset + SHA256_BLOCK_SIZE]);
-            self.process_block(&chunk);
+            Self::process_block(&mut self.h, &data[offset..offset + SHA256_BLOCK_SIZE]);
             offset += SHA256_BLOCK_SIZE;
         }
 
@@ -134,7 +132,7 @@ impl Sha256 {
         // If not enough room for 8-byte length at end, pad with zeros and process
         if self.buffer_len > 56 {
             self.buffer[self.buffer_len..SHA256_BLOCK_SIZE].fill(0);
-            self.process_block(&self.buffer.clone());
+            Self::process_block(&mut self.h, &self.buffer);
             self.buffer_len = 0;
         }
 
@@ -145,7 +143,7 @@ impl Sha256 {
         let len_bytes = total_bits.to_be_bytes();
         self.buffer[56..64].copy_from_slice(&len_bytes);
 
-        self.process_block(&self.buffer.clone());
+        Self::process_block(&mut self.h, &self.buffer);
 
         // Produce 32-byte digest
         let mut digest = [0u8; SHA256_DIGEST_LENGTH];
@@ -168,18 +166,12 @@ impl Sha256 {
     /// Securely wipes all internal state and buffers using volatile zeroization.
     pub fn zeroize(&mut self) {
         crate::crypto::zeroize_slice(&mut self.buffer);
-        for word in self.h.iter_mut() {
-            unsafe {
-                core::ptr::write_volatile(word, 0);
-            }
-        }
+        crate::crypto::zeroize_words(&mut self.h);
         self.buffer_len = 0;
         self.total_bytes = 0;
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-        core::hint::black_box(self.h.as_mut_ptr());
     }
 
-    fn process_block(&mut self, block: &[u8; SHA256_BLOCK_SIZE]) {
+    fn process_block(state: &mut [u32; 8], block: &[u8]) {
         let mut w = [0u32; 64];
 
         for i in 0..16 {
@@ -200,14 +192,14 @@ impl Sha256 {
                 .wrapping_add(s1);
         }
 
-        let mut a = self.h[0];
-        let mut b = self.h[1];
-        let mut c = self.h[2];
-        let mut d = self.h[3];
-        let mut e = self.h[4];
-        let mut f = self.h[5];
-        let mut g = self.h[6];
-        let mut h = self.h[7];
+        let mut a = state[0];
+        let mut b = state[1];
+        let mut c = state[2];
+        let mut d = state[3];
+        let mut e = state[4];
+        let mut f = state[5];
+        let mut g = state[6];
+        let mut h = state[7];
 
         for i in 0..64 {
             let t1 = h
@@ -227,23 +219,16 @@ impl Sha256 {
             a = t1.wrapping_add(t2);
         }
 
-        self.h[0] = self.h[0].wrapping_add(a);
-        self.h[1] = self.h[1].wrapping_add(b);
-        self.h[2] = self.h[2].wrapping_add(c);
-        self.h[3] = self.h[3].wrapping_add(d);
-        self.h[4] = self.h[4].wrapping_add(e);
-        self.h[5] = self.h[5].wrapping_add(f);
-        self.h[6] = self.h[6].wrapping_add(g);
-        self.h[7] = self.h[7].wrapping_add(h);
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
 
-        // Volatile zeroization of message schedule words from execution stack
-        for word in w.iter_mut() {
-            unsafe {
-                core::ptr::write_volatile(word, 0);
-            }
-        }
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-        core::hint::black_box(w.as_mut_ptr());
+        crate::crypto::zeroize_words(&mut w);
     }
 }
 

@@ -414,6 +414,40 @@ mod tests {
     }
 
     #[test]
+    fn the_artifact_cannot_widen_or_narrow_the_device_policy() {
+        let (signing_key, pubkey, key_id) = test_signing_key(0x61);
+        let digest = [0xABu8; DIGEST_LEN];
+
+        REVOCATION_REGISTRY
+            .lock()
+            .trusted_keys
+            .insert(pubkey, String::from("test-policy-pub"));
+
+        let envelope = sign_envelope_ed25519(digest, &signing_key, key_id, &[]);
+        let bytes = envelope.to_bytes();
+        assert_eq!(
+            bytes.len(),
+            interos_pqc::ENVELOPE_HEADER_LEN + 2 + KEY_ID_LEN + 2 + SIGNATURE_LEN,
+            "the envelope format has no room for a policy field"
+        );
+
+        let parsed = SignatureEnvelope::parse(&bytes).expect("the envelope parses");
+
+        let classical = SignaturePolicy::classical_only();
+        assert!(
+            verify_envelope_with_policy(ArtifactClass::Package, &classical, &parsed, &digest).is_ok(),
+            "the classical device policy accepts a trusted classical envelope"
+        );
+        assert_eq!(
+            verify_envelope(ArtifactClass::Package, &parsed, &digest),
+            Err(VerificationError::Policy(SignatureError::MissingRequiredAlgorithm)),
+            "the device policy, not the artifact, decides what must verify"
+        );
+
+        REVOCATION_REGISTRY.lock().trusted_keys.remove(&pubkey);
+    }
+
+    #[test]
     fn unknown_key_id_is_refused() {
         let (signing_key, _pubkey, key_id) = test_signing_key(0x41);
         let digest = [0xDDu8; DIGEST_LEN];

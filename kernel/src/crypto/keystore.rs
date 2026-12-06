@@ -177,8 +177,11 @@ impl SecureKeystore {
 
     /// Installs a storage root. Boot recovery is the only production caller.
     fn adopt_device_seed(&mut self, seed: [u8; 32]) {
+        let mut seed = seed;
+        crate::crypto::zeroize_slice(&mut self.master_seed);
         self.master_seed = seed;
         self.seed_established = seed != [0u8; 32];
+        crate::crypto::zeroize_slice(&mut seed);
     }
 
     /// Interprets one record handed back by the journal's recovery routine.
@@ -443,12 +446,14 @@ impl SecureKeystore {
         auth_input.extend_from_slice(alias_str.as_bytes());
         auth_input.extend_from_slice(&entry.nonce);
         auth_input.extend_from_slice(&entry.ciphertext);
-        let expected_tag = HmacSha256::compute(&slot_key, &auth_input);
+        let mut expected_tag = HmacSha256::compute(&slot_key, &auth_input);
 
         if !constant_time_eq(&entry.auth_tag, &expected_tag) {
             crate::crypto::zeroize_slice(&mut slot_key);
+            crate::crypto::zeroize_slice(&mut expected_tag);
             return Err(KeystoreError::IntegrityViolation);
         }
+        crate::crypto::zeroize_slice(&mut expected_tag);
 
         // 2. Decrypt ciphertext using keystream
         let mut plaintext = Vec::with_capacity(entry.ciphertext.len());

@@ -44,6 +44,7 @@ extern crate alloc;
 pub mod envelope;
 pub mod mlkem;
 pub mod sha3;
+mod zeroize;
 
 #[cfg(feature = "alloc")]
 pub use envelope::{

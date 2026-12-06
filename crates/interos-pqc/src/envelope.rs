@@ -41,8 +41,6 @@
 //! four bytes. Here the policy is a value the verification site constructs,
 //! and an envelope that does not satisfy it is refused.
 
-#![no_std]
-
 extern crate alloc;
 
 use alloc::vec::Vec;
@@ -805,6 +803,41 @@ mod tests {
         assert_eq!(
             SignatureEnvelope::parse(&no_algorithms).expect_err("no algorithms"),
             SignatureError::BadAlgorithmCount
+        );
+    }
+
+    /// The same envelope bytes are judged by the policy the device holds, not
+    /// by a policy the artifact carries: the format has no room for a policy
+    /// field, and the very same bytes pass under one device policy and are
+    /// refused under another.
+    #[test]
+    fn the_artifact_cannot_choose_its_own_policy() {
+        let envelope = envelope_with(&[SignatureAlgorithm::Ed25519]);
+        let bytes = envelope.to_bytes();
+        assert_eq!(
+            bytes.len(),
+            ENVELOPE_HEADER_LEN + 2 + KEY_ID_LEN + 2 + envelope.entries[0].signature.len(),
+            "the envelope format has no room for a policy field"
+        );
+
+        let parsed = SignatureEnvelope::parse(&bytes).expect("the envelope parses");
+
+        let classical = SignaturePolicy::classical_only();
+        assert!(
+            classical
+                .verify(&parsed, &parsed.payload_digest, &TestVerifier)
+                .is_ok(),
+            "the classical device policy accepts a classical envelope"
+        );
+
+        let hybrid = SignaturePolicy::hybrid(
+            SignatureAlgorithm::Ed25519,
+            SignatureAlgorithm::MlDsa65,
+        );
+        assert_eq!(
+            hybrid.verify(&parsed, &parsed.payload_digest, &TestVerifier),
+            Err(SignatureError::MissingRequiredAlgorithm),
+            "the same bytes cannot satisfy a policy the artifact did not choose"
         );
     }
 

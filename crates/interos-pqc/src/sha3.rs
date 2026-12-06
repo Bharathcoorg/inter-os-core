@@ -23,6 +23,8 @@
 //! published known-answer vectors in the tests below and by the differential
 //! checks against the post-quantum algorithms that use it.
 
+use crate::zeroize::{zeroize_bytes, zeroize_u64};
+
 /// The round constants of the Keccak-f[1600] permutation (FIPS 202, §3.2.5).
 const ROUND_CONSTANTS: [u64; 24] = [
     0x0000_0000_0000_0001,
@@ -119,6 +121,13 @@ struct Sponge {
     rate: usize,
     /// The domain-separation byte of the pad10*1 encoding.
     pad: u8,
+}
+
+impl Drop for Sponge {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.buffer);
+        zeroize_u64(&mut self.state);
+    }
 }
 
 impl Sponge {

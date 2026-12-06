@@ -94,8 +94,10 @@ impl HmacSha256 {
 
     /// Constant-time comparison of two HMAC authentication tags to prevent timing attacks.
     pub fn verify(key: &[u8], message: &[u8], expected_tag: &[u8; SHA256_DIGEST_LENGTH]) -> bool {
-        let actual_tag = Self::mac(key, message);
-        crate::crypto::constant_time_eq_32(&actual_tag, expected_tag)
+        let mut actual_tag = Self::mac(key, message);
+        let valid = crate::crypto::constant_time_eq_32(&actual_tag, expected_tag);
+        crate::crypto::zeroize_slice(&mut actual_tag);
+        valid
     }
 
     /// Derives a 32-byte key using PBKDF2-HMAC-SHA256 (RFC 2898 / RFC 8018).

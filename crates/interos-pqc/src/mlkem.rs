@@ -26,9 +26,9 @@
 
 use core::fmt;
 use core::hint::black_box;
-use core::sync::atomic::{compiler_fence, Ordering};
 
 use crate::sha3::{Sha3_256, Shake128, Shake256};
+use crate::zeroize::{zeroize_bytes, zeroize_i16, zeroize_u64};
 
 /// Encapsulation key length in bytes for ML-KEM-768 (FIPS 203 Table 2).
 pub const ML_KEM_768_EK_LEN: usize = 1184;
@@ -97,30 +97,6 @@ impl fmt::Display for MlKemError {
 // ---------------------------------------------------------------------------
 // Zeroization & Constant-Time Helpers
 // ---------------------------------------------------------------------------
-
-#[inline(never)]
-fn zeroize_bytes(buf: &mut [u8]) {
-    for byte in buf.iter_mut() {
-        // SAFETY: `byte` is a valid mutable reference to an element of `buf`.
-        unsafe {
-            core::ptr::write_volatile(byte, 0);
-        }
-    }
-    compiler_fence(Ordering::SeqCst);
-    black_box(buf.as_mut_ptr());
-}
-
-#[inline(never)]
-fn zeroize_i16(buf: &mut [i16]) {
-    for elem in buf.iter_mut() {
-        // SAFETY: `elem` is a valid mutable reference to an element of `buf`.
-        unsafe {
-            core::ptr::write_volatile(elem, 0);
-        }
-    }
-    compiler_fence(Ordering::SeqCst);
-    black_box(buf.as_mut_ptr());
-}
 
 /// Constant-time byte-slice equality returning `0xFF` if equal, `0x00` otherwise.
 #[inline(never)]
@@ -228,6 +204,13 @@ pub struct Sha3_512 {
     filled: usize,
 }
 
+impl Drop for Sha3_512 {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.buffer);
+        zeroize_u64(&mut self.state);
+    }
+}
+
 impl Sha3_512 {
     /// The digest length in bytes.
     pub const DIGEST_LEN: usize = 64;
@@ -278,17 +261,6 @@ impl Sha3_512 {
         for lane in 0..8 {
             digest[lane * 8..lane * 8 + 8].copy_from_slice(&self.state[lane].to_le_bytes());
         }
-
-        // Zeroize internal sponge state (may have absorbed secret material like d or m').
-        zeroize_bytes(&mut self.buffer);
-        for word in self.state.iter_mut() {
-            // SAFETY: `word` is a valid mutable reference.
-            unsafe {
-                core::ptr::write_volatile(word, 0);
-            }
-        }
-        compiler_fence(Ordering::SeqCst);
-        black_box(self.state.as_mut_ptr());
 
         digest
     }
@@ -822,10 +794,12 @@ fn kpke_decrypt(
         .map_err(|_| MlKemError::InvalidDecapsulationKey)?;
     poly_decompress_4(c2_chunk, &mut u_i);
 
-    let w = poly_sub(&u_i, &acc);
+    let mut w = poly_sub(&u_i, &acc);
     poly_to_msg(&w, msg_out);
 
+    zeroize_i16(&mut w);
     zeroize_i16(&mut acc);
+
     zeroize_i16(&mut s_i);
     zeroize_i16(&mut u_i);
     Ok(())

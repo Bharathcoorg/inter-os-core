@@ -74,7 +74,18 @@ pub struct HardwareRng {
     counter: u64,
 }
 
+impl Drop for HardwareRng {
+    fn drop(&mut self) {
+        crate::crypto::zeroize_slice(&mut self.entropy_pool);
+    }
+}
+
 impl HardwareRng {
+    fn replace_entropy_pool(&mut self, next: [u8; 32]) {
+        crate::crypto::zeroize_slice(&mut self.entropy_pool);
+        self.entropy_pool = next;
+    }
+
     pub const fn new() -> Self {
         Self {
             state: EntropyState::Uninitialized,
@@ -195,7 +206,7 @@ impl HardwareRng {
         #[cfg(test)]
         if self.state == EntropyState::DegradedPseudoOnly {
             self.state = EntropyState::TestSeeded;
-            self.entropy_pool = [0x5A; 32];
+            self.replace_entropy_pool([0x5A; 32]);
         }
     }
 
@@ -206,7 +217,8 @@ impl HardwareRng {
         mix_buf[0..32].copy_from_slice(&self.entropy_pool);
         let copy_len = seed.len().min(32);
         mix_buf[32..32 + copy_len].copy_from_slice(&seed[..copy_len]);
-        self.entropy_pool = Sha256::digest(&mix_buf);
+        let next = Sha256::digest(&mix_buf);
+        self.replace_entropy_pool(next);
         crate::crypto::zeroize_slice(&mut mix_buf);
         self.state = EntropyState::BootloaderSeeded { source };
     }
@@ -217,7 +229,8 @@ impl HardwareRng {
         let mut mix_buf = [0u8; 64];
         mix_buf[0..32].copy_from_slice(&self.entropy_pool);
         mix_buf[32..64].copy_from_slice(seed);
-        self.entropy_pool = Sha256::digest(&mix_buf);
+        let next = Sha256::digest(&mix_buf);
+        self.replace_entropy_pool(next);
         crate::crypto::zeroize_slice(&mut mix_buf);
         self.state = EntropyState::TestSeeded;
     }
@@ -240,7 +253,8 @@ impl HardwareRng {
         mix_buf[0..32].copy_from_slice(&self.entropy_pool);
         mix_buf[32..40].copy_from_slice(&entropy.to_le_bytes());
         mix_buf[40..48].copy_from_slice(&self.counter.to_le_bytes());
-        self.entropy_pool = Sha256::digest(&mix_buf);
+        let next = Sha256::digest(&mix_buf);
+        self.replace_entropy_pool(next);
         crate::crypto::zeroize_slice(&mut mix_buf);
     }
 
@@ -307,7 +321,8 @@ impl HardwareRng {
         let mut mix_buf = [0u8; 40];
         mix_buf[0..32].copy_from_slice(&self.entropy_pool);
         mix_buf[32..40].copy_from_slice(&self.counter.to_le_bytes());
-        self.entropy_pool = Sha256::digest(&mix_buf);
+        let next = Sha256::digest(&mix_buf);
+        self.replace_entropy_pool(next);
         crate::crypto::zeroize_slice(&mut mix_buf);
         let val = u64::from_le_bytes([
             self.entropy_pool[0], self.entropy_pool[1], self.entropy_pool[2], self.entropy_pool[3],

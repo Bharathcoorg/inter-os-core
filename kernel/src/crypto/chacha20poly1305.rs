@@ -12,7 +12,7 @@
 //! - Zero heap allocations (`#![no_std]`)
 //! - Strict fail-closed verification: ciphertext is never decrypted if tag check fails
 
-use super::{constant_time_eq, zeroize_slice};
+use super::{constant_time_eq, zeroize_slice, zeroize_word, zeroize_words};
 
 /// ChaCha20-Poly1305 AEAD Errors
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,13 +80,8 @@ pub fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12], block: &mu
         block[i * 4..(i + 1) * 4].copy_from_slice(&val.to_le_bytes());
     }
 
-    // Volatile zeroization of secret state to prevent stack leakage
-    for w in initial.iter_mut() {
-        unsafe { core::ptr::write_volatile(w, 0); }
-    }
-    for w in state.iter_mut() {
-        unsafe { core::ptr::write_volatile(w, 0); }
-    }
+    zeroize_words(&mut initial);
+    zeroize_words(&mut state);
 }
 
 /// XORs `buffer` in-place with the ChaCha20 keystream starting at `counter`.
@@ -277,26 +272,21 @@ impl Poly1305 {
 
 impl Drop for Poly1305 {
     fn drop(&mut self) {
-        unsafe {
-            core::ptr::write_volatile(&mut self.r0, 0);
-            core::ptr::write_volatile(&mut self.r1, 0);
-            core::ptr::write_volatile(&mut self.r2, 0);
-            core::ptr::write_volatile(&mut self.r3, 0);
-            core::ptr::write_volatile(&mut self.r4, 0);
-            core::ptr::write_volatile(&mut self.s1, 0);
-            core::ptr::write_volatile(&mut self.s2, 0);
-            core::ptr::write_volatile(&mut self.s3, 0);
-            core::ptr::write_volatile(&mut self.s4, 0);
-            core::ptr::write_volatile(&mut self.h0, 0);
-            core::ptr::write_volatile(&mut self.h1, 0);
-            core::ptr::write_volatile(&mut self.h2, 0);
-            core::ptr::write_volatile(&mut self.h3, 0);
-            core::ptr::write_volatile(&mut self.h4, 0);
-            for word in self.pad.iter_mut() {
-                core::ptr::write_volatile(word, 0);
-            }
-        }
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        zeroize_word(&mut self.r0);
+        zeroize_word(&mut self.r1);
+        zeroize_word(&mut self.r2);
+        zeroize_word(&mut self.r3);
+        zeroize_word(&mut self.r4);
+        zeroize_word(&mut self.s1);
+        zeroize_word(&mut self.s2);
+        zeroize_word(&mut self.s3);
+        zeroize_word(&mut self.s4);
+        zeroize_word(&mut self.h0);
+        zeroize_word(&mut self.h1);
+        zeroize_word(&mut self.h2);
+        zeroize_word(&mut self.h3);
+        zeroize_word(&mut self.h4);
+        zeroize_words(&mut self.pad);
     }
 }
 

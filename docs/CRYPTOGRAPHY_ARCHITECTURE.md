@@ -22,10 +22,11 @@ repository, in a commit message, in a release note, or in a conversation about
 this work. Those are claims about an end-to-end property that only an
 independent review of the whole path can establish. Until that review exists,
 the honest description is: *the post-quantum primitives and the hybrid signature
-envelope are being implemented and validated against published vectors; the
+envelope are implemented and validated against published vectors; the
 device-owned policy and the fail-closed behaviour are implemented and tested;
-the post-quantum signature verifiers and the hybrid key exchange are not
-implemented yet.*
+the hybrid key exchange is implemented in the SDK client and still offers a
+classical fallback; the post-quantum signature verifiers are not implemented
+yet.*
 
 ## 1. Scope
 
@@ -131,7 +132,7 @@ cover.
 
 | Id | Scheme | Standard | Status |
 | :--- | :--- | :--- | :--- |
-| 1 | Ed25519 | RFC 8032 | Implemented and verified in the kernel (`kernel/src/crypto/signature_envelope.rs`) |
+| 1 | Ed25519 | RFC 8032 | Implemented and verified in the kernel (`kernel/src/crypto/signature_envelope.rs`); RFC 8032 §7.1 known-answer tests in `kernel/src/crypto/ed25519.rs` |
 | 2 | ML-DSA-65 | NIST FIPS 204 | Specified; verifier not implemented |
 | 3 | SLH-DSA-SHA2-128s | NIST FIPS 205 | Specified; verifier not implemented |
 | 4 | ML-DSA-87 | NIST FIPS 204 | Specified; verifier not implemented |
@@ -141,6 +142,11 @@ The identifiers exist so an envelope can name a scheme. A policy that requires
 a scheme whose verifier does not exist fails closed; it never falls back to a
 weaker signature. Alongside the envelope, `crates/interos-pqc` implements
 FIPS 202 SHA-3/SHAKE (`sha3.rs`) and FIPS 203 ML-KEM-768 (`mlkem.rs`).
+
+The classical verifier is checked against the RFC 8032 §7.1 test vectors
+(TEST 1 and TEST 2, with errata `eid7031` applied), including a case that
+rejects a signature whose bits were flipped after signing. Section 9.1 lists
+the provenance of every published vector the repository uses.
 
 ## 4. The device-owned signature policy
 
@@ -179,6 +185,17 @@ The policy is a value constructed at the verification site from a table that
 lives in the device image. It is not read from the envelope, not from the
 package header, and not from the network. A device that wants a stricter policy
 gets it by changing its own image.
+
+Two tests pin this down. `the_artifact_cannot_choose_its_own_policy`
+(`crates/interos-pqc/src/envelope.rs`) asserts that the version-1 format has no
+room for a policy field — the serialized envelope is exactly the header plus
+its signature entries — and that the same envelope bytes are accepted under one
+device policy and refused under another.
+`the_artifact_cannot_widen_or_narrow_the_device_policy`
+(`kernel/src/crypto/signature_envelope.rs`) makes the same point at the kernel
+seam: a trusted Ed25519 envelope verifies under the classical policy and is
+refused with `MissingRequiredAlgorithm` under the device's hybrid target
+policy. An artifact cannot lower the bar by asking for it.
 
 ### 4.3 Artifact classes
 
@@ -282,14 +299,14 @@ produce would be a format that cannot be built.
 | Stage | Content | Status |
 | :--- | :--- | :--- |
 | 0 | Inventory the cryptographic surface; rank by CRQC impact | **Implemented** |
-| 1 | FIPS 202 SHA-3 / SHAKE in first-party code | **Implemented and tested** (`crates/interos-pqc/src/sha3.rs` for `Sha3_256`, `Shake128`, `Shake256`; `Sha3_512` in `crates/interos-pqc/src/mlkem.rs`) |
-| 2 | FIPS 203 ML-KEM-768 (key encapsulation) | **Implemented and tested** (`crates/interos-pqc/src/mlkem.rs`, checked against NIST ACVP vectors) |
+| 1 | FIPS 202 SHA-3 / SHAKE in first-party code | **Implemented and tested** (`crates/interos-pqc/src/sha3.rs` for `Sha3_256`, `Shake128`, `Shake256`; `Sha3_512` in `crates/interos-pqc/src/mlkem.rs`; vectors from FIPS 202, Section 9.1) |
+| 2 | FIPS 203 ML-KEM-768 (key encapsulation) | **Implemented and tested** (`crates/interos-pqc/src/mlkem.rs`, checked against NIST ACVP vectors; Section 9.1) |
 | 3 | FIPS 204 ML-DSA-65 (signatures) | Specified, not implemented |
 | 4 | FIPS 205 SLH-DSA-SHA2-128s (long-lived offline roots) | Specified, not implemented |
 | 5 | Versioned hybrid envelope + device-owned policy | **Implemented and tested** (`crates/interos-pqc/src/envelope.rs`, Sections 3, 4) |
 | 6 | Kernel verification seam over the envelope | **Implemented and tested** (`kernel/src/crypto/signature_envelope.rs`; fails closed for post-quantum signature algorithms because no ML-DSA/SLH-DSA verifier exists yet) |
 | 7 | Wire-format migration: RAPP v5, OTA v2, update record v2 | Specified, not implemented |
-| 8 | TLS 1.3 hybrid key exchange X25519MLKEM768 | **Implemented and tested** (`sdk/rust/interos-std/src/tls/handshake.rs`, `0x11EC` with `X25519` `0x001D` fallback) |
+| 8 | TLS 1.3 hybrid key exchange X25519MLKEM768 | **Implemented and tested in the SDK client** (`sdk/rust/interos-std/src/tls/handshake.rs`, `0x11EC` preferred with an `X25519` `0x001D` fallback still offered; see Section 8) |
 | 9 | Boot-chain post-quantum verification (requires a boot component that can be measured) | Specified, not implemented; blocked on the absence of a repository-owned bootloader |
 | 10 | Independent review of the end-to-end path | Not started |
 
@@ -301,9 +318,23 @@ the format cannot carry refuses every artifact.
 
 ## 8. TLS 1.3 hybrid key exchange
 
-Specified, not implemented. The requirement is **X25519MLKEM768**, the group
-registered by IANA as `4588` (`0x11EC`), specified by **RFC 10024**, and used
-under the hybrid construction of **RFC 9954**.
+Implemented in the SDK client (`sdk/rust/interos-std/src/tls/handshake.rs`) and
+tested there; the kernel does not implement a TLS stack of its own. The
+requirement is **X25519MLKEM768**, the group registered by IANA as `4588`
+(`0x11EC`), specified by **RFC 10024**, and used under the hybrid construction
+of **RFC 9954**.
+
+Two limitations are stated here because they are properties of the current
+code, not of the protocol:
+
+- **The client still advertises the classical group.** `SUPPORTED_GROUPS` is
+  `[GROUP_X25519_MLKEM768, GROUP_X25519]`, so a peer that selects `X25519`
+  gets a classical key exchange with no downgrade signal. Removing the fallback
+  is a separate, deliberate change.
+- **Session authentication is still classical.** The handshake verifies the
+  server certificate with Ed25519 or ECDSA-P256-SHA256; no post-quantum
+  signature scheme exists in the repository yet (Section 3.4), so the
+  authenticity half of the channel has the same CRQC exposure as before.
 
 ### 8.1 The construction
 
@@ -324,34 +355,41 @@ remove the harvest-now-decrypt-later exposure of the classical component: a
 recording made today still exposes the X25519 secret to a future CRQC
 adversary, and only the ML-KEM component protects it.
 
-### 8.2 The changes the SDK client needs
+### 8.2 What the SDK client implements
 
 `sdk/rust/interos-std/src/tls/handshake.rs`:
 
-- `GROUP_X25519` (line 42) is replaced by the hybrid group; `SUPPORTED_GROUPS`
-  (line 48) becomes a list of one or more groups rather than a single-element
-  array, and the assertion on its length (line 61) is removed with it.
-- The ClientHello bound (lines 70-97) and the 512-byte body buffer (line 217)
-  and the 516-byte handshake buffer (line 344) grow to hold a 1216-byte share.
-- The key-share writer (lines 295-316) writes a group-dependent share; the
-  ServerHello parser (lines 459-481) accepts a group-dependent share length.
-- The key schedule (lines 502-519) takes a 64-byte input keying material
-  instead of a 32-byte one.
+- `GROUP_X25519_MLKEM768` (`0x11EC`) and `GROUP_X25519` (`0x001d`) are both
+  defined, and `SUPPORTED_GROUPS` is a two-element list with the hybrid group
+  first.
+- The ClientHello bound and the handshake buffers are sized for the 1216-byte
+  hybrid client share.
+- The key-share writer emits a group-dependent share (1184-byte encapsulation
+  key followed by the 32-byte X25519 share); the ServerHello parser accepts a
+  group-dependent share length and takes the 1088-byte ciphertext plus the
+  32-byte X25519 share.
+- The key schedule takes a 64-byte input keying material for the hybrid group
+  (`mlkem_ss || x25519_ss`, ML-KEM first) and 32 bytes for the classical
+  fallback, and the derived hybrid input keying material is wiped after use.
+- The ML-KEM encapsulation key the client publishes is generated by
+  `ml_kem_768_keygen` from entropy the client draws, and the seed material is
+  wiped after use.
 
-`apps/browser/src/http.rs`: the output buffer (line 194) grows past 2048 bytes
-to hold the server's 1120-byte share.
-
-`apps/browser/src/main.rs` (lines 815-826): the browser currently draws 32
-bytes of entropy for its own share; it must draw enough for the hybrid share.
+`apps/browser/src/http.rs`: the output buffer was grown to 4096 bytes to hold
+the hybrid ClientHello and the ServerHello frame.
 
 ### 8.3 Measurement requirements
 
-Before the hybrid group is enabled, the client must be measured for the packet
-size it produces, the time it spends in ML-KEM encapsulation and decapsulation,
-and the peak stack it uses. The ML-KEM-768 peak stack measured for the
-reference implementation in this repository's environment is approximately
-14 KB, which fits the 256 KiB user-task stack (`kernel/src/task/user.rs`) but
-not a 16 KiB kernel-task stack.
+The client must be measured for the packet size it produces, the time it spends
+in ML-KEM encapsulation and decapsulation, and the peak stack it uses. The
+repository's own test `peak_stack_within_16_kib_budget`
+(`crates/interos-pqc/src/mlkem.rs`) paints the stack and asserts a peak of at
+most 16 KiB for keygen, encapsulation and decapsulation. That is a host
+measurement of the reference implementation, not a QEMU measurement on the
+constrained target: the earlier figure of approximately 14 KB fits the 256 KiB
+user-task stack (`kernel/src/task/user.rs`), but the constrained-target
+measurement has not been recorded, and ML-KEM must not be called from a 16 KiB
+kernel-task stack on the strength of the host figure alone.
 
 ## 9. What a primitive must pass before it is used
 
@@ -377,6 +415,71 @@ A primitive is not "done" when it compiles. It is done when:
    `#![no_std]`, `#![no_main]`, and must not allocate in their rendering or
    event loops. The envelope parser allocates its signature list, so it belongs
    in the kernel and in service processes, not in an application's render loop.
+7. **A secret-lifetime audit.** Every buffer that holds key material, a
+   shared secret, a seed or a tag is wiped when it goes out of scope, and the
+   wipe cannot be optimized away. Section 9.2 describes how that is done and
+   what it costs.
+
+### 9.1 Published vectors and their provenance
+
+Every known-answer vector the repository uses is a published one, and each is
+tied to a named source so a reader can check the implementation against
+something other than this repository.
+
+| Algorithm | Test | Source | Identifying detail |
+| :--- | :--- | :--- | :--- |
+| SHA3-256, SHAKE128, SHAKE256 | FIPS 202 known-answer vectors | FIPS 202, Appendix A | `crates/interos-pqc/src/sha3.rs` |
+| SHA3-512 | FIPS 202 known-answer vectors | FIPS 202, Appendix A | `crates/interos-pqc/src/mlkem.rs` |
+| ML-KEM-768 key generation | NIST ACVP `ML-KEM-keyGen-FIPS203`, `tcId` 26 | `usnistgov/ACVP-Server`, `gen-val/json-files/ML-KEM-keyGen-FIPS203/{prompt,expectedResults}.json` | ML-KEM-768 group, `d` = `662F991D…`, `z` = `C843F558…`, expected `ek` = `7CA3A46E…`, `dk` = `7C0546F5…` |
+| ML-KEM-768 encapsulation | NIST ACVP `ML-KEM-encapDecap-FIPS203`, `tcId` 26 (encapsulation) | `usnistgov/ACVP-Server`, `gen-val/json-files/ML-KEM-encapDecap-FIPS203/{prompt,expectedResults}.json` | `ek` = `018A1FC1…`, `m` = `E6FDBF2B…`, expected `c` = `B26B4FCF…`, `k` = `35EF26BA…` |
+| ML-KEM-768 decapsulation | NIST ACVP `ML-KEM-encapDecap-FIPS203`, `tcId` 86 (decapsulation) | same file | `dk` = `12776FCB…`, `c` = `889E8A91…`, expected `k` = `B7B86CEC…` |
+| Ed25519 | RFC 8032 §7.1 TEST 1 and TEST 2 | RFC 8032 with errata `eid7031` applied | `kernel/src/crypto/ed25519.rs`; the second case also asserts that a flipped signature bit is rejected |
+
+The repository reproduces the vector bytes in its own test files and does not
+vendor the ACVP JSON. The `tcId` values above identify the exact upstream test
+cases the checked-in bytes come from, so a reader can pull the upstream files
+and compare.
+
+Negative cases are part of the same discipline: the ML-KEM tests cover a
+corrupted encapsulation key (FIPS 203 §7.2 modulus check), a corrupted
+decapsulation key (the §7.3 hash check) and a corrupted ciphertext (implicit
+rejection), and the Ed25519 test covers a tampered signature.
+
+### 9.2 Secret lifetime and zeroization
+
+The wipe helpers are first-party and dependency-free, because the kernel cannot
+take a `zeroize` crate without the approval this document's Section 10
+requires.
+
+- `crates/interos-pqc/src/zeroize.rs` provides `zeroize_bytes`, `zeroize_i16`
+  and `zeroize_u64`. Each writes zeros through `core::ptr::write_volatile`,
+  issues a `compiler_fence(Ordering::SeqCst)` and passes the pointer through
+  `core::hint::black_box`, so the wipe survives optimisation.
+- `kernel/src/crypto/mod.rs` provides `zeroize_slice` for bytes and
+  `zeroize_words` / `zeroize_word` for the 32-bit words the SHA-256 and
+  ChaCha20-Poly1305 state machines use.
+- Types that own secret state wipe it in `Drop`: the Keccak sponge in
+  `crates/interos-pqc/src/sha3.rs`, the SHA3-512 instance in
+  `crates/interos-pqc/src/mlkem.rs`, and the kernel's `HardwareRng`.
+
+The lifetime rules these helpers serve:
+
+- a SHA-256 message schedule is wiped when the block is processed, and the
+  compression function no longer copies the buffered block onto the stack;
+- an HMAC's computed tag is wiped after the comparison, on both the success
+  and the failure path;
+- the keystore wipes the master seed it replaces, the local copy of a seed it
+  adopts, and the expected tag of a record it authenticates;
+- the hardware RNG wipes the entropy pool it replaces and the pool it owns when
+  it is dropped;
+- ML-KEM's decapsulation wipes the recovered message polynomial `w` and the
+  accumulator `acc` after the shared secret is derived.
+
+The zeroization helpers themselves are not independently verified: the
+repository asserts the observable behaviour it can (for example
+`runtime_zeroize_wipes_secret_buffers` in `crates/interos-pqc/src/mlkem.rs`)
+and does not claim a compiler-level proof that no copy of a secret survives
+somewhere else.
 
 ## 10. Dependency policy for post-quantum primitives
 
@@ -404,6 +507,12 @@ without explicit approval. The evaluation that produced this rule:
 
 A dependency added later must be recorded here with its version, its audit
 status, and the reason a first-party implementation was not used.
+
+**Current state.** No manifest in this repository depends on `pqcrypto`,
+`pqcrypto_kyber`, `ml-kem`, `ml-dsa`, `slh-dsa` or `zeroize`.
+`crates/interos-pqc` has no dependencies at all, and the post-quantum code in
+this repository is the first-party implementation described in Section 9.1.
+The `ml-kem` fallback above has not been approved and has not been added.
 
 ## 11. Related documents
 

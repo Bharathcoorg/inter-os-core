@@ -73,6 +73,26 @@ pub fn zeroize_slice(buffer: &mut [u8]) {
     core::hint::black_box(buffer.as_mut_ptr());
 }
 
+#[inline(never)]
+pub(crate) fn zeroize_words(buffer: &mut [u32]) {
+    for word in buffer.iter_mut() {
+        unsafe {
+            core::ptr::write_volatile(word, 0);
+        }
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    core::hint::black_box(buffer.as_mut_ptr());
+}
+
+#[inline(never)]
+pub(crate) fn zeroize_word(word: &mut u32) {
+    unsafe {
+        core::ptr::write_volatile(word, 0);
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    core::hint::black_box(word as *mut u32);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,6 +138,13 @@ mod tests {
         let mut data = [0xAAu8; 64];
         zeroize_slice(&mut data);
         assert!(data.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn test_zeroize_words() {
+        let mut words = [0xAAu32; 16];
+        zeroize_words(&mut words);
+        assert!(words.iter().all(|&word| word == 0));
     }
 }
 
