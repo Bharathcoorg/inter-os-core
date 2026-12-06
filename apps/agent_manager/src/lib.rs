@@ -394,7 +394,7 @@ impl InferenceAvailability {
                     "The platform's inference service is stopped."
                 }
                 ServiceState::Failed => {
-                    "The platform's inference service failed to start."
+                    "The platform reports the inference service as failed: it has not heard from it recently."
                 }
                 ServiceState::Unknown => {
                     "The platform reports an inference service in a state this app does not know."
@@ -416,6 +416,36 @@ impl InferenceAvailability {
     /// Whether a prompt can be sent.
     pub const fn is_available(self) -> bool {
         matches!(self, InferenceAvailability::Available { .. })
+    }
+
+    /// Whether the platform reports the service as failed.
+    ///
+    /// WHY this is asked separately from [`Self::is_available`]: the platform
+    /// reports a service it has not heard from recently as failed, and a
+    /// request may still be sent to it. A reader that knew only "available"
+    /// and "not available" would have to treat the two the same way, and the
+    /// screen would then hide the fact that the platform has not heard from
+    /// the service.
+    pub const fn is_reported_failed(self) -> bool {
+        matches!(self, InferenceAvailability::NotRunning { state: ServiceState::Failed })
+    }
+
+    /// Whether a request may be sent to the service the platform names.
+    ///
+    /// WHY a service the platform calls failed is still asked: the platform's
+    /// supervisor marks a worker failed when it has not heard from it for a
+    /// window shorter than the work this platform's services do -- a model
+    /// pass reads a whole file and computes over it -- and the worker's next
+    /// report revives the record. The shell already asks such a service
+    /// (`service_can_answer` in the launcher), and an app that stopped asking
+    /// would refuse to use a service that was answering requests the whole
+    /// time.
+    ///
+    /// WHY the states that mean "not there yet" are still refused: a service
+    /// that has not started, or that was stopped on purpose, is not a service
+    /// this request can be sent to.
+    pub const fn can_be_asked(self) -> bool {
+        self.is_available() || self.is_reported_failed()
     }
 }
 
@@ -4570,12 +4600,76 @@ mod tests {
         );
         let availability = resolve_inference_service(&reg);
         assert!(availability.is_available());
+        assert!(availability.can_be_asked());
         assert_eq!(
             availability,
             InferenceAvailability::Available {
                 abi_version: interos_std::ai::INFERENCE_ABI_VERSION
             }
         );
+    }
+
+    #[test]
+    fn a_service_the_platform_calls_failed_is_still_asked() {
+        // WHY this matters: the platform's supervisor marks a worker failed
+        // when it has not heard from it for a window shorter than the work
+        // this device's inference service does -- a model pass reads a whole
+        // file and computes over it -- and the worker's next report revives
+        // the record. Observed live: the service answered IPC while the
+        // registry read "failed", and this app refused to send the request
+        // that would have used the answer. The shell already asks such a
+        // service, so this app asks it too.
+        let reg = registry(
+            ProbeStatus::Listed,
+            &[service(
+                interos_std::ai::SERVICE_INFERENCE,
+                ServiceState::Failed,
+                interos_std::ai::INFERENCE_ABI_VERSION,
+            )],
+        );
+        let availability = resolve_inference_service(&reg);
+        assert!(!availability.is_available(), "the platform does not report it as running");
+        assert!(availability.can_be_asked(), "a service the platform has not heard from recently is still asked");
+    }
+
+    #[test]
+    fn a_service_that_is_not_there_yet_is_not_asked() {
+        // WHY this matters: a service that has not started, or that was
+        // stopped on purpose, is not a service a request can be sent to. The
+        // rule that asks a failed service asks the one the platform says it
+        // has not heard from, not every state that is not Running.
+        for state in [ServiceState::Declared, ServiceState::Starting, ServiceState::Stopped] {
+            let reg = registry(
+                ProbeStatus::Listed,
+                &[service(
+                    interos_std::ai::SERVICE_INFERENCE,
+                    state,
+                    interos_std::ai::INFERENCE_ABI_VERSION,
+                )],
+            );
+            let availability = resolve_inference_service(&reg);
+            assert!(!availability.can_be_asked(), "a service in this state cannot be asked");
+        }
+    }
+
+    #[test]
+    fn the_failed_reason_reports_what_the_platform_said() {
+        // WHY this matters: the sentence used to say the service "failed to
+        // start", which is a different fact from the one the platform reports
+        // -- a service that started and then went quiet is not a service that
+        // never started, and the difference is what tells a reader whether to
+        // wait or to repair.
+        let reg = registry(
+            ProbeStatus::Listed,
+            &[service(
+                interos_std::ai::SERVICE_INFERENCE,
+                ServiceState::Failed,
+                interos_std::ai::INFERENCE_ABI_VERSION,
+            )],
+        );
+        let reason = resolve_inference_service(&reg).reason();
+        assert!(!reason.contains("failed to start"), "the reason must not claim a start failure: {}", reason);
+        assert!(reason.contains("has not heard from it recently"), "the reason must name what the platform reports: {}", reason);
     }
 
     #[test]

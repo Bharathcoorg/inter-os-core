@@ -1419,7 +1419,21 @@ def _send_prompt_persist_faults(send: str) -> list:
     first_persist = send.find("persist_chat")
     if 0 <= first_persist < gate_at:
         faults.append("a prompt is persisted before the inference service gate")
-    arm_at = send.find("if !availability.is_available()")
+    # WHY both spellings are looked for: the gate's rule is "a service this
+    # request may not be sent to", and the platform's rule for which services
+    # those are has changed as the registry's states have been given their
+    # meanings. The arm that must hold no persistence is the refusal arm
+    # whichever way the gate is written, so the earliest of the two spellings
+    # is the arm this checks -- and the synthetic faults below are still
+    # written against the older one, so the detector keeps its teeth.
+    arm_at = -1
+    for spelling in (
+        "if !availability.can_be_asked()",
+        "if !availability.is_available()",
+    ):
+        found = send.find(spelling)
+        if found >= 0 and (arm_at < 0 or found < arm_at):
+            arm_at = found
     if arm_at >= 0:
         else_at = send.find("} else {", arm_at)
         refusal_arm = send[arm_at : else_at if else_at >= 0 else len(send)]

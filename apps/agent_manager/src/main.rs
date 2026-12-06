@@ -3617,7 +3617,7 @@ impl AgentManagerApp {
         // platform's state.
         self.device.services = ServiceRegistry::measure();
         let availability = resolve_inference_service(&self.device.services);
-        if !availability.is_available() {
+        if !availability.can_be_asked() {
             // WHY the reason is the reply: there is no model to answer, and
             // the honest answer to a prompt is the reason there is no
             // answer. The platform's own words, not a sentence invented
@@ -3644,6 +3644,13 @@ impl AgentManagerApp {
                 b"Generation requested: waiting for the platform's answer.",
                 Tone::Accent,
             );
+            if availability.is_reported_failed() {
+                // WHY the prompt is sent to a service the platform calls failed:
+                // the platform says it has not heard from the service recently,
+                // and a service that is reading a model file does not report
+                // while it reads. The shell asks such a service too.
+                std::log("[AGENT_MGR] the generation request left for a service the platform reports as failed.").ok();
+            }
         }
 
         // WHY the queue is emptied before the prompt is sent: a generation that
@@ -3970,7 +3977,7 @@ impl AgentManagerApp {
         // service this device has. The platform's live listing decides.
         self.device.services = ServiceRegistry::measure();
         let availability = resolve_inference_service(&self.device.services);
-        if !availability.is_available() {
+        if !availability.can_be_asked() {
             // WHY the platform's reason is the whole answer: nothing was sent, so
             // there is no reply to report, and the app has no statement to make
             // about an embedding it did not ask for. The words are the same
@@ -4019,6 +4026,15 @@ impl AgentManagerApp {
         // this is the same reading `send_prompt` takes of its own send, and what it
         // costs to hand a message to the kernel is a fact about this device rather
         // than a number the platform publishes.
+        if availability.is_reported_failed() {
+            // WHY this line is here and not a refusal: the platform reports the
+            // service as failed because it has not heard from it recently, and
+            // this service spends minutes reading a model file without
+            // reporting. The shell asks such a service too. The request goes
+            // out, and the answer -- or its absence -- is what the person
+            // sees.
+            std::log("[AGENT_MGR] the embedding request left for a service the platform reports as failed.").ok();
+        }
         self.probe.start_request(
             &text[..len - REQUEST_HEADER_BYTES],
             typed_len,

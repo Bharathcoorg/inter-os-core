@@ -3642,6 +3642,16 @@ pub fn run_ai() -> ! {
             invalidate_resident_model_cache();
             probed_models = gguf::probe_all_models();
             let _ = std::log("[aid] re-probed the model namespace after an install.");
+            // WHY what the re-probe found is stated: the startup probe says
+            // whether it found weights, and a re-probe that did not say so left
+            // a reader with a namespace that had changed and no account of what
+            // it now holds. The answer decides whether the next request can be
+            // served from a file at all.
+            if probed_models.embedding.is_some() {
+                let _ = std::log("[aid] embedding weights file present after the re-probe.");
+            } else {
+                let _ = std::log("[aid] no embedding weights file found after the re-probe; lexical baseline active.");
+            }
         }
 
         // Drain any deferred IPC messages in strict FIFO order
@@ -3919,6 +3929,14 @@ fn emit_embed_notice(
     notice: &[u8],
     tx_buf: &mut [u8; 1024],
 ) {
+    // WHY the refusal is on the console as well as on the channel: the
+    // file-backed answer prints its own line, so a request that produced no
+    // such line left a reader with nothing to tell a refusal from a service
+    // that never answered. The console line is the service's own account of
+    // what it did with the request.
+    if let Ok(text) = core::str::from_utf8(notice) {
+        let _ = std::log(&alloc::format!("[aid] embedding refused: {}", text));
+    }
     if !stream_answer(sender_task_id, status, MSG_TYPE_EMBED_CHUNK, notice) {
         emit_response_as(sender_task_id, status, MSG_TYPE_EMBED, notice, tx_buf);
     }
@@ -7122,6 +7140,14 @@ fn reply_lexical_baseline(
         core::slice::from_raw_parts(&resp as *const _ as *const u8, resp_hdr_len)
     };
     tx_buf[..resp_hdr_len].copy_from_slice(resp_bytes);
+
+    // WHY the baseline says so on the console: the file-backed answer prints
+    // its own line, so a request answered from the baseline printed nothing
+    // and a reader could not tell that answer from a service that never
+    // answered at all.
+    let _ = std::log(
+        "[aid] answered an embedding request from the lexical baseline; no file-backed weights were served.",
+    );
 
     let vector_bytes = unsafe {
         core::slice::from_raw_parts(q7_out.as_ptr() as *const u8, target_dim)
