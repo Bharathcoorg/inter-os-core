@@ -63,6 +63,16 @@ const DESCRIPTOR_END_OF_TABLE: u32 = 0x8000_0000;
 /// register.
 const BUS_MASTER_BAR: u8 = 4;
 
+/// The frames the bounce buffer holds.
+///
+/// WHY four: one bus-master transfer may carry thirty-two sectors, and the
+/// engine writes into one physically contiguous buffer that has to hold the
+/// whole transfer. Four frames are sixteen kibibytes, which is exactly the
+/// transfer the storage layer now asks for. The buffer grows because the
+/// per-command cost is what the model read path pays over and over, and a
+/// bigger command halves the number of commands for the same bytes.
+pub const BOUNCE_BUFFER_FRAMES: usize = 4;
+
 /// The most status reads a bus-master transfer waits out before it is called
 /// a failure.
 ///
@@ -124,7 +134,7 @@ impl BusMaster {
         let base = controller.io_bar(BUS_MASTER_BAR)?;
 
         let descriptor_frames = allocate_dma_frames(1)?;
-        let buffer_frames = allocate_dma_frames(2)?;
+        let buffer_frames = allocate_dma_frames(BOUNCE_BUFFER_FRAMES)?;
 
         let descriptor_address = descriptor_frames[0].start_address();
         let buffer_address = buffer_frames[0].start_address();
@@ -281,5 +291,13 @@ mod tests {
     fn a_transfer_that_never_finishes_is_given_up_on() {
         assert!(TRANSFER_POLL_LIMIT > 0);
         assert!(TRANSFER_POLL_LIMIT <= 10_000_000, "the wait is bounded");
+    }
+
+    #[test]
+    fn the_bounce_buffer_holds_the_largest_dma_transfer() {
+        let sectors = crate::storage::block::MAX_DMA_SECTORS;
+        let bytes = sectors * crate::storage::block::SECTOR_SIZE;
+        assert_eq!(BOUNCE_BUFFER_FRAMES * 4096, bytes);
+        assert!(bytes <= u16::MAX as usize, "the descriptor's byte count fits in sixteen bits");
     }
 }

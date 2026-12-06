@@ -7,14 +7,24 @@ use alloc::string::String;
 
 pub const SECTOR_SIZE: usize = 512;
 
-/// The most sectors one device command may carry.
+/// The most sectors one program-controlled device command may carry.
 ///
-/// WHY 16 and not more: the ATA sector-count register holds the count of a
-/// multi-sector command, and sixteen is the largest count every ATA
-/// implementation is required to accept. A request larger than this is split
-/// into several commands rather than refused, so a caller never has to know
-/// the transport's limit.
+/// WHY 16 and not more: the ATA `READ MULTIPLE` and `WRITE MULTIPLE`
+/// commands are limited to sixteen sectors by the standard, and a drive that
+/// is handed more is not required to answer. A request larger than this is
+/// split into several commands rather than refused, so a caller never has to
+/// know the transport's limit.
 pub const MAX_MULTI_SECTOR_TRANSFER: usize = 16;
+
+/// The most sectors one bus-master device command may carry.
+///
+/// WHY the bus-master command has a bound of its own: `READ DMA` counts its
+/// sectors in the same eight-bit register but is not limited to sixteen the
+/// way `READ MULTIPLE` is, and one command that moves sixteen kibibytes costs
+/// the guest half the setup, half the status polling and half the copies of
+/// one that moves eight. The bound is the engine's bounce buffer, which has to
+/// hold the whole transfer in physically contiguous memory.
+pub const MAX_DMA_SECTORS: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockDeviceError {
@@ -48,6 +58,18 @@ pub trait BlockDevice: Send + Sync {
         SECTOR_SIZE
     }
 
+    /// The sectors one device read command may carry.
+    ///
+    /// WHY it is asked of the device instead of being fixed here: the
+    /// program-controlled ATA command is limited to sixteen sectors by the
+    /// standard, while a bus-master engine moves more in one command. A
+    /// transport says here how much it can move, and the caller splits its
+    /// request to fit. A device that cannot move more than the standard's
+    /// limit says nothing and gets the standard limit.
+    fn preferred_read_sectors(&self) -> usize {
+        MAX_MULTI_SECTOR_TRANSFER
+    }
+
     /// Validated multi-sector read operation.
     /// Enforces sector alignment, non-empty buffers, capacity bounds, and checked arithmetic.
     fn read(&mut self, block: u32, buffer: &mut [u8]) -> Result<(), BlockDeviceError> {
@@ -60,10 +82,14 @@ pub trait BlockDevice: Send + Sync {
         if total > 0 && end_block > total {
             return Err(BlockDeviceError::LbaOutOfRange);
         }
+        // The device says how much it moves in one command. The bound keeps a
+        // device that asks for more than the caller can hand it from turning
+        // one request into an unbounded loop.
+        let per_command = core::cmp::min(self.preferred_read_sectors().max(1), MAX_DMA_SECTORS);
         let mut done = 0usize;
         while done < buffer.len() {
             let remaining = buffer.len() - done;
-            let chunk_sectors = core::cmp::min(MAX_MULTI_SECTOR_TRANSFER, remaining / SECTOR_SIZE);
+            let chunk_sectors = core::cmp::min(per_command, remaining / SECTOR_SIZE);
             let chunk_len = chunk_sectors * SECTOR_SIZE;
             let lba = block + (done / SECTOR_SIZE) as u32;
             let chunk = &mut buffer[done..done + chunk_len];
@@ -169,6 +195,7 @@ mod tests {
     struct RecordingDevice {
         sectors: u32,
         multi: bool,
+        preferred: usize,
         single_reads: Vec<u32>,
         multi_reads: Vec<(u32, usize)>,
         writes: Vec<u32>,
@@ -176,7 +203,20 @@ mod tests {
 
     impl RecordingDevice {
         fn new(sectors: u32, multi: bool) -> Self {
-            Self { sectors, multi, single_reads: Vec::new(), multi_reads: Vec::new(), writes: Vec::new() }
+            Self {
+                sectors,
+                multi,
+                preferred: MAX_MULTI_SECTOR_TRANSFER,
+                single_reads: Vec::new(),
+                multi_reads: Vec::new(),
+                writes: Vec::new(),
+            }
+        }
+
+        /// A device that moves more sectors per command than the standard's
+        /// program-controlled command allows.
+        fn with_preferred(sectors: u32, multi: bool, preferred: usize) -> Self {
+            Self { preferred, ..Self::new(sectors, multi) }
         }
     }
 
@@ -195,6 +235,8 @@ mod tests {
         fn sector_count(&self) -> u32 { self.sectors }
 
         fn model(&self) -> &str { "recording" }
+
+        fn preferred_read_sectors(&self) -> usize { self.preferred }
 
         fn read_multi_sector(&mut self, lba: u32, buffer: &mut [u8]) -> Result<bool, BlockDeviceError> {
             if !self.multi { return Ok(false); }
@@ -230,6 +272,23 @@ mod tests {
         device.read(0, &mut buffer).expect("read");
         assert_eq!(device.multi_reads, alloc::vec![(0, 16), (16, 16), (32, 8)]);
         assert!(device.single_reads.is_empty());
+    }
+
+    #[test]
+    fn a_device_that_moves_more_per_command_is_asked_to_move_more() {
+        let mut device = RecordingDevice::with_preferred(64, true, MAX_DMA_SECTORS);
+        let mut buffer = [0u8; SECTOR_SIZE * 40];
+        device.read(0, &mut buffer).expect("read");
+        assert_eq!(device.multi_reads, alloc::vec![(0, 32), (32, 8)]);
+        assert!(device.single_reads.is_empty());
+    }
+
+    #[test]
+    fn a_device_that_asks_for_more_than_the_dma_bound_is_held_to_it() {
+        let mut device = RecordingDevice::with_preferred(64, true, 1024);
+        let mut buffer = [0u8; SECTOR_SIZE * 40];
+        device.read(0, &mut buffer).expect("read");
+        assert_eq!(device.multi_reads, alloc::vec![(0, 32), (32, 8)]);
     }
 
     #[test]

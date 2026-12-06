@@ -587,14 +587,15 @@ fn ata_status_error(status: u8) -> Option<BlockDeviceError> {
 
 /// The sector count one multi-sector command may carry for a buffer of `bytes`.
 ///
-/// WHY the bound is checked here rather than at the call site: the command
-/// programs the count into an eight-bit register, and a count of zero means
-/// "256 sectors" to the drive. A buffer that does not fit the transport's
-/// limit has to be refused, not truncated.
-fn multi_sector_count(bytes: usize) -> Option<u32> {
+/// WHY the bound is a parameter and not a constant: the command programs the
+/// count into an eight-bit register, and a count of zero means "256 sectors"
+/// to the drive. The program-controlled command is limited to sixteen sectors
+/// by the standard, while the bus-master command carries more. A buffer that
+/// does not fit the transport's limit has to be refused, not truncated.
+fn multi_sector_count(bytes: usize, max_sectors: usize) -> Option<u32> {
     if bytes == 0 || bytes % SECTOR_SIZE != 0 { return None; }
     let sectors = bytes / SECTOR_SIZE;
-    if sectors > crate::storage::block::MAX_MULTI_SECTOR_TRANSFER { return None; }
+    if sectors > max_sectors { return None; }
     Some(sectors as u32)
 }
 
@@ -716,7 +717,7 @@ impl BlockDevice for AtaDrive {
         if self.multi_sector_reads == Some(false) {
             return Ok(false);
         }
-        let Some(sectors) = multi_sector_count(buffer.len()) else {
+        let Some(sectors) = multi_sector_count(buffer.len(), crate::storage::block::MAX_DMA_SECTORS) else {
             return Err(BlockDeviceError::InvalidBuffer);
         };
         if self.total_sectors > 0 {
@@ -758,25 +759,38 @@ impl BlockDevice for AtaDrive {
             }
         }
 
-        match self.read_multiple_sectors(lba, sectors, buffer) {
-            Ok(()) => {
-                if self.multi_sector_reads.is_none() {
-                    crate::serial_println!(
-                        "[ATA] this drive accepted the multi-sector read command."
-                    );
-                }
-                self.multi_sector_reads = Some(true);
-                Ok(true)
-            }
-            Err(_) => {
+        // The program-controlled path carries at most sixteen sectors per
+        // command, because that is what the standard's multi-sector command
+        // allows. A request that is larger is split here rather than in the
+        // caller, so the caller can ask for what the bus-master engine moves
+        // and still have a working path when the engine is absent.
+        let mut done = 0usize;
+        while done < buffer.len() {
+            let remaining = buffer.len() - done;
+            let chunk_sectors = core::cmp::min(
+                crate::storage::block::MAX_MULTI_SECTOR_TRANSFER,
+                remaining / SECTOR_SIZE,
+            );
+            let chunk_len = chunk_sectors * SECTOR_SIZE;
+            let chunk = &mut buffer[done..done + chunk_len];
+            let chunk_lba = lba + (done / SECTOR_SIZE) as u32;
+            if let Err(_) = self.read_multiple_sectors(chunk_lba, chunk_sectors as u32, chunk) {
                 self.multi_sector_reads = Some(false);
                 self.clear_error_state();
                 crate::serial_println!(
                     "[ATA] this drive refused the multi-sector read command; using one sector per transfer."
                 );
-                Ok(false)
+                return Ok(false);
             }
+            done += chunk_len;
         }
+        if self.multi_sector_reads.is_none() {
+            crate::serial_println!(
+                "[ATA] this drive accepted the multi-sector read command."
+            );
+        }
+        self.multi_sector_reads = Some(true);
+        Ok(true)
     }
 
     /// Writes several sectors with one command, falling back to the
@@ -792,7 +806,9 @@ impl BlockDevice for AtaDrive {
         if self.multi_sector_writes == Some(false) {
             return Ok(false);
         }
-        let Some(sectors) = multi_sector_count(buffer.len()) else {
+        let Some(sectors) =
+            multi_sector_count(buffer.len(), crate::storage::block::MAX_MULTI_SECTOR_TRANSFER)
+        else {
             return Err(BlockDeviceError::InvalidBuffer);
         };
         if self.total_sectors > 0 {
@@ -822,6 +838,25 @@ impl BlockDevice for AtaDrive {
 
     fn sector_count(&self) -> u32 {
         self.total_sectors
+    }
+
+    /// The sectors one read command moves when the bus-master engine is there.
+    ///
+    /// WHY the engine decides this: the bus-master command carries more
+    /// sectors than the standard's program-controlled command allows, and the
+    /// engine's bounce buffer is what has to hold the transfer. A machine with
+    /// no engine gets the standard's sixteen sectors, and a machine whose
+    /// engine failed a transfer still gets a working path because the
+    /// program-controlled path splits a larger request.
+    fn preferred_read_sectors(&self) -> usize {
+        let engine = BUS_MASTER.lock();
+        match engine.as_ref() {
+            Some(bus_master) => core::cmp::min(
+                bus_master.capacity() / SECTOR_SIZE,
+                crate::storage::block::MAX_DMA_SECTORS,
+            ),
+            None => crate::storage::block::MAX_MULTI_SECTOR_TRANSFER,
+        }
     }
 
     fn model(&self) -> &str {
@@ -986,10 +1021,19 @@ mod tests {
 
     #[test]
     fn a_multi_sector_request_is_bounded_by_the_transport_limit() {
-        assert_eq!(multi_sector_count(SECTOR_SIZE), Some(1));
-        assert_eq!(multi_sector_count(SECTOR_SIZE * 16), Some(16));
-        assert_eq!(multi_sector_count(SECTOR_SIZE * 17), None);
-        assert_eq!(multi_sector_count(0), None);
-        assert_eq!(multi_sector_count(SECTOR_SIZE + 1), None);
+        assert_eq!(multi_sector_count(SECTOR_SIZE, crate::storage::block::MAX_MULTI_SECTOR_TRANSFER), Some(1));
+        assert_eq!(multi_sector_count(SECTOR_SIZE * 16, crate::storage::block::MAX_MULTI_SECTOR_TRANSFER), Some(16));
+        assert_eq!(multi_sector_count(SECTOR_SIZE * 17, crate::storage::block::MAX_MULTI_SECTOR_TRANSFER), None);
+        assert_eq!(multi_sector_count(0, crate::storage::block::MAX_MULTI_SECTOR_TRANSFER), None);
+        assert_eq!(multi_sector_count(SECTOR_SIZE + 1, crate::storage::block::MAX_MULTI_SECTOR_TRANSFER), None);
+    }
+
+    #[test]
+    fn the_bus_master_path_carries_more_sectors_than_the_program_controlled_one() {
+        let dma = crate::storage::block::MAX_DMA_SECTORS;
+        let program_controlled = crate::storage::block::MAX_MULTI_SECTOR_TRANSFER;
+        assert_eq!(multi_sector_count(SECTOR_SIZE * dma, dma), Some(dma as u32));
+        assert_eq!(multi_sector_count(SECTOR_SIZE * dma, program_controlled), None);
+        assert!(dma > program_controlled);
     }
 }

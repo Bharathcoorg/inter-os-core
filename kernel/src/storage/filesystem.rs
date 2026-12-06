@@ -1055,6 +1055,7 @@ mod tests {
         }
         fn sector_count(&self) -> u32 { self.inner.sector_count() }
         fn model(&self) -> &str { self.inner.model() }
+        fn preferred_read_sectors(&self) -> usize { self.inner.preferred_read_sectors() }
         fn read_multi_sector(&mut self, lba: u32, buffer: &mut [u8]) -> Result<bool, BlockDeviceError> {
             let sectors = (buffer.len() / SECTOR_SIZE) as u64;
             match self.inner.read_multi_sector(lba, buffer)? {
