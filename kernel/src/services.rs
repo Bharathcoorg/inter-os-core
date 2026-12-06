@@ -1151,6 +1151,15 @@ pub fn supervise() {
     }
 }
 /// Serializes the authoritative service registry for diagnostics.
+///
+/// WHY the age column is the heartbeat age: the state a service is published
+/// in is decided by how long ago its worker last reported, so the age is the
+/// fact that explains the state. A reader that cannot see it has to guess.
+///
+/// WHY the service manager's age counts from boot: the manager is the task
+/// that watches this registry, so it is not watched by heartbeat and never
+/// reports one. Its age is therefore the time since boot, which is a fact,
+/// where a heartbeat age for it would be a number about nothing.
 pub fn snapshot(out: &mut [u8]) -> usize {
     use core::fmt::Write;
     struct W<'a> { b: &'a mut [u8], n: usize }
@@ -1201,15 +1210,29 @@ pub fn print_registry_diagnostic() {
             ServiceState::Stopped => "stopped",
             ServiceState::Failed => "failed",
         };
-        let age = crate::interrupts::get_system_ticks().saturating_sub(last_heartbeat(info.id));
-        crate::serial_println!(
-            "[SVC] id={} state={} age={} failures={} refusals={}",
-            info.id as u8,
-            state,
-            age,
-            SERVICE_FAILURES[id as usize].load(Ordering::Relaxed),
-            heartbeat_refusals(info.id),
-        );
+        if info.id == ServiceId::Init {
+            // WHY init carries no age: the service manager is the task that
+            // watches this registry, so it is not watched by heartbeat, and an
+            // age counted from a report it never makes would be a number
+            // about nothing.
+            crate::serial_println!(
+                "[SVC] id={} state={} age=none failures={} refusals={}",
+                info.id as u8,
+                state,
+                SERVICE_FAILURES[id as usize].load(Ordering::Relaxed),
+                heartbeat_refusals(info.id),
+            );
+        } else {
+            let age = crate::interrupts::get_system_ticks().saturating_sub(last_heartbeat(info.id));
+            crate::serial_println!(
+                "[SVC] id={} state={} age={} failures={} refusals={}",
+                info.id as u8,
+                state,
+                age,
+                SERVICE_FAILURES[id as usize].load(Ordering::Relaxed),
+                heartbeat_refusals(info.id),
+            );
+        }
         printed += 1;
     }
     crate::serial_println!("[SVC_LIST] END services={}", printed);

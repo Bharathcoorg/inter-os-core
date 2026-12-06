@@ -316,15 +316,18 @@ def test_a_service_latched_failed_can_still_speak_for_itself():
 
 def test_the_contract_can_fail():
     heartbeat = _fn_body(SERVICES.read_text(encoding="utf-8"), "pub fn heartbeat_for_task")
+    # WHY the revival is faulted by rewriting the state it writes rather than by
+    # deleting the block: the block's shape is the implementation's business, but
+    # the rule it carries -- a live worker's report restores Running -- is not.
+    # A synthetic that hunts for today's formatting stops faulting the rule the
+    # moment the code is written another way, which is the moment the rule
+    # stops being checked.
     re_latched = heartbeat.replace(
         "if record.state == ServiceState::Failed && !worker_is_live(task_id) {",
         "if record.state != ServiceState::Running {",
     ).replace(
-        """    if record.state == ServiceState::Failed {
-        SERVICE_RECORDS.try_lock().ok_or("service registry busy")?[id as usize] =
-            Some(ServiceRecord { id, task: task_id, state: ServiceState::Running, generation: record.generation });
-    }""",
-        "",
+        "Some(ServiceRecord { id, task: task_id, state: ServiceState::Running, generation: record.generation })",
+        "Some(ServiceRecord { id, task: task_id, state: ServiceState::Failed, generation: record.generation })",
     )
     assert _latch_defects(heartbeat) == []
     assert _latch_defects(re_latched), "a heartbeat rule that re-latches a Failed record was accepted"
