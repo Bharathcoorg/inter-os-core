@@ -1610,6 +1610,51 @@ mod tests {
     }
 
     #[test]
+    fn a_newly_ready_app_does_not_jump_an_overdue_service() {
+        let now = 1_000;
+        let mut choice = NormalReadyChoice::default();
+        choice.consider(0, PRIORITY_SERVICE, now - NORMAL_STARVATION_BOUND_TICKS, now);
+        choice.consider(1, PRIORITY_APP, now, now);
+
+        assert_eq!(
+            choice.selected(),
+            Some(0),
+            "a task that just became Ready must not overtake a task that has waited past the bound"
+        );
+    }
+
+    #[test]
+    fn the_wait_bound_is_inclusive() {
+        let now = 1_000;
+        let mut choice = NormalReadyChoice::default();
+        choice.consider(0, PRIORITY_APP, now, now);
+        choice.consider(
+            1,
+            PRIORITY_SERVICE,
+            now - NORMAL_STARVATION_BOUND_TICKS,
+            now,
+        );
+
+        assert_eq!(
+            choice.selected(),
+            Some(1),
+            "a task that waited exactly the bound must already be overdue"
+        );
+    }
+
+    #[test]
+    fn ready_stamps_are_recorded_and_cleared_with_the_task_state() {
+        let mut sched = Scheduler::new();
+        let id = TaskId(7);
+
+        sched.mark_ready(id, 42);
+        assert_eq!(sched.ready_since(id), Some(42));
+
+        sched.clear_ready(id);
+        assert_eq!(sched.ready_since(id), None);
+    }
+
+    #[test]
     fn the_real_time_branch_precedes_the_normal_age_override() {
         let source = production_source();
         let body = fn_body(source, "prepare_switch");
