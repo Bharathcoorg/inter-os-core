@@ -1384,6 +1384,16 @@ mod tests {
     use super::*;
     use crate::task::TaskId;
 
+    /// Serialises the cases that touch the registry and its counters.
+    ///
+    /// WHY: the records, the refusal counter and the failure counter are
+    /// process-wide, and cargo runs test threads concurrently. One case's hold
+    /// of the registry lock would otherwise turn a neighbour's report into
+    /// "the registry was busy", and two cases that both report for the same
+    /// service would count each other's refusal. The lock makes each case's
+    /// count its own, whatever order the runner picks.
+    static SERVICE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// The launcher must be able to read the clock, and only the clock.
     ///
     /// WHY this exists: `sys_rtc_get_time` used to require `SystemControl` through
@@ -1742,6 +1752,7 @@ mod tests {
     /// reader to guess why a working service is published as failed.
     #[test]
     fn a_heartbeat_the_registry_could_not_take_is_counted() {
+        let _serialised = SERVICE_TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let before = heartbeat_refusals(ServiceId::Voice);
         {
             let _held = SERVICE_RECORDS.lock();
@@ -1834,6 +1845,7 @@ mod tests {
     /// service's record alive.
     #[test]
     fn a_report_from_another_task_is_refused_and_counted() {
+        let _serialised = SERVICE_TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let before = heartbeat_refusals(ServiceId::Voice);
         {
             let mut records = SERVICE_RECORDS.lock();
@@ -1859,6 +1871,7 @@ mod tests {
 
     #[test]
     fn register_init_task_validates_identity_and_updates_registry() {
+        let _serialised = SERVICE_TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         // TaskId(0) is reserved for kernel supervisor and must be rejected
         assert!(register_init_task(TaskId(0)).is_err());
 
