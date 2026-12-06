@@ -95,13 +95,17 @@ DOCUMENT_HOST_FILE = os.path.join(
     WORKSPACE, "target", "verify", "interos_retrieval_document.txt"
 )
 # The document's own words. The question below shares none of them.
+#
+# WHY it is one chunk long: the corpus builder embeds every chunk with the
+# device's own engine, and under emulation one sequence position of that engine
+# costs about fifty seconds -- measured on the device, where a seventeen-position
+# chunk took eight hundred seconds. A four-hundred-byte document is three chunks
+# and nearly an hour of corpus build before the first answer, so the document
+# this journey publishes is one chunk: it still has to be embedded by the
+# device's own engine, and the retrieval below still has to find it.
 DOCUMENT_TEXT = (
-    "InterOS Core gives every application an explicit capability handle. The kernel "
-    "refuses hardware access, filesystem access and IPC without one, so an app can "
-    "never widen its own authority. The search service embeds documents with the "
-    "model file the device holds and scores a question against them with a single "
-    "cosine, so a person finds a note by what it says rather than by the words in "
-    "its name.\n"
+    "An explicit capability handle guards hardware access and filesystem access, "
+    "so an app can never widen its own authority.\n"
 )
 
 # The question the person asks.
@@ -127,10 +131,17 @@ QUERY = os.environ.get(
 # scratch, so a guest with less RAM than the model's shape refuses it for its
 # bytes -- which is the device's honest answer, not a suite failure.
 GUEST_MEMORY = os.environ.get("INTEROS_ACCEPTANCE_MEMORY", "4096M")
-# How long the guest may take to answer. The corpus build is one model pass
-# per chunk and the question is one more, and under emulation a pass reads
-# the whole model file again.
-RETRIEVAL_TIMEOUT = float(os.environ.get("INTEROS_ACCEPTANCE_TIMEOUT", "1800"))
+# How long the guest may take to answer.
+#
+# WHY this budget and not a shorter one: the corpus build is one model pass per
+# chunk and the question is one more, and a pass costs about fifty seconds per
+# sequence position under emulation -- measured on the device, where a
+# seventeen-position chunk took eight hundred seconds. The corpus this journey
+# builds is two chunks (the platform's own downloads readme and the document
+# below) and the question is a third pass, so the answer is about half an hour
+# of guest work after the boot, and a budget that does not cover that reports a
+# failure that is the budget's, not the device's.
+RETRIEVAL_TIMEOUT = float(os.environ.get("INTEROS_ACCEPTANCE_TIMEOUT", "3600"))
 
 # The home surface's universal search bar, and the one line the shell prints
 # when it opens.
