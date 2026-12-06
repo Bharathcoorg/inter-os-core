@@ -6756,7 +6756,8 @@ impl BrowserApp {
     ///
     /// WHY the host and not the whole address: the question a `SameSite`
     /// cookie asks is whether the request's origin is the same site as the
-    /// page that made it, and the site is decided by the host.
+    /// page that made it, and the cookie jar resolves that through the
+    /// registrable domain.
     fn set_current_page_as_initiator(&mut self) {
         let url_len = self.current_url_len.min(self.current_url.len());
         let parsed = parse_uri(&self.current_url[..url_len]);
@@ -6983,7 +6984,7 @@ impl BrowserApp {
             let hop_cross_site = if initiator_len == 0 {
                 false
             } else {
-                browser::http::is_cross_site(&initiator[..initiator_len], hop_parsed.host)
+                jar.is_cross_site(&initiator[..initiator_len], hop_parsed.host)
             };
             let now_unix = current_unix_seconds();
             let cookie_len = jar.header_for_request(

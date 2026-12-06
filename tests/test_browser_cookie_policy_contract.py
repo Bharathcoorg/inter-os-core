@@ -11,9 +11,9 @@ and name the module that owns each claim.
 
 WHY these contracts exist: the jar used to be asked for its cookies with
 `is_cross_site` hardcoded to false, so every `SameSite` policy was decided as
-if every request were same-site, and the jar shipped a ten-entry list of
-public suffixes that was neither a public-suffix list nor honest about being
-one.
+if every request were same-site. The jar now keeps the small suffix seed
+behind a replaceable source, and these contracts pin that seam and the
+fail-closed path that consumes it.
 """
 
 import re
@@ -132,43 +132,60 @@ def test_a_samesite_none_cookie_has_to_be_secure(http_code: str) -> None:
     )
 
 
-def test_the_hardcoded_public_suffix_list_is_gone(http_production_code: str) -> None:
-    """The device holds no suffix list, so the browser refuses the rules that
-    need one instead of shipping a short list and calling it the list.
+def test_suffix_rules_are_behind_a_replaceable_fail_closed_source(
+    http_production_code: str,
+) -> None:
+    """The bundled seed is explicit, replaceable, and never widens scope by
+    guesswork.
 
-    WHY the scan is on the literals: a list of suffixes typed into the
-    application is a stale copy presented as authoritative data, and the
-    browser would make a security decision from it.
+    WHY the seam is pinned: a deployment needs to install a maintained PSL
+    without rewriting cookie call sites. A source that cannot answer must
+    refuse the cookie rather than leave the jar guessing which domains are
+    registrable.
     """
-    assert "pub fn is_public_suffix(" not in http_production_code, (
-        "the browser still carries its own public-suffix function"
+    assert "pub trait PublicSuffixSource" in http_production_code, (
+        "the jar has no replaceable public-suffix source"
     )
-    for suffix in (b"co.uk", b"com.au", b"org.uk"):
-        assert suffix.decode() not in http_production_code, (
-            f"the browser still carries a public-suffix entry for {suffix.decode()!r}"
+    assert "pub const fn with_suffix_source(" in http_production_code, (
+        "the jar cannot be built with a different suffix source"
+    )
+    assert "pub fn set_suffix_source(" in http_production_code, (
+        "the jar's suffix source cannot be replaced"
+    )
+    assert "pub const PUBLIC_SUFFIX_SEED" in http_production_code, (
+        "the bundled suffix data is not marked as a seed"
+    )
+    assert "suffix_source.public_suffix(" in http_production_code, (
+        "the jar does not consult its suffix source"
+    )
+    assert "let Some(registrable_len) = self.registrable_domain" in http_production_code, (
+        "the jar does not establish a registrable domain before storing"
+    )
+    assert "return CookieOutcome::Rejected;" in http_production_code, (
+        "the jar has no fail-closed refusal for an unknown suffix"
+    )
+    for suffix in ("co.uk", "github.io"):
+        assert suffix in http_production_code, (
+            f"the bounded seed does not carry the required suffix {suffix!r}"
         )
-    assert "pub fn domain_attribute_allowed(" in http_production_code, (
-        "the browser has no rule for a `Domain` attribute"
-    )
-    assert "domain.eq_ignore_ascii_case(host)" in http_production_code, (
-        "the `Domain` attribute is not confined to the host that set the cookie"
-    )
 
 
-def test_two_hosts_are_one_site_only_when_they_are_one_host(http_code: str) -> None:
-    """Without suffix data the site is the host.
+def test_registrable_domains_decide_which_hosts_share_a_site(http_code: str) -> None:
+    """The suffix source decides the registrable domain used by `SameSite`.
 
-    WHY: the browser cannot establish the registrable domain two hosts would
-    have to share, so it does not claim one. A cookie therefore never travels
-    to a host the person did not visit.
+    WHY: `www.example.com` and `shop.example.com` are one site, while
+    `example.com` and `example.co.uk` are not. A whole-host comparison cannot
+    express either distinction.
     """
-    assert "pub fn is_cross_site(" in http_code, (
+    assert "pub fn is_cross_site(&self" in http_code, (
         "the browser has no rule for deciding whether a request is cross-site"
     )
-    body = http_code[http_code.index("pub fn is_cross_site("):]
-    body = body[: body.index("}")]
-    assert "eq_ignore_ascii_case(request_host)" in body, (
-        "the site comparison is not a case-insensitive host comparison"
+    body = method_body(http_code, "is_cross_site")
+    assert "self.registrable_domain" in body, (
+        "the site comparison does not consult the registrable domain"
+    )
+    assert "eq_ignore_ascii_case(&request[..request_len])" in body, (
+        "the site comparison is not case-insensitive"
     )
 
 

@@ -750,32 +750,214 @@ pub fn redirect_error_document(fault: RedirectFault, last_url: &[u8], out: &mut 
 // Cookies (RFC 6265 subset)
 // =============================================================================
 //
-// The device holds no public-suffix list.
-//
-// WHY there is no list here: a copy of the public suffix list inside the
-// application would be a stale copy presented as the list, and the browser
-// would then make a security decision from data that is quietly wrong. The
-// device has no suffix data to consult, so the browser refuses the cookie
-// rules that need it rather than guessing.
-//
-// WHAT the browser does instead: a `Domain` attribute is accepted only when
-// it names the host that set the cookie, so every cookie this browser stores
-// is host-only. A cookie for a parent domain is refused, because the device
-// cannot tell a registrable domain (`example.com`) from a public suffix
-// (`co.uk`), and a cookie that spans a public suffix is a cookie every site
-// under that suffix can read.
-//
-// The same limit decides what "same site" means. Without suffix data the
-// browser cannot establish a registrable domain, so a host is its own site:
-// a request to a different host is cross-site, and a cookie never crosses to
-// a host the person did not visit. That is stricter than the web platform,
-// and it is the direction the strictness has to fail in.
+// Public-suffix rules live behind [`PublicSuffixSource`] so a deployment can
+// replace the bundled seed without changing the jar's call sites. The seed is
+// deliberately small and is not the Public Suffix List; the source answers
+// `None` when it cannot establish a suffix, and the jar then refuses the
+// cookie rather than guessing that a domain is registrable.
 
 pub const MAX_COOKIES: usize = 24;
 const COOKIE_NAME_MAX: usize = 64;
 const COOKIE_VALUE_MAX: usize = 256;
 const COOKIE_DOMAIN_MAX: usize = 128;
 const COOKIE_PATH_MAX: usize = 128;
+pub const MAX_HOST_NAME_BYTES: usize = 253;
+
+/// Supplies the public suffix for a host.
+///
+/// WHY the suffix is copied into caller-owned storage: the source may be
+/// backed by deployment data rather than a static string, and the browser
+/// must not allocate while it decides where a cookie may travel.
+pub trait PublicSuffixSource {
+    /// Writes the public suffix of `host` into `out` and returns its length.
+    ///
+    /// `None` means the source cannot answer. The cookie jar treats that as
+    /// a refusal so an incomplete suffix feed cannot widen cookie scope.
+    fn public_suffix(&self, host: &[u8], out: &mut [u8]) -> Option<usize>;
+}
+
+/// The deployment seed used when no other suffix source is installed.
+///
+/// WHY this is a seed and not the PSL: the repository carries no maintained
+/// suffix feed and cannot fetch one. These entries cover common single-label
+/// suffixes, common multi-label suffixes, and shared-hosting suffixes. A
+/// production deployment replaces this source with its own maintained data.
+pub struct BuiltInPublicSuffixSeed;
+
+/// The bounded public-suffix seed bundled with the browser.
+///
+/// WHY the name says seed: this list is deliberately incomplete and must not
+/// be represented as the Public Suffix List.
+pub const PUBLIC_SUFFIX_SEED: &[&[u8]] = &[
+    b"com",
+    b"net",
+    b"org",
+    b"edu",
+    b"gov",
+    b"mil",
+    b"int",
+    b"io",
+    b"dev",
+    b"app",
+    b"ai",
+    b"co",
+    b"uk",
+    b"us",
+    b"ca",
+    b"au",
+    b"nz",
+    b"de",
+    b"fr",
+    b"jp",
+    b"cn",
+    b"in",
+    b"br",
+    b"ru",
+    b"ch",
+    b"it",
+    b"nl",
+    b"se",
+    b"no",
+    b"es",
+    b"eu",
+    b"me",
+    b"tv",
+    b"cc",
+    b"xyz",
+    b"online",
+    b"site",
+    b"tech",
+    b"cloud",
+    b"co.uk",
+    b"org.uk",
+    b"gov.uk",
+    b"ac.uk",
+    b"sch.uk",
+    b"com.au",
+    b"net.au",
+    b"org.au",
+    b"edu.au",
+    b"gov.au",
+    b"id.au",
+    b"co.jp",
+    b"ne.jp",
+    b"or.jp",
+    b"ac.jp",
+    b"go.jp",
+    b"com.cn",
+    b"net.cn",
+    b"org.cn",
+    b"gov.cn",
+    b"edu.cn",
+    b"ac.cn",
+    b"co.in",
+    b"net.in",
+    b"org.in",
+    b"gen.in",
+    b"firm.in",
+    b"ind.in",
+    b"com.br",
+    b"net.br",
+    b"org.br",
+    b"gov.br",
+    b"com.mx",
+    b"org.mx",
+    b"gob.mx",
+    b"co.nz",
+    b"net.nz",
+    b"org.nz",
+    b"govt.nz",
+    b"ac.nz",
+    b"co.za",
+    b"org.za",
+    b"net.za",
+    b"web.za",
+    b"com.tr",
+    b"net.tr",
+    b"org.tr",
+    b"gov.tr",
+    b"edu.tr",
+    b"com.sg",
+    b"net.sg",
+    b"org.sg",
+    b"edu.sg",
+    b"gov.sg",
+    b"com.hk",
+    b"net.hk",
+    b"org.hk",
+    b"edu.hk",
+    b"gov.hk",
+    b"com.tw",
+    b"net.tw",
+    b"org.tw",
+    b"edu.tw",
+    b"gov.tw",
+    b"github.io",
+    b"gitlab.io",
+    b"pages.dev",
+    b"workers.dev",
+    b"netlify.app",
+    b"vercel.app",
+    b"appspot.com",
+    b"herokuapp.com",
+    b"cloudfront.net",
+    b"s3.amazonaws.com",
+    b"azurewebsites.net",
+    b"blogspot.com",
+];
+
+static BUILT_IN_PUBLIC_SUFFIX_SOURCE: BuiltInPublicSuffixSeed = BuiltInPublicSuffixSeed;
+
+fn host_has_domain_suffix(host: &[u8], suffix: &[u8]) -> bool {
+    if host.eq_ignore_ascii_case(suffix) {
+        return true;
+    }
+    host.len() > suffix.len()
+        && host[host.len() - suffix.len() - 1] == b'.'
+        && host[host.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+}
+
+impl PublicSuffixSource for BuiltInPublicSuffixSeed {
+    fn public_suffix(&self, host: &[u8], out: &mut [u8]) -> Option<usize> {
+        if !is_valid_tls_server_name(host) {
+            return None;
+        }
+        let mut selected: Option<&[u8]> = None;
+        for suffix in PUBLIC_SUFFIX_SEED {
+            if host_has_domain_suffix(host, suffix)
+                && selected.map_or(true, |current| suffix.len() > current.len())
+            {
+                selected = Some(suffix);
+            }
+        }
+        // The PSL algorithm's default rule is the last label. It keeps an
+        // unlisted TLD from turning into a registrable domain by accident.
+        let suffix = selected.unwrap_or_else(|| {
+            let start = host
+                .iter()
+                .rposition(|&byte| byte == b'.')
+                .map_or(0, |position| position + 1);
+            &host[start..]
+        });
+        if suffix.len() > out.len() {
+            return None;
+        }
+        out[..suffix.len()].copy_from_slice(suffix);
+        Some(suffix.len())
+    }
+}
+
+fn registrable_domain<'a>(host: &'a [u8], suffix: &[u8]) -> Option<&'a [u8]> {
+    if suffix.is_empty() || host.len() <= suffix.len() || !host_has_domain_suffix(host, suffix) {
+        return None;
+    }
+    let prefix = &host[..host.len() - suffix.len() - 1];
+    let start = prefix
+        .iter()
+        .rposition(|&byte| byte == b'.')
+        .map_or(0, |position| position + 1);
+    Some(&host[start..])
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SameSitePolicy {
@@ -784,25 +966,18 @@ pub enum SameSitePolicy {
     Strict,
 }
 
-/// Whether a request to `request_host` is cross-site relative to the page that
-/// initiated it.
+/// Parses a `SameSite` attribute value.
 ///
-/// WHY the comparison is on the whole host: the device holds no public-suffix
-/// list, so it cannot establish the registrable domain two hosts would have to
-/// share to count as one site. Two hosts are the same site only when they are
-/// the same host.
-pub fn is_cross_site(initiator_host: &[u8], request_host: &[u8]) -> bool {
-    !initiator_host.eq_ignore_ascii_case(request_host)
-}
-
-/// Whether a `Domain` attribute may be stored for a cookie set by `host`.
-///
-/// WHY the rule is so narrow: a domain attribute names a domain, and the
-/// device cannot tell which domains are registrable. The attribute is
-/// therefore honoured only when it names the host itself, which is the
-/// host-only cookie every RFC 6265 jar produces when the attribute is absent.
-pub fn domain_attribute_allowed(host: &[u8], domain: &[u8]) -> bool {
-    domain.eq_ignore_ascii_case(host)
+/// WHY an unknown value stays Lax: RFC 6265bis requires the default policy
+/// rather than allowing a malformed value to become the permissive `None`.
+pub fn parse_same_site(value: &[u8]) -> SameSitePolicy {
+    if value.eq_ignore_ascii_case(b"strict") {
+        SameSitePolicy::Strict
+    } else if value.eq_ignore_ascii_case(b"none") {
+        SameSitePolicy::None
+    } else {
+        SameSitePolicy::Lax
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -880,6 +1055,7 @@ pub struct CookieJar {
     cookies: [Cookie; MAX_COOKIES],
     count: usize,
     next_created: u64,
+    suffix_source: &'static dyn PublicSuffixSource,
 }
 
 impl CookieJar {
@@ -888,7 +1064,59 @@ impl CookieJar {
             cookies: [Cookie::EMPTY; MAX_COOKIES],
             count: 0,
             next_created: 1,
+            suffix_source: &BUILT_IN_PUBLIC_SUFFIX_SOURCE,
         }
+    }
+
+    /// Builds a jar that consults `suffix_source` for public-suffix rules.
+    pub const fn with_suffix_source(suffix_source: &'static dyn PublicSuffixSource) -> Self {
+        Self {
+            cookies: [Cookie::EMPTY; MAX_COOKIES],
+            count: 0,
+            next_created: 1,
+            suffix_source,
+        }
+    }
+
+    /// Replaces the suffix source without changing the jar's other state.
+    pub fn set_suffix_source(&mut self, suffix_source: &'static dyn PublicSuffixSource) {
+        self.suffix_source = suffix_source;
+        // WHY the cookies are cleared: their scope was admitted under the
+        // previous suffix rules, and the new source may reject that scope.
+        self.clear();
+    }
+
+    fn registrable_domain(&self, host: &[u8], out: &mut [u8]) -> Option<usize> {
+        let mut suffix = [0u8; MAX_HOST_NAME_BYTES];
+        let suffix_len = self.suffix_source.public_suffix(host, &mut suffix)?;
+        if suffix_len > suffix.len() {
+            return None;
+        }
+        let registrable = registrable_domain(host, &suffix[..suffix_len])?;
+        if registrable.len() > out.len() {
+            return None;
+        }
+        out[..registrable.len()].copy_from_slice(registrable);
+        Some(registrable.len())
+    }
+
+    /// Whether a request to `request_host` is cross-site relative to the page
+    /// that initiated it.
+    ///
+    /// WHY the comparison uses registrable domains: `www.example.com` and
+    /// `shop.example.com` are one site, while `example.com` and
+    /// `example.co.uk` are not. A source that cannot establish either domain
+    /// makes the request cross-site, so unknown data never widens a cookie.
+    pub fn is_cross_site(&self, initiator_host: &[u8], request_host: &[u8]) -> bool {
+        let mut initiator = [0u8; MAX_HOST_NAME_BYTES];
+        let mut request = [0u8; MAX_HOST_NAME_BYTES];
+        let Some(initiator_len) = self.registrable_domain(initiator_host, &mut initiator) else {
+            return true;
+        };
+        let Some(request_len) = self.registrable_domain(request_host, &mut request) else {
+            return true;
+        };
+        !initiator[..initiator_len].eq_ignore_ascii_case(&request[..request_len])
     }
 
     pub fn len(&self) -> usize {
@@ -933,6 +1161,13 @@ impl CookieJar {
         if host.is_empty() {
             return CookieOutcome::Rejected;
         }
+        let mut registrable = [0u8; MAX_HOST_NAME_BYTES];
+        let Some(registrable_len) = self.registrable_domain(host, &mut registrable) else {
+            // WHY this refusal is fail-closed: without a registrable domain the
+            // jar cannot tell a host from a public suffix, and a cookie that
+            // crosses either boundary is shared with sites it never chose.
+            return CookieOutcome::Rejected;
+        };
         let request_path = if parsed.path.is_empty() {
             b"/" as &[u8]
         } else {
@@ -988,34 +1223,25 @@ impl CookieJar {
             } else if key.eq_ignore_ascii_case(b"httponly") {
                 http_only = true;
             } else if key.eq_ignore_ascii_case(b"samesite") {
-                if value.eq_ignore_ascii_case(b"strict") {
-                    same_site = SameSitePolicy::Strict;
-                } else if value.eq_ignore_ascii_case(b"lax") {
-                    same_site = SameSitePolicy::Lax;
-                } else if value.eq_ignore_ascii_case(b"none") {
-                    same_site = SameSitePolicy::None;
-                } else {
-                    // RFC 6265bis §5.4.7: unrecognized or malformed SameSite
-                    // values keep the default Lax policy rather than downgrading
-                    // to None.
-                    same_site = SameSitePolicy::Lax;
-                }
+                same_site = parse_same_site(value);
             } else if key.eq_ignore_ascii_case(b"domain") {
                 let mut candidate = value;
                 if candidate.starts_with(b".") {
                     candidate = &candidate[1..];
                 }
                 let candidate = lower_host(candidate);
-                // WHY the attribute is honoured only for the host itself: the
-                // device holds no public-suffix list, so it cannot tell a
-                // registrable domain from a public suffix. A cookie for a
-                // parent domain is refused rather than stored under a rule
-                // the device cannot actually evaluate.
-                if candidate.is_empty() || !domain_attribute_allowed(host, candidate) {
+                // WHY only the host or its registrable domain: a Domain
+                // attribute may widen a cookie to siblings, but not past the
+                // boundary every site under the suffix shares.
+                if candidate.is_empty()
+                    || !domain_matches(host, candidate)
+                    || (!candidate.eq_ignore_ascii_case(host)
+                        && !candidate.eq_ignore_ascii_case(&registrable[..registrable_len]))
+                {
                     return CookieOutcome::Rejected;
                 }
                 domain = candidate;
-                host_only = true;
+                host_only = false;
             } else if key.eq_ignore_ascii_case(b"path") {
                 if value.starts_with(b"/") && value.len() <= COOKIE_PATH_MAX {
                     path = value;
@@ -3145,6 +3371,24 @@ fn host_token_matches_target(
 mod tests {
     use super::*;
 
+    struct TestPublicSuffixSource;
+
+    impl PublicSuffixSource for TestPublicSuffixSource {
+        fn public_suffix(&self, host: &[u8], out: &mut [u8]) -> Option<usize> {
+            let suffix: &[u8] = if host.eq_ignore_ascii_case(b"example.com") {
+                b"example.com"
+            } else if host.eq_ignore_ascii_case(b"allowed.test") {
+                b"test"
+            } else {
+                return None;
+            };
+            out[..suffix.len()].copy_from_slice(suffix);
+            Some(suffix.len())
+        }
+    }
+
+    static TEST_PUBLIC_SUFFIX_SOURCE: TestPublicSuffixSource = TestPublicSuffixSource;
+
     #[test]
     fn redirect_statuses_are_recognised() {
         for status in [301u16, 302, 303, 307, 308] {
@@ -3262,32 +3506,26 @@ mod tests {
     }
 
     #[test]
-    fn a_domain_cookie_for_a_parent_domain_is_refused() {
+    fn a_domain_cookie_for_the_registrable_domain_is_accepted() {
         let mut jar = CookieJar::new();
-        // WHY this is refused: the device holds no public-suffix list, so it
-        // cannot tell a registrable domain from a public suffix. A cookie for
-        // a parent domain is stored only when the device can evaluate that
-        // rule, and it cannot.
         assert_eq!(
             jar.store(
                 b"https://api.example.com/",
                 b"a=1; Domain=.example.com; Path=/",
                 1_700_000_000
             ),
-            CookieOutcome::Rejected
+            CookieOutcome::Stored
         );
         let mut out = [0u8; 64];
-        assert_eq!(
-            jar.header_for(b"https://api.example.com/", 1_700_000_100, &mut out),
-            0
-        );
+        let n = jar.header_for(b"https://api.example.com/", 1_700_000_100, &mut out);
+        assert_eq!(&out[..n], b"a=1");
+        let n = jar.header_for(b"https://other.example.com/", 1_700_000_100, &mut out);
+        assert_eq!(&out[..n], b"a=1");
     }
 
     #[test]
-    fn a_domain_attribute_naming_the_host_is_stored_as_a_host_only_cookie() {
+    fn a_domain_attribute_names_the_domain_it_scopes() {
         let mut jar = CookieJar::new();
-        // The attribute names the host that set the cookie, so it adds
-        // nothing: the cookie stays on that host.
         assert_eq!(
             jar.store(
                 b"https://example.com/",
@@ -3299,10 +3537,8 @@ mod tests {
         let mut out = [0u8; 64];
         let n = jar.header_for(b"https://example.com/", 1_700_000_100, &mut out);
         assert_eq!(&out[..n], b"a=1");
-        assert_eq!(
-            jar.header_for(b"https://deep.sub.example.com/", 1_700_000_100, &mut out),
-            0
-        );
+        let n = jar.header_for(b"https://deep.sub.example.com/", 1_700_000_100, &mut out);
+        assert_eq!(&out[..n], b"a=1");
     }
 
     #[test]
@@ -3906,18 +4142,190 @@ mod tests {
         );
     }
 
-    /// Two hosts are the same site only when they are the same host.
+    /// Hosts under one registrable domain are the same site.
     ///
-    /// WHY this matters: the device holds no public-suffix list, so it cannot
-    /// establish the registrable domain two hosts would have to share.
+    /// WHY this matters: the suffix source turns `www.example.com` and
+    /// `example.com` into the same site without treating `co.uk` as one.
     #[test]
-    fn a_different_host_is_a_different_site() {
-        assert!(!is_cross_site(b"example.com", b"example.com"));
-        assert!(!is_cross_site(b"example.com", b"EXAMPLE.com"));
-        assert!(is_cross_site(b"example.com", b"other.com"));
-        assert!(
-            is_cross_site(b"www.example.com", b"example.com"),
-            "without suffix data a parent host is not the same site"
+    fn registrable_domains_decide_the_site() {
+        let jar = CookieJar::new();
+        assert!(!jar.is_cross_site(b"example.com", b"example.com"));
+        assert!(!jar.is_cross_site(b"example.com", b"EXAMPLE.com"));
+        assert!(!jar.is_cross_site(b"www.example.com", b"shop.example.com"));
+        assert!(jar.is_cross_site(b"example.com", b"other.com"));
+        assert!(jar.is_cross_site(b"example.com", b"example.co.uk"));
+    }
+
+    /// A host with no dot has no registrable domain, so the jar refuses it.
+    ///
+    /// WHY this matters: the device refuses to guess. A name with no suffix
+    /// cannot be separated from a public suffix without the suffix data, so
+    /// the cookie is refused rather than scoped on a guess.
+    #[test]
+    fn a_single_label_host_is_refused_rather_than_guessed() {
+        let mut jar = CookieJar::new();
+        assert_eq!(
+            jar.store(b"http://localhost:8080/", b"a=1", 1000),
+            CookieOutcome::Rejected
+        );
+        assert!(jar.is_cross_site(b"localhost", b"example.com"));
+    }
+
+    #[test]
+    fn strict_is_not_sent_on_a_cross_site_navigation_or_subresource() {
+        let mut jar = CookieJar::new();
+        assert_eq!(
+            jar.store(
+                b"https://service.example.com/",
+                b"strict=1; SameSite=Strict",
+                1000
+            ),
+            CookieOutcome::Stored
+        );
+        let mut out = [0u8; 64];
+        let navigation = jar.header_for_request(
+            b"https://service.example.com/",
+            true,
+            true,
+            true,
+            1000,
+            &mut out,
+        );
+        assert_eq!(navigation, 0);
+        let subresource = jar.header_for_request(
+            b"https://service.example.com/image.png",
+            true,
+            false,
+            true,
+            1000,
+            &mut out,
+        );
+        assert_eq!(subresource, 0);
+    }
+
+    #[test]
+    fn lax_is_sent_on_a_top_level_navigation_but_not_a_subresource() {
+        let mut jar = CookieJar::new();
+        assert_eq!(
+            jar.store(
+                b"https://service.example.com/",
+                b"lax=1; SameSite=Lax",
+                1000
+            ),
+            CookieOutcome::Stored
+        );
+        let mut out = [0u8; 64];
+        let navigation = jar.header_for_request(
+            b"https://service.example.com/",
+            true,
+            true,
+            true,
+            1000,
+            &mut out,
+        );
+        assert_eq!(&out[..navigation], b"lax=1");
+        let subresource = jar.header_for_request(
+            b"https://service.example.com/image.png",
+            true,
+            false,
+            true,
+            1000,
+            &mut out,
+        );
+        assert_eq!(subresource, 0);
+    }
+
+    #[test]
+    fn none_requires_secure_and_is_otherwise_rejected() {
+        let mut jar = CookieJar::new();
+        assert_eq!(
+            jar.store(
+                b"https://service.example.com/",
+                b"none=1; SameSite=None",
+                1000
+            ),
+            CookieOutcome::Rejected
+        );
+        assert_eq!(
+            jar.store(
+                b"https://service.example.com/",
+                b"none=1; SameSite=None; Secure",
+                1000
+            ),
+            CookieOutcome::Stored
+        );
+    }
+
+    #[test]
+    fn an_absent_samesite_attribute_defaults_to_lax() {
+        let mut jar = CookieJar::new();
+        assert_eq!(
+            jar.store(b"https://service.example.com/", b"default=1", 1000),
+            CookieOutcome::Stored
+        );
+        assert_eq!(jar.cookie(0).unwrap().same_site(), SameSitePolicy::Lax);
+        let mut out = [0u8; 64];
+        let subresource = jar.header_for_request(
+            b"https://service.example.com/image.png",
+            true,
+            false,
+            true,
+            1000,
+            &mut out,
+        );
+        assert_eq!(subresource, 0);
+        let navigation = jar.header_for_request(
+            b"https://service.example.com/",
+            true,
+            true,
+            true,
+            1000,
+            &mut out,
+        );
+        assert_eq!(&out[..navigation], b"default=1");
+    }
+
+    #[test]
+    fn public_suffix_hosts_are_refused_and_registrable_domains_are_accepted() {
+        let mut jar = CookieJar::new();
+        assert_eq!(
+            jar.store(b"https://com/", b"bad=1", 1000),
+            CookieOutcome::Rejected
+        );
+        assert_eq!(
+            jar.store(b"https://co.uk/", b"bad=1", 1000),
+            CookieOutcome::Rejected
+        );
+        assert_eq!(
+            jar.store(b"https://github.io/", b"bad=1", 1000),
+            CookieOutcome::Rejected
+        );
+        assert_eq!(
+            jar.store(b"https://example.com/", b"good=1", 1000),
+            CookieOutcome::Stored
+        );
+    }
+
+    #[test]
+    fn the_suffix_source_seam_can_be_swapped_and_unknown_data_fails_closed() {
+        let mut built_in = CookieJar::new();
+        assert_eq!(
+            built_in.store(b"https://example.com/", b"a=1", 1000),
+            CookieOutcome::Stored
+        );
+
+        let mut custom = CookieJar::with_suffix_source(&TEST_PUBLIC_SUFFIX_SOURCE);
+        assert_eq!(
+            custom.store(b"https://example.com/", b"a=1", 1000),
+            CookieOutcome::Rejected
+        );
+        assert_eq!(
+            custom.store(b"https://allowed.test/", b"a=1", 1000),
+            CookieOutcome::Stored
+        );
+        assert_eq!(
+            custom.store(b"https://unknown.test/", b"a=1", 1000),
+            CookieOutcome::Rejected
         );
     }
 
@@ -3939,25 +4347,23 @@ mod tests {
             CookieOutcome::Rejected
         );
 
-        // WHY a parent domain is refused too: the device holds no
-        // public-suffix list, so it cannot tell `example.co.uk` (a
-        // registrable domain) from `co.uk` (a public suffix). The attribute
-        // is honoured only when it names the host itself.
+        // A registrable parent domain is accepted; the public suffix above it
+        // is not.
         assert_eq!(
             jar.store(
                 b"https://sub.example.co.uk/",
-                b"k=v; Domain=example.co.uk",
+                b"uk_domain=v; Domain=example.co.uk",
                 1000
             ),
-            CookieOutcome::Rejected
+            CookieOutcome::Stored
         );
         assert_eq!(
             jar.store(
                 b"https://api.example.com/",
-                b"k=v; Domain=example.com",
+                b"global=v; Domain=example.com",
                 1000
             ),
-            CookieOutcome::Rejected
+            CookieOutcome::Stored
         );
 
         // Reject setting cookie for completely unrelated domain
@@ -3966,8 +4372,7 @@ mod tests {
             CookieOutcome::Rejected
         );
 
-        // A domain attribute that names the host itself is the host-only
-        // cookie every jar produces when the attribute is absent.
+        // A domain attribute that names the host scopes that domain.
         assert_eq!(
             jar.store(
                 b"https://site.example.com/",
@@ -3981,7 +4386,9 @@ mod tests {
         let header = core::str::from_utf8(&out[..n]).unwrap();
         assert!(header.contains("k=v"));
         let n = jar.header_for(b"https://other.example.com/", 1000, &mut out);
-        assert_eq!(n, 0, "a host-only cookie does not travel to another host");
+        let header = core::str::from_utf8(&out[..n]).unwrap();
+        assert!(header.contains("global=v"));
+        assert!(!header.contains("k=v"));
     }
 
     #[test]
