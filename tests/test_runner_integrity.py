@@ -18,9 +18,88 @@ import tempfile
 import unittest
 
 
+def _failing_case_names(output: str) -> list[str]:
+    """The cases libtest reported as failed, named.
+
+    WHY the output is parsed instead of the summary: the summary says how many
+    cases failed and nothing about which ones, and a failure nobody can name is
+    a failure nobody can act on. libtest prints a failed case in the shape its
+    output mode uses -- `test <name> ... FAILED` for the pretty mode and
+    `<name> --- FAILED` for the terse mode -- and then lists the failed names
+    once more under the closing `failures:` header. All three are read, so the
+    name survives whichever mode the sweep ran in. The terse mode is the one
+    the kernel sweep uses, and it prints no `... FAILED` line at all, so a
+    reader that only knew the pretty mode saw an empty list next to a summary
+    that said a case had failed.
+    """
+    names = set()
+    for line in output.splitlines():
+        text = line.strip()
+        if text.endswith("... FAILED"):
+            names.add(text[: -len("... FAILED")].removeprefix("test ").strip())
+        elif text.endswith("--- FAILED"):
+            names.add(text[: -len("--- FAILED")].strip())
+
+    # The closing block lists every failed name under a `failures:` header, one
+    # indented name per line. Only the LAST block is read, so the per-case
+    # `---- <name> stdout ----` sections that precede it are not mistaken for
+    # names.
+    blocks = output.split("failures:")
+    if len(blocks) > 1:
+        for line in blocks[-1].splitlines():
+            if not line.strip():
+                continue
+            if not line.startswith("    ") or line.startswith("     "):
+                break
+            names.add(line.strip())
+    return sorted(name for name in names if name)
+
+
 class TestRunnerIntegrity(unittest.TestCase):
     def setUp(self):
         self.runner_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "run_all_contracts.py"))
+
+    def test_a_failed_sweep_is_reported_with_the_name_of_the_case_that_failed(self):
+        """Proves a failed case is named whichever libtest output mode ran.
+
+        WHY: the kernel sweep runs libtest in the terse mode, which prints no
+        `... FAILED` line -- it prints `<name> --- FAILED` and then lists the
+        failed names under the closing `failures:` header. A reader that only
+        knew the pretty mode therefore found an empty list next to a summary
+        that said a case had failed: the failure was real and the evidence was
+        missing, so there was nothing to act on.
+        """
+        terse = (
+            "running 1080 tests\n"
+            "..F..\n"
+            "failures:\n"
+            "\n"
+            "---- drivers::input::tests::some_case stdout ----\n"
+            "thread 'drivers::input::tests::some_case' panicked\n"
+            "\n"
+            "failures:\n"
+            "    drivers::input::tests::some_case\n"
+            "\n"
+            "test result: FAILED. 1078 passed; 1 failed; 0 ignored; 0 measured; 69 filtered out; finished in 6.91s\n"
+        )
+        pretty = (
+            "running 1080 tests\n"
+            "test drivers::input::tests::some_case ... FAILED\n"
+            "test result: FAILED. 1078 passed; 1 failed; 0 ignored; 0 measured; 69 filtered out; finished in 6.91s\n"
+        )
+        for output in (terse, pretty):
+            self.assertEqual(
+                _failing_case_names(output),
+                ["drivers::input::tests::some_case"],
+                "a failed case must be named in either libtest output mode",
+            )
+        self.assertEqual(
+            _failing_case_names(
+                "test result: ok. 1079 passed; 0 failed; 1 ignored; 0 measured; 69 filtered out; finished in 5.74s\n"
+            ),
+            [],
+            "a green sweep must name nothing",
+        )
 
     def test_runner_fails_on_zero_discovery(self):
         """Proves runner fails with nonzero exit code when 0 test files are discovered."""
@@ -339,11 +418,7 @@ class TestRunnerIntegrity(unittest.TestCase):
             # WHY both streams are read: a failure that names no case is a
             # failure nobody can act on, and the harness is what has to carry
             # the evidence that the next run can be compared against.
-            failed = sorted(
-                line.strip()
-                for line in (sweep.stdout + sweep.stderr).splitlines()
-                if line.strip().endswith("... FAILED")
-            )
+            failed = _failing_case_names(sweep.stdout + sweep.stderr)
             totals = [line for line in (sweep.stdout + sweep.stderr).splitlines() if "passed;" in line]
             if sweep.returncode != 0 or failed:
                 unstable_runs.append((attempt, failed, totals))
