@@ -888,6 +888,11 @@ pub fn gemv(
                 return Err(InferenceError::CorruptedWeights);
             }
             for i in 0..rows {
+                // WHY the report is here: one row of this loop is the smallest
+                // unit of work the engine does, and a whole matrix-vector
+                // product is long enough on an emulated device for the kernel
+                // to declare this service dead while it is still multiplying.
+                crate::report_inference_liveness();
                 let row_slice = &w_bytes[i * row_stride_bytes..(i + 1) * row_stride_bytes];
                 let mut sum = 0.0f32;
                 for j in 0..cols {
@@ -913,6 +918,11 @@ pub fn gemv(
                 return Err(InferenceError::CorruptedWeights);
             }
             for i in 0..rows {
+                // WHY the report is here: one row of this loop is the smallest
+                // unit of work the engine does, and a whole matrix-vector
+                // product is long enough on an emulated device for the kernel
+                // to declare this service dead while it is still multiplying.
+                crate::report_inference_liveness();
                 let row_slice = &w_bytes[i * row_stride_bytes..(i + 1) * row_stride_bytes];
                 let mut sum = 0.0f32;
                 for j in 0..cols {
@@ -939,6 +949,11 @@ pub fn gemv(
                 return Err(InferenceError::CorruptedWeights);
             }
             for i in 0..rows {
+                // WHY the report is here: one row of this loop is the smallest
+                // unit of work the engine does, and a whole matrix-vector
+                // product is long enough on an emulated device for the kernel
+                // to declare this service dead while it is still multiplying.
+                crate::report_inference_liveness();
                 let row_slice = &w_bytes[i * row_stride_bytes..(i + 1) * row_stride_bytes];
                 let mut sum = 0.0f32;
                 for b in 0..blocks_per_row {
@@ -976,6 +991,11 @@ pub fn gemv(
                 return Err(InferenceError::CorruptedWeights);
             }
             for i in 0..rows {
+                // WHY the report is here: one row of this loop is the smallest
+                // unit of work the engine does, and a whole matrix-vector
+                // product is long enough on an emulated device for the kernel
+                // to declare this service dead while it is still multiplying.
+                crate::report_inference_liveness();
                 let row_slice = &w_bytes[i * row_stride_bytes..(i + 1) * row_stride_bytes];
                 let mut sum = 0.0f32;
                 for b in 0..blocks_per_row {
@@ -1009,6 +1029,11 @@ pub fn gemv(
                 return Err(InferenceError::CorruptedWeights);
             }
             for i in 0..rows {
+                // WHY the report is here: one row of this loop is the smallest
+                // unit of work the engine does, and a whole matrix-vector
+                // product is long enough on an emulated device for the kernel
+                // to declare this service dead while it is still multiplying.
+                crate::report_inference_liveness();
                 let row_slice = &w_bytes[i * row_stride_bytes..(i + 1) * row_stride_bytes];
                 let mut sum = 0.0f32;
                 for b in 0..blocks_per_row {
@@ -1073,6 +1098,11 @@ pub fn gemv(
             }
             let mut row = alloc::vec![0f32; cols];
             for i in 0..rows {
+                // WHY the report is here: one row of this loop is the smallest
+                // unit of work the engine does, and a whole matrix-vector
+                // product is long enough on an emulated device for the kernel
+                // to declare this service dead while it is still multiplying.
+                crate::report_inference_liveness();
                 let row_slice = &w_bytes[i * row_stride_bytes..(i + 1) * row_stride_bytes];
                 let produced = match w_type {
                     13 => dequantize_q5_k(row_slice, &mut row)?,

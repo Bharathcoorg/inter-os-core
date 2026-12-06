@@ -304,12 +304,21 @@ def run_embedding_acceptance_test():
     ensure_provisioned_model_disk(workspace, model_disk, MODEL_HOST_FILE)
     assert os.path.exists(model_disk), f"Provisioned model disk missing: {model_disk}"
 
-    disk_report = verify_image(model_disk)
+    disk_report = verify_image(model_disk, expect_gguf=False)
     assert disk_report["ok"], f"Provisioned model disk invalid: {disk_report['problems']}"
     record = next(
         (r for r in disk_report["files"] if r["vfs_path"] == MODEL_VFS_PATH), None
     )
     assert record is not None, f"Model missing on disk: {MODEL_VFS_PATH}"
+    # WHY the magic is checked here and not by the verifier: the disk is shared
+    # with the retrieval journey, and it carries that journey's document beside
+    # the model. The verifier's one rule -- every payload opens with the GGUF
+    # magic -- is a rule about models. The model still has to be one, so its own
+    # bytes are asked for directly.
+    assert record["payload_magic"] == "GGUF", (
+        f"The provisioned model does not open with the GGUF magic: "
+        f"{record['payload_magic']!r}"
+    )
     assert record["read_back_bytes"] == model_bytes, (
         f"The provisioned model must be {model_bytes:,} bytes, but the disk contains "
         f"{record['read_back_bytes']:,} bytes ({record['payload_sha256_on_disk']})"
@@ -540,6 +549,71 @@ def run_embedding_acceptance_test():
         time.sleep(1.0)
         before_ticks = agent_manager_ticks(reader)
         reader.send(f"TAP {EMBED_PLATE[0]} {EMBED_PLATE[1]}\n".encode())
+
+        # 5b. The registry's own view of the service while it computes.
+        #
+        # WHY this is sampled here and not after the answer: a model pass on the
+        # emulated device takes minutes, and the kernel declares a service
+        # failed once its heartbeat goes stale. A service that was answering a
+        # request the whole time was not dead, so the registry has to keep
+        # publishing it as running while the answer is still being computed --
+        # the state after the answer says nothing about the state during it.
+        #
+        # WHY the waits below are waits and not sleeps: the guest's serial line
+        # is drained by the reader, and a guest that fills the socket's buffer
+        # stops writing to it -- and a guest that cannot write cannot answer a
+        # command either. A sleep here stalls the device this journey is
+        # measuring.
+        #
+        # WHY the samples wait for the query to reach the service first: the
+        # registry's entry for a service still carries the state it had before
+        # the request arrived, and the engine's first report inside the pass
+        # follows within its own report interval. A sample taken in the instant
+        # the request is sent therefore describes the service before the pass,
+        # not the pass.
+        query_marker = "[aid] received inference / embedding query over IPC"
+        received = reader.wait_for(query_marker, timeout=180.0, print_keywords=["aid"])
+        assert received, (
+            "The inference service never received the embedding query, so its state "
+            "during the pass was never observable"
+        )
+        print("[ACCEPTANCE TEST] [OK] The service received the embedding query.")
+        # WHY the grace period: the engine reports at least every 100 ms of work
+        # and the kernel's window is 500 ms, so two seconds is longer than the
+        # first in-pass report needs to reach the registry.
+        time.sleep(2.0)
+        registry_samples = []
+        answered_before_sampling = False
+        for _ in range(4):
+            reader.wait_for(
+                "[file-backed embedding:", timeout=15.0, print_keywords=["aid", "embedding"]
+            )
+            if any("[file-backed embedding:" in line for line in reader.captured_logs):
+                answered_before_sampling = True
+                break
+            reader.send(b"SVC_LIST\n")
+            reader.wait_for("[SVC_LIST] END", timeout=20.0, print_keywords=["SVC"])
+            sample = last_matching(reader, "[SVC] id=12 ")
+            if sample is None:
+                print("[ACCEPTANCE TEST] The registry published no line for service 12.")
+                continue
+            registry_samples.append(sample.strip())
+            print(f"[ACCEPTANCE TEST] {sample.strip()}")
+        if not answered_before_sampling:
+            assert registry_samples, (
+                "The registry published nothing about the inference service while it "
+                "was computing, so its state during a long pass was not observed"
+            )
+            for sample in registry_samples:
+                assert "state=running" in sample, (
+                    f"The registry published the inference service as not running "
+                    f"while it was computing: {sample}"
+                )
+            print(
+                f"[ACCEPTANCE TEST] [OK] The registry kept the inference service "
+                f"running across {len(registry_samples)} samples taken while it computed."
+            )
+
         answered = reader.wait_for(
             "[file-backed embedding:", timeout=EMBED_TIMEOUT,
             print_keywords=["aid", "embedding", "ATA"],

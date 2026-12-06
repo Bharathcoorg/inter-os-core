@@ -71,6 +71,89 @@ pub(crate) fn monotonic_ms() -> Option<u64> {
     }
 }
 
+/// Hands the CPU to whoever is ready, on the device.
+///
+/// WHY this exists: a task that goes from one syscall straight into the next
+/// never returns to user mode, so the scheduler cannot preempt it and the whole
+/// device stops running for as long as the work takes. A model pass reads a
+/// hundred megabytes in bounded requests, and a device that stops running for
+/// four seconds has a frozen screen and a registry that calls every service
+/// dead while it happens. The host build has no scheduler to yield to, so the
+/// call is empty there.
+#[inline]
+pub(crate) fn yield_to_the_device() {
+    #[cfg(target_os = "none")]
+    {
+        std::yield_now();
+    }
+}
+
+/// The service id this daemon speaks for when it reports that it is alive.
+///
+/// WHY it is a runtime value: the same engine computes embeddings for the
+/// inference service, the search service and the agent service, and the kernel
+/// refuses a heartbeat that arrives from a task other than the one that owns
+/// the named service. A hardcoded id would make two of the three daemons
+/// report themselves as somebody else.
+static CURRENT_SERVICE_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The number of work units that pass between two liveness checks.
+#[cfg(target_os = "none")]
+const LIVENESS_CHECK_UNITS: u64 = 16;
+
+/// The number of milliseconds that must pass between two liveness reports.
+#[cfg(target_os = "none")]
+const LIVENESS_REPORT_INTERVAL_MS: u64 = 100;
+
+/// The number of work units this daemon has reported since it started.
+#[cfg(target_os = "none")]
+static LIVENESS_UNITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The device time of the last liveness report.
+#[cfg(target_os = "none")]
+static LIVENESS_LAST_REPORT_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Names the service this daemon reports liveness for.
+pub(crate) fn set_liveness_service_id(service_id: u8) {
+    CURRENT_SERVICE_ID.store(service_id as u64, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Reports that this daemon is still working, from inside a long pass.
+///
+/// WHY the engine reports for itself: a model pass on the emulated device takes
+/// minutes, and the kernel's supervisor declares a service failed once its
+/// heartbeat goes stale. A service that was answering a request the whole time
+/// was not dead, so the engine reports the work it is doing from inside the
+/// work.
+///
+/// WHY a counter and a clock instead of a heartbeat per work unit: a heartbeat
+/// is a syscall, and the innermost loop runs hundreds of thousands of times per
+/// pass. The counter bounds how often the clock is read and the clock bounds
+/// how often the kernel is called, so the report follows wall-clock time
+/// instead of the machine's speed.
+#[inline]
+pub(crate) fn report_inference_liveness() {
+    #[cfg(target_os = "none")]
+    {
+        let units = LIVENESS_UNITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+        if units % LIVENESS_CHECK_UNITS != 0 {
+            return;
+        }
+        let service_id = CURRENT_SERVICE_ID.load(core::sync::atomic::Ordering::Relaxed) as u8;
+        if service_id == 0 {
+            return;
+        }
+        if let Some(now) = monotonic_ms() {
+            let last = LIVENESS_LAST_REPORT_MS.load(core::sync::atomic::Ordering::Relaxed);
+            if now.saturating_sub(last) < LIVENESS_REPORT_INTERVAL_MS {
+                return;
+            }
+            LIVENESS_LAST_REPORT_MS.store(now, core::sync::atomic::Ordering::Relaxed);
+        }
+        let _ = std::service_heartbeat(service_id);
+    }
+}
+
 /// Where the host keeps the published model artifacts, and how a test finds one.
 ///
 /// WHY this is one place: eight cases in four modules each named the same file
@@ -1550,6 +1633,7 @@ pub fn run_acr_app_runtime() -> ! {
 /// storage budgets.
 pub fn run_search() -> ! {
     let _ = std::log("[searchd] userspace Search & RAG daemon online.");
+    set_liveness_service_id(std::ai::SERVICE_SEARCH);
     let timer_slot = std::cap_lookup(std::cap_type::TIMER_TICK_READ, 0).ok();
     let ipc_slot = std::cap_lookup(std::cap_type::IPC_RECEIVE, 0).ok();
     let has_epoll = std::cap_lookup(std::cap_type::EVENT_POLL, 0).is_ok();
@@ -2376,6 +2460,7 @@ fn populate_default_installed_tools(registry: &mut std::appmcp::DynamicToolRegis
 #[allow(static_mut_refs)]
 pub fn run_agent() -> ! {
     let _ = std::log("[agentd] userspace Companion & Agent runtime daemon online.");
+    set_liveness_service_id(std::ai::SERVICE_AGENT);
     let timer_slot = std::cap_lookup(std::cap_type::TIMER_TICK_READ, 0).ok();
     let ipc_slot = std::cap_lookup(std::cap_type::IPC_RECEIVE, 0).ok();
     let has_epoll = std::cap_lookup(std::cap_type::EVENT_POLL, 0).is_ok();
@@ -3687,6 +3772,7 @@ fn handle_keystore_ipc<const N: usize>(
 /// or NPU acceleration are absent, reports unavailable honestly over IPC.
 pub fn run_ai() -> ! {
     let _ = std::log("[aid] userspace AI inference daemon online.");
+    set_liveness_service_id(std::ai::SERVICE_INFERENCE);
     let timer_slot = std::cap_lookup(std::cap_type::TIMER_TICK_READ, 0).ok();
     let ipc_slot = std::cap_lookup(std::cap_type::IPC_RECEIVE, 0).ok();
     let has_epoll = std::cap_lookup(std::cap_type::EVENT_POLL, 0).is_ok();

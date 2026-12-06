@@ -348,6 +348,10 @@ where
         } else {
             room
         };
+        // WHY the read reports liveness: pulling a model's weights takes
+        // seconds of positioned reads, and a service that is reading its own
+        // model file is working, not dead.
+        crate::report_inference_liveness();
         match one_read(chunk_position, &mut into[filled..filled + wanted]) {
             // Nothing arrived: the file ends here. `filled` says how much of the
             // request was real, which is the whole of what a short read reports.
@@ -361,6 +365,17 @@ where
             ChunkRead::Refused(errno) => {
                 return Err(LoadError::ReadRefused(chunk_position, wanted, errno));
             }
+        }
+        // WHY the device is given a turn between requests: every request is a
+        // syscall, and a task that goes from one syscall straight into the next
+        // never returns to user mode -- so the scheduler cannot preempt it and
+        // the whole device stops running for as long as the read takes. A model
+        // pass reads a hundred megabytes, and a device that stops running for
+        // four seconds has a frozen screen and a registry that calls every
+        // service dead while it happens. The yield hands the CPU to whoever is
+        // ready; the reader continues where it left off.
+        if filled < asked {
+            crate::yield_to_the_device();
         }
     }
     Ok(())
