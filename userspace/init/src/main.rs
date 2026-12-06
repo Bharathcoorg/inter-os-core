@@ -29,6 +29,7 @@ pub extern "C" fn _start() -> ! {
 
     // PID 1 discovers declared services from the authoritative kernel registry.
     let mut remaining = SERVICE_RETRY_ROUNDS;
+    let mut idle_rounds = 0u8;
     while remaining > 0 {
         let mut service_buf = [0u8; SERVICE_BUFFER];
         let Ok(len) = std::service_list(&mut service_buf) else { break; };
@@ -37,8 +38,24 @@ pub extern "C" fn _start() -> ! {
         if registry_has_all_running_services(&service_buf[..len]) {
             break;
         }
+        // WHY the wait is here and not a break: a service that has just been
+        // started is not running yet, so the round after the start finds
+        // nothing new to start. That round is a service still coming up, and
+        // asking again in the same breath reports a race as a failure.
+        let _ = std::event_poll(std::EVENT_IPC_MSG | std::EVENT_TIMER_TICK, SERVICE_RETRY_WAIT_TICKS);
         if !progress {
-            break;
+            // WHY the give-up takes several idle rounds and not one: the
+            // kernel's own start timeout is longer than the wait between two
+            // rounds, so a service that was started a moment ago and has not
+            // reported yet is still within its window. Giving up on the first
+            // idle round would abandon every service that the bootstrap had
+            // just asked to start.
+            idle_rounds = idle_rounds.saturating_add(1);
+            if idle_rounds >= SERVICE_IDLE_ROUNDS {
+                break;
+            }
+        } else {
+            idle_rounds = 0;
         }
         remaining -= 1;
     }
@@ -70,7 +87,14 @@ pub extern "C" fn _start() -> ! {
         if registry_has_all_running_services(&service_buf[..len]) {
             let _ = std::log("[PID1] All system services running after bootstrap.");
         } else {
-            let _ = std::log("[PID1] Service bootstrap validation failed.");
+            // WHY the services that are not running are named: a bootstrap that
+            // reports a failure without saying which service was not running
+            // leaves the reader to guess, and the guess is usually wrong.
+            let mut message = [0u8; BOOTSTRAP_MESSAGE_BYTES];
+            let written = bootstrap_failure_message(&service_buf[..len], &mut message);
+            let text = core::str::from_utf8(&message[..written])
+                .unwrap_or("[PID1] Service bootstrap validation failed.");
+            let _ = std::log(text);
         }
     }
 
@@ -150,7 +174,72 @@ pub extern "C" fn _start() -> ! {
     }
 }
 
-const SERVICE_RETRY_ROUNDS: u8 = 16;
+const SERVICE_RETRY_ROUNDS: u8 = 32;
+/// How long a bootstrap round waits before it asks the registry again.
+///
+/// WHY fifty ticks: the kernel's own start timeout is five hundred ticks, so a
+/// wait that is an order of magnitude shorter asks again often enough to see
+/// a service arrive without holding the boot up.
+const SERVICE_RETRY_WAIT_TICKS: u32 = 50;
+/// How many rounds without a new start may pass before the bootstrap gives up.
+///
+/// WHY more than one: a service that was started a moment ago and has not
+/// reported yet is still inside the kernel's start window, and a bootstrap
+/// that gives up on the first idle round abandons the services it just asked
+/// to start.
+const SERVICE_IDLE_ROUNDS: u8 = 16;
+/// The room a bootstrap failure message needs for the services it names.
+const BOOTSTRAP_MESSAGE_BYTES: usize = 192;
+
+/// Writes the message that names the services which are not running.
+///
+/// WHY the message is built in a fixed buffer: PID 1 is a `no_std` process with
+/// no heap, and the alternative to a buffer is dropping the detail that makes
+/// the line worth reading.
+fn bootstrap_failure_message(buf: &[u8], out: &mut [u8; BOOTSTRAP_MESSAGE_BYTES]) -> usize {
+    use core::fmt::Write;
+
+    struct Writer<'a> {
+        bytes: &'a mut [u8],
+        len: usize,
+    }
+    impl Write for Writer<'_> {
+        fn write_str(&mut self, text: &str) -> core::fmt::Result {
+            let room = self.bytes.len().saturating_sub(self.len);
+            let take = room.min(text.len());
+            self.bytes[self.len..self.len + take].copy_from_slice(&text.as_bytes()[..take]);
+            self.len += take;
+            Ok(())
+        }
+    }
+
+    let mut writer = Writer { bytes: out, len: 0 };
+    let _ = writer.write_str("[PID1] Service bootstrap validation failed: ");
+    let mut named = 0usize;
+    for line in buf.split(|b| *b == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let mut fields = line.split(|b| *b == b'|');
+        let Some(id_bytes) = fields.next() else { continue; };
+        let Some(_abi) = fields.next() else { continue; };
+        let Some(state) = fields.next() else { continue; };
+        let Some(id) = parse_service_id(id_bytes) else { continue; };
+        if state == b"running" {
+            continue;
+        }
+        let state_text = core::str::from_utf8(state).unwrap_or("unknown");
+        if named > 0 {
+            let _ = writer.write_str(", ");
+        }
+        let _ = writer.write_fmt(format_args!("{}:{}", id, state_text));
+        named += 1;
+    }
+    if named == 0 {
+        let _ = writer.write_str("the registry listed no service at all.");
+    }
+    writer.len
+}
 
 fn parse_service_id(bytes: &[u8]) -> Option<u8> {
     if bytes.is_empty() {
