@@ -427,7 +427,10 @@ def run_embedding_acceptance_test():
     print(f"[ACCEPTANCE TEST] Spawning QEMU with memory {GUEST_MEMORY}...")
     proc = subprocess.Popen(args)
     if accel != "none":
-        reader.drain_for(1.5)
+        # WHY a sleep and not a drain: the serial socket is not open yet, so
+        # there is nothing to read. The drain below replaces a sleep only
+        # where the reader already owns the socket.
+        time.sleep(1.5)
         if proc.poll() is not None:
             print(
                 f"[ACCEPTANCE TEST] {accel} is unavailable here "
@@ -444,7 +447,9 @@ def run_embedding_acceptance_test():
     monitor_sock = None
     reader = None
     try:
-        reader.drain_for(1.0)
+        # WHY a sleep and not a drain: the reader is created from the socket
+        # two lines below, so there is no reader to drain from yet.
+        time.sleep(1.0)
         serial_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         serial_sock.settimeout(5.0)
         serial_sock.connect(("127.0.0.1", ser_port))
@@ -843,7 +848,7 @@ def run_embedding_acceptance_test():
             os.makedirs(os.path.dirname(transcript), exist_ok=True)
             with open(transcript, "w", encoding="utf-8", errors="replace") as handle:
                 times = getattr(reader, "log_times", [])
-                for index, line in enumerate(reader.captured_logs):
+                for index, line in enumerate(getattr(reader, "captured_logs", [])):
                     stamp = f"{times[index]:8.2f}s " if index < len(times) else ""
                     handle.write(f"{stamp}{line}\n")
             print(f"[ACCEPTANCE TEST] Guest serial transcript: {transcript}")

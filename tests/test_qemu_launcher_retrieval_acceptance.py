@@ -225,7 +225,10 @@ def type_text(reader: SerialReader, text: str) -> None:
     """
     for character in text:
         reader.send(f"INPUT_KEY {ord(character)}\n".encode())
-        time.sleep(0.25)
+        # WHY a drain and not a sleep: the guest is typing into the shell and
+        # the shell answers on the same line, so the wait has to keep reading
+        # the guest or the guest's own output backs up behind it.
+        reader.drain_for(0.25)
     print(f"[ACCEPTANCE TEST] [OK] Typed {text!r} into the global search.")
 
 
@@ -333,7 +336,10 @@ def run_launcher_retrieval_acceptance_test():
     print(f"[ACCEPTANCE TEST] Spawning QEMU with memory {GUEST_MEMORY}...")
     proc = subprocess.Popen(args)
     if accel != "none":
-        reader.drain_for(1.5)
+        # WHY a sleep and not a drain: the serial socket is not open yet, so
+        # there is nothing to read. The drain below replaces a sleep only
+        # where the reader already owns the socket.
+        time.sleep(1.5)
         if proc.poll() is not None:
             print(
                 f"[ACCEPTANCE TEST] {accel} is unavailable here "
@@ -350,7 +356,9 @@ def run_launcher_retrieval_acceptance_test():
     monitor_sock = None
     reader = None
     try:
-        reader.drain_for(1.0)
+        # WHY a sleep and not a drain: the reader is created from the socket
+        # two lines below, so there is no reader to drain from yet.
+        time.sleep(1.0)
         serial_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         serial_sock.settimeout(5.0)
         serial_sock.connect(("127.0.0.1", ser_port))
@@ -591,7 +599,7 @@ def run_launcher_retrieval_acceptance_test():
             os.makedirs(os.path.dirname(transcript), exist_ok=True)
             with open(transcript, "w", encoding="utf-8", errors="replace") as handle:
                 times = getattr(reader, "log_times", [])
-                for index, line in enumerate(reader.captured_logs):
+                for index, line in enumerate(getattr(reader, "captured_logs", [])):
                     stamp = f"{times[index]:8.2f}s " if index < len(times) else ""
                     handle.write(f"{stamp}{line}\n")
             print(f"[ACCEPTANCE TEST] Guest serial transcript: {transcript}")
