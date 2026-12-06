@@ -74,6 +74,7 @@ use crate::hal::traits::PowerController;
 use crate::fs::{FileDescriptor, FileStat, FileType, FsError, VFS};
 use crate::ipc::{IpcError, IpcMessage, IPC_ROUTER};
 use crate::net::NetError;
+use crate::package::store::CandidateOwner;
 use crate::package::{parse_rapp, RappError, RappManifest};
 use crate::serial_println;
 use crate::task::{SCHEDULER, TaskId};
@@ -695,6 +696,9 @@ pub fn sys_app_wake() -> SyscallResult {
 
 pub const GLOBAL_SYSTEM_CONTROL_OBJECT: u64 = 0;
 
+/// Object-scoped platform authority for candidate package administration.
+pub const PACKAGE_CONTROL_OBJECT: u64 = 0x504B_4749;
+
 /// Whether a calling task's identity is allowed to seek device-wide system
 /// administration at all.
 ///
@@ -779,6 +783,23 @@ fn require_system_control() -> Result<(), SyscallResult> {
         return Ok(());
     }
     Err(SyscallResult::PermissionDenied)
+}
+
+/// Resolves the authenticated owner role for candidate package operations.
+fn candidate_owner_for_task(task: &crate::task::TaskControlBlock) -> Result<CandidateOwner, SyscallResult> {
+    candidate_owner_for(task.id, &task.cap_table)
+}
+
+fn candidate_owner_for(
+    task_id: TaskId,
+    caps: &crate::capability::CapabilityTable,
+) -> Result<CandidateOwner, SyscallResult> {
+    if task_id == TaskId(0)
+        || authorize_system_control_object(caps, task_id, PACKAGE_CONTROL_OBJECT)
+    {
+        return Ok(CandidateOwner::System);
+    }
+    CandidateOwner::process(task_id.0).ok_or(SyscallResult::PermissionDenied)
 }
 
 /// Requires `SystemControl|INVOKE` bound to the administration object of the
@@ -1982,8 +2003,15 @@ pub extern "C" fn sys_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
                 Some(t) => t,
                 None => return SyscallResult::PermissionDenied as i64,
             };
-            let is_authorized = caller_task.cap_table.holds_capability_type(CapabilityType::PackageInstall, Rights::WRITE)
-                || caller_task.cap_table.verify_object(0, CapabilityType::SystemControl, Rights::WRITE, 0x504B_4749).is_ok();
+            let owner = match candidate_owner_for_task(&caller_task) {
+                Ok(owner) => owner,
+                Err(error) => return error as i64,
+            };
+            let is_authorized = match owner {
+                CandidateOwner::System => true,
+                CandidateOwner::Process(_) => caller_task.cap_table
+                    .holds_capability_type(CapabilityType::PackageInstall, Rights::WRITE),
+            };
             if !is_authorized {
                 return SyscallResult::PermissionDenied as i64;
             }
@@ -1996,7 +2024,7 @@ pub extern "C" fn sys_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
             }
 
             let mut cand_store = crate::package::store::CANDIDATE_ARTIFACT_STORE.lock();
-            match cand_store.stage_chunk(handle, caller_id.0, &chunk_buf, append) {
+            match cand_store.stage_chunk(handle, owner, &chunk_buf, append) {
                 Ok(h) => h as i64,
                 // WHY an ownership violation is a permission refusal and not a
                 // missing handle: the candidate exists, it simply belongs to
@@ -2030,9 +2058,17 @@ pub extern "C" fn sys_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
                 Some(t) => t,
                 None => return SyscallResult::PermissionDenied as i64,
             };
-            let is_authorized = caller_task.cap_table.holds_capability_type(CapabilityType::PackageInstall, Rights::READ)
-                || caller_task.cap_table.holds_capability_type(CapabilityType::PackageInstall, Rights::WRITE)
-                || caller_task.cap_table.verify_object(0, CapabilityType::SystemControl, Rights::WRITE, 0x504B_4749).is_ok();
+            let owner = match candidate_owner_for_task(&caller_task) {
+                Ok(owner) => owner,
+                Err(error) => return error as i64,
+            };
+            let is_authorized = match owner {
+                CandidateOwner::System => true,
+                CandidateOwner::Process(_) => caller_task.cap_table
+                    .holds_capability_type(CapabilityType::PackageInstall, Rights::READ)
+                    || caller_task.cap_table
+                        .holds_capability_type(CapabilityType::PackageInstall, Rights::WRITE),
+            };
             if !is_authorized {
                 return SyscallResult::PermissionDenied as i64;
             }
@@ -2041,7 +2077,7 @@ pub extern "C" fn sys_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
             let cand_store = crate::package::store::CANDIDATE_ARTIFACT_STORE.lock();
             let mut buf = alloc::vec::Vec::with_capacity(len);
             buf.resize(len, 0);
-            match cand_store.read_chunk(handle, caller_id.0, offset, &mut buf) {
+            match cand_store.read_chunk(handle, owner, offset, &mut buf) {
                 Ok(n) => {
                     if copy_to_user(a3, &buf[..n]).is_err() {
                         return SyscallResult::InvalidArguments as i64;
@@ -6847,10 +6883,12 @@ pub fn sys_package_register_apk(
     let caller_id = sched.current_task_id().ok_or(SyscallResult::PermissionDenied)?;
     let caller_task = sched.get_task(caller_id).ok_or(SyscallResult::PermissionDenied)?;
 
-    // Zero ambient authority: Access to package registration strictly requires PackageInstall capability
-    // or scoped SystemControl token (0x504B_4749). Generic is_system ambient bypass is strictly removed!
-    let is_authorized = caller_task.cap_table.holds_capability_type(CapabilityType::PackageInstall, Rights::WRITE)
-        || caller_task.cap_table.verify_object(0, CapabilityType::SystemControl, Rights::WRITE, 0x504B_4749).is_ok();
+    let owner = candidate_owner_for_task(&caller_task)?;
+    let is_authorized = match owner {
+        CandidateOwner::System => true,
+        CandidateOwner::Process(_) => caller_task.cap_table
+            .holds_capability_type(CapabilityType::PackageInstall, Rights::WRITE),
+    };
     if !is_authorized {
         return Err(SyscallResult::PermissionDenied);
     }
@@ -6865,7 +6903,7 @@ pub fn sys_package_register_apk(
     }
 
     let mut cand_store = crate::package::store::CANDIDATE_ARTIFACT_STORE.lock();
-    let candidate = match cand_store.take_candidate(candidate_handle, caller_id.0) {
+    let candidate = match cand_store.take_candidate(candidate_handle, owner) {
         Ok(candidate) => candidate,
         // WHY an ownership violation is a permission refusal: the candidate
         // exists and belongs to another task. Consuming another task's
@@ -9660,6 +9698,47 @@ pub fn sys_window_list(out_buf:&mut [u8])->Result<usize,SyscallResult>{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn candidate_owner_requires_an_explicit_platform_grant() {
+        use crate::capability::{Capability, CapabilityId};
+
+        let mut process_caps = crate::capability::CapabilityTable::new_for_task(TaskId(42), 4);
+        process_caps.insert(Capability {
+            id: CapabilityId(4201),
+            cap_type: CapabilityType::PackageInstall,
+            rights: Rights::READ | Rights::WRITE,
+            object_id: 0,
+        }).unwrap();
+        assert_eq!(
+            candidate_owner_for(TaskId(42), &process_caps).unwrap(),
+            CandidateOwner::Process(42)
+        );
+
+        let mut unrelated_system_caps = crate::capability::CapabilityTable::new_for_task(TaskId(43), 4);
+        unrelated_system_caps.insert(Capability {
+            id: CapabilityId(4301),
+            cap_type: CapabilityType::SystemControl,
+            rights: Rights::INVOKE,
+            object_id: crate::services::SERVICE_POWER_CONTROL_OBJECT,
+        }).unwrap();
+        assert_eq!(
+            candidate_owner_for(TaskId(43), &unrelated_system_caps).unwrap(),
+            CandidateOwner::Process(43)
+        );
+
+        let mut platform_caps = crate::capability::CapabilityTable::new_for_task(TaskId(44), 4);
+        platform_caps.insert(Capability {
+            id: CapabilityId(4401),
+            cap_type: CapabilityType::SystemControl,
+            rights: Rights::INVOKE,
+            object_id: PACKAGE_CONTROL_OBJECT,
+        }).unwrap();
+        assert_eq!(
+            candidate_owner_for(TaskId(44), &platform_caps).unwrap(),
+            CandidateOwner::System
+        );
+    }
 
     /// Pins the `FsStat` userspace ABI.
     ///

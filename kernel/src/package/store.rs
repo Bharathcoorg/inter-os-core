@@ -192,6 +192,31 @@ pub struct CandidateArtifact {
     pub bytes: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CandidateOwner {
+    Process(u64),
+    System,
+}
+
+impl CandidateOwner {
+    pub const fn process(task_id: u64) -> Option<Self> {
+        if task_id == 0 { None } else { Some(Self::Process(task_id)) }
+    }
+
+    fn task_id(self) -> Option<u64> {
+        match self {
+            Self::Process(task_id) if task_id != 0 => Some(task_id),
+            _ => None,
+        }
+    }
+}
+
+impl From<u64> for CandidateOwner {
+    fn from(task_id: u64) -> Self {
+        Self::Process(task_id)
+    }
+}
+
 impl CandidateArtifact {
     pub fn compute_digest(&self) -> [u8; 32] {
         crate::crypto::Sha256::digest(&self.bytes)
@@ -310,39 +335,42 @@ impl CandidateArtifactStore {
         self.candidates.iter().find(|c| c.handle == handle)
     }
 
-    /// Whether `caller_task_id` owns the candidate artifact.
-    ///
-    /// WHY an unclaimed candidate is owned by nobody: a candidate that has not
-    /// been claimed has no task behind it, and `caller_task_id == 0` is the
-    /// kernel's own primordial task, which never reaches this path from user
-    /// space. Treating "no owner" as "owned by task zero" would leave the
-    /// unclaimed bytes reachable by every caller that happened to carry the
-    /// kernel's id, so the answer here is that an unclaimed candidate belongs
-    /// to no one until [`CandidateArtifactStore::claim_candidate`] assigns it.
-    fn is_owned_by(candidate: &CandidateArtifact, caller_task_id: u64) -> bool {
-        candidate.caller_task_id != 0 && candidate.caller_task_id == caller_task_id
+    /// Returns a candidate only when the requester owns it.
+    pub fn get_candidate_owned(
+        &self,
+        handle: u32,
+        owner: impl Into<CandidateOwner>,
+    ) -> Result<&CandidateArtifact, CandidateError> {
+        let candidate = self.candidates.iter().find(|c| c.handle == handle).ok_or(CandidateError::NotFound)?;
+        if !Self::is_owned_by(candidate, owner.into()) {
+            return Err(CandidateError::NotOwner);
+        }
+        Ok(candidate)
     }
 
-    /// Appends or writes a chunk into candidate storage.
-    ///
-    /// WHY the ownership check has no kernel-side exemption: an artifact that
-    /// belongs to one task is that task's artifact, and a write that is not
-    /// scoped to the owner would let one task replace the bytes another task
-    /// is about to verify. A candidate that has not been claimed yet belongs
-    /// to no task, so it is read-only for every task until the coordinator
-    /// claims it.
+    fn is_owned_by(candidate: &CandidateArtifact, owner: CandidateOwner) -> bool {
+        match owner {
+            CandidateOwner::Process(caller_task_id) => {
+                caller_task_id != 0 && candidate.caller_task_id == caller_task_id
+            }
+            CandidateOwner::System => true,
+        }
+    }
+
     pub fn stage_chunk(
         &mut self,
         handle: u32,
-        caller_task_id: u64,
+        owner: impl Into<CandidateOwner>,
         chunk: &[u8],
         append: bool,
     ) -> Result<u32, CandidateError> {
+        let owner = owner.into();
         if chunk.is_empty() {
             return Err(CandidateError::Refused);
         }
         if handle == 0 {
-            if caller_task_id == 0 {
+            let owner_task_id = owner.task_id();
+            if matches!(owner, CandidateOwner::Process(_)) && owner_task_id.is_none() {
                 return Err(CandidateError::NotOwner);
             }
             if self.candidates.len() >= 8 {
@@ -361,7 +389,7 @@ impl CandidateArtifactStore {
             let h = self.alloc_handle()?;
             self.candidates.push(CandidateArtifact {
                 handle: h,
-                caller_task_id,
+                caller_task_id: owner_task_id.unwrap_or(0),
                 package_name: String::new(),
                 expected_len: chunk.len(),
                 bytes: chunk.to_vec(),
@@ -373,7 +401,7 @@ impl CandidateArtifactStore {
                 .iter()
                 .position(|c| c.handle == handle)
                 .ok_or(CandidateError::NotFound)?;
-            if !Self::is_owned_by(&self.candidates[pos], caller_task_id) {
+            if !Self::is_owned_by(&self.candidates[pos], owner) {
                 return Err(CandidateError::NotOwner);
             }
             let other_total = self.total_candidate_bytes_excluding(pos);
@@ -416,12 +444,13 @@ impl CandidateArtifactStore {
     pub fn read_chunk(
         &self,
         handle: u32,
-        caller_task_id: u64,
+        owner: impl Into<CandidateOwner>,
         offset: usize,
         out: &mut [u8],
     ) -> Result<usize, CandidateError> {
+        let owner = owner.into();
         let candidate = self.candidates.iter().find(|c| c.handle == handle).ok_or(CandidateError::NotFound)?;
-        if !Self::is_owned_by(candidate, caller_task_id) {
+        if !Self::is_owned_by(candidate, owner) {
             return Err(CandidateError::NotOwner);
         }
         if offset >= candidate.bytes.len() {
@@ -434,15 +463,20 @@ impl CandidateArtifactStore {
     }
 
     /// Consumes and removes a candidate artifact upon atomic registration promotion.
-    pub fn take_candidate(&mut self, handle: u32, caller_task_id: u64) -> Result<CandidateArtifact, CandidateError> {
+    pub fn take_candidate(
+        &mut self,
+        handle: u32,
+        owner: impl Into<CandidateOwner>,
+    ) -> Result<CandidateArtifact, CandidateError> {
+        let owner = owner.into();
         let pos = self.candidates.iter().position(|c| c.handle == handle).ok_or(CandidateError::NotFound)?;
-        if !Self::is_owned_by(&self.candidates[pos], caller_task_id) {
+        if !Self::is_owned_by(&self.candidates[pos], owner) {
             return Err(CandidateError::NotOwner);
         }
         Ok(self.candidates.remove(pos))
     }
 
-    /// Transfers an unclaimed candidate to the authenticated coordinator that will verify it.
+    /// Transfers a platform-owned candidate to the authenticated coordinator that will verify it.
     pub fn claim_candidate(&mut self, handle: u32, caller_task_id: u64) -> Result<(), ()> {
         if caller_task_id == 0 {
             return Err(());
@@ -456,12 +490,14 @@ impl CandidateArtifactStore {
     }
 
     /// Discards a candidate artifact.
-    pub fn discard(&mut self, handle: u32, caller_task_id: u64) {
-        let Some(pos) = self.candidates.iter().position(|c| c.handle == handle) else { return; };
-        if !Self::is_owned_by(&self.candidates[pos], caller_task_id) {
-            return;
+    pub fn discard(&mut self, handle: u32, owner: impl Into<CandidateOwner>) -> Result<(), CandidateError> {
+        let owner = owner.into();
+        let pos = self.candidates.iter().position(|c| c.handle == handle).ok_or(CandidateError::NotFound)?;
+        if !Self::is_owned_by(&self.candidates[pos], owner) {
+            return Err(CandidateError::NotOwner);
         }
         self.candidates.remove(pos);
+        Ok(())
     }
 }
 
@@ -630,6 +666,67 @@ mod tests {
     }
 
     #[test]
+    fn platform_owner_can_operate_on_candidates_for_any_process() {
+        let mut store = CandidateArtifactStore::new();
+        let handle = store.stage_chunk(0, CandidateOwner::Process(42), b"candidate", false).unwrap();
+        let mut out = [0u8; 9];
+
+        assert_eq!(
+            store.read_chunk(handle, CandidateOwner::Process(43), 0, &mut out),
+            Err(CandidateError::NotOwner)
+        );
+        assert_eq!(
+            store.read_chunk(handle, CandidateOwner::System, 0, &mut out).unwrap(),
+            9
+        );
+        assert_eq!(&out, b"candidate");
+        assert_eq!(
+            store.take_candidate(handle, CandidateOwner::Process(43)).err(),
+            Some(CandidateError::NotOwner)
+        );
+        assert!(store.take_candidate(handle, CandidateOwner::System).is_ok());
+    }
+
+    #[test]
+    fn candidate_query_remove_and_activation_paths_share_the_owner_check() {
+        let mut store = CandidateArtifactStore::new();
+        let handle = store.stage_chunk(0, CandidateOwner::Process(42), b"candidate", false).unwrap();
+
+        assert_eq!(
+            store.get_candidate_owned(handle, CandidateOwner::Process(43)).err(),
+            Some(CandidateError::NotOwner)
+        );
+        assert!(store.get_candidate_owned(handle, CandidateOwner::Process(42)).is_ok());
+        assert_eq!(
+            store.discard(handle, CandidateOwner::Process(43)).err(),
+            Some(CandidateError::NotOwner)
+        );
+        assert_eq!(
+            store.take_candidate(handle, CandidateOwner::Process(43)).err(),
+            Some(CandidateError::NotOwner)
+        );
+        assert!(store.discard(handle, CandidateOwner::Process(42)).is_ok());
+    }
+
+    #[test]
+    fn platform_owned_candidate_can_be_claimed_once_by_its_process() {
+        let mut store = CandidateArtifactStore::new();
+        let handle = store.allocate_session("pkg.platform", 4).unwrap();
+        store.append_chunk(handle, b"data").unwrap();
+
+        assert_eq!(
+            store.read_chunk(handle, CandidateOwner::Process(7), 0, &mut [0u8; 4]),
+            Err(CandidateError::NotOwner)
+        );
+        assert!(store.claim_candidate(handle, 7).is_ok());
+        assert!(store.claim_candidate(handle, 8).is_err());
+        assert_eq!(
+            store.read_chunk(handle, CandidateOwner::Process(7), 0, &mut [0u8; 4]).unwrap(),
+            4
+        );
+    }
+
+    #[test]
     fn candidate_ownership_can_be_claimed_once() {
         let mut store = CandidateArtifactStore::new();
         let handle = store.allocate_session("pkg.owner", 4).unwrap();
@@ -708,7 +805,7 @@ mod tests {
 
         // Claim and discard h1 to release its 16 MiB reservation.
         store.claim_candidate(h1, 10).unwrap();
-        store.discard(h1, 10);
+        store.discard(h1, 10).unwrap();
 
         let h3 = store.stage_chunk(0, 11, &alloc::vec![0xCDu8; half], false).unwrap();
         assert_eq!(
@@ -718,7 +815,7 @@ mod tests {
         );
 
         // Discard h3, then allocate a small session and verify append_chunk also obeys the remaining global quota.
-        store.discard(h3, 11);
+        store.discard(h3, 11).unwrap();
         let h4 = store.allocate_session("pkg.four", 4).unwrap();
         assert!(store.append_chunk(h4, &alloc::vec![1u8; half]).is_ok());
         assert!(store.append_chunk(h4, &[2u8]).is_err());
@@ -742,16 +839,16 @@ mod tests {
         store.append_chunk(handle, b"payload!").unwrap();
 
         // Unclaimed sessions (caller_task_id == 0) must not be discardable by task 0 or foreign tasks.
-        store.discard(handle, 0);
+        store.discard(handle, 0).unwrap_err();
         assert!(store.get_candidate(handle).is_some());
-        store.discard(handle, 99);
+        store.discard(handle, 99).unwrap_err();
         assert!(store.get_candidate(handle).is_some());
 
         // Once claimed by the coordinator, only that owner can discard it.
         store.claim_candidate(handle, 42).unwrap();
-        store.discard(handle, 0);
+        store.discard(handle, 0).unwrap_err();
         assert!(store.get_candidate(handle).is_some());
-        store.discard(handle, 42);
+        store.discard(handle, 42).unwrap();
         assert!(store.get_candidate(handle).is_none());
     }
 }
