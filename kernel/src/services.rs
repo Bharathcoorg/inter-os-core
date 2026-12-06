@@ -540,6 +540,63 @@ static SERVICE_FAILURES: [core::sync::atomic::AtomicU64; SERVICE_SLOTS] = [
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
 ];
+/// How many heartbeats the kernel refused, per service.
+///
+/// WHY the count is kept at all: a heartbeat that is refused is a liveness
+/// report the platform threw away, and a registry that says "failed" without
+/// saying how many reports were lost leaves the reader with a state and no
+/// cause. The count is what turns "the platform says the service is failed"
+/// into "the platform says the service is failed, and it dropped N of its
+/// reports".
+static SERVICE_HEARTBEAT_REFUSALS: [core::sync::atomic::AtomicU32; SERVICE_SLOTS] = [
+    core::sync::atomic::AtomicU32::new(0), core::sync::atomic::AtomicU32::new(0), core::sync::atomic::AtomicU32::new(0),
+    core::sync::atomic::AtomicU32::new(0), core::sync::atomic::AtomicU32::new(0), core::sync::atomic::AtomicU32::new(0),
+    core::sync::atomic::AtomicU32::new(0), core::sync::atomic::AtomicU32::new(0), core::sync::atomic::AtomicU32::new(0),
+    core::sync::atomic::AtomicU32::new(0), core::sync::atomic::AtomicU32::new(0), core::sync::atomic::AtomicU32::new(0),
+    core::sync::atomic::AtomicU32::new(0), core::sync::atomic::AtomicU32::new(0), core::sync::atomic::AtomicU32::new(0),
+    core::sync::atomic::AtomicU32::new(0), core::sync::atomic::AtomicU32::new(0),
+];
+
+/// The kinds of refusal already reported for a service, one bit each.
+///
+/// WHY each kind is announced once: the console is a scarce channel and a
+/// heartbeat that is refused every round would otherwise print the same line
+/// forever. The count carries the repetition; the line carries the kind.
+static SERVICE_HEARTBEAT_REFUSAL_KINDS: [core::sync::atomic::AtomicU8; SERVICE_SLOTS] = [
+    core::sync::atomic::AtomicU8::new(0), core::sync::atomic::AtomicU8::new(0), core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0), core::sync::atomic::AtomicU8::new(0), core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0), core::sync::atomic::AtomicU8::new(0), core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0), core::sync::atomic::AtomicU8::new(0), core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0), core::sync::atomic::AtomicU8::new(0), core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0), core::sync::atomic::AtomicU8::new(0),
+];
+
+/// The heartbeat came from a task the record does not name.
+const REFUSAL_TASK_MISMATCH: u8 = 1 << 0;
+/// The registry could not be read or written at the moment the report arrived.
+const REFUSAL_REGISTRY_BUSY: u8 = 1 << 1;
+/// The task the record names is no longer live, so its record cannot be revived.
+const REFUSAL_TASK_GONE: u8 = 1 << 2;
+
+/// Records a refused heartbeat and announces a kind the first time it happens.
+fn note_heartbeat_refusal(id: ServiceId, kind: u8, reason: &'static str) {
+    SERVICE_HEARTBEAT_REFUSALS[id as usize].fetch_add(1, Ordering::Relaxed);
+    let seen = &SERVICE_HEARTBEAT_REFUSAL_KINDS[id as usize];
+    if seen.load(Ordering::Relaxed) & kind == 0 {
+        seen.fetch_or(kind, Ordering::Relaxed);
+        crate::serial_println!(
+            "[SERVICE] heartbeat for service {} was refused: {}.",
+            id as u8,
+            reason
+        );
+    }
+}
+
+/// How many heartbeats the kernel refused for a service.
+pub fn heartbeat_refusals(id: ServiceId) -> u32 {
+    SERVICE_HEARTBEAT_REFUSALS[id as usize].load(Ordering::Relaxed)
+}
+
 static SERVICES_INITIALIZED: AtomicBool = AtomicBool::new(false);
 // Serializes lifecycle transitions so start/stop/recovery cannot observe and mutate
 // the same service record concurrently. Scheduler locks remain scoped inside this
@@ -919,17 +976,62 @@ pub(crate) fn heartbeat(id: ServiceId) {
 }
 
 /// Reports whether the task a record names is still a live worker.
+///
+/// WHY a contended read counts as alive: the task table is behind the
+/// scheduler lock, and the kernel's main loop takes that lock on every pass
+/// to supervise this registry. A read that could not be taken says the kernel
+/// was busy, not that the worker stopped -- and reading it as "the worker is
+/// gone" turned a busy kernel into a dead service, because the refusal
+/// dropped the report and the record stayed Failed for as long as the
+/// contention lasted. The report the worker made is the direct evidence of
+/// life; the table only adds the one thing the report cannot say, which is
+/// that the task is gone.
 fn worker_is_live(task_id: TaskId) -> bool {
-    let Some(scheduler) = SCHEDULER.try_lock() else { return false; };
+    let Some(scheduler) = SCHEDULER.try_lock() else { return true; };
     match scheduler.get_task(task_id) {
         Some(task) => !matches!(task.state, crate::task::TaskState::Terminated | crate::task::TaskState::Zombie),
         None => false,
     }
 }
 
+/// Records a liveness report from a service's own worker.
+///
+/// WHY the task table is consulted only for the one thing a report cannot
+/// say: the report arrives from the very task the record names, and a task
+/// that has exited cannot execute the call that reports it, so the arrival is
+/// already the evidence of life.
+///
+/// WHY a mismatch is still refused: a report from a task the record does not
+/// name is not this service's report, and accepting it would let one task
+/// keep another service's record alive.
 pub fn heartbeat_for_task(id: ServiceId, task_id: TaskId) -> Result<(), &'static str> {
-    let record = SERVICE_RECORDS.try_lock().ok_or("service registry busy")?[id as usize].ok_or("service not declared")?;
-    if record.task != task_id { return Err("service task mismatch"); }
+    let record = {
+        let Some(records) = SERVICE_RECORDS.try_lock() else {
+            note_heartbeat_refusal(
+                id,
+                REFUSAL_REGISTRY_BUSY,
+                "the service registry was busy when the report arrived",
+            );
+            return Err("service registry busy");
+        };
+        let Some(record) = records[id as usize] else {
+            note_heartbeat_refusal(
+                id,
+                REFUSAL_TASK_MISMATCH,
+                "the report named a service the registry does not hold",
+            );
+            return Err("service not declared");
+        };
+        record
+    };
+    if record.task != task_id {
+        note_heartbeat_refusal(
+            id,
+            REFUSAL_TASK_MISMATCH,
+            "the report came from a task the record does not name",
+        );
+        return Err("service task mismatch");
+    }
     // WHY a Failed record answers to its own worker's heartbeat: supervision turns
     // Running into Failed the moment a heartbeat ages out, and one busy stretch at
     // boot is enough to age every service out at least once. Refusing the heartbeat
@@ -941,12 +1043,32 @@ pub fn heartbeat_for_task(id: ServiceId, task_id: TaskId) -> Result<(), &'static
     // cannot send one, so the real failure path and PID 1's recovery of it are
     // untouched.
     if record.state == ServiceState::Failed && !worker_is_live(task_id) {
+        note_heartbeat_refusal(
+            id,
+            REFUSAL_TASK_GONE,
+            "the task the record names is no longer live",
+        );
         return Err("service task is not live");
     }
     SERVICE_HEARTBEATS[id as usize].store(crate::interrupts::get_system_ticks(), Ordering::Release);
     if record.state == ServiceState::Failed {
-        SERVICE_RECORDS.try_lock().ok_or("service registry busy")?[id as usize] =
-            Some(ServiceRecord { id, task: task_id, state: ServiceState::Running, generation: record.generation });
+        // WHY the revival is best-effort and not an error: the report itself has
+        // landed, and the record catches up on the next report. Reporting a
+        // failure here would tell the worker its report was lost when the only
+        // thing lost was the state transition.
+        match SERVICE_RECORDS.try_lock() {
+            Some(mut records) => {
+                records[id as usize] =
+                    Some(ServiceRecord { id, task: task_id, state: ServiceState::Running, generation: record.generation });
+            }
+            None => {
+                note_heartbeat_refusal(
+                    id,
+                    REFUSAL_REGISTRY_BUSY,
+                    "the registry was busy when the record was to be revived",
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -1054,6 +1176,43 @@ pub fn snapshot(out: &mut [u8]) -> usize {
 /// Returns the most recent heartbeat tick for a service.
 pub fn last_heartbeat(id: ServiceId) -> u64 {
     SERVICE_HEARTBEATS[id as usize].load(Ordering::Acquire)
+}
+
+/// Prints the service registry for a serial diagnostic request.
+///
+/// WHY this exists: the registry is published to userspace as one line per
+/// service, and a reader that cannot see *why* a service holds the state it
+/// holds has to infer it from a symptom. This listing carries the three facts
+/// that decide the state -- the published state, how long ago the worker last
+/// reported, and how many reports the kernel refused -- so a question about a
+/// service can be answered from the console instead of guessed at.
+///
+/// WHY the refusals are printed beside the state: a service that the registry
+/// calls failed while its worker is answering requests is a contradiction, and
+/// the count of dropped reports is the fact that tells the two apart.
+pub fn print_registry_diagnostic() {
+    let mut printed = 0usize;
+    for id in 0u8..=(SERVICE_SLOTS as u8 - 1) {
+        let Some(info) = lookup(id) else { continue };
+        let state = match info.state {
+            ServiceState::Declared => "declared",
+            ServiceState::Starting => "starting",
+            ServiceState::Running => "running",
+            ServiceState::Stopped => "stopped",
+            ServiceState::Failed => "failed",
+        };
+        let age = crate::interrupts::get_system_ticks().saturating_sub(last_heartbeat(info.id));
+        crate::serial_println!(
+            "[SVC] id={} state={} age={} failures={} refusals={}",
+            info.id as u8,
+            state,
+            age,
+            SERVICE_FAILURES[id as usize].load(Ordering::Relaxed),
+            heartbeat_refusals(info.id),
+        );
+        printed += 1;
+    }
+    crate::serial_println!("[SVC_LIST] END services={}", printed);
 }
 
 /// Records a userspace service exit in the authoritative service registry.
@@ -1466,6 +1625,63 @@ mod tests {
         assert_eq!(BootProfile::parse(b""), None);
         assert_eq!(BootProfile::parse(b"agents extra"), None);
     }
+    /// A liveness report the kernel could not take is counted, not lost.
+    ///
+    /// WHY the count matters: a report the kernel threw away leaves the record
+    /// looking as though the worker never spoke, and the registry then says
+    /// "failed" about a service that is answering requests. The count is what
+    /// makes that contradiction visible from the console instead of leaving a
+    /// reader to guess why a working service is published as failed.
+    #[test]
+    fn a_heartbeat_the_registry_could_not_take_is_counted() {
+        let before = heartbeat_refusals(ServiceId::Voice);
+        {
+            let _held = SERVICE_RECORDS.lock();
+            let outcome = heartbeat_for_task(ServiceId::Voice, TaskId(1));
+            assert_eq!(
+                outcome,
+                Err("service registry busy"),
+                "a report that could not reach the registry must say the registry was busy"
+            );
+        }
+        assert_eq!(
+            heartbeat_refusals(ServiceId::Voice),
+            before + 1,
+            "a refused report must be counted, or the registry's silence is unexplained"
+        );
+    }
+
+    /// A report from a task the record does not name is refused, and counted.
+    ///
+    /// WHY: the revival path trusts the report because it comes from the
+    /// record's own worker. A report from anywhere else is not that worker's
+    /// report, and letting it through would let one task keep another
+    /// service's record alive.
+    #[test]
+    fn a_report_from_another_task_is_refused_and_counted() {
+        let before = heartbeat_refusals(ServiceId::Voice);
+        {
+            let mut records = SERVICE_RECORDS.lock();
+            records[ServiceId::Voice as usize] = Some(ServiceRecord {
+                id: ServiceId::Voice,
+                task: TaskId(7),
+                state: ServiceState::Running,
+                generation: 1,
+            });
+        }
+        let outcome = heartbeat_for_task(ServiceId::Voice, TaskId(8));
+        assert_eq!(outcome, Err("service task mismatch"));
+        assert_eq!(
+            heartbeat_refusals(ServiceId::Voice),
+            before + 1,
+            "a report from the wrong task must be counted"
+        );
+        {
+            let mut records = SERVICE_RECORDS.lock();
+            records[ServiceId::Voice as usize] = None;
+        }
+    }
+
     #[test]
     fn register_init_task_validates_identity_and_updates_registry() {
         // TaskId(0) is reserved for kernel supervisor and must be rejected

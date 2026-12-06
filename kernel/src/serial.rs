@@ -2204,6 +2204,17 @@ fn handle_serial_command(cmd: &[u8]) {
         return;
     }
 
+    if verb.eq_ignore_ascii_case("SVC_LIST") {
+        // The service registry, on request. WHY the verb exists: the registry is
+        // published to userspace as one line per service, and the state a service
+        // holds there is decided by facts the listing does not carry -- how long
+        // ago the worker last reported, and how many of its reports the kernel
+        // refused. A question about a service that the console cannot answer is
+        // a question about a service nobody can repair.
+        crate::services::print_registry_diagnostic();
+        return;
+    }
+
     // DEBUG-ONLY: arbitrary-path write from the unauthenticated console. Compiled
     // out of production images; see the `debug-control-plane` feature in
     // kernel/Cargo.toml. The path-confined Studio channel (STUDIO_FS_BEGIN/CHUNK/
