@@ -333,7 +333,7 @@ def run_launcher_retrieval_acceptance_test():
     print(f"[ACCEPTANCE TEST] Spawning QEMU with memory {GUEST_MEMORY}...")
     proc = subprocess.Popen(args)
     if accel != "none":
-        time.sleep(1.5)
+        reader.drain_for(1.5)
         if proc.poll() is not None:
             print(
                 f"[ACCEPTANCE TEST] {accel} is unavailable here "
@@ -350,7 +350,7 @@ def run_launcher_retrieval_acceptance_test():
     monitor_sock = None
     reader = None
     try:
-        time.sleep(1.0)
+        reader.drain_for(1.0)
         serial_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         serial_sock.settimeout(5.0)
         serial_sock.connect(("127.0.0.1", ser_port))
@@ -411,13 +411,13 @@ def run_launcher_retrieval_acceptance_test():
 
         # 2. Unlock and open the global search.
         print("[ACCEPTANCE TEST] Phase 2: Unlocking and opening the global search...")
-        time.sleep(1.0)
+        reader.drain_for(1.0)
         reader.send(b"SWIPE 360 1350 360 300 5\n")
         unlocked = reader.wait_for(
             "Device unlocked", timeout=30.0, print_keywords=["LAUNCHER", "Device unlocked"]
         )
         if not unlocked:
-            time.sleep(1.0)
+            reader.drain_for(1.0)
             reader.send(b"SWIPE 360 1350 360 300 5\n")
             unlocked = reader.wait_for(
                 "Device unlocked", timeout=30.0, print_keywords=["LAUNCHER", "Device unlocked"]
@@ -425,7 +425,7 @@ def run_launcher_retrieval_acceptance_test():
         assert unlocked, "Failed to unlock device from LockScreen"
         print("[ACCEPTANCE TEST] [OK] Device unlocked to HomeScreen.")
 
-        time.sleep(1.5)
+        reader.drain_for(1.5)
         reader.send(f"TAP {SEARCH_BAR[0]} {SEARCH_BAR[1]}\n".encode())
         opened = reader.wait_for(
             SEARCH_OPENED, timeout=30.0, print_keywords=["LAUNCHER", "Global search"]

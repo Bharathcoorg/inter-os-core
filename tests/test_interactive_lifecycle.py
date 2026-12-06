@@ -137,6 +137,33 @@ class SerialReader:
         cmd_bytes = line.encode("utf-8") if isinstance(line, str) else line
         self.sock.sendall(cmd_bytes)
 
+    def drain_for(self, seconds):
+        """Reads the guest's output for a while without looking for a marker.
+
+        WHY this exists: the guest blocks when the serial buffer between the
+        two ends fills, and that buffer only empties when this side reads. A
+        journey that waits without reading can wedge a guest that is busy
+        writing, so even a wait that is only a grace period has to drain.
+        """
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            try:
+                data = self.sock.recv(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if not data:
+                break
+            self.buf += data
+            while b"\n" in self.buf:
+                line, self.buf = self.buf.split(b"\n", 1)
+                decoded = line.decode("utf-8", errors="replace").strip()
+                if decoded:
+                    elapsed = time.time() - self.start_t
+                    self.captured_logs.append(decoded)
+                    self.log_times.append(elapsed)
+
     def wait_for(self, marker, timeout=15.0, print_keywords=None):
         timeout = max(timeout, 25.0)
         # Check logs already captured for the current command

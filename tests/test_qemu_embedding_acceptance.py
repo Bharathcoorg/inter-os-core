@@ -400,7 +400,7 @@ def run_embedding_acceptance_test():
     print(f"[ACCEPTANCE TEST] Spawning QEMU with memory {GUEST_MEMORY}...")
     proc = subprocess.Popen(args)
     if accel != "none":
-        time.sleep(1.5)
+        reader.drain_for(1.5)
         if proc.poll() is not None:
             print(
                 f"[ACCEPTANCE TEST] {accel} is unavailable here "
@@ -417,7 +417,7 @@ def run_embedding_acceptance_test():
     monitor_sock = None
     reader = None
     try:
-        time.sleep(1.0)
+        reader.drain_for(1.0)
         serial_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         serial_sock.settimeout(5.0)
         serial_sock.connect(("127.0.0.1", ser_port))
@@ -457,13 +457,13 @@ def run_embedding_acceptance_test():
 
         # 2. Unlock and open the Agent Manager.
         print("[ACCEPTANCE TEST] Phase 2: Unlocking and launching Agent Manager...")
-        time.sleep(1.0)
+        reader.drain_for(1.0)
         reader.send(b"SWIPE 360 1350 360 300 5\n")
         unlocked = reader.wait_for(
             "Device unlocked", timeout=30.0, print_keywords=["LAUNCHER", "Device unlocked"]
         )
         if not unlocked:
-            time.sleep(1.0)
+            reader.drain_for(1.0)
             reader.send(b"SWIPE 360 1350 360 300 5\n")
             unlocked = reader.wait_for(
                 "Device unlocked", timeout=30.0, print_keywords=["LAUNCHER", "Device unlocked"]
@@ -471,14 +471,14 @@ def run_embedding_acceptance_test():
         assert unlocked, "Failed to unlock device from LockScreen"
         print("[ACCEPTANCE TEST] [OK] Device unlocked to HomeScreen.")
 
-        time.sleep(1.5)
+        reader.drain_for(1.5)
         reader.send(b"TAP 590 1110\n")
         drawer = reader.wait_for(
             "App Drawer opened", timeout=30.0,
             print_keywords=["LAUNCHER", "App Drawer opened", "App drawer surface rendered"],
         )
         assert drawer, "App Drawer failed to present"
-        time.sleep(1.0)
+        reader.drain_for(1.0)
         reader.send(b"TAP 146 988\n")
         agent = reader.wait_for(
             "[AGENT_MGR] Frame presented to scanout.", timeout=40.0,
@@ -493,7 +493,7 @@ def run_embedding_acceptance_test():
 
         # 3. The trust decision: the service serves a model only after it.
         print("[ACCEPTANCE TEST] Phase 3: Asking the service to trust the model on the device...")
-        time.sleep(1.0)
+        reader.drain_for(1.0)
         selection = None
         for _ in range(3):
             reader.send(b"INPUT_KEYCODE RIGHT\n")
@@ -509,7 +509,7 @@ def run_embedding_acceptance_test():
         )
         print(f"[ACCEPTANCE TEST] [OK] Provider selected: {selection}")
 
-        time.sleep(1.0)
+        reader.drain_for(1.0)
         reader.send(f"TAP {FAB_INSTALL[0]} {FAB_INSTALL[1]}\n".encode())
         reprobed = reader.wait_for(
             "[aid] re-probed the model namespace after an install.",
@@ -521,13 +521,13 @@ def run_embedding_acceptance_test():
 
         # 4. Type the prompt in the Chat surface's composer.
         print("[ACCEPTANCE TEST] Phase 4: Typing the prompt in the composer...")
-        time.sleep(1.5)
+        reader.drain_for(1.5)
         reader.send(b"TAP 645 142\n")
         switched = reader.wait_for(
             "[AGENT_MGR] Tab switched to Chat.", timeout=20.0, print_keywords=["AGENT_MGR"]
         )
         assert switched, "The Agent Manager did not switch to its Chat surface"
-        time.sleep(1.0)
+        reader.drain_for(1.0)
         reader.send(f"TAP {COMPOSER_IDLE[0]} {COMPOSER_IDLE[1]}\n".encode())
         focused = reader.wait_for(
             "[AGENT_MGR] Composer field focused.", timeout=20.0, print_keywords=["AGENT_MGR"]
@@ -536,7 +536,7 @@ def run_embedding_acceptance_test():
         for letter in EMBED_TEXT:
             point = key_tap(letter)
             reader.send(f"TAP {point[0]} {point[1]}\n".encode())
-            time.sleep(0.8)
+            reader.drain_for(0.8)
         print(f"[ACCEPTANCE TEST] [OK] Typed {EMBED_TEXT!r} in the composer.")
 
         # 5. The embedding request, from the Search surface's own plate.
@@ -546,7 +546,7 @@ def run_embedding_acceptance_test():
             "[AGENT_MGR] Tab switched to Search.", timeout=20.0, print_keywords=["AGENT_MGR"]
         )
         assert on_search, "The Agent Manager did not switch to its Search surface"
-        time.sleep(1.0)
+        reader.drain_for(1.0)
         before_ticks = agent_manager_ticks(reader)
         reader.send(f"TAP {EMBED_PLATE[0]} {EMBED_PLATE[1]}\n".encode())
 
@@ -581,7 +581,7 @@ def run_embedding_acceptance_test():
         # WHY the grace period: the engine reports at least every 100 ms of work
         # and the kernel's window is 500 ms, so two seconds is longer than the
         # first in-pass report needs to reach the registry.
-        time.sleep(2.0)
+        reader.drain_for(2.0)
         registry_samples = []
         answered_before_sampling = False
         for _ in range(4):
