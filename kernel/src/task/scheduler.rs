@@ -27,6 +27,44 @@ use crate::task::process::ReapError;
 /// milliseconds. See `check_timer_tick`.
 pub const TIME_SLICE_TICKS: u64 = 5;
 
+/// Longest normal-class Ready wait before age overrides base priority.
+///
+/// WHY 100ms: service heartbeats expire at 500ms, so this leaves room for
+/// several slices without letting a Ready app own the CPU.
+pub const NORMAL_STARVATION_BOUND_TICKS: u64 = 100;
+
+/// A Ready normal task becomes eligible to override base priority after its wait.
+#[derive(Default)]
+struct NormalReadyChoice {
+    priority_idx: Option<usize>,
+    priority: u8,
+    overdue_idx: Option<usize>,
+    overdue_since: u64,
+}
+
+impl NormalReadyChoice {
+    /// Records one Ready normal task in scan order.
+    fn consider(&mut self, idx: usize, priority: u8, ready_since: u64, now: u64) {
+        if self.priority_idx.is_none() || priority > self.priority {
+            self.priority_idx = Some(idx);
+            self.priority = priority;
+        }
+
+        let waited = now.saturating_sub(ready_since);
+        if waited >= NORMAL_STARVATION_BOUND_TICKS
+            && (self.overdue_idx.is_none() || ready_since < self.overdue_since)
+        {
+            self.overdue_idx = Some(idx);
+            self.overdue_since = ready_since;
+        }
+    }
+
+    /// Selects the oldest overdue task, or the highest-priority task before that.
+    fn selected(self) -> Option<usize> {
+        self.overdue_idx.or(self.priority_idx)
+    }
+}
+
 /// Standard priority levels for system and user workloads.
 pub const PRIORITY_IDLE: u8 = 0;
 pub const PRIORITY_BACKGROUND: u8 = 2;
@@ -285,6 +323,7 @@ pub struct Scheduler {
     ticks_in_slice: u64,
     initialized: bool,
     active_foreground_task: Option<TaskId>,
+    ready_since: Vec<(TaskId, u64)>,
 }
 
 /// Whether a terminated task's process and thread records are now releasable.
@@ -345,6 +384,7 @@ impl Scheduler {
             ticks_in_slice: 0,
             initialized: false,
             active_foreground_task: None,
+            ready_since: Vec::new(),
         }
     }
 
@@ -438,6 +478,7 @@ impl Scheduler {
             release_cleanup_slot();
             return TaskId(0);
         }
+        self.mark_ready(id, crate::interrupts::get_system_ticks());
         id
     }
 
@@ -475,6 +516,7 @@ impl Scheduler {
             release_cleanup_slot();
             return TaskId(0);
         }
+        self.mark_ready(id, crate::interrupts::get_system_ticks());
         id
     }
 
@@ -577,6 +619,7 @@ impl Scheduler {
             release_cleanup_slot();
             return Err("IPC endpoint quota exceeded");
         }
+        self.mark_ready(id, crate::interrupts::get_system_ticks());
         Ok(id)
     }
 
@@ -638,21 +681,55 @@ impl Scheduler {
         self.tasks.iter_mut().find(|t| t.id == id)
     }
 
+    /// Records when a task entered the Ready state.
+    fn mark_ready(&mut self, id: TaskId, now: u64) {
+        if let Some(stamp) = self.ready_since.iter_mut().find(|(task_id, _)| *task_id == id) {
+            stamp.1 = now;
+        } else {
+            self.ready_since.push((id, now));
+        }
+    }
+
+    /// Removes a task's Ready timestamp when it is no longer Ready.
+    fn clear_ready(&mut self, id: TaskId) {
+        self.ready_since.retain(|(task_id, _)| *task_id != id);
+    }
+
+    /// Returns when a task entered the Ready state.
+    fn ready_since(&self, id: TaskId) -> Option<u64> {
+        self.ready_since
+            .iter()
+            .find(|(task_id, _)| *task_id == id)
+            .map(|(_, since)| *since)
+    }
+
     /// Sets the specified task's state to Blocked.
     pub fn block_task(&mut self, id: TaskId) {
-        if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
+        let blocked = self.tasks.iter_mut().find(|t| t.id == id).is_some_and(|task| {
             if task.state == TaskState::Running || task.state == TaskState::Ready {
                 task.state = TaskState::Blocked;
+                true
+            } else {
+                false
             }
+        });
+        if blocked {
+            self.clear_ready(id);
         }
     }
 
     /// Transitions a blocked task back to Ready.
     pub fn unblock_task(&mut self, id: TaskId) {
-        if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
+        let unblocked = self.tasks.iter_mut().find(|t| t.id == id).is_some_and(|task| {
             if task.state == TaskState::Blocked {
                 task.state = TaskState::Ready;
+                true
+            } else {
+                false
             }
+        });
+        if unblocked {
+            self.mark_ready(id, crate::interrupts::get_system_ticks());
         }
     }
 
@@ -737,6 +814,7 @@ impl Scheduler {
                 match reap_task_now_or_defer(tid) {
                     ReapOutcome::Released => {
                         self.tasks.remove(i);
+                        self.clear_ready(tid);
                         if i < self.current_idx { self.current_idx -= 1; }
                     }
                     ReapOutcome::Deferred => { /* retried on a later tick */ }
@@ -762,6 +840,7 @@ impl Scheduler {
             return false;
         };
         self.tasks.remove(i);
+        self.clear_ready(task);
         if i < self.current_idx {
             self.current_idx -= 1;
         }
@@ -795,6 +874,7 @@ impl Scheduler {
                 match reap_task_now_or_defer(tid) {
                     ReapOutcome::Released => {
                         self.tasks.remove(i);
+                        self.clear_ready(tid);
                         reaped += 1;
                         if i < self.current_idx {
                             self.current_idx -= 1;
@@ -842,21 +922,19 @@ impl Scheduler {
         let next_idx = if let Some(rt_idx) = best_rt_idx {
             rt_idx
         } else {
-            // 2. Normal round-robin with priority selection
+            // 2. Normal round-robin with priority selection and an age override
+            let now = crate::interrupts::get_system_ticks();
             let mut scan_idx = (current_idx + 1) % self.tasks.len();
-            let mut best_idx = None;
-            let mut best_priority = 0u8;
+            let mut choice = NormalReadyChoice::default();
             while scan_idx != current_idx {
-                if self.tasks[scan_idx].state == TaskState::Ready {
-                    let p = self.tasks[scan_idx].priority;
-                    if best_idx.is_none() || p > best_priority {
-                        best_idx = Some(scan_idx);
-                        best_priority = p;
-                    }
+                let task = &self.tasks[scan_idx];
+                if task.state == TaskState::Ready {
+                    let ready_since = self.ready_since(task.id).unwrap_or(now);
+                    choice.consider(scan_idx, task.priority, ready_since, now);
                 }
                 scan_idx = (scan_idx + 1) % self.tasks.len();
             }
-            let Some(idx) = best_idx else {
+            let Some(idx) = choice.selected() else {
                 return (None, None);
             };
             idx
@@ -873,8 +951,10 @@ impl Scheduler {
         // Update task states
         if self.tasks[current_idx].state == TaskState::Running {
             self.tasks[current_idx].state = TaskState::Ready;
+            self.mark_ready(self.tasks[current_idx].id, crate::interrupts::get_system_ticks());
         }
         self.tasks[next_idx].state = TaskState::Running;
+        self.clear_ready(self.tasks[next_idx].id);
         self.current_idx = next_idx;
         self.ticks_in_slice = 0;
 
@@ -932,6 +1012,7 @@ impl Scheduler {
         }
 
         self.tasks[current_idx].state = TaskState::Zombie;
+        self.clear_ready(task_id);
         if task_id != TaskId(0) {
             crate::task::process::mark_zombie(task_id, self.tasks[current_idx].exit_code);
         }
@@ -1075,6 +1156,7 @@ impl Scheduler {
         if let Some(task) = self.tasks.iter_mut().find(|t| t.id == current_id) {
             task.state = TaskState::Blocked;
         }
+        self.clear_ready(current_id);
     }
 
     /// Reaps a terminated child owned by parent_id, returning its exit code.
@@ -1107,6 +1189,7 @@ impl Scheduler {
         task.cap_table.revoke_all();
         task.exit_code = exit_code;
         task.state = TaskState::Zombie;
+        self.clear_ready(id);
         crate::task::process::mark_zombie(id, exit_code);
         // Capture the owner while the process record is live; see the same
         // capture in `prepare_terminate` for the lock-order argument.
@@ -1141,14 +1224,24 @@ impl Scheduler {
     /// If the task is currently blocked, transitions it to Ready so the scheduler can dispatch it
     /// to complete cooperative unwinding.
     pub fn request_kill(&mut self, id: TaskId, exit_code: i32) -> Result<(), &'static str> {
-        let task = self.tasks.iter_mut().find(|task| task.id == id).ok_or("task not found")?;
-        if matches!(task.state, TaskState::Zombie | TaskState::Terminated) {
-            return Ok(());
+        let unblocked = self.tasks.iter_mut().find(|task| task.id == id).is_some_and(|task| {
+            if matches!(task.state, TaskState::Zombie | TaskState::Terminated) {
+                return false;
+            }
+            task.pending_kill = true;
+            task.exit_code = exit_code;
+            if matches!(task.state, TaskState::Blocked | TaskState::WaitPid(_)) {
+                task.state = TaskState::Ready;
+                true
+            } else {
+                false
+            }
+        });
+        if self.tasks.iter().find(|task| task.id == id).is_none() {
+            return Err("task not found");
         }
-        task.pending_kill = true;
-        task.exit_code = exit_code;
-        if matches!(task.state, TaskState::Blocked | TaskState::WaitPid(_)) {
-            task.state = TaskState::Ready;
+        if unblocked {
+            self.mark_ready(id, crate::interrupts::get_system_ticks());
         }
         Ok(())
     }
@@ -1190,6 +1283,7 @@ impl Scheduler {
             Err(ReapError::TablesBusy) => return Err("child process record still held"),
         }
         self.tasks.remove(index);
+        self.clear_ready(child_id);
         if index < self.current_idx {
             self.current_idx -= 1;
         }
@@ -1213,6 +1307,7 @@ impl Scheduler {
             Err(ReapError::TablesBusy) => return Err("child process record still held"),
         }
         self.tasks.remove(index);
+        self.clear_ready(child_id);
         if index < self.current_idx {
             self.current_idx -= 1;
         }
@@ -1469,6 +1564,83 @@ mod tests {
     extern "C" fn dummy_test_entry() -> ! {
         loop {
             core::hint::spin_loop();
+        }
+    }
+
+    #[test]
+    fn an_overdue_lower_priority_task_overrides_a_higher_priority_task() {
+        let now = 1_000;
+        let mut choice = NormalReadyChoice::default();
+        choice.consider(0, PRIORITY_APP, now - NORMAL_STARVATION_BOUND_TICKS, now);
+        choice.consider(1, PRIORITY_SERVICE, now - NORMAL_STARVATION_BOUND_TICKS - 1, now);
+
+        assert_eq!(
+            choice.selected(),
+            Some(1),
+            "the oldest overdue task must run before a higher-priority Ready task"
+        );
+    }
+
+    #[test]
+    fn a_short_wait_keeps_base_priority() {
+        let now = 1_000;
+        let mut choice = NormalReadyChoice::default();
+        choice.consider(0, PRIORITY_APP, now, now);
+        choice.consider(1, PRIORITY_SERVICE, now - 1, now);
+
+        assert_eq!(
+            choice.selected(),
+            Some(0),
+            "a foreground app must still win a switch during an ordinary short wait"
+        );
+    }
+
+    #[test]
+    fn a_newly_ready_task_does_not_jump_a_higher_priority_waiter() {
+        let now = 1_000;
+        let mut choice = NormalReadyChoice::default();
+        choice.consider(0, PRIORITY_SERVICE, now, now);
+        choice.consider(1, PRIORITY_APP, now - 50, now);
+
+        assert_eq!(
+            choice.selected(),
+            Some(1),
+            "a newly Ready lower-priority task must not jump a waiting higher-priority task"
+        );
+    }
+
+    #[test]
+    fn the_real_time_branch_precedes_the_normal_age_override() {
+        let source = production_source();
+        let body = fn_body(source, "prepare_switch");
+        let rt = body
+            .find("if let Some(rt_idx) = best_rt_idx")
+            .expect("the real-time selection branch must remain");
+        let normal = body
+            .find("NormalReadyChoice::default()")
+            .expect("the normal selection must remain bounded");
+
+        assert!(
+            rt < normal,
+            "the real-time class must win before normal age can override base priority"
+        );
+    }
+
+    #[test]
+    fn every_production_ready_transition_records_the_wait_start() {
+        let source = production_source();
+        for (name, body) in [
+            ("unblock_task", fn_body(source, "unblock_task")),
+            ("request_kill", fn_body(source, "request_kill")),
+            ("prepare_switch", fn_body(source, "prepare_switch")),
+            ("spawn_with_parent", fn_body(source, "spawn_with_parent")),
+            ("spawn_task", fn_body(source, "spawn_task")),
+            ("spawn_user_thread_with_tls", fn_body(source, "spawn_user_thread_with_tls")),
+        ] {
+            assert!(
+                body.contains("mark_ready"),
+                "{name} makes a task Ready and must record when that wait began"
+            );
         }
     }
 
