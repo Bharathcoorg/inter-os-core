@@ -85,6 +85,28 @@ def test_acr_app_runtime_binary_and_child_execution():
     assert "[acr-app-runtime] FAULT INJECTION" in service_lib
 
 
+def test_the_app_runtime_runs_the_manifest_activity_across_every_dex_file():
+    service_lib = read_source("userspace/system-service/src/lib.rs")
+
+    # The activity an application is started through is the one its own
+    # manifest declares, and the manifest is read from the artifact the
+    # platform verified -- not from a name the runtime invented.
+    assert "interos_android_format::apk::ApkPackage::parse(" in service_lib
+    assert "interos_acr::manager::resolve_manifest_activity_reporting(" in service_lib
+    assert "interos_acr::manager::run_manifest_activity_lifecycle_state(" in service_lib
+
+    # WHY every DEX file is parsed: the class the manifest names may live in
+    # any file the application ships, so the runtime parses the container's
+    # other DEX files too and hands them to the virtual machine.
+    assert ".secondary_dex" in service_lib
+    assert "inst.vm.set_primary_dex(" in service_lib
+    assert "inst.vm.set_secondary_dexes(" in service_lib
+
+    # The application's own resource table reaches the virtual machine before
+    # its code runs, and the instance keeps it.
+    assert "inst.resource_table = Some(table);" in service_lib
+
+
 def test_acrd_is_coordinator_and_registers_package():
     service_lib = read_source("userspace/system-service/src/lib.rs")
     # acrd registers verified APK into kernel registry with complete security metadata

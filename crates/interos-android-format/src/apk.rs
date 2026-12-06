@@ -11,7 +11,7 @@
 //! legacy ambient-authority Android or Linux architectures.
 
 use alloc::collections::BTreeMap;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use super::manifest::{AndroidManifest, LauncherActivity};
 use super::xml::{AxmlDocument, AxmlError};
@@ -93,6 +93,8 @@ pub enum ApkError {
     /// quantity measured (declared size, filled buffer, or produced output)
     /// and `limit` is the budget it was measured against.
     MemberTooLarge { bytes: usize, limit: usize },
+    /// The container carries more DEX files than the runtime admits.
+    TooManyDexFiles,
 }
 
 /// Audit decision status for Android APK packages.
@@ -358,6 +360,30 @@ pub fn decode_axml_manifest(data: &[u8]) -> Result<AndroidManifest, ApkError> {
     AndroidManifest::from_axml_document(&document).map_err(|_| ApkError::MalformedXmlChunk)
 }
 
+/// The largest number of DEX files one container may carry.
+pub const MAX_DEX_FILES: usize = 32;
+
+/// The exact identity of one DEX member in a container.
+///
+/// WHY the ordinal is separate from the payload slot: `classes.dex` is
+/// ordinal zero, but a container may omit `classes2.dex`. The payload slot
+/// says where the bytes are held, while the ordinal preserves the member's
+/// own name for callers that report or dispatch by it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DexFileMetadata {
+    pub name: String,
+    pub ordinal: u32,
+    pub payload_slot: usize,
+}
+
+/// One DEX member together with the bytes the container carries for it.
+#[derive(Debug, Clone, Copy)]
+pub struct DexFileRef<'a> {
+    pub name: &'a str,
+    pub ordinal: u32,
+    pub payload: &'a [u8],
+}
+
 /// Parsed Android Application Package container with security metadata.
 #[derive(Debug, Clone)]
 pub struct ApkPackage {
@@ -367,6 +393,8 @@ pub struct ApkPackage {
     pub classes_dex: Vec<u8>,
     /// Secondary DEX payloads (classes2.dex, classes3.dex, ...) for Multidex support.
     pub secondary_dex: Vec<Vec<u8>>,
+    /// The exact DEX member names and ordinals carried by this container.
+    pub dex_inventory: Vec<DexFileMetadata>,
     pub is_signed: bool,
     /// Verified cryptographic signing details from APK Signing Block (v2, v3, v4).
     pub signing_details: Option<super::signing::ApkSigningDetails>,
@@ -430,6 +458,21 @@ pub fn is_valid_package_name(name: &str) -> bool {
     segments >= 2
 }
 
+fn secondary_dex_ordinal(name: &str) -> Option<u32> {
+    let digits = name.strip_prefix("classes")?.strip_suffix(".dex")?;
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let ordinal = digits.parse::<u32>().ok()?;
+    if ordinal < 2 {
+        return None;
+    }
+    if digits != ordinal.to_string() {
+        return None;
+    }
+    Some(ordinal)
+}
+
 impl ApkPackage {
     /// Parses an in-memory Android APK container package.
     pub fn parse(apk_bytes: &[u8]) -> Result<Self, ApkError> {
@@ -441,21 +484,51 @@ impl ApkPackage {
         let classes_dex = zip.extract_file("classes.dex").unwrap_or_default();
         let has_classes_dex = !classes_dex.is_empty();
 
-        // Extract every secondary multidex file (classes2.dex ... classes16.dex).
+        // Extract every secondary multidex file while preserving its exact
+        // member name and ordinal.
         //
         // WHY the scan does not stop at the first gap: a container may carry
         // `classes.dex` and `classes3.dex` without `classes2.dex`, and a
         // runtime that stopped at the gap would never reach the class the
-        // application put in the third file. Every slot is asked for, and the
-        // payloads are kept in container order.
-        let mut secondary_dex = Vec::new();
-        for i in 2..=16u32 {
-            let name = alloc::format!("classes{}.dex", i);
-            if let Ok(bytes) = zip.extract_file(&name) {
-                if !bytes.is_empty() {
-                    secondary_dex.push(bytes);
-                }
+        // application put in the third file. The compact payload list keeps
+        // the old index-based API, while the inventory preserves the name the
+        // container actually used.
+        let mut secondary_members = Vec::new();
+        for entry in &zip.entries {
+            let Some(ordinal) = secondary_dex_ordinal(&entry.name) else {
+                continue;
+            };
+            if ordinal as usize > MAX_DEX_FILES {
+                return Err(ApkError::TooManyDexFiles);
             }
+            let bytes = zip
+                .extract_file(&entry.name)
+                .map_err(|_| ApkError::InvalidCentralDirectory)?;
+            if bytes.is_empty() {
+                continue;
+            }
+            secondary_members.push((ordinal, entry.name.clone(), bytes));
+        }
+        secondary_members.sort_by(|left, right| left.0.cmp(&right.0));
+        if secondary_members.len().saturating_add(usize::from(has_classes_dex)) > MAX_DEX_FILES {
+            return Err(ApkError::TooManyDexFiles);
+        }
+        let mut secondary_dex = Vec::with_capacity(secondary_members.len());
+        let mut dex_inventory = Vec::with_capacity(secondary_members.len() + 1);
+        if has_classes_dex {
+            dex_inventory.push(DexFileMetadata {
+                name: String::from("classes.dex"),
+                ordinal: 0,
+                payload_slot: 0,
+            });
+        }
+        for (ordinal, name, bytes) in secondary_members {
+            secondary_dex.push(bytes);
+            dex_inventory.push(DexFileMetadata {
+                name,
+                ordinal,
+                payload_slot: secondary_dex.len(),
+            });
         }
 
         // Verify APK Signing Block (v2/v3/v4). is_signed is true only on genuine
@@ -476,6 +549,7 @@ impl ApkPackage {
             has_classes_dex,
             classes_dex,
             secondary_dex,
+            dex_inventory,
             is_signed,
             signing_details,
             resource_table,
@@ -518,6 +592,42 @@ impl ApkPackage {
         core::iter::once(self.classes_dex.as_slice())
             .filter(|payload| !payload.is_empty())
             .chain(self.secondary_dex.iter().map(|payload| payload.as_slice()))
+    }
+
+    /// Every DEX member with the exact name and ordinal the container used.
+    ///
+    /// WHY the name travels with the bytes: a runtime that reports or
+    /// dispatches by DEX identity must not renumber `classes3.dex` as the
+    /// second file merely because `classes2.dex` is absent.
+    pub fn dex_files(&self) -> impl Iterator<Item = DexFileRef<'_>> + '_ {
+        self.dex_inventory.iter().filter_map(move |metadata| {
+            self.dex_payload_at_slot(metadata.payload_slot)
+                .map(|payload| DexFileRef {
+                    name: &metadata.name,
+                    ordinal: metadata.ordinal,
+                    payload,
+                })
+        })
+    }
+
+    /// The payload carried by the DEX member with the exact ordinal.
+    pub fn dex_payload_by_ordinal(&self, ordinal: u32) -> Option<&[u8]> {
+        self.dex_inventory
+            .iter()
+            .find(|metadata| metadata.ordinal == ordinal)
+            .and_then(|metadata| self.dex_payload_at_slot(metadata.payload_slot))
+    }
+
+    fn dex_payload_at_slot(&self, slot: usize) -> Option<&[u8]> {
+        if slot == 0 {
+            if self.has_classes_dex {
+                Some(&self.classes_dex)
+            } else {
+                None
+            }
+        } else {
+            self.secondary_dex.get(slot - 1).map(Vec::as_slice)
+        }
     }
 
     /// The launcher activity this application's own manifest declares.
@@ -833,10 +943,10 @@ impl FixtureAxmlWriter {
 /// an Android application says which activity the launcher starts, so the
 /// runtime resolves the entry point from this declaration rather than from a
 /// platform-side guess about class names.
-fn build_test_manifest_axml(
+fn build_test_manifest_axml_with_activities(
     package: &str,
     permissions: &[&str],
-    launcher_activity: Option<&str>,
+    activities: &[(&str, bool)],
 ) -> Vec<u8> {
     let mut writer = FixtureAxmlWriter::new();
     writer.start(
@@ -859,7 +969,7 @@ fn build_test_manifest_axml(
         writer.end("uses-permission");
     }
     writer.start("application", &[]);
-    if let Some(activity_name) = launcher_activity {
+    for (activity_name, is_launcher) in activities {
         writer.start(
             "activity",
             &[
@@ -867,24 +977,26 @@ fn build_test_manifest_axml(
                 ("exported", FixtureAttrValue::Bool(true)),
             ],
         );
-        writer.start("intent-filter", &[]);
-        writer.start(
-            "action",
-            &[(
-                "name",
-                FixtureAttrValue::Str("android.intent.action.MAIN"),
-            )],
-        );
-        writer.end("action");
-        writer.start(
-            "category",
-            &[(
-                "name",
-                FixtureAttrValue::Str("android.intent.category.LAUNCHER"),
-            )],
-        );
-        writer.end("category");
-        writer.end("intent-filter");
+        if *is_launcher {
+            writer.start("intent-filter", &[]);
+            writer.start(
+                "action",
+                &[(
+                    "name",
+                    FixtureAttrValue::Str("android.intent.action.MAIN"),
+                )],
+            );
+            writer.end("action");
+            writer.start(
+                "category",
+                &[(
+                    "name",
+                    FixtureAttrValue::Str("android.intent.category.LAUNCHER"),
+                )],
+            );
+            writer.end("category");
+            writer.end("intent-filter");
+        }
         writer.end("activity");
     }
     writer.end("application");
@@ -945,9 +1057,23 @@ pub fn create_test_apk_with_members(
     members: &[(&str, &[u8])],
     launcher_activity: Option<&str>,
 ) -> Vec<u8> {
+    let activities = launcher_activity
+        .map(|name| alloc::vec![(name, true)])
+        .unwrap_or_default();
+    create_test_apk_with_members_and_activities(package, permissions, members, &activities)
+}
+
+/// Creates a deterministic, unsigned test APK whose manifest declares the
+/// named activities. The boolean marks a `MAIN`/`LAUNCHER` activity.
+pub fn create_test_apk_with_members_and_activities(
+    package: &str,
+    permissions: &[&str],
+    members: &[(&str, &[u8])],
+    activities: &[(&str, bool)],
+) -> Vec<u8> {
     let mut apk = Vec::new();
 
-    let axml = build_test_manifest_axml(package, permissions, launcher_activity);
+    let axml = build_test_manifest_axml_with_activities(package, permissions, activities);
 
     // This fixture deliberately has no signature material. Tests must not confuse
     // a filename or synthetic certificate-shaped bytes with cryptographic proof.
@@ -1079,6 +1205,19 @@ pub fn create_signed_test_apk_with_members(
 ) -> Vec<u8> {
     let unsigned_apk =
         create_test_apk_with_members(package, permissions, members, launcher_activity);
+    sign_test_apk_with_cert(&unsigned_apk, b"INTEROS_ACR_DETERMINISTIC_TEST_SIGNER_CERTIFICATE_V2")
+}
+
+/// Creates a deterministically signed test APK whose manifest declares the
+/// named activities. The boolean marks a `MAIN`/`LAUNCHER` activity.
+pub fn create_signed_test_apk_with_members_and_activities(
+    package: &str,
+    permissions: &[&str],
+    members: &[(&str, &[u8])],
+    activities: &[(&str, bool)],
+) -> Vec<u8> {
+    let unsigned_apk =
+        create_test_apk_with_members_and_activities(package, permissions, members, activities);
     sign_test_apk_with_cert(&unsigned_apk, b"INTEROS_ACR_DETERMINISTIC_TEST_SIGNER_CERTIFICATE_V2")
 }
 
@@ -1598,6 +1737,15 @@ mod tests {
             "the DEX file past the gap is still read"
         );
         assert_eq!(pkg.dex_payloads().count(), 2);
+        let inventory = pkg.dex_files().collect::<Vec<_>>();
+        assert_eq!(inventory.len(), 2);
+        assert_eq!(inventory[0].name, "classes.dex");
+        assert_eq!(inventory[0].ordinal, 0);
+        assert_eq!(inventory[1].name, "classes3.dex");
+        assert_eq!(inventory[1].ordinal, 3);
+        assert_eq!(inventory[1].payload, tertiary.as_slice());
+        assert_eq!(pkg.dex_payload_by_ordinal(3), Some(tertiary.as_slice()));
+        assert_eq!(pkg.dex_payload_by_ordinal(2), None);
     }
 
     /// The DEX files are read in the order the container numbers them.
@@ -1628,6 +1776,18 @@ mod tests {
             pkg.get_dex_at(2),
             Some(tenth.as_slice()),
             "classes10.dex is the tenth file and follows classes2.dex"
+        );
+        let names = pkg
+            .dex_files()
+            .map(|dex| (dex.name, dex.ordinal))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            alloc::vec![
+                ("classes.dex", 0),
+                ("classes2.dex", 2),
+                ("classes10.dex", 10),
+            ]
         );
     }
 }

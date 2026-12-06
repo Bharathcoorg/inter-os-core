@@ -45,13 +45,14 @@ pub use signing::{
 };
 
 pub use apk::{
-    AcrAuditStatus, AcrContainerProfile, ApkError, ApkPackage, ZipArchive, ZipFileEntry,
-    create_test_apk, create_test_apk_with_dex, create_signed_test_apk, create_signed_test_apk_with_dex,
-    create_signed_ui_test_apk, is_valid_package_name,
+    AcrAuditStatus, AcrContainerProfile, ApkError, ApkPackage, DexFileMetadata, DexFileRef,
+    ZipArchive, ZipFileEntry, create_test_apk, create_test_apk_with_dex, create_signed_test_apk,
+    create_signed_test_apk_with_dex, create_signed_ui_test_apk, is_valid_package_name,
 };
 
 pub use manifest::{
-    AndroidManifest, Capability, CapabilityId, CapabilityTable, CapabilityType, Rights,
+    ActivityDeclaration, ActivityLaunchMode, AndroidManifest, Capability, CapabilityId,
+    CapabilityTable, CapabilityType, IntentFilter, LauncherActivity, Rights,
 };
 pub use xml::{AxmlDocument, AxmlElement, AxmlError};
 pub use resources::{ResourceError, ResourceTable, ResourceValue};

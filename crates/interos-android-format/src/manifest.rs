@@ -149,6 +149,14 @@ impl ActivityDeclaration {
     pub fn is_enabled(&self) -> bool {
         self.enabled.unwrap_or(true)
     }
+
+    fn class_name_to_dotted(&self) -> String {
+        self.class_name
+            .strip_prefix('L')
+            .and_then(|name| name.strip_suffix(';'))
+            .map(|name| name.replace('/', "."))
+            .unwrap_or_else(|| self.class_name.clone())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -377,6 +385,27 @@ impl AndroidManifest {
                 })
         });
         candidates.into_iter().next()
+    }
+
+    /// Finds an enabled activity the application itself declares.
+    ///
+    /// The requested name may be the manifest spelling (`.MainActivity`), the
+    /// fully qualified class name (`com.example.MainActivity`), or the DEX
+    /// descriptor (`Lcom/example/MainActivity;`). All three name the same
+    /// component, and a host that received one spelling must not have to
+    /// guess another.
+    pub fn declared_activity(&self, requested: &str) -> Option<&ActivityDeclaration> {
+        self.activities.iter().find(|activity| {
+            activity.is_enabled()
+                && (activity.name == requested
+                    || activity.class_name == requested
+                    || activity.class_name_to_dotted() == requested)
+        })
+    }
+
+    /// The enabled activities this application declares, in manifest order.
+    pub fn enabled_activities(&self) -> impl Iterator<Item = &ActivityDeclaration> {
+        self.activities.iter().filter(|activity| activity.is_enabled())
     }
 
     /// Adds a declared permission request to the manifest.
@@ -766,5 +795,76 @@ mod tests {
         let launcher = mixed.launcher_activity().expect("enabled fallback activity must launch");
         assert_eq!(launcher.class_name, "Lorg/example/app/ZetaEnabled;");
         assert!(!launcher.via_alias);
+    }
+
+    #[test]
+    fn a_declared_activity_can_be_selected_without_a_launcher_filter() {
+        let doc = AxmlDocument {
+            root: Some(elem(
+                "manifest",
+                alloc::vec![attr_str("package", "org.example.hosted")],
+                alloc::vec![elem(
+                    "application",
+                    Vec::new(),
+                    alloc::vec![
+                        elem(
+                            "activity",
+                            alloc::vec![attr_str("name", ".DetailsActivity")],
+                            Vec::new(),
+                        ),
+                        elem(
+                            "activity",
+                            alloc::vec![attr_str("name", ".SettingsActivity")],
+                            Vec::new(),
+                        ),
+                    ],
+                )],
+            )),
+        };
+
+        let manifest = AndroidManifest::from_axml_document(&doc).expect("manifest parses");
+        assert!(manifest.launcher_activity().is_none());
+        let selected = manifest
+            .declared_activity("org.example.hosted.SettingsActivity")
+            .expect("the host-selected activity is declared");
+        assert_eq!(selected.class_name, "Lorg/example/hosted/SettingsActivity;");
+        assert!(manifest.declared_activity(".DetailsActivity").is_some());
+        assert!(manifest.declared_activity("Lorg/example/hosted/DetailsActivity;").is_some());
+        assert!(manifest.declared_activity(".MissingActivity").is_none());
+    }
+
+    #[test]
+    fn several_launcher_activities_select_one_deterministically() {
+        let doc = AxmlDocument {
+            root: Some(elem(
+                "manifest",
+                alloc::vec![attr_str("package", "org.example.launchers")],
+                alloc::vec![elem(
+                    "application",
+                    Vec::new(),
+                    alloc::vec![
+                        elem(
+                            "activity",
+                            alloc::vec![attr_str("name", ".ZActivity")],
+                            alloc::vec![launcher_filter()],
+                        ),
+                        elem(
+                            "activity",
+                            alloc::vec![attr_str("name", ".AActivity")],
+                            alloc::vec![launcher_filter()],
+                        ),
+                    ],
+                )],
+            )),
+        };
+
+        let manifest = AndroidManifest::from_axml_document(&doc).expect("manifest parses");
+        let launcher = manifest.launcher_activity().expect("a launcher is declared");
+        assert_eq!(launcher.class_name, "Lorg/example/launchers/AActivity;");
+        assert_eq!(
+            manifest.launcher_activity(),
+            Some(launcher),
+            "the same manifest always selects the same launcher"
+        );
     }
 }

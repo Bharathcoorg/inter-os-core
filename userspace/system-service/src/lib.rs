@@ -1133,39 +1133,84 @@ pub fn run_acr_app_runtime() -> ! {
 
                                 // Extract DEX bytes and parse
                                 let pkg_name = self_id.package_name();
-                                let mut dex_bytes = alloc::vec::Vec::new();
+                                let mut primary_dex_bytes = alloc::vec::Vec::new();
+                                let mut parsed_apk: Option<interos_android_format::apk::ApkPackage> = None;
                                 if let Ok(apk) = interos_android_format::apk::ApkPackage::parse(&full_artifact) {
-                                    dex_bytes = apk.classes_dex;
+                                    primary_dex_bytes = apk.classes_dex.clone();
+                                    parsed_apk = Some(apk);
                                 } else if let Ok(_) = interos_android_format::dex::DexPackage::parse(&full_artifact) {
-                                    dex_bytes.extend_from_slice(&full_artifact);
+                                    primary_dex_bytes.extend_from_slice(&full_artifact);
                                 }
 
-                                if dex_bytes.is_empty() {
+                                if primary_dex_bytes.is_empty() {
                                     let _ = std::log("[acr-app-runtime] STATE: Failed(NoDex) - no valid DEX payload found in artifact");
                                     continue;
                                 }
 
-                                let parsed_dex = match interos_android_format::dex::DexPackage::parse(&dex_bytes) {
+                                // WHY every DEX file is parsed: an application may
+                                // ship more than one DEX file, and the class its
+                                // manifest names as the launcher activity may live
+                                // in any of them. A runtime that read only
+                                // `classes.dex` refuses an application whose entry
+                                // activity was compiled into a later file.
+                                let mut parsed_dexes: alloc::vec::Vec<interos_android_format::dex::DexPackage> = alloc::vec::Vec::new();
+                                match interos_android_format::dex::DexPackage::parse(&primary_dex_bytes) {
                                     Ok(d) => {
                                         let _ = std::log("[acr-app-runtime] STATE: DexVerified");
-                                        d
+                                        parsed_dexes.push(d);
                                     }
                                     Err(_) => {
                                         let _ = std::log("[acr-app-runtime] STATE: Failed(DexParseError) - malformed DEX header or bytecode");
                                         continue;
                                     }
-                                };
+                                }
+                                let secondary_dexes: Result<alloc::vec::Vec<interos_android_format::dex::DexPackage>, ()> =
+                                    match parsed_apk.as_ref() {
+                                        Some(apk) => apk
+                                            .secondary_dex
+                                            .iter()
+                                            .map(|bytes| {
+                                                interos_android_format::dex::DexPackage::parse(bytes).map_err(|_| ())
+                                            })
+                                            .collect(),
+                                        None => Ok(alloc::vec::Vec::new()),
+                                    };
+                                match secondary_dexes {
+                                    Ok(secondary) => parsed_dexes.extend(secondary),
+                                    Err(_) => {
+                                        let _ = std::log("[acr-app-runtime] STATE: Failed(DexParseError) - malformed DEX header or bytecode");
+                                        continue;
+                                    }
+                                }
+                                let _ = std::log(&alloc::format!(
+                                    "[acr-app-runtime] STATE: DexFiles(count={})",
+                                    parsed_dexes.len()
+                                ));
 
                                 // The entry activity is the one the application's
                                 // own manifest declares for the launcher. A
                                 // bare DEX artifact carries no manifest, so the
                                 // entry class is resolved from the bytecode's
                                 // own class list instead.
-                                let entry_activity =
-                                    match interos_acr::manager::resolve_entry_activity_for_artifact(
+                                let entry_activity = match parsed_apk.as_ref() {
+                                    Some(apk) => match interos_acr::manager::resolve_manifest_activity_reporting(
+                                        apk,
+                                        &parsed_dexes,
+                                        pkg_name,
+                                        None,
+                                    ) {
+                                        Ok(entry) => entry.class_name,
+                                        Err(error) => {
+                                            let _ = std::log("[acr-app-runtime] STATE: Failed(ClassNotFound) - no launcher activity the application declares and defines");
+                                            let _ = std::log("[acr-app-runtime] entry activity resolution refused");
+                                            let _ = error;
+                                            continue;
+                                        }
+                                    },
+                                    None => match interos_acr::manager::resolve_entry_activity_for_artifact(
                                         &full_artifact,
-                                        &parsed_dex,
-                                        &pkg_name,
+                                        &parsed_dexes,
+                                        pkg_name,
                                     ) {
                                         Ok(class) => class,
                                         Err(error) => {
@@ -1174,7 +1219,8 @@ pub fn run_acr_app_runtime() -> ! {
                                             let _ = error;
                                             continue;
                                         }
-                                    };
+                                    },
+                                };
                                 let _ = std::log("[acr-app-runtime] STATE: ClassResolved");
                                 let _ = std::log("[acr-app-runtime] STATE: ApplicationCreated");
 
@@ -1186,18 +1232,60 @@ pub fn run_acr_app_runtime() -> ! {
                                     target_sdk,
                                     surface_id,
                                     memory_quota,
-                                    dex_bytes.clone(),
+                                    primary_dex_bytes.clone(),
                                 );
+
+                                // WHY the VM is told what the application ships:
+                                // a class the application put in a later DEX file
+                                // is not in `classes.dex`, and a VM that knew
+                                // only the first file would report a lifecycle
+                                // method missing for an activity that is really
+                                // there.
+                                let primary_copy = parsed_dexes
+                                    .first()
+                                    .and_then(|dex| interos_android_format::dex::DexPackage::parse(&dex.raw).ok());
+                                if let Some(primary) = primary_copy {
+                                    inst.vm.set_primary_dex(primary);
+                                }
+                                let secondary_copies: Result<alloc::vec::Vec<interos_android_format::dex::DexPackage>, ()> = parsed_dexes
+                                    .iter()
+                                    .skip(1)
+                                    .map(|dex| interos_android_format::dex::DexPackage::parse(&dex.raw).map_err(|_| ()))
+                                    .collect();
+                                match secondary_copies {
+                                    Ok(secondary) => {
+                                        if !secondary.is_empty() {
+                                            inst.vm.set_secondary_dexes(secondary);
+                                        }
+                                    }
+                                    Err(_) => {
+                                        let _ = std::log("[acr-app-runtime] STATE: Failed(DexParseError) - malformed DEX header or bytecode");
+                                        continue;
+                                    }
+                                }
+                                if let Some(table) = parsed_apk.as_ref().and_then(|apk| apk.resource_table.clone()) {
+                                    inst.resource_table = Some(table);
+                                }
 
                                 // The application's own lifecycle steps run in
                                 // the order Android runs them, and the state
                                 // reported is the state the application's
                                 // bytecode actually reached.
-                                match interos_acr::manager::run_activity_lifecycle(
-                                    &mut inst.vm,
-                                    &parsed_dex,
-                                    &entry_activity,
-                                ) {
+                                let lifecycle_state = match parsed_apk.as_ref() {
+                                    Some(apk) => interos_acr::manager::run_manifest_activity_lifecycle_state(
+                                        &mut inst.vm,
+                                        &parsed_dexes,
+                                        apk,
+                                        pkg_name,
+                                        None,
+                                    ),
+                                    None => interos_acr::manager::run_activity_lifecycle(
+                                        &mut inst.vm,
+                                        &parsed_dexes,
+                                        &entry_activity,
+                                    ),
+                                };
+                                match lifecycle_state {
                                     Ok(state) => {
                                         inst.activity_state = state;
                                         let _ = std::log("[acr-app-runtime] STATE: ActivityCreated");
@@ -1291,7 +1379,16 @@ pub fn run_acr_app_runtime() -> ! {
                                 // replaced or torn down -- no leak, no per-frame
                                 // re-parse, and no silent fallback to a scheduler
                                 // that cannot execute bytecode.
-                                inst.parsed_dex = Some(parsed_dex);
+                                // WHY the primary DEX is kept apart from the
+                                // secondary ones: the instance's own `classes.dex`
+                                // is the one the platform verified, and the
+                                // secondary files are the rest of the application.
+                                inst.parsed_dex = if parsed_dexes.is_empty() {
+                                    None
+                                } else {
+                                    Some(parsed_dexes.remove(0))
+                                };
+                                inst.secondary_dex = parsed_dexes;
                                 let _ = std::log("[acr-app-runtime] STATE: DexCached");
                                 instance = Some(inst);
                             }

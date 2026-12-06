@@ -45,6 +45,8 @@ pub enum AcrError {
     /// The manifest names an activity the application's own bytecode does not
     /// define.
     ActivityClassNotFound,
+    /// The host selected an activity the application did not declare.
+    ActivityNotDeclared,
     /// The application's activity defines no `onCreate` to run.
     LifecycleMethodMissing,
 }
@@ -205,6 +207,44 @@ pub fn resolve_entry_activity_reporting<D: DexCollection>(
     })
 }
 
+/// Resolves an activity from the application's own manifest.
+///
+/// `requested` is the host's explicit activity selection. `None` selects the
+/// launcher activity. A requested activity must be declared and enabled by the
+/// manifest; the platform never substitutes a class name it guessed.
+pub fn resolve_manifest_activity_reporting<D: DexCollection>(
+    apk: &ApkPackage,
+    dexes: &D,
+    expected_package: &str,
+    requested: Option<&str>,
+) -> Result<ResolvedEntryActivity, AcrError> {
+    if apk.manifest.package_name != expected_package {
+        return Err(AcrError::ManifestPackageMismatch);
+    }
+    let class_name = match requested {
+        Some(name) => apk
+            .manifest
+            .declared_activity(name)
+            .ok_or(AcrError::ActivityNotDeclared)?
+            .class_name
+            .clone(),
+        None => apk
+            .manifest
+            .launcher_activity()
+            .ok_or(AcrError::LauncherActivityNotFound)?
+            .class_name,
+    };
+    let dex_index = dexes
+        .dex_files()
+        .iter()
+        .position(|dex| dex_defines_class(dex, &class_name))
+        .ok_or(AcrError::ActivityClassNotFound)?;
+    Ok(ResolvedEntryActivity {
+        class_name,
+        dex_index,
+    })
+}
+
 /// Resolves the entry activity of an application artifact.
 ///
 /// WHY an artifact without a manifest is a separate case: a bare DEX carries
@@ -357,6 +397,47 @@ pub fn run_activity_lifecycle_steps<D: DexCollection>(
         on_start,
         on_resume,
     })
+}
+
+/// Runs the lifecycle of a manifest-selected activity and wires the APK's
+/// resources into the virtual machine before application code runs.
+///
+/// `requested` is the host's explicit activity selection; `None` selects the
+/// launcher. The same helper resolves the activity, searches every DEX file,
+/// attaches `resources.arsc`, and runs `onCreate`, `onStart`, and `onResume`.
+///
+/// WHY this is one helper: a caller that resolves the activity in one place,
+/// loads only the primary DEX in another, and attaches resources in a third
+/// can report an activity running while none of those three facts agree.
+pub fn run_manifest_activity_lifecycle<D: DexCollection>(
+    vm: &mut DalvikVmState,
+    dexes: &D,
+    apk: &ApkPackage,
+    expected_package: &str,
+    requested: Option<&str>,
+) -> Result<ActivityLifecycleOutcome, AcrError> {
+    if let Some(table) = &apk.resource_table {
+        vm.set_resource_table(table.clone());
+    }
+    let activity = resolve_manifest_activity_reporting(
+        apk,
+        dexes,
+        expected_package,
+        requested,
+    )?;
+    run_activity_lifecycle_steps(vm, dexes, &activity.class_name)
+}
+
+/// Runs a manifest-selected activity lifecycle and reports only its state.
+pub fn run_manifest_activity_lifecycle_state<D: DexCollection>(
+    vm: &mut DalvikVmState,
+    dexes: &D,
+    apk: &ApkPackage,
+    expected_package: &str,
+    requested: Option<&str>,
+) -> Result<ActivityLifecycleState, AcrError> {
+    run_manifest_activity_lifecycle(vm, dexes, apk, expected_package, requested)
+        .map(|outcome| outcome.state)
 }
 
 /// Runs one lifecycle step and records the state that step leaves the
@@ -1608,5 +1689,49 @@ mod tests {
         } else {
             panic!("expected ViewGroup root after refresh");
         }
+    }
+
+    #[test]
+    fn a_host_selected_activity_runs_from_the_dex_that_defines_it() {
+        let package = "org.example.hostedactivity";
+        let primary_class = "Lorg/example/hostedactivity/MainActivity;";
+        let hosted_class = "Lorg/example/hostedactivity/DetailsActivity;";
+        let primary = interos_android_format::dex::create_lifecycle_test_dex(primary_class, None);
+        let hosted =
+            interos_android_format::dex::create_lifecycle_test_dex(hosted_class, None);
+        let apk_bytes = interos_android_format::apk::create_signed_test_apk_with_members_and_activities(
+            package,
+            &[],
+            &[("classes.dex", &primary), ("classes2.dex", &hosted)],
+            &[(".DetailsActivity", false)],
+        );
+        let apk = ApkPackage::parse(&apk_bytes).expect("signed APK parses");
+        assert!(apk.launcher_activity().is_none());
+        let dexes = apk
+            .dex_files()
+            .map(|dex| DexPackage::parse(dex.payload).expect("DEX parses"))
+            .collect::<Vec<_>>();
+        assert_eq!(dexes.len(), 2);
+
+        let mut vm = DalvikVmState::new();
+        let outcome = run_manifest_activity_lifecycle(
+            &mut vm,
+            &dexes,
+            &apk,
+            package,
+            Some(".DetailsActivity"),
+        )
+        .expect("the host-selected activity runs");
+        assert_eq!(outcome.state, ActivityLifecycleState::Resumed);
+        assert_eq!(
+            resolve_manifest_activity_reporting(&apk, &dexes, package, Some(".DetailsActivity"))
+                .expect("activity resolves")
+                .dex_index,
+            1
+        );
+        assert_eq!(
+            resolve_manifest_activity_reporting(&apk, &dexes, package, Some(".MissingActivity")),
+            Err(AcrError::ActivityNotDeclared)
+        );
     }
 }
