@@ -204,15 +204,42 @@ def ensure_provisioned_model_disk(workspace: str, model_disk: str, model: str) -
         check=True,
         cwd=workspace,
     )
-
-
 def last_matching(reader: SerialReader, needle: str):
     """The last captured line holding `needle`, or None."""
+
     found = None
     for line in reader.captured_logs:
         if needle in line:
             found = line
     return found
+
+
+def task_ticks(reader: SerialReader, name: str):
+    """The kernel's own tick count for a task, from the newest process table.
+
+    WHY the kernel's table: the registry says whether a service is published
+    as running, and the table says whether the platform actually gave it the
+    CPU. A service that was answering a request and whose tick count did not
+    move was not running, whatever the registry said -- so the two are worth
+    reading together.
+
+    WHY the largest count is taken: the table is printed once per core and the
+    per-core views are taken at slightly different moments, so the newest view
+    is the one with the most ticks.
+    """
+
+    best = None
+    for line in reader.captured_logs:
+        if f"name={name}" not in line:
+            continue
+        match = re.search(r"ticks=(\d+)", line)
+        if not match:
+            continue
+        value = int(match.group(1))
+        if best is None or value > best:
+            best = value
+    return best
+
 
 
 def bits_to_float(bits: str) -> float:
@@ -548,6 +575,7 @@ def run_embedding_acceptance_test():
         assert on_search, "The Agent Manager did not switch to its Search surface"
         reader.drain_for(1.0)
         before_ticks = agent_manager_ticks(reader)
+        before_service_ticks = task_ticks(reader, "aid")
         reader.send(f"TAP {EMBED_PLATE[0]} {EMBED_PLATE[1]}\n".encode())
 
         # 5b. The registry's own view of the service while it computes.
@@ -761,6 +789,27 @@ def run_embedding_acceptance_test():
         print(
             f"[ACCEPTANCE TEST] [OK] The Agent Manager kept running while the model computed "
             f"({before_ticks} -> {after_ticks} ticks)."
+        )
+
+        # 8b. The service itself was given the CPU while it computed.
+        #
+        # WHY this is measured and not inferred: the registry's state during
+        # the pass is the platform's report about the service, and the tick
+        # count is the kernel's report about how much time the service was
+        # given. A service that was answering a request and whose count did not
+        # move was not running, whatever the registry published -- so the two
+        # are checked together.
+        after_service_ticks = task_ticks(reader, "aid")
+        assert before_service_ticks is not None and after_service_ticks is not None, (
+            "the kernel did not report the inference service in its process table"
+        )
+        assert after_service_ticks > before_service_ticks, (
+            f"The inference service was not given the CPU while it computed: "
+            f"{before_service_ticks} ticks before, {after_service_ticks} after"
+        )
+        print(
+            f"[ACCEPTANCE TEST] [OK] The inference service kept running while it computed "
+            f"({before_service_ticks} -> {after_service_ticks} ticks)."
         )
 
         if monitor_sock:
