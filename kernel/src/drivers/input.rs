@@ -159,6 +159,10 @@ pub enum RouteOutcome {
     /// be taken, and the console then said the event had been dispatched to the
     /// task. A person whose tap never arrived was told the platform had
     /// delivered it, which is the same false claim this enum exists to end.
+    ///
+    /// The event keeps the owner it was routed to while it waits, so the retry
+    /// delivers it to that task rather than to whoever owns the screen when
+    /// the retry runs.
     Deferred,
 }
 
@@ -364,6 +368,161 @@ fn defer_input(event: InputEvent) {
     });
 }
 
+/// How many routed events may be waiting for a retry at once.
+///
+/// WHY a queue of its own and not the queue above: the queue above carries
+/// events that have no owner -- an interrupt handler queued them, and the
+/// drain hands them to whoever owns the screen when it runs. A routed event
+/// already knows the task it belongs to, and parking it in the owner-less
+/// queue loses that owner: the retry then delivers the tap to a task the
+/// person never touched, and the console line that said "put back for task N"
+/// names a task that never receives it.
+const DEFERRED_ROUTED_CAPACITY: usize = 64;
+
+/// How many routed events one drain retries before it looks again.
+const DEFERRED_ROUTED_BATCH: usize = 16;
+
+/// How many times one drain looks at the parked events before it gives the
+/// pipeline back to the rest of the kernel.
+const DEFERRED_ROUTED_DRAIN_ROUNDS: usize = 8;
+
+/// Bounded spin for the parked-event queue.
+///
+/// WHY a bounded try_lock: the queue is only ever held for a ring push or a
+/// ring pop, so the wait is short, and the path must stay usable where a
+/// blocking lock is not allowed.
+const DEFERRED_ROUTED_SPINS: usize = 10_000;
+
+/// A routed event that could not be placed in its owner's queue yet.
+struct DeferredRouted {
+    owners: [u64; DEFERRED_ROUTED_CAPACITY],
+    events: [InputEvent; DEFERRED_ROUTED_CAPACITY],
+    head: usize,
+    len: usize,
+}
+
+impl DeferredRouted {
+    const fn new() -> Self {
+        Self {
+            owners: [0; DEFERRED_ROUTED_CAPACITY],
+            events: [InputEvent::EMPTY; DEFERRED_ROUTED_CAPACITY],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    /// Parks `event` for `owner`, discarding the oldest waiting event when full.
+    ///
+    /// WHY the oldest goes: the same rule the interrupt deferral follows. The
+    /// newest event is the intent the person is holding right now, and a stale
+    /// one that has already been overtaken is the one worth losing.
+    fn push(&mut self, owner: u64, event: InputEvent) {
+        let tail = (self.head + self.len) % DEFERRED_ROUTED_CAPACITY;
+        self.owners[tail] = owner;
+        self.events[tail] = event;
+        if self.len == DEFERRED_ROUTED_CAPACITY {
+            self.head = (self.head + 1) % DEFERRED_ROUTED_CAPACITY;
+            DEFERRED_ROUTED_OVERRUN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        } else {
+            self.len += 1;
+        }
+    }
+
+    fn pop(&mut self) -> Option<(u64, InputEvent)> {
+        if self.len == 0 {
+            return None;
+        }
+        let owner = self.owners[self.head];
+        let event = self.events[self.head];
+        self.head = (self.head + 1) % DEFERRED_ROUTED_CAPACITY;
+        self.len -= 1;
+        Some((owner, event))
+    }
+
+    /// Whether `owner` still has an event waiting for its turn.
+    ///
+    /// WHY this decides where a new event goes: a task's events have to
+    /// arrive in the order they were routed, so an event that arrives while an
+    /// older one of the same task is still parked waits behind it rather than
+    /// overtaking it.
+    fn pending_for(&self, owner: u64) -> bool {
+        for index in 0..self.len {
+            if self.owners[(self.head + index) % DEFERRED_ROUTED_CAPACITY] == owner {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Routed events that are waiting for the pipeline to accept them.
+static DEFERRED_ROUTED: Mutex<DeferredRouted> = Mutex::new(DeferredRouted::new());
+
+/// Routed events the parked queue could not accept. Reported, never silent.
+pub static DEFERRED_ROUTED_OVERRUN: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// Parks a routed event for a later attempt, keeping the owner it was routed to.
+fn defer_routed(owner: u64, event: InputEvent) {
+    for _ in 0..DEFERRED_ROUTED_SPINS {
+        if let Some(mut queue) = DEFERRED_ROUTED.try_lock() {
+            queue.push(owner, event);
+            return;
+        }
+        core::hint::spin_loop();
+    }
+    // The queue could not be reached within the bounded spin. The loss is
+    // counted rather than hidden, so a caller that breaks the invariant leaves
+    // evidence instead of a tap that does nothing.
+    DEFERRED_ROUTED_OVERRUN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Retries the routed events that were parked while the pipeline was busy.
+///
+/// WHY the pipeline is taken first and held for the whole batch: the parked
+/// events have to reach their owners in the order they were routed, so nothing
+/// may be placed in an owner's queue between two parked events of that owner.
+/// Taking the pipeline before the parked queue also keeps the two locks in one
+/// order everywhere: the pipeline, then the parked queue, never the other way
+/// round.
+pub fn drain_deferred_routed() -> usize {
+    let mut routed = 0;
+    for _ in 0..DEFERRED_ROUTED_DRAIN_ROUNDS {
+        let mut pipe = match INPUT_PIPELINE.try_lock() {
+            Some(pipe) => pipe,
+            None => break,
+        };
+        let mut queue = match DEFERRED_ROUTED.try_lock() {
+            Some(queue) => queue,
+            None => break,
+        };
+        let mut batch = 0;
+        while batch < DEFERRED_ROUTED_BATCH {
+            let Some((owner, event)) = queue.pop() else { break };
+            // WHY the drop is reported here too: the event has left the parked
+            // queue, so this is the last moment the platform can say that it
+            // never reached its owner. A silent loss here would leave the
+            // person with a tap that went nowhere and a console that claims
+            // the pipeline was only busy.
+            if matches!(pipe.route_to_task(TaskId(owner), event), RouteOutcome::Dropped) {
+                crate::serial_println!(
+                    "[INPUT DROP] The input pipeline was full; the event for task {} was discarded and never reached the task.",
+                    owner
+                );
+            }
+            batch += 1;
+        }
+        let empty = queue.len == 0;
+        drop(queue);
+        drop(pipe);
+        routed += batch;
+        if empty {
+            break;
+        }
+    }
+    routed
+}
+
 /// Dispatches events an interrupt handler queued. Must run in task context.
 ///
 /// Returns how many events it dispatched. Called from the kernel loop
@@ -396,6 +555,10 @@ pub fn drain_deferred_input() -> usize {
     for event in &batch[..count] {
         dispatch_in_task_context(*event);
     }
+    // The routed events that were parked while the pipeline was busy are
+    // retried here, in the order they were routed, to the owners they were
+    // routed to.
+    drain_deferred_routed();
     count
 }
 
@@ -725,15 +888,31 @@ fn dispatch_in_task_context(event: InputEvent) {
 fn route_event_to_task(owner: u64, event: InputEvent) -> RouteOutcome {
     for _ in 0..1000 {
         if let Some(mut pipe) = INPUT_PIPELINE.try_lock() {
+            // WHY the parked events are asked about first: a task's events have
+            // to arrive in the order they were routed, so an event that turns
+            // up while an older one of the same task is still parked waits
+            // behind it instead of overtaking it.
+            let parked = DEFERRED_ROUTED
+                .try_lock()
+                .map(|queue| queue.pending_for(owner))
+                // A queue that could not be reached is treated as holding a
+                // parked event: parking behind it keeps the order, and losing
+                // the order is worse than waiting one more round.
+                .unwrap_or(true);
+            if parked {
+                drop(pipe);
+                defer_routed(owner, event);
+                return RouteOutcome::Deferred;
+            }
             return pipe.route_to_task(TaskId(owner), event);
         }
         core::hint::spin_loop();
     }
     // The pipeline could not be reached within the bounded spin. The event is
-    // NOT lost: it goes back on the deferred queue, which the next drain
-    // retries. Reporting it as queued would be a claim about a delivery that
-    // did not happen.
-    defer_input(event);
+    // NOT lost: it is parked with the owner it was routed to, and the next
+    // drain retries it to that owner. Reporting it as queued would be a claim
+    // about a delivery that did not happen.
+    defer_routed(owner, event);
     RouteOutcome::Deferred
 }
 
@@ -1381,6 +1560,11 @@ mod tests {
             queue.head = 0;
             queue.len = 0;
         }
+        {
+            let mut queue = DEFERRED_ROUTED.lock();
+            queue.head = 0;
+            queue.len = 0;
+        }
 
         let event = InputEvent {
             kind: InputEventKind::Tap,
@@ -1399,9 +1583,58 @@ mod tests {
             "a pipeline that could not be reached must never be reported as a delivery"
         );
         assert_eq!(
-            DEFERRED_INPUT.lock().pop(),
-            Some(event),
-            "a deferred event must still be waiting for the next drain"
+            DEFERRED_ROUTED.lock().pop(),
+            Some((7, event)),
+            "a deferred event must still be waiting for the next drain, with the owner it was routed to"
+        );
+    }
+
+    /// A deferred routed event is retried to the task it was routed to.
+    ///
+    /// WHY this case exists: the deferral used to park the event on the queue
+    /// that carries events with no owner, so the retry handed it to whoever
+    /// owned the screen at the time -- a different task from the one the event
+    /// was routed to. The console line named the task the event was routed to,
+    /// so the platform reported a delivery to a task that never received it.
+    #[test]
+    fn a_deferred_routed_event_is_retried_to_the_task_it_was_routed_to() {
+        let _serialized = PIPELINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _deferred = DEFERRED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut queue = DEFERRED_ROUTED.lock();
+            queue.head = 0;
+            queue.len = 0;
+        }
+        {
+            let mut pipe = INPUT_PIPELINE.lock();
+            pipe.clear();
+        }
+
+        let owner = TaskId::new();
+        let event = InputEvent {
+            kind: InputEventKind::Tap,
+            x: 11,
+            y: 12,
+            ..InputEvent::EMPTY
+        };
+        let outcome = {
+            let _held = INPUT_PIPELINE.lock();
+            let worker = std::thread::spawn(move || super::route_event_to_task(owner.0, event));
+            worker.join().expect("the routing thread must not panic")
+        };
+        assert_eq!(outcome, RouteOutcome::Deferred);
+
+        // The retry places the event in the owner's own queue.
+        assert_eq!(
+            super::drain_deferred_routed(),
+            1,
+            "the parked event must be retried"
+        );
+        let delivered = INPUT_PIPELINE.lock().pop_for_task(owner);
+        assert_eq!(
+            delivered.map(|event| (event.kind, event.x, event.y)),
+            Some((InputEventKind::Tap, 11, 12)),
+            "the retry must deliver the event to the task it was routed to"
         );
     }
 
@@ -1421,10 +1654,22 @@ mod tests {
             pipe.clear();
         }
 
-        let first = std::thread::spawn(|| {
+        // WHY the two owners are drawn from the task id counter instead of
+        // being written down: the pipeline is keyed by task, and a dead task's
+        // queued events are dropped by the reclaim path (`cleanup_task`). Task
+        // ids come from one process-global counter, so an id written down here
+        // can be a live task's id -- and a neighbour's exit then deleted the
+        // first event this case had routed, so the case failed on the
+        // neighbour's timing instead of on the routing it measures. An id
+        // taken from the counter belongs to this case alone: no task is ever
+        // created under it, so no reclaim can reach the queue being read.
+        let first_owner = TaskId::new();
+        let second_owner = TaskId::new();
+
+        let first = std::thread::spawn(move || {
             for i in 0..32u32 {
                 let outcome = super::route_event_to_task(
-                    101,
+                    first_owner.0,
                     InputEvent {
                         kind: InputEventKind::Tap,
                         x: i,
@@ -1435,10 +1680,10 @@ mod tests {
                 assert_ne!(outcome, RouteOutcome::Dropped);
             }
         });
-        let second = std::thread::spawn(|| {
+        let second = std::thread::spawn(move || {
             for i in 0..32u32 {
                 let outcome = super::route_event_to_task(
-                    202,
+                    second_owner.0,
                     InputEvent {
                         kind: InputEventKind::Key,
                         x: i,
@@ -1452,22 +1697,68 @@ mod tests {
         first.join().expect("the first producer must not panic");
         second.join().expect("the second producer must not panic");
 
+        // The events that could not be placed while the pipeline was busy are
+        // parked with their owners and retried here, in the order they were
+        // routed.
+        for _ in 0..1000 {
+            if DEFERRED_ROUTED.lock().len == 0 {
+                break;
+            }
+            super::drain_deferred_routed();
+        }
+
         let mut pipe = INPUT_PIPELINE.lock();
         for i in 0..32u32 {
             let event = pipe
-                .pop_for_task(TaskId(101))
-                .expect("task 101 keeps its own events");
+                .pop_for_task(first_owner)
+                .expect("the first task keeps its own events");
             assert_eq!(event.kind, InputEventKind::Tap);
-            assert_eq!(event.x, i, "task 101's events must arrive in the order they were routed");
+            assert_eq!(event.x, i, "the first task's events must arrive in the order they were routed");
         }
         for i in 0..32u32 {
             let event = pipe
-                .pop_for_task(TaskId(202))
-                .expect("task 202 keeps its own events");
+                .pop_for_task(second_owner)
+                .expect("the second task keeps its own events");
             assert_eq!(event.kind, InputEventKind::Key);
-            assert_eq!(event.x, i, "task 202's events must arrive in the order they were routed");
+            assert_eq!(event.x, i, "the second task's events must arrive in the order they were routed");
         }
-        assert!(pipe.pop_for_task(TaskId(101)).is_none());
-        assert!(pipe.pop_for_task(TaskId(202)).is_none());
+        assert!(pipe.pop_for_task(first_owner).is_none());
+        assert!(pipe.pop_for_task(second_owner).is_none());
+    }
+
+    /// A task that is reclaimed loses the events that were queued for it.
+    ///
+    /// WHY this case is stated on its own: the queue is keyed by task, so the
+    /// reclaim path drops a departed task's events by id. That is the platform
+    /// behaving correctly -- a dead task must not be handed a tap -- and it is
+    /// also why an id belonging to a live task can never be used as a test
+    /// fixture for this queue.
+    #[test]
+    fn a_reclaimed_task_loses_the_events_that_were_queued_for_it() {
+        let _serialized = PIPELINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let owner = TaskId::new();
+        {
+            let mut pipe = INPUT_PIPELINE.lock();
+            let outcome = pipe.route_to_task(
+                owner,
+                InputEvent {
+                    kind: InputEventKind::Tap,
+                    x: 7,
+                    y: 9,
+                    ..InputEvent::EMPTY
+                },
+            );
+            assert_eq!(outcome, RouteOutcome::Queued);
+        }
+
+        assert_eq!(
+            super::cleanup_task(owner),
+            1,
+            "the reclaim must drop exactly the events that were queued for the departed task"
+        );
+        assert!(
+            INPUT_PIPELINE.lock().pop_for_task(owner).is_none(),
+            "a departed task must not be handed an event after its reclaim"
+        );
     }
 }
