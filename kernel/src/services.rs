@@ -1074,6 +1074,71 @@ pub fn heartbeat_for_task(id: ServiceId, task_id: TaskId) -> Result<(), &'static
 }
 
 
+/// The tick at which the supervisor last ran.
+///
+/// WHY it is kept: the supervisor's window is wall-clock, but the platform can
+/// stop running the supervisor -- a kernel-mode storage transfer does exactly
+/// that, because a task inside the kernel is not preempted on this one-CPU
+/// kernel. The gap between two rounds is therefore the measure of the time the
+/// platform was not giving any service the chance to report.
+static LAST_SUPERVISION_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The time the platform was not supervising, in ticks.
+///
+/// WHY it is counted: a registry that says a service is failed without saying
+/// that the platform itself was not running leaves the reader to blame a
+/// service for the platform's silence. The count is what separates the two.
+static PLATFORM_STALL_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// How many supervision rounds found such a gap.
+static PLATFORM_STALL_ROUNDS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The ticks the platform owes the services for a round it did not run.
+///
+/// WHY a gap longer than the heartbeat window is a stall and not ordinary
+/// time: the supervisor runs on every pass of the kernel's main loop, so two
+/// rounds are normally a tick or two apart. A gap longer than the window means
+/// the kernel was not in its loop -- the platform was busy inside a kernel-mode
+/// operation -- and no service could report during it.
+///
+/// WHY the whole gap is credited and not the excess over the window: the
+/// window is the time a service is given to report, and time the platform did
+/// not spend running the supervisor cannot be charged to the services.
+pub(crate) fn platform_stall_credit(previous_round: u64, now: u64) -> u64 {
+    if previous_round == 0 {
+        return 0;
+    }
+    let gap = now.saturating_sub(previous_round);
+    if gap > HEARTBEAT_TIMEOUT_TICKS {
+        gap
+    } else {
+        0
+    }
+}
+
+/// Whether a service's silence is its own.
+///
+/// WHY the credit is subtracted: a service is failed when it had the chance to
+/// report and did not. The chance it had is the window, less the time the
+/// platform was not running.
+pub(crate) fn silence_exceeds(
+    last_report: u64,
+    now: u64,
+    platform_credit: u64,
+    window: u64,
+) -> bool {
+    let age = now.saturating_sub(last_report);
+    age.saturating_sub(platform_credit) > window
+}
+
+/// The time the platform was not supervising, in ticks, and the rounds that found it.
+pub fn platform_stall_accounting() -> (u64, u64) {
+    (
+        PLATFORM_STALL_TICKS.load(Ordering::Relaxed),
+        PLATFORM_STALL_ROUNDS.load(Ordering::Relaxed),
+    )
+}
+
 /// Supervises all registered services and marks missing, terminated, or
 /// heartbeat-stale workers as failed. Recovery remains an explicit PID 1 action.
 /// Best-effort per round: every lock here is `try_lock`, so a contended round
@@ -1084,6 +1149,15 @@ pub fn supervise() {
         None => return,
     };
     let now = crate::interrupts::get_system_ticks();
+    // WHY the round is stamped before any other lock is taken: a round that is
+    // skipped for contention still means the platform was running, so the time
+    // it spent is not a stall and must not be credited to the services.
+    let previous_round = LAST_SUPERVISION_TICKS.swap(now, Ordering::AcqRel);
+    let stall_credit = platform_stall_credit(previous_round, now);
+    if stall_credit > 0 {
+        PLATFORM_STALL_TICKS.fetch_add(stall_credit, Ordering::Relaxed);
+        PLATFORM_STALL_ROUNDS.fetch_add(1, Ordering::Relaxed);
+    }
     let mut sched = match SCHEDULER.try_lock() {
         Some(guard) => guard,
         None => return,
@@ -1098,7 +1172,7 @@ pub fn supervise() {
         let Some(record) = records[idx] else { continue; };
         if record.state == ServiceState::Starting {
             let started = SERVICE_STARTED_AT[idx].load(Ordering::Acquire);
-            states[idx] = Some(if now.saturating_sub(started) > SERVICE_START_TIMEOUT_TICKS {
+            states[idx] = Some(if silence_exceeds(started, now, stall_credit, SERVICE_START_TIMEOUT_TICKS) {
                 ServiceState::Failed
             } else {
                 ServiceState::Starting
@@ -1109,7 +1183,12 @@ pub fn supervise() {
             states[idx] = Some(record.state);
             continue;
         }
-        let stale = now.saturating_sub(SERVICE_HEARTBEATS[idx].load(Ordering::Acquire)) > HEARTBEAT_TIMEOUT_TICKS;
+        let stale = silence_exceeds(
+            SERVICE_HEARTBEATS[idx].load(Ordering::Acquire),
+            now,
+            stall_credit,
+            HEARTBEAT_TIMEOUT_TICKS,
+        );
         let failed = match sched.get_task(record.task) {
             Some(task) => matches!(task.state, crate::task::TaskState::Terminated | crate::task::TaskState::Zombie),
             None => true,
@@ -1236,6 +1315,12 @@ pub fn print_registry_diagnostic() {
         printed += 1;
     }
     crate::serial_println!("[SVC_LIST] END services={}", printed);
+    // WHY the stall is published beside the services: a service that the
+    // registry calls failed while the platform was not running is a statement
+    // about the platform, and a reader that cannot see the platform's silence
+    // has to guess which of the two it is looking at.
+    let (stall_ticks, stall_rounds) = platform_stall_accounting();
+    crate::serial_println!("[SVC_STALL] rounds={} ticks={}", stall_rounds, stall_ticks);
 }
 
 /// Records a userspace service exit in the authoritative service registry.
@@ -1671,6 +1756,73 @@ mod tests {
             heartbeat_refusals(ServiceId::Voice),
             before + 1,
             "a refused report must be counted, or the registry's silence is unexplained"
+        );
+    }
+
+    /// The time the platform did not supervise is not charged to the services.
+    ///
+    /// WHY this exists: a kernel-mode storage transfer does not preempt on this
+    /// one-CPU kernel, so a multi-second read stops the whole device from
+    /// running -- no daemon could report while it was in progress. The
+    /// supervisor's window is wall-clock, so when the platform came back every
+    /// service looked stale and the registry published the entire device as
+    /// failed. The silence was the platform's.
+    #[test]
+    fn a_platform_stall_is_not_charged_to_the_services() {
+        // A round that follows the previous one closely is ordinary time.
+        assert_eq!(
+            platform_stall_credit(1_000, 1_200),
+            0,
+            "two rounds a tick apart are not a stall"
+        );
+        // The first round has no previous round to measure a gap against.
+        assert_eq!(
+            platform_stall_credit(0, 9_000),
+            0,
+            "the first supervision round cannot know that the platform was late"
+        );
+        // A gap longer than the window is the platform's own silence.
+        let credit = platform_stall_credit(1_000, 6_000);
+        assert_eq!(credit, 5_000, "the whole gap is time no service could report in");
+        assert!(
+            !silence_exceeds(1_000, 6_000, credit, HEARTBEAT_TIMEOUT_TICKS),
+            "a service that was fresh at the last round must not be failed for the \\
+             platform's stall"
+        );
+        assert!(
+            silence_exceeds(1_000, 6_000, 0, HEARTBEAT_TIMEOUT_TICKS),
+            "the same silence without a stall is the service's own"
+        );
+        // Silence that was already the service's own is still caught: the
+        // credit covers the platform's gap, not the service's earlier silence.
+        assert!(
+            silence_exceeds(1_000, 6_000, 1_000, HEARTBEAT_TIMEOUT_TICKS),
+            "a service that was already stale before the stall must still be failed"
+        );
+    }
+
+    /// The supervisor credits the platform's stall before it judges a service.
+    ///
+    /// WHY the source is pinned: the credit is a value computed once per round
+    /// and then used for every service, and a round that judged the services
+    /// before it computed the credit would charge the platform's silence to
+    /// them exactly as before.
+    #[test]
+    fn the_supervisor_measures_the_stall_before_it_judges_the_services() {
+        let source = include_str!("services.rs");
+        let start = source
+            .find("pub fn supervise()")
+            .expect("the supervisor must exist");
+        let body = &source[start..];
+        let credit = body
+            .find("platform_stall_credit(")
+            .expect("the round must measure the platform's stall");
+        let judgement = body
+            .find("silence_exceeds(")
+            .expect("the round must judge the services' silence");
+        assert!(
+            credit < judgement,
+            "the stall must be measured before the silence is judged"
         );
     }
 
