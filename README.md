@@ -301,6 +301,7 @@ For experimental bring-up and image documentation, see [docs/PHYSICAL_HARDWARE_F
 - [System Architecture](docs/ARCHITECTURE.md) — deep-dive into microkernel isolation, IPC, and security.
 - [QEMU Phone Platform](docs/QEMU_PHONE_PLATFORM.md) — virtual hardware and transport specification.
 - [RAPP Package Format](docs/RAPP_FORMAT.md) — deterministic binary package specification.
+- [Capability Matrix](docs/CAPABILITY_MATRIX.md) — the authority each native application holds, derived from the kernel's own checks.
 - [Syscall Pointer Safety](docs/SYSCALL_POINTER_SAFETY.md) — memory trust boundary invariants.
 - [System Services](docs/SYSTEM_SERVICES.md) — Isolated userspace service lifecycle and contracts (Ring 3 / EL0 / U-Mode).
 - [Recovery and Secure Updates](docs/RECOVERY_AND_UPDATES.md) — authenticated A/B transactions and rollback.
