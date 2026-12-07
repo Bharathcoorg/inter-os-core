@@ -21,7 +21,7 @@
 //! WHAT THIS DOES NOT CLAIM: this is a first-party implementation with
 //! published-vector tests behind it. It has no third-party audit and no formal
 //! verification behind it, and the repository does not describe it as audited
-//! or as making the device quantum-safe.
+//! or as a guarantee that the device resists a quantum attack.
 
 use crate::sha3::{Shake128, Shake256};
 use crate::zeroize::zeroize_bytes;
