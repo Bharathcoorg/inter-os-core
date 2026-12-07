@@ -222,6 +222,20 @@ class StudioClientTruthTests(unittest.TestCase):
         self.assertIn("statActiveTasks.textContent", self.js)
         self.assertIn("procCountBadge", self.js)
 
+    def test_the_paging_panel_states_the_machines_ram_instead_of_a_constant(self):
+        # WHY: the GUEST PAGING card read "RAM: 1024 MB total" next to a live
+        # CR3 register. The guest never exposes the size of the memory it was
+        # given, and 1024 MB is the modelled phone's RAM, not the machine the
+        # Studio launched, so the card stated a number that was true of neither
+        # the guest nor the host. The telemetry now carries the memory the
+        # machine was launched with, the card prints it, and it prints
+        # "Unavailable" when the Studio cannot say.
+        self.assertNotIn("RAM: 1024 MB total", self.js)
+        self.assertIn("Machine RAM: ${ramLabel}", self.js)
+        self.assertIn("data.ram_mb", self.js)
+        self.assertIn("'Unavailable'", self.js)
+        self.assertIn('t["ram_mb"]', (ROOT / "emulator/server.py").read_text(encoding="utf-8"))
+
     def test_reload_gate_is_geometry_only_and_never_waits_on_a_guest_probe(self):
         # WHY geometry and not a frame: the veil hides a page whose boxes are
         # wrong (a chassis collapsed to 18x37, a back button past the right edge

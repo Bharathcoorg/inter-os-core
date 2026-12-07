@@ -483,9 +483,17 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // 3. System RAM & CR3 Paging
     const cr3 = data.cpu?.registers?.CR3;
+    // WHY the reported number: the guest does not expose the size of the
+    // memory it was given, and the phone profile's RAM belongs to the device
+    // this machine models. The telemetry carries what the Studio launched the
+    // machine with, so the panel states that or nothing.
+    const ramMb = data.ram_mb;
+    const ramLabel = ramMb
+      ? (ramMb % 1024 === 0 ? `${ramMb / 1024} GB` : `${ramMb} MB`)
+      : 'Unavailable';
     if (valRamUsage) {
       valRamUsage.textContent = isAlive
-        ? `RAM: 1024 MB total • CR3: ${cr3 ?? 'Unavailable'}`
+        ? `Machine RAM: ${ramLabel} • CR3: ${cr3 ?? 'Unavailable'}`
         : 'RAM usage unavailable';
     }
     const valHeapStat = document.getElementById('val-heap-stat');

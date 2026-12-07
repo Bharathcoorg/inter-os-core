@@ -5038,6 +5038,12 @@ class StudioAPIHandler(http.server.SimpleHTTPRequestHandler):
                         t["guest_fps"] = None  # platform truth: do not fabricate guest fps unless guest reports actual measurement
                         break
             t["memory"] = extract_real_memory()
+            # WHY the machine's RAM and not the guest's: the guest does not
+            # expose the size of the memory it was given, and the phone profile's
+            # RAM is the modelled device's. This is the memory the Studio
+            # actually launched the machine with, so the panel can state a fact
+            # instead of a constant.
+            t["ram_mb"] = (SUPPORTED_PROFILES.get(active_profile_key) or {}).get("ram")
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')
             self.end_headers()
