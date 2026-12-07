@@ -17,8 +17,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 pub use rapp::{
-    build_rapp, parse_rapp, RappArch, RappError, RappManifest, RAPP_FORMAT_VERSION, RAPP_HEADER_SIZE,
-    RAPP_MAGIC,
+    build_rapp, build_rapp_v5_prefix, parse_rapp, RappArch, RappError, RappManifest,
+    RAPP_FORMAT_VERSION, RAPP_FORMAT_VERSION_V5, RAPP_HEADER_SIZE, RAPP_MAGIC, RAPP_V5_HEADER_SIZE,
 };
 pub use registry::{PackageKind, PackageRegistry, PackageState, PACKAGE_REGISTRY};
 pub use store::{PackageBlobStore, PACKAGE_BLOB_STORE};

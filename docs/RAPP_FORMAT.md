@@ -115,7 +115,7 @@ substitute.
 
 When `parse_rapp(data: &[u8])` executes in the microkernel:
 
-1. **Magic & Format Check**: Asserts `data[0..4] == b"RAPP"` and format version equals `2` (or `3`, or `4`).
+1. **Magic & Format Check**: Asserts `data[0..4] == b"RAPP"` and format version equals `2` (or `3`, or `4`, or `5`).
 2. **Architecture Match**: Rejects binaries if the target architecture does not match the active kernel architecture.
 3. **Exact Buffer Bounds**: Total slice length must strictly equal `0xB4 + 2*N + payload_len` (for v2), `0xB8 + 2*N + dependency_len + payload_len` (for v3), or `0xB8 + 2*N + section_len + payload_len` (for v4). Packages with trailing garbage, truncated payloads, or length mismatches are rejected with `RappError::BufferTooShort`, `RappError::PayloadOverflow`, or `RappError::InvalidPayload`.
 4. **Payload Digest Verification**: Computes the SHA-256 digest over the ELF payload bytes and asserts exact equality with the header `payload_digest`.
@@ -123,6 +123,42 @@ When `parse_rapp(data: &[u8])` executes in the microkernel:
 6. **Canonical Signature Verification**:
    - The signing message is reconstructed by copying the header with the 64-byte signature field (`0x70..0xB0`) set to zero, followed by the capability array, followed by the signed section (the dependency table for v3, the dependency and intent tables for v4), followed by the ELF payload bytes.
    - The signature is verified using `ed25519_dalek::Verifier`. Packages with zeroed, corrupt, or invalid signatures are rejected with `RappError::SignatureInvalid`.
+
+### RAPP v5: the hybrid-signed container
+
+RAPP v5 is a separate format with a separate parser
+(`parse_rapp_v5` in `kernel/src/package/rapp.rs`), not an extension of the
+layouts above. Its header is `0xDC` bytes and it ends with the versioned
+hybrid signature envelope.
+
+| Offset | Size | Field |
+| :--- | :--- | :--- |
+| `0x00` | 4 | magic `RAPP` |
+| `0x04` | 2 | format version (5) |
+| `0x06` | 2 | architecture |
+| `0x08` | 32 | package id |
+| `0x28` | 32 | publisher key (Ed25519) |
+| `0x48` | 6 | version (major, minor, patch) |
+| `0x4E` | 2 | capability count |
+| `0x50` | 32 | payload digest (SHA-256 of the payload) |
+| `0x70` | 64 | reserved, zero (the signatures live in the envelope) |
+| `0xB0` | 4 | payload length |
+| `0xB4` | 4 | signed-section length (dependency table, intent table) |
+| `0xB8` | 4 | envelope length |
+| `0xBC` | 32 | covered-package digest |
+| `0xDC` | .. | capability table, signed section, payload, envelope |
+
+The container length must be exactly `0xDC + 2*N + section_len + payload_len +
+envelope_len`. The verifier recomputes the covered-package digest over every
+byte before the envelope with the digest field itself skipped, and refuses the
+container when the recomputed digest differs
+(`RappError::PackageDigestMismatch`). The envelope must then carry an Ed25519
+signature over that digest **and** an ML-DSA-65 signature over it, both
+verified independently under the device's own policy; a weaker signature is
+never accepted in place of the one that is missing, and an envelope that names
+an algorithm outside the device's permitted set is refused rather than
+ignored. The cryptographic architecture and the exact semantics are in
+[Cryptography Architecture](CRYPTOGRAPHY_ARCHITECTURE.md), Section 3.5.
 
 ---
 

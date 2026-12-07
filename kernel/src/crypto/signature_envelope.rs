@@ -116,6 +116,26 @@ pub fn policy_for(class: ArtifactClass) -> SignaturePolicy {
     target_policy_for(class)
 }
 
+/// Returns the device-owned [`SignaturePolicy`] enforced for a native `.rapp`
+/// package envelope.
+///
+/// WHY THIS POLICY IS STRICTER THAN THE GENERIC HYBRID POLICY: the generic
+/// hybrid policy deliberately permits several algorithms so that an envelope
+/// naming one of them is not refused merely for naming it. A package envelope
+/// has no such tolerance: a package that carries an algorithm the device did
+/// not ask for is refused rather than ignored, because an ignored entry is an
+/// entry whose signature was never verified and whose key was never resolved.
+///
+/// The required set is Ed25519 plus ML-DSA-65, and both are verified
+/// independently. A weaker signature is never accepted as a substitute for the
+/// one that is missing.
+pub fn rapp_package_policy() -> SignaturePolicy {
+    SignaturePolicy::new(
+        &[SignatureAlgorithm::Ed25519, SignatureAlgorithm::MlDsa65],
+        &[SignatureAlgorithm::Ed25519, SignatureAlgorithm::MlDsa65],
+    )
+}
+
 /// Returns the subset of `policy.required()` that this kernel build cannot
 /// verify.
 ///
@@ -179,12 +199,32 @@ pub fn key_id_for_ed25519_key(pubkey: &[u8; PUBLIC_KEY_LEN]) -> [u8; KEY_ID_LEN]
 #[derive(Clone, Copy, Debug)]
 pub struct KernelSignatureVerifier {
     class: ArtifactClass,
+    bound_classical_key: Option<[u8; 32]>,
 }
 
 impl KernelSignatureVerifier {
     /// Creates a verifier bound to the trust domain of `class`.
     pub const fn new(class: ArtifactClass) -> Self {
-        Self { class }
+        Self {
+            class,
+            bound_classical_key: None,
+        }
+    }
+
+    /// Creates a verifier whose classical signature is checked against one
+    /// named publisher key.
+    ///
+    /// WHY the key is bound rather than looked up: an artifact states which
+    /// publisher signed it, and the envelope's classical signature has to be
+    /// that publisher's signature. Resolving the key from the trust store
+    /// instead would admit an envelope signed by a *different* trusted
+    /// publisher, and the header's publisher field would then be a claim
+    /// nobody checked.
+    pub const fn with_classical_key(class: ArtifactClass, publisher_key: [u8; 32]) -> Self {
+        Self {
+            class,
+            bound_classical_key: Some(publisher_key),
+        }
     }
 
     /// Returns the artifact class this verifier is bound to.
@@ -262,10 +302,25 @@ impl SignatureVerifier for KernelSignatureVerifier {
                 let Ok(sig_bytes): Result<&[u8; SIGNATURE_LEN], _> = signature.try_into() else {
                     return false;
                 };
-                let Some(pubkey) = self.resolve_trusted_ed25519_key(key_id) else {
-                    return false;
-                };
-                verify_signature_with_key(&pubkey, message, sig_bytes)
+                match self.bound_classical_key {
+                    Some(publisher_key) => {
+                        // WHY the identifier is checked as well as the key: the
+                        // envelope names the key it was signed with, and an
+                        // envelope whose name does not match the key the
+                        // artifact names is an envelope about a different
+                        // publisher.
+                        if !constant_time_eq_32(&key_id_for_ed25519_key(&publisher_key), key_id) {
+                            return false;
+                        }
+                        verify_signature_with_key(&publisher_key, message, sig_bytes)
+                    }
+                    None => {
+                        let Some(pubkey) = self.resolve_trusted_ed25519_key(key_id) else {
+                            return false;
+                        };
+                        verify_signature_with_key(&pubkey, message, sig_bytes)
+                    }
+                }
             }
             SignatureAlgorithm::MlDsa65 => {
                 let Some(key) = self.resolve_trusted_pq_key(key_id, SignatureAlgorithm::MlDsa65)
@@ -326,24 +381,58 @@ pub fn verify_envelope_with_policy(
     let verifier = KernelSignatureVerifier::new(class);
     match policy.verify(envelope, expected_digest, &verifier) {
         Ok(report) => Ok(report),
-        Err(SignatureError::SignatureInvalid) => {
-            let unsupported = unsupported_required_algorithms(policy);
-            for algorithm in [
-                SignatureAlgorithm::MlDsa65,
-                SignatureAlgorithm::SlhDsa128s,
-                SignatureAlgorithm::MlDsa87,
-                SignatureAlgorithm::EcdsaP256Sha256,
-            ] {
-                if unsupported.contains(algorithm)
-                    && envelope.present_algorithms().contains(algorithm)
-                {
-                    return Err(VerificationError::UnsupportedRequiredAlgorithm(algorithm));
-                }
-            }
-            Err(VerificationError::Policy(SignatureError::SignatureInvalid))
-        }
-        Err(err) => Err(VerificationError::Policy(err)),
+        Err(err) => Err(classify_policy_error(policy, envelope, err)),
     }
+}
+
+/// Verifies a package envelope whose classical signature must be the
+/// publisher key the artifact names.
+///
+/// WHY this is a separate entry point: the package header states which
+/// publisher signed the container, and the envelope's classical signature is
+/// checked against that key instead of against any trusted key the envelope
+/// happens to name. The post-quantum half is still resolved from the device's
+/// own post-quantum trust store, so the artifact never chooses the root its
+/// post-quantum signature is checked against.
+pub fn verify_package_envelope(
+    class: ArtifactClass,
+    policy: &SignaturePolicy,
+    envelope: &SignatureEnvelope,
+    expected_digest: &[u8; DIGEST_LEN],
+    publisher_key: &[u8; 32],
+) -> Result<ProtectionReport, VerificationError> {
+    let verifier = KernelSignatureVerifier::with_classical_key(class, *publisher_key);
+    match policy.verify(envelope, expected_digest, &verifier) {
+        Ok(report) => Ok(report),
+        Err(err) => Err(classify_policy_error(policy, envelope, err)),
+    }
+}
+
+/// Turns a policy refusal into the seam's own error.
+///
+/// WHY the unimplemented-algorithm case is separated: a signature that does not
+/// verify because this build cannot verify that scheme is a different fault
+/// from a signature that does not verify because it is wrong, and a caller
+/// that is told the wrong one is told the wrong thing about what to fix.
+fn classify_policy_error(
+    policy: &SignaturePolicy,
+    envelope: &SignatureEnvelope,
+    err: SignatureError,
+) -> VerificationError {
+    if err == SignatureError::SignatureInvalid {
+        let unsupported = unsupported_required_algorithms(policy);
+        for algorithm in [
+            SignatureAlgorithm::MlDsa65,
+            SignatureAlgorithm::SlhDsa128s,
+            SignatureAlgorithm::MlDsa87,
+            SignatureAlgorithm::EcdsaP256Sha256,
+        ] {
+            if unsupported.contains(algorithm) && envelope.present_algorithms().contains(algorithm) {
+                return VerificationError::UnsupportedRequiredAlgorithm(algorithm);
+            }
+        }
+    }
+    VerificationError::Policy(err)
 }
 
 #[cfg(test)]

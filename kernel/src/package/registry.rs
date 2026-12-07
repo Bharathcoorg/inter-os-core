@@ -1062,6 +1062,7 @@ mod tests {
             dependencies: Vec::new(),
             intents: Vec::new(),
             trust_state: TrustState::Trusted,
+            protection: interos_pqc::ProtectionLevel::ClassicalOnly,
         }
     }
 

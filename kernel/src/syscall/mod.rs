@@ -1511,7 +1511,7 @@ fn verify_package_bytes_in(
     if file_buf.is_empty() { return Err(SyscallResult::InvalidArguments); }
 
     let manifest = parse_rapp(&file_buf).map_err(|e| match e {
-        RappError::DigestMismatch | RappError::SignatureInvalid | RappError::PublisherUntrusted | RappError::PublisherRevoked | RappError::PackageRevoked | RappError::InvalidPublisherKey => SyscallResult::IntegrityViolation,
+        RappError::DigestMismatch | RappError::SignatureInvalid | RappError::PublisherUntrusted | RappError::PublisherRevoked | RappError::PackageRevoked | RappError::InvalidPublisherKey | RappError::PackageDigestMismatch | RappError::EnvelopeRejected(_) => SyscallResult::IntegrityViolation,
         _ => SyscallResult::InvalidArguments,
     })?;
     Ok((manifest, file_buf))
@@ -4773,7 +4773,7 @@ pub fn sys_package_install(_cap_slot: usize, pkg_id: &str, user_consent: bool) -
     if rapp.is_empty() { return Err(SyscallResult::InvalidArguments); }
 
     let verified = parse_rapp(&rapp).map_err(|e| match e {
-        RappError::DigestMismatch | RappError::SignatureInvalid | RappError::PublisherUntrusted | RappError::PublisherRevoked | RappError::PackageRevoked | RappError::InvalidPublisherKey => SyscallResult::IntegrityViolation,
+        RappError::DigestMismatch | RappError::SignatureInvalid | RappError::PublisherUntrusted | RappError::PublisherRevoked | RappError::PackageRevoked | RappError::InvalidPublisherKey | RappError::PackageDigestMismatch | RappError::EnvelopeRejected(_) => SyscallResult::IntegrityViolation,
         _ => SyscallResult::InvalidArguments,
     })?;
 

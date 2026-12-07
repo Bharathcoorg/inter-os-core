@@ -1014,8 +1014,9 @@ fn handle_rapp_command(s: &str) -> bool {
             if !verified.intents.is_empty() {
                 crate::content::INTENT_REGISTRY.lock().register(&verified.package_id, &verified.intents);
             }
-            serial_println!("[RAPP_HOST] INSTALLED id={} version={}.{}.{}",
-                verified.package_id, verified.version.0, verified.version.1, verified.version.2);
+            serial_println!("[RAPP_HOST] INSTALLED id={} version={}.{}.{} protection={}",
+                verified.package_id, verified.version.0, verified.version.1, verified.version.2,
+                verified.protection.name());
         } else {
             if let Some(previous) = previous_blob {
                 let _ = crate::package::PACKAGE_BLOB_STORE.lock().put(&previous.package_id, previous.version, &previous.bytes);

@@ -14,8 +14,9 @@ Usage:
   python tools/interos.py test [--target unit|kernel|x86_64|aarch64|riscv64|qemu|lifecycle|contracts|security|stress|recovery|persistence|storage_recovery|watchdog|ota|inference|fault_containment|audio|smartphone|all]
   python tools/interos.py new <app_name> [--template basic|sensor]
   python tools/interos.py package <app_name> [--output dist/<app_name>.rapp]
+  python tools/interos.py package-v5 <app_name> [--output dist/<app_name>.rapp]
   python tools/interos.py sign <package_or_file> [--key <key_path>]
-  python tools/interos.py verify <package.rapp>
+  python tools/interos.py verify <package.rapp> [--pq-root <mldsa65_public_key>]
   python tools/interos.py install <package_path> [--port 4300]
   python tools/interos.py trust <package.rapp> [--publisher developer] [--port 4300]
   python tools/interos.py run <app_name> [--target x86_64-unknown-none] [--port 4300]
@@ -1369,6 +1370,347 @@ def _rapp_v4_encode(manifest_data, publisher_key, signature, payload, arch_name=
     return bytes(header) + section + payload
 
 
+# =============================================================================
+# RAPP v5: the hybrid-signed container
+# =============================================================================
+# WHY THE HOST ENCODER EXISTS: the kernel admits a v5 container only when the
+# envelope at its end carries an Ed25519 signature and an ML-DSA-65 signature
+# over the same package digest, so the tool that builds a package has to write
+# that byte layout exactly. The offsets below are the kernel's
+# (kernel/src/package/rapp.rs), and the contract test pins them against the
+# kernel source.
+RAPP_V5_FORMAT_VERSION = 5
+RAPP_V5_HEADER_SIZE = 0xDC
+RAPP_V5_ENVELOPE_LEN_OFFSET = 0xB8
+RAPP_V5_PACKAGE_DIGEST_OFFSET = 0xBC
+RAPP_V5_PACKAGE_DIGEST_LEN = 32
+RAPP_V5_PAYLOAD_DIGEST_OFFSET = 0x50
+RAPP_V5_PAYLOAD_LEN_OFFSET = 0xB0
+RAPP_V5_SECTION_LEN_OFFSET = 0xB4
+RAPP_V5_CAP_COUNT_OFFSET = 0x4E
+RAPP_V5_PUBLISHER_KEY_OFFSET = 0x28
+RAPP_SIGNATURE_OFFSET = 0x70
+RAPP_SIGNATURE_SIZE = 64
+
+# The signature envelope (crates/interos-pqc/src/envelope.rs).
+ENVELOPE_MAGIC = b"IOSQ"
+ENVELOPE_VERSION = 1
+ENVELOPE_HEADER_LEN = 40
+ENVELOPE_SIGNING_DOMAIN = b"INTEROS-SIG-ENV-V1"
+ENVELOPE_KEY_ID_LEN = 32
+ENVELOPE_DIGEST_LEN = 32
+ENVELOPE_MAX_SIGNATURES = 4
+ENVELOPE_ALGORITHM_ED25519 = 1
+ENVELOPE_ALGORITHM_MLDSA65 = 2
+ED25519_SIGNATURE_LEN = 64
+MLDSA65_SIGNATURE_LEN = 3309
+MLDSA65_PUBLIC_KEY_LEN = 1952
+
+
+def _rapp_v5_manifest_fields(manifest_data, arch_name=None):
+    """The identity, version and capability table a v5 container carries.
+
+    WHY THE RULES ARE STATED AGAIN HERE: the v2 and v4 encoders enforce the
+    same rules in their own bodies, and a container whose identity the kernel
+    refuses is a package the publisher cannot install.
+    """
+    arch_map = {"x86_64": 0, "aarch64": 1, "riscv64": 2}
+    arch_name = arch_name or manifest_data.get("architecture", "x86_64")
+    if arch_name not in arch_map:
+        raise ValueError(f"Unsupported architecture: {arch_name}")
+    version = tuple(int(x) for x in str(manifest_data["version"]).split("."))
+    if len(version) != 3 or any(x < 0 or x > 65535 for x in version):
+        raise ValueError("version must be MAJOR.MINOR.PATCH with u16 components")
+    caps = [RAPP_CAPABILITY_IDS[p] for p in manifest_data.get("permissions", [])]
+    if len(set(caps)) != len(caps):
+        raise ValueError("duplicate capability permissions are not allowed")
+    if len(caps) > 1024:
+        raise ValueError("too many capabilities")
+    caps.sort()
+    pkg = manifest_data["id"].encode("utf-8")
+    if not pkg or len(pkg) > 32:
+        raise ValueError("package id must be 1..32 UTF-8 bytes")
+    # WHY THE KERNEL'S OWN IDENTIFIER RULES: the kernel refuses an id that
+    # holds a path separator, a parent reference or a NUL byte, because the id
+    # names a path in the package store.
+    if b"\0" in pkg or b"/" in pkg or b"\\" in pkg or b".." in pkg:
+        raise ValueError("package id must not hold a separator, '..' or a NUL byte")
+    return pkg, version, caps, arch_map[arch_name]
+
+
+def _rapp_v5_package_digest(data, covered_end):
+    """The digest a v5 container's envelope signs.
+
+    WHY THE DIGEST FIELD IS LEFT OUT OF ITS OWN INPUT: the field holds the
+    digest, so hashing it as it stands would hash a value that is only known
+    after the hash is computed. The field is skipped and the verifier
+    recomputes the digest and compares it with the field.
+    """
+    hasher = hashlib.sha256()
+    hasher.update(data[:RAPP_V5_PACKAGE_DIGEST_OFFSET])
+    hasher.update(data[RAPP_V5_PACKAGE_DIGEST_OFFSET + RAPP_V5_PACKAGE_DIGEST_LEN:covered_end])
+    return hasher.digest()
+
+
+def _rapp_v5_signed_section(intents):
+    """The signed section a v5 container carries: the dependency and intent tables.
+
+    WHY THE LENGTHS COME FIRST: a reader has to know where the dependency
+    table ends before it can read the intent table, and the lengths are what
+    tell it. The kernel reads the same section in a v4 container.
+    """
+    intent_table = _rapp_intent_table({"intents": intents or {}})
+    dep_table = b"\0\0"
+    return (
+        len(dep_table).to_bytes(4, "little")
+        + len(intent_table).to_bytes(4, "little")
+        + dep_table
+        + intent_table
+    )
+
+
+def _rapp_v5_encode_prefix(package_id, publisher_key, version, arch_id, capabilities,
+                           intents, payload, envelope_len):
+    """Lays out a v5 container up to the envelope trailer.
+
+    WHY THE BUILDER IS SPLIT FROM THE SIGNING: the container's digest covers
+    the envelope's length, and the envelope's signatures cover the container's
+    digest, so the container has to be laid out before it can be signed and
+    signed before it can be final.
+    """
+    digest = hashlib.sha256(payload).digest()
+    section = _rapp_v5_signed_section(intents)
+    header = bytearray()
+    header += b"RAPP" + RAPP_V5_FORMAT_VERSION.to_bytes(2, "little") + arch_id.to_bytes(2, "little")
+    header += package_id.ljust(32, b"\0")
+    header += publisher_key
+    header += version[0].to_bytes(2, "little") + version[1].to_bytes(2, "little") + version[2].to_bytes(2, "little")
+    header += len(capabilities).to_bytes(2, "little")
+    header += digest
+    # WHY THE INLINE SIGNATURE IS EMPTY IN v5: the container's signatures live
+    # in the envelope, and a second copy of a signature in the header would be
+    # a second thing to keep in step with the first.
+    header += b"\0" * RAPP_SIGNATURE_SIZE
+    header += len(payload).to_bytes(4, "little")
+    header += len(section).to_bytes(4, "little")
+    header += envelope_len.to_bytes(4, "little")
+    header += b"\0" * RAPP_V5_PACKAGE_DIGEST_LEN
+    for cap in capabilities:
+        header += cap.to_bytes(2, "little")
+    prefix = bytes(header) + section + payload
+    return prefix, _rapp_v5_package_digest(prefix, len(prefix))
+
+
+def _signature_envelope_signed_message(payload_digest, entries):
+    """The message every signature in an envelope covers.
+
+    WHY THE SIGNATURE BYTES ARE NOT IN THE MESSAGE: the message carries each
+    entry's header -- algorithm, key id and signature length -- so the
+    algorithm list and the key list are bound into every signature, and the
+    signature bytes are checked separately. An attacker who removes a
+    signature or swaps an algorithm identifier invalidates every signature in
+    the envelope.
+    """
+    message = bytearray()
+    message += ENVELOPE_SIGNING_DOMAIN
+    message += b"\0"
+    message += ENVELOPE_MAGIC
+    message += bytes([ENVELOPE_VERSION])
+    message += bytes([len(entries)])
+    message += (0).to_bytes(2, "little")
+    message += payload_digest
+    for algorithm, key_id, signature_len in entries:
+        message += algorithm.to_bytes(2, "little")
+        message += key_id
+        message += signature_len.to_bytes(2, "little")
+    return bytes(message)
+
+
+def _signature_envelope_bytes(payload_digest, entries):
+    """The envelope trailer: the header, then one entry per signature."""
+    out = bytearray()
+    out += ENVELOPE_MAGIC
+    out += bytes([ENVELOPE_VERSION])
+    out += bytes([len(entries)])
+    out += (0).to_bytes(2, "little")
+    out += payload_digest
+    for algorithm, key_id, signature in entries:
+        out += algorithm.to_bytes(2, "little")
+        out += key_id
+        out += len(signature).to_bytes(2, "little")
+        out += signature
+    return bytes(out)
+
+
+def _parse_signature_envelope(data):
+    """Parses an envelope trailer and returns (payload_digest, entries).
+
+    WHY THE PARSER IS TOTAL AND EXACT: an envelope is attacker-controlled
+    input, so every field is bounds-checked, the count of signatures is
+    bounded, and bytes after the last signature are a refusal rather than
+    something to ignore.
+    """
+    if len(data) < ENVELOPE_HEADER_LEN:
+        raise ValueError("the envelope is shorter than its header")
+    if data[:4] != ENVELOPE_MAGIC:
+        raise ValueError("the envelope does not begin with its magic")
+    if data[4] != ENVELOPE_VERSION:
+        raise ValueError("the envelope names an unknown format version")
+    count = data[5]
+    if count == 0 or count > ENVELOPE_MAX_SIGNATURES:
+        raise ValueError("the envelope names no algorithm or too many")
+    if int.from_bytes(data[6:8], "little") != 0:
+        raise ValueError("the envelope sets a flag this implementation does not define")
+    payload_digest = data[8:ENVELOPE_HEADER_LEN]
+    entries = []
+    cursor = ENVELOPE_HEADER_LEN
+    for _ in range(count):
+        if cursor + 2 + ENVELOPE_KEY_ID_LEN + 2 > len(data):
+            raise ValueError("the envelope is shorter than one entry")
+        algorithm = int.from_bytes(data[cursor:cursor + 2], "little")
+        key_id = data[cursor + 2:cursor + 2 + ENVELOPE_KEY_ID_LEN]
+        cursor += 2 + ENVELOPE_KEY_ID_LEN
+        signature_len = int.from_bytes(data[cursor:cursor + 2], "little")
+        cursor += 2
+        if cursor + signature_len > len(data):
+            raise ValueError("the envelope is shorter than one signature")
+        signature = data[cursor:cursor + signature_len]
+        cursor += signature_len
+        if any(entry[0] == algorithm for entry in entries):
+            raise ValueError("the envelope names one algorithm twice")
+        entries.append((algorithm, key_id, signature))
+    if cursor != len(data):
+        raise ValueError("the bytes continue past the end of the envelope")
+    return payload_digest, entries
+
+
+def build_rapp_v5_container(manifest_data, ed25519_private_key, mldsa65_private_key,
+                            payload, arch_name=None):
+    """Builds a hybrid-signed RAPP v5 container and the trust material for it.
+
+    WHY BOTH SIGNATURES COVER THE SAME MESSAGE: the envelope's signed message
+    carries the algorithm list and the key list, so a signature that covered
+    only its own algorithm would leave the other one outside its coverage.
+    Both signatures are therefore computed over the one message the finished
+    envelope describes.
+
+    Returns a dict holding:
+      package              the container bytes
+      publisher_key        the Ed25519 public key the container names
+      mldsa65_public_key   the ML-DSA-65 public key the device has to install
+      ed25519_key_id       the identifier the envelope names the Ed25519 key by
+      mldsa65_key_id       the identifier the envelope names the ML-DSA-65 key by
+      package_digest       the digest the envelope signs
+      envelope             the trailer bytes
+    """
+    package_id, version, capabilities, arch_id = _rapp_v5_manifest_fields(manifest_data, arch_name)
+    publisher_key = ed25519_private_key.public_key().public_bytes_raw()
+    if len(publisher_key) != 32:
+        raise ValueError("the Ed25519 public key must be 32 bytes")
+    mldsa65_public_key = mldsa65_private_key.public_key().public_bytes_raw()
+    if len(mldsa65_public_key) != MLDSA65_PUBLIC_KEY_LEN:
+        raise ValueError(f"the ML-DSA-65 public key must be {MLDSA65_PUBLIC_KEY_LEN} bytes")
+    ed25519_key_id = hashlib.sha256(publisher_key).digest()
+    mldsa65_key_id = hashlib.sha256(mldsa65_public_key).digest()
+    envelope_len = (
+        ENVELOPE_HEADER_LEN
+        + (2 + ENVELOPE_KEY_ID_LEN + 2 + ED25519_SIGNATURE_LEN)
+        + (2 + ENVELOPE_KEY_ID_LEN + 2 + MLDSA65_SIGNATURE_LEN)
+    )
+    prefix, package_digest = _rapp_v5_encode_prefix(
+        package_id, publisher_key, version, arch_id, capabilities,
+        manifest_data.get("intents"), payload, envelope_len,
+    )
+    message = _signature_envelope_signed_message(package_digest, [
+        (ENVELOPE_ALGORITHM_ED25519, ed25519_key_id, ED25519_SIGNATURE_LEN),
+        (ENVELOPE_ALGORITHM_MLDSA65, mldsa65_key_id, MLDSA65_SIGNATURE_LEN),
+    ])
+    ed25519_signature = ed25519_private_key.sign(message)
+    mldsa65_signature = mldsa65_private_key.sign(message)
+    if len(ed25519_signature) != ED25519_SIGNATURE_LEN:
+        raise ValueError("the Ed25519 signature is not 64 bytes")
+    if len(mldsa65_signature) != MLDSA65_SIGNATURE_LEN:
+        raise ValueError(f"the ML-DSA-65 signature is not {MLDSA65_SIGNATURE_LEN} bytes")
+    envelope = _signature_envelope_bytes(package_digest, [
+        (ENVELOPE_ALGORITHM_ED25519, ed25519_key_id, ed25519_signature),
+        (ENVELOPE_ALGORITHM_MLDSA65, mldsa65_key_id, mldsa65_signature),
+    ])
+    if len(envelope) != envelope_len:
+        raise ValueError("the envelope is not the length the header declares")
+    container = bytearray(prefix)
+    container[RAPP_V5_PACKAGE_DIGEST_OFFSET:
+              RAPP_V5_PACKAGE_DIGEST_OFFSET + RAPP_V5_PACKAGE_DIGEST_LEN] = package_digest
+    container += envelope
+    return {
+        "package": bytes(container),
+        "publisher_key": publisher_key,
+        "mldsa65_public_key": mldsa65_public_key,
+        "ed25519_key_id": ed25519_key_id,
+        "mldsa65_key_id": mldsa65_key_id,
+        "package_digest": package_digest,
+        "envelope": envelope,
+    }
+
+
+def _load_or_create_ed25519_key(key_path):
+    """Loads the developer's Ed25519 signing key, creating it once if absent.
+
+    WHY THE SAME FILE THE v2/v4 PATH USES: a publisher that signs one package
+    with one key is a publisher the device can trust once.
+    """
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+    if key_path.exists():
+        raw = key_path.read_bytes()
+        try:
+            return serialization.load_pem_private_key(raw, password=None)
+        except ValueError:
+            return ed25519.Ed25519PrivateKey.from_private_bytes(raw)
+    key_path.parent.mkdir(parents=True, exist_ok=True)
+    priv_key = ed25519.Ed25519PrivateKey.generate()
+    key_path.write_bytes(priv_key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+    ))
+    log(f"Generated developer Ed25519 signing key at {key_path}")
+    return priv_key
+
+
+def _load_or_create_mldsa65_key(key_path):
+    """Loads the developer's ML-DSA-65 signing key, creating it once if absent.
+
+    WHY THE KEY IS A 32-BYTE SEED: it is the whole private key, and the
+    cryptography library rebuilds the key pair from it.
+    """
+    from cryptography.hazmat.primitives.asymmetric import mldsa
+    if key_path.exists():
+        seed = key_path.read_bytes()
+        if len(seed) != 32:
+            raise ValueError(f"the ML-DSA-65 seed at {key_path} must be 32 bytes, got {len(seed)}")
+        return mldsa.MLDSA65PrivateKey.from_seed_bytes(seed)
+    key_path.parent.mkdir(parents=True, exist_ok=True)
+    priv_key = mldsa.MLDSA65PrivateKey.generate()
+    key_path.write_bytes(priv_key.private_bytes_raw())
+    log(f"Generated developer ML-DSA-65 signing key at {key_path}")
+    return priv_key
+
+
+def _print_pq_trust_commands(public_key, publisher="developer", chunk_bytes=24):
+    """Prints the device-console commands that install an ML-DSA-65 trust root.
+
+    WHY THE COMMANDS ARE PRINTED RATHER THAN SENT: the root is installed over
+    the DEBUG-ONLY COM1 path (kernel/src/serial.rs), because the console
+    carries no capability and cannot mint a root in a production image. The
+    chunk is 24 bytes because the console refuses a hex chunk longer than 48
+    characters.
+    """
+    log("Device trust-root provisioning (COM1, a debug-control-plane image only):")
+    log(f"  PQ_TRUST_BEGIN PACKAGE MLDSA65 {publisher}")
+    for offset in range(0, len(public_key), chunk_bytes):
+        chunk = public_key[offset:offset + chunk_bytes]
+        log(f"  PQ_TRUST_CHUNK {offset} {chunk.hex()}")
+    log("  PQ_TRUST_COMMIT")
+
+
 def cmd_pack(args):
     app_name = args.name.lower().replace("-", "_")
     app_dir = APPS_DIR / app_name
@@ -1468,18 +1810,254 @@ def cmd_pack(args):
     return 0
 
 
+# =============================================================================
+# COMMAND: package-v5
+# =============================================================================
+def cmd_package_v5(args):
+    """Builds a hybrid-signed RAPP v5 package and the trust material for it.
+
+    WHY A SEPARATE COMMAND: the v2/v4 path signs one Ed25519 signature over
+    the container, and the v5 container carries a versioned envelope whose two
+    signatures cover one digest. Changing the older path would have changed
+    the bytes every published package already has.
+    """
+    app_name = (getattr(args, "name", None) or "").lower().replace("-", "_")
+    manifest_file = getattr(args, "manifest", None)
+    manifest_file = Path(manifest_file) if manifest_file else None
+    if manifest_file is None:
+        if not app_name:
+            log_error("Give an app name or --manifest")
+            return 1
+        manifest_file = APPS_DIR / app_name / "manifest.json"
+    if not manifest_file.exists():
+        log_error(f"manifest.json missing at {manifest_file}")
+        return 1
+    try:
+        manifest_data = json.loads(manifest_file.read_text(encoding="utf-8"))
+    except Exception as e:
+        log_error(f"Invalid JSON in {manifest_file}: {e}")
+        return 1
+    # The same schema harmonisation the v2/v4 path applies, so one manifest
+    # describes one package in every format.
+    if "id" not in manifest_data and "app_id" in manifest_data:
+        manifest_data["id"] = manifest_data["app_id"]
+    if "permissions" not in manifest_data and "capabilities" in manifest_data:
+        manifest_data["permissions"] = manifest_data["capabilities"]
+    for field in ("id", "version", "permissions"):
+        if field not in manifest_data:
+            log_error(f"Manifest missing required field: {field}")
+            return 1
+    if not isinstance(manifest_data.get("permissions"), list):
+        log_error("Manifest field 'permissions' must be a list")
+        return 1
+    for s_field in ("id", "version"):
+        if not isinstance(manifest_data.get(s_field), str):
+            log_error(f"Manifest field '{s_field}' must be a string")
+            return 1
+
+    payload_path = getattr(args, "payload", None)
+    payload_path = Path(payload_path) if payload_path else None
+    if payload_path is None:
+        if not app_name:
+            log_error("Give --payload when no app name is given")
+            return 1
+        app_dir = APPS_DIR / app_name
+        bin_dir = app_dir / "bin"
+        raw_ep = manifest_data.get("entrypoint", f"{app_name}.elf")
+        if isinstance(raw_ep, dict):
+            ep_name = raw_ep.get("backend") or raw_ep.get("binary") or raw_ep.get("elf") or f"{app_name}.elf"
+            entrypoint = Path(ep_name).name
+        elif isinstance(raw_ep, str):
+            entrypoint = Path(raw_ep).name
+        else:
+            entrypoint = f"{app_name}.elf"
+        payload_path = bin_dir / entrypoint
+        if not payload_path.exists():
+            build_ret = cmd_build(argparse.Namespace(name=app_name, target=None, arch="x86_64-unknown-none"))
+            if build_ret != 0:
+                return build_ret
+            elf_candidates = list(bin_dir.glob("*.elf")) if bin_dir.exists() else []
+            if elf_candidates:
+                payload_path = elf_candidates[0]
+            else:
+                log_error(f"No ELF payload {entrypoint} found in app/bin after the build")
+                return 1
+    if not payload_path.exists():
+        log_error(f"ELF payload not found: {payload_path}")
+        return 1
+    payload = payload_path.read_bytes()
+
+    try:
+        from cryptography.hazmat.primitives.asymmetric import ed25519, mldsa  # noqa: F401
+    except ImportError as e:
+        log_error(f"Python 'cryptography' library with Ed25519 and ML-DSA-65 required: {e}")
+        return 1
+
+    key_dir = Path.home() / ".interos"
+    ed_key_path = Path(args.ed_key) if getattr(args, "ed_key", None) else key_dir / "developer_ed25519.key"
+    pq_key_path = Path(args.pq_key) if getattr(args, "pq_key", None) else key_dir / "developer_mldsa65.key"
+    try:
+        ed_key = _load_or_create_ed25519_key(ed_key_path)
+        pq_key = _load_or_create_mldsa65_key(pq_key_path)
+        built = build_rapp_v5_container(
+            manifest_data, ed_key, pq_key, payload, getattr(args, "arch", None)
+        )
+    except Exception as e:
+        log_error(f"RAPP v5 signing failed: {e}")
+        return 1
+
+    output = Path(getattr(args, "output", None) or DIST_DIR / f"{app_name or 'package'}.rapp")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_bytes(built["package"])
+    # WHY THE TRUST ROOT IS WRITTEN NEXT TO THE CONTAINER: the device cannot
+    # admit this package until the owner installs the ML-DSA-65 root, and the
+    # root is the one piece of the journey the operator has to carry by hand.
+    trust_root = Path(getattr(args, "trust_root", None) or f"{output}.mldsa65.pub")
+    trust_root.parent.mkdir(parents=True, exist_ok=True)
+    trust_root.write_bytes(built["mldsa65_public_key"])
+
+    log_success(f"RAPP v5 package created: {output} ({len(built['package'])} bytes)")
+    log(f"  • Publisher key (Ed25519): {built['publisher_key'].hex()}")
+    log(f"  • Ed25519 key id: {built['ed25519_key_id'].hex()}")
+    log(f"  • ML-DSA-65 key id: {built['mldsa65_key_id'].hex()}")
+    log(f"  • ML-DSA-65 trust root: {trust_root} ({len(built['mldsa65_public_key'])} bytes)")
+    log(f"  • Package digest: {built['package_digest'].hex()}")
+    log(f"  • Architecture: {manifest_data.get('architecture', 'x86_64')}")
+    log("  • Protection: hybrid classical and post-quantum (the device policy requires both)")
+    _print_pq_trust_commands(built["mldsa65_public_key"], getattr(args, "publisher", None) or "developer")
+    return 0
+
+
+def _rapp_v5_verify(data, pq_root=None):
+    """Checks a v5 container the way the kernel does.
+
+    Returns a dict with "ok" and, on success, the fields the report names. The
+    order is the kernel's: layout, payload digest, package digest, envelope,
+    then each required signature on its own.
+    """
+    from cryptography.hazmat.primitives.asymmetric import ed25519, mldsa
+
+    def refuse(reason):
+        return {"ok": False, "reason": reason}
+
+    if len(data) < RAPP_V5_HEADER_SIZE:
+        return refuse("package shorter than the v5 header")
+    if data[:4] != b"RAPP":
+        return refuse("invalid RAPP magic")
+    version = int.from_bytes(data[4:6], "little")
+    if version != RAPP_V5_FORMAT_VERSION:
+        return refuse(f"not a v5 container (format version {version})")
+    cap_count = int.from_bytes(data[RAPP_V5_CAP_COUNT_OFFSET:RAPP_V5_CAP_COUNT_OFFSET + 2], "little")
+    section_len = int.from_bytes(data[RAPP_V5_SECTION_LEN_OFFSET:RAPP_V5_SECTION_LEN_OFFSET + 4], "little")
+    payload_len = int.from_bytes(data[RAPP_V5_PAYLOAD_LEN_OFFSET:RAPP_V5_PAYLOAD_LEN_OFFSET + 4], "little")
+    envelope_len = int.from_bytes(data[RAPP_V5_ENVELOPE_LEN_OFFSET:RAPP_V5_ENVELOPE_LEN_OFFSET + 4], "little")
+    payload_offset = RAPP_V5_HEADER_SIZE + cap_count * 2 + section_len
+    payload_end = payload_offset + payload_len
+    envelope_start = payload_end
+    envelope_end = envelope_start + envelope_len
+    # WHY THE CONTAINER MUST END EXACTLY AT THE ENVELOPE: bytes after the
+    # envelope are bytes no signature covers, and bytes before it that the
+    # envelope does not name are bytes the device did not read.
+    if len(data) != envelope_end:
+        return refuse("the container does not end exactly at the envelope")
+    payload_digest = data[RAPP_V5_PAYLOAD_DIGEST_OFFSET:RAPP_V5_PAYLOAD_DIGEST_OFFSET + 32]
+    if hashlib.sha256(data[payload_offset:payload_end]).digest() != payload_digest:
+        return refuse("payload digest mismatch")
+    package_digest = _rapp_v5_package_digest(data, envelope_start)
+    if package_digest != data[RAPP_V5_PACKAGE_DIGEST_OFFSET:
+                              RAPP_V5_PACKAGE_DIGEST_OFFSET + RAPP_V5_PACKAGE_DIGEST_LEN]:
+        return refuse("package digest mismatch")
+    try:
+        envelope_digest, entries = _parse_signature_envelope(data[envelope_start:envelope_end])
+    except ValueError as e:
+        return refuse(str(e))
+    if envelope_digest != package_digest:
+        return refuse("the envelope names a different payload")
+
+    publisher_key = data[RAPP_V5_PUBLISHER_KEY_OFFSET:RAPP_V5_PUBLISHER_KEY_OFFSET + 32]
+    message = _signature_envelope_signed_message(
+        package_digest, [(algorithm, key_id, len(signature)) for algorithm, key_id, signature in entries]
+    )
+    verified = set()
+    for algorithm, key_id, signature in entries:
+        if algorithm == ENVELOPE_ALGORITHM_ED25519:
+            if hashlib.sha256(publisher_key).digest() != key_id:
+                return refuse("the envelope's Ed25519 key id does not name the container's publisher key")
+            try:
+                ed25519.Ed25519PublicKey.from_public_bytes(publisher_key).verify(signature, message)
+            except Exception:
+                return refuse("the Ed25519 signature did not verify")
+            verified.add(algorithm)
+        elif algorithm == ENVELOPE_ALGORITHM_MLDSA65:
+            if pq_root is None:
+                return refuse("no ML-DSA-65 trust root was supplied for the post-quantum signature")
+            if hashlib.sha256(pq_root).digest() != key_id:
+                return refuse("the ML-DSA-65 key id does not name the supplied trust root")
+            try:
+                mldsa.MLDSA65PublicKey.from_public_bytes(pq_root).verify(signature, message)
+            except Exception:
+                return refuse("the ML-DSA-65 signature did not verify")
+            verified.add(algorithm)
+        else:
+            return refuse(f"the envelope names an algorithm this device does not permit ({algorithm})")
+    if ENVELOPE_ALGORITHM_ED25519 not in verified:
+        return refuse("the envelope is missing the Ed25519 signature the device policy requires")
+    if ENVELOPE_ALGORITHM_MLDSA65 not in verified:
+        return refuse("the envelope is missing the ML-DSA-65 signature the device policy requires")
+    return {
+        "ok": True,
+        "reason": "both signatures verified",
+        "publisher_key": publisher_key,
+        "package_digest": package_digest,
+        "envelope_digest": envelope_digest,
+        "mldsa65_key_id": hashlib.sha256(pq_root).digest() if pq_root else None,
+        "protection": "hybrid classical and post-quantum",
+    }
+
+
+def _cmd_verify_v5(args, data):
+    """Verifies a v5 container: layout, digests, and both envelope signatures."""
+    pq_root = None
+    root_path = getattr(args, "pq_root", None)
+    if root_path:
+        root_path = Path(root_path)
+        if not root_path.exists():
+            log_error(f"ML-DSA-65 trust root not found: {root_path}")
+            return 1
+        pq_root = root_path.read_bytes()
+        if len(pq_root) != MLDSA65_PUBLIC_KEY_LEN:
+            log_error(f"the ML-DSA-65 trust root must be {MLDSA65_PUBLIC_KEY_LEN} bytes, got {len(pq_root)}")
+            return 1
+    result = _rapp_v5_verify(data, pq_root)
+    if not result["ok"]:
+        log_error(f"Rejected: {result['reason']}")
+        return 1
+    pkg_id = data[8:40].split(b"\0", 1)[0].decode("utf-8", errors="strict")
+    log_success(f"RAPP v5 '{pkg_id}' verified: hybrid classical and post-quantum")
+    log(f"  • Publisher key: {result['publisher_key'].hex()}")
+    log(f"  • ML-DSA-65 key id: {result['mldsa65_key_id'].hex()}")
+    log(f"  • Package digest: {result['package_digest'].hex()}")
+    log("  • Device trust: must be provisioned by the kernel trust store (RAPP_TRUST and PQ_TRUST_COMMIT)")
+    return 0
+
+
 def cmd_verify(args):
     pkg_path = Path(args.package_path)
     if not pkg_path.exists():
         log_error(f"Package file not found: {pkg_path}")
         return 1
     data = pkg_path.read_bytes()
-    if len(data) < 0xB4 or data[:4] != b"RAPP":
+    if len(data) < 4 or data[:4] != b"RAPP":
         log_error("Invalid RAPP package header")
         return 1
     format_version = int.from_bytes(data[4:6], "little")
+    if format_version == RAPP_V5_FORMAT_VERSION:
+        return _cmd_verify_v5(args, data)
+    if len(data) < 0xB4:
+        log_error("Invalid RAPP package header")
+        return 1
     if format_version not in (2, 3, 4):
-        log_error(f"Rejected: unsupported RAPP format version {format_version} (expected 2, 3, or 4)")
+        log_error(f"Rejected: unsupported RAPP format version {format_version} (expected 2, 3, 4, or 5)")
         return 1
     header_size = 0xB4 if format_version == 2 else 0xB8
     if len(data) < header_size:
@@ -2649,9 +3227,25 @@ def main():
     p_pack.add_argument("--arch", choices=["x86_64", "aarch64", "riscv64"], default=None, help="RAPP target architecture")
     p_pack.set_defaults(func=cmd_pack)
 
+    # package-v5
+    p_pack5 = subparsers.add_parser(
+        "package-v5",
+        help="Bundle and sign an app into a hybrid-signed (Ed25519 + ML-DSA-65) RAPP v5 package")
+    p_pack5.add_argument("name", nargs="?", default=None, help="App name under apps/")
+    p_pack5.add_argument("--output", help="Output file path (default: dist/<name>.rapp)")
+    p_pack5.add_argument("--arch", choices=["x86_64", "aarch64", "riscv64"], default=None, help="RAPP target architecture")
+    p_pack5.add_argument("--manifest", help="Manifest JSON to package (default: apps/<name>/manifest.json)")
+    p_pack5.add_argument("--payload", help="ELF payload to package (default: apps/<name>/bin/<entrypoint>.elf)")
+    p_pack5.add_argument("--ed-key", help="Path to the Ed25519 signing key")
+    p_pack5.add_argument("--pq-key", help="Path to the ML-DSA-65 signing key (32-byte seed)")
+    p_pack5.add_argument("--trust-root", help="Path for the ML-DSA-65 public key the device installs")
+    p_pack5.add_argument("--publisher", default="developer", help="Publisher label the device stores with the root")
+    p_pack5.set_defaults(func=cmd_package_v5)
+
     # verify
     p_ver = subparsers.add_parser("verify", help="Cryptographically verify a .rapp package")
     p_ver.add_argument("package_path", help="Path to .rapp package")
+    p_ver.add_argument("--pq-root", help="ML-DSA-65 public key (raw bytes) to check a v5 envelope against")
     p_ver.set_defaults(func=cmd_verify)
 
     # provision
@@ -2714,6 +3308,7 @@ def main():
     p_inst = subparsers.add_parser("install", help="Verify and install package onto emulator")
     p_inst.add_argument("package_path", help="Path to package")
     p_inst.add_argument("--publisher", default="developer", help="Publisher label stored with the trust root")
+    p_inst.add_argument("--pq-root", help="ML-DSA-65 public key (raw bytes) to check a v5 envelope against")
     p_inst.add_argument("--port", type=int, default=4300, help="Studio port")
     p_inst.set_defaults(func=cmd_install)
 

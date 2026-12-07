@@ -184,6 +184,95 @@ does not change as schemes are added: it is why the identifiers are explicit,
 why the policy is device-owned (Section 4.2), and why a scheme with no
 verifier fails closed instead of being skipped.
 
+### 3.5 The RAPP v5 container
+
+RAPP v5 is the first wire format that carries the envelope. It is a native
+`.rapp` container whose header is `0xDC` bytes and whose trailer is the
+envelope. The v2, v3 and v4 formats keep their own bytes and their own
+parser path, so a v5 container is a new format rather than a reinterpretation
+of an old one.
+
+```text
+offset  size  field
+     0     4  magic "RAPP"
+     4     2  format version (5)
+     6     2  architecture
+     8    32  package id
+    40    32  publisher key (Ed25519)
+    72     6  version (major, minor, patch)
+    78     2  capability count
+  0x50   32  payload digest (SHA-256 of the payload)
+  0x70   64  reserved (zero; the signatures live in the envelope)
+  0xB0     4  payload length
+  0xB4     4  signed-section length (dependency table, intent table)
+  0xB8     4  envelope length
+  0xBC   32  covered-package digest
+  0xDC   ..  capability table, signed section, payload, envelope
+```
+
+**What the envelope covers.** The covered region is every byte of the
+container before the envelope: the header, the capability table, the signed
+section and the payload. The one field excluded is the covered-package digest
+itself, at `0xBC..0xDC`, because that field holds the digest and cannot
+contain it. The device recomputes the digest over the covered region with that
+field skipped and refuses the container when the recomputed digest differs
+(`kernel/src/package/rapp.rs`, `v5_package_digest` and
+`RappError::PackageDigestMismatch`). An edited digest field is therefore a
+mismatch rather than a hole in the coverage.
+
+**Why the coverage is the whole container and not the payload.** The
+capability table, the dependency table and the intent table are claims the
+device acts on: the first decides what the package may do, the second decides
+whether it may be installed beside what is already installed, and the third
+decides which package receives an intent. A signature over the payload alone
+would leave all three outside the signature.
+
+**The container must end exactly at the envelope.** The verifier requires
+`data.len() == envelope_start + envelope_len`. Bytes after the envelope are
+bytes no signature covers, and bytes before it that the envelope does not name
+are bytes the device did not read. Either is a container the build tool and
+the device disagree about.
+
+**The policy is the device's, and it is stricter than the generic one.** The
+kernel compiles the package policy in `rapp_package_policy()`
+(`kernel/src/crypto/signature_envelope.rs`): the required set is Ed25519 and
+ML-DSA-65, and the permitted set is exactly those two. A package envelope that
+names a third algorithm is refused rather than ignored, because an ignored
+entry is an entry whose signature was never verified and whose key was never
+resolved. When the policy requires both a classical and a post-quantum
+signature, both are verified independently and the weaker is never accepted as
+a substitute for the one that is missing.
+
+**The classical signature is bound to the publisher the container names.** The
+container's header states which publisher signed it, so the envelope's Ed25519
+signature is verified against that key rather than against whichever trusted
+key the envelope happens to name, and the envelope's key identifier must
+equal the SHA-256 of that publisher key
+(`KernelSignatureVerifier::with_classical_key`). The post-quantum half is
+still resolved from the device's own post-quantum trust store, so the artifact
+never chooses the root its post-quantum signature is checked against.
+
+**The order of checks.** The digest is recomputed first, then the revocation
+list is consulted, then the envelope is parsed and verified against the device
+policy, then the publisher's trust state is checked. A container whose bytes
+do not hash to what it claims says nothing about who signed it, and a forged
+container must never be reported as an untrusted publisher.
+
+**What is implemented and what is not.** The kernel side is implemented and
+unit-tested (`kernel/src/package/rapp.rs`, `kernel/src/crypto/signature_envelope.rs`).
+The host side is implemented: `tools/interos.py` builds and signs a v5
+container with a real Ed25519 key and a real ML-DSA-65 key, and verifies one,
+and `tests/test_rapp_hybrid_envelope_contract.py` checks the host's offsets
+against the kernel's, checks that a flipped capability byte changes the
+covered-package digest and is refused, that removing the ML-DSA-65 entry is
+refused, that a swapped algorithm identifier is refused, and that a v5
+container is not accepted by the legacy reader. The OTA package, the update
+record, the recovery artifact and the boot image have **not** been migrated:
+they still carry the classical signature they carried before, so the standing
+requirement in Section 3.4 is met for native `.rapp` packages and not yet for
+the other five artifact classes. No claim of end-to-end post-quantum
+protection, audit or review is made for any of them.
+
 ## 4. The device-owned signature policy
 
 Implemented in `crates/interos-pqc/src/envelope.rs` (`SignaturePolicy`) and in
@@ -386,7 +475,7 @@ then admit.
 
 | Artifact | Where it is verified today | Payload binding | Authority |
 | :--- | :--- | :--- | :--- |
-| native `.rapp` | `kernel/src/package/rapp.rs` | SHA-256 payload digest | publisher trust store, then signature, then trust |
+| native `.rapp` | `kernel/src/package/rapp.rs` | v2-v4: SHA-256 payload digest; v5: SHA-256 digest of the covered package bytes (Section 3.5) | publisher trust store, then signature, then trust; v5 additionally requires Ed25519 **and** ML-DSA-65 over the same covered digest |
 | OTA package | `crates/interos-ota/src/package.rs`, `userspace/update-agent` | signed header | update trust store |
 | OTA metadata | `crates/interos-ota/src/lib.rs` | SHA-256 digest, currently unkeyed | update trust store |
 | boot image | `kernel/src/task/images.rs` | build-time SHA-256 manifest | **no authenticity** |
@@ -416,18 +505,18 @@ built.
 | 4 | FIPS 205 SLH-DSA-SHA2-128s (long-lived offline roots) | Specified, not implemented; the kernel envelope path refuses to verify it, and a policy that requires it fails closed with no classical fallback |
 | 5 | Versioned hybrid envelope + device-owned policy | **Implemented and tested** (`crates/interos-pqc/src/envelope.rs`, Sections 3, 4) |
 | 6 | Kernel verification seam over the envelope | **Implemented and tested** (`kernel/src/crypto/signature_envelope.rs`; verifies Ed25519, ML-DSA-65 and ML-DSA-87 against the owner-installed roots; refuses to verify SLH-DSA-SHA2-128s and ECDSA-P256-SHA256, and fails closed for a device on which the owner installed no post-quantum root) |
-| 7 | Wire-format migration: RAPP v5, OTA v2, update record v2 | Specified, not implemented |
+| 7 | Wire-format migration: RAPP v5, OTA v2, update record v2 | **RAPP v5 implemented and tested** (`kernel/src/package/rapp.rs`, `kernel/src/crypto/signature_envelope.rs`, `tools/interos.py`, `tests/test_rapp_hybrid_envelope_contract.py`; Section 3.5). OTA v2 and update record v2 specified, not implemented |
 | 8 | TLS 1.3 hybrid key exchange X25519MLKEM768 | **Implemented and tested in the SDK client** (`sdk/rust/interos-std/src/tls/handshake.rs`, `0x11EC` preferred with an `X25519` `0x001D` fallback still offered; see Section 8) |
 | 9 | Boot-chain post-quantum verification (requires a boot component that can be measured) | Specified, not implemented; blocked on the absence of a repository-owned bootloader |
 | 10 | Independent review of the end-to-end path | Not started |
 
 The order matters. Stage 6 lands before Stage 7 on purpose: the seam and its
 fail-closed behaviour can be proved while the wire formats still carry the
-classical signature they carry today. No artifact path calls the seam yet —
-the device policy table names the hybrid requirement for all four artifact
-classes (Section 4.3), but it is enforced only against artifacts that carry
-the envelope, and Stage 7 has not landed: a policy that demands a signature
-the format cannot carry refuses every artifact.
+classical signature they carry today. Stage 7 has now landed for native
+`.rapp` packages, which are the only artifact class whose format carries the
+envelope; the OTA package, the update record, the recovery artifact and the
+boot image still carry a classical signature only, and a policy that demands
+a signature their formats cannot carry would refuse every such artifact.
 
 ## 8. TLS 1.3 hybrid key exchange
 

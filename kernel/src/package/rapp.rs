@@ -1,14 +1,26 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 Bharath B R <https://github.com/Bharathcoorg>
 
-//! Canonical RAPP v2 binary package parser and verifier.
+//! Canonical RAPP binary package parser and verifier.
 //!
 //! RAPP v2 is the kernel execution format. ZIP/JSON bundles are tooling-only.
+//!
+//! WHY RAPP v5 EXISTS: the classical signature a v2/v3/v4 container carries
+//! proves that the publisher signed the container, and it stops proving that
+//! when a quantum computer can forge an Ed25519 signature. v5 carries the
+//! versioned hybrid envelope (`crates/interos-pqc`) as a trailer, so the
+//! device checks a classical signature *and* a post-quantum signature over the
+//! same container, and it reports which protection it admitted. The device's
+//! policy decides what must verify; the container never does.
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use ed25519_dalek::{Signature, VerifyingKey};
+use interos_pqc::{ProtectionLevel, SignatureAlgorithm, SignatureEnvelope, SignatureError};
 use crate::crypto::{Sha256, SHA256_DIGEST_LENGTH};
+use crate::crypto::signature_envelope::{
+    rapp_package_policy, verify_package_envelope, ArtifactClass, VerificationError,
+};
 use crate::package::revocation::REVOCATION_REGISTRY;
 use crate::package::dependency::{Dependency, PackagePolicy, PackageVersion, VersionRequirement};
 use crate::content::intent::{IntentDeclaration, IntentKind};
@@ -17,6 +29,7 @@ pub const RAPP_MAGIC: &[u8; 4] = b"RAPP";
 pub const RAPP_FORMAT_VERSION: u16 = 2;
 pub const RAPP_FORMAT_VERSION_V3: u16 = 3;
 pub const RAPP_FORMAT_VERSION_V4: u16 = 4;
+pub const RAPP_FORMAT_VERSION_V5: u16 = 5;
 pub const RAPP_HEADER_SIZE: usize = 0xB4;
 pub const RAPP_V3_HEADER_SIZE: usize = 0xB8;
 pub const RAPP_MAX_DEPENDENCIES: usize = 32;
@@ -27,6 +40,19 @@ pub const RAPP_SIGNATURE_SIZE: usize = 64;
 pub const RAPP_MAX_INTENTS: usize = 64;
 /// The largest length of one intent's value.
 pub const RAPP_MAX_INTENT_VALUE_LEN: usize = 96;
+/// The size of the RAPP v5 header.
+///
+/// WHY v5 IS LARGER THAN v4: v5 adds the length of the signature envelope
+/// trailer and the digest of the covered package bytes. Both live in the
+/// header because the trailer is at the end of the container and the digest
+/// has to be recomputed before the envelope can be verified.
+pub const RAPP_V5_HEADER_SIZE: usize = 0xDC;
+/// The offset of the signature envelope's length field in the v5 header.
+pub const RAPP_V5_ENVELOPE_LEN_OFFSET: usize = 0xB8;
+/// The offset of the covered-package digest field in the v5 header.
+pub const RAPP_V5_PACKAGE_DIGEST_OFFSET: usize = 0xBC;
+/// The length of the covered-package digest field.
+pub const RAPP_V5_PACKAGE_DIGEST_LEN: usize = 32;
 
 /// Manifest authorities that cross the ordinary publisher sandbox.
 pub(crate) const fn requires_platform_publisher(id: u16) -> bool {
@@ -80,6 +106,13 @@ pub enum RappError {
     PublisherUntrusted, PublisherRevoked, PackageRevoked, PayloadOverflow, UnknownCapability,
     TooManyCapabilities, InvalidPayload, InvalidDependency, TooManyDependencies, TooManyIntents,
     InvalidIntent,
+    /// The digest of the covered package bytes is not the digest the header
+    /// claims, so a byte of the header, the capability table, the signed
+    /// section or the payload was edited.
+    PackageDigestMismatch,
+    /// The package's signature envelope was refused by the device's own
+    /// policy, so the container carries no protection this device admits.
+    EnvelopeRejected(VerificationError),
 }
 
 #[derive(Debug, Clone)]
@@ -104,6 +137,15 @@ pub struct RappManifest {
     pub intents: Vec<IntentDeclaration>,
     /// The discrete cryptographic trust state of this container.
     pub trust_state: TrustState,
+    /// The protection the device admitted for this container.
+    ///
+    /// WHY THE DEVICE REPORTS IT AND THE ARTIFACT DOES NOT: a container that
+    /// carried its own protection claim would be a container that chose how
+    /// carefully it was checked. The device reports what it actually
+    /// verified -- a v2/v3/v4 container carries one classical signature and is
+    /// admitted as classical only, and a v5 container is admitted with the
+    /// protection its envelope's required set established.
+    pub protection: ProtectionLevel,
 }
 
 /// Validates a package identifier for kernel storage, parsing, and path safety.
@@ -283,6 +325,11 @@ pub fn parse_rapp(data:&[u8])->Result<RappManifest,RappError>{
     if data.len()<RAPP_HEADER_SIZE{return Err(RappError::BufferTooShort)}
     if &data[..4]!=RAPP_MAGIC{return Err(RappError::InvalidMagic)}
     let format_version=u16::from_le_bytes([data[4],data[5]]);
+    // WHY v5 HAS ITS OWN PARSER: v5 carries a signature envelope trailer and
+    // a digest over the covered package bytes, and both change what a
+    // container is. The earlier formats keep their own path untouched, so a
+    // v2/v3/v4 container is read exactly as it was before v5 existed.
+    if format_version==RAPP_FORMAT_VERSION_V5{return parse_rapp_v5(data)}
     if format_version!=RAPP_FORMAT_VERSION && format_version!=RAPP_FORMAT_VERSION_V3 && format_version!=RAPP_FORMAT_VERSION_V4{return Err(RappError::UnsupportedVersion)}
     let header_end=if format_version==RAPP_FORMAT_VERSION{RAPP_HEADER_SIZE}else{RAPP_V3_HEADER_SIZE};
     if data.len()<header_end{return Err(RappError::BufferTooShort)}
@@ -358,7 +405,133 @@ pub fn parse_rapp(data:&[u8])->Result<RappManifest,RappError>{
     let mut policy=PackagePolicy::from_rapp_capabilities(&capabilities);
     policy.dependencies=dependencies.clone();
     if !policy.validate(){return Err(RappError::InvalidDependency)}
-    Ok(RappManifest{format_version,package_id,publisher_key,version,arch,policy,dependencies,intents,capabilities,payload_digest:digest,signature,payload_offset,payload_len,trust_state:TrustState::Trusted})
+    Ok(RappManifest{format_version,package_id,publisher_key,version,arch,policy,dependencies,intents,capabilities,payload_digest:digest,signature,payload_offset,payload_len,trust_state:TrustState::Trusted,protection:ProtectionLevel::ClassicalOnly})
+}
+
+/// Computes the digest a RAPP v5 container is signed over.
+///
+/// WHY THE DIGEST FIELD IS LEFT OUT OF ITS OWN INPUT: the field holds the
+/// digest, so hashing it as it stands would be hashing a value that is only
+/// known after the hash is computed. The field is skipped and the verifier
+/// recomputes the digest and compares it with the field, so an edited field is
+/// a mismatch rather than a hole in the coverage.
+///
+/// WHY THE COVERED REGION IS EVERYTHING BEFORE THE ENVELOPE: the container's
+/// capability table, its dependency and intent tables and its payload are all
+/// claims the device acts on, and a signature that covered only the payload
+/// would leave those claims outside the signature.
+fn v5_package_digest(data:&[u8], covered_end:usize)->[u8;SHA256_DIGEST_LENGTH]{
+    let mut hasher=Sha256::new();
+    hasher.update(&data[..RAPP_V5_PACKAGE_DIGEST_OFFSET]);
+    hasher.update(&data[RAPP_V5_PACKAGE_DIGEST_OFFSET+RAPP_V5_PACKAGE_DIGEST_LEN..covered_end]);
+    hasher.finalize()
+}
+
+/// Parses and verifies a RAPP v5 container.
+///
+/// WHY THE ORDER IS THE SAME AS EVERY EARLIER FORMAT: the digest, then the
+/// revocation list, then the signature, then the trust store. A container
+/// whose bytes do not hash to what it claims says nothing about who signed
+/// it, and a forged container must not be reported as an untrusted publisher.
+fn parse_rapp_v5(data:&[u8])->Result<RappManifest,RappError>{
+    if data.len()<RAPP_V5_HEADER_SIZE{return Err(RappError::BufferTooShort)}
+    let arch=RappArch::from_u16(u16::from_le_bytes([data[6],data[7]])).ok_or(RappError::UnsupportedArch)?;
+    let package_id=fixed_utf8(&data[8..40])?;
+    if !is_valid_package_id(&package_id){return Err(RappError::InvalidPackageId)}
+    let mut publisher_key=[0u8;32]; publisher_key.copy_from_slice(&data[40..72]);
+    if publisher_key.iter().all(|&b|b==0){return Err(RappError::InvalidPublisherKey)}
+    let version=(u16::from_le_bytes([data[72],data[73]]),u16::from_le_bytes([data[74],data[75]]),u16::from_le_bytes([data[76],data[77]]));
+    let cap_count=u16::from_le_bytes([data[78],data[79]]) as usize;
+    if cap_count>1024{return Err(RappError::TooManyCapabilities)}
+    let mut digest=[0u8;32]; digest.copy_from_slice(&data[0x50..0x70]);
+    let payload_len=u32::from_le_bytes([data[0xB0],data[0xB1],data[0xB2],data[0xB3]]) as usize;
+    // WHY v5 KEEPS THE v4 SIGNED SECTION: the dependency table and the
+    // intent table are the same declarations they were in v4, and both are
+    // inside the digest the envelope signs.
+    let section_len=u32::from_le_bytes([data[0xB4],data[0xB5],data[0xB6],data[0xB7]]) as usize;
+    let envelope_len=u32::from_le_bytes([
+        data[RAPP_V5_ENVELOPE_LEN_OFFSET],
+        data[RAPP_V5_ENVELOPE_LEN_OFFSET+1],
+        data[RAPP_V5_ENVELOPE_LEN_OFFSET+2],
+        data[RAPP_V5_ENVELOPE_LEN_OFFSET+3],
+    ]) as usize;
+    let mut package_digest=[0u8;32];
+    package_digest.copy_from_slice(&data[RAPP_V5_PACKAGE_DIGEST_OFFSET..RAPP_V5_PACKAGE_DIGEST_OFFSET+RAPP_V5_PACKAGE_DIGEST_LEN]);
+    let caps_end=RAPP_V5_HEADER_SIZE.checked_add(cap_count.checked_mul(2).ok_or(RappError::PayloadOverflow)?).ok_or(RappError::PayloadOverflow)?;
+    if data.len()<caps_end{return Err(RappError::BufferTooShort)}
+    let section_start=caps_end;
+    let section_end=section_start.checked_add(section_len).ok_or(RappError::PayloadOverflow)?;
+    if data.len()<section_end{return Err(RappError::PayloadOverflow)}
+    let payload_offset=section_end;
+    let payload_end=payload_offset.checked_add(payload_len).ok_or(RappError::PayloadOverflow)?;
+    if data.len()<payload_end{return Err(RappError::PayloadOverflow)}
+    let envelope_start=payload_end;
+    let envelope_end=envelope_start.checked_add(envelope_len).ok_or(RappError::PayloadOverflow)?;
+    // WHY THE CONTAINER MUST END EXACTLY AT THE ENVELOPE: bytes after the
+    // envelope are bytes no signature covers, and bytes before it that the
+    // envelope does not name are bytes the device did not read. Either is a
+    // container the tool and the device disagree about.
+    if data.len()!=envelope_end{return Err(RappError::PayloadOverflow)}
+    let computed=Sha256::digest(&data[payload_offset..payload_end]);
+    if computed!=digest{return Err(RappError::DigestMismatch)}
+    let computed_package=v5_package_digest(data,envelope_start);
+    if computed_package!=package_digest{return Err(RappError::PackageDigestMismatch)}
+    {
+        let reg=REVOCATION_REGISTRY.lock();
+        if reg.is_package_revoked(&package_id){return Err(RappError::PackageRevoked)}
+        if reg.is_key_revoked(&publisher_key){return Err(RappError::PublisherRevoked)}
+    }
+    let envelope=SignatureEnvelope::parse(&data[envelope_start..envelope_end])
+        .map_err(|err|RappError::EnvelopeRejected(VerificationError::Policy(err)))?;
+    // WHY THE POLICY IS THE DEVICE'S: the container says which signatures it
+    // carries, and the device says which of them have to verify. The policy
+    // below is compiled into the kernel and asks for Ed25519 and ML-DSA-65
+    // and permits nothing else, so an envelope that names a third algorithm
+    // is refused rather than ignored.
+    let policy=rapp_package_policy();
+    let report=verify_package_envelope(
+        ArtifactClass::Package,
+        &policy,
+        &envelope,
+        &package_digest,
+        &publisher_key,
+    ).map_err(RappError::EnvelopeRejected)?;
+    if !REVOCATION_REGISTRY.lock().is_key_trusted(&publisher_key){
+        return Err(RappError::PublisherUntrusted)
+    }
+    let mut capabilities=Vec::with_capacity(cap_count);
+    for i in 0..cap_count{
+        let o=RAPP_V5_HEADER_SIZE+i*2;
+        let cap=u16::from_le_bytes([data[o],data[o+1]]);
+        if !(1..=30).contains(&cap) {
+            return Err(RappError::UnknownCapability);
+        }
+        capabilities.push(cap);
+    }
+    let (dependencies,intents)=parse_v4_section(&data[section_start..section_end])?;
+    let mut policy=PackagePolicy::from_rapp_capabilities(&capabilities);
+    policy.dependencies=dependencies.clone();
+    if !policy.validate(){return Err(RappError::InvalidDependency)}
+    Ok(RappManifest{
+        format_version:RAPP_FORMAT_VERSION_V5,
+        package_id,
+        publisher_key,
+        version,
+        arch,
+        policy,
+        dependencies,
+        intents,
+        capabilities,
+        payload_digest:digest,
+        // WHY THE INLINE SIGNATURE IS EMPTY IN v5: the container's signatures
+        // live in the envelope, and a second copy of a signature in the header
+        // would be a second thing to keep in step with the first.
+        signature:[0u8;64],
+        payload_offset,
+        payload_len,
+        trust_state:TrustState::Trusted,
+        protection:report.level,
+    })
 }
 
 /// Inspects the discrete trust state of a `.rapp` container.
@@ -379,8 +552,82 @@ pub fn inspect_rapp_trust(data: &[u8]) -> TrustState {
         Err(RappError::PublisherUntrusted) => TrustState::Untrusted,
         Err(RappError::PackageRevoked | RappError::PublisherRevoked) => TrustState::Revoked,
         Err(RappError::DigestMismatch | RappError::SignatureInvalid) => TrustState::Tampered,
+        Err(RappError::PackageDigestMismatch | RappError::EnvelopeRejected(_)) => TrustState::Tampered,
         Err(_) => TrustState::Tampered,
     }
+}
+
+/// Encodes the signed section a v4 or v5 container carries: the dependency
+/// table and the intent table, with their lengths.
+///
+/// WHY THE LENGTHS COME FIRST: a reader has to know where the dependency
+/// table ends before it can read the intent table, and the lengths are what
+/// tell it.
+fn encode_signed_section(dependencies:&[Dependency],intents:&[IntentDeclaration])->Vec<u8>{
+    let mut dep=Vec::new();
+    dep.extend_from_slice(&(dependencies.len() as u16).to_le_bytes());
+    for d in dependencies {
+        let id=d.package_id.as_bytes();
+        let n=id.len().min(RAPP_MAX_PACKAGE_ID_LEN);
+        dep.push(n as u8);
+        dep.extend_from_slice(&id[..n]);
+        match d.requirement {
+            VersionRequirement::Exact(v)=>{dep.push(0);dep.extend_from_slice(&v.major.to_le_bytes());dep.extend_from_slice(&v.minor.to_le_bytes());dep.extend_from_slice(&v.patch.to_le_bytes());}
+            VersionRequirement::Minimum(v)=>{dep.push(1);dep.extend_from_slice(&v.major.to_le_bytes());dep.extend_from_slice(&v.minor.to_le_bytes());dep.extend_from_slice(&v.patch.to_le_bytes());}
+            VersionRequirement::Major(v)=>{dep.push(2);dep.extend_from_slice(&v.to_le_bytes());dep.extend_from_slice(&0u16.to_le_bytes());dep.extend_from_slice(&0u16.to_le_bytes());}
+        }
+    }
+    let mut intent=Vec::new();
+    intent.extend_from_slice(&(intents.len() as u16).to_le_bytes());
+    for i in intents {
+        let value=i.value.as_bytes();
+        let n=value.len().min(RAPP_MAX_INTENT_VALUE_LEN);
+        intent.push(i.kind.as_raw() as u8);
+        intent.push(n as u8);
+        intent.extend_from_slice(&value[..n]);
+    }
+    let mut section=Vec::with_capacity(8+dep.len()+intent.len());
+    section.extend_from_slice(&(dep.len() as u32).to_le_bytes());
+    section.extend_from_slice(&(intent.len() as u32).to_le_bytes());
+    section.extend_from_slice(&dep);
+    section.extend_from_slice(&intent);
+    section
+}
+
+/// Lays out a RAPP v5 container and returns it with the digest of the bytes
+/// its envelope signs.
+///
+/// WHY THE BUILDER IS SPLIT FROM THE SIGNING: the container's digest covers
+/// the envelope's length, and the envelope's signatures cover the container's
+/// digest, so the container has to be laid out before it can be signed and
+/// signed before it can be final. This function returns the laid-out
+/// container with the digest field still empty, together with the digest; the
+/// caller writes the digest in, signs the envelope over it, and appends the
+/// envelope.
+pub fn build_rapp_v5_prefix(
+    package_id:&str,
+    publisher_key:&[u8;32],
+    version:(u16,u16,u16),
+    arch:RappArch,
+    capabilities:&[u16],
+    dependencies:&[Dependency],
+    intents:&[IntentDeclaration],
+    elf_payload:&[u8],
+    envelope_len:usize,
+)->(Vec<u8>,[u8;32]){
+    let digest=Sha256::digest(elf_payload);
+    let section=encode_signed_section(dependencies,intents);
+    let mut b=Vec::with_capacity(RAPP_V5_HEADER_SIZE+capabilities.len()*2+section.len()+elf_payload.len()+envelope_len);
+    b.extend_from_slice(RAPP_MAGIC); b.extend_from_slice(&RAPP_FORMAT_VERSION_V5.to_le_bytes()); b.extend_from_slice(&(arch as u16).to_le_bytes());
+    let mut pkg=[0u8;32]; let n=package_id.as_bytes().len().min(RAPP_MAX_PACKAGE_ID_LEN); pkg[..n].copy_from_slice(&package_id.as_bytes()[..n]); b.extend_from_slice(&pkg);
+    b.extend_from_slice(publisher_key); b.extend_from_slice(&version.0.to_le_bytes()); b.extend_from_slice(&version.1.to_le_bytes()); b.extend_from_slice(&version.2.to_le_bytes()); b.extend_from_slice(&(capabilities.len() as u16).to_le_bytes());
+    b.extend_from_slice(&digest); b.extend_from_slice(&[0u8;RAPP_SIGNATURE_SIZE]); b.extend_from_slice(&(elf_payload.len() as u32).to_le_bytes()); b.extend_from_slice(&(section.len() as u32).to_le_bytes());
+    b.extend_from_slice(&(envelope_len as u32).to_le_bytes()); b.extend_from_slice(&[0u8;RAPP_V5_PACKAGE_DIGEST_LEN]);
+    for &cap in capabilities{b.extend_from_slice(&cap.to_le_bytes())}
+    b.extend_from_slice(&section); b.extend_from_slice(elf_payload);
+    let covered_end=b.len();
+    let package_digest=v5_package_digest(&b,covered_end);
+    (b,package_digest)
 }
 
 
@@ -441,34 +688,7 @@ pub fn build_rapp_v4(
     signature:&[u8;64],
 )->Vec<u8>{
     let digest=Sha256::digest(elf_payload);
-    let mut dep=Vec::new();
-    dep.extend_from_slice(&(dependencies.len() as u16).to_le_bytes());
-    for d in dependencies {
-        let id=d.package_id.as_bytes();
-        let n=id.len().min(RAPP_MAX_PACKAGE_ID_LEN);
-        dep.push(n as u8);
-        dep.extend_from_slice(&id[..n]);
-        match d.requirement {
-            VersionRequirement::Exact(v)=>{dep.push(0);dep.extend_from_slice(&v.major.to_le_bytes());dep.extend_from_slice(&v.minor.to_le_bytes());dep.extend_from_slice(&v.patch.to_le_bytes());}
-            VersionRequirement::Minimum(v)=>{dep.push(1);dep.extend_from_slice(&v.major.to_le_bytes());dep.extend_from_slice(&v.minor.to_le_bytes());dep.extend_from_slice(&v.patch.to_le_bytes());}
-            VersionRequirement::Major(v)=>{dep.push(2);dep.extend_from_slice(&v.to_le_bytes());dep.extend_from_slice(&0u16.to_le_bytes());dep.extend_from_slice(&0u16.to_le_bytes());}
-        }
-    }
-    let mut intent=Vec::new();
-    intent.extend_from_slice(&(intents.len() as u16).to_le_bytes());
-    for i in intents {
-        let value=i.value.as_bytes();
-        let n=value.len().min(RAPP_MAX_INTENT_VALUE_LEN);
-        intent.push(i.kind.as_raw() as u8);
-        intent.push(n as u8);
-        intent.extend_from_slice(&value[..n]);
-    }
-    let mut section=Vec::with_capacity(8+dep.len()+intent.len());
-    section.extend_from_slice(&(dep.len() as u32).to_le_bytes());
-    section.extend_from_slice(&(intent.len() as u32).to_le_bytes());
-    section.extend_from_slice(&dep);
-    section.extend_from_slice(&intent);
-
+    let section=encode_signed_section(dependencies,intents);
     let header_end=RAPP_V3_HEADER_SIZE;
     let mut b=Vec::with_capacity(header_end+capabilities.len()*2+section.len()+elf_payload.len());
     b.extend_from_slice(RAPP_MAGIC); b.extend_from_slice(&RAPP_FORMAT_VERSION_V4.to_le_bytes()); b.extend_from_slice(&(arch as u16).to_le_bytes());
