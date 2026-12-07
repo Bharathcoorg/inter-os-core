@@ -15,13 +15,15 @@
 //!   algorithm each one was made with, and is checked against a policy the
 //!   device owns.
 //!
-//! WHAT THIS CRATE DOES NOT HAVE YET: ML-DSA and SLH-DSA are not
-//! implemented here. ML-KEM-768 (FIPS 203) is implemented in `mlkem`. The
-//! signature algorithm identifiers exist so that an envelope can name them,
-//! and a policy that requires an unimplemented signature scheme will fail
-//! closed until a verifier for it lands -- it will not fall back to the
-//! classical signature. Nothing in this crate claims a post-quantum
-//! protection that has not been implemented and tested.
+//! WHAT THIS CRATE HAS NOW: ML-KEM-768 (FIPS 203) in `mlkem`, ML-DSA-44,
+//! ML-DSA-65 and ML-DSA-87 (FIPS 204) in `mldsa`, and the versioned envelope
+//! that carries a set of signatures, names the algorithm each one was made
+//! with, and is checked against a policy the device owns. SLH-DSA is still not
+//! implemented here: the identifier exists so that an envelope can name it,
+//! and a policy that requires an unimplemented signature scheme fails closed
+//! until a verifier for it lands -- it never falls back to the classical
+//! signature. Nothing in this crate claims a post-quantum protection that has
+//! not been implemented and tested.
 //!
 //! WHY IT IS FIRST-PARTY AND DEPENDENCY-FREE: the constrained kernel links
 //! this crate, and a cryptographic primitive that arrives as a dependency
@@ -43,6 +45,7 @@ extern crate alloc;
 #[cfg(feature = "alloc")]
 pub mod envelope;
 pub mod mlkem;
+pub mod mldsa;
 pub mod sha3;
 mod zeroize;
 
@@ -57,5 +60,14 @@ pub use mlkem::{
     ml_kem_768_check_dk, ml_kem_768_check_ek, ml_kem_768_decapsulate, ml_kem_768_encapsulate,
     ml_kem_768_keygen, MlKemError, Sha3_512, ML_KEM_768_CT_LEN, ML_KEM_768_DK_LEN,
     ML_KEM_768_EK_LEN, ML_KEM_768_SS_LEN,
+};
+pub use mldsa::{
+    ml_dsa_44_keygen, ml_dsa_44_sign, ml_dsa_44_sign_deterministic, ml_dsa_44_verify,
+    ml_dsa_65_keygen, ml_dsa_65_sign, ml_dsa_65_sign_deterministic, ml_dsa_65_verify,
+    ml_dsa_87_keygen, ml_dsa_87_sign, ml_dsa_87_sign_deterministic, ml_dsa_87_verify, MlDsaError,
+    PublicKey, SecretKey, Signature, ML_DSA_44_PUBLIC_KEY_LEN, ML_DSA_44_SECRET_KEY_LEN,
+    ML_DSA_44_SIGNATURE_LEN, ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SECRET_KEY_LEN,
+    ML_DSA_65_SIGNATURE_LEN, ML_DSA_87_PUBLIC_KEY_LEN, ML_DSA_87_SECRET_KEY_LEN,
+    ML_DSA_87_SIGNATURE_LEN,
 };
 pub use sha3::{Sha3_256, Shake128, Shake256};

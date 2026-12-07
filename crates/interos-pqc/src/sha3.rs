@@ -252,6 +252,7 @@ impl Default for Sha3_256 {
 #[derive(Clone)]
 pub struct Shake128 {
     sponge: Sponge,
+    finalized: bool,
 }
 
 impl Shake128 {
@@ -259,6 +260,7 @@ impl Shake128 {
     pub fn new() -> Self {
         Shake128 {
             sponge: Sponge::new(168, 0x1f),
+            finalized: false,
         }
     }
 
@@ -267,10 +269,24 @@ impl Shake128 {
         self.sponge.absorb(data);
     }
 
+    /// Squeezes the next bytes of the output stream.
+    ///
+    /// WHY this exists: ML-DSA's rejection sampling needs an unbounded output
+    /// stream, and a fixed-length digest cannot promise one. The first call
+    /// finalizes the sponge; every later call continues the same stream, so
+    /// the bytes a caller reads after the first are the bytes the standard
+    /// defines to follow them.
+    pub fn squeeze(&mut self, out: &mut [u8]) {
+        if !self.finalized {
+            self.sponge.pad_and_permute();
+            self.finalized = true;
+        }
+        self.sponge.squeeze(out);
+    }
+
     /// Finalizes the sponge and writes the requested number of output bytes.
     pub fn finalize(mut self, out: &mut [u8]) {
-        self.sponge.pad_and_permute();
-        self.sponge.squeeze(out);
+        self.squeeze(out);
     }
 
     /// Squeezes output bytes from a slice in one call.
@@ -291,6 +307,7 @@ impl Default for Shake128 {
 #[derive(Clone)]
 pub struct Shake256 {
     sponge: Sponge,
+    finalized: bool,
 }
 
 impl Shake256 {
@@ -298,6 +315,7 @@ impl Shake256 {
     pub fn new() -> Self {
         Shake256 {
             sponge: Sponge::new(136, 0x1f),
+            finalized: false,
         }
     }
 
@@ -306,10 +324,22 @@ impl Shake256 {
         self.sponge.absorb(data);
     }
 
+    /// Squeezes the next bytes of the output stream.
+    ///
+    /// WHY this exists: ML-DSA's rejection sampling needs an unbounded output
+    /// stream, and a fixed-length digest cannot promise one. The first call
+    /// finalizes the sponge; every later call continues the same stream.
+    pub fn squeeze(&mut self, out: &mut [u8]) {
+        if !self.finalized {
+            self.sponge.pad_and_permute();
+            self.finalized = true;
+        }
+        self.sponge.squeeze(out);
+    }
+
     /// Finalizes the sponge and writes the requested number of output bytes.
     pub fn finalize(mut self, out: &mut [u8]) {
-        self.sponge.pad_and_permute();
-        self.sponge.squeeze(out);
+        self.squeeze(out);
     }
 
     /// Squeezes output bytes from a slice in one call.
