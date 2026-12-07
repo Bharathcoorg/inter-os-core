@@ -10,11 +10,21 @@
 //! # Device-owned policy and fail-closed semantics
 //!
 //! The verification policy is owned by the device image ([`policy_for`]) and is
-//! **never** read from the artifact or its envelope. Today this kernel build
-//! can verify Ed25519 only ([`supported_algorithms`]); ML-DSA-65, ML-DSA-87,
-//! SLH-DSA-SHA2-128s, and ECDSA-P256-SHA256 are not implemented in the kernel
-//! envelope path and always return `false`, failing closed without falling back
-//! to Ed25519.
+//! **never** read from the artifact or its envelope. This kernel build verifies
+//! Ed25519, ML-DSA-65 and ML-DSA-87 ([`supported_algorithms`]); SLH-DSA-SHA2-128s
+//! and ECDSA-P256-SHA256 are not implemented in the kernel envelope path and
+//! always return `false`, failing closed without falling back to Ed25519.
+//!
+//! # Stack cost of the post-quantum branch
+//!
+//! The first-party ML-DSA verifier is not a small function: its peak stack was
+//! measured on the host release build at just under 65 KiB for all three
+//! parameter sets (44, 65 and 87), and it has not been measured on the
+//! constrained target. A kernel task's stack is 128 KiB
+//! (`crate::task::TASK_STACK_SIZE`), so the verification fits a task stack with
+//! headroom, but it does not fit a 16 KiB stack: a caller that reaches this
+//! seam from a small stack has to run the verification somewhere else, and the
+//! figures here are a host measurement, not a device measurement.
 //!
 //! # Trust-domain separation
 //!
@@ -22,20 +32,24 @@
 //! the public key) strictly within the trust store for the requested
 //! [`ArtifactClass`]:
 //! - [`ArtifactClass::Package`] queries only the package publisher trust store
-//!   (`RevocationRegistry::trusted_keys` / `is_key_trusted`).
+//!   (`RevocationRegistry::trusted_keys` / `is_key_trusted`, and the
+//!   post-quantum roots in `RevocationRegistry::trusted_pq_keys`).
 //! - [`ArtifactClass::Update`], [`ArtifactClass::Recovery`], and
 //!   [`ArtifactClass::BootImage`] query only the update trust store
-//!   (`RevocationRegistry::trusted_update_keys` / `is_update_key_trusted`).
+//!   (`RevocationRegistry::trusted_update_keys` / `is_update_key_trusted`, and
+//!   the post-quantum roots in `RevocationRegistry::trusted_update_pq_keys`).
 
 use interos_pqc::{
+    mldsa::{ml_dsa_65_verify, ml_dsa_87_verify, PublicKey},
     AlgorithmSet, ProtectionReport, SignatureAlgorithm, SignatureEnvelope, SignatureError,
-    SignaturePolicy, SignatureVerifier, DIGEST_LEN, KEY_ID_LEN,
+    SignaturePolicy, SignatureVerifier, DIGEST_LEN, KEY_ID_LEN, ML_DSA_65_PUBLIC_KEY_LEN,
+    ML_DSA_87_PUBLIC_KEY_LEN,
 };
 
 use crate::crypto::constant_time_eq_32;
 use crate::crypto::ed25519::{verify_signature_with_key, PUBLIC_KEY_LEN, SIGNATURE_LEN};
 use crate::crypto::sha256::Sha256;
-use crate::package::revocation::REVOCATION_REGISTRY;
+use crate::package::revocation::{pq_key_id, REVOCATION_REGISTRY};
 
 /// The artifact classes whose signature policies the device owns.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -52,18 +66,23 @@ pub enum ArtifactClass {
 
 /// Returns the set of signature algorithms this kernel build can actually verify.
 ///
-/// Today only [`SignatureAlgorithm::Ed25519`] is implemented in the kernel
-/// envelope path. Post-quantum schemes (`MlDsa65`, `MlDsa87`, `SlhDsa128s`)
+/// This build verifies Ed25519 and the two ML-DSA parameter sets the
+/// post-quantum crate implements (ML-DSA-65 and ML-DSA-87). SLH-DSA-SHA2-128s
 /// and `EcdsaP256Sha256` are not implemented here and fail closed.
 pub fn supported_algorithms() -> AlgorithmSet {
     let mut set = AlgorithmSet::empty();
     set.insert(SignatureAlgorithm::Ed25519);
+    set.insert(SignatureAlgorithm::MlDsa65);
+    set.insert(SignatureAlgorithm::MlDsa87);
     set
 }
 
 /// Returns `true` if this kernel build implements verification for `algorithm`.
 pub const fn is_algorithm_supported(algorithm: SignatureAlgorithm) -> bool {
-    matches!(algorithm, SignatureAlgorithm::Ed25519)
+    matches!(
+        algorithm,
+        SignatureAlgorithm::Ed25519 | SignatureAlgorithm::MlDsa65 | SignatureAlgorithm::MlDsa87
+    )
 }
 
 /// Returns the target device-owned [`SignaturePolicy`] for `class`.
@@ -88,10 +107,11 @@ pub fn target_policy_for(class: ArtifactClass) -> SignaturePolicy {
 /// The policy is constructed by the device from its own compiled-in table and
 /// is **never** read from the artifact, package header, or envelope.
 ///
-/// Because [`target_policy_for`] requires [`SignatureAlgorithm::MlDsa65`] and
-/// this kernel build only supports [`SignatureAlgorithm::Ed25519`], any
-/// verification against this policy fails closed until an ML-DSA-65 verifier
-/// is implemented — it never falls back to Ed25519 alone.
+/// The policy requires both a classical and a post-quantum signature, and this
+/// build implements both of them. It still fails closed on a device that has
+/// no post-quantum trust root installed: the signature then has no key the
+/// device trusts, and the envelope is refused rather than accepted on its
+/// classical signature alone.
 pub fn policy_for(class: ArtifactClass) -> SignaturePolicy {
     target_policy_for(class)
 }
@@ -193,6 +213,40 @@ impl KernelSignatureVerifier {
                 .copied(),
         }
     }
+
+    /// Resolves the post-quantum public key the envelope names, within the
+    /// trust domain of this verifier.
+    ///
+    /// WHY the key is copied out of the registry: the verification itself is
+    /// thousands of modular multiplications, and holding the registry lock
+    /// across it would keep every other trust decision waiting for it.
+    ///
+    /// WHY the algorithm has to match the stored root: a root stored for
+    /// ML-DSA-65 is not a root for ML-DSA-87, and a signature that names one
+    /// algorithm must not be checked against a key installed for the other.
+    fn resolve_trusted_pq_key(
+        &self,
+        key_id: &[u8; KEY_ID_LEN],
+        algorithm: SignatureAlgorithm,
+    ) -> Option<alloc::vec::Vec<u8>> {
+        let registry = REVOCATION_REGISTRY.lock();
+        let root = match self.class {
+            ArtifactClass::Package => registry.pq_trust_root(key_id)?,
+            ArtifactClass::Update | ArtifactClass::Recovery | ArtifactClass::BootImage => {
+                registry.update_pq_trust_root(key_id)?
+            }
+        };
+        if root.algorithm != algorithm {
+            return None;
+        }
+        // WHY the identifier is checked again here: the store is keyed by the
+        // identifier, but a root whose bytes do not hash to the identifier it
+        // is filed under is a record that cannot be trusted to name itself.
+        if !constant_time_eq_32(&pq_key_id(&root.public_key), key_id) {
+            return None;
+        }
+        Some(root.public_key.clone())
+    }
 }
 
 impl SignatureVerifier for KernelSignatureVerifier {
@@ -213,12 +267,33 @@ impl SignatureVerifier for KernelSignatureVerifier {
                 };
                 verify_signature_with_key(&pubkey, message, sig_bytes)
             }
-            // Post-quantum schemes and ECDSA-P256-SHA256 are not implemented in
+            SignatureAlgorithm::MlDsa65 => {
+                let Some(key) = self.resolve_trusted_pq_key(key_id, SignatureAlgorithm::MlDsa65)
+                else {
+                    return false;
+                };
+                let Ok(bytes): Result<[u8; ML_DSA_65_PUBLIC_KEY_LEN], _> = key.as_slice().try_into()
+                else {
+                    return false;
+                };
+                let public_key = PublicKey::<ML_DSA_65_PUBLIC_KEY_LEN>::from_bytes(bytes);
+                ml_dsa_65_verify(&public_key, message, &[], signature)
+            }
+            SignatureAlgorithm::MlDsa87 => {
+                let Some(key) = self.resolve_trusted_pq_key(key_id, SignatureAlgorithm::MlDsa87)
+                else {
+                    return false;
+                };
+                let Ok(bytes): Result<[u8; ML_DSA_87_PUBLIC_KEY_LEN], _> = key.as_slice().try_into()
+                else {
+                    return false;
+                };
+                let public_key = PublicKey::<ML_DSA_87_PUBLIC_KEY_LEN>::from_bytes(bytes);
+                ml_dsa_87_verify(&public_key, message, &[], signature)
+            }
+            // SLH-DSA-SHA2-128s and ECDSA-P256-SHA256 are not implemented in
             // this kernel build and must fail closed without falling back to Ed25519.
-            SignatureAlgorithm::MlDsa65
-            | SignatureAlgorithm::SlhDsa128s
-            | SignatureAlgorithm::MlDsa87
-            | SignatureAlgorithm::EcdsaP256Sha256 => false,
+            SignatureAlgorithm::SlhDsa128s | SignatureAlgorithm::EcdsaP256Sha256 => false,
         }
     }
 }
@@ -277,13 +352,60 @@ mod tests {
     use alloc::string::String;
     use alloc::vec;
     use ed25519_dalek::{Signer, SigningKey};
-    use interos_pqc::{ProtectionLevel, SignatureEntry};
+    use interos_pqc::{
+        mldsa::{ml_dsa_65_keygen, ml_dsa_65_sign_deterministic, SecretKey},
+        ProtectionLevel, SignatureEntry, ML_DSA_65_SECRET_KEY_LEN, ML_DSA_65_SIGNATURE_LEN,
+    };
 
     fn test_signing_key(seed_byte: u8) -> (SigningKey, [u8; PUBLIC_KEY_LEN], [u8; KEY_ID_LEN]) {
         let signing_key = SigningKey::from_bytes(&[seed_byte; 32]);
         let pubkey = signing_key.verifying_key().to_bytes();
         let key_id = key_id_for_ed25519_key(&pubkey);
         (signing_key, pubkey, key_id)
+    }
+
+    /// An ML-DSA-65 key pair and the identifier the envelope names it by.
+    fn test_pq_key(seed_byte: u8) -> (SecretKey<ML_DSA_65_SECRET_KEY_LEN>, [u8; KEY_ID_LEN]) {
+        let (public_key, secret_key) =
+            ml_dsa_65_keygen(&[seed_byte; 32]).expect("ML-DSA-65 key generation succeeds");
+        let key_id = pq_key_id(public_key.as_slice());
+        (secret_key, key_id)
+    }
+
+    /// Builds a hybrid envelope whose two signatures cover the final envelope.
+    ///
+    /// WHY the signature lengths are fixed first: the signed message carries
+    /// the length of every signature, so the entries have to carry the real
+    /// lengths before the message is computed, and the signatures are filled in
+    /// once the message is final.
+    fn hybrid_envelope(
+        digest: [u8; DIGEST_LEN],
+        ed25519: &SigningKey,
+        ed25519_key_id: [u8; KEY_ID_LEN],
+        pq: &SecretKey<ML_DSA_65_SECRET_KEY_LEN>,
+        pq_key_id: [u8; KEY_ID_LEN],
+    ) -> SignatureEnvelope {
+        let mut envelope = SignatureEnvelope {
+            payload_digest: digest,
+            entries: vec![
+                SignatureEntry {
+                    algorithm: SignatureAlgorithm::Ed25519,
+                    key_id: ed25519_key_id,
+                    signature: vec![0u8; SIGNATURE_LEN],
+                },
+                SignatureEntry {
+                    algorithm: SignatureAlgorithm::MlDsa65,
+                    key_id: pq_key_id,
+                    signature: vec![0u8; ML_DSA_65_SIGNATURE_LEN],
+                },
+            ],
+        };
+        let message = envelope.signed_message();
+        envelope.entries[0].signature = ed25519.sign(&message).to_bytes().to_vec();
+        let pq_signature = ml_dsa_65_sign_deterministic(pq, &message, &[])
+            .expect("ML-DSA-65 signing succeeds");
+        envelope.entries[1].signature = pq_signature.as_slice().to_vec();
+        envelope
     }
 
     fn sign_envelope_ed25519(
@@ -329,8 +451,12 @@ mod tests {
         REVOCATION_REGISTRY.lock().trusted_keys.remove(&pubkey);
     }
 
+    /// The device policy asks for a classical and a post-quantum signature, and
+    /// this build implements both. An envelope whose post-quantum signature is
+    /// not good is therefore refused as a bad signature -- it is no longer the
+    /// "unimplemented algorithm" case, because the algorithm is implemented.
     #[test]
-    fn policy_for_requires_mldsa65_and_refuses_unimplemented_pq_even_with_valid_ed25519() {
+    fn policy_for_requires_mldsa65_and_refuses_a_bad_post_quantum_signature() {
         let (signing_key, pubkey, key_id) = test_signing_key(0x22);
         let digest = [0xBBu8; DIGEST_LEN];
 
@@ -354,18 +480,180 @@ mod tests {
             Err(SignatureError::SignatureInvalid)
         );
 
-        // Kernel seam makes the unimplemented required algorithm observable.
+        // The kernel seam reports the same refusal, and does not claim the
+        // algorithm is unimplemented.
         assert_eq!(
             verify_envelope(ArtifactClass::Update, &envelope, &digest),
-            Err(VerificationError::UnsupportedRequiredAlgorithm(
-                SignatureAlgorithm::MlDsa65
-            ))
+            Err(VerificationError::Policy(SignatureError::SignatureInvalid))
         );
 
         REVOCATION_REGISTRY
             .lock()
             .trusted_update_keys
             .remove(&pubkey);
+    }
+
+    /// The device verifies a hybrid envelope when the owner installed both
+    /// roots, and reports the hybrid protection it established.
+    ///
+    /// WHY this is the case the whole path exists for: a device that verifies
+    /// the classical signature alone would accept the downgrade this policy
+    /// refuses, so the post-quantum half has to be checked and has to be
+    /// checkable against a root the owner installed.
+    #[test]
+    fn a_hybrid_envelope_verifies_against_installed_roots() {
+        let (signing_key, pubkey, ed_key_id) = test_signing_key(0x71);
+        let (pq_secret, pq_key_id) = test_pq_key(0x72);
+        let digest = [0x5Au8; DIGEST_LEN];
+
+        {
+            let mut registry = REVOCATION_REGISTRY.lock();
+            registry
+                .trusted_keys
+                .insert(pubkey, String::from("hybrid-publisher"));
+            registry
+                .grant_pq_trust_root(
+                    false,
+                    SignatureAlgorithm::MlDsa65,
+                    &{
+                        let (public_key, _) = ml_dsa_65_keygen(&[0x72u8; 32])
+                            .expect("ML-DSA-65 key generation succeeds");
+                        public_key.as_slice().to_vec()
+                    },
+                    "hybrid-publisher",
+                )
+                .expect("the post-quantum trust store has room");
+        }
+
+        let envelope = hybrid_envelope(
+            digest,
+            &signing_key,
+            ed_key_id,
+            &pq_secret,
+            pq_key_id,
+        );
+        let report = verify_envelope(ArtifactClass::Package, &envelope, &digest)
+            .expect("a hybrid envelope with two installed roots verifies");
+        assert_eq!(report.level, ProtectionLevel::Hybrid);
+        assert!(report.verified.contains(SignatureAlgorithm::Ed25519));
+        assert!(report.verified.contains(SignatureAlgorithm::MlDsa65));
+
+        let mut registry = REVOCATION_REGISTRY.lock();
+        registry.trusted_keys.remove(&pubkey);
+        registry.trusted_pq_keys.remove(&pq_key_id);
+    }
+
+    /// A post-quantum root installed for one trust domain does not serve the
+    /// other.
+    #[test]
+    fn a_post_quantum_root_does_not_cross_the_trust_domains() {
+        let (signing_key, pubkey, ed_key_id) = test_signing_key(0x73);
+        let (pq_secret, pq_key_id) = test_pq_key(0x74);
+        let digest = [0x6Bu8; DIGEST_LEN];
+
+        {
+            let mut registry = REVOCATION_REGISTRY.lock();
+            registry
+                .trusted_update_keys
+                .insert(pubkey, String::from("update-publisher"));
+            registry
+                .grant_pq_trust_root(
+                    true,
+                    SignatureAlgorithm::MlDsa65,
+                    &{
+                        let (public_key, _) = ml_dsa_65_keygen(&[0x74u8; 32])
+                            .expect("ML-DSA-65 key generation succeeds");
+                        public_key.as_slice().to_vec()
+                    },
+                    "update-publisher",
+                )
+                .expect("the post-quantum trust store has room");
+        }
+
+        let envelope = hybrid_envelope(digest, &signing_key, ed_key_id, &pq_secret, pq_key_id);
+
+        // The update domain accepts it...
+        assert!(verify_envelope(ArtifactClass::Update, &envelope, &digest).is_ok());
+        // ...and the package domain does not, because the root is not in it.
+        assert_eq!(
+            verify_envelope(ArtifactClass::Package, &envelope, &digest),
+            Err(VerificationError::Policy(SignatureError::SignatureInvalid))
+        );
+
+        let mut registry = REVOCATION_REGISTRY.lock();
+        registry.trusted_update_keys.remove(&pubkey);
+        registry.trusted_update_pq_keys.remove(&pq_key_id);
+    }
+
+    /// A post-quantum root the owner never installed is not trusted, and a
+    /// signature that verifies against it is still refused.
+    #[test]
+    fn an_uninstalled_post_quantum_root_is_refused() {
+        let (signing_key, pubkey, ed_key_id) = test_signing_key(0x75);
+        let (pq_secret, pq_key_id) = test_pq_key(0x76);
+        let digest = [0x7Cu8; DIGEST_LEN];
+
+        REVOCATION_REGISTRY
+            .lock()
+            .trusted_keys
+            .insert(pubkey, String::from("classical-only-publisher"));
+
+        let envelope = hybrid_envelope(digest, &signing_key, ed_key_id, &pq_secret, pq_key_id);
+        assert_eq!(
+            verify_envelope(ArtifactClass::Package, &envelope, &digest),
+            Err(VerificationError::Policy(SignatureError::SignatureInvalid)),
+            "the classical signature alone must never satisfy the hybrid policy"
+        );
+
+        REVOCATION_REGISTRY.lock().trusted_keys.remove(&pubkey);
+    }
+
+    /// A revoked post-quantum root stops working at once.
+    #[test]
+    fn a_revoked_post_quantum_root_is_refused() {
+        let (signing_key, pubkey, ed_key_id) = test_signing_key(0x77);
+        let (pq_secret, pq_key_id) = test_pq_key(0x78);
+        let digest = [0x8Du8; DIGEST_LEN];
+
+        {
+            let mut registry = REVOCATION_REGISTRY.lock();
+            registry
+                .trusted_keys
+                .insert(pubkey, String::from("revoked-publisher"));
+            registry
+                .grant_pq_trust_root(
+                    false,
+                    SignatureAlgorithm::MlDsa65,
+                    &{
+                        let (public_key, _) = ml_dsa_65_keygen(&[0x78u8; 32])
+                            .expect("ML-DSA-65 key generation succeeds");
+                        public_key.as_slice().to_vec()
+                    },
+                    "revoked-publisher",
+                )
+                .expect("the post-quantum trust store has room");
+            registry.place_key_on_crl(
+                &pq_key_id,
+                crate::package::revocation::RevocationReason::KeyCompromised,
+                90,
+                "owner",
+            )
+            .expect("the CRL has room");
+        }
+
+        let envelope = hybrid_envelope(digest, &signing_key, ed_key_id, &pq_secret, pq_key_id);
+        assert_eq!(
+            verify_envelope(ArtifactClass::Package, &envelope, &digest),
+            Err(VerificationError::Policy(SignatureError::SignatureInvalid))
+        );
+
+        let mut registry = REVOCATION_REGISTRY.lock();
+        registry.trusted_keys.remove(&pubkey);
+        registry.trusted_pq_keys.remove(&pq_key_id);
+        // WHY the revocation entry is removed too: the registry is a global, and
+        // a revocation this test made would otherwise be in force for the rest
+        // of the run.
+        registry.revoked_keys.remove(&pq_key_id);
     }
 
     #[test]

@@ -98,6 +98,30 @@ struct AnchorTransfer {
 #[cfg(feature = "debug-control-plane")]
 static ANCHOR_TRANSFER: Mutex<Option<AnchorTransfer>> = Mutex::new(None);
 
+/// A post-quantum trust root arriving over more console lines than one line
+/// can hold.
+///
+/// WHY a transfer at all: an ML-DSA-65 public key is 1952 bytes and an
+/// ML-DSA-87 public key is 2592, so the hex of one is 3904 or 5184
+/// characters, and the console line buffer holds 512. The key therefore
+/// arrives in chunks, exactly as a package payload does.
+///
+/// WHY a bitmap rather than a running offset: the console is a queue, so the
+/// same chunk can arrive twice. Rewriting the same bytes at the same position
+/// is harmless, while an offset that trusted line order would store a key that
+/// is neither the original nor anything recognisable.
+#[cfg(feature = "debug-control-plane")]
+struct PqTrustTransfer {
+    update_domain: bool,
+    algorithm: interos_pqc::SignatureAlgorithm,
+    publisher: String,
+    bytes: Vec<u8>,
+    received: Vec<bool>,
+}
+
+#[cfg(feature = "debug-control-plane")]
+static PQ_TRUST_TRANSFER: Mutex<Option<PqTrustTransfer>> = Mutex::new(None);
+
 /// The most hex one `TLS_TRUST_CHUNK` line may carry.
 ///
 /// WHY 240 hex characters, or 120 bytes: a console line accumulates up to 511
@@ -1467,6 +1491,157 @@ fn handle_rapp_command(s: &str) -> bool {
         match reg.trust_update_key(key, &publisher) {
             Ok(()) => serial_println!("[OTA_HOST] TRUSTED update publisher={}", publisher),
             Err(err) => serial_println!("[OTA_HOST] TRUST_FAILED {}", err),
+        }
+        return true;
+    }
+
+    // DEBUG-ONLY: installs a post-quantum publisher trust root from the
+    // unauthenticated console.
+    //
+    // WHY this verb exists: the device's policy asks for a classical and a
+    // post-quantum signature, so a publisher that signs packages has to be
+    // trusted with an ML-DSA root as well as an Ed25519 one. The root is
+    // installed by the owner, on the same channel as the classical roots.
+    //
+    // WHY it is a chunked transfer: an ML-DSA public key is thousands of
+    // bytes, and the console line buffer holds 512.
+    //
+    // WHY it is compiled out of production images behind
+    // `debug-control-plane`: the console carries no CapHandle and no caller
+    // identity, so a production image keeps the roots it was provisioned with
+    // but cannot mint new ones over COM1.
+    #[cfg(feature = "debug-control-plane")]
+    if verb.eq_ignore_ascii_case("PQ_TRUST_BEGIN") {
+        let Some(domain) = parts.next() else {
+            serial_println!("[PQ_HOST] REJECT trust domain missing");
+            return true;
+        };
+        let Some(algorithm) = parts.next() else {
+            serial_println!("[PQ_HOST] REJECT trust algorithm missing");
+            return true;
+        };
+        let Some(publisher) = parts.next() else {
+            serial_println!("[PQ_HOST] REJECT trust publisher missing");
+            return true;
+        };
+        let update_domain = if domain.eq_ignore_ascii_case("UPDATE") {
+            true
+        } else if domain.eq_ignore_ascii_case("PACKAGE") {
+            false
+        } else {
+            serial_println!("[PQ_HOST] REJECT trust domain");
+            return true;
+        };
+        let (algorithm, expected_len) = if algorithm.eq_ignore_ascii_case("MLDSA65") {
+            (
+                interos_pqc::SignatureAlgorithm::MlDsa65,
+                interos_pqc::ML_DSA_65_PUBLIC_KEY_LEN,
+            )
+        } else if algorithm.eq_ignore_ascii_case("MLDSA87") {
+            (
+                interos_pqc::SignatureAlgorithm::MlDsa87,
+                interos_pqc::ML_DSA_87_PUBLIC_KEY_LEN,
+            )
+        } else {
+            serial_println!("[PQ_HOST] REJECT trust algorithm");
+            return true;
+        };
+        if publisher.is_empty() || publisher.len() > 32 {
+            serial_println!("[PQ_HOST] REJECT trust publisher dimensions");
+            return true;
+        }
+        if crate::package::revocation::is_system_publisher_identity(publisher) {
+            serial_println!("[PQ_HOST] REJECT system publisher cannot be provisioned via serial");
+            return true;
+        }
+        *PQ_TRUST_TRANSFER.lock() = Some(PqTrustTransfer {
+            update_domain,
+            algorithm,
+            publisher: String::from(publisher),
+            bytes: alloc::vec![0u8; expected_len],
+            received: alloc::vec![false; expected_len],
+        });
+        serial_println!("[PQ_HOST] READY algorithm={} bytes={}", algorithm.name(), expected_len);
+        return true;
+    }
+
+    #[cfg(feature = "debug-control-plane")]
+    if verb.eq_ignore_ascii_case("PQ_TRUST_CHUNK") {
+        let Some(offset) = parts.next().and_then(|v| v.parse::<usize>().ok()) else {
+            serial_println!("[PQ_HOST] REJECT chunk offset");
+            return true;
+        };
+        let Some(hex) = parts.next() else {
+            serial_println!("[PQ_HOST] REJECT chunk");
+            return true;
+        };
+        if hex.len() == 0 || hex.len() > 48 || hex.len() % 2 != 0 {
+            serial_println!("[PQ_HOST] REJECT chunk");
+            return true;
+        }
+        let mut transfer = PQ_TRUST_TRANSFER.lock();
+        let Some(ref mut state) = *transfer else {
+            serial_println!("[PQ_HOST] REJECT no transfer");
+            return true;
+        };
+        let chunk_len = hex.len() / 2;
+        if offset.checked_add(chunk_len).map(|end| end <= state.bytes.len()) != Some(true) {
+            serial_println!("[PQ_HOST] REJECT chunk bounds");
+            return true;
+        }
+        let raw = hex.as_bytes();
+        for i in 0..chunk_len {
+            let hi = hex_nibble(raw[i * 2]);
+            let lo = hex_nibble(raw[i * 2 + 1]);
+            let Some(hi) = hi else {
+                serial_println!("[PQ_HOST] REJECT hex");
+                return true;
+            };
+            let Some(lo) = lo else {
+                serial_println!("[PQ_HOST] REJECT hex");
+                return true;
+            };
+            state.bytes[offset + i] = (hi << 4) | lo;
+            state.received[offset + i] = true;
+        }
+        serial_println!("[PQ_HOST] CHUNK offset={} len={}", offset, chunk_len);
+        return true;
+    }
+
+    #[cfg(feature = "debug-control-plane")]
+    if verb.eq_ignore_ascii_case("PQ_TRUST_COMMIT") {
+        let mut transfer = PQ_TRUST_TRANSFER.lock();
+        let Some(state) = transfer.take() else {
+            serial_println!("[PQ_HOST] REJECT no transfer");
+            return true;
+        };
+        if state.received.iter().any(|v| !*v) {
+            serial_println!("[PQ_HOST] REJECT incomplete transfer");
+            return true;
+        }
+        let key_id = crate::package::revocation::pq_key_id(&state.bytes);
+        let mut registry = crate::package::REVOCATION_REGISTRY.lock();
+        let result = if state.update_domain {
+            registry.trust_update_pq_key(state.algorithm, &state.bytes, &state.publisher)
+        } else {
+            registry.trust_pq_key(state.algorithm, &state.bytes, &state.publisher)
+        };
+        match result {
+            Ok(()) => {
+                let mut hex = [0u8; 64];
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                for (i, byte) in key_id.iter().enumerate() {
+                    hex[i * 2] = HEX[(byte >> 4) as usize];
+                    hex[i * 2 + 1] = HEX[(byte & 0x0f) as usize];
+                }
+                serial_println!(
+                    "[PQ_HOST] TRUSTED algorithm={} publisher={} key_id={}",
+                    state.algorithm.name(),
+                    state.publisher,
+                    core::str::from_utf8(&hex).unwrap_or("invalid")
+                );
+            }
+            Err(err) => serial_println!("[PQ_HOST] TRUST_FAILED {}", err),
         }
         return true;
     }

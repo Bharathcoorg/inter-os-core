@@ -25,8 +25,11 @@ the honest description is: *the post-quantum primitives and the hybrid signature
 envelope are implemented and validated against published vectors; the
 device-owned policy and the fail-closed behaviour are implemented and tested;
 the hybrid key exchange is implemented in the SDK client and still offers a
-classical fallback; the post-quantum signature verifiers are not implemented
-yet.*
+classical fallback; the ML-DSA signature verifiers are implemented in
+first-party code and validated against published vectors, with no third-party
+audit and no formal verification behind them, and the kernel envelope path
+verifies ML-DSA-65 and ML-DSA-87 — but the hybrid path has not been run on a
+device or in QEMU.*
 
 ## 1. Scope
 
@@ -133,20 +136,53 @@ cover.
 | Id | Scheme | Standard | Status |
 | :--- | :--- | :--- | :--- |
 | 1 | Ed25519 | RFC 8032 | Implemented and verified in the kernel (`kernel/src/crypto/signature_envelope.rs`); RFC 8032 §7.1 known-answer tests in `kernel/src/crypto/ed25519.rs` |
-| 2 | ML-DSA-65 | NIST FIPS 204 | Specified; verifier not implemented |
-| 3 | SLH-DSA-SHA2-128s | NIST FIPS 205 | Specified; verifier not implemented |
-| 4 | ML-DSA-87 | NIST FIPS 204 | Specified; verifier not implemented |
+| 2 | ML-DSA-65 | NIST FIPS 204 | Implemented and verified in the kernel (`kernel/src/crypto/signature_envelope.rs`); first-party verifier in `crates/interos-pqc/src/mldsa.rs`, checked against the published vectors in `crates/interos-pqc/tests/mldsa_wycheproof_kat.rs` |
+| 3 | SLH-DSA-SHA2-128s | NIST FIPS 205 | Specified; verifier not implemented — the kernel envelope path refuses to verify it, and a policy that requires it fails closed with no classical fallback |
+| 4 | ML-DSA-87 | NIST FIPS 204 | Implemented and verified in the kernel (`kernel/src/crypto/signature_envelope.rs`); first-party verifier in `crates/interos-pqc/src/mldsa.rs`, checked against the published vectors in `crates/interos-pqc/tests/mldsa_wycheproof_kat.rs` |
 | 5 | ECDSA-P256-SHA256 | FIPS 186-5 | Specified for Android interoperability; verifier not implemented in the envelope path |
 
 The identifiers exist so an envelope can name a scheme. A policy that requires
 a scheme whose verifier does not exist fails closed; it never falls back to a
 weaker signature. Alongside the envelope, `crates/interos-pqc` implements
-FIPS 202 SHA-3/SHAKE (`sha3.rs`) and FIPS 203 ML-KEM-768 (`mlkem.rs`).
+FIPS 202 SHA-3/SHAKE (`sha3.rs`), FIPS 203 ML-KEM-768 (`mlkem.rs`) and
+FIPS 204 ML-DSA (`mldsa.rs`, parameter sets 44, 65 and 87). ML-DSA-44 is
+implemented in the crate but has no envelope algorithm identifier, so no
+envelope can name it and no policy can require it.
+
+The ML-DSA implementation is first-party and dependency-free: `mldsa.rs` draws
+its SHA-3/SHAKE from the crate's own `sha3.rs`, and `crates/interos-pqc` has no
+dependencies at all (Section 10). It implements the published FIPS 204
+algorithms — the generic `Decompose`, `MakeHint` and `UseHint` routines (the
+crate notes that the round-3 shortcut reproduced the split for only one
+`gamma2`, and a signature whose `w1` differs in a single bit has a different
+challenge and therefore a different signature), `r0 = LowBits(w - cs2)` (the
+low bits are taken after the subtraction, not as `LowBits(w) - c*s2`), and a
+hint built from `-ct0` and `w - cs2 + ct0` — and it is checked against the
+published known-answer vectors in
+`crates/interos-pqc/tests/mldsa_wycheproof_kat.rs`: the public keys, the
+empty-context signatures and the signatures over the published `context`
+string, for all three parameter sets (Section 9.1). It has no third-party
+audit and no formal verification behind it, and nothing in this document
+describes it as audited. The kernel envelope path verifies with the empty
+ML-DSA context
+(`ml_dsa_65_verify(&public_key, message, &[], signature)` in
+`kernel/src/crypto/signature_envelope.rs`); the context binding itself is
+exercised by the crate's own tests and by the published context vectors.
 
 The classical verifier is checked against the RFC 8032 §7.1 test vectors
 (TEST 1 and TEST 2, with errata `eid7031` applied), including a case that
 rejects a signature whose bits were flipped after signing. Section 9.1 lists
 the provenance of every published vector the repository uses.
+
+**The standing requirement.** Every signature-bearing artifact — a native
+`.rapp`, an OTA package, an update record, a recovery artifact, a boot image —
+carries a versioned envelope with explicit algorithm identifiers, and the
+**device's** policy decides which of those algorithms must validate. When a
+policy requires both a classical and a post-quantum signature, both must
+verify; the weaker one is never accepted as a substitute. That requirement
+does not change as schemes are added: it is why the identifiers are explicit,
+why the policy is device-owned (Section 4.2), and why a scheme with no
+verifier fails closed instead of being skipped.
 
 ## 4. The device-owned signature policy
 
@@ -213,12 +249,32 @@ other:
 The package and update trust stores are separate
 (`kernel/src/package/revocation.rs`: `is_key_trusted` for packages,
 `is_update_key_trusted` for updates), so a publisher cannot sign an OS update
-and an update key cannot sign an application. In
+and an update key cannot sign an application. The post-quantum roots follow
+the same separation: `trusted_pq_keys` holds the application-package roots and
+`trusted_update_pq_keys` holds the update, recovery and boot-image roots, so
+an application publisher is not thereby an operating-system publisher. In
 `kernel/src/crypto/signature_envelope.rs`, `policy_for(class)` returns the
 target hybrid policy (`Ed25519` + `MlDsa65`) for all four `ArtifactClass`
-variants, while `supported_algorithms()` reports `Ed25519` only; `verify_envelope`
-and `KernelSignatureVerifier` fail closed on unimplemented post-quantum
-schemes (`MlDsa65`, `MlDsa87`, `SlhDsa128s`) with no classical fallback.
+variants, and `supported_algorithms()` now reports `Ed25519`, `MlDsa65` and
+`MlDsa87` — this kernel build can verify the hybrid policy the device asks
+for. `SlhDsa128s` and `EcdsaP256Sha256` are still not implemented in the
+kernel envelope path: `KernelSignatureVerifier` refuses to verify them and
+returns `false`, and the device's own policy does not require them. The
+envelope format can name them — the policy's `allowed` set permits both — but
+a signature under either algorithm is never verified by this build and
+contributes nothing to the admission decision, and a policy that required one
+of them fails closed with no classical fallback
+(`MissingRequiredAlgorithm` when the envelope does not carry it,
+`UnsupportedRequiredAlgorithm` when it does).
+
+The device can therefore satisfy the hybrid policy, but only on a device where
+the owner installed **both** roots. A device without the post-quantum root
+still fails closed: the post-quantum signature resolves to no trusted key, so
+the envelope is refused rather than accepted on its classical signature alone
+(`an_uninstalled_post_quantum_root_is_refused` in
+`kernel/src/crypto/signature_envelope.rs`). The post-quantum path is
+implemented and unit-tested on the host; no device, QEMU or hardware run of
+the hybrid path has been performed in this repository.
 
 ## 5. Key hierarchy and custody limits
 
@@ -227,7 +283,9 @@ schemes (`MlDsa65`, `MlDsa87`, `SlhDsa128s`) with no classical fallback.
 ```text
 device image
 ├── publisher trust store   (package signing authority, revocable)
+│   └── post-quantum roots  (`trusted_pq_keys`: ML-DSA application publishers)
 ├── update trust store      (OS update + recovery authority, revocable, rotatable)
+│   └── post-quantum roots  (`trusted_update_pq_keys`: ML-DSA update publishers)
 ├── TLS anchor set          (server authentication; RAM-only, see 5.3)
 └── keystore master seed    (wraps the device's own secrets)
     └── derived per-slot keys
@@ -237,6 +295,17 @@ The image never carries a private signing key. Private keys live outside the
 device, in the signing infrastructure, and only public keys and digests are
 installed on the device.
 
+The post-quantum roots are held in the same two trust stores as the classical
+ones, and they are installed the same way: by an act of the owner of the
+device, over the DEBUG-ONLY console path in `kernel/src/serial.rs`
+(`PQ_TRUST_BEGIN` / `PQ_TRUST_CHUNK` / `PQ_TRUST_COMMIT`, behind the
+`debug-control-plane` feature). The transfer is chunked because an ML-DSA
+public key is thousands of bytes and the console line buffer holds 512. The
+console carries no capability and no caller identity, so a production image
+keeps the roots it was provisioned with and cannot mint new ones over COM1;
+the console path also refuses the system publisher identity, which requires an
+authenticated provisioning channel.
+
 ### 5.2 The key identifier and key resolution
 
 The envelope's key identifier is the SHA-256 digest of the public key. The
@@ -244,6 +313,17 @@ device resolves it by hashing the public keys it holds for that artifact class
 and comparing digests. A key identifier that does not resolve to a key in the
 device's trust store for that class fails the verification. The envelope cannot
 introduce a key.
+
+The post-quantum roots are filed under exactly that identifier:
+`kernel/src/package/revocation.rs` keys `trusted_pq_keys` and
+`trusted_update_pq_keys` by `pq_key_id(public_key)`, the SHA-256 digest of the
+public key, and each entry holds a `PqTrustRoot { algorithm, public_key,
+publisher }`. A root stored for ML-DSA-65 is not a root for ML-DSA-87, and a
+signature that names one algorithm is not checked against a key installed for
+the other; the kernel re-checks that the stored bytes hash to the identifier
+they are filed under before it verifies anything. A revoked root stops being
+handed out immediately: `pq_trust_root` and `update_pq_trust_root` return
+`None` for a key on the revocation list.
 
 ### 5.3 Custody limits, stated honestly
 
@@ -270,6 +350,34 @@ security theatre:
 
 A post-quantum envelope does not change any of these. They are separate work.
 
+### 5.4 Journal kind hygiene
+
+The persistent journal keeps one record kind per fact, because two records that
+share a kind hide one another: the journal serves the newest record of the
+requested kind, so whichever of the two was not the newest is gone at the next
+boot. The three kinds this section is about are:
+
+- **Kind 9 — update publisher trust store.** Owned by the update trust store
+  alone (`kernel/src/package/revocation.rs`; the application publisher trust
+  store has its own kind and its own magic).
+- **Kind 11 — post-quantum trust roots.** The image opens with the magic
+  `PQT1` and carries both trust domains in one record: the application
+  package roots and the update, recovery and boot-image roots.
+- **Kind 12 — verified-boot rollback floor.** The floor used to share kind 9
+  with the update publisher trust store, so the two records hid one another at
+  every boot: a device with an installed update publisher key lost its
+  rollback floor, and a device that advanced the floor lost its update
+  publisher key. The floor now has journal kind `12` of its own
+  (`kernel/src/update.rs`, `VERIFIED_BOOT_FLOOR_JOURNAL_KIND`) and reads the
+  legacy kind-9 record on the way in, so a device that stored a floor under the
+  shared kind does not lose it. A kind-9 record that is the update publisher
+  trust store is not a floor and is not an error.
+
+`kernel/src/storage/persistent.rs` declares `JOURNAL_MAX_KIND: u8 = 12` and
+`EXTENSION_SLOT_COUNT: u32 = 8`, and every existing record keeps its
+historical sector address: the new kinds take the extension slots below the
+primary region rather than moving anything that was already there.
+
 ## 6. Verification order per artifact
 
 Every signature-bearing artifact follows the same order: parse exactly, bind the
@@ -289,10 +397,13 @@ then admit.
 
 The envelope is the target format for the first six rows, and the kernel
 verification seam (`kernel/src/crypto/signature_envelope.rs`) implements
-device-owned `ArtifactClass` policy checks over it (failing closed on
-unimplemented post-quantum signatures). The wire-format migration is staged
-(Section 7) because a wire format that required a signature nobody can yet
-produce would be a format that cannot be built.
+device-owned `ArtifactClass` policy checks over it, verifying Ed25519,
+ML-DSA-65 and ML-DSA-87. It has no verifier for SLH-DSA-SHA2-128s or
+ECDSA-P256-SHA256: it refuses to verify them, so any policy that requires one
+of them fails closed rather than falling back to the classical signature. The
+wire-format migration is staged (Section 7) because a wire format that
+required a signature nobody can yet produce would be a format that cannot be
+built.
 
 ## 7. Staged adoption plan
 
@@ -301,10 +412,10 @@ produce would be a format that cannot be built.
 | 0 | Inventory the cryptographic surface; rank by CRQC impact | **Implemented** |
 | 1 | FIPS 202 SHA-3 / SHAKE in first-party code | **Implemented and tested** (`crates/interos-pqc/src/sha3.rs` for `Sha3_256`, `Shake128`, `Shake256`; `Sha3_512` in `crates/interos-pqc/src/mlkem.rs`; vectors from FIPS 202, Section 9.1) |
 | 2 | FIPS 203 ML-KEM-768 (key encapsulation) | **Implemented and tested** (`crates/interos-pqc/src/mlkem.rs`, checked against NIST ACVP vectors; Section 9.1) |
-| 3 | FIPS 204 ML-DSA-65 (signatures) | Specified, not implemented |
-| 4 | FIPS 205 SLH-DSA-SHA2-128s (long-lived offline roots) | Specified, not implemented |
+| 3 | FIPS 204 ML-DSA (signatures): ML-DSA-44, ML-DSA-65, ML-DSA-87 | **Implemented and tested** (`crates/interos-pqc/src/mldsa.rs`, first-party and dependency-free, checked against the published vectors in `crates/interos-pqc/tests/mldsa_wycheproof_kat.rs`; Section 9.1) |
+| 4 | FIPS 205 SLH-DSA-SHA2-128s (long-lived offline roots) | Specified, not implemented; the kernel envelope path refuses to verify it, and a policy that requires it fails closed with no classical fallback |
 | 5 | Versioned hybrid envelope + device-owned policy | **Implemented and tested** (`crates/interos-pqc/src/envelope.rs`, Sections 3, 4) |
-| 6 | Kernel verification seam over the envelope | **Implemented and tested** (`kernel/src/crypto/signature_envelope.rs`; fails closed for post-quantum signature algorithms because no ML-DSA/SLH-DSA verifier exists yet) |
+| 6 | Kernel verification seam over the envelope | **Implemented and tested** (`kernel/src/crypto/signature_envelope.rs`; verifies Ed25519, ML-DSA-65 and ML-DSA-87 against the owner-installed roots; refuses to verify SLH-DSA-SHA2-128s and ECDSA-P256-SHA256, and fails closed for a device on which the owner installed no post-quantum root) |
 | 7 | Wire-format migration: RAPP v5, OTA v2, update record v2 | Specified, not implemented |
 | 8 | TLS 1.3 hybrid key exchange X25519MLKEM768 | **Implemented and tested in the SDK client** (`sdk/rust/interos-std/src/tls/handshake.rs`, `0x11EC` preferred with an `X25519` `0x001D` fallback still offered; see Section 8) |
 | 9 | Boot-chain post-quantum verification (requires a boot component that can be measured) | Specified, not implemented; blocked on the absence of a repository-owned bootloader |
@@ -312,8 +423,10 @@ produce would be a format that cannot be built.
 
 The order matters. Stage 6 lands before Stage 7 on purpose: the seam and its
 fail-closed behaviour can be proved while the wire formats still carry the
-classical signature they carry today. Stage 7 lands before the device policy
-requires a post-quantum signature, because a policy that demands a signature
+classical signature they carry today. No artifact path calls the seam yet —
+the device policy table names the hybrid requirement for all four artifact
+classes (Section 4.3), but it is enforced only against artifacts that carry
+the envelope, and Stage 7 has not landed: a policy that demands a signature
 the format cannot carry refuses every artifact.
 
 ## 8. TLS 1.3 hybrid key exchange
@@ -332,8 +445,8 @@ code, not of the protocol:
   gets a classical key exchange with no downgrade signal. Removing the fallback
   is a separate, deliberate change.
 - **Session authentication is still classical.** The handshake verifies the
-  server certificate with Ed25519 or ECDSA-P256-SHA256; no post-quantum
-  signature scheme exists in the repository yet (Section 3.4), so the
+  server certificate with Ed25519 or ECDSA-P256-SHA256; the SDK client does not
+  use the repository's ML-DSA verifiers for session authentication, so the
   authenticity half of the channel has the same CRQC exposure as before.
 
 ### 8.1 The construction
@@ -388,8 +501,11 @@ most 16 KiB for keygen, encapsulation and decapsulation. That is a host
 measurement of the reference implementation, not a QEMU measurement on the
 constrained target: the earlier figure of approximately 14 KB fits the 256 KiB
 user-task stack (`kernel/src/task/user.rs`), but the constrained-target
-measurement has not been recorded, and ML-KEM must not be called from a 16 KiB
-kernel-task stack on the strength of the host figure alone.
+   measurement has not been recorded, and ML-KEM must not be called from a 16 KiB
+   kernel-task stack on the strength of the host figure alone. This repository's
+   kernel task stack is 128 KiB (`kernel/src/task/mod.rs`, `TASK_STACK_SIZE`),
+   so the 16 KiB concern is about a smaller constrained stack, not about the
+   stack this kernel allocates.
 
 ## 9. What a primitive must pass before it is used
 
@@ -397,7 +513,10 @@ A primitive is not "done" when it compiles. It is done when:
 
 1. **Known-answer tests.** NIST ACVP vectors for the exact parameter set. The
    implementation is checked against the vectors, not against another
-   implementation of ours.
+   implementation of ours. The ML-DSA corpus is the NIST-supplied C2SP
+   Wycheproof `testvectors_v1` corpus rather than an ACVP corpus; it is
+   published and standard-derived, but it is not ACVP, and Section 9.1 names
+   the source it actually came from.
 2. **Negative vectors.** Wycheproof-style malformed and edge-case inputs:
    wrong lengths, non-canonical encodings, values just outside the modulus,
    invalid points, tampered ciphertexts. Every one must be rejected.
@@ -409,8 +528,20 @@ A primitive is not "done" when it compiles. It is done when:
 5. **Footprint measurement.** Peak stack, code size, and time, measured on the
    constrained targets and recorded. The current figures are: ML-KEM-768 peak
    stack ≈14 KB; ML-DSA-65 peak stack ≈78 KB; SLH-DSA peak stack 7.8–49.9 KB
-   depending on the parameter set. ML-DSA-65 and SLH-DSA therefore do not fit
-   a 16 KiB kernel-task stack.
+   depending on the parameter set. The ML-DSA and SLH-DSA figures were recorded
+   before the first-party ML-DSA implementation existed and are not
+   measurements of the code in this repository.
+
+   The first-party verifier has since been measured on the host: the
+   verification path of `crates/interos-pqc/src/mldsa.rs` runs in a 65 KiB
+   stack for all three parameter sets (the smallest stack on which the
+   verification completes without overflowing — 64 KiB overflows), measured by
+   running the verification on a thread with a fixed stack size in a host
+   release build. That is a host figure and not a constrained-target one, and
+   the constrained target has not been measured. It is nevertheless the number
+   that matters for the kernel: a kernel task's stack is 128 KiB
+   (`kernel/src/task/mod.rs`, `TASK_STACK_SIZE`), so the verification fits a
+   task stack with headroom, while it does not fit a 16 KiB stack.
 6. **No allocation in the interactive paths.** The applications in `apps/` are
    `#![no_std]`, `#![no_main]`, and must not allocate in their rendering or
    event loops. The envelope parser allocates its signature list, so it belongs
@@ -424,7 +555,9 @@ A primitive is not "done" when it compiles. It is done when:
 
 Every known-answer vector the repository uses is a published one, and each is
 tied to a named source so a reader can check the implementation against
-something other than this repository.
+something other than this repository. The rows that name a first-party source
+are the seams and the trust store: they have no published vector, and they are
+listed here so a reader can see where each implementation is exercised.
 
 | Algorithm | Test | Source | Identifying detail |
 | :--- | :--- | :--- | :--- |
@@ -434,16 +567,27 @@ something other than this repository.
 | ML-KEM-768 encapsulation | NIST ACVP `ML-KEM-encapDecap-FIPS203`, `tcId` 26 (encapsulation) | `usnistgov/ACVP-Server`, `gen-val/json-files/ML-KEM-encapDecap-FIPS203/{prompt,expectedResults}.json` | `ek` = `018A1FC1…`, `m` = `E6FDBF2B…`, expected `c` = `B26B4FCF…`, `k` = `35EF26BA…` |
 | ML-KEM-768 decapsulation | NIST ACVP `ML-KEM-encapDecap-FIPS203`, `tcId` 86 (decapsulation) | same file | `dk` = `12776FCB…`, `c` = `889E8A91…`, expected `k` = `B7B86CEC…` |
 | Ed25519 | RFC 8032 §7.1 TEST 1 and TEST 2 | RFC 8032 with errata `eid7031` applied | `kernel/src/crypto/ed25519.rs`; the second case also asserts that a flipped signature bit is rejected |
+| ML-DSA-44, ML-DSA-65, ML-DSA-87 key generation and signing | Published known-answer vectors: public key, empty-context signature and the signature over the published `context` string | C2SP/Wycheproof `testvectors_v1`, `mldsa_{44,65,87}_sign_seed_test.json` (Apache-2.0, NIST-supplied vectors) | `crates/interos-pqc/tests/mldsa_wycheproof_kat.rs` with the vector bytes in `crates/interos-pqc/tests/fixtures/mldsa_wycheproof_vectors.rs`; the implementation is `crates/interos-pqc/src/mldsa.rs` |
+| ML-DSA-44, ML-DSA-65, ML-DSA-87 verification | Published known-answer vectors: the modified signature that must be refused | C2SP/Wycheproof `testvectors_v1`, `mldsa_{44,65,87}_verify_test.json` (Apache-2.0, NIST-supplied vectors) | `crates/interos-pqc/tests/mldsa_wycheproof_kat.rs`; the modified signature is refused, and so are the published signature under the wrong context and a signature presented over another message |
+| ML-DSA-65 and ML-DSA-87 in the device envelope path | Kernel unit tests over the device-owned policy and the trust domains | first-party implementation, no external source | `kernel/src/crypto/signature_envelope.rs`: `a_hybrid_envelope_verifies_against_installed_roots`, `a_post_quantum_root_does_not_cross_the_trust_domains`, `an_uninstalled_post_quantum_root_is_refused`, `a_revoked_post_quantum_root_is_refused`, and `policy_for_requires_mldsa65_and_refuses_a_bad_post_quantum_signature` (a bad post-quantum signature is refused even when the classical one is good) |
+| Post-quantum trust roots and their persistence | Kernel unit tests over the journal image | first-party implementation, no external source | `kernel/src/package/revocation.rs`: `trusted_pq_keys` for application packages and `trusted_update_pq_keys` for update, recovery and boot-image artifacts, each keyed by the SHA-256 identifier of the public key and each holding a `PqTrustRoot { algorithm, public_key, publisher }`; both domains are journalled together under kind `11` (magic `PQT1`), and the image round-trips (`the_post_quantum_trust_image_round_trips`), a malformed image is refused (`a_malformed_post_quantum_trust_image_is_refused`), and a root of the wrong length is refused (`a_post_quantum_root_of_the_wrong_length_is_refused`) |
 
 The repository reproduces the vector bytes in its own test files and does not
 vendor the ACVP JSON. The `tcId` values above identify the exact upstream test
 cases the checked-in bytes come from, so a reader can pull the upstream files
-and compare.
+and compare. The ML-DSA vectors are reproduced the same way, from the C2SP
+Wycheproof `testvectors_v1` corpus. The recipe for applying them is the one
+the test harness names: the published seed goes to the key generation, the
+signature under test is the deterministic one — the random value is
+thirty-two zero bytes — and the verify corpus holds both the signatures that
+have to be accepted and the ones that have to be refused.
 
 Negative cases are part of the same discipline: the ML-KEM tests cover a
 corrupted encapsulation key (FIPS 203 §7.2 modulus check), a corrupted
 decapsulation key (the §7.3 hash check) and a corrupted ciphertext (implicit
-rejection), and the Ed25519 test covers a tampered signature.
+rejection), the Ed25519 test covers a tampered signature, and the ML-DSA tests
+cover a modified signature, a signature presented under a context it was not
+made with, and a signature presented over another message.
 
 ### 9.2 Secret lifetime and zeroization
 
@@ -460,7 +604,8 @@ requires.
   ChaCha20-Poly1305 state machines use.
 - Types that own secret state wipe it in `Drop`: the Keccak sponge in
   `crates/interos-pqc/src/sha3.rs`, the SHA3-512 instance in
-  `crates/interos-pqc/src/mlkem.rs`, and the kernel's `HardwareRng`.
+  `crates/interos-pqc/src/mlkem.rs`, the ML-DSA `SecretKey` in
+  `crates/interos-pqc/src/mldsa.rs`, and the kernel's `HardwareRng`.
 
 The lifetime rules these helpers serve:
 
@@ -511,8 +656,11 @@ status, and the reason a first-party implementation was not used.
 **Current state.** No manifest in this repository depends on `pqcrypto`,
 `pqcrypto_kyber`, `ml-kem`, `ml-dsa`, `slh-dsa` or `zeroize`.
 `crates/interos-pqc` has no dependencies at all, and the post-quantum code in
-this repository is the first-party implementation described in Section 9.1.
-The `ml-kem` fallback above has not been approved and has not been added.
+this repository is the first-party implementation described in Section 9.1:
+FIPS 203 ML-KEM-768 in `mlkem.rs`, FIPS 202 SHA-3/SHAKE in `sha3.rs`, and
+FIPS 204 ML-DSA in `mldsa.rs`. The `ml-kem` fallback above has not been
+approved and has not been added, and the `ml-dsa` crate has not been added
+because the standard was implemented first-party instead.
 
 ## 11. Related documents
 

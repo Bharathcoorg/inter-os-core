@@ -11,6 +11,11 @@
 //! under kind `3`). The store is empty on a device whose owner never
 //! installed a root, and the OS grants itself none.
 //!
+//! The same rule governs the post-quantum roots ([`RevocationRegistry::trusted_pq_keys`]
+//! and [`RevocationRegistry::trusted_update_pq_keys`], persisted together under
+//! journal kind `11`): an ML-DSA root becomes trusted when the owner installs
+//! it, and not before.
+//!
 //! WHY no public key is compiled into the OS: a trust root that ships inside
 //! the image is a root that trusts every package signed with the matching
 //! private key, on every device that ships it, and that private key is
@@ -26,8 +31,10 @@
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 use spin::Mutex;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use interos_pqc::{SignatureAlgorithm, ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_87_PUBLIC_KEY_LEN};
 use crate::serial_println;
 
 const MAX_PERSISTED_RECORDS: usize = 24;
@@ -36,6 +43,68 @@ const REVOCATION_MAGIC: &[u8; 4] = b"RVK1";
 const TRUST_MAGIC: &[u8; 4] = b"TRS1";
 const UPDATE_TRUST_MAGIC: &[u8; 4] = b"UTK1";
 const TRUST_RECORD_SIZE: usize = 64;
+
+/// Journal kind owning the post-quantum trust roots.
+///
+/// WHY a kind of its own: the classical publisher roots are 32-byte Ed25519
+/// keys, and an ML-DSA root is a 1952- or 2592-byte public key. They cannot
+/// share a record format, and a format that carried both would have to be
+/// rewritten on every device that installed a root of the other kind.
+const PQ_TRUST_JOURNAL_KIND: u8 = 11;
+
+/// The magic that opens a post-quantum trust-root image.
+const PQ_TRUST_MAGIC: &[u8; 4] = b"PQT1";
+
+/// How many post-quantum roots one trust domain may hold.
+///
+/// WHY the budget is small: an ML-DSA-87 public key is 2592 bytes, so a store
+/// of them is measured in kilobytes rather than in bytes, and the image has to
+/// fit in one journal record.
+const MAX_PQ_TRUST_ROOTS: usize = 8;
+
+/// The fixed part of a post-quantum trust-root record: the algorithm, the key
+/// identifier and the publisher label. The public key follows it.
+const PQ_TRUST_RECORD_HEADER: usize = 2 + 32 + 32;
+
+/// The largest post-quantum trust-root image this build accepts.
+///
+/// WHY it is bounded: it is the size of the buffer the journal is read into,
+/// and a record larger than the buffer is reported as unreadable rather than
+/// truncated. The header is the magic and the two domain counts, so it is six
+/// bytes, not two.
+const PQ_TRUST_IMAGE_CAPACITY: usize =
+    6 + 2 * MAX_PQ_TRUST_ROOTS * (PQ_TRUST_RECORD_HEADER + ML_DSA_87_PUBLIC_KEY_LEN);
+
+/// The identifier a post-quantum trust root is stored under: the SHA-256 digest
+/// of its public key.
+///
+/// WHY the digest and not the key: an ML-DSA public key is thousands of bytes,
+/// and the envelope names the key it was signed with by a 32-byte identifier.
+/// Hashing the public key is what makes the two the same name.
+pub fn pq_key_id(public_key: &[u8]) -> [u8; 32] {
+    crate::crypto::sha256::Sha256::digest(public_key)
+}
+
+/// The public-key length an algorithm requires, if it is one this build stores.
+fn pq_public_key_len(algorithm: SignatureAlgorithm) -> Option<usize> {
+    match algorithm {
+        SignatureAlgorithm::MlDsa65 => Some(ML_DSA_65_PUBLIC_KEY_LEN),
+        SignatureAlgorithm::MlDsa87 => Some(ML_DSA_87_PUBLIC_KEY_LEN),
+        _ => None,
+    }
+}
+
+/// A post-quantum trust root: an ML-DSA public key the owner of the device
+/// installed, with the publisher identity recorded alongside it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct PqTrustRoot {
+    /// The algorithm the key belongs to.
+    pub algorithm: SignatureAlgorithm,
+    /// The public key, exactly as long as the algorithm requires.
+    pub public_key: Vec<u8>,
+    /// The publisher identity recorded with the key.
+    pub publisher: String,
+}
 
 /// Copies `value` into a 32-byte zero-padded slot without splitting a UTF-8 code point.
 fn write_fixed_utf8_slot(slot: &mut [u8], value: &str) {
@@ -111,6 +180,22 @@ pub struct RevocationRegistry {
     /// by the same owner's act, on the same channel, and it says only one
     /// thing: this key may sign an image for this device.
     pub trusted_update_keys: BTreeMap<[u8; 32], String>,
+    /// Post-quantum publisher roots the owner installed for *application*
+    /// packages, each with the publisher identity recorded alongside it.
+    ///
+    /// WHY A SEPARATE MAP FROM THE CLASSICAL ONE: an ML-DSA root is thousands
+    /// of bytes and an Ed25519 root is 32, so they cannot be one map of one
+    /// key type. Keeping them apart also keeps the identifier spaces apart: a
+    /// classical root is named by its own bytes and a post-quantum root by the
+    /// SHA-256 digest of its public key, which is the name the envelope uses.
+    pub trusted_pq_keys: BTreeMap<[u8; 32], PqTrustRoot>,
+    /// Post-quantum publisher roots the owner installed for *update* artifacts.
+    ///
+    /// WHY THE TRUST DOMAINS STAY SEPARATE: a publisher the owner trusts to
+    /// install an application is not thereby trusted to replace the operating
+    /// system image. The same rule the classical roots follow applies to the
+    /// post-quantum ones.
+    pub trusted_update_pq_keys: BTreeMap<[u8; 32], PqTrustRoot>,
     /// Test-only per-instance persist overrides (0=real device, 1=succeed, 2=fail, 3=succeed once then fail).
     #[cfg(test)]
     persist_crl_mode: core::cell::Cell<u8>,
@@ -126,6 +211,8 @@ impl RevocationRegistry {
             rotated_keys: BTreeMap::new(),
             trusted_keys: BTreeMap::new(),
             trusted_update_keys: BTreeMap::new(),
+            trusted_pq_keys: BTreeMap::new(),
+            trusted_update_pq_keys: BTreeMap::new(),
             #[cfg(test)]
             persist_crl_mode: core::cell::Cell::new(0),
             #[cfg(test)]
@@ -375,6 +462,17 @@ impl RevocationRegistry {
                 "[OTA] No update publisher key is installed on this device; every update package is untrusted until the owner installs one."
             );
         }
+        if self.restore_pq_trust_roots() {
+            serial_println!(
+                "[PQ] {} post-quantum publisher root(s) restored ({} for updates).",
+                self.trusted_pq_keys.len(),
+                self.trusted_update_pq_keys.len()
+            );
+        } else {
+            serial_println!(
+                "[PQ] No post-quantum publisher root is installed on this device; a hybrid signature cannot be verified until the owner installs one."
+            );
+        }
     }
 
     /// Journals the update publisher keys the owner installed.
@@ -470,6 +568,186 @@ impl RevocationRegistry {
     /// withdrawn root must stop working at once.
     pub fn is_update_key_trusted(&self, key: &[u8; 32]) -> bool {
         self.trusted_update_keys.contains_key(key) && !self.revoked_keys.contains_key(key)
+    }
+
+    /// Journals the post-quantum trust roots of both trust domains.
+    ///
+    /// WHY ONE RECORD FOR BOTH DOMAINS: the two stores have the same shape and
+    /// the same owner, and a record that carried one without the other would
+    /// make a device's trust state depend on which kind was written last.
+    fn persist_pq_trust_roots(&self) -> Result<(), ()> {
+        let mut image = Vec::with_capacity(PQ_TRUST_IMAGE_CAPACITY);
+        image.extend_from_slice(PQ_TRUST_MAGIC);
+        image.push(self.trusted_pq_keys.len() as u8);
+        image.push(self.trusted_update_pq_keys.len() as u8);
+        write_pq_trust_records(&mut image, &self.trusted_pq_keys)?;
+        write_pq_trust_records(&mut image, &self.trusted_update_pq_keys)?;
+        crate::storage::persistent::commit_kind(&image, PQ_TRUST_JOURNAL_KIND)
+            .map(|_| ())
+            .map_err(|_| ())
+    }
+
+    /// Restores the post-quantum trust roots of both trust domains.
+    fn restore_pq_trust_roots(&mut self) -> bool {
+        let mut buf = alloc::vec![0u8; PQ_TRUST_IMAGE_CAPACITY];
+        let Ok(Some((_generation, len))) =
+            crate::storage::persistent::load_latest_kind(&mut buf, PQ_TRUST_JOURNAL_KIND)
+        else {
+            return false;
+        };
+        self.restore_pq_trust_roots_from_image(&buf[..len])
+    }
+
+    fn restore_pq_trust_roots_from_image(&mut self, buf: &[u8]) -> bool {
+        if buf.len() < 6 || &buf[..4] != PQ_TRUST_MAGIC { return false; }
+        let package_count = buf[4] as usize;
+        let update_count = buf[5] as usize;
+        if package_count > MAX_PQ_TRUST_ROOTS || update_count > MAX_PQ_TRUST_ROOTS {
+            return false;
+        }
+        let mut package = BTreeMap::new();
+        let mut update = BTreeMap::new();
+        let mut pos = 6usize;
+        for (count, target) in [(package_count, &mut package), (update_count, &mut update)] {
+            for _ in 0..count {
+                let Some((key_id, root, consumed)) = decode_pq_trust_record(&buf[pos..]) else {
+                    return false;
+                };
+                pos += consumed;
+                target.insert(key_id, root);
+            }
+        }
+        if pos != buf.len() { return false; }
+        self.trusted_pq_keys = package;
+        self.trusted_update_pq_keys = update;
+        true
+    }
+
+    /// Installs a post-quantum publisher root for application packages.
+    ///
+    /// WHY THIS IS NOT `trust_key`: an Ed25519 root is 32 bytes and an ML-DSA
+    /// root is not, and the two trust domains are still kept apart.
+    pub fn trust_pq_key(
+        &mut self,
+        algorithm: SignatureAlgorithm,
+        public_key: &[u8],
+        publisher: &str,
+    ) -> Result<(), &'static str> {
+        if is_system_publisher_identity(publisher) {
+            return Err("platform publisher authority requires an authenticated provisioning channel");
+        }
+        self.install_pq_trust_root(false, algorithm, public_key, publisher)
+    }
+
+    /// Installs a post-quantum publisher root for update artifacts.
+    pub fn trust_update_pq_key(
+        &mut self,
+        algorithm: SignatureAlgorithm,
+        public_key: &[u8],
+        publisher: &str,
+    ) -> Result<(), &'static str> {
+        if is_system_publisher_identity(publisher) {
+            return Err("platform publisher authority requires an authenticated provisioning channel");
+        }
+        self.install_pq_trust_root(true, algorithm, public_key, publisher)
+    }
+
+    /// Records a post-quantum root in a trust domain, in memory only.
+    ///
+    /// WHY this exists beside the journalled entry points: the journalled ones
+    /// are fail-closed and roll the record back when the journal refuses the
+    /// commit, so on a machine with no block device bound the trust decision
+    /// itself cannot be observed. The state transition lives here, where the
+    /// invariant tests can reach it.
+    pub(crate) fn grant_pq_trust_root(
+        &mut self,
+        update_domain: bool,
+        algorithm: SignatureAlgorithm,
+        public_key: &[u8],
+        publisher: &str,
+    ) -> Result<(), &'static str> {
+        let expected = pq_public_key_len(algorithm)
+            .ok_or("only ML-DSA trust roots are supported")?;
+        if public_key.len() != expected {
+            return Err("post-quantum public key has the wrong length");
+        }
+        if publisher.is_empty() || publisher.len() > 32 {
+            return Err("publisher identity exceeds the trust-record slot");
+        }
+        let key_id = pq_key_id(public_key);
+        let root = PqTrustRoot {
+            algorithm,
+            public_key: public_key.to_vec(),
+            publisher: publisher.to_string(),
+        };
+        let store = if update_domain {
+            &mut self.trusted_update_pq_keys
+        } else {
+            &mut self.trusted_pq_keys
+        };
+        if !store.contains_key(&key_id) && store.len() >= MAX_PQ_TRUST_ROOTS {
+            return Err("post-quantum trust store is full");
+        }
+        store.insert(key_id, root);
+        Ok(())
+    }
+
+    /// The state transition the journalled installation performs, with the
+    /// journal commit and its rollback around it.
+    fn install_pq_trust_root(
+        &mut self,
+        update_domain: bool,
+        algorithm: SignatureAlgorithm,
+        public_key: &[u8],
+        publisher: &str,
+    ) -> Result<(), &'static str> {
+        let key_id = pq_key_id(public_key);
+        let previous = if update_domain {
+            self.trusted_update_pq_keys.get(&key_id).cloned()
+        } else {
+            self.trusted_pq_keys.get(&key_id).cloned()
+        };
+        self.grant_pq_trust_root(update_domain, algorithm, public_key, publisher)?;
+        if self.persist_pq_trust_roots().is_err() {
+            let store = if update_domain {
+                &mut self.trusted_update_pq_keys
+            } else {
+                &mut self.trusted_pq_keys
+            };
+            match previous {
+                Some(old) => { store.insert(key_id, old); }
+                None => { store.remove(&key_id); }
+            }
+            return Err("failed to persist post-quantum trust root");
+        }
+        Ok(())
+    }
+
+    /// The post-quantum root an application-package signature names.
+    ///
+    /// WHY the revocation list is consulted here: this is the only place the
+    /// kernel asks for a root by name, and a root the owner withdrew has to
+    /// stop working at once.
+    pub fn pq_trust_root(&self, key_id: &[u8; 32]) -> Option<&PqTrustRoot> {
+        if self.revoked_keys.contains_key(key_id) { return None; }
+        self.trusted_pq_keys.get(key_id)
+    }
+
+    /// The post-quantum root an update-artifact signature names.
+    pub fn update_pq_trust_root(&self, key_id: &[u8; 32]) -> Option<&PqTrustRoot> {
+        if self.revoked_keys.contains_key(key_id) { return None; }
+        self.trusted_update_pq_keys.get(key_id)
+    }
+
+    /// Whether the device trusts this post-quantum root for an application
+    /// package, and only while it is not revoked.
+    pub fn is_pq_key_trusted(&self, key_id: &[u8; 32]) -> bool {
+        self.trusted_pq_keys.contains_key(key_id) && !self.revoked_keys.contains_key(key_id)
+    }
+
+    /// Whether the device trusts this post-quantum root for an update artifact.
+    pub fn is_update_pq_key_trusted(&self, key_id: &[u8; 32]) -> bool {
+        self.trusted_update_pq_keys.contains_key(key_id) && !self.revoked_keys.contains_key(key_id)
     }
 
     pub fn revoke_package(&mut self, package_id: &str, reason: RevocationReason, epoch: u64, issuer: &str) -> Result<(), &'static str> {
@@ -752,6 +1030,50 @@ impl RevocationRegistry {
 
 pub static REVOCATION_REGISTRY: Mutex<RevocationRegistry> = Mutex::new(RevocationRegistry::new());
 
+/// Writes the post-quantum roots of one trust domain into an image.
+fn write_pq_trust_records(
+    image: &mut Vec<u8>,
+    roots: &BTreeMap<[u8; 32], PqTrustRoot>,
+) -> Result<(), ()> {
+    for (key_id, root) in roots.iter() {
+        let expected = pq_public_key_len(root.algorithm).ok_or(())?;
+        if root.public_key.len() != expected { return Err(()); }
+        image.extend_from_slice(&root.algorithm.id().to_le_bytes());
+        image.extend_from_slice(key_id);
+        let label_start = image.len();
+        image.resize(label_start + 32, 0);
+        write_fixed_utf8_slot(&mut image[label_start..], &root.publisher);
+        image.extend_from_slice(&root.public_key);
+    }
+    Ok(())
+}
+
+/// Reads one post-quantum trust-root record: the key it is stored under, the
+/// root itself, and how many bytes it occupied.
+fn decode_pq_trust_record(
+    buf: &[u8],
+) -> Option<([u8; 32], PqTrustRoot, usize)> {
+    if buf.len() < PQ_TRUST_RECORD_HEADER { return None; }
+    let algorithm = SignatureAlgorithm::from_id(u16::from_le_bytes([buf[0], buf[1]]))?;
+    let expected = pq_public_key_len(algorithm)?;
+    let mut key_id = [0u8; 32];
+    key_id.copy_from_slice(&buf[2..34]);
+    let raw = &buf[34..66];
+    let end = raw.iter().position(|b| *b == 0).unwrap_or(32);
+    let publisher = core::str::from_utf8(&raw[..end]).ok()?.to_string();
+    let key_end = PQ_TRUST_RECORD_HEADER + expected;
+    if buf.len() < key_end { return None; }
+    Some((
+        key_id,
+        PqTrustRoot {
+            algorithm,
+            public_key: buf[PQ_TRUST_RECORD_HEADER..key_end].to_vec(),
+            publisher,
+        },
+        key_end,
+    ))
+}
+
 /// Publisher identities that may hold system platform authority.
 ///
 /// WHY an explicit allowlist and a delimited namespace rather than a bare
@@ -793,6 +1115,7 @@ pub fn publisher_fingerprint(key: &[u8; 32]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     /// Trust is granted by exactly one thing — a provisioned trust root — and
     /// revoked by exactly one thing — an entry on the CRL. Revocation must
@@ -1044,6 +1367,134 @@ mod tests {
     ///
     /// Pinning assertion: the refusal names the policy rather than a storage
     /// failure, and the refused installation leaves no trust record behind.
+    /// The post-quantum trust store follows the same rule as the classical one:
+    /// nothing is trusted until the owner installs it, the two trust domains
+    /// stay apart, and a revocation outranks the installation.
+    ///
+    /// Pinning assertions: a fresh registry trusts no post-quantum root, an
+    /// installed root is trusted in its own domain only, and a revoked root is
+    /// no longer handed out by either domain.
+    #[test]
+    fn a_post_quantum_root_is_trusted_only_where_the_owner_installed_it() {
+        let mut r = RevocationRegistry::new();
+        let key = vec![0x5Au8; ML_DSA_65_PUBLIC_KEY_LEN];
+        let key_id = pq_key_id(&key);
+
+        assert!(r.trusted_pq_keys.is_empty(), "the store starts empty");
+        assert!(!r.is_pq_key_trusted(&key_id),
+            "a root the owner never installed must not be trusted");
+
+        r.grant_pq_trust_root(false, SignatureAlgorithm::MlDsa65, &key, "com.example.vendor")
+            .expect("the post-quantum trust store has room");
+        assert!(r.is_pq_key_trusted(&key_id));
+        assert!(!r.is_update_pq_key_trusted(&key_id),
+            "an application root must not serve the update domain");
+        assert_eq!(r.pq_trust_root(&key_id).map(|root| root.algorithm),
+                   Some(SignatureAlgorithm::MlDsa65));
+
+        r.place_key_on_crl(&key_id, RevocationReason::KeyCompromised, 50, "root")
+            .expect("the CRL has room");
+        assert!(r.pq_trust_root(&key_id).is_none(),
+            "a revoked root must not be handed out");
+        assert!(!r.is_pq_key_trusted(&key_id));
+    }
+
+    /// The post-quantum trust image survives a round trip through its own
+    /// bytes, with both trust domains and every public key intact.
+    ///
+    /// WHY this matters: the image is what survives a reboot. A root that is
+    /// lost there is a publisher the device stops trusting, and a root that
+    /// changes place is a root that verifies against the wrong key.
+    #[test]
+    fn the_post_quantum_trust_image_round_trips() {
+        let mut r = RevocationRegistry::new();
+        let package_key = vec![0x11u8; ML_DSA_65_PUBLIC_KEY_LEN];
+        let update_key = vec![0x22u8; ML_DSA_87_PUBLIC_KEY_LEN];
+        r.grant_pq_trust_root(false, SignatureAlgorithm::MlDsa65, &package_key, "pkg-publisher")
+            .expect("the store has room");
+        r.grant_pq_trust_root(true, SignatureAlgorithm::MlDsa87, &update_key, "update-publisher")
+            .expect("the store has room");
+
+        let mut image = Vec::new();
+        image.extend_from_slice(PQ_TRUST_MAGIC);
+        image.push(r.trusted_pq_keys.len() as u8);
+        image.push(r.trusted_update_pq_keys.len() as u8);
+        write_pq_trust_records(&mut image, &r.trusted_pq_keys).expect("the image is writable");
+        write_pq_trust_records(&mut image, &r.trusted_update_pq_keys).expect("the image is writable");
+
+        let mut restored = RevocationRegistry::new();
+        assert!(restored.restore_pq_trust_roots_from_image(&image),
+            "a well-formed image must restore");
+        assert_eq!(restored.trusted_pq_keys.len(), 1);
+        assert_eq!(restored.trusted_update_pq_keys.len(), 1);
+        let package = restored.pq_trust_root(&pq_key_id(&package_key))
+            .expect("the package root is restored");
+        assert_eq!(package.algorithm, SignatureAlgorithm::MlDsa65);
+        assert_eq!(package.public_key, package_key);
+        assert_eq!(package.publisher, "pkg-publisher");
+        let update = restored.update_pq_trust_root(&pq_key_id(&update_key))
+            .expect("the update root is restored");
+        assert_eq!(update.algorithm, SignatureAlgorithm::MlDsa87);
+        assert_eq!(update.public_key, update_key);
+        assert_eq!(update.publisher, "update-publisher");
+    }
+
+    /// A post-quantum trust image that does not parse is refused rather than
+    /// half-applied.
+    #[test]
+    fn a_malformed_post_quantum_trust_image_is_refused() {
+        let mut r = RevocationRegistry::new();
+        // A foreign magic.
+        assert!(!r.restore_pq_trust_roots_from_image(b"XXXX\x00\x00"));
+        // A count larger than the store holds.
+        let mut image = Vec::new();
+        image.extend_from_slice(PQ_TRUST_MAGIC);
+        image.push((MAX_PQ_TRUST_ROOTS + 1) as u8);
+        image.push(0);
+        assert!(!r.restore_pq_trust_roots_from_image(&image));
+        // A record that claims an algorithm this build does not store.
+        let mut image = Vec::new();
+        image.extend_from_slice(PQ_TRUST_MAGIC);
+        image.push(1);
+        image.push(0);
+        image.extend_from_slice(&SignatureAlgorithm::Ed25519.id().to_le_bytes());
+        image.extend_from_slice(&[0u8; 32]);
+        image.extend_from_slice(&[0u8; 32]);
+        image.extend_from_slice(&[0u8; 32]);
+        assert!(!r.restore_pq_trust_roots_from_image(&image));
+        // A record whose key is shorter than the algorithm requires.
+        let mut image = Vec::new();
+        image.extend_from_slice(PQ_TRUST_MAGIC);
+        image.push(1);
+        image.push(0);
+        image.extend_from_slice(&SignatureAlgorithm::MlDsa65.id().to_le_bytes());
+        image.extend_from_slice(&[0u8; 32]);
+        image.extend_from_slice(&[0u8; 32]);
+        image.extend_from_slice(&[0u8; 16]);
+        assert!(!r.restore_pq_trust_roots_from_image(&image));
+        assert!(r.trusted_pq_keys.is_empty(),
+            "a refused image must leave no root behind");
+    }
+
+    /// A root whose public key is not the length its algorithm requires is
+    /// refused at the point of installation.
+    #[test]
+    fn a_post_quantum_root_of_the_wrong_length_is_refused() {
+        let mut r = RevocationRegistry::new();
+        assert_eq!(
+            r.grant_pq_trust_root(false, SignatureAlgorithm::MlDsa65, &[0u8; 16], "vendor")
+                .unwrap_err(),
+            "post-quantum public key has the wrong length"
+        );
+        assert_eq!(
+            r.grant_pq_trust_root(false, SignatureAlgorithm::Ed25519, &[0u8; 32], "vendor")
+                .unwrap_err(),
+            "only ML-DSA trust roots are supported"
+        );
+        assert!(r.trusted_pq_keys.is_empty(),
+            "a refused root must leave no record behind");
+    }
+
     #[test]
     fn a_console_installation_cannot_mint_platform_authority() {
         let mut r = RevocationRegistry::new();
