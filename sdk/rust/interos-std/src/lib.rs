@@ -2065,6 +2065,14 @@ pub mod cap_type {
     pub const AI_RESOURCE_DISCOVERY: u64 = 40;
     pub const PACKAGE_INSTALL: u64 = 41;
     pub const SURFACE_CREATE: u64 = 42;
+    /// Permission to apply, confirm or roll back operating-system updates.
+    ///
+    /// WHY this is not `SYSTEM_CONTROL`: an update replaces the image every
+    /// process on the device is running from, so its authority is distinct from
+    /// power, clock, crypto and device policy. The Ring-3 update agent resolves
+    /// this capability from the caller's own table with [`capability_handle`]
+    /// and refuses every mutating verb when it is absent.
+    pub const OTA_MANAGEMENT: u64 = 43;
 }
 
 /// Dynamically discovers the slot index of an active capability matching `cap_type`
@@ -4612,6 +4620,7 @@ mod abi_tests {
         assert_eq!(cap_type::AGENT_TASK, 33);
         assert_eq!(cap_type::VOICE_SERVICE, 34);
         assert_eq!(cap_type::AUDIO_CAPTURE, 35);
+        assert_eq!(cap_type::OTA_MANAGEMENT, 43);
     }
 
     /// The receiver-side gate is only as real as the number it calls. A drift

@@ -13,8 +13,8 @@ Enforces:
    installation blocks the next launch.
 4. The kernel's digest-only verifier and the userspace cryptographic verifier
    name the same certificate for the same artifact, checked by running both.
-5. Update authority has an explicit capability type, and no guest update API is
-   exposed on the strength of it.
+5. Update authority has an explicit capability type, the Ring-3 update agent
+   refuses every mutating verb without it, and no kernel path grants it.
 """
 
 import os
@@ -26,6 +26,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 KERNEL_MANIFEST = ROOT / "kernel" / "Cargo.toml"
+UPDATE_AGENT_MANIFEST = ROOT / "userspace" / "update-agent" / "Cargo.toml"
+UPDATE_AGENT_SOURCE = "userspace/update-agent/src/lib.rs"
+SDK_SOURCE = "sdk/rust/interos-std/src/lib.rs"
 CROSS_CHECK_ENV = "INTEROS_CROSS_CHECK_APK"
 SIGNER_ENV = "INTEROS_CROSS_CHECK_APK_SIGNER"
 SIGNER_MARKER = "INTEROS_CROSS_CHECK_SIGNER="
@@ -154,8 +157,8 @@ def test_the_kernel_verifier_is_a_real_signature_verifier():
     )
 
 
-def test_update_authority_has_an_explicit_capability_and_no_guest_api():
-    """Update authority must be named, and nothing may expose it yet."""
+def test_update_authority_has_an_explicit_capability_and_a_real_consumer():
+    """Update authority must be named, consumed, and refused when it is absent."""
     capability_src = read_source("kernel/src/capability/mod.rs")
     assert "OtaManagement" in capability_src, "an explicit OTA management capability must exist"
     assert "CapabilityType::OtaManagement => 43" in capability_src, (
@@ -165,14 +168,93 @@ def test_update_authority_has_an_explicit_capability_and_no_guest_api():
         "the OTA management capability must decode from its numeric identity"
     )
 
+    sdk_src = read_source(SDK_SOURCE)
+    assert "pub const OTA_MANAGEMENT: u64 = 43;" in sdk_src, (
+        "the SDK must name the OTA management capability with the kernel's numeric identity"
+    )
+
+    agent_src = read_source(UPDATE_AGENT_SOURCE)
+
+    # The capability is resolved from the caller's own capability table, so a
+    # caller cannot claim the authority it does not hold.
+    resolve_body = rust_fn_body(agent_src, "from_process_handles")
+    assert "ios::cap_type::OTA_MANAGEMENT" in resolve_body, (
+        "the update agent must resolve the OTA management capability by its type"
+    )
+    assert "ios::capability_handle" in resolve_body, (
+        "the update agent must resolve the capability from the caller's own table"
+    )
+
+    # Every mutating verb requires it before it touches any state.
+    gated = {
+        "apply_update": "UpdateState::Applying",
+        "confirm_trial": "confirm_trial_boot()",
+        "rollback": "rollback_slot()",
+    }
+    for fn_name, mutation_marker in gated.items():
+        body = rust_fn_body(agent_src, fn_name)
+        assert "require_ota_management" in body, (
+            f"{fn_name} must require the OTA management capability"
+        )
+        assert body.index("require_ota_management") < body.index(mutation_marker), (
+            f"{fn_name} must refuse before it changes anything"
+        )
+
+    # The gate is scoped to mutation: inspecting a staged package changes
+    # nothing, so it must not require the update authority.
+    check_body = rust_fn_body(agent_src, "check_for_update")
+    assert "require_ota_management" not in check_body, (
+        "a read-only check must not require the update authority"
+    )
+
+    # The refusal is explicit and typed, not a silent no-op.
+    assert 'UpdateError::CapabilityDenied("ota_management")' in agent_src, (
+        "the refusal must name the missing authority in a typed error"
+    )
+    assert '"capability denied: OTA_MANAGEMENT"' in agent_src, (
+        "the refusal must carry a reason the caller can read"
+    )
+
+    # No kernel path grants the capability, so the guest update path fails
+    # closed: nothing on a device can obtain the authority today.
     syscall_src = read_source("kernel/src/syscall/mod.rs")
     assert "OtaManagement" not in syscall_src, (
-        "no syscall may consume the OTA management capability yet: the capability is named, the API is not"
+        "no syscall may grant or consume the OTA management capability yet"
     )
     user_rs = read_source("kernel/src/task/user.rs")
     assert "OtaManagement" not in user_rs, (
         "no application may be minted the OTA management capability yet"
     )
+
+
+def test_the_update_agent_refuses_mutation_without_the_ota_authority():
+    """The refusal must be executed, not merely asserted in source.
+
+    WHY this is executed: the gate is the only thing standing between a caller
+    and a rewritten system image, so the denial path, the admitted path and
+    the absence of partial state all have to be observed rather than read.
+    """
+    if not _cargo_available():
+        return
+
+    res = subprocess.run(
+        ["cargo", "test", "--manifest-path", str(UPDATE_AGENT_MANIFEST)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=1800,
+    )
+    assert res.returncode == 0, (
+        f"the update agent's own cases failed:\n{res.stdout[-3000:]}\n{res.stderr[-2000:]}"
+    )
+    assert "test result: ok" in res.stdout
+    for case in (
+        "ota_management_gates_every_mutating_verb",
+        "ota_management_admits_the_mutating_verbs",
+        "ipc_reports_the_ota_management_refusal",
+        "capability_denials_fail_closed",
+    ):
+        assert case in res.stdout, f"the update agent case {case} must run and pass"
 
 
 def test_the_kernel_and_userspace_verifiers_name_the_same_certificate():
@@ -300,10 +382,12 @@ def main():
     print("  [PASS] Admission consults the publisher trust store and the revocation list")
     test_launch_rechecks_the_publisher_state()
     print("  [PASS] Launch re-checks the publisher state")
-    test_the_kernel_verifier_is_not_reported_as_a_signature_verifier()
-    print("  [PASS] The kernel verifier is documented as digest-only")
-    test_update_authority_has_an_explicit_capability_and_no_guest_api()
-    print("  [PASS] Update authority has an explicit capability and no guest API")
+    test_the_kernel_verifier_is_a_real_signature_verifier()
+    print("  [PASS] The kernel verifier performs real signature verification")
+    test_update_authority_has_an_explicit_capability_and_a_real_consumer()
+    print("  [PASS] Update authority has an explicit capability and a real consumer")
+    test_the_update_agent_refuses_mutation_without_the_ota_authority()
+    print("  [PASS] The update agent refuses mutation without the OTA authority")
     test_the_kernel_and_userspace_verifiers_name_the_same_certificate()
     print("  [PASS] The kernel and userspace verifiers name the same certificate")
     test_the_kernel_package_trust_tests_pass()

@@ -18,7 +18,8 @@
 //! - `#![no_std]` with zero third-party crates and zero heap allocation in the
 //!   IPC/settings/service loop.
 //! - Zero ambient authority: every privileged operation requires an explicit
-//!   non-zero `CapHandle`.
+//!   non-zero `CapHandle`, and every mutating verb (apply, confirm, rollback)
+//!   additionally requires the dedicated `ota.management` capability.
 //! - Never fabricates progress, version, signature verification, or success;
 //!   missing kernel/Ring-3 primitives report `NOT IMPLEMENTED` honestly.
 
@@ -97,6 +98,13 @@ pub struct UpdateCapabilities {
     pub raw_block: Option<CapHandle>,
     pub system_control: Option<CapHandle>,
     pub event_poll: Option<CapHandle>,
+    /// Authority to replace the image the device runs.
+    ///
+    /// WHY it is separate: applying, confirming or rolling back an update
+    /// rewrites every program on the device, so the authority to do it is
+    /// named on its own rather than borrowed from a bundle that also carries
+    /// power, clock or device-policy authority.
+    pub ota_management: Option<CapHandle>,
 }
 
 impl UpdateCapabilities {
@@ -117,6 +125,7 @@ impl UpdateCapabilities {
             raw_block: lookup(ios::cap_type::STORAGE_RAW_BLOCK),
             system_control: lookup(ios::cap_type::SYSTEM_CONTROL),
             event_poll: lookup(ios::cap_type::EVENT_POLL),
+            ota_management: lookup(ios::cap_type::OTA_MANAGEMENT),
         }
     }
 
@@ -125,6 +134,16 @@ impl UpdateCapabilities {
             Some(h) if h.is_valid() => Ok(h),
             _ => Err(UpdateError::CapabilityDenied(name)),
         }
+    }
+
+    /// Requires the dedicated OTA management authority for a mutating verb.
+    ///
+    /// WHY it is checked ahead of the supporting authorities: applying,
+    /// confirming or rolling back an update replaces the image every process
+    /// on the device runs from, so a refusal must name the authority that is
+    /// actually missing, and it must happen before any state is touched.
+    fn require_ota_management(&self) -> Result<CapHandle, UpdateError> {
+        Self::require(self.ota_management, "ota_management")
     }
 }
 
@@ -216,6 +235,7 @@ impl UpdateError {
             Self::CapabilityDenied("system_control") => "capability denied: SYSTEM_CONTROL",
             Self::CapabilityDenied("ipc_send") => "capability denied: IPC_SEND",
             Self::CapabilityDenied("ipc_recv") => "capability denied: IPC_RECEIVE",
+            Self::CapabilityDenied("ota_management") => "capability denied: OTA_MANAGEMENT",
             Self::CapabilityDenied(_) => "capability denied",
             Self::NotImplemented(msg) => msg,
             Self::NoPackageStaged => "no signed update package staged",
@@ -716,6 +736,10 @@ impl<P: UpdatePlatform> UpdateAgent<P> {
     /// Applies a staged signed update package into the inactive slot via
     /// `interos-ota` with real progress reporting.
     pub fn apply_update(&mut self) -> Result<(Slot, u32), UpdateError> {
+        if let Err(e) = self.caps.require_ota_management() {
+            self.record_failure(e);
+            return Err(e);
+        }
         if let Err(e) = UpdateCapabilities::require(self.caps.fs_read, "fs_read") {
             self.record_failure(e);
             return Err(e);
@@ -796,6 +820,10 @@ impl<P: UpdatePlatform> UpdateAgent<P> {
 
     /// Confirms the current trial boot slot after the launcher milestone is reached.
     pub fn confirm_trial(&mut self) -> Result<(), UpdateError> {
+        if let Err(e) = self.caps.require_ota_management() {
+            self.record_failure(e);
+            return Err(e);
+        }
         if let Err(e) = UpdateCapabilities::require(self.caps.system_control, "system_control") {
             self.record_failure(e);
             return Err(e);
@@ -845,6 +873,10 @@ impl<P: UpdatePlatform> UpdateAgent<P> {
 
     /// Rolls back from the active slot to the alternate bootable slot.
     pub fn rollback(&mut self) -> Result<Slot, UpdateError> {
+        if let Err(e) = self.caps.require_ota_management() {
+            self.record_failure(e);
+            return Err(e);
+        }
         if let Err(e) = UpdateCapabilities::require(self.caps.system_control, "system_control") {
             self.record_failure(e);
             return Err(e);
@@ -1475,6 +1507,15 @@ mod tests {
             raw_block: Some(CapHandle(5)),
             system_control: Some(CapHandle(6)),
             event_poll: Some(CapHandle(7)),
+            ota_management: Some(CapHandle(8)),
+        }
+    }
+
+    /// The same bundle without the dedicated OTA management authority.
+    fn caps_without_ota_management() -> UpdateCapabilities {
+        UpdateCapabilities {
+            ota_management: None,
+            ..full_caps()
         }
     }
 
@@ -1508,6 +1549,105 @@ mod tests {
             agent3.rollback(),
             Err(UpdateError::CapabilityDenied("system_control"))
         );
+    }
+
+    /// The dedicated OTA authority gates every mutating verb, and a refusal
+    /// leaves the device exactly as it was.
+    ///
+    /// WHY this is executed rather than asserted in source: the gate is the
+    /// only thing standing between a caller and a rewritten system image, so
+    /// it has to fail for a caller that holds every other authority.
+    #[test]
+    fn ota_management_gates_every_mutating_verb() {
+        let mut platform = TestPlatform::new(1);
+        platform.staged = Some(platform.make_signed_package(
+            2,
+            BOARD_X86_QEMU_PHONE,
+            ARCH_X86_64,
+            b"v2",
+        ));
+        let before = *platform.engine.state();
+
+        let mut agent = UpdateAgent::new(platform, caps_without_ota_management(), 1);
+
+        assert_eq!(
+            agent.apply_update(),
+            Err(UpdateError::CapabilityDenied("ota_management"))
+        );
+        assert_eq!(
+            agent.confirm_trial(),
+            Err(UpdateError::CapabilityDenied("ota_management"))
+        );
+        assert_eq!(
+            agent.rollback(),
+            Err(UpdateError::CapabilityDenied("ota_management"))
+        );
+
+        // The refusal is explicit and typed, not a silent no-op.
+        assert_eq!(agent.state(), UpdateState::Failed);
+        assert_eq!(agent.failure_reason(), "capability denied: OTA_MANAGEMENT");
+
+        // No partial state: no slot was written, no version was installed and
+        // no progress was reported.
+        assert_eq!(agent.active_slot(), Slot::SlotA);
+        assert_eq!(agent.target_slot(), None);
+        assert_eq!(agent.installed_version(), 0);
+        assert_eq!(agent.progress_pct(), 0);
+        assert_eq!(agent.rollback_state(), RollbackState::None);
+        assert_eq!(*agent.platform_mut().engine.state(), before);
+
+        // The gate covers mutations only: inspecting a staged package does not
+        // change the device and stays available without the OTA authority.
+        assert_eq!(agent.check_for_update(), Ok(Some(2)));
+    }
+
+    /// Holding the OTA management authority is what admits the mutating verbs.
+    #[test]
+    fn ota_management_admits_the_mutating_verbs() {
+        let mut platform = TestPlatform::new(1);
+        platform.staged = Some(platform.make_signed_package(
+            2,
+            BOARD_X86_QEMU_PHONE,
+            ARCH_X86_64,
+            b"v2",
+        ));
+
+        let mut agent = UpdateAgent::new(platform, full_caps(), 1);
+        assert_eq!(agent.apply_update(), Ok((Slot::SlotB, 2)));
+        assert_eq!(agent.state(), UpdateState::Succeeded);
+        assert_eq!(agent.installed_version(), 2);
+    }
+
+    /// A refused verb is reported to the caller over IPC with its reason.
+    #[test]
+    fn ipc_reports_the_ota_management_refusal() {
+        let mut platform = TestPlatform::new(1);
+        platform.staged = Some(platform.make_signed_package(
+            2,
+            BOARD_X86_QEMU_PHONE,
+            ARCH_X86_64,
+            b"v2",
+        ));
+
+        let mut agent = UpdateAgent::new(platform, caps_without_ota_management(), 1);
+        for op in [
+            OtaIpcOp::ApplyUpdate,
+            OtaIpcOp::ConfirmTrial,
+            OtaIpcOp::Rollback,
+        ] {
+            let req = OtaIpcRequest {
+                op,
+                flags: 0,
+                request_id: 11,
+            };
+            let resp = agent.handle_ipc_request(&req);
+            assert!(!resp.ok);
+            assert_eq!(resp.reason_str(), "capability denied: OTA_MANAGEMENT");
+
+            let decoded = OtaIpcResponse::decode(&resp.encode()).unwrap();
+            assert!(!decoded.ok);
+            assert_eq!(decoded.reason_str(), "capability denied: OTA_MANAGEMENT");
+        }
     }
 
     #[test]

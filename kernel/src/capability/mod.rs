@@ -196,11 +196,13 @@ pub enum CapabilityType {
     /// from that bundle would give every one of those programs the power to
     /// replace the system, so the update authority is named on its own.
     ///
-    /// WHY no guest API is exposed yet: the capability is defined and
-    /// representable so that the authority is explicit, but no syscall grants
-    /// or consumes it, and no application is minted it. Adding the API later
-    /// is then a matter of checking for this capability rather than inventing
-    /// one on the way in.
+    /// WHY no grant path exists yet: the capability is defined and
+    /// representable so that the authority is explicit. The Ring-3 update
+    /// agent (`userspace/update-agent`) resolves this capability from the
+    /// caller's own table and refuses every mutating verb -- apply, trial
+    /// confirmation and rollback -- when it is absent, so the guest update
+    /// path fails closed. No syscall grants it and no application is minted
+    /// it, so nothing on a device can yet obtain that authority.
     ///
     /// Like `CryptoEntropyRead` and `TlsTrustRead`, this sits outside the
     /// RAPP manifest ladder: a third-party manifest cannot ask for it.
