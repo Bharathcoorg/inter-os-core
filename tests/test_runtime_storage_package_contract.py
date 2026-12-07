@@ -322,7 +322,10 @@ def test_verified_boot_policy_is_monotonic_and_persistent():
     assert "pub struct VerifiedBootPolicy" in source
     assert "pub fn accept_version" in source
     assert "pub fn advance" in source
-    assert "commit_kind(&version.to_le_bytes(), 9)" in source
+    # The floor has a journal kind of its own: it used to share kind 9 with the
+    # update publisher trust store, and the two records hid one another.
+    assert "const VERIFIED_BOOT_FLOOR_JOURNAL_KIND: u8 = 12;" in source
+    assert "commit_kind(&version.to_le_bytes(), VERIFIED_BOOT_FLOOR_JOURNAL_KIND)" in source
 
 def test_tcp_acks_advertise_current_receive_window():
     source = (ROOT / "kernel/src/net/mod.rs").read_text(encoding="utf-8")

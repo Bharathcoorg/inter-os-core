@@ -55,15 +55,24 @@ def main() -> None:
     must(persistent, "load_latest_kind(out, 4)", "default persistent read record kind")
     must(persistent, "commit_kind(payload, 4)", "default persistent write record kind")
     # Journal record kinds are globally unique: publisher trust roots use kind 3,
-    # while settings use the newly allocated kind 10. A collision here can make
-    # one subsystem restore another subsystem's bytes as valid state.
+    # settings use kind 10, the update publisher trust store uses kind 9, the
+    # post-quantum trust roots use kind 11, and the verified-boot rollback floor
+    # uses kind 12. A collision here can make one subsystem restore another
+    # subsystem's bytes as valid state -- which is exactly what happened when the
+    # rollback floor and the update publisher trust store both claimed kind 9.
     settings = (ROOT / "kernel/src/settings.rs").read_text(encoding="utf-8")
     revocation = (ROOT / "kernel/src/package/revocation.rs").read_text(encoding="utf-8")
+    update = (ROOT / "kernel/src/update.rs").read_text(encoding="utf-8")
     must(settings, "const KIND: u8 = 10;", "isolated settings journal kind")
     must(revocation, "commit_kind(&buf[..pos], 3)", "publisher trust-root journal kind")
-    must(persistent, "pub const JOURNAL_MAX_KIND: u8 = 10;", "journal kind capacity")
-    must(persistent, "EXTENSION_SLOT_COUNT: u32 = 4", "reserved extension pair for new metadata")
+    must(revocation, "commit_kind(&buf[..pos], 9)", "update publisher trust-root journal kind")
+    must(revocation, "const PQ_TRUST_JOURNAL_KIND: u8 = 11;", "post-quantum trust-root journal kind")
+    must(update, "const VERIFIED_BOOT_FLOOR_JOURNAL_KIND: u8 = 12;", "verified-boot floor journal kind")
+    must(persistent, "pub const JOURNAL_MAX_KIND: u8 = 12;", "journal kind capacity")
+    must(persistent, "EXTENSION_SLOT_COUNT: u32 = 8", "reserved extension pairs for new metadata")
     must(persistent, "18 | 19", "stable legacy kind-9 extension slots")
+    must(persistent, "20 | 21", "kind-11 extension slots")
+    must(persistent, "22 | 23", "kind-12 extension slots")
     assert "load_latest_kind(out, 0)" not in persistent, "default loader must not use unsupported kind 0"
     assert "commit_kind(payload, 0)" not in persistent, "default commit must not use unsupported kind 0"
     must(vfs, "pub fn init()", "VFS initialization")

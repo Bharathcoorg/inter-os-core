@@ -35,7 +35,15 @@ pub const SLOT_SECTORS: u32 = 128;
 /// This literal is pinned by tests/test_storage_contract.py; see that test.
 const SLOT_COUNT: u32 = 16;
 /// Slots below the primary region, for kinds whose number is above 8.
-const EXTENSION_SLOT_COUNT: u32 = 4;
+///
+/// WHY it grew from four to eight: the update publisher trust store and the
+/// verified-boot rollback floor both claimed journal kind 9, so whichever of
+/// them was written last hid the other at the next boot. The trust store now
+/// keeps kind 9 to itself, the floor moves to kind 12, and the post-quantum
+/// trust roots take kind 11. Every kind above 8 gets its own pair, and the
+/// pairs are pinned to fixed distances from the top of the journal so that
+/// adding a kind never moves an existing record.
+const EXTENSION_SLOT_COUNT: u32 = 8;
 /// Every slot the journal scans, in address order.
 ///
 /// WHY this is `pub`: `storage::filesystem` derives its tail reservation from
@@ -45,7 +53,7 @@ const EXTENSION_SLOT_COUNT: u32 = 4;
 /// first, but a latent way for the filesystem to format over a live journal.
 pub const TOTAL_SLOT_COUNT: u32 = SLOT_COUNT + EXTENSION_SLOT_COUNT;
 pub const JOURNAL_MIN_KIND: u8 = 1;
-pub const JOURNAL_MAX_KIND: u8 = 10;
+pub const JOURNAL_MAX_KIND: u8 = 12;
 /// Maximum supported persistent storage capacity bound for modern smartphone storage (6 GB).
 pub const MAX_PERSISTENT_STORAGE_BYTES: u64 = 6 * 1024 * 1024 * 1024;
 pub const MAX_PERSISTENT_STORAGE_SECTORS: u32 = (6u32 * 1024 * 1024) * 2;
@@ -103,12 +111,24 @@ fn slot_base(total: u32, slot: u32) -> Option<u32> {
         // Identical to the historical primary-region addresses.
         Some(region_base + EXTENSION_SLOT_COUNT * SLOT_SECTORS + slot * SLOT_SECTORS)
     } else {
-        // Kind 9 originally occupied the first extension pair at
-        // total - 18*128. Keep that pair byte-for-byte stable while allocating
-        // the new kind 10 in the newly reserved pair immediately below it.
+        // WHY every extension pair is pinned to a fixed distance from the *top*
+        // of the journal: kind 9 has occupied `total - 18 * SLOT_SECTORS` since
+        // it was introduced and kind 10 `total - 20 * SLOT_SECTORS` since it
+        // was added after it. Deriving the address from the region base would
+        // move both of them every time the extension region grew, which is
+        // exactly the migration this layout exists to avoid. The new pairs
+        // (kind 11 and kind 12) therefore take the addresses *below* the
+        // existing ones rather than the ones the region base would hand out.
+        //
+        // WHY the slot index does not follow the address order: the slot
+        // indices are the identity of a pair, and the addresses are where the
+        // pair lives. Sorting the two differently keeps every historical
+        // address where it was.
         match slot {
-            16 | 17 => Some(region_base + (slot - SLOT_COUNT) * SLOT_SECTORS),
-            18 | 19 => Some(region_base + 2 * SLOT_SECTORS + (slot - 18) * SLOT_SECTORS),
+            16 | 17 => Some(total - 20 * SLOT_SECTORS + (slot - 16) * SLOT_SECTORS),
+            18 | 19 => Some(total - 18 * SLOT_SECTORS + (slot - 18) * SLOT_SECTORS),
+            20 | 21 => Some(total - 22 * SLOT_SECTORS + (slot - 20) * SLOT_SECTORS),
+            22 | 23 => Some(total - 24 * SLOT_SECTORS + (slot - 22) * SLOT_SECTORS),
             _ => None,
         }
     }
@@ -339,8 +359,13 @@ fn record_tag(kind: u8, generation: u64, payload: &[u8]) -> [u8; 32] {
 /// WHY this exists as a function: the declared kinds partition the journal's
 /// slots exhaustively, so a kind cannot be added without giving it a pair, and
 /// giving it a pair must not move an existing record. Kinds 1..=8 own the
-/// primary region; kind 9 retains its historical extension pair and kind 10
-/// uses the newly reserved pair below it.
+/// primary region; kind 9 retains its historical extension pair, kind 10 the
+/// pair below it, and kinds 11 and 12 the pairs below those.
+///
+/// WHY kind 11 and kind 12 exist: the update publisher trust store and the
+/// verified-boot rollback floor both wrote journal kind 9, so one of them hid
+/// the other at every boot. The trust store keeps kind 9, the floor moves to
+/// kind 12, and kind 11 carries the post-quantum trust roots.
 ///
 /// WHY kind 6 is alone in its own pair and must stay that way: it is the record
 /// read under the zero key before the published key exists, so a record
@@ -351,7 +376,7 @@ fn pair_start_for_kind(kind: u8) -> Option<usize> {
     let start = match kind {
         1 => 0usize, 2 => 2usize, 3 => 4usize, 4 => 6usize,
         5 => 8usize, 6 => 10usize, 7 => 12usize, 8 => 14usize,
-        9 => 18usize, 10 => 16usize,
+        9 => 18usize, 10 => 16usize, 11 => 20usize, 12 => 22usize,
         _ => return None,
     };
     Some(start)
@@ -763,12 +788,17 @@ mod tests {
             );
         }
         // Extension pairs occupy the sectors immediately below the primary base.
-        // Kind 10 uses slots 16-17; kind 9 retains slots 18-19.
+        // Kind 10 uses slots 16-17; kind 9 retains slots 18-19; kinds 11 and 12
+        // take the pairs below those, so no historical address moves.
         assert_eq!(slot_base(DISK, 16), Some(DISK - 20 * 128));
         assert_eq!(slot_base(DISK, 17), Some(DISK - 19 * 128));
         assert_eq!(slot_base(DISK, 18), Some(DISK - 18 * 128));
         assert_eq!(slot_base(DISK, 19), Some(DISK - 17 * 128));
-        assert!(slot_base(DISK, 20).is_none(), "there is no slot 20");
+        assert_eq!(slot_base(DISK, 20), Some(DISK - 22 * 128));
+        assert_eq!(slot_base(DISK, 21), Some(DISK - 21 * 128));
+        assert_eq!(slot_base(DISK, 22), Some(DISK - 24 * 128));
+        assert_eq!(slot_base(DISK, 23), Some(DISK - 23 * 128));
+        assert!(slot_base(DISK, 24).is_none(), "there is no slot 24");
     }
 
     #[test]
@@ -790,7 +820,7 @@ mod tests {
         }
     }
 
-    /// Kind 9 — the verified-boot rollback floor — must have a real, durable
+    /// Kind 12 — the verified-boot rollback floor — must have a real, durable
     /// home. It used to commit to a kind with no slot, so `advance` could never
     /// succeed and always reported `PersistenceFailed`.
     ///
@@ -798,12 +828,12 @@ mod tests {
     /// byte for byte, and the second advance is a strictly newer generation.
     #[test]
     fn the_verified_boot_floor_persists_and_survives_an_interrupted_write() {
-        const FLOOR: u8 = 9;
+        const FLOOR: u8 = 12;
         let mut dev = MockDevice::new(MOCK_SECTORS);
 
         // First advance: nothing is stored, so this is generation 1.
         let floor = 11u64.to_le_bytes();
-        assert_eq!(commit_to(&mut dev, &floor, FLOOR), Ok(1), "kind 9 must be committable");
+        assert_eq!(commit_to(&mut dev, &floor, FLOOR), Ok(1), "kind 12 must be committable");
 
         // Second advance: the older slot is the target, so the first is untouched.
         let raised = 12u64.to_le_bytes();

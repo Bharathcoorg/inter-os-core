@@ -908,9 +908,12 @@ fn mock_base() -> u32 {
     fn undersized_disk_has_no_vault_and_fails_closed() {
         // A disk too small for boot + min FS + vault + journal has no vault; a
         // write must fail closed without touching any sector.
+        //
+        // WHY the minimum grew by 512 sectors: the journal tail is 24 slots
+        // now, and the vault and the filesystem have to fit in front of it.
         assert!(vault_base_lba(12_000).is_none());
-        assert!(vault_base_lba(14_882).is_none());
-        assert_eq!(vault_base_lba(14_883), Some(4_131));
+        assert!(vault_base_lba(15_394).is_none());
+        assert_eq!(vault_base_lba(15_395), Some(4_131));
         let mut vault = seeded_vault();
         let block = vault.encrypt_sector(BLOCK, &[0x55u8; VAULT_SECTOR_SIZE], &[0x11u8; 16]).unwrap();
         let mut dev = MockDevice::new(12_000);

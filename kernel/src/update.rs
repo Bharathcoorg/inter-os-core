@@ -241,6 +241,24 @@ pub struct VerifiedBootPolicy { pub minimum_version: u64 }
 /// Byte length of the persisted rollback floor: one little-endian `u64`.
 const VERIFIED_BOOT_FLOOR_LEN: usize = 8;
 
+/// Journal kind owning the persisted rollback floor.
+///
+/// WHY the floor has a kind of its own: it used to share journal kind 9 with
+/// the update publisher trust store, so the two records hid one another. The
+/// newest kind-9 record won, and whichever of the two was not the newest was
+/// gone at the next boot: a device with an installed update publisher key lost
+/// its rollback floor, and a device that advanced the floor lost its update
+/// publisher key. The trust store keeps kind 9 and the floor moves here.
+const VERIFIED_BOOT_FLOOR_JOURNAL_KIND: u8 = 12;
+
+/// The kind the rollback floor used before it had one of its own.
+///
+/// WHY it is still read: a device that stored a floor under the shared kind
+/// must not lose that floor because the floor moved. The legacy record is
+/// accepted only when it decodes as a floor; a kind-9 record that is the
+/// update publisher trust store is not a floor and is not an error.
+const LEGACY_VERIFIED_BOOT_FLOOR_JOURNAL_KIND: u8 = 9;
+
 /// Decodes a persisted rollback floor of `len` bytes held in `buf`.
 ///
 /// WHY the length is a separate argument rather than `buf[..len]`: the record's
@@ -271,14 +289,14 @@ impl VerifiedBootPolicy {
         // advanced in RAM but not in the journal is a floor the next boot does
         // not have, which is precisely the protection this record exists to
         // provide.
-        if persistent::commit_kind(&version.to_le_bytes(), 9).is_err() {
+        if persistent::commit_kind(&version.to_le_bytes(), VERIFIED_BOOT_FLOOR_JOURNAL_KIND).is_err() {
             *self = previous;
             return Err(UpdateError::PersistenceFailed);
         }
         Ok(())
     }
 
-    /// Reads the persisted rollback floor back from journal kind 9.
+    /// Reads the persisted rollback floor back from journal kind 12.
     ///
     /// `minimum_version` is the floor to fall back on for a device that has
     /// never stored one -- a build-time default, not authority over the
@@ -305,7 +323,7 @@ impl VerifiedBootPolicy {
     fn restore_from(
         &mut self,
         minimum_version: u64,
-        read: impl FnOnce(&mut [u8], u8) -> Result<Option<(u64, usize)>, persistent::PersistentError>,
+        mut read: impl FnMut(&mut [u8], u8) -> Result<Option<(u64, usize)>, persistent::PersistentError>,
     ) -> Result<(), UpdateError> {
         // WHY the buffer is exactly the payload size: `load_latest_kind` refuses
         // a record longer than the caller's buffer (`PersistentError::TooLarge`)
@@ -318,9 +336,19 @@ impl VerifiedBootPolicy {
         // record of how far back an attacker-supplied image may not reach, which
         // is the name tests/test_runtime_storage_package_contract.py pins for
         // this module.
-        let rollback_index = match read(&mut buf, 9) {
+        let rollback_index = match read(&mut buf, VERIFIED_BOOT_FLOOR_JOURNAL_KIND) {
             // Never stored on this device: the supplied default is the floor.
-            Ok(None) => minimum_version,
+            Ok(None) => match read(&mut buf, LEGACY_VERIFIED_BOOT_FLOOR_JOURNAL_KIND) {
+                // The legacy kind holds the update publisher trust store on a
+                // device that installed one, and that record is not a floor.
+                // Its presence there is not a failure, so the default stands.
+                Ok(None) => minimum_version,
+                Ok(Some((_, len))) => match decode_verified_boot_floor(&buf, len) {
+                    Some(floor) => floor,
+                    None => minimum_version,
+                },
+                Err(_) => return Err(UpdateError::PersistenceFailed),
+            },
             Ok(Some((_, len))) => match decode_verified_boot_floor(&buf, len) {
                 Some(floor) => floor,
                 None => return Err(UpdateError::PersistenceFailed),
@@ -383,13 +411,34 @@ mod tests {
     fn reader(
         outcome: Result<Option<(u64, usize)>, PersistentError>,
         record: [u8; VERIFIED_BOOT_FLOOR_LEN],
-    ) -> impl FnOnce(&mut [u8], u8) -> Result<Option<(u64, usize)>, PersistentError> {
+    ) -> impl FnMut(&mut [u8], u8) -> Result<Option<(u64, usize)>, PersistentError> {
         move |out: &mut [u8], _kind: u8| {
             if let Ok(Some((_, len))) = &outcome {
                 // WHY the copy is length-checked here: it reproduces the real
                 // reader's contract, that it never reports more bytes than the
                 // buffer holds, so a test cannot accidentally exercise a slice
                 // the production caller could not reach.
+                let take = (*len).min(out.len());
+                out[..take].copy_from_slice(&record[..take]);
+            }
+            outcome
+        }
+    }
+
+    /// A reader that answers differently for the floor's own kind and for the
+    /// kind it shared with the update publisher trust store.
+    fn kind_reader(
+        own: Result<Option<(u64, usize)>, PersistentError>,
+        legacy: Result<Option<(u64, usize)>, PersistentError>,
+        legacy_record: [u8; VERIFIED_BOOT_FLOOR_LEN],
+    ) -> impl FnMut(&mut [u8], u8) -> Result<Option<(u64, usize)>, PersistentError> {
+        move |out: &mut [u8], kind: u8| {
+            let (outcome, record) = if kind == VERIFIED_BOOT_FLOOR_JOURNAL_KIND {
+                (own, [0u8; VERIFIED_BOOT_FLOOR_LEN])
+            } else {
+                (legacy, legacy_record)
+            };
+            if let Ok(Some((_, len))) = &outcome {
                 let take = (*len).min(out.len());
                 out[..take].copy_from_slice(&record[..take]);
             }
@@ -687,6 +736,43 @@ mod tests {
     }
 
     #[test]
+    fn a_floor_stored_under_the_legacy_kind_is_still_honoured() {
+        // WHY this matters: the floor used to share journal kind 9 with the
+        // update publisher trust store. A device that stored a floor there must
+        // not lose it because the floor moved to a kind of its own.
+        let mut policy = VerifiedBootPolicy::new(0);
+        assert!(policy
+            .restore_from(
+                0,
+                kind_reader(
+                    Ok(None),
+                    Ok(Some((3, VERIFIED_BOOT_FLOOR_LEN))),
+                    77u64.to_le_bytes(),
+                ),
+            )
+            .is_ok());
+        assert_eq!(policy.minimum_version, 77);
+        assert_eq!(policy.accept_version(76), Err(UpdateError::Downgrade));
+        assert!(policy.accept_version(77).is_ok());
+    }
+
+    #[test]
+    fn a_legacy_record_that_is_not_a_floor_is_not_a_failure() {
+        // WHY this is not an error: on the shared kind 9 the update publisher
+        // trust store lives. A device whose kind-9 record is that trust store
+        // has no legacy floor, and saying so loudly would report a storage
+        // failure for a device that is in the ordinary state.
+        let mut policy = VerifiedBootPolicy::new(0);
+        assert!(policy
+            .restore_from(
+                12,
+                kind_reader(Ok(None), Ok(Some((4, 64))), [0u8; VERIFIED_BOOT_FLOOR_LEN]),
+            )
+            .is_ok());
+        assert_eq!(policy.minimum_version, 12);
+    }
+
+    #[test]
     fn a_refused_advance_leaves_the_floor_where_it_was() {
         let mut policy = VerifiedBootPolicy::new(5);
         assert!(matches!(policy.advance(4), Err(UpdateError::Downgrade)));
@@ -920,7 +1006,7 @@ impl<'a, B: UpdateBackend> VerifiedUpdate<'a, B> {
 
 pub static UPDATE_ACTIVATION: Mutex<ActivationRecord> = Mutex::new(ActivationRecord::new(UpdateSlot::A, 0));
 
-/// The boot-time verified-boot policy, restored from journal kind 9 by [`init`].
+/// The boot-time verified-boot policy, restored from journal kind 12 by [`init`].
 ///
 /// WHY this is a static rather than a value each caller threads through: the
 /// floor has to be in force *before* any update path can run, which is exactly
