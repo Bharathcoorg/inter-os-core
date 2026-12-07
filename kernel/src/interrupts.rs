@@ -2017,12 +2017,17 @@ mod fault_disposition_tests {
 pub(crate) mod pending_scancode_tests {
     use super::*;
 
-    /// Serializes every test that touches either input-loss counter.
+    /// Serializes every host test that touches the deferred input queue or
+    /// either input-loss counter.
     ///
-    /// `report_input_loss` consumes both in one call, so a test driving the
-    /// deferred queue would otherwise zero the scancode count another test is
-    /// still asserting on. Shared with `drivers::input`'s tests for that reason.
-    pub(crate) static RING_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// WHY one lock covers all of it: `report_input_loss` consumes the
+    /// pending-scancode counter and the deferred queue's counter in the same
+    /// call, and the deferred queue's own `push` writes that counter for
+    /// whichever queue it is given -- a case's own local queue included. So a
+    /// case that touches any of that state changes what another case observes,
+    /// and the runner runs the cases on parallel threads. The lock is declared
+    /// here and taken by the ring cases below and by `drivers::input`'s cases.
+    pub(crate) static INPUT_LOSS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn empty_ring() {
         PENDING_SCANCODE_HEAD.store(0, Ordering::Relaxed);
@@ -2032,7 +2037,7 @@ pub(crate) mod pending_scancode_tests {
 
     #[test]
     fn the_ring_returns_scancodes_in_arrival_order() {
-        let _serialized = RING_TEST_LOCK
+        let _serialized = INPUT_LOSS_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         empty_ring();
@@ -2053,7 +2058,7 @@ pub(crate) mod pending_scancode_tests {
 
     #[test]
     fn an_empty_ring_pops_nothing() {
-        let _serialized = RING_TEST_LOCK
+        let _serialized = INPUT_LOSS_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         empty_ring();
@@ -2063,7 +2068,7 @@ pub(crate) mod pending_scancode_tests {
 
     #[test]
     fn the_ring_wraps_without_losing_or_reordering_bytes() {
-        let _serialized = RING_TEST_LOCK
+        let _serialized = INPUT_LOSS_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         empty_ring();
@@ -2084,7 +2089,7 @@ pub(crate) mod pending_scancode_tests {
     /// modifier or a dropped keypress, and the counter is what makes it visible.
     #[test]
     fn a_full_ring_counts_the_byte_it_could_not_hold() {
-        let _serialized = RING_TEST_LOCK
+        let _serialized = INPUT_LOSS_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         empty_ring();
@@ -2110,7 +2115,7 @@ pub(crate) mod pending_scancode_tests {
     /// the console said so -- once, not on every pass of the kernel loop.
     #[test]
     fn a_lost_scancode_reaches_the_console_exactly_once() {
-        let _serialized = RING_TEST_LOCK
+        let _serialized = INPUT_LOSS_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         empty_ring();

@@ -1256,14 +1256,19 @@ mod tests {
     // C3: the keyboard IRQ must not dispatch, and must not lose the key
     // -------------------------------------------------------------------------
 
-    /// Serializes the tests that touch the global deferred queue, so a
-    /// neighbour's push cannot be counted as this test's event.
-    static DEFERRED_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     /// Serializes the tests that touch the global input pipeline, so one
     /// case's hold of the lock cannot turn another case's delivery into a
     /// deferral.
+    ///
+    /// WHY the pipeline lock is taken first: the cases that need this lock and
+    /// `INPUT_LOSS_TEST_LOCK` take them in that order, so the two are never
+    /// held in opposite orders.
     static PIPELINE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    // WHY the alias: the deferred queue and both loss counters are one shared
+    // state, and the lock that covers them is declared with the ring cases
+    // that share it.
+    use crate::interrupts::pending_scancode_tests::INPUT_LOSS_TEST_LOCK;
 
     fn home_key() -> InputEvent {
         InputEvent::from_key(crate::input::KeyEvent {
@@ -1279,6 +1284,11 @@ mod tests {
 
     #[test]
     fn the_deferred_queue_round_trips_events_in_order() {
+        // WHY the lock: `push` counts an overrun in the process-global
+        // `DEFERRED_INPUT_OVERRUN` even for a queue of this case's own, so a
+        // case that drives `push` has to hold the lock the loss reporter's
+        // cases hold.
+        let _serialized = INPUT_LOSS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut queue = DeferredInput::new();
         assert_eq!(queue.pop(), None);
         let first = InputEvent { kind: InputEventKind::Tap, x: 1, y: 2, ..InputEvent::EMPTY };
@@ -1295,6 +1305,11 @@ mod tests {
     /// whole deferral path exists to prevent.
     #[test]
     fn a_full_deferred_queue_keeps_the_newest_intent() {
+        // WHY the lock: the push that crosses capacity counts the loss in the
+        // process-global `DEFERRED_INPUT_OVERRUN`, so a case that does it
+        // without the lock changes the count the loss reporter's cases assert
+        // on -- and the suite failed only in the run that lost that race.
+        let _serialized = INPUT_LOSS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut queue = DeferredInput::new();
         for i in 0..DEFERRED_INPUT_CAPACITY {
             queue.push(InputEvent { kind: InputEventKind::Tap, x: i as u32, ..InputEvent::EMPTY });
@@ -1322,7 +1337,7 @@ mod tests {
     /// fails loudly instead of hanging if the blocking lock ever comes back.
     #[test]
     fn an_interrupt_context_dispatch_queues_the_key_instead_of_dispatching_it() {
-        let _serialized = DEFERRED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _serialized = INPUT_LOSS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _irq = crate::sync::InterruptGuard::enter();
         assert!(crate::sync::in_interrupt_context());
 
@@ -1341,7 +1356,7 @@ mod tests {
     /// reach the same compositor lock through the same branch.
     #[test]
     fn back_and_recents_defer_from_interrupt_context_too() {
-        let _serialized = DEFERRED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _serialized = INPUT_LOSS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _irq = crate::sync::InterruptGuard::enter();
         for kind in [InputEventKind::Back, InputEventKind::Recents, InputEventKind::Home] {
             let event = InputEvent { kind, x: 360, y: 1400, ..InputEvent::EMPTY };
@@ -1356,7 +1371,7 @@ mod tests {
     /// context.
     #[test]
     fn an_ordinary_keypress_is_deferred_rather_than_routed_in_the_handler() {
-        let _serialized = DEFERRED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _serialized = INPUT_LOSS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _irq = crate::sync::InterruptGuard::enter();
         let event = InputEvent { kind: InputEventKind::Key, x: 'a' as u32, y: 1, ..InputEvent::EMPTY };
         dispatch_to_focused_window(event);
@@ -1473,10 +1488,11 @@ mod tests {
     /// real producer and asserts the reporter the kernel loop calls says so.
     #[test]
     fn a_lost_deferred_event_reaches_the_console_exactly_once() {
-        let _deferred_lock = DEFERRED_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _serialized = crate::interrupts::pending_scancode_tests::RING_TEST_LOCK
+        // WHY one lock and not two: the reporter consumes this counter and the
+        // pending-scancode counter in the same call, so the queue and both
+        // counters are one shared state and every case that touches any of
+        // them holds the same lock.
+        let _serialized = INPUT_LOSS_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
@@ -1554,7 +1570,7 @@ mod tests {
     #[test]
     fn a_contended_pipeline_reports_a_deferral_instead_of_a_delivery() {
         let _serialized = PIPELINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _deferred = DEFERRED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _deferred = INPUT_LOSS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         {
             let mut queue = DEFERRED_INPUT.lock();
             queue.head = 0;
@@ -1599,7 +1615,7 @@ mod tests {
     #[test]
     fn a_deferred_routed_event_is_retried_to_the_task_it_was_routed_to() {
         let _serialized = PIPELINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _deferred = DEFERRED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _deferred = INPUT_LOSS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         {
             let mut queue = DEFERRED_ROUTED.lock();
             queue.head = 0;
@@ -1760,5 +1776,62 @@ mod tests {
             INPUT_PIPELINE.lock().pop_for_task(owner).is_none(),
             "a departed task must not be handed an event after its reclaim"
         );
+    }
+
+    /// Returns the name and body of every `#[test]` function in `source`.
+    fn test_case_bodies(source: &str) -> alloc::vec::Vec<(&str, &str)> {
+        let mut cases = alloc::vec::Vec::new();
+        let mut cursor = 0usize;
+        while let Some(found) = source[cursor..].find("#[test]") {
+            let marker = cursor + found + "#[test]".len();
+            // A doc comment can mention `#[test]`; only an attribute that is
+            // followed by a function is one.
+            let signature = source[marker..].trim_start();
+            let rest = match signature.strip_prefix("fn ") {
+                Some(rest) => rest,
+                None => {
+                    cursor = marker;
+                    continue;
+                }
+            };
+            let name_end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            let name = &rest[..name_end];
+            cases.push((name, fn_body(source, name)));
+            cursor = marker + "fn ".len() + name_end;
+        }
+        cases
+    }
+
+    /// WHY this exists: the deferred queue and both loss counters are
+    /// process-global state that cases in two modules read and write, and
+    /// libtest runs the cases on parallel threads. A case that touches that
+    /// state without the shared lock changes what another case observes, and
+    /// the suite failed once in exactly that way. A race is rare by
+    /// definition, so running the suite proves nothing about it; what a host
+    /// test can do is refuse to let the shape that causes it come back.
+    #[test]
+    fn every_case_that_touches_the_shared_input_loss_state_holds_the_shared_lock() {
+        const SHARED: [&str; 2] = ["DEFERRED_INPUT", "PENDING_SCANCODE"];
+        const LOCK: &str = "INPUT_LOSS_TEST_LOCK";
+
+        for (file, source) in [
+            ("drivers/input.rs", include_str!("input.rs")),
+            ("interrupts.rs", include_str!("../interrupts.rs")),
+        ] {
+            for (name, body) in test_case_bodies(source) {
+                let body = without_comments(body);
+                if !SHARED.iter().any(|symbol| body.contains(symbol)) {
+                    continue;
+                }
+                assert!(
+                    body.contains(LOCK),
+                    "{file}: the case {name} touches the shared input-loss state and must hold \
+                     {LOCK}. Without it another case running on another thread observes its \
+                     writes and reports a loss the case never had.\n{body}"
+                );
+            }
+        }
     }
 }
