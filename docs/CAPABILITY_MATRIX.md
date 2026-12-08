@@ -187,18 +187,18 @@ does not mint them to that application.
 | `get_ticks` | `timer.tick` | `apps/browser/src/http.rs:133` |
 | `tcp_recv` | `network.receive` | `apps/browser/src/http.rs:136` |
 | `tcp_send` | `network.send` | `apps/browser/src/http.rs:160` |
-| `get_random` | `crypto.entropy` | `apps/browser/src/main.rs:674` |
-| `net_socket` | `network.socket` | `apps/browser/src/main.rs:2645` |
-| `settings_get` | `fs.read`, `fs.write` | `apps/browser/src/main.rs:2799` |
-| `settings_set` | `fs.write` | `apps/browser/src/main.rs:2856` |
-| `log` | `serial.output` | `apps/browser/src/main.rs:3890` |
-| `dns_resolve` | `network.receive`, `network.send`, `network.socket` | `apps/browser/src/main.rs:4101` |
-| `app_launch` | `process.spawn`, `system.control` | `apps/browser/src/main.rs:13171` |
-| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/browser/src/main.rs:13803` |
-| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/browser/src/main.rs:13813` |
-| `event_poll` | `event.poll` | `apps/browser/src/main.rs:13848` |
-| `input_event_poll` | `event.poll` | `apps/browser/src/main.rs:13860` |
-| `net_recvfrom` | `network.receive` | `apps/browser/src/main.rs:13972` |
+| `get_random` | `crypto.entropy` | `apps/browser/src/main.rs:826` |
+| `net_socket` | `network.socket` | `apps/browser/src/main.rs:2797` |
+| `settings_get` | `fs.read`, `fs.write` | `apps/browser/src/main.rs:2951` |
+| `settings_set` | `fs.write` | `apps/browser/src/main.rs:3008` |
+| `log` | `serial.output` | `apps/browser/src/main.rs:4047` |
+| `dns_resolve` | `network.receive`, `network.send`, `network.socket` | `apps/browser/src/main.rs:4258` |
+| `app_launch` | `process.spawn`, `system.control` | `apps/browser/src/main.rs:13363` |
+| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/browser/src/main.rs:13995` |
+| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/browser/src/main.rs:14005` |
+| `event_poll` | `event.poll` | `apps/browser/src/main.rs:14040` |
+| `input_event_poll` | `event.poll` | `apps/browser/src/main.rs:14052` |
+| `net_recvfrom` | `network.receive` | `apps/browser/src/main.rs:14164` |
 
 **Declared but not exercised**: `CAP_CONTENT_INDEX`, `CAP_CONTENT_INTENT`
 
