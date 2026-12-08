@@ -134,6 +134,18 @@ const STYLESHEET_WINDOW_BYTES: usize = css::MAX_CSS_BYTES + 16 * 1024;
 /// is exactly what the static's lifetime expresses.
 static mut COOKIE_JAR: browser::http::CookieJar = browser::http::CookieJar::new();
 
+/// App-private filename for the persisted cookie jar.
+///
+/// WHY the name sits beside the storage's own: both files live in the
+/// browser's private area and neither is reachable by another application,
+/// so the name is the only thing that tells the two apart.
+const COOKIE_JAR_FILE: &str = "cookies.bin";
+
+/// Bounded serialization buffer for `COOKIE_JAR` (the worst case is
+/// `14 + 4 + 24 * 600 = 14378` bytes, well within 16 KiB).
+static mut COOKIE_JAR_BLOB: [u8; browser::http::MAX_COOKIE_JAR_BYTES] =
+    [0; browser::http::MAX_COOKIE_JAR_BYTES];
+
 /// The storage the pages this browser visits may reach.
 ///
 /// WHY a static and not a field of `BrowserApp`: the store outlives a single
@@ -196,6 +208,146 @@ fn persist_web_storage() {
         return;
     }
     let Ok(fd) = std::app_storage_open(WEB_STORAGE_FILE, 2) else {
+        return;
+    };
+    let mut written = 0usize;
+    while written < len {
+        match std::fs_write(fd, &blob[written..len]) {
+            Ok(0) => break,
+            Ok(n) => written += n,
+            Err(_) => break,
+        }
+    }
+    let _ = std::fs_close(fd);
+}
+
+/// Reads the persisted cookie jar back from the browser's private storage.
+///
+/// WHY the jar is emptied first and again on a refusal: a file the browser
+/// cannot read must leave the browser with no cookies at all. A jar that
+/// kept half of a refused file would send cookies the person never agreed
+/// to keep, and an empty jar cannot leak.
+///
+/// WHY the jar is read next to the storage: both are the browser's own
+/// private state, and a browser that restored one and not the other would
+/// come back with half of what the person left behind.
+fn load_cookie_jar(jar: &mut browser::http::CookieJar) {
+    jar.clear();
+    let Ok(fd) = std::app_storage_open(COOKIE_JAR_FILE, 1) else {
+        return;
+    };
+    let blob = unsafe { &mut *core::ptr::addr_of_mut!(COOKIE_JAR_BLOB) };
+    let mut filled = 0usize;
+    loop {
+        match std::fs_read(fd, &mut blob[filled..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                filled += n;
+                if filled == blob.len() {
+                    break;
+                }
+            }
+            Err(_) => {
+                let _ = std::fs_close(fd);
+                jar.clear();
+                return;
+            }
+        }
+    }
+    let _ = std::fs_close(fd);
+    if filled == 0 {
+        return;
+    }
+    if !jar.deserialize_into(&blob[..filled], current_unix_seconds()) {
+        jar.clear();
+        std::log("[BROWSER APP] The saved cookie file could not be read, so the browser starts with no cookies.").ok();
+    }
+}
+
+/// Writes `text` into `out` at `at`, returning the position after it.
+///
+/// WHY the browser builds its own lines: the SDK's log takes a plain string
+/// and the browser has no allocator, so a message that names a number has to
+/// be written into a stack buffer by hand.
+fn append_note(out: &mut [u8], at: usize, text: &[u8]) -> usize {
+    let take = text.len().min(out.len().saturating_sub(at));
+    out[at..at + take].copy_from_slice(&text[..take]);
+    at + take
+}
+
+/// Writes `value` into `out` at `at` as decimal text, returning the position
+/// after it.
+///
+/// WHY the count is written out: a refusal that does not say how many
+/// cookies were left out is a refusal the person cannot act on.
+fn append_decimal(out: &mut [u8], at: usize, value: usize) -> usize {
+    let mut digits = [0u8; 20];
+    let mut count = 0usize;
+    let mut rest = value;
+    loop {
+        digits[count] = b'0' + (rest % 10) as u8;
+        count += 1;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    let mut at = at;
+    for index in (0..count).rev() {
+        if at >= out.len() {
+            break;
+        }
+        out[at] = digits[index];
+        at += 1;
+    }
+    at
+}
+
+/// Writes the cookie jar to the browser's private storage.
+///
+/// WHY the jar is passed in rather than read from the static: the
+/// navigation path holds the jar while it asks for the cookies of a hop,
+/// and reading the same static a second time would be two owners of one
+/// piece of state.
+///
+/// WHY the outcome is reported: a jar that did not fit its bound is not the
+/// same as a jar that was written, and the person has to be able to tell
+/// which one happened.
+fn persist_cookie_jar(jar: &browser::http::CookieJar) {
+    let blob = unsafe { &mut *core::ptr::addr_of_mut!(COOKIE_JAR_BLOB) };
+    let outcome = jar.serialize(blob);
+    let len = match outcome {
+        browser::http::CookieSerializeOutcome::Complete { bytes } => bytes,
+        browser::http::CookieSerializeOutcome::Truncated {
+            bytes,
+            written,
+            dropped,
+        } => {
+            let mut note = [0u8; 192];
+            let mut at = append_note(
+                &mut note,
+                0,
+                b"[BROWSER APP] The saved cookie file could not hold every cookie: ",
+            );
+            at = append_decimal(&mut note, at, written);
+            at = append_note(&mut note, at, b" of ");
+            at = append_decimal(&mut note, at, written + dropped);
+            at = append_note(
+                &mut note,
+                at,
+                b" cookies were kept; the rest were left out.",
+            );
+            if let Ok(text) = core::str::from_utf8(&note[..at]) {
+                std::log(text).ok();
+            }
+            bytes
+        }
+        browser::http::CookieSerializeOutcome::Refused => {
+            std::log("[BROWSER APP] The saved cookie file could not be written, so the cookies stay only in this session.").ok();
+            return;
+        }
+    };
+    let Ok(fd) = std::app_storage_open(COOKIE_JAR_FILE, 2) else {
         return;
     };
     let mut written = 0usize;
@@ -3801,6 +3953,11 @@ impl BrowserApp {
             next_local_port: 45000,
         };
         load_web_storage();
+        // WHY the jar is read next to the storage: both are the browser's
+        // own private state, and a browser that restored one and not the
+        // other would come back with half of what the person left behind.
+        let jar = unsafe { &mut *core::ptr::addr_of_mut!(COOKIE_JAR) };
+        load_cookie_jar(jar);
         app.tabs.init_default();
         let start = b"about:blank";
         app.current_url[..start.len()].copy_from_slice(start);
@@ -7050,6 +7207,13 @@ impl BrowserApp {
                 false
             };
             let now_unix = current_unix_seconds();
+            // WHY the cookies that have run out are removed here and not
+            // only inside the header builder: a cookie that has run out is
+            // gone from the jar, and the file that holds the jar has to
+            // learn that it is gone.
+            if jar.remove_expired(now_unix) > 0 {
+                persist_cookie_jar(jar);
+            }
             let cookie_len = jar.header_for_request(
                 &hop_buf[..hop_len],
                 hop_cross_site,
@@ -7323,10 +7487,24 @@ impl BrowserApp {
                 let mut cookie_text = [0u8; 1536];
                 let cookie_text_len = envelope_field(rx_slice, b"set_cookie", &mut cookie_text);
                 if cookie_text_len > 0 {
+                    let mut changed = false;
                     for line in cookie_text[..cookie_text_len].split(|&b| b == b'\n') {
                         if !line.is_empty() {
-                            let _ = jar.store(&hop_buf[..hop_len], line, now_unix);
+                            // WHY the outcome is watched: a rejected field
+                            // leaves the jar as it was, and a jar that did
+                            // not change does not need to be written again.
+                            if jar.store(&hop_buf[..hop_len], line, now_unix)
+                                != browser::http::CookieOutcome::Rejected
+                            {
+                                changed = true;
+                            }
                         }
+                    }
+                    // WHY the jar is written here: the cookies this hop
+                    // received are the jar's new state, and a jar that is
+                    // only in memory is a jar the next start-up loses.
+                    if changed {
+                        persist_cookie_jar(jar);
                     }
                 }
                 let mut csp_text = [0u8; 256];
@@ -7539,11 +7717,25 @@ impl BrowserApp {
                 break;
             };
             let now_unix = current_unix_seconds();
+            let mut cookie_changed = false;
             browser::http::for_each_header_value(rx_slice, b"set-cookie", |line| {
                 if !line.is_empty() {
-                    let _ = jar.store(&hop_buf[..hop_len], line, now_unix);
+                    // WHY the outcome is watched: a rejected field leaves the
+                    // jar as it was, and a jar that did not change does not
+                    // need to be written again.
+                    if jar.store(&hop_buf[..hop_len], line, now_unix)
+                        != browser::http::CookieOutcome::Rejected
+                    {
+                        cookie_changed = true;
+                    }
                 }
             });
+            // WHY the jar is written here: the cookies this hop received are
+            // the jar's new state, and a jar that is only in memory is a jar
+            // the next start-up loses.
+            if cookie_changed {
+                persist_cookie_jar(jar);
+            }
             if let Some(csp_header) = browser::http::find_header(rx_slice, b"content-security-policy")
             {
                 self.response_csp = browser::http::CspPolicy::parse(csp_header);

@@ -992,7 +992,7 @@ pub fn parse_same_site(value: &[u8]) -> SameSitePolicy {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cookie {
     name: [u8; COOKIE_NAME_MAX],
     name_len: usize,
@@ -1047,11 +1047,29 @@ impl Cookie {
     pub fn is_http_only(&self) -> bool {
         self.http_only
     }
+    /// Whether the cookie belongs to its host alone.
+    ///
+    /// WHY it is asked: a host-only cookie travels to the host that set it
+    /// and nowhere else, while a domain cookie travels to the hosts under
+    /// the domain it names. The persisted jar has to carry the difference,
+    /// because a file that lost it would widen the cookie's scope on the way
+    /// back in.
+    pub fn is_host_only(&self) -> bool {
+        self.host_only
+    }
     pub fn same_site(&self) -> SameSitePolicy {
         self.same_site
     }
     pub fn expires_at(&self) -> u64 {
         self.expires
+    }
+    /// The sequence number the jar gave this cookie when it was stored.
+    ///
+    /// WHY it is asked: the jar evicts the oldest cookie when it is full,
+    /// and "oldest" is this number. A restored jar has to keep the order it
+    /// was saved in, or the next eviction would throw away the wrong cookie.
+    pub fn created_at(&self) -> u64 {
+        self.created
     }
 }
 
@@ -1061,6 +1079,146 @@ pub enum CookieOutcome {
     Stored,
     Deleted,
     Rejected,
+}
+
+// =============================================================================
+// Cookie jar persistence
+// =============================================================================
+//
+// The jar is written to the browser's app-private storage so that the cookies
+// a site gave the person survive the browser being closed and opened again.
+//
+// WHY the format is its own: the jar's fields are not the storage's fields,
+// and a format that cannot say a cookie's domain, path and expiry cannot
+// restore a cookie without widening it.
+//
+// WHY the format is versioned: the magic names the format and the version
+// names its revision, and a file that carries either one this build does not
+// know is refused rather than guessed at.
+//
+// WHY the format is bounded: the browser has no heap, so every field has a
+// fixed maximum and the whole file has a fixed maximum. A jar that does not
+// fit is refused at a record boundary and the refusal is stated; it is never
+// written as half a record.
+//
+// WHY the file is one jar and not one file per cookie: the jar is the
+// browser's own state, it is bounded to a few dozen cookies, and a single
+// file is one thing to write, one thing to read and one thing to refuse.
+
+/// The magic every persisted cookie jar starts with.
+pub const COOKIE_JAR_MAGIC: [u8; 4] = *b"ICKJ";
+
+/// The revision of the persisted jar this build reads and writes.
+pub const COOKIE_JAR_VERSION: u16 = 1;
+
+/// The bytes of the persisted jar's fixed header.
+pub const COOKIE_JAR_HEADER_BYTES: usize = 14;
+
+/// The bytes of the persisted jar's trailing checksum.
+pub const COOKIE_JAR_CHECKSUM_BYTES: usize = 4;
+
+/// The bytes one persisted cookie's fixed fields take before its text.
+const COOKIE_RECORD_HEADER_BYTES: usize = 24;
+
+/// The largest number of bytes one persisted cookie record can take.
+pub const MAX_COOKIE_RECORD_BYTES: usize = COOKIE_RECORD_HEADER_BYTES
+    + COOKIE_NAME_MAX
+    + COOKIE_VALUE_MAX
+    + COOKIE_DOMAIN_MAX
+    + COOKIE_PATH_MAX;
+
+/// The largest persisted jar the browser will write or read.
+///
+/// WHY this size: the worst case is a header, a checksum and one maximum
+/// record for each of the jar's cookies --
+/// `14 + 4 + 24 * 600 = 14378` bytes -- so 16 KiB holds every jar the
+/// browser is able to hold.
+pub const MAX_COOKIE_JAR_BYTES: usize = 16 * 1024;
+
+/// The flag bit that says the cookie belongs to its host alone.
+const COOKIE_FLAG_HOST_ONLY: u8 = 1 << 0;
+
+/// The flag bit that says the cookie travels only over TLS.
+const COOKIE_FLAG_SECURE: u8 = 1 << 1;
+
+/// The flag bit that says the cookie is hidden from scripts.
+const COOKIE_FLAG_HTTP_ONLY: u8 = 1 << 2;
+
+/// Every flag bit this version knows.
+///
+/// WHY a record may not carry another bit: a bit this build does not know
+/// was set by a later browser, and a cookie whose flags cannot be read is a
+/// cookie whose scope cannot be trusted.
+const COOKIE_FLAG_KNOWN: u8 =
+    COOKIE_FLAG_HOST_ONLY | COOKIE_FLAG_SECURE | COOKIE_FLAG_HTTP_ONLY;
+
+/// The code the persisted jar gives the `SameSite` policy `None`.
+const SAME_SITE_NONE_CODE: u8 = 0;
+
+/// The code the persisted jar gives the `SameSite` policy `Lax`.
+const SAME_SITE_LAX_CODE: u8 = 1;
+
+/// The code the persisted jar gives the `SameSite` policy `Strict`.
+const SAME_SITE_STRICT_CODE: u8 = 2;
+
+/// The `SameSite` policy a persisted cookie carries.
+fn same_site_code(policy: SameSitePolicy) -> u8 {
+    match policy {
+        SameSitePolicy::None => SAME_SITE_NONE_CODE,
+        SameSitePolicy::Lax => SAME_SITE_LAX_CODE,
+        SameSitePolicy::Strict => SAME_SITE_STRICT_CODE,
+    }
+}
+
+/// The `SameSite` policy a persisted code names.
+///
+/// WHY a code is refused rather than guessed: an unknown code is a policy
+/// this build does not know, and the permissive reading of an unknown
+/// policy is the one that sends the cookie everywhere.
+fn same_site_from_code(code: u8) -> Option<SameSitePolicy> {
+    match code {
+        SAME_SITE_NONE_CODE => Some(SameSitePolicy::None),
+        SAME_SITE_LAX_CODE => Some(SameSitePolicy::Lax),
+        SAME_SITE_STRICT_CODE => Some(SameSitePolicy::Strict),
+        _ => None,
+    }
+}
+
+/// What happened when the jar was written into a buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CookieSerializeOutcome {
+    /// Every persistent cookie fitted and was written.
+    ///
+    /// WHY the length is carried: the caller writes exactly the bytes the
+    /// jar produced, and a length it had to guess would be a guess about
+    /// what the browser kept.
+    Complete { bytes: usize },
+    /// Some persistent cookies did not fit the bound.
+    ///
+    /// WHY the file is still written: the records that did fit are whole
+    /// records and the header names exactly them, so the file stays a
+    /// truthful record of what was kept. The cookies that did not fit are
+    /// counted, so the refusal is stated rather than silent.
+    Truncated {
+        bytes: usize,
+        written: usize,
+        dropped: usize,
+    },
+    /// Nothing was written: the buffer could not hold the header.
+    Refused,
+}
+
+/// The record count has to fit in the header's one byte.
+const _: () = assert!(MAX_COOKIES <= u8::MAX as usize);
+
+/// The checksum the persisted jar carries.
+fn cookie_jar_fnv1a32(bytes: &[u8]) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for &b in bytes {
+        hash ^= b as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
 }
 
 pub struct CookieJar {
@@ -1369,17 +1527,7 @@ impl CookieJar {
         now: u64,
         out: &mut [u8],
     ) -> usize {
-        if now > 0 {
-            let mut index = 0;
-            while index < self.count {
-                let expires = self.cookies[index].expires;
-                if expires != u64::MAX && expires <= now {
-                    self.remove(index);
-                } else {
-                    index += 1;
-                }
-            }
-        }
+        self.remove_expired(now);
         let parsed = parse_uri(url);
         let host = lower_host(parsed.host);
         if host.is_empty() {
@@ -1461,6 +1609,388 @@ impl CookieJar {
             emitted_any = true;
         }
         written
+    }
+
+    /// Removes the cookies whose expiry has passed, reporting how many went.
+    ///
+    /// WHY the jar does this itself: a cookie that has run out is gone, and
+    /// the file that holds the jar has to learn that it is gone, so the
+    /// caller is told what the request changed.
+    ///
+    /// WHY a device with no clock removes nothing: `now` of zero means the
+    /// device could not read the wall clock, and an expiry it cannot date
+    /// cannot honestly be judged. The same rule the header builder follows
+    /// is the rule the jar follows.
+    pub fn remove_expired(&mut self, now: u64) -> usize {
+        if now == 0 {
+            return 0;
+        }
+        let mut removed = 0usize;
+        let mut index = 0usize;
+        while index < self.count {
+            let expires = self.cookies[index].expires;
+            if expires != u64::MAX && expires <= now {
+                self.remove(index);
+                removed += 1;
+                continue;
+            }
+            index += 1;
+        }
+        removed
+    }
+
+    /// How many of the jar's cookies carry an expiry.
+    ///
+    /// WHY this is asked: a cookie with no expiry belongs to the browsing
+    /// session that received it, and a file that carried it would bring it
+    /// back after the process that was meant to end it.
+    pub fn persistent_count(&self) -> usize {
+        let mut count = 0usize;
+        for index in 0..self.count {
+            if self.cookies[index].expires != u64::MAX {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Writes the jar's persistent cookies into `out` in the versioned
+    /// `ICKJ` format.
+    ///
+    /// WHY a session cookie is left out: the jar keeps `expires` at
+    /// `u64::MAX` for a cookie the origin gave no expiry to. Such a cookie
+    /// belongs to the browsing session that received it, and a file that
+    /// carried it would hand it back after the process that was supposed to
+    /// end it -- which is not what the person agreed to. The jar does
+    /// distinguish the two: `u64::MAX` is the session cookie's own marker,
+    /// and every other value is the Unix second the cookie runs out at.
+    ///
+    /// WHY the file is written whole or not at all: a record that does not
+    /// fit ends the file at the last record that did. The header then names
+    /// exactly the records that are there, and the caller is told how many
+    /// were left out, so a jar that is too large is refused in words rather
+    /// than written as a file that does not describe itself.
+    ///
+    /// WHY the header is written last: the payload length and the record
+    /// count are only known once the records that fit have been written.
+    pub fn serialize(&self, out: &mut [u8]) -> CookieSerializeOutcome {
+        let frame_end = out.len().saturating_sub(COOKIE_JAR_CHECKSUM_BYTES);
+        if frame_end < COOKIE_JAR_HEADER_BYTES {
+            return CookieSerializeOutcome::Refused;
+        }
+        let mut cursor = COOKIE_JAR_HEADER_BYTES;
+        let mut written = 0usize;
+        let mut dropped = 0usize;
+        for index in 0..self.count {
+            let cookie = &self.cookies[index];
+            if cookie.expires == u64::MAX {
+                continue;
+            }
+            let needed = COOKIE_RECORD_HEADER_BYTES
+                + cookie.name_len
+                + cookie.value_len
+                + cookie.domain_len
+                + cookie.path_len;
+            if cursor + needed > frame_end {
+                // WHY the rest are counted here: the refusal has to say how
+                // many cookies did not fit, not merely that some did.
+                for rest in index..self.count {
+                    if self.cookies[rest].expires != u64::MAX {
+                        dropped += 1;
+                    }
+                }
+                break;
+            }
+            out[cursor] = cookie.name_len as u8;
+            out[cursor + 1] = cookie.value_len as u8;
+            out[cursor + 2] = cookie.domain_len as u8;
+            out[cursor + 3] = cookie.path_len as u8;
+            let mut flags = 0u8;
+            if cookie.host_only {
+                flags |= COOKIE_FLAG_HOST_ONLY;
+            }
+            if cookie.secure {
+                flags |= COOKIE_FLAG_SECURE;
+            }
+            if cookie.http_only {
+                flags |= COOKIE_FLAG_HTTP_ONLY;
+            }
+            out[cursor + 4] = flags;
+            out[cursor + 5] = same_site_code(cookie.same_site);
+            out[cursor + 6] = 0;
+            out[cursor + 7] = 0;
+            out[cursor + 8..cursor + 16].copy_from_slice(&cookie.expires.to_le_bytes());
+            out[cursor + 16..cursor + 24].copy_from_slice(&cookie.created.to_le_bytes());
+            cursor += COOKIE_RECORD_HEADER_BYTES;
+            out[cursor..cursor + cookie.name_len].copy_from_slice(&cookie.name[..cookie.name_len]);
+            cursor += cookie.name_len;
+            out[cursor..cursor + cookie.value_len].copy_from_slice(&cookie.value[..cookie.value_len]);
+            cursor += cookie.value_len;
+            out[cursor..cursor + cookie.domain_len]
+                .copy_from_slice(&cookie.domain[..cookie.domain_len]);
+            cursor += cookie.domain_len;
+            out[cursor..cursor + cookie.path_len].copy_from_slice(&cookie.path[..cookie.path_len]);
+            cursor += cookie.path_len;
+            written += 1;
+        }
+
+        let payload_len = cursor - COOKIE_JAR_HEADER_BYTES;
+        out[0..4].copy_from_slice(&COOKIE_JAR_MAGIC);
+        out[4..6].copy_from_slice(&COOKIE_JAR_VERSION.to_le_bytes());
+        out[6..8].copy_from_slice(&0u16.to_le_bytes());
+        out[8..12].copy_from_slice(&(payload_len as u32).to_le_bytes());
+        out[12] = written as u8;
+        out[13] = 0;
+        let checksum = cookie_jar_fnv1a32(&out[..cursor]);
+        out[cursor..cursor + COOKIE_JAR_CHECKSUM_BYTES]
+            .copy_from_slice(&checksum.to_le_bytes());
+        let bytes = cursor + COOKIE_JAR_CHECKSUM_BYTES;
+        if dropped == 0 {
+            CookieSerializeOutcome::Complete { bytes }
+        } else {
+            CookieSerializeOutcome::Truncated {
+                bytes,
+                written,
+                dropped,
+            }
+        }
+    }
+
+    /// Reads a persisted jar from `data`, replacing what the jar holds.
+    ///
+    /// `now` is Unix seconds. A cookie whose expiry has already passed is
+    /// not restored; a device with no wall clock passes zero and cannot
+    /// honestly judge an expiry, so it restores what is there and lets the
+    /// jar's own expiry rule decide later.
+    ///
+    /// WHY a refused file leaves the jar empty: a jar that kept half of a
+    /// file it could not read would send cookies the person never agreed to
+    /// keep. An empty jar is the honest answer to a file the browser does
+    /// not understand, and it is the only answer that cannot leak.
+    pub fn deserialize_into(&mut self, data: &[u8], now: u64) -> bool {
+        if self.load_cookie_frame(data, now) {
+            return true;
+        }
+        self.clear();
+        false
+    }
+
+    /// Whether a stored domain is one the jar would have accepted.
+    ///
+    /// WHY the jar asks again on the way in: the domain a cookie carries is
+    /// the scope it travels in, and a file that named a public suffix or an
+    /// address would hand the cookie a wider scope than any origin was
+    /// allowed to give it.
+    fn domain_may_hold_a_cookie(&self, domain: &[u8]) -> bool {
+        if !is_valid_tls_server_name(domain) {
+            return false;
+        }
+        let mut registrable = [0u8; MAX_HOST_NAME_BYTES];
+        self.registrable_domain(domain, &mut registrable).is_some()
+    }
+
+    /// Reads and validates a persisted jar, committing it only if the whole
+    /// frame is accounted for.
+    fn load_cookie_frame(&mut self, data: &[u8], now: u64) -> bool {
+        if data.len() < COOKIE_JAR_HEADER_BYTES + COOKIE_JAR_CHECKSUM_BYTES {
+            return false;
+        }
+        if data[0..4] != COOKIE_JAR_MAGIC {
+            return false;
+        }
+        let version = u16::from_le_bytes([data[4], data[5]]);
+        if version != COOKIE_JAR_VERSION {
+            return false;
+        }
+        // WHY the reserved bytes have to be zero: a byte this build does not
+        // know what it means is a byte this build cannot refuse correctly.
+        if data[6] != 0 || data[7] != 0 || data[13] != 0 {
+            return false;
+        }
+        let payload_len = u32::from_le_bytes([data[8], data[9], data[10], data[11]]) as usize;
+        let Some(payload_end) = COOKIE_JAR_HEADER_BYTES.checked_add(payload_len) else {
+            return false;
+        };
+        let Some(frame_end) = payload_end.checked_add(COOKIE_JAR_CHECKSUM_BYTES) else {
+            return false;
+        };
+        if frame_end > data.len() {
+            return false;
+        }
+        let expected = u32::from_le_bytes([
+            data[payload_end],
+            data[payload_end + 1],
+            data[payload_end + 2],
+            data[payload_end + 3],
+        ]);
+        if cookie_jar_fnv1a32(&data[..payload_end]) != expected {
+            return false;
+        }
+        let count = data[12] as usize;
+        if count > MAX_COOKIES {
+            return false;
+        }
+        // The records are walked before any of them is committed, so a file
+        // whose count does not match its bytes is refused whole.
+        let mut cursor = COOKIE_JAR_HEADER_BYTES;
+        for _ in 0..count {
+            if cursor + COOKIE_RECORD_HEADER_BYTES > payload_end {
+                return false;
+            }
+            let name_len = data[cursor] as usize;
+            let value_len = data[cursor + 1] as usize;
+            let domain_len = data[cursor + 2] as usize;
+            let path_len = data[cursor + 3] as usize;
+            let flags = data[cursor + 4];
+            let same_site = data[cursor + 5];
+            if data[cursor + 6] != 0 || data[cursor + 7] != 0 {
+                return false;
+            }
+            if flags & !COOKIE_FLAG_KNOWN != 0 {
+                return false;
+            }
+            if same_site_from_code(same_site).is_none() {
+                return false;
+            }
+            if name_len == 0
+                || name_len > COOKIE_NAME_MAX
+                || value_len > COOKIE_VALUE_MAX
+                || domain_len == 0
+                || domain_len > COOKIE_DOMAIN_MAX
+                || path_len == 0
+                || path_len > COOKIE_PATH_MAX
+            {
+                return false;
+            }
+            let expires = u64::from_le_bytes([
+                data[cursor + 8],
+                data[cursor + 9],
+                data[cursor + 10],
+                data[cursor + 11],
+                data[cursor + 12],
+                data[cursor + 13],
+                data[cursor + 14],
+                data[cursor + 15],
+            ]);
+            let created = u64::from_le_bytes([
+                data[cursor + 16],
+                data[cursor + 17],
+                data[cursor + 18],
+                data[cursor + 19],
+                data[cursor + 20],
+                data[cursor + 21],
+                data[cursor + 22],
+                data[cursor + 23],
+            ]);
+            // WHY the expiry is checked here: a session cookie is
+            // `u64::MAX` and must not outlive the process, and an expiry of
+            // zero is a cookie the origin ended before it was ever stored.
+            if expires == u64::MAX || expires == 0 || created == 0 {
+                return false;
+            }
+            cursor += COOKIE_RECORD_HEADER_BYTES;
+            let Some(next) = cursor.checked_add(name_len + value_len + domain_len + path_len)
+            else {
+                return false;
+            };
+            if next > payload_end {
+                return false;
+            }
+            let name = &data[cursor..cursor + name_len];
+            let value = &data[cursor + name_len..cursor + name_len + value_len];
+            let domain = &data[cursor + name_len + value_len
+                ..cursor + name_len + value_len + domain_len];
+            let path = &data[cursor + name_len + value_len + domain_len..next];
+            if !is_token(name) || !is_cookie_value(value) || !path.starts_with(b"/") {
+                return false;
+            }
+            if !self.domain_may_hold_a_cookie(domain) {
+                return false;
+            }
+            cursor = next;
+        }
+        if cursor != payload_end {
+            return false;
+        }
+        self.commit_cookie_frame(data, count, now)
+    }
+
+    /// Copies the records of a validated frame into the jar.
+    fn commit_cookie_frame(&mut self, data: &[u8], count: usize, now: u64) -> bool {
+        let mut cursor = COOKIE_JAR_HEADER_BYTES;
+        let mut restored = 0usize;
+        let mut next_created = 1u64;
+        for _ in 0..count {
+            let name_len = data[cursor] as usize;
+            let value_len = data[cursor + 1] as usize;
+            let domain_len = data[cursor + 2] as usize;
+            let path_len = data[cursor + 3] as usize;
+            let flags = data[cursor + 4];
+            let same_site = same_site_from_code(data[cursor + 5]).unwrap_or(SameSitePolicy::Lax);
+            let expires = u64::from_le_bytes([
+                data[cursor + 8],
+                data[cursor + 9],
+                data[cursor + 10],
+                data[cursor + 11],
+                data[cursor + 12],
+                data[cursor + 13],
+                data[cursor + 14],
+                data[cursor + 15],
+            ]);
+            let created = u64::from_le_bytes([
+                data[cursor + 16],
+                data[cursor + 17],
+                data[cursor + 18],
+                data[cursor + 19],
+                data[cursor + 20],
+                data[cursor + 21],
+                data[cursor + 22],
+                data[cursor + 23],
+            ]);
+            cursor += COOKIE_RECORD_HEADER_BYTES;
+            let name = &data[cursor..cursor + name_len];
+            let value = &data[cursor + name_len..cursor + name_len + value_len];
+            let domain = &data[cursor + name_len + value_len
+                ..cursor + name_len + value_len + domain_len];
+            let path = &data[cursor + name_len + value_len + domain_len
+                ..cursor + name_len + value_len + domain_len + path_len];
+            cursor += name_len + value_len + domain_len + path_len;
+            // WHY an expired cookie is left out rather than restored and
+            // removed later: the file says it has run out, and a jar that
+            // restored it would hold a cookie the origin has already ended.
+            if now > 0 && expires <= now {
+                continue;
+            }
+            let mut cookie = Cookie::EMPTY;
+            cookie.name[..name_len].copy_from_slice(name);
+            cookie.name_len = name_len;
+            cookie.value[..value_len].copy_from_slice(value);
+            cookie.value_len = value_len;
+            cookie.domain[..domain_len].copy_from_slice(domain);
+            cookie.domain_len = domain_len;
+            cookie.path[..path_len].copy_from_slice(path);
+            cookie.path_len = path_len;
+            cookie.host_only = flags & COOKIE_FLAG_HOST_ONLY != 0;
+            cookie.secure = flags & COOKIE_FLAG_SECURE != 0;
+            cookie.http_only = flags & COOKIE_FLAG_HTTP_ONLY != 0;
+            cookie.same_site = same_site;
+            cookie.expires = expires;
+            cookie.created = created;
+            self.cookies[restored] = cookie;
+            restored += 1;
+            // WHY the sequence continues past the restored cookies: the
+            // jar evicts the oldest cookie when it is full, and a new
+            // cookie that was given an older number than a restored one
+            // would be the one thrown away.
+            next_created = next_created.max(created.saturating_add(1));
+        }
+        let previous = self.count;
+        for slot in restored..previous.max(restored) {
+            self.cookies[slot] = Cookie::EMPTY;
+        }
+        self.count = restored;
+        self.next_created = next_created;
+        true
     }
 }
 
@@ -4778,5 +5308,292 @@ mod tests {
         assert!(text2.starts_with("GET / HTTP/1.1\r\nHost: example.com\r\n"));
         assert!(!text2.contains("Content-Length:"));
         assert!(text2.ends_with("\r\n\r\n"));
+    }
+
+    /// Re-seals a persisted jar after a fault was injected into it.
+    ///
+    /// WHY the checksum is repaired: the fault under test is the one that
+    /// was injected, not the checksum, and a file that fails only on its
+    /// checksum would prove nothing about the check that was meant to fire.
+    fn reseal(blob: &mut [u8], bytes: usize) {
+        let payload_end = bytes - COOKIE_JAR_CHECKSUM_BYTES;
+        let checksum = cookie_jar_fnv1a32(&blob[..payload_end]);
+        blob[payload_end..bytes].copy_from_slice(&checksum.to_le_bytes());
+    }
+
+    /// A jar with one persistent cookie in it, and the bytes it writes.
+    fn one_cookie_jar() -> (CookieJar, [u8; MAX_COOKIE_JAR_BYTES], usize) {
+        let mut jar = CookieJar::new();
+        assert_eq!(
+            jar.store(
+                b"https://example.com/a/b",
+                b"sid=abc123; Path=/a; Max-Age=3600; HttpOnly; Secure",
+                1_700_000_000
+            ),
+            CookieOutcome::Stored
+        );
+        let mut blob = [0u8; MAX_COOKIE_JAR_BYTES];
+        let bytes = match jar.serialize(&mut blob) {
+            CookieSerializeOutcome::Complete { bytes } => bytes,
+            other => panic!("the jar did not fit its own bound: {:?}", other),
+        };
+        (jar, blob, bytes)
+    }
+
+    #[test]
+    fn a_persisted_cookie_jar_round_trips_to_an_equal_jar() {
+        let mut jar = CookieJar::new();
+        assert_eq!(
+            jar.store(
+                b"https://example.com/a/b",
+                b"sid=abc123; Path=/a; Max-Age=3600; HttpOnly; Secure",
+                1_700_000_000
+            ),
+            CookieOutcome::Stored
+        );
+        assert_eq!(
+            jar.store(
+                b"https://other.test/",
+                b"plain=value; Path=/; Max-Age=3600",
+                1_700_000_000
+            ),
+            CookieOutcome::Stored
+        );
+        // A cookie with no expiry is a session cookie: it belongs to the
+        // session that received it and must not outlive the process.
+        assert_eq!(
+            jar.store(b"https://example.com/", b"session=1; Path=/", 1_700_000_000),
+            CookieOutcome::Stored
+        );
+        assert_eq!(jar.persistent_count(), 2);
+        assert_eq!(jar.len(), 3);
+
+        let mut blob = [0u8; MAX_COOKIE_JAR_BYTES];
+        let bytes = match jar.serialize(&mut blob) {
+            CookieSerializeOutcome::Complete { bytes } => bytes,
+            other => panic!("the jar did not fit its own bound: {:?}", other),
+        };
+        assert_eq!(&blob[..4], b"ICKJ");
+        assert_eq!(u16::from_le_bytes([blob[4], blob[5]]), COOKIE_JAR_VERSION);
+        assert_eq!(blob[12], 2, "a session cookie must not be written");
+
+        let mut restored = CookieJar::new();
+        assert!(restored.deserialize_into(&blob[..bytes], 1_700_000_100));
+        assert_eq!(restored.len(), 2, "a session cookie must not be restored");
+        assert_eq!(restored.cookie(0), jar.cookie(0));
+        assert_eq!(restored.cookie(1), jar.cookie(1));
+        assert_eq!(
+            restored.cookie(0).map(|cookie| cookie.is_host_only()),
+            Some(true)
+        );
+        assert_eq!(
+            restored.cookie(0).map(|cookie| cookie.is_secure()),
+            Some(true)
+        );
+        assert_eq!(
+            restored.cookie(0).map(|cookie| cookie.is_http_only()),
+            Some(true)
+        );
+        assert_eq!(
+            restored.cookie(0).map(|cookie| cookie.same_site()),
+            Some(SameSitePolicy::Lax)
+        );
+        assert_eq!(
+            restored.cookie(0).map(|cookie| cookie.expires_at()),
+            Some(1_700_003_600)
+        );
+    }
+
+    #[test]
+    fn a_jar_that_does_not_fit_is_refused_at_a_record_boundary() {
+        let mut jar = CookieJar::new();
+        jar.store(
+            b"https://example.com/",
+            b"a=1; Path=/; Max-Age=3600",
+            1_700_000_000,
+        );
+        jar.store(
+            b"https://other.test/",
+            b"b=2; Path=/; Max-Age=3600",
+            1_700_000_000,
+        );
+
+        // A buffer too small for the header refuses the file outright.
+        let mut tiny = [0u8; 8];
+        assert_eq!(jar.serialize(&mut tiny), CookieSerializeOutcome::Refused);
+
+        // A buffer that holds the first record but not the second keeps the
+        // first one whole and says how many were left out.
+        let mut small = [0u8; 64];
+        match jar.serialize(&mut small) {
+            CookieSerializeOutcome::Truncated {
+                bytes,
+                written,
+                dropped,
+            } => {
+                assert_eq!(written, 1);
+                assert_eq!(dropped, 1);
+                assert!(bytes <= small.len());
+                // The file that was written still describes itself.
+                let mut restored = CookieJar::new();
+                assert!(restored.deserialize_into(&small[..bytes], 1_700_000_100));
+                assert_eq!(restored.len(), 1);
+                assert_eq!(restored.cookie(0).map(|cookie| cookie.name()), Some(&b"a"[..]));
+            }
+            other => panic!("the jar was not refused at a record boundary: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn a_refused_cookie_file_leaves_the_jar_empty() {
+        let (_jar, blob, bytes) = one_cookie_jar();
+        let mut target = CookieJar::new();
+
+        // 1. The wrong magic.
+        let mut bad_magic = blob;
+        bad_magic[0] = b'X';
+        reseal(&mut bad_magic, bytes);
+        assert!(!target.deserialize_into(&bad_magic[..bytes], 1_700_000_100));
+        assert_eq!(target.len(), 0, "a refused file must leave an empty jar");
+
+        // 2. The wrong version.
+        let mut bad_version = blob;
+        bad_version[4] = 9;
+        reseal(&mut bad_version, bytes);
+        assert!(!target.deserialize_into(&bad_version[..bytes], 1_700_000_100));
+        assert_eq!(target.len(), 0, "a refused file must leave an empty jar");
+
+        // 3. A truncated file.
+        assert!(!target.deserialize_into(&blob[..bytes - 1], 1_700_000_100));
+        assert_eq!(target.len(), 0, "a refused file must leave an empty jar");
+
+        // 4. A record count that does not match the bytes.
+        let mut bad_count = blob;
+        bad_count[12] = 5;
+        reseal(&mut bad_count, bytes);
+        assert!(!target.deserialize_into(&bad_count[..bytes], 1_700_000_100));
+        assert_eq!(target.len(), 0, "a refused file must leave an empty jar");
+
+        // 5. A record whose field is out of range.
+        let mut bad_field = blob;
+        bad_field[COOKIE_JAR_HEADER_BYTES] = 200;
+        reseal(&mut bad_field, bytes);
+        assert!(!target.deserialize_into(&bad_field[..bytes], 1_700_000_100));
+        assert_eq!(target.len(), 0, "a refused file must leave an empty jar");
+
+        // 6. A record that carries a session cookie's expiry.
+        let mut session = blob;
+        session[COOKIE_JAR_HEADER_BYTES + 8..COOKIE_JAR_HEADER_BYTES + 16]
+            .copy_from_slice(&u64::MAX.to_le_bytes());
+        reseal(&mut session, bytes);
+        assert!(!target.deserialize_into(&session[..bytes], 1_700_000_100));
+        assert_eq!(target.len(), 0, "a refused file must leave an empty jar");
+
+        // 7. A file whose checksum does not match its bytes.
+        let mut bad_checksum = blob;
+        bad_checksum[bytes - 1] ^= 0xFF;
+        assert!(!target.deserialize_into(&bad_checksum[..bytes], 1_700_000_100));
+        assert_eq!(target.len(), 0, "a refused file must leave an empty jar");
+
+        // 8. A file that is not a cookie jar at all.
+        assert!(!target.deserialize_into(b"not a cookie jar", 1_700_000_100));
+        assert_eq!(target.len(), 0, "a refused file must leave an empty jar");
+    }
+
+    #[test]
+    fn a_restored_cookie_travels_only_with_the_domain_it_was_stored_for() {
+        let mut jar = CookieJar::new();
+        jar.store(
+            b"https://example.com/",
+            b"host=1; Path=/; Max-Age=3600",
+            1_700_000_000,
+        );
+        jar.store(
+            b"https://api.example.com/",
+            b"shared=1; Domain=example.com; Path=/; Max-Age=3600",
+            1_700_000_000,
+        );
+        let mut blob = [0u8; MAX_COOKIE_JAR_BYTES];
+        let bytes = match jar.serialize(&mut blob) {
+            CookieSerializeOutcome::Complete { bytes } => bytes,
+            other => panic!("the jar did not fit its own bound: {:?}", other),
+        };
+
+        let mut restored = CookieJar::new();
+        assert!(restored.deserialize_into(&blob[..bytes], 1_700_000_100));
+        assert_eq!(restored.len(), 2);
+
+        let mut out = [0u8; 128];
+        // A host-only cookie does not travel to another host.
+        assert_eq!(
+            restored.header_for(b"https://other.test/", 1_700_000_100, &mut out),
+            0,
+            "a restored cookie must not travel to another domain"
+        );
+        // It does not travel to a subdomain either: only the domain cookie
+        // reaches there, and only because it named the domain itself.
+        let n = restored.header_for(b"https://sub.example.com/", 1_700_000_100, &mut out);
+        let text = core::str::from_utf8(&out[..n]).unwrap();
+        assert_eq!(text, "shared=1", "a restored host-only cookie reached a subdomain");
+        // The host it was stored for still gets it.
+        let n = restored.header_for(b"https://example.com/x", 1_700_000_100, &mut out);
+        let text = core::str::from_utf8(&out[..n]).unwrap();
+        assert!(text.contains("host=1"), "the stored host lost its cookie");
+    }
+
+    #[test]
+    fn an_expired_cookie_is_not_restored_and_a_live_one_is() {
+        let (_jar, blob, bytes) = one_cookie_jar();
+        let mut restored = CookieJar::new();
+        assert!(
+            restored.deserialize_into(&blob[..bytes], 1_700_003_600),
+            "the file itself is sound; the cookie in it has simply run out"
+        );
+        assert_eq!(restored.len(), 0, "a cookie that has run out is not restored");
+
+        let mut restored = CookieJar::new();
+        assert!(restored.deserialize_into(&blob[..bytes], 1_700_003_599));
+        assert_eq!(restored.len(), 1);
+    }
+
+    #[test]
+    fn the_jar_keeps_its_order_across_a_restart() {
+        let mut jar = CookieJar::new();
+        jar.store(
+            b"https://example.com/",
+            b"old=1; Path=/; Max-Age=3600",
+            1_700_000_000,
+        );
+        jar.store(
+            b"https://example.com/",
+            b"new=1; Path=/; Max-Age=3600",
+            1_700_000_000,
+        );
+        let mut blob = [0u8; MAX_COOKIE_JAR_BYTES];
+        let bytes = match jar.serialize(&mut blob) {
+            CookieSerializeOutcome::Complete { bytes } => bytes,
+            other => panic!("the jar did not fit its own bound: {:?}", other),
+        };
+
+        let mut restored = CookieJar::new();
+        assert!(restored.deserialize_into(&blob[..bytes], 1_700_000_100));
+        assert_eq!(restored.cookie(0).map(|cookie| cookie.name()), Some(&b"old"[..]));
+        assert_eq!(restored.cookie(1).map(|cookie| cookie.name()), Some(&b"new"[..]));
+        assert!(
+            restored.cookie(0).map(|cookie| cookie.created_at())
+                < restored.cookie(1).map(|cookie| cookie.created_at()),
+            "a restored jar keeps the order the cookies were stored in"
+        );
+        // A cookie stored after the restore is newer than both of them, so
+        // the jar evicts the oldest one when it fills.
+        restored.store(
+            b"https://example.com/",
+            b"newest=1; Path=/; Max-Age=3600",
+            1_700_000_200,
+        );
+        assert!(
+            restored.cookie(2).map(|cookie| cookie.created_at())
+                > restored.cookie(1).map(|cookie| cookie.created_at())
+        );
     }
 }
