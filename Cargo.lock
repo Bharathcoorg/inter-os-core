@@ -217,6 +217,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "interos-attestation"
+version = "0.1.0"
+
+[[package]]
 name = "interos-ota"
 version = "0.1.0"
 

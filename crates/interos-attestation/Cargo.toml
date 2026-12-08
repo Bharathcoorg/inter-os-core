@@ -1,0 +1,19 @@
+[package]
+license = "AGPL-3.0-only"
+name = "interos-attestation"
+version = "0.1.0"
+edition = "2021"
+authors = ["Inter OS Contributors"]
+description = "A device-attestation record whose every field states how much the platform knows about it"
+
+# WHY there are no dependencies at all: the record has to be formattable inside
+# a microkernel that has no standard library, and the repository forbids
+# third-party crates in constrained cores. The image digest is therefore a
+# caller-supplied fixed-size array rather than a computed hash: this crate
+# states a shape and the provenance of every value in it, and the component
+# that actually hashes says so when it fills the field in. No `serde`, no
+# third-party crate of any kind.
+[dependencies]
+
+[features]
+default = []
