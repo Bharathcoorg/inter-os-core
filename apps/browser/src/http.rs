@@ -756,14 +756,28 @@ pub fn redirect_error_document(fault: RedirectFault, last_url: &[u8], out: &mut 
 // The bundled seed is deliberately small and is not the Public Suffix List.
 // It answers with the longest suffix it carries and, when it carries none,
 // with the last label of the host, which is the Public Suffix List's own
-// default rule. An unlisted multi-label suffix is therefore not a boundary:
-// under `co.ke`, which the seed does not carry, the registrable domain is
-// `co.ke` and every host beneath it is one site. A deployment that needs
-// that boundary installs a maintained list through the same seam.
+// default rule.
 //
-// A source that answers `None` says it cannot establish a suffix at all, and
-// the jar then refuses the cookie rather than guessing that a domain is
-// registrable.
+// WHY the answer has to say where it came from: a listed suffix and the
+// default rule are the same bytes and different facts, and the bytes alone
+// cannot tell them apart. The difference decides how wide a cookie may
+// travel, so the source says which one it gave.
+//
+// WHY the jar fails closed on the default rule: under `co.ke`, which the
+// seed does not carry, the default rule names `ke` as the suffix, and the
+// two labels in front of it may be a public suffix the browser has never
+// heard of. A cookie scoped to `co.ke` would travel to every host beneath
+// it, and two unrelated hosts under it would be one site. A host of three
+// or more labels whose suffix came from the default rule is therefore its
+// own site, and a `Domain=` attribute may never widen a cookie past its
+// host: under that rule the cookie stays with the host that set it, and a
+// restored cookie that claims a wider scope is refused rather than
+// trusted. A deployment that needs the wider boundary installs a maintained
+// list through the same seam.
+//
+// A source that answers [`PublicSuffixAnswer::Unavailable`] says it cannot
+// establish a suffix at all, and the jar then refuses the cookie rather
+// than guessing that a domain is registrable.
 
 pub const MAX_COOKIES: usize = 24;
 const COOKIE_NAME_MAX: usize = 64;
@@ -772,17 +786,40 @@ const COOKIE_DOMAIN_MAX: usize = 128;
 const COOKIE_PATH_MAX: usize = 128;
 pub const MAX_HOST_NAME_BYTES: usize = 253;
 
+/// How a suffix source answered a host.
+///
+/// WHY the answer carries where the suffix came from: a suffix the source
+/// lists and a suffix that comes from the Public Suffix List's default rule
+/// are the same bytes and different facts, and the jar cannot tell them
+/// apart from the bytes alone. A default-rule answer for a host of three or
+/// more labels may hide a multi-label public suffix, and a jar that cannot
+/// see that would widen a cookie across it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublicSuffixAnswer {
+    /// The source carries this suffix in its own data.
+    Listed { len: usize },
+    /// The suffix is the default rule: the host's last label.
+    DefaultRule { len: usize },
+    /// The source cannot answer for this host.
+    Unavailable,
+}
+
 /// Supplies the public suffix for a host.
 ///
 /// WHY the suffix is copied into caller-owned storage: the source may be
 /// backed by deployment data rather than a static string, and the browser
 /// must not allocate while it decides where a cookie may travel.
 pub trait PublicSuffixSource {
-    /// Writes the public suffix of `host` into `out` and returns its length.
+    /// Writes the public suffix of `host` into `out` and says how it answered.
     ///
-    /// `None` means the source cannot answer. The cookie jar treats that as
-    /// a refusal so an incomplete suffix feed cannot widen cookie scope.
-    fn public_suffix(&self, host: &[u8], out: &mut [u8]) -> Option<usize>;
+    /// WHY the answer is more than a length: `Listed` and `DefaultRule` are
+    /// different facts about the same bytes, and the jar treats them
+    /// differently.
+    ///
+    /// [`PublicSuffixAnswer::Unavailable`] means the source cannot answer.
+    /// The cookie jar treats that as a refusal so an incomplete suffix feed
+    /// cannot widen cookie scope.
+    fn public_suffix(&self, host: &[u8], out: &mut [u8]) -> PublicSuffixAnswer;
 }
 
 /// The deployment seed used when no other suffix source is installed.
@@ -790,10 +827,10 @@ pub trait PublicSuffixSource {
 /// WHY this is a seed and not the PSL: the repository carries no maintained
 /// suffix feed and cannot fetch one. These entries cover common single-label
 /// suffixes, common multi-label suffixes, and shared-hosting suffixes. A host
-/// under a multi-label suffix the seed does not carry falls back to the
-/// last-label rule, so its registrable domain is the suffix itself rather
-/// than the host. A production deployment replaces this source with its own
-/// maintained data.
+/// under a suffix the seed does not carry is answered by the default rule,
+/// and the jar fails closed on that answer rather than guessing where the
+/// public suffix ends. A production deployment replaces this source with its
+/// own maintained data.
 pub struct BuiltInPublicSuffixSeed;
 
 /// The bounded public-suffix seed bundled with the browser.
@@ -930,9 +967,9 @@ fn host_has_domain_suffix(host: &[u8], suffix: &[u8]) -> bool {
 }
 
 impl PublicSuffixSource for BuiltInPublicSuffixSeed {
-    fn public_suffix(&self, host: &[u8], out: &mut [u8]) -> Option<usize> {
+    fn public_suffix(&self, host: &[u8], out: &mut [u8]) -> PublicSuffixAnswer {
         if !is_valid_tls_server_name(host) {
-            return None;
+            return PublicSuffixAnswer::Unavailable;
         }
         let mut selected: Option<&[u8]> = None;
         for suffix in PUBLIC_SUFFIX_SEED {
@@ -943,23 +980,46 @@ impl PublicSuffixSource for BuiltInPublicSuffixSeed {
             }
         }
         // The PSL algorithm's default rule is the last label. It keeps an
-        // unlisted TLD from turning into a registrable domain by accident.
-        let suffix = selected.unwrap_or_else(|| {
-            let start = host
-                .iter()
-                .rposition(|&byte| byte == b'.')
-                .map_or(0, |position| position + 1);
-            &host[start..]
-        });
+        // unlisted TLD from turning into a registrable domain by accident,
+        // and it is reported as the default rule so the jar can fail closed
+        // on it instead of treating the last label as a known boundary.
+        let (suffix, answer) = match selected {
+            Some(suffix) => (suffix, PublicSuffixAnswer::Listed { len: suffix.len() }),
+            None => {
+                let start = host
+                    .iter()
+                    .rposition(|&byte| byte == b'.')
+                    .map_or(0, |position| position + 1);
+                let suffix = &host[start..];
+                (
+                    suffix,
+                    PublicSuffixAnswer::DefaultRule { len: suffix.len() },
+                )
+            }
+        };
         if suffix.len() > out.len() {
-            return None;
+            return PublicSuffixAnswer::Unavailable;
         }
         out[..suffix.len()].copy_from_slice(suffix);
-        Some(suffix.len())
+        answer
     }
 }
 
-fn registrable_domain<'a>(host: &'a [u8], suffix: &[u8]) -> Option<&'a [u8]> {
+/// The number of labels in a host name.
+///
+/// WHY the count decides the fail-closed rule: a host of two labels has no
+/// two-label prefix in front of its last label, so there is nothing the
+/// default rule could misread. A host of three or more labels has one, and
+/// the browser cannot tell whether that prefix is a public suffix.
+fn host_label_count(host: &[u8]) -> usize {
+    host.iter().filter(|&&byte| byte == b'.').count() + 1
+}
+
+/// The registrable domain of `host` under a suffix the source lists.
+///
+/// WHY the second-to-last label: a registrable domain is the public suffix
+/// plus the one label in front of it, and that label is what a site owns.
+fn listed_registrable_domain<'a>(host: &'a [u8], suffix: &[u8]) -> Option<&'a [u8]> {
     if suffix.is_empty() || host.len() <= suffix.len() || !host_has_domain_suffix(host, suffix) {
         return None;
     }
@@ -969,6 +1029,46 @@ fn registrable_domain<'a>(host: &'a [u8], suffix: &[u8]) -> Option<&'a [u8]> {
         .rposition(|&byte| byte == b'.')
         .map_or(0, |position| position + 1);
     Some(&host[start..])
+}
+
+/// The registrable domain of `host` under the answer the source gave.
+///
+/// WHY the answer decides this and not the suffix bytes alone: a suffix
+/// that came from the default rule says only where the host's last label
+/// is, and a host of three or more labels may carry a two-label prefix
+/// that is itself a public suffix. The browser cannot tell, so it fails
+/// closed and gives that host its own site.
+fn registrable_domain<'a>(
+    host: &'a [u8],
+    answer: PublicSuffixAnswer,
+    suffix: &[u8],
+) -> Option<&'a [u8]> {
+    match answer {
+        PublicSuffixAnswer::Unavailable => None,
+        PublicSuffixAnswer::Listed { len } => {
+            if len > suffix.len() {
+                return None;
+            }
+            listed_registrable_domain(host, &suffix[..len])
+        }
+        PublicSuffixAnswer::DefaultRule { len } => {
+            if len > suffix.len() {
+                return None;
+            }
+            // WHY the host is its own site: the default rule is the last
+            // label, so the browser has not been told where the public
+            // suffix ends. The two labels in front of it may be a public
+            // suffix the browser has never heard of (`co.ke`), and a cookie
+            // scoped to that prefix would travel to every host beneath it.
+            // A host of two labels has no such prefix, and its last label is
+            // its own public suffix.
+            if host_label_count(host) >= 2 {
+                Some(host)
+            } else {
+                None
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1149,8 +1249,7 @@ const COOKIE_FLAG_HTTP_ONLY: u8 = 1 << 2;
 /// WHY a record may not carry another bit: a bit this build does not know
 /// was set by a later browser, and a cookie whose flags cannot be read is a
 /// cookie whose scope cannot be trusted.
-const COOKIE_FLAG_KNOWN: u8 =
-    COOKIE_FLAG_HOST_ONLY | COOKIE_FLAG_SECURE | COOKIE_FLAG_HTTP_ONLY;
+const COOKIE_FLAG_KNOWN: u8 = COOKIE_FLAG_HOST_ONLY | COOKIE_FLAG_SECURE | COOKIE_FLAG_HTTP_ONLY;
 
 /// The code the persisted jar gives the `SameSite` policy `None`.
 const SAME_SITE_NONE_CODE: u8 = 0;
@@ -1256,18 +1355,24 @@ impl CookieJar {
         self.clear();
     }
 
-    fn registrable_domain(&self, host: &[u8], out: &mut [u8]) -> Option<usize> {
+    /// The registrable domain of `host` and the answer the suffix source gave.
+    ///
+    /// WHY the answer travels with the domain: a caller that may widen a
+    /// cookie has to know whether the suffix was listed or came from the
+    /// default rule, and the domain's own bytes cannot tell it.
+    fn registrable_domain(
+        &self,
+        host: &[u8],
+        out: &mut [u8],
+    ) -> Option<(usize, PublicSuffixAnswer)> {
         let mut suffix = [0u8; MAX_HOST_NAME_BYTES];
-        let suffix_len = self.suffix_source.public_suffix(host, &mut suffix)?;
-        if suffix_len > suffix.len() {
-            return None;
-        }
-        let registrable = registrable_domain(host, &suffix[..suffix_len])?;
+        let answer = self.suffix_source.public_suffix(host, &mut suffix);
+        let registrable = registrable_domain(host, answer, &suffix)?;
         if registrable.len() > out.len() {
             return None;
         }
         out[..registrable.len()].copy_from_slice(registrable);
-        Some(registrable.len())
+        Some((registrable.len(), answer))
     }
 
     /// Whether a request to `request_host` is cross-site relative to the page
@@ -1277,13 +1382,17 @@ impl CookieJar {
     /// `shop.example.com` are one site, while `example.com` and
     /// `example.co.uk` are not. A source that cannot establish either domain
     /// makes the request cross-site, so unknown data never widens a cookie.
+    /// A host whose suffix came from the default rule is its own site, so
+    /// two hosts under a suffix the browser does not know are cross-site
+    /// too.
     pub fn is_cross_site(&self, initiator_host: &[u8], request_host: &[u8]) -> bool {
         let mut initiator = [0u8; MAX_HOST_NAME_BYTES];
         let mut request = [0u8; MAX_HOST_NAME_BYTES];
-        let Some(initiator_len) = self.registrable_domain(initiator_host, &mut initiator) else {
+        let Some((initiator_len, _)) = self.registrable_domain(initiator_host, &mut initiator)
+        else {
             return true;
         };
-        let Some(request_len) = self.registrable_domain(request_host, &mut request) else {
+        let Some((request_len, _)) = self.registrable_domain(request_host, &mut request) else {
             return true;
         };
         !initiator[..initiator_len].eq_ignore_ascii_case(&request[..request_len])
@@ -1332,7 +1441,8 @@ impl CookieJar {
             return CookieOutcome::Rejected;
         }
         let mut registrable = [0u8; MAX_HOST_NAME_BYTES];
-        let Some(registrable_len) = self.registrable_domain(host, &mut registrable) else {
+        let Some((registrable_len, answer)) = self.registrable_domain(host, &mut registrable)
+        else {
             // WHY this refusal is fail-closed: without a registrable domain the
             // jar cannot tell a host from a public suffix, and a cookie that
             // crosses either boundary is shared with sites it never chose.
@@ -1402,7 +1512,10 @@ impl CookieJar {
                 let candidate = lower_host(candidate);
                 // WHY only the host or its registrable domain: a Domain
                 // attribute may widen a cookie to siblings, but not past the
-                // boundary every site under the suffix shares.
+                // boundary every site under the suffix shares. A host whose
+                // suffix came from the default rule is its own registrable
+                // domain, so there the attribute may not widen the cookie
+                // at all.
                 if candidate.is_empty()
                     || !domain_matches(host, candidate)
                     || (!candidate.eq_ignore_ascii_case(host)
@@ -1410,8 +1523,18 @@ impl CookieJar {
                 {
                     return CookieOutcome::Rejected;
                 }
-                domain = candidate;
-                host_only = false;
+                // WHY the default rule keeps the cookie with its host: the
+                // browser has not been told where the public suffix ends, so
+                // the host it is looking at may itself be a public suffix. A
+                // cookie scoped to it would travel to every host beneath it,
+                // so the attribute is read and the cookie does not widen.
+                match answer {
+                    PublicSuffixAnswer::DefaultRule { .. } => {}
+                    _ => {
+                        domain = candidate;
+                        host_only = false;
+                    }
+                }
             } else if key.eq_ignore_ascii_case(b"path") {
                 if value.starts_with(b"/") && value.len() <= COOKIE_PATH_MAX {
                     path = value;
@@ -1724,7 +1847,8 @@ impl CookieJar {
             cursor += COOKIE_RECORD_HEADER_BYTES;
             out[cursor..cursor + cookie.name_len].copy_from_slice(&cookie.name[..cookie.name_len]);
             cursor += cookie.name_len;
-            out[cursor..cursor + cookie.value_len].copy_from_slice(&cookie.value[..cookie.value_len]);
+            out[cursor..cursor + cookie.value_len]
+                .copy_from_slice(&cookie.value[..cookie.value_len]);
             cursor += cookie.value_len;
             out[cursor..cursor + cookie.domain_len]
                 .copy_from_slice(&cookie.domain[..cookie.domain_len]);
@@ -1742,8 +1866,7 @@ impl CookieJar {
         out[12] = written as u8;
         out[13] = 0;
         let checksum = cookie_jar_fnv1a32(&out[..cursor]);
-        out[cursor..cursor + COOKIE_JAR_CHECKSUM_BYTES]
-            .copy_from_slice(&checksum.to_le_bytes());
+        out[cursor..cursor + COOKIE_JAR_CHECKSUM_BYTES].copy_from_slice(&checksum.to_le_bytes());
         let bytes = cursor + COOKIE_JAR_CHECKSUM_BYTES;
         if dropped == 0 {
             CookieSerializeOutcome::Complete { bytes }
@@ -1787,6 +1910,20 @@ impl CookieJar {
         }
         let mut registrable = [0u8; MAX_HOST_NAME_BYTES];
         self.registrable_domain(domain, &mut registrable).is_some()
+    }
+
+    /// Whether the suffix of `domain` came from the default rule.
+    ///
+    /// WHY a restored cookie has to be asked about this: a cookie whose scope
+    /// is wider than its host is only safe when the browser knows where the
+    /// public suffix ends. Under the default rule it does not know, so a
+    /// cookie that claims a wider scope is refused rather than restored.
+    fn suffix_came_from_the_default_rule(&self, domain: &[u8]) -> bool {
+        let mut suffix = [0u8; MAX_HOST_NAME_BYTES];
+        matches!(
+            self.suffix_source.public_suffix(domain, &mut suffix),
+            PublicSuffixAnswer::DefaultRule { .. }
+        )
     }
 
     /// Reads and validates a persisted jar, committing it only if the whole
@@ -1898,13 +2035,22 @@ impl CookieJar {
             }
             let name = &data[cursor..cursor + name_len];
             let value = &data[cursor + name_len..cursor + name_len + value_len];
-            let domain = &data[cursor + name_len + value_len
-                ..cursor + name_len + value_len + domain_len];
+            let domain =
+                &data[cursor + name_len + value_len..cursor + name_len + value_len + domain_len];
             let path = &data[cursor + name_len + value_len + domain_len..next];
             if !is_token(name) || !is_cookie_value(value) || !path.starts_with(b"/") {
                 return false;
             }
             if !self.domain_may_hold_a_cookie(domain) {
+                return false;
+            }
+            // WHY a cookie that claims a wider scope is refused here: the
+            // file is not the origin that set the cookie, so the only thing
+            // that keeps its scope honest is the jar's own rule. Under the
+            // default rule the browser does not know where the public suffix
+            // ends, so a cookie wider than its host is refused.
+            if flags & COOKIE_FLAG_HOST_ONLY == 0 && self.suffix_came_from_the_default_rule(domain)
+            {
                 return false;
             }
             cursor = next;
@@ -1950,8 +2096,8 @@ impl CookieJar {
             cursor += COOKIE_RECORD_HEADER_BYTES;
             let name = &data[cursor..cursor + name_len];
             let value = &data[cursor + name_len..cursor + name_len + value_len];
-            let domain = &data[cursor + name_len + value_len
-                ..cursor + name_len + value_len + domain_len];
+            let domain =
+                &data[cursor + name_len + value_len..cursor + name_len + value_len + domain_len];
             let path = &data[cursor + name_len + value_len + domain_len
                 ..cursor + name_len + value_len + domain_len + path_len];
             cursor += name_len + value_len + domain_len + path_len;
@@ -3492,18 +3638,11 @@ impl CspPolicy {
             (None, Some(b)) => b,
             (None, None) => CspDirective::UNSET,
         };
-        let merged_script = merge_effective_directive(
-            self.effective_script(),
-            other.effective_script(),
-        );
-        let merged_style = merge_effective_directive(
-            self.effective_style(),
-            other.effective_style(),
-        );
-        let merged_img = merge_effective_directive(
-            self.effective_image(),
-            other.effective_image(),
-        );
+        let merged_script =
+            merge_effective_directive(self.effective_script(), other.effective_script());
+        let merged_style =
+            merge_effective_directive(self.effective_style(), other.effective_style());
+        let merged_img = merge_effective_directive(self.effective_image(), other.effective_image());
         self.default_src = merged_default;
         self.script_src = merged_script;
         self.style_src = merged_style;
@@ -3595,10 +3734,7 @@ fn is_scheme_only_source(token: &[u8]) -> bool {
             .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
 }
 
-fn merge_effective_directive(
-    a: Option<CspDirective>,
-    b: Option<CspDirective>,
-) -> CspDirective {
+fn merge_effective_directive(a: Option<CspDirective>, b: Option<CspDirective>) -> CspDirective {
     match (a, b) {
         (Some(da), Some(db)) => intersect_csp_directives(&da, &db),
         (Some(da), None) => da,
@@ -3616,8 +3752,8 @@ fn intersect_csp_directives(a: &CspDirective, b: &CspDirective) -> CspDirective 
     }
     out.unsafe_inline = a.unsafe_inline && b.unsafe_inline;
     out.allow_wildcard = a.allow_wildcard && b.allow_wildcard;
-    out.allow_self = (a.allow_self && (b.allow_self || b.allow_wildcard))
-        || (b.allow_self && a.allow_wildcard);
+    out.allow_self =
+        (a.allow_self && (b.allow_self || b.allow_wildcard)) || (b.allow_self && a.allow_wildcard);
     out.allow_https = (a.allow_https || a.allow_wildcard) && (b.allow_https || b.allow_wildcard);
     out.allow_http = (a.allow_http || a.allow_wildcard) && (b.allow_http || b.allow_wildcard);
 
@@ -3784,7 +3920,9 @@ fn directive_allows_url(dir: Option<CspDirective>, page_url: &[u8], target_url: 
     false
 }
 
-fn parse_csp_host_token(token: &[u8]) -> (Option<UriScheme>, &[u8], Option<Option<u16>>, Option<&[u8]>) {
+fn parse_csp_host_token(
+    token: &[u8],
+) -> (Option<UriScheme>, &[u8], Option<Option<u16>>, Option<&[u8]>) {
     let (scheme, rest) = if token.len() >= 8 && token[..8].eq_ignore_ascii_case(b"https://") {
         (Some(UriScheme::Https), &token[8..])
     } else if token.len() >= 7 && token[..7].eq_ignore_ascii_case(b"http://") {
@@ -3916,16 +4054,16 @@ mod tests {
     struct TestPublicSuffixSource;
 
     impl PublicSuffixSource for TestPublicSuffixSource {
-        fn public_suffix(&self, host: &[u8], out: &mut [u8]) -> Option<usize> {
+        fn public_suffix(&self, host: &[u8], out: &mut [u8]) -> PublicSuffixAnswer {
             let suffix: &[u8] = if host.eq_ignore_ascii_case(b"example.com") {
                 b"example.com"
             } else if host.eq_ignore_ascii_case(b"allowed.test") {
                 b"test"
             } else {
-                return None;
+                return PublicSuffixAnswer::Unavailable;
             };
             out[..suffix.len()].copy_from_slice(suffix);
-            Some(suffix.len())
+            PublicSuffixAnswer::Listed { len: suffix.len() }
         }
     }
 
@@ -4671,7 +4809,11 @@ mod tests {
     fn a_samesite_none_cookie_without_secure_is_refused() {
         let mut jar = CookieJar::new();
         assert_eq!(
-            jar.store(b"https://service.example.com/", b"c_none=C; SameSite=None", 1000),
+            jar.store(
+                b"https://service.example.com/",
+                b"c_none=C; SameSite=None",
+                1000
+            ),
             CookieOutcome::Rejected
         );
         assert_eq!(
@@ -4889,7 +5031,8 @@ mod tests {
         // The page that asked is on another site.
         let cross_site = jar.is_cross_site(b"news.example.com", b"bank.com");
         assert!(cross_site);
-        let n = jar.header_for_request(b"https://bank.com/", cross_site, true, true, 1000, &mut out);
+        let n =
+            jar.header_for_request(b"https://bank.com/", cross_site, true, true, 1000, &mut out);
         assert_eq!(n, 0);
 
         // The page that asked is on the target's own site.
@@ -4909,18 +5052,263 @@ mod tests {
         assert!(jar.is_cross_site(b"", b"example.com"));
     }
 
-    /// A multi-label suffix the seed does not carry is not a boundary.
+    /// A multi-label suffix the seed does not carry leaves each host alone.
     ///
     /// WHY this matters: the bundled seed is a seed and not the Public
     /// Suffix List. `co.uk` is carried, so two hosts under it are two
-    /// sites; `co.ke` is not carried, so the last-label rule makes every
-    /// host under it one site. A deployment that needs that boundary
-    /// installs a maintained list through the same seam.
+    /// sites. `co.ke` is not carried, and the browser cannot know that the
+    /// two-label prefix is a public suffix, so it fails closed and gives
+    /// each host under it its own site. A deployment that needs the wider
+    /// boundary installs a maintained list through the same seam.
     #[test]
-    fn an_unlisted_multi_label_suffix_is_not_a_boundary() {
+    fn an_unlisted_multi_label_suffix_leaves_each_host_its_own_site() {
         let jar = CookieJar::new();
         assert!(jar.is_cross_site(b"bank.co.uk", b"shop.co.uk"));
-        assert!(!jar.is_cross_site(b"bank.co.ke", b"shop.co.ke"));
+        assert!(jar.is_cross_site(b"bank.co.ke", b"shop.co.ke"));
+    }
+
+    /// The registrable domain of a host under an unknown suffix is the host.
+    ///
+    /// WHY this matters: the default rule names only the last label, so the
+    /// two labels in front of it may be a public suffix the browser has
+    /// never heard of. The browser cannot tell, so it gives the host its
+    /// own site rather than a site it shares with every sibling.
+    #[test]
+    fn an_unlisted_multi_label_suffix_leaves_the_host_its_own_site() {
+        let jar = CookieJar::new();
+        let mut out = [0u8; MAX_HOST_NAME_BYTES];
+        let (len, _answer) = jar.registrable_domain(b"bank.co.ke", &mut out).unwrap();
+        assert_eq!(&out[..len], b"bank.co.ke");
+    }
+
+    /// A `Domain=` attribute may not name a boundary the browser cannot see.
+    ///
+    /// WHY this matters: `co.ke` may be a public suffix, and a cookie
+    /// scoped to it would travel to every host beneath it. The browser
+    /// cannot know, so it refuses the widening.
+    #[test]
+    fn a_domain_attribute_naming_an_unknown_boundary_is_refused() {
+        let mut jar = CookieJar::new();
+        assert_eq!(
+            jar.store(b"https://bank.co.ke/", b"k=v; Domain=co.ke", 1000),
+            CookieOutcome::Rejected
+        );
+        assert_eq!(
+            jar.store(b"https://bank.co.ke/", b"k=v; Domain=.co.ke", 1000),
+            CookieOutcome::Rejected
+        );
+    }
+
+    /// A `Domain=` attribute may name the host itself.
+    ///
+    /// WHY this matters: refusing every `Domain=` attribute would break the
+    /// sites that use one for their own name. The refusal is about the
+    /// boundary, not about the attribute.
+    #[test]
+    fn a_domain_attribute_naming_the_host_itself_is_accepted() {
+        let mut jar = CookieJar::new();
+        assert_eq!(
+            jar.store(b"https://bank.co.ke/", b"k=v; Domain=bank.co.ke", 1000),
+            CookieOutcome::Stored
+        );
+    }
+
+    /// A `Domain=` attribute under an unknown suffix keeps the cookie with
+    /// its host.
+    ///
+    /// WHY this matters: the browser has not been told where the public
+    /// suffix ends, so the host it is looking at may itself be a public
+    /// suffix. A cookie that travelled to the hosts beneath it would be
+    /// shared with sites it never chose, so the cookie does not widen.
+    #[test]
+    fn a_domain_attribute_under_an_unknown_suffix_keeps_the_cookie_with_its_host() {
+        let mut jar = CookieJar::new();
+        assert_eq!(
+            jar.store(b"https://bank.co.ke/", b"k=v; Domain=bank.co.ke", 1000),
+            CookieOutcome::Stored
+        );
+        assert_eq!(
+            jar.cookie(0).map(|cookie| cookie.is_host_only()),
+            Some(true),
+            "a cookie under an unknown suffix may not widen past its host"
+        );
+        let mut out = [0u8; 128];
+        assert_eq!(
+            jar.header_for_request(
+                b"https://sub.bank.co.ke/",
+                false,
+                true,
+                true,
+                1000,
+                &mut out
+            ),
+            0,
+            "the cookie reached a host beneath the one that set it"
+        );
+    }
+
+    /// A cookie scoped to an unknown apex does not travel beneath it.
+    ///
+    /// WHY this matters: `co.ke` may be a public suffix, and a cookie scoped
+    /// to it would travel to every host beneath it. The browser cannot know,
+    /// so the cookie stays with the host that set it.
+    #[test]
+    fn a_cookie_scoped_to_an_unknown_apex_does_not_travel_beneath_it() {
+        let mut jar = CookieJar::new();
+        assert_eq!(
+            jar.store(b"https://co.ke/", b"k=v; Domain=co.ke", 1000),
+            CookieOutcome::Stored
+        );
+        assert_eq!(
+            jar.cookie(0).map(|cookie| cookie.is_host_only()),
+            Some(true),
+            "a cookie scoped to an unknown apex may not widen"
+        );
+        let mut out = [0u8; 128];
+        assert_eq!(
+            jar.header_for_request(b"https://bank.co.ke/", false, true, true, 1000, &mut out),
+            0,
+            "the cookie reached a host beneath the unknown apex"
+        );
+        assert_eq!(
+            jar.header_for_request(b"https://co.ke/", false, true, true, 1000, &mut out),
+            3,
+            "the host that set the cookie lost it"
+        );
+    }
+
+    /// A restored cookie that claims a wider scope under an unknown suffix
+    /// is refused.
+    ///
+    /// WHY this matters: the file is not the origin that set the cookie, so
+    /// the jar's own rule is the only thing that keeps the scope honest.
+    /// Under the default rule the browser does not know where the public
+    /// suffix ends, so a cookie wider than its host is refused.
+    #[test]
+    fn a_restored_cookie_that_claims_a_wider_scope_under_an_unknown_suffix_is_refused() {
+        let mut jar = CookieJar::new();
+        assert_eq!(
+            jar.store(
+                b"https://bank.co.ke/",
+                b"k=v; Path=/; Max-Age=3600",
+                1_700_000_000
+            ),
+            CookieOutcome::Stored
+        );
+        let mut blob = [0u8; MAX_COOKIE_JAR_BYTES];
+        let bytes = match jar.serialize(&mut blob) {
+            CookieSerializeOutcome::Complete { bytes } => bytes,
+            other => panic!("the jar did not fit its own bound: {:?}", other),
+        };
+        // The file now claims the cookie is scoped wider than its host.
+        let flags = COOKIE_JAR_HEADER_BYTES + 4;
+        blob[flags] &= !COOKIE_FLAG_HOST_ONLY;
+        let payload_end = bytes - COOKIE_JAR_CHECKSUM_BYTES;
+        let checksum = cookie_jar_fnv1a32(&blob[..payload_end]);
+        blob[payload_end..payload_end + COOKIE_JAR_CHECKSUM_BYTES]
+            .copy_from_slice(&checksum.to_le_bytes());
+
+        let mut restored = CookieJar::new();
+        assert!(
+            !restored.deserialize_into(&blob[..bytes], 1_700_000_100),
+            "a cookie that claims a wider scope under an unknown suffix was restored"
+        );
+        assert!(
+            restored.is_empty(),
+            "a refused file must leave the jar empty"
+        );
+    }
+
+    /// A restored cookie under a listed suffix keeps the scope it was given.
+    ///
+    /// WHY this matters: the refusal above is about suffixes the browser does
+    /// not know. A listed suffix keeps its old meaning, so a cookie that
+    /// named the domain itself still travels to the hosts beneath it.
+    #[test]
+    fn a_restored_cookie_under_a_listed_suffix_keeps_its_scope() {
+        let mut jar = CookieJar::new();
+        assert_eq!(
+            jar.store(
+                b"https://api.example.com/",
+                b"shared=1; Domain=example.com; Path=/; Max-Age=3600",
+                1_700_000_000
+            ),
+            CookieOutcome::Stored
+        );
+        let mut blob = [0u8; MAX_COOKIE_JAR_BYTES];
+        let bytes = match jar.serialize(&mut blob) {
+            CookieSerializeOutcome::Complete { bytes } => bytes,
+            other => panic!("the jar did not fit its own bound: {:?}", other),
+        };
+
+        let mut restored = CookieJar::new();
+        assert!(restored.deserialize_into(&blob[..bytes], 1_700_000_100));
+        assert_eq!(
+            restored.cookie(0).map(|cookie| cookie.is_host_only()),
+            Some(false),
+            "a listed suffix no longer keeps the scope the origin asked for"
+        );
+        let mut out = [0u8; 128];
+        let n = restored.header_for(b"https://sub.example.com/", 1_700_000_100, &mut out);
+        let text = core::str::from_utf8(&out[..n]).unwrap();
+        assert_eq!(text, "shared=1", "the restored cookie lost its scope");
+    }
+
+    /// A suffix the seed carries still is a boundary.
+    ///
+    /// WHY this matters: the fail-closed rule is about the suffixes the
+    /// browser does not know. A listed suffix keeps its old meaning, so
+    /// `co.uk` still separates the hosts under it and a cookie may not be
+    /// widened to it.
+    #[test]
+    fn a_listed_multi_label_suffix_is_still_a_boundary() {
+        let jar = CookieJar::new();
+        assert!(jar.is_cross_site(b"bank.co.uk", b"shop.co.uk"));
+        let mut jar = CookieJar::new();
+        assert_eq!(
+            jar.store(b"https://bank.co.uk/", b"k=v; Domain=co.uk", 1000),
+            CookieOutcome::Rejected
+        );
+    }
+
+    /// A listed suffix keeps the hosts under it in one site.
+    ///
+    /// WHY this matters: the fail-closed rule must not cost the browser the
+    /// boundaries it does know. `www.example.com` is still `example.com`.
+    #[test]
+    fn a_listed_tld_keeps_the_hosts_under_it_in_one_site() {
+        let jar = CookieJar::new();
+        assert!(!jar.is_cross_site(b"example.com", b"www.example.com"));
+        assert!(!jar.is_cross_site(b"example.com", b"shop.example.com"));
+    }
+
+    /// A host of two labels under an unlisted suffix is its own site.
+    ///
+    /// WHY this matters: a host of two labels has no two-label prefix in
+    /// front of its last label, so there is nothing the fail-closed rule
+    /// could hide. `example.ke` is still `example.ke`.
+    #[test]
+    fn a_two_label_host_under_an_unlisted_tld_is_its_own_site() {
+        let jar = CookieJar::new();
+        let mut out = [0u8; MAX_HOST_NAME_BYTES];
+        let (len, _answer) = jar.registrable_domain(b"example.ke", &mut out).unwrap();
+        assert_eq!(&out[..len], b"example.ke");
+        assert!(jar.is_cross_site(b"example.ke", b"other.ke"));
+    }
+
+    /// An address is not a site, so it is refused.
+    ///
+    /// WHY this matters: an address literal has no public suffix, and a
+    /// cookie scoped to one would be shared by every host that answers to
+    /// it. The browser cannot place it, so it refuses the cookie.
+    #[test]
+    fn an_address_literal_is_refused() {
+        let mut jar = CookieJar::new();
+        assert_eq!(
+            jar.store(b"http://192.168.0.1/", b"a=1", 1000),
+            CookieOutcome::Rejected
+        );
+        assert!(jar.is_cross_site(b"192.168.0.1", b"example.com"));
     }
 
     #[test]
@@ -5438,7 +5826,10 @@ mod tests {
                 let mut restored = CookieJar::new();
                 assert!(restored.deserialize_into(&small[..bytes], 1_700_000_100));
                 assert_eq!(restored.len(), 1);
-                assert_eq!(restored.cookie(0).map(|cookie| cookie.name()), Some(&b"a"[..]));
+                assert_eq!(
+                    restored.cookie(0).map(|cookie| cookie.name()),
+                    Some(&b"a"[..])
+                );
             }
             other => panic!("the jar was not refused at a record boundary: {:?}", other),
         }
@@ -5534,7 +5925,10 @@ mod tests {
         // reaches there, and only because it named the domain itself.
         let n = restored.header_for(b"https://sub.example.com/", 1_700_000_100, &mut out);
         let text = core::str::from_utf8(&out[..n]).unwrap();
-        assert_eq!(text, "shared=1", "a restored host-only cookie reached a subdomain");
+        assert_eq!(
+            text, "shared=1",
+            "a restored host-only cookie reached a subdomain"
+        );
         // The host it was stored for still gets it.
         let n = restored.header_for(b"https://example.com/x", 1_700_000_100, &mut out);
         let text = core::str::from_utf8(&out[..n]).unwrap();
@@ -5549,7 +5943,11 @@ mod tests {
             restored.deserialize_into(&blob[..bytes], 1_700_003_600),
             "the file itself is sound; the cookie in it has simply run out"
         );
-        assert_eq!(restored.len(), 0, "a cookie that has run out is not restored");
+        assert_eq!(
+            restored.len(),
+            0,
+            "a cookie that has run out is not restored"
+        );
 
         let mut restored = CookieJar::new();
         assert!(restored.deserialize_into(&blob[..bytes], 1_700_003_599));
@@ -5577,8 +5975,14 @@ mod tests {
 
         let mut restored = CookieJar::new();
         assert!(restored.deserialize_into(&blob[..bytes], 1_700_000_100));
-        assert_eq!(restored.cookie(0).map(|cookie| cookie.name()), Some(&b"old"[..]));
-        assert_eq!(restored.cookie(1).map(|cookie| cookie.name()), Some(&b"new"[..]));
+        assert_eq!(
+            restored.cookie(0).map(|cookie| cookie.name()),
+            Some(&b"old"[..])
+        );
+        assert_eq!(
+            restored.cookie(1).map(|cookie| cookie.name()),
+            Some(&b"new"[..])
+        );
         assert!(
             restored.cookie(0).map(|cookie| cookie.created_at())
                 < restored.cookie(1).map(|cookie| cookie.created_at()),

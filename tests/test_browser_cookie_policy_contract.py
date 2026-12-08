@@ -158,8 +158,12 @@ def test_suffix_rules_are_behind_a_replaceable_fail_closed_source(
     assert "suffix_source.public_suffix(" in http_production_code, (
         "the jar does not consult its suffix source"
     )
-    assert "let Some(registrable_len) = self.registrable_domain" in http_production_code, (
+    assert "self.registrable_domain(host, &mut registrable)" in http_production_code, (
         "the jar does not establish a registrable domain before storing"
+    )
+    assert "let Some((registrable_len, answer)) =" in http_production_code, (
+        "the jar does not keep the suffix answer that says where the suffix "
+        "came from"
     )
     assert "return CookieOutcome::Rejected;" in http_production_code, (
         "the jar has no fail-closed refusal for an unknown suffix"
