@@ -191,14 +191,14 @@ does not mint them to that application.
 | `net_socket` | `network.socket` | `apps/browser/src/main.rs:2645` |
 | `settings_get` | `fs.read`, `fs.write` | `apps/browser/src/main.rs:2799` |
 | `settings_set` | `fs.write` | `apps/browser/src/main.rs:2856` |
-| `log` | `serial.output` | `apps/browser/src/main.rs:3881` |
-| `dns_resolve` | `network.receive`, `network.send`, `network.socket` | `apps/browser/src/main.rs:4092` |
-| `app_launch` | `process.spawn`, `system.control` | `apps/browser/src/main.rs:13108` |
-| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/browser/src/main.rs:13737` |
-| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/browser/src/main.rs:13747` |
-| `event_poll` | `event.poll` | `apps/browser/src/main.rs:13782` |
-| `input_event_poll` | `event.poll` | `apps/browser/src/main.rs:13794` |
-| `net_recvfrom` | `network.receive` | `apps/browser/src/main.rs:13906` |
+| `log` | `serial.output` | `apps/browser/src/main.rs:3890` |
+| `dns_resolve` | `network.receive`, `network.send`, `network.socket` | `apps/browser/src/main.rs:4101` |
+| `app_launch` | `process.spawn`, `system.control` | `apps/browser/src/main.rs:13171` |
+| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/browser/src/main.rs:13803` |
+| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/browser/src/main.rs:13813` |
+| `event_poll` | `event.poll` | `apps/browser/src/main.rs:13848` |
+| `input_event_poll` | `event.poll` | `apps/browser/src/main.rs:13860` |
+| `net_recvfrom` | `network.receive` | `apps/browser/src/main.rs:13972` |
 
 **Declared but not exercised**: `CAP_CONTENT_INDEX`, `CAP_CONTENT_INTENT`
 

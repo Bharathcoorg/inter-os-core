@@ -3438,6 +3438,14 @@ pub struct BrowserApp {
     /// action.
     initiator_host: [u8; 256],
     initiator_host_len: usize,
+    /// Whether the recorded host belongs to the navigation now starting.
+    ///
+    /// WHY the flag and not the host alone: a navigation that was refused
+    /// leaves the host behind, and a later navigation the person started
+    /// would then be judged against a page that never asked for it. The flag
+    /// says the host was recorded for the attempt now starting, and it is
+    /// cleared with that attempt.
+    initiator_armed: bool,
     /// How far the reader has been scrolled, and how far it can be.
     ///
     /// WHY the platform's scroll model and not a bare offset: the reader
@@ -3719,6 +3727,7 @@ impl BrowserApp {
             current_url_len: 0,
             initiator_host: [0; 256],
             initiator_host_len: 0,
+            initiator_armed: false,
             scroll: ScrollState::new(0, READER_VIEWPORT_H, 0),
             pages_loaded: 0,
             trackers_blocked: 0,
@@ -5710,7 +5719,11 @@ impl BrowserApp {
                 }
                 let mut target = [0u8; 256];
                 target[..n].copy_from_slice(&encoded[..n]);
-                let _ = self.navigate(&target[..n]);
+                // WHY the page is recorded as the initiator: the page
+                // submitted this form, so the request belongs to the page
+                // that carried it and a `SameSite` cookie is judged against
+                // that page's site.
+                let _ = self.navigate_from_page(&target[..n]);
             }
             layout::FormMethod::Post => {
                 if target_len > 220 {
@@ -5778,22 +5791,21 @@ impl BrowserApp {
 
         // WHY the page is recorded as the initiator: the person followed a
         // link, so the request belongs to the page that carried it and a
-        // `SameSite` cookie is judged against that page's site.
-        self.set_current_page_as_initiator();
+        // `SameSite` cookie is judged against that page's site. The route
+        // below is the one that records that page.
         if target_uri.scheme != browser::UriScheme::Unknown {
-            return self.navigate(trimmed_href);
+            return self.navigate_from_page(trimmed_href);
         }
         let base = self.current_url();
         let mut resolved = [0u8; browser::http::MAX_URL_BYTES];
         if let Some(n) = browser::http::resolve_url(base, trimmed_href, &mut resolved) {
             if !current_scheme.is_local() && browser::parse_uri(&resolved[..n]).scheme.is_local() {
                 std::log("[BROWSER APP] Security refusal: remote page link to privileged local scheme rejected.").ok();
-                self.initiator_host_len = 0;
                 return false;
             }
-            self.navigate(&resolved[..n])
+            self.navigate_from_page(&resolved[..n])
         } else {
-            self.navigate(trimmed_href)
+            self.navigate_from_page(trimmed_href)
         }
     }
 
@@ -6669,7 +6681,31 @@ impl BrowserApp {
         result
     }
 
+    /// Navigates to an address the person asked for.
+    ///
+    /// WHY no page is recorded: the address came from the person and not
+    /// from a document, so the request has no page initiator. A `SameSite`
+    /// cookie is then judged against the site the address names, which is
+    /// what a person typing their own site's address expects.
     pub fn navigate(&mut self, target: &[u8]) -> bool {
+        self.initiator_host_len = 0;
+        self.initiator_armed = false;
+        self.navigate_requested(target)
+    }
+
+    /// Navigates to an address a page on screen asked for.
+    ///
+    /// WHY the page is recorded: the request belongs to the document that
+    /// asked for it, so a `SameSite` cookie is judged against that
+    /// document's site. A link that crosses a site boundary then does not
+    /// carry the target site's `Strict` cookie.
+    pub fn navigate_from_page(&mut self, target: &[u8]) -> bool {
+        self.set_current_page_as_initiator();
+        self.navigate_requested(target)
+    }
+
+    /// Performs a navigation that has already decided who its initiator is.
+    fn navigate_requested(&mut self, target: &[u8]) -> bool {
         // WHY the address is checked before anything is recorded: the browser
         // used to cut a long address at the end of its buffer and fetch the
         // cut address, so the visit log, the tab and the address bar all
@@ -6683,6 +6719,11 @@ impl BrowserApp {
             self.loading_progress = 0;
             self.tabs.active_tab_mut().loading_state = LoadingState::Failed;
             self.tabs.active_tab_mut().error_code = -22; // EINVAL
+            // WHY the initiator is dropped: no request is made, so the page
+            // that asked for it asked for nothing, and a later navigation
+            // must not be judged against it.
+            self.initiator_host_len = 0;
+            self.initiator_armed = false;
             let _ = std::audio_haptic_click();
             return false;
         }
@@ -6758,18 +6799,41 @@ impl BrowserApp {
     /// cookie asks is whether the request's origin is the same site as the
     /// page that made it, and the cookie jar resolves that through the
     /// registrable domain.
+    ///
+    /// WHY a page with no host is still recorded: a page that names no site
+    /// has still asked for the request, and a request whose initiator site
+    /// cannot be named is judged cross-site rather than being given the
+    /// benefit of the doubt.
     fn set_current_page_as_initiator(&mut self) {
         let url_len = self.current_url_len.min(self.current_url.len());
         let parsed = parse_uri(&self.current_url[..url_len]);
         let host_len = parsed.host.len().min(self.initiator_host.len());
-        if host_len == 0 {
-            return;
+        if host_len != 0 {
+            self.initiator_host[..host_len].copy_from_slice(&parsed.host[..host_len]);
         }
-        self.initiator_host[..host_len].copy_from_slice(&parsed.host[..host_len]);
         self.initiator_host_len = host_len;
+        self.initiator_armed = true;
     }
 
     pub fn navigate_again(&mut self, target: &[u8]) -> bool {
+        // The host of the page that asked for this navigation, if the
+        // navigation came from one. A redirect replaces it with the host that
+        // redirected, because the redirect is what asked for the next hop.
+        //
+        // WHY it is taken here and not later: the navigation reads the
+        // initiator once and forgets it, so a page that asked for a
+        // navigation that was refused can never be mistaken for the
+        // initiator of a later one.
+        let initiator_armed = self.initiator_armed;
+        let mut initiator = [0u8; 256];
+        let mut initiator_len = 0usize;
+        if initiator_armed {
+            initiator_len = self.initiator_host_len.min(self.initiator_host.len());
+            initiator[..initiator_len].copy_from_slice(&self.initiator_host[..initiator_len]);
+        }
+        self.initiator_host_len = 0;
+        self.initiator_armed = false;
+
         // A hostname typed without a scheme is fetched over HTTPS, so the
         // address bar records the address the request actually names.
         let mut normalized = [0u8; browser::MAX_URL_LEN];
@@ -6905,14 +6969,6 @@ impl BrowserApp {
         let mut tracker = browser::http::RedirectTracker::new();
         tracker.start(&hop_buf[..hop_len]);
 
-        // The host of the page that asked for this navigation, if the
-        // navigation came from one. A redirect replaces it with the host that
-        // redirected, because the redirect is what asked for the next hop.
-        let mut initiator = [0u8; 256];
-        let mut initiator_len = self.initiator_host_len.min(self.initiator_host.len());
-        initiator[..initiator_len].copy_from_slice(&self.initiator_host[..initiator_len]);
-        self.initiator_host_len = 0;
-
         let mut document_len = 0usize;
         let mut document_kind = browser::PayloadKind::Markup;
         let mut final_truncated = false;
@@ -6981,10 +7037,17 @@ impl BrowserApp {
             // asked for it, the hop that redirected to it, and whether the
             // method changes state.
             let cookie_header = unsafe { &mut *core::ptr::addr_of_mut!(COOKIE_HEADER_BUF) };
-            let hop_cross_site = if initiator_len == 0 {
-                false
-            } else {
+            let hop_cross_site = if initiator_len != 0 {
                 jar.is_cross_site(&initiator[..initiator_len], hop_parsed.host)
+            } else if initiator_armed {
+                // WHY the strictest answer: the page that asked named no
+                // site, so the request's site cannot be established and the
+                // cookie must not be widened by the doubt.
+                true
+            } else {
+                // The person started this navigation, so the request belongs
+                // to the site the address names.
+                false
             };
             let now_unix = current_unix_seconds();
             let cookie_len = jar.header_for_request(
@@ -13373,15 +13436,18 @@ fn handle_tap(app: &mut BrowserApp, px: u32, py: u32) -> Tap<'static> {
             let _ = std::audio_haptic_click();
             let raw_target = &target_buf[..target_len];
             let target_uri = browser::parse_uri(raw_target);
+            // WHY the page is recorded as the initiator: the person followed
+            // a link the page carried, so the request belongs to that page
+            // and a `SameSite` cookie is judged against the page's site.
             if target_uri.scheme != browser::UriScheme::Unknown {
-                app.navigate(raw_target);
+                app.navigate_from_page(raw_target);
             } else {
                 let mut resolved = [0u8; 128];
                 let cur = &app.current_url[..app.current_url_len.min(app.current_url.len())];
                 if let Ok(rn) = browser::images::resolve_subresource(cur, raw_target, &mut resolved) {
-                    app.navigate(&resolved[..rn]);
+                    app.navigate_from_page(&resolved[..rn]);
                 } else {
-                    app.navigate(raw_target);
+                    app.navigate_from_page(raw_target);
                 }
             }
             return Tap::Redraw;

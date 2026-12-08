@@ -751,10 +751,19 @@ pub fn redirect_error_document(fault: RedirectFault, last_url: &[u8], out: &mut 
 // =============================================================================
 //
 // Public-suffix rules live behind [`PublicSuffixSource`] so a deployment can
-// replace the bundled seed without changing the jar's call sites. The seed is
-// deliberately small and is not the Public Suffix List; the source answers
-// `None` when it cannot establish a suffix, and the jar then refuses the
-// cookie rather than guessing that a domain is registrable.
+// replace the bundled seed without changing the jar's call sites.
+//
+// The bundled seed is deliberately small and is not the Public Suffix List.
+// It answers with the longest suffix it carries and, when it carries none,
+// with the last label of the host, which is the Public Suffix List's own
+// default rule. An unlisted multi-label suffix is therefore not a boundary:
+// under `co.ke`, which the seed does not carry, the registrable domain is
+// `co.ke` and every host beneath it is one site. A deployment that needs
+// that boundary installs a maintained list through the same seam.
+//
+// A source that answers `None` says it cannot establish a suffix at all, and
+// the jar then refuses the cookie rather than guessing that a domain is
+// registrable.
 
 pub const MAX_COOKIES: usize = 24;
 const COOKIE_NAME_MAX: usize = 64;
@@ -780,8 +789,11 @@ pub trait PublicSuffixSource {
 ///
 /// WHY this is a seed and not the PSL: the repository carries no maintained
 /// suffix feed and cannot fetch one. These entries cover common single-label
-/// suffixes, common multi-label suffixes, and shared-hosting suffixes. A
-/// production deployment replaces this source with its own maintained data.
+/// suffixes, common multi-label suffixes, and shared-hosting suffixes. A host
+/// under a multi-label suffix the seed does not carry falls back to the
+/// last-label rule, so its registrable domain is the suffix itself rather
+/// than the host. A production deployment replaces this source with its own
+/// maintained data.
 pub struct BuiltInPublicSuffixSeed;
 
 /// The bounded public-suffix seed bundled with the browser.
@@ -4327,6 +4339,58 @@ mod tests {
             custom.store(b"https://unknown.test/", b"a=1", 1000),
             CookieOutcome::Rejected
         );
+    }
+
+    /// The page that asked decides the site, not the address alone.
+    ///
+    /// WHY this matters: the request reaches `bank.com` either way, but the
+    /// page that asked lives on another site, so the `Strict` cookie of
+    /// `bank.com` must not travel with the request. The address alone
+    /// cannot answer the question, which is why the caller has to.
+    #[test]
+    fn a_cross_site_page_does_not_receive_the_targets_strict_cookie() {
+        let mut jar = CookieJar::new();
+        assert_eq!(
+            jar.store(b"https://bank.com/", b"strict=1; SameSite=Strict", 1000),
+            CookieOutcome::Stored
+        );
+        let mut out = [0u8; 64];
+
+        // The page that asked is on another site.
+        let cross_site = jar.is_cross_site(b"news.example.com", b"bank.com");
+        assert!(cross_site);
+        let n = jar.header_for_request(b"https://bank.com/", cross_site, true, true, 1000, &mut out);
+        assert_eq!(n, 0);
+
+        // The page that asked is on the target's own site.
+        let same_site = jar.is_cross_site(b"www.bank.com", b"bank.com");
+        assert!(!same_site);
+        let n = jar.header_for_request(b"https://bank.com/", same_site, true, true, 1000, &mut out);
+        assert_eq!(&out[..n], b"strict=1");
+    }
+
+    /// A request whose initiator names no site is judged cross-site.
+    ///
+    /// WHY this matters: the jar cannot widen a cookie's reach because the
+    /// page that asked could not be placed, so the strictest policy applies.
+    #[test]
+    fn a_page_that_names_no_site_is_judged_cross_site() {
+        let jar = CookieJar::new();
+        assert!(jar.is_cross_site(b"", b"example.com"));
+    }
+
+    /// A multi-label suffix the seed does not carry is not a boundary.
+    ///
+    /// WHY this matters: the bundled seed is a seed and not the Public
+    /// Suffix List. `co.uk` is carried, so two hosts under it are two
+    /// sites; `co.ke` is not carried, so the last-label rule makes every
+    /// host under it one site. A deployment that needs that boundary
+    /// installs a maintained list through the same seam.
+    #[test]
+    fn an_unlisted_multi_label_suffix_is_not_a_boundary() {
+        let jar = CookieJar::new();
+        assert!(jar.is_cross_site(b"bank.co.uk", b"shop.co.uk"));
+        assert!(!jar.is_cross_site(b"bank.co.ke", b"shop.co.ke"));
     }
 
     #[test]
