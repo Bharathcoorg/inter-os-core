@@ -771,6 +771,83 @@ def test_the_package_v5_command_builds_the_container_and_the_trust_root(tmp_path
     assert verify.returncode == 0, f"verify failed:\n{verify.stdout}\n{verify.stderr}"
 
 
+def test_the_command_line_verifier_refuses_a_tampered_container(tmp_path):
+    """The command an operator actually runs must refuse a tampered container.
+
+    WHY THE COMMAND AND NOT ONLY THE CHECKER: the cases above exercise an
+    independent re-implementation of the kernel's admission rules. The tool
+    has its own verifier, and an operator meets that one. A tool that
+    verified a package the kernel would refuse would be a tool that reports
+    a package as safe when the device would not install it.
+    """
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(MANIFEST), encoding="utf-8")
+    payload_path = tmp_path / "app.elf"
+    payload_path.write_bytes(PAYLOAD)
+    output = tmp_path / "app.rapp"
+    trust_root = tmp_path / "app.mldsa65.pub"
+    ed_key = tmp_path / "ed25519.key"
+    pq_key = tmp_path / "mldsa65.key"
+
+    built = subprocess.run(
+        [
+            sys.executable, str(ROOT / "tools" / "interos.py"), "package-v5",
+            "--manifest", str(manifest_path),
+            "--payload", str(payload_path),
+            "--output", str(output),
+            "--ed-key", str(ed_key),
+            "--pq-key", str(pq_key),
+            "--trust-root", str(trust_root),
+        ],
+        capture_output=True, text=True, cwd=str(ROOT),
+    )
+    assert built.returncode == 0, f"package-v5 failed:\n{built.stdout}\n{built.stderr}"
+
+    def verify(path):
+        return subprocess.run(
+            [
+                sys.executable, str(ROOT / "tools" / "interos.py"), "verify", str(path),
+                "--pq-root", str(trust_root),
+            ],
+            capture_output=True, text=True, cwd=str(ROOT),
+        )
+
+    # The untouched container is accepted, so the refusals below mean
+    # something: a verifier that refused everything would pass them too.
+    accepted = verify(output)
+    assert accepted.returncode == 0, (
+        f"the untouched container must verify:\n{accepted.stdout}\n{accepted.stderr}"
+    )
+
+    untouched = output.read_bytes()
+    cases = {
+        # The envelope length decides where the container ends. A byte flipped
+        # there must make the container end somewhere else.
+        "envelope-length": RAPP_V5_ENVELOPE_LEN_OFFSET,
+        # The publisher key is inside the covered region, so a byte flipped
+        # there must change the covered-package digest.
+        "publisher-key": 0x28,
+        # The covered-package digest is skipped from its own coverage, so it
+        # is compared rather than recomputed: a byte flipped there must be a
+        # mismatch.
+        "package-digest": RAPP_V5_PACKAGE_DIGEST_OFFSET,
+    }
+    for label, offset in cases.items():
+        corrupted = bytearray(untouched)
+        corrupted[offset] ^= 0x01
+        path = tmp_path / f"tampered-{label}.rapp"
+        path.write_bytes(bytes(corrupted))
+        result = verify(path)
+        assert result.returncode != 0, (
+            f"the command accepted a container with a flipped byte at "
+            f"0x{offset:X} ({label})"
+        )
+        assert "Rejected" in (result.stdout + result.stderr), (
+            f"the refusal for {label} must say the container was rejected:\n"
+            f"{result.stdout}\n{result.stderr}"
+        )
+
+
 def main() -> int:
     tests = [value for name, value in sorted(globals().items()) if name.startswith("test_")]
     failures = 0
