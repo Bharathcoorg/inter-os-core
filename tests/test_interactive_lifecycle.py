@@ -360,6 +360,125 @@ def run_app_lifecycle(reader, monitor_sock, operation_num, app_name, app_id, tap
     else:
         time.sleep(0.8)
 
+def run_app_lifecycle_by_bridge(reader, monitor_sock, operation_num, app_name, app_id, present_marker, exit_marker, dump_prefix, in_app_interactions=None, present_timeout=45.0):
+    """Launches an application through the host bridge and follows it to its exit.
+
+    WHY this path and not the drawer: the drawer's catalogue excludes the
+    launcher itself, the compositor and the webview demo, so fourteen of the
+    seventeen applications have a drawer tile and the webview demo has none.
+    The bridge starts the same binary the launcher would, and it gives these
+    three journeys one launch path that does not depend on the drawer's tile
+    geometry. The bridge's child is not the launcher's child, so the journey
+    ends on the application's own exit marker rather than the launcher's reap
+    line.
+
+    WHY every assertion is the application's own: the bridge's answer says the
+    task was started, and only the application says that it painted a frame,
+    answered a touch, and left the screen.
+    """
+    print(f"\n[LIFECYCLE TEST] === Operation {operation_num}: Testing {app_name} ({app_id}) through the host launch bridge ===")
+    reader.send(f"APP_LAUNCH {app_id}\n".encode("utf-8"))
+    launched = reader.wait_for(
+        f"[RAPP_HOST] LAUNCHED id={app_id}",
+        timeout=25.0,
+        print_keywords=["RAPP_HOST", "PROCESS", "APP", app_name.upper()],
+    )
+    if not launched:
+        # WHY the refusal is quoted: the bridge says why it would not launch the
+        # application, and a journey that reported only "not launched" would
+        # throw that answer away.
+        refusals = [line for line in reader.captured_logs if "LAUNCH_FAILED" in line]
+        raise AssertionError(
+            f"{app_name} was not launched by the bridge; the guest said: "
+            f"{refusals[-3:] if refusals else 'nothing at all'}"
+        )
+    print(f"[LIFECYCLE TEST] [OK] {app_name} was launched by the host bridge.")
+
+    presented = reader.wait_for(
+        present_marker,
+        timeout=present_timeout,
+        print_keywords=[app_name.upper(), "APP", "INPUT", "Step", app_id],
+    )
+    assert presented, (
+        f"{app_name} did not present within {present_timeout:.1f} s of the bridge's answer"
+    )
+    print(f"[LIFECYCLE TEST] [OK] {app_name} presented.")
+    time.sleep(1.0)
+    if monitor_sock:
+        ppm_app = os.path.abspath(rf"target\{dump_prefix}.ppm").replace("\\", "/")
+        if os.path.exists(ppm_app):
+            try:
+                os.remove(ppm_app)
+            except Exception:
+                pass
+        _ = send_monitor_cmd(monitor_sock, f"screendump {ppm_app}")
+        sz_app = wait_for_screendump(ppm_app)
+        print(f"[LIFECYCLE TEST] Screendump recorded: {ppm_app} ({sz_app} bytes)")
+        time.sleep(0.5)
+
+    if in_app_interactions:
+        time.sleep(1.5)
+        for action_name, action_kind, action_coords, action_marker, dump_suffix in in_app_interactions:
+            print(f"[LIFECYCLE TEST] In-App Interaction: {action_name} at {action_coords}...")
+
+            def send_action():
+                if action_kind == "swipe":
+                    reader.send(
+                        f"SWIPE {action_coords[0]} {action_coords[1]} "
+                        f"{action_coords[2]} {action_coords[3]} 5\n".encode("utf-8")
+                    )
+                else:
+                    reader.send(f"TAP {action_coords[0]} {action_coords[1]}\n".encode("utf-8"))
+
+            time.sleep(1.0)
+            send_action()
+            if action_marker:
+                keywords = [app_name.upper(), "APP", "INPUT"]
+                if isinstance(action_marker, (list, tuple)):
+                    keywords.extend(list(action_marker))
+                else:
+                    keywords.append(action_marker)
+                action_ok = reader.wait_for(action_marker, timeout=20.0, print_keywords=keywords)
+                if not action_ok:
+                    time.sleep(1.0)
+                    send_action()
+                    action_ok = reader.wait_for(action_marker, timeout=25.0, print_keywords=keywords)
+                assert action_ok, f"{app_name} failed to process interaction '{action_name}'"
+                print(f"[LIFECYCLE TEST] [OK] Interaction '{action_name}' verified.")
+            if monitor_sock and dump_suffix:
+                time.sleep(0.8)
+                ppm_inter = os.path.abspath(rf"target\{dump_prefix}_{dump_suffix}.ppm").replace("\\", "/")
+                if os.path.exists(ppm_inter):
+                    try:
+                        os.remove(ppm_inter)
+                    except Exception:
+                        pass
+                _ = send_monitor_cmd(monitor_sock, f"screendump {ppm_inter}")
+                sz_inter = wait_for_screendump(ppm_inter)
+                print(f"[LIFECYCLE TEST] In-app interaction screendump recorded: {ppm_inter} ({sz_inter} bytes)")
+
+    # The application's own exit gesture: a bridge-launched child is not the
+    # launcher's child, so nothing reaps it for the shell.
+    print(f"[LIFECYCLE TEST] Dispatching the home gesture to {app_name}...")
+    time.sleep(0.8)
+    reader.send(b"TAP 360 1420\n")
+    exited = reader.wait_for(
+        exit_marker,
+        timeout=20.0,
+        print_keywords=[app_name.upper(), "APP", "INPUT"],
+    )
+    if not exited:
+        time.sleep(1.0)
+        reader.send(b"TAP 360 1420\n")
+        exited = reader.wait_for(
+            exit_marker,
+            timeout=25.0,
+            print_keywords=[app_name.upper(), "APP", "INPUT"],
+        )
+    assert exited, f"{app_name} did not leave the screen when the home gesture was tapped"
+    print(f"[LIFECYCLE TEST] [OK] {app_name} left the screen on the home gesture.")
+
+
 def kill_proc_on_port(p):
     """Frees a TCP port by killing a stale QEMU that still owns it.
 
@@ -1187,6 +1306,57 @@ def main():
             )
         assert search_returned, "Failed to return to Home from the search"
         print("[LIFECYCLE TEST] [OK] Returned to Home from the search.")
+
+        # The three applications whose journeys go through the host bridge.
+        #
+        # WHY they are launched through the bridge: the webview demo is not in
+        # the drawer's catalogue at all -- the launcher excludes it, itself and
+        # the compositor -- while Agent Manager and Video Player do have drawer
+        # tiles. The bridge starts the same binary the launcher would and gives
+        # all three journeys one launch path, and the journey still ends on the
+        # application's own exit marker rather than the launcher's reap line.
+        run_app_lifecycle_by_bridge(
+            reader=reader,
+            monitor_sock=monitor_sock,
+            operation_num=15,
+            app_name="Agent Manager",
+            app_id="org.interos.agentmanager",
+            present_marker="Agent Manager online.",
+            exit_marker="Home indicator tapped. Returning to the launcher.",
+            dump_prefix="test_agent_manager",
+            in_app_interactions=[
+                # WHY the Access tab and not a button in the body: the tab row
+                # is the one control whose place is fixed by the app's own
+                # geometry -- GUTTER 24, six segments of 107 rows with a five
+                # row gap, the row at 120..164 -- so the second segment's
+                # centre is (189, 142). The app repaints only when the surface
+                # changes, so the frame marker is the proof that the tap was
+                # answered.
+                ("Switch to the Access surface", "tap", (189, 142), "Frame presented to scanout.", "access_tab"),
+            ],
+        )
+
+        run_app_lifecycle_by_bridge(
+            reader=reader,
+            monitor_sock=monitor_sock,
+            operation_num=16,
+            app_name="Video Player",
+            app_id="org.interos.video_player",
+            present_marker="Video canvas presented to scanout buffer.",
+            exit_marker="Home gesture recognized. Exiting.",
+            dump_prefix="test_video_player",
+        )
+
+        run_app_lifecycle_by_bridge(
+            reader=reader,
+            monitor_sock=monitor_sock,
+            operation_num=17,
+            app_name="Webview Demo",
+            app_id="org.interos.webview_demo",
+            present_marker="Initial frame presented to hardware scanout.",
+            exit_marker="Home gesture pressed. Exiting to launcher.",
+            dump_prefix="test_webview_demo",
+        )
 
         ppm_final = os.path.abspath(r"target\test_launcher_final.ppm").replace("\\", "/")
         _ = send_monitor_cmd(monitor_sock, f"screendump {ppm_final}")
