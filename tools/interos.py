@@ -777,6 +777,179 @@ def _pack_aarch64_image(profile="debug"):
         f"({size} bytes). QEMU loads it at its RAM base + text_offset and enters "
         "its first byte, the boot header, whose code0 branches to _start."
     )
+    # WHY the flat Image gets a provenance sidecar: the x86 BIOS image has had
+    # one since the provenance work, and the AArch64 flat Image is the artefact
+    # QEMU actually boots. An image with no recorded digest cannot be told
+    # apart from a stale one that happens to sit at the same path.
+    _write_aarch64_image_provenance(elf_path, profile)
+    return 0
+
+
+def _write_aarch64_image_provenance(elf_path, profile):
+    """Record the AArch64 flat Image's digest beside it.
+
+    WHY a failure here is a warning and not a hard error: the image itself is
+    already written and is a legitimate QEMU artefact. Refusing to hand it
+    over because its sidecar could not be written would trade a useful build
+    for a missing JSON file; the warning says plainly that the image is
+    unrecorded, so nobody mistakes it for a verified one.
+    """
+    try:
+        from tools.image_provenance import create_provenance_manifest
+        manifest_path = create_provenance_manifest(
+            AARCH64_FLAT_IMAGE,
+            Path(elf_path),
+            profile=profile,
+            features=[],
+            target=AARCH64_TARGET_TRIPLE,
+        )
+        log_success(f"Build provenance manifest generated: {manifest_path.name}")
+    except Exception as exc:
+        log_warn(
+            f"Notice: provenance manifest generation for the AArch64 flat Image: {exc}. "
+            "The image is usable but unrecorded; verify it by digest before shipping it."
+        )
+
+
+def _fdt_payload_problem(payload: bytes) -> str | None:
+    """Why a device tree payload is not a device tree, or None when it is one.
+
+    WHY the check is this strict: the flasher once accepted a payload that was
+    the FDT magic followed by ASCII text, and the boot image then reported a
+    device tree that no device tree parser could walk. A blob is accepted only
+    when its header's declared total size fits inside the file it came in.
+    """
+    if len(payload) < 40:
+        return f"a device tree blob is at least 40 bytes; this one is {len(payload)}"
+    magic = int.from_bytes(payload[0:4], "big")
+    if magic != 0xD00DFEED:
+        return f"the device tree magic is 0xD00DFEED; this payload starts with 0x{magic:08X}"
+    totalsize = int.from_bytes(payload[4:8], "big")
+    if totalsize < 40:
+        return f"the device tree header declares a total size of {totalsize} bytes, which cannot hold a header"
+    if totalsize > len(payload):
+        return (
+            f"the device tree header declares {totalsize} bytes but the file holds {len(payload)}"
+        )
+    return None
+
+
+def _cpio_payload_problem(payload: bytes) -> str | None:
+    """Why a ramdisk payload is not a cpio archive, or None when it is one.
+
+    WHY the trailer is required: the cpio newc magic alone is six characters
+    that a placeholder can carry. An archive without its TRAILER!!! record was
+    never finished, and a boot image that carries one boots into a ramdisk
+    that ends where it began.
+    """
+    if len(payload) < 6:
+        return f"a cpio archive is at least 6 bytes; this one is {len(payload)}"
+    magic = payload[0:6]
+    if magic != b"070701":
+        return f"the cpio newc magic is '070701'; this payload starts with {magic!r}"
+    if b"TRAILER!!!" not in payload:
+        return "the cpio archive has no TRAILER!!! record; it was never finished"
+    return None
+
+
+def _build_aarch64_board_image(args):
+    """Package an AArch64 board boot image from a real device tree and ramdisk.
+
+    WHY this needs explicit payloads and has no defaults: a board image
+    without the board's device tree enumerates nothing, and one without a real
+    ramdisk has no init to run. Both used to be placeholders the packer
+    synthesised, which produced an image that flashed cleanly and then
+    started nothing. The operator names the two files, and this build refuses
+    to invent either.
+    """
+    dtb_arg = getattr(args, "dtb", None)
+    ramdisk_arg = getattr(args, "ramdisk", None)
+    if not dtb_arg or not ramdisk_arg:
+        log_error(
+            "A board image needs the board's own device tree and ramdisk. Pass both:\n"
+            "  python tools/interos.py build aarch64-bootimg --dtb <board.dtb> --ramdisk <ramdisk.cpio>\n"
+            "This build does not synthesise either payload: an image that names a device tree "
+            "it does not carry reports a boot failure with no usable diagnosis."
+        )
+        return 1
+
+    dtb_path = Path(dtb_arg)
+    ramdisk_path = Path(ramdisk_arg)
+    for label, path in (("device tree", dtb_path), ("ramdisk", ramdisk_path)):
+        if not path.is_file():
+            log_error(f"The {label} payload does not exist: {path}")
+            return 1
+
+    dtb_bytes = dtb_path.read_bytes()
+    dtb_problem = _fdt_payload_problem(dtb_bytes)
+    if dtb_problem:
+        log_error(f"The device tree payload is not a device tree: {dtb_problem}")
+        return 1
+
+    ramdisk_bytes = ramdisk_path.read_bytes()
+    ramdisk_problem = _cpio_payload_problem(ramdisk_bytes)
+    if ramdisk_problem:
+        log_error(f"The ramdisk payload is not a cpio archive: {ramdisk_problem}")
+        return 1
+
+    elf_path = resolve_aarch64_kernel_elf()
+    if not elf_path.exists():
+        log_error(
+            f"aarch64 kernel ELF not found at expected path: {elf_path}. "
+            "Run 'python tools/interos.py build --target aarch64' first."
+        )
+        return 1
+
+    out_path = Path(getattr(args, "output", None) or (TARGET_DIR / "boot.img"))
+    if not out_path.is_absolute():
+        out_path = WORKSPACE_ROOT / out_path
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    log(f"Packaging AArch64 board image {out_path.name} from {dtb_path.name} and {ramdisk_path.name}...")
+    res = subprocess.run([
+        "cargo", "run", "--locked",
+        "--manifest-path", "tools/mkbootimg/Cargo.toml",
+        "--",
+        "--kernel", str(elf_path),
+        "--ramdisk", str(ramdisk_path),
+        "--dtb", str(dtb_path),
+        "--output", str(out_path),
+    ], cwd=str(WORKSPACE_ROOT))
+    if res.returncode != 0:
+        log_error("AArch64 board image packaging failed")
+        return res.returncode
+
+    if not out_path.exists():
+        log_error(f"Board image missing after packaging: {out_path}")
+        return 1
+
+    # WHY the sidecar binds the device tree and the ramdisk: those two files
+    # decide what the board enumerates and what it starts. An image whose
+    # sidecar records neither cannot be told apart from one built against a
+    # different tree.
+    _write_aarch64_image_provenance(elf_path, "debug")
+    try:
+        from tools.image_provenance import create_provenance_manifest
+        manifest_path = create_provenance_manifest(
+            out_path,
+            Path(elf_path),
+            profile="release",
+            features=[],
+            target=AARCH64_TARGET_TRIPLE,
+            extra_payloads={"device_tree": dtb_path, "ramdisk": ramdisk_path},
+        )
+        log_success(f"Board image provenance manifest generated: {manifest_path.name}")
+    except Exception as exc:
+        log_warn(
+            f"Notice: board image provenance manifest generation: {exc}. "
+            "The image is usable but unrecorded; verify it by digest before flashing it."
+        )
+
+    log_success(
+        f"AArch64 board image ready: {out_path.relative_to(WORKSPACE_ROOT)} "
+        f"({out_path.stat().st_size} bytes). This image has not been booted on hardware: "
+        "it has been packaged and recorded, not verified on a device."
+    )
     return 0
 
 
@@ -894,6 +1067,9 @@ def cmd_build(args):
 
     if target_lower in ("demo", "qemu", "phone"):
         return _build_x86_kernel_and_image()
+
+    if target_lower in ("aarch64_bootimg", "aarch64-bootimg", "board_image", "board-image"):
+        return _build_aarch64_board_image(args)
 
     if target_lower in ("data_disk", "data-disk", "datadisk"):
         return _build_canonical_data_disk(args)
@@ -3239,9 +3415,24 @@ def main():
 
     # build
     p_bld = subparsers.add_parser("build", help="Build the canonical QEMU demo, kernels, or an application")
-    p_bld.add_argument("name", nargs="?", default="all", help="demo/qemu, architecture, or app name")
+    p_bld.add_argument("name", nargs="?", default="all", help="demo/qemu, architecture, app name, or aarch64-bootimg")
     p_bld.add_argument("--target", default=None, help="Target architecture or triple")
     p_bld.add_argument("--arch", default=None, help="Application Rust target triple")
+    p_bld.add_argument(
+        "--dtb",
+        default=None,
+        help="Board device tree blob for 'build aarch64-bootimg'; the board's own DTB, not a placeholder",
+    )
+    p_bld.add_argument(
+        "--ramdisk",
+        default=None,
+        help="cpio ramdisk for 'build aarch64-bootimg'; a real archive, not a placeholder",
+    )
+    p_bld.add_argument(
+        "--output",
+        default=None,
+        help="Output path for 'build aarch64-bootimg' (default target/boot.img)",
+    )
     p_bld.set_defaults(func=cmd_build)
 
     # test

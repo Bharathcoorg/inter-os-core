@@ -114,14 +114,51 @@ def compute_source_tree_hash() -> str:
     return hasher.hexdigest()
 
 
+def _recorded_path(path: Path) -> str:
+    """A path as the sidecar records it.
+
+    WHY the repository-relative form when the file is inside the repository and
+    the absolute form otherwise: a sidecar that names a file by a path the
+    reader cannot resolve is worse than one that names it exactly, and a file
+    built outside the repository (a board DTB under /tmp, say) has no
+    repository-relative path at all.
+    """
+    resolved = Path(path)
+    try:
+        return str(resolved.relative_to(ROOT)).replace("\\", "/")
+    except ValueError:
+        return str(resolved).replace("\\", "/")
+
+
+def _resolve_recorded_path(recorded: str) -> Path:
+    """The file a recorded path names, wherever it lives."""
+    candidate = Path(recorded)
+    if candidate.is_absolute():
+        return candidate
+    return ROOT / candidate
+
+
 def create_provenance_manifest(
     boot_image_path: Path,
     kernel_elf_path: Path,
     profile: str,
     features: list[str],
     embedded_digests_json: Path | None = None,
+    target: str = "x86_64-unknown-none",
+    extra_payloads: dict[str, Path] | None = None,
 ) -> Path:
-    """Create and write `<boot_image_path>.provenance.json` sidecar manifest."""
+    """Create and write `<boot_image_path>.provenance.json` sidecar manifest.
+
+    WHY `target` is a parameter: the sidecar records which architecture the
+    image was built for. A manifest that always said x86_64 would let an
+    AArch64 image carry an x86_64 provenance record, and a reader would have
+    no way to tell from the sidecar alone which build produced the bytes.
+
+    WHY `extra_payloads` exists: an AArch64 board image carries a device tree
+    and a ramdisk that the kernel ELF does not contain. Those payloads decide
+    what the device enumerates at boot, so their digests belong beside the
+    kernel's, not in a separate file nobody binds to the image.
+    """
     assert boot_image_path.is_file(), f"Missing boot image: {boot_image_path}"
     assert kernel_elf_path.is_file(), f"Missing kernel ELF: {kernel_elf_path}"
 
@@ -142,6 +179,18 @@ def create_provenance_manifest(
         except (OSError, json.JSONDecodeError):
             pass
 
+    payload_info: dict[str, dict[str, object]] = {}
+    for name, path in (extra_payloads or {}).items():
+        payload = Path(path)
+        if not payload.is_file():
+            raise AssertionError(f"Missing image payload '{name}': {payload}")
+        payload_bytes = payload.read_bytes()
+        payload_info[name] = {
+            "path": _recorded_path(payload),
+            "sha256": hashlib.sha256(payload_bytes).hexdigest(),
+            "size": len(payload_bytes),
+        }
+
     manifest = {
         "schema_version": 1,
         "git": {
@@ -150,23 +199,25 @@ def create_provenance_manifest(
             "source_tree_sha256": source_tree_hash,
         },
         "build": {
-            "target": "x86_64-unknown-none",
+            "target": target,
             "profile": profile,
             "features": sorted(features),
             "debug_control_plane": "debug-control-plane" in features,
         },
         "kernel_elf": {
-            "path": str(kernel_elf_path.relative_to(ROOT)).replace("\\", "/"),
+            "path": _recorded_path(kernel_elf_path),
             "sha256": hashlib.sha256(kernel_elf_bytes).hexdigest(),
             "size": len(kernel_elf_bytes),
         },
         "boot_image": {
-            "path": str(boot_image_path.relative_to(ROOT)).replace("\\", "/"),
+            "path": _recorded_path(boot_image_path),
             "sha256": hashlib.sha256(boot_img_bytes).hexdigest(),
             "size": len(boot_img_bytes),
         },
         "embedded_userspace": embedded_info,
     }
+    if payload_info:
+        manifest["payloads"] = payload_info
 
     manifest_path = Path(str(boot_image_path) + ".provenance.json")
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -236,6 +287,27 @@ def verify_boot_image_provenance(
             f"  Current tree hash:  {current_source_hash}\n"
             f"  Manifest tree hash: {manifest_source_hash}\n"
             "Rebuild image before running acceptance tests."
+        )
+
+    # 5. Payload digests
+    #
+    # WHY this is checked and not merely recorded: a board image's device tree
+    # and ramdisk decide what the device enumerates at boot. A sidecar that
+    # recorded them and never compared them would prove only that the build
+    # once saw those bytes.
+    for name, payload in manifest.get("payloads", {}).items():
+        expected_sha = payload.get("sha256")
+        payload_path = _resolve_recorded_path(str(payload.get("path", "")))
+        if not payload_path.is_file():
+            raise AssertionError(
+                f"Image payload '{name}' is missing: {payload.get('path')}. "
+                "The image was built with a payload that is no longer present."
+            )
+        actual_sha = hashlib.sha256(payload_path.read_bytes()).hexdigest()
+        assert actual_sha == expected_sha, (
+            f"Image payload '{name}' digest mismatch for {payload_path}:\n"
+            f"  Actual:   {actual_sha}\n"
+            f"  Manifest: {expected_sha}"
         )
 
     return manifest
