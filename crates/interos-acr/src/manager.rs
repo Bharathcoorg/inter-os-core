@@ -14,6 +14,7 @@ use interos_android_format::apk::{is_valid_package_name, AcrAuditStatus, ApkPack
 use interos_android_format::dex::DexPackage;
 use interos_android_format::manifest::AndroidManifest;
 use interos_android_format::resources::ResourceTable;
+pub use interos_android_format::manifest::{DeclaredComponent, DeclaredComponents};
 use crate::runtime::{DalvikVmError, DalvikVmState};
 use crate::looper::{Choreographer, Looper, TaskRecord};
 use crate::framework::ActivityLifecycleState;
@@ -76,6 +77,36 @@ pub fn parse_android_manifest(apk_bytes: &[u8]) -> Result<AndroidManifest, AcrEr
         .extract_file("AndroidManifest.xml")
         .map_err(|_| AcrError::ManifestParseFailed)?;
     AndroidManifest::parse_axml(&manifest_bytes).map_err(|_| AcrError::ManifestParseFailed)
+}
+
+/// The application components an APK's manifest declares.
+///
+/// WHY this answers a question about the manifest only: an APK says which
+/// services, receivers and providers it offers, and the platform has to be
+/// able to report that. A component that was declared is not a component
+/// that was started, and nothing here claims it was.
+pub fn report_declared_components(apk_bytes: &[u8]) -> Result<DeclaredComponents, AcrError> {
+    let manifest = parse_android_manifest(apk_bytes)?;
+    Ok(manifest.declared_components())
+}
+
+/// Finds one component an APK's manifest declares, by class name.
+///
+/// WHY the class name may be spelled three ways: a host may hold the
+/// manifest spelling (`.SyncService`), the qualified class name
+/// (`com.example.SyncService`) or the DEX descriptor
+/// (`Lcom/example/SyncService;`), and all three name one component.
+pub fn find_declared_component(
+    apk_bytes: &[u8],
+    class_name: &str,
+) -> Result<Option<DeclaredComponent>, AcrError> {
+    let manifest = parse_android_manifest(apk_bytes)?;
+    Ok(manifest.declared_component(class_name))
+}
+
+/// The components the package's own manifest declares.
+pub fn report_package_components(apk: &ApkPackage) -> DeclaredComponents {
+    apk.manifest.declared_components()
 }
 
 /// The entry activity an application declares, and the DEX file that defines it.
@@ -1732,6 +1763,176 @@ mod tests {
         assert_eq!(
             resolve_manifest_activity_reporting(&apk, &dexes, package, Some(".MissingActivity")),
             Err(AcrError::ActivityNotDeclared)
+        );
+    }
+
+    /// The components an APK declares are reported.
+    ///
+    /// WHY this matters: an Android application says what it offers in its
+    /// own manifest, and the platform has to be able to answer that
+    /// question about a package it holds.
+    #[test]
+    fn the_components_an_apk_declares_are_reported() {
+        use interos_android_format::apk::FixtureComponent;
+
+        let package = "org.example.components";
+        let apk = interos_android_format::apk::create_signed_test_apk_with_components(
+            package,
+            &[],
+            &[],
+            &[
+                FixtureComponent::Service {
+                    name: ".SyncService",
+                    permission: Some("android.permission.INTERNET"),
+                    exported: None,
+                    intent_filter: true,
+                },
+                FixtureComponent::Receiver {
+                    name: ".BootReceiver",
+                    permission: None,
+                    exported: Some(false),
+                    intent_filter: false,
+                },
+                FixtureComponent::Provider {
+                    name: ".AppProvider",
+                    authorities: "org.example.components",
+                    read_permission: Some("android.permission.READ_CONTACTS"),
+                    write_permission: None,
+                    exported: None,
+                },
+            ],
+        );
+
+        let components = report_declared_components(&apk).expect("the manifest is read");
+        assert_eq!(components.services.len(), 1);
+        assert_eq!(components.receivers.len(), 1);
+        assert_eq!(components.providers.len(), 1);
+
+        let service = &components.services[0];
+        assert_eq!(service.class_name, "Lorg/example/components/SyncService;");
+        assert_eq!(
+            service.permission.as_deref(),
+            Some("android.permission.INTERNET")
+        );
+        assert!(
+            service.is_exported(),
+            "a service with an intent filter and no explicit flag is exported"
+        );
+
+        let receiver = &components.receivers[0];
+        assert_eq!(
+            receiver.class_name,
+            "Lorg/example/components/BootReceiver;"
+        );
+        assert!(
+            !receiver.is_exported(),
+            "a receiver that says it is not exported is not exported"
+        );
+
+        let provider = &components.providers[0];
+        assert_eq!(
+            provider.class_name,
+            "Lorg/example/components/AppProvider;"
+        );
+        assert_eq!(
+            provider.authorities,
+            alloc::vec![String::from("org.example.components")]
+        );
+        assert_eq!(
+            provider.read_permission.as_deref(),
+            Some("android.permission.READ_CONTACTS")
+        );
+    }
+
+    /// A declared component is found by its class name.
+    ///
+    /// WHY the spellings: a host may hold the manifest spelling, the
+    /// qualified class name or the DEX descriptor, and all three name one
+    /// component.
+    #[test]
+    fn a_declared_component_is_found_by_its_class_name() {
+        use interos_android_format::apk::FixtureComponent;
+
+        let package = "org.example.foundcomponents";
+        let apk = interos_android_format::apk::create_signed_test_apk_with_components(
+            package,
+            &[],
+            &[],
+            &[
+                FixtureComponent::Service {
+                    name: ".SyncService",
+                    permission: None,
+                    exported: None,
+                    intent_filter: true,
+                },
+                FixtureComponent::Receiver {
+                    name: ".BootReceiver",
+                    permission: None,
+                    exported: None,
+                    intent_filter: false,
+                },
+                FixtureComponent::Provider {
+                    name: ".AppProvider",
+                    authorities: "org.example.foundcomponents",
+                    read_permission: None,
+                    write_permission: None,
+                    exported: None,
+                },
+            ],
+        );
+
+        let service = find_declared_component(&apk, ".SyncService")
+            .expect("the manifest is read")
+            .expect("the service is declared");
+        assert!(matches!(service, DeclaredComponent::Service(_)));
+        assert_eq!(service.class_name(), "Lorg/example/foundcomponents/SyncService;");
+        assert!(service.is_exported());
+
+        let receiver = find_declared_component(&apk, "org.example.foundcomponents.BootReceiver")
+            .expect("the manifest is read")
+            .expect("the receiver is declared");
+        assert!(matches!(receiver, DeclaredComponent::Receiver(_)));
+        assert!(!receiver.is_exported());
+
+        let provider = find_declared_component(
+            &apk,
+            "Lorg/example/foundcomponents/AppProvider;",
+        )
+        .expect("the manifest is read")
+        .expect("the provider is declared");
+        assert!(matches!(provider, DeclaredComponent::Provider(_)));
+
+        assert!(
+            find_declared_component(&apk, "org.example.foundcomponents.Missing")
+                .expect("the manifest is read")
+                .is_none(),
+            "a component the application never declared is not reported"
+        );
+    }
+
+    /// An APK that declares no component reports none.
+    ///
+    /// WHY this matters: a report that invented a component would be a
+    /// claim about the application that its own manifest does not support.
+    #[test]
+    fn an_apk_that_declares_no_component_reports_none() {
+        let package = "org.example.nocomponents";
+        let apk = interos_android_format::apk::create_signed_test_apk_with_dex_and_launcher(
+            package,
+            &[],
+            &[],
+            Some(".MainActivity"),
+        );
+
+        let components = report_declared_components(&apk).expect("the manifest is read");
+        assert!(components.services.is_empty());
+        assert!(components.receivers.is_empty());
+        assert!(components.providers.is_empty());
+        assert!(
+            find_declared_component(&apk, "org.example.nocomponents.MainActivity")
+                .expect("the manifest is read")
+                .is_none(),
+            "an activity is not a service, a receiver or a provider"
         );
     }
 }

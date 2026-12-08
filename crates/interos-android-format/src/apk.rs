@@ -13,7 +13,7 @@
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use super::manifest::{AndroidManifest, LauncherActivity};
+use super::manifest::{AndroidManifest, DeclaredComponents, LauncherActivity};
 use super::xml::{AxmlDocument, AxmlError};
 
 // PKZip Magic Signatures
@@ -650,6 +650,15 @@ impl ApkPackage {
             .collect()
     }
 
+    /// The services, receivers and providers this application declares.
+    ///
+    /// WHY the package carries them: a caller asks what an APK offers before
+    /// it decides anything about it, and a package that kept only its
+    /// activities would make the answer impossible to give.
+    pub fn declared_components(&self) -> DeclaredComponents {
+        self.manifest.declared_components()
+    }
+
     /// Translates APK manifest declared permissions into an Inter OS ACR Container Profile.
     /// Rejects forbidden ambient privileges (e.g. `android.permission.INSTALL_PACKAGES`).
     pub fn audit_and_create_container(&self, _base_cap_id: u64) -> AcrContainerProfile {
@@ -790,10 +799,39 @@ pub struct AcrContainerProfile {
 }
 
 /// Attribute value a fixture manifest element can carry.
+#[derive(Debug, Clone, Copy)]
 enum FixtureAttrValue<'a> {
     Str(&'a str),
     Int(u32),
     Bool(bool),
+}
+
+/// One application component a fixture manifest declares.
+///
+/// WHY this exists: the fixture writer can only spell what a caller asks
+/// for, and a fixture that could not declare a service, a receiver or a
+/// provider could not show that the platform reads those declarations.
+#[derive(Debug, Clone, Copy)]
+pub enum FixtureComponent {
+    Service {
+        name: &'static str,
+        permission: Option<&'static str>,
+        exported: Option<bool>,
+        intent_filter: bool,
+    },
+    Receiver {
+        name: &'static str,
+        permission: Option<&'static str>,
+        exported: Option<bool>,
+        intent_filter: bool,
+    },
+    Provider {
+        name: &'static str,
+        authorities: &'static str,
+        read_permission: Option<&'static str>,
+        write_permission: Option<&'static str>,
+        exported: Option<bool>,
+    },
 }
 
 /// Writes a binary Android XML (AXML) document with balanced elements.
@@ -883,6 +921,19 @@ impl FixtureAxmlWriter {
         }
     }
 
+    /// Starts an element whose attribute names are owned strings.
+    ///
+    /// WHY this exists: a component declaration carries names the caller
+    /// chose, and a writer that could only spell fixed attribute names
+    /// could not declare a component the caller named.
+    fn start_owned(&mut self, tag: &str, attributes: &[(String, FixtureAttrValue<'_>)]) {
+        let borrowed = attributes
+            .iter()
+            .map(|(name, value)| (name.as_str(), *value))
+            .collect::<Vec<_>>();
+        self.start(tag, &borrowed);
+    }
+
     fn end(&mut self, tag: &str) {
         self.line += 1;
         let line = self.line;
@@ -943,10 +994,17 @@ impl FixtureAxmlWriter {
 /// an Android application says which activity the launcher starts, so the
 /// runtime resolves the entry point from this declaration rather than from a
 /// platform-side guess about class names.
-fn build_test_manifest_axml_with_activities(
+/// Builds the binary manifest of a fixture APK that declares components.
+///
+/// WHY the components are written here: an Android application says what it
+/// offers in its own manifest, and a fixture that could not declare a
+/// service, a receiver or a provider could never show that the platform
+/// reads those declarations.
+fn build_test_manifest_axml_with_components(
     package: &str,
     permissions: &[&str],
     activities: &[(&str, bool)],
+    components: &[FixtureComponent],
 ) -> Vec<u8> {
     let mut writer = FixtureAxmlWriter::new();
     writer.start(
@@ -999,9 +1057,102 @@ fn build_test_manifest_axml_with_activities(
         }
         writer.end("activity");
     }
+    for component in components {
+        write_fixture_component(&mut writer, *component);
+    }
     writer.end("application");
     writer.end("manifest");
     writer.finish()
+}
+
+/// Writes one declared component into a fixture manifest.
+fn write_fixture_component(writer: &mut FixtureAxmlWriter, component: FixtureComponent) {
+    match component {
+        FixtureComponent::Service {
+            name,
+            permission,
+            exported,
+            intent_filter,
+        } => {
+            let mut attributes = alloc::vec![(String::from("name"), FixtureAttrValue::Str(name))];
+            if let Some(permission) = permission {
+                attributes.push((
+                    String::from("permission"),
+                    FixtureAttrValue::Str(permission),
+                ));
+            }
+            if let Some(exported) = exported {
+                attributes.push((String::from("exported"), FixtureAttrValue::Bool(exported)));
+            }
+            writer.start_owned("service", &attributes);
+            if intent_filter {
+                write_fixture_intent_filter(writer, "android.intent.action.SYNC");
+            }
+            writer.end("service");
+        }
+        FixtureComponent::Receiver {
+            name,
+            permission,
+            exported,
+            intent_filter,
+        } => {
+            let mut attributes = alloc::vec![(String::from("name"), FixtureAttrValue::Str(name))];
+            if let Some(permission) = permission {
+                attributes.push((
+                    String::from("permission"),
+                    FixtureAttrValue::Str(permission),
+                ));
+            }
+            if let Some(exported) = exported {
+                attributes.push((String::from("exported"), FixtureAttrValue::Bool(exported)));
+            }
+            writer.start_owned("receiver", &attributes);
+            if intent_filter {
+                write_fixture_intent_filter(writer, "android.intent.action.BOOT_COMPLETED");
+            }
+            writer.end("receiver");
+        }
+        FixtureComponent::Provider {
+            name,
+            authorities,
+            read_permission,
+            write_permission,
+            exported,
+        } => {
+            let mut attributes = alloc::vec![
+                (String::from("name"), FixtureAttrValue::Str(name)),
+                (
+                    String::from("authorities"),
+                    FixtureAttrValue::Str(authorities),
+                ),
+            ];
+            if let Some(read_permission) = read_permission {
+                attributes.push((
+                    String::from("readPermission"),
+                    FixtureAttrValue::Str(read_permission),
+                ));
+            }
+            if let Some(write_permission) = write_permission {
+                attributes.push((
+                    String::from("writePermission"),
+                    FixtureAttrValue::Str(write_permission),
+                ));
+            }
+            if let Some(exported) = exported {
+                attributes.push((String::from("exported"), FixtureAttrValue::Bool(exported)));
+            }
+            writer.start_owned("provider", &attributes);
+            writer.end("provider");
+        }
+    }
+}
+
+/// Writes one intent filter carrying a single action.
+fn write_fixture_intent_filter(writer: &mut FixtureAxmlWriter, action: &str) {
+    writer.start("intent-filter", &[]);
+    writer.start("action", &[("name", FixtureAttrValue::Str(action))]);
+    writer.end("action");
+    writer.end("intent-filter");
 }
 
 /// Creates a deterministic, valid test APK containing binary `AndroidManifest.xml`
@@ -1071,9 +1222,31 @@ pub fn create_test_apk_with_members_and_activities(
     members: &[(&str, &[u8])],
     activities: &[(&str, bool)],
 ) -> Vec<u8> {
+    create_test_apk_with_members_activities_and_components(
+        package,
+        permissions,
+        members,
+        activities,
+        &[],
+    )
+}
+
+/// Creates a deterministic, unsigned test APK whose manifest declares the
+/// named activities and the named components.
+///
+/// WHY the components are the caller's: a fixture that could not declare a
+/// service, a receiver or a provider could never show that the platform
+/// reads what an application declares.
+pub fn create_test_apk_with_members_activities_and_components(
+    package: &str,
+    permissions: &[&str],
+    members: &[(&str, &[u8])],
+    activities: &[(&str, bool)],
+    components: &[FixtureComponent],
+) -> Vec<u8> {
     let mut apk = Vec::new();
 
-    let axml = build_test_manifest_axml_with_activities(package, permissions, activities);
+    let axml = build_test_manifest_axml_with_components(package, permissions, activities, components);
 
     // This fixture deliberately has no signature material. Tests must not confuse
     // a filename or synthetic certificate-shaped bytes with cryptographic proof.
@@ -1144,6 +1317,35 @@ pub fn create_test_apk_with_members_and_activities(
     apk.extend_from_slice(&0u16.to_le_bytes()); // comment len = 0
 
     apk
+}
+
+/// Creates a deterministic, unsigned test APK whose manifest declares the
+/// named components beside its launcher activity.
+pub fn create_test_apk_with_components(
+    package: &str,
+    permissions: &[&str],
+    dex_bytes: &[u8],
+    components: &[FixtureComponent],
+) -> Vec<u8> {
+    create_test_apk_with_members_activities_and_components(
+        package,
+        permissions,
+        &[("classes.dex", dex_bytes)],
+        &[(".MainActivity", true)],
+        components,
+    )
+}
+
+/// Creates a deterministic, signed test APK whose manifest declares the
+/// named components beside its launcher activity.
+pub fn create_signed_test_apk_with_components(
+    package: &str,
+    permissions: &[&str],
+    dex_bytes: &[u8],
+    components: &[FixtureComponent],
+) -> Vec<u8> {
+    let unsigned = create_test_apk_with_components(package, permissions, dex_bytes, components);
+    sign_test_apk_with_cert(&unsigned, b"INTEROS_ACR_DETERMINISTIC_TEST_SIGNER_CERTIFICATE_V2")
 }
 
 fn sign_test_apk_with_cert(unsigned_apk: &[u8], cert: &[u8]) -> Vec<u8> {
@@ -1789,5 +1991,82 @@ mod tests {
                 ("classes10.dex", 10),
             ]
         );
+    }
+
+    /// The parsed package carries the components its manifest declares.
+    ///
+    /// WHY this matters: the package is what a caller holds, and a package
+    /// that kept only the declared activities would make the question "what
+    /// does this application declare?" unanswerable.
+    #[test]
+    fn the_parsed_package_carries_the_declared_components() {
+        let apk = create_test_apk_with_components(
+            "org.interos.components",
+            &[],
+            &[],
+            &[
+                FixtureComponent::Service {
+                    name: ".SyncService",
+                    permission: Some("android.permission.INTERNET"),
+                    exported: None,
+                    intent_filter: true,
+                },
+                FixtureComponent::Receiver {
+                    name: ".BootReceiver",
+                    permission: None,
+                    exported: None,
+                    intent_filter: false,
+                },
+                FixtureComponent::Provider {
+                    name: ".AppProvider",
+                    authorities: "org.interos.components",
+                    read_permission: Some("android.permission.READ_CONTACTS"),
+                    write_permission: None,
+                    exported: None,
+                },
+            ],
+        );
+        let pkg = ApkPackage::parse(&apk).expect("fixture APK must parse");
+        let components = pkg.declared_components();
+        assert_eq!(components.services.len(), 1);
+        assert_eq!(components.receivers.len(), 1);
+        assert_eq!(components.providers.len(), 1);
+        assert_eq!(
+            components.services[0].class_name,
+            "Lorg/interos/components/SyncService;"
+        );
+        assert!(
+            components.services[0].is_exported(),
+            "a service with an intent filter and no explicit flag is exported"
+        );
+        assert!(
+            !components.receivers[0].is_exported(),
+            "a receiver without an intent filter and no explicit flag is not exported"
+        );
+        assert_eq!(
+            components.providers[0].authorities,
+            alloc::vec![String::from("org.interos.components")]
+        );
+        assert_eq!(
+            components.find("Lorg/interos/components/AppProvider;"),
+            Some(super::super::manifest::DeclaredComponent::Provider(
+                components.providers[0].clone(),
+            ))
+        );
+    }
+
+    /// A package whose manifest declares no components declares none.
+    #[test]
+    fn a_package_without_declared_components_has_none() {
+        let apk = create_test_apk_with_dex_and_launcher(
+            "org.interos.nocomponents",
+            &[],
+            &[],
+            Some(".MainActivity"),
+        );
+        let pkg = ApkPackage::parse(&apk).expect("fixture APK must parse");
+        let components = pkg.declared_components();
+        assert!(components.is_empty());
+        assert!(components.find(".SyncService").is_none());
     }
 }
