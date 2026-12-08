@@ -1,0 +1,26 @@
+{
+  "id": "org.interos.dialer",
+  "name": "Dialer",
+  "version": "1.0.0",
+  "category": "Personal",
+  "description": "Telephony dialer with DTMF tones, a contacts book, call history and modem telemetry.",
+  "icon": "CALL",
+  "entrypoint": {
+    "backend": "bin/dialer.elf"
+  },
+  "permissions": [
+    "CAP_LOGGING",
+    "CAP_FRAMEBUFFER",
+    "CAP_EVENT_POLL",
+    "CAP_FILESYSTEM_READ",
+    "CAP_FILESYSTEM_WRITE",
+    "CAP_IPC_SEND",
+    "CAP_PROCESS_SPAWN",
+    "CAP_SYSTEM_CONTROL",
+    "CAP_AUDIO_STREAM",
+    "CAP_AI_INFERENCE",
+    "CAP_SEARCH_SERVICE",
+    "CAP_SURFACE_CREATE"
+  ],
+  "min_sdk_version": "0.1.0"
+}

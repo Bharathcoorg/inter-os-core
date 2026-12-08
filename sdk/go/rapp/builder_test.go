@@ -29,7 +29,7 @@ import (
 //	kernel/src/capability/mod.rs      CapabilityType::to_raw / from_raw
 //	kernel/src/capability/permission.rs  SensitivePermission, to_capability
 //	kernel/src/package/dependency.rs  PackagePolicy::from_rapp_capabilities
-//	kernel/src/package/rapp.rs        parse_rapp, manifest ladder bound 1..=30
+//	kernel/src/package/rapp.rs        parse_rapp, manifest ladder 1..=32 plus 40/41/42
 //
 // tests/test_permission_mapping_contract.py additionally cross-checks this table
 // against sdk/typescript/src/builder.ts, tools/port_web.py and the kernel source.
@@ -361,27 +361,48 @@ func TestManifestLadderMatchesTheKernel(t *testing.T) {
 		{name: "AudioStream", id: CapAudioStream, want: 28},
 		{name: "MemoryHeap", id: CapMemoryHeap, want: 29},
 		{name: "ProcessThreads", id: CapProcessThreads, want: 30},
+		{name: "InferenceService", id: CapInferenceService, want: 31},
+		{name: "SearchService", id: CapSearchService, want: 32},
+		{name: "AiResourceDiscovery", id: CapAiResourceDiscovery, want: 40},
+		{name: "PackageInstall", id: CapPackageInstall, want: 41},
+		{name: "SurfaceCreate", id: CapSurfaceCreate, want: 42},
 	}
 	for _, k := range kernel {
 		if uint16(k.id) != k.want {
 			t.Errorf("%s = %d, want kernel id %d", k.name, uint16(k.id), k.want)
 		}
 	}
-	if uint16(ManifestCapabilityMin) != 1 || uint16(ManifestCapabilityMax) != 30 {
-		t.Errorf("manifest ladder bounds = %d..%d, want 1..30 (kernel/src/package/rapp.rs, parse_rapp)",
+	if uint16(ManifestCapabilityMin) != 1 || uint16(ManifestCapabilityMax) != 42 {
+		t.Errorf("manifest ladder bounds = %d..%d, want 1..42 (kernel/src/package/rapp.rs, RAPP_CONTIGUOUS_CAPABILITY_ID_MAX and RAPP_EXTENSION_CAPABILITY_IDS)",
 			uint16(ManifestCapabilityMin), uint16(ManifestCapabilityMax))
 	}
 }
 
 func TestIsManifestCapabilityBounds(t *testing.T) {
-	for id := CapabilityType(1); id <= 30; id++ {
+	// The declarable ladder is 1..=32 plus the three extension ids 40, 41 and
+	// 42 (kernel/src/package/rapp.rs, parse_rapp).
+	declarable := make([]CapabilityType, 0, 35)
+	for id := CapabilityType(1); id <= 32; id++ {
+		declarable = append(declarable, id)
+	}
+	declarable = append(declarable, CapAiResourceDiscovery, CapPackageInstall, CapSurfaceCreate)
+	for _, id := range declarable {
 		if !IsManifestCapability(id) {
 			t.Errorf("IsManifestCapability(%d) = false, want true", uint16(id))
 		}
 	}
-	// 31..39 exist in the kernel enum but are service-only and never grantable
-	// from a manifest header (kernel/src/capability/mod.rs, service-only variants).
-	for _, id := range []CapabilityType{0, 31, 32, 33, 34, 35, 36, 37, 38, 39, 999, 65535} {
+	// The ids the kernel knows but no manifest may declare: the consent-gated
+	// agent and voice authority, the microphone, the webview bridge and
+	// service, the kernel-minted entropy and TLS-trust grants, and the update
+	// authority with no guest consumer.
+	for _, id := range []CapabilityType{33, 34, 35, 36, 37, 38, 39, 43} {
+		if IsManifestCapability(id) {
+			t.Errorf("IsManifestCapability(%d) = true, want false: the kernel refuses this id in a manifest", uint16(id))
+		}
+	}
+	// 44 is the first identifier above the whole ladder; 0 is below it. The
+	// kernel refuses both in parse_rapp.
+	for _, id := range []CapabilityType{0, 44, 45, 999, 65535} {
 		if IsManifestCapability(id) {
 			t.Errorf("IsManifestCapability(%d) = true, want false", uint16(id))
 		}
@@ -426,7 +447,7 @@ func TestEveryGrantedIDIsInsideItsKernelRange(t *testing.T) {
 	for _, want := range wantGrants {
 		for _, id := range want.manifest {
 			if !IsManifestCapability(id) {
-				t.Errorf("%s manifest id %d is outside the 1..=30 ladder", want.perm, uint16(id))
+				t.Errorf("%s manifest id %d is outside the declarable ladder (1..=32 plus 40, 41 and 42)", want.perm, uint16(id))
 			}
 		}
 		for _, id := range want.consent {
@@ -467,7 +488,12 @@ func TestMapWebPermissionReturnsCopies(t *testing.T) {
 
 func TestBuildBinaryRejectsOutOfLadderCapabilities(t *testing.T) {
 	key := bytes.Repeat([]byte{7}, 32)
-	for _, bad := range []CapabilityType{0, 31, 32, 39, 999} {
+	// WHY these ids: 0, 44, 45 and 999 are outside the whole ladder, and
+	// 33..=39 and 43 are ids the kernel knows but refuses in a manifest --
+	// consent-gated agent and voice authority, the microphone, the webview
+	// bridge and service, the kernel-minted entropy and TLS-trust grants, and
+	// the update authority with no guest consumer.
+	for _, bad := range []CapabilityType{0, 33, 34, 35, 36, 37, 38, 39, 43, 44, 45, 999} {
 		b := NewBuilder("test.ladder").SetPublisherKey(key).SetArch(ArchWeb).
 			SetPayload([]byte{1, 2, 3}).AddCapability(bad)
 		out, err := b.BuildBinary()
@@ -477,6 +503,50 @@ func TestBuildBinaryRejectsOutOfLadderCapabilities(t *testing.T) {
 		if out != nil {
 			t.Errorf("BuildBinary returned bytes for rejected capability %d", uint16(bad))
 		}
+	}
+}
+
+func TestBuildBinaryAcceptsTheExtensionIds(t *testing.T) {
+	// 40 (ai.resource_discovery), 41 (package.install) and 42 (surface.create)
+	// are the ids the kernel declares after the contiguous ladder, so the SDK
+	// must be able to emit every one of them.
+	key := bytes.Repeat([]byte{7}, 32)
+	for _, want := range []struct {
+		id  CapabilityType
+		raw uint16
+	}{
+		{id: CapAiResourceDiscovery, raw: 40},
+		{id: CapPackageInstall, raw: 41},
+		{id: CapSurfaceCreate, raw: 42},
+	} {
+		out, err := NewBuilder("test.ladder.extension").SetPublisherKey(key).SetArch(ArchWeb).
+			SetPayload([]byte{1, 2, 3}).AddCapability(want.id).BuildBinary()
+		if err != nil {
+			t.Fatalf("BuildBinary refused capability %d: %v", want.raw, err)
+		}
+		if got := binary.LittleEndian.Uint16(out[0x4E:0x50]); got != 1 {
+			t.Fatalf("capability count = %d, want 1", got)
+		}
+		if got := binary.LittleEndian.Uint16(out[0xB4:0xB6]); got != want.raw {
+			t.Fatalf("header capability = %d, want %d", got, want.raw)
+		}
+	}
+}
+
+func TestBuildBinaryAcceptsTheTopOfTheLadder(t *testing.T) {
+	// 42 (surface.create) is the highest identifier the kernel accepts in a
+	// manifest header, so the SDK must be able to emit it.
+	key := bytes.Repeat([]byte{7}, 32)
+	out, err := NewBuilder("test.ladder.top").SetPublisherKey(key).SetArch(ArchWeb).
+		SetPayload([]byte{1, 2, 3}).AddCapability(CapSurfaceCreate).BuildBinary()
+	if err != nil {
+		t.Fatalf("BuildBinary refused capability 42: %v", err)
+	}
+	if got := binary.LittleEndian.Uint16(out[0x4E:0x50]); got != 1 {
+		t.Fatalf("capability count = %d, want 1", got)
+	}
+	if got := binary.LittleEndian.Uint16(out[0xB4:0xB6]); got != 42 {
+		t.Fatalf("header capability = %d, want 42", got)
 	}
 }
 

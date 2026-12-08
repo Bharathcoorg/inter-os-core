@@ -11,13 +11,35 @@ export const ArchWasm = 3;
 export const ArchWeb = 3;
 
 /**
- * The complete RAPP v2 manifest capability ladder, ids 1..=30.
+ * The RAPP manifest capability ladder: ids 1..=32 plus 40, 41 and 42.
  *
- * Pinned to kernel/src/capability/mod.rs (CapabilityType::to_raw),
- * kernel/src/task/user.rs (capabilities_from_rapp_with_trust) and
- * docs/RAPP_FORMAT.md section 3. Package verification accepts 1..=30 only
- * (kernel/src/package/rapp.rs, parse_rapp); the service-only types 31..39 exist
- * in the kernel enum but are deliberately outside the manifest ABI.
+ * Pinned to kernel/src/capability/mod.rs (CapabilityType::to_raw / from_raw),
+ * kernel/src/task/user.rs (capabilities_from_rapp_with_trust),
+ * kernel/src/package/rapp.rs (parse_rapp) and docs/RAPP_FORMAT.md section 3.
+ * The kernel's manifest parser accepts exactly this set: the literal range
+ * 1..=32 plus the extension ids 40, 41 and 42.
+ *
+ * ids 1..=30 are the original ladder. ids 31, 32, 40, 41 and 42 are the
+ * extension that names the kernel's OWN capability types, so a manifest can ask
+ * for authority the device already knows how to check instead of authority the
+ * device only mints. 41 package.install is device-wide state, so the kernel
+ * gates it behind a platform publisher (kernel/src/package/rapp.rs,
+ * requires_platform_publisher).
+ *
+ * WHY the ladder has holes: the kernel knows further ids, but no signed
+ * manifest may declare them, so they are not named here:
+ *   33 agent.task     the agent tool broker, consent-gated per tool at runtime
+ *   34 voice.service  the voice assistant and speech service
+ *   35 audio.capture  live microphone capture: the microphone itself
+ *   36 webview.bridge native callbacks into an untrusted script context
+ *   37 webview.service the system webview rendering service, which has no
+ *                     enforcement site at all
+ *   38 crypto.entropy bytes from the hardware TRNG, minted by the kernel per
+ *                     audited built-in app
+ *   39 tls.trust.read the operator-installed TLS trust anchors, minted by the
+ *                     kernel per audited built-in app
+ *   43 ota.management operating-system update management: it has no guest
+ *                     consumer, so the update authority must not be obtainable
  *
  * `./types.ts` still enumerates only 1..18, so the extended identifiers are
  * carried here and narrowed to `CapabilityType` at the mapper boundary.
@@ -58,16 +80,33 @@ export const ManifestCapability = {
   AudioStream: 28, // audio.stream: AC'97 PCM output
   MemoryHeap: 29, // memory.heap
   ProcessThreads: 30, // process.threads
+  // 31, 32 and 40..=42: the extension that names the kernel's own capability types.
+  InferenceService: 31, // ai.inference: the on-device inference service
+  SearchService: 32, // search.service: the system semantic search service
+  AiResourceDiscovery: 40, // ai.resource_discovery: the AI model resource namespace
+  PackageInstall: 41, // package.install: the device-wide package registry
+  SurfaceCreate: 42, // surface.create: application-owned compositor surfaces
 } as const;
 
 export type ManifestCapabilityId = (typeof ManifestCapability)[keyof typeof ManifestCapability];
 
 export const MANIFEST_CAPABILITY_MIN = 1;
-export const MANIFEST_CAPABILITY_MAX = 30;
+export const MANIFEST_CAPABILITY_MAX = 42;
 
-/** True when id is inside the RAPP v2 manifest ladder the kernel will accept. */
+/** The manifest ids the kernel declares after the contiguous ladder. */
+export const MANIFEST_CAPABILITY_EXTENSION_IDS = [40, 41, 42] as const;
+
+/**
+ * True when id is inside the RAPP manifest ladder the kernel will accept.
+ *
+ * WHY this is not a range check: the declarable ladder is 1..=32 plus the
+ * extension ids 40, 41 and 42, so ids 33..=39 and 43 sit inside the bounds
+ * and are still refused by the kernel's parser.
+ */
 export function isManifestCapability(id: number): boolean {
-  return Number.isInteger(id) && id >= MANIFEST_CAPABILITY_MIN && id <= MANIFEST_CAPABILITY_MAX;
+  if (!Number.isInteger(id)) return false;
+  if (id >= MANIFEST_CAPABILITY_MIN && id <= 32) return true;
+  return (MANIFEST_CAPABILITY_EXTENSION_IDS as readonly number[]).includes(id);
 }
 
 /**
@@ -283,13 +322,15 @@ export class RappBuilder {
     if (!this.packageId) throw new Error("RAPP: package ID cannot be empty");
     if (!this.publisherKey) throw new Error("RAPP: publisher public key is required");
     if (this.capabilities.length > 1024) throw new Error("RAPP: too many capabilities");
-    // Fail closed on identifiers the manifest ABI does not define. The kernel
-    // rejects anything outside 1..=30 (parse_rapp's `!(1..=30).contains(&cap)`
-    // check in kernel/src/package/rapp.rs), including the service-only types
-    // 31..39 that are never grantable from a header.
+    // Fail closed on identifiers the manifest ABI does not define. The kernel's
+    // manifest parser accepts exactly ids 1..=32 plus the extension ids 40, 41
+    // and 42 (parse_rapp's
+    // `!(1..=32).contains(&cap) && !RAPP_EXTENSION_CAPABILITY_IDS.contains(&cap)`
+    // check in kernel/src/package/rapp.rs); the ids it skips are authority a
+    // manifest must never be a second route to.
     for (const cap of this.capabilities) {
       if (!isManifestCapability(cap)) {
-        throw new Error(`RAPP: capability ${cap} is outside the RAPP v2 manifest ladder (1..=30)`);
+        throw new Error(`RAPP: capability ${cap} is outside the RAPP manifest ladder (1..=32 plus 40, 41 and 42)`);
       }
     }
 

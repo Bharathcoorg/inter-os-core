@@ -123,19 +123,53 @@ pub enum CapabilityType {
     /// Permission to spawn execution threads and manage thread-local storage ("process.threads").
     ProcessThreads,
     /// Permission to communicate with on-device AI inference service (`aid`).
+    ///
+    /// It is named in the RAPP manifest ladder as id 31, so a signed manifest
+    /// may declare it, and the kernel mints it with the same rights the
+    /// inference syscall checks.
     InferenceService,
     /// Permission to query the system semantic search service.
+    ///
+    /// It is named in the RAPP manifest ladder as id 32, so a signed manifest
+    /// may declare it, and the kernel mints it with the same rights the search
+    /// syscall checks.
     SearchService,
     /// Permission to execute and manage agentic autonomous tasks.
+    ///
+    /// WHY no manifest may declare it: the authority is consent-gated per tool
+    /// at runtime by the consent broker, which mints the per-tool grant after
+    /// a person says yes. A manifest that named id 33 would be a second route
+    /// around a person's consent, so id 33 is absent from the manifest ladder
+    /// and the kernel mints this authority itself.
     AgentTask,
     /// Permission to communicate with the voice assistant and speech service.
+    ///
+    /// WHY no manifest may declare it: id 34 is the microphone by proxy, and
+    /// ids 4/7/8 cannot buy microphone authority either -- so neither can
+    /// this. The kernel mints it for the audited built-in clients that drive
+    /// the voice service.
     VoiceService,
     /// Permission to capture live microphone audio.
+    ///
+    /// WHY no manifest may declare it: this is the microphone itself, and
+    /// ids 4/7/8 cannot buy microphone authority either -- so neither can
+    /// this. The kernel mints it for the audited built-in clients that need
+    /// it, and it stays consent-gated at runtime.
     AudioCapture,
     /// Permission to bind native callbacks and bidirectional message channels
     /// to untrusted JavaScript contexts within an embedded WebView.
+    ///
+    /// WHY no manifest may declare it: binding native callbacks into an
+    /// untrusted script context is authority the kernel mints for the audited
+    /// built-in webview host, not something a package may ask for. Id 36 is
+    /// absent from the manifest ladder.
     WebViewBridge,
     /// Permission to communicate with the system webview rendering service.
+    ///
+    /// WHY no manifest may declare it: this authority has no enforcement site
+    /// at all, so naming it in a manifest would grant something the kernel
+    /// cannot check. Id 37 is absent from the manifest ladder, and the kernel
+    /// mints it for the audited built-in clients.
     WebViewService,
     /// Permission to read bytes from the hardware TRNG.
     ///
@@ -153,10 +187,11 @@ pub enum CapabilityType {
     ///
     /// Reading entropy grants no authority over any object, which is the same
     /// argument that made `RealtimeClockRead` the right shape for the clock.
-    /// It is deliberately not in the RAPP manifest ladder: package
-    /// verification accepts ids `1..=30`, so this grant is minted by the
-    /// kernel for the built-in apps that need it and no third-party manifest
-    /// can ask for it.
+    ///
+    /// WHY no manifest may declare it: the kernel mints this read for the
+    /// audited built-in apps that call the TRNG, so id 38 is deliberately
+    /// absent from the manifest ladder and a signed container that names it is
+    /// refused as an unknown capability.
     CryptoEntropyRead,
     /// Permission to read the TLS trust anchors the operator installed on this
     /// device.
@@ -175,15 +210,27 @@ pub enum CapabilityType {
     /// the console's act, exactly as a `.rapp` publisher root is installed by the
     /// device owner rather than by a package.
     ///
-    /// Like `CryptoEntropyRead`, this sits outside the RAPP manifest ladder: a
-    /// third-party manifest cannot ask for it, and the kernel mints it for the
-    /// built-in clients that verify chains.
+    /// WHY no manifest may declare it: the kernel mints this read for the
+    /// audited built-in clients that verify chains, so id 39 is deliberately
+    /// absent from the manifest ladder and a signed container that names it is
+    /// refused as an unknown capability.
     TlsTrustRead,
     /// Permission to register or request AI model resource budgets.
+    ///
+    /// It is named in the RAPP manifest ladder as id 40, so a signed manifest
+    /// may declare it, and the kernel mints it with the same rights the model
+    /// resource syscalls check.
     AiResourceDiscovery,
     /// Permission to register and install packages into the system package registry.
+    ///
+    /// It is named in the RAPP manifest ladder as id 41, but only a platform
+    /// publisher may ask for it: the registry is device-wide state.
     PackageInstall,
     /// Permission to create and present application-owned surfaces to the compositor.
+    ///
+    /// It is named in the RAPP manifest ladder as id 42, so a signed manifest
+    /// may declare it, and the kernel mints it with the same scope the
+    /// compositor checks.
     SurfaceCreate,
     /// Permission to manage operating-system updates.
     ///
@@ -204,8 +251,10 @@ pub enum CapabilityType {
     /// path fails closed. No syscall grants it and no application is minted
     /// it, so nothing on a device can yet obtain that authority.
     ///
-    /// Like `CryptoEntropyRead` and `TlsTrustRead`, this sits outside the
-    /// RAPP manifest ladder: a third-party manifest cannot ask for it.
+    /// WHY no manifest may declare it: no guest consumer exists for this
+    /// authority today, and the update authority must not be obtainable, so
+    /// id 43 is absent from the manifest ladder and nothing on a device is
+    /// minted it.
     OtaManagement,
 }
 
@@ -1919,11 +1968,12 @@ mod tests {
         assert_eq!(CapabilityType::ProcessThreads.as_str(), "process.threads");
         assert_eq!(CapabilityType::from_name("memory.heap"), Some(CapabilityType::MemoryHeap));
         assert_eq!(CapabilityType::from_name("process.threads"), Some(CapabilityType::ProcessThreads));
-        // 38 is the entropy read: above the id a signed manifest may declare, so
-        // it round-trips here and is still refused by package verification.
+        // 38 is the entropy read: it is absent from the manifest ladder, so it
+        // round-trips here and is still refused by package verification.
         assert_eq!(CapabilityType::CryptoEntropyRead.as_str(), "crypto.entropy");
         assert_eq!(CapabilityType::from_name("crypto.entropy"), Some(CapabilityType::CryptoEntropyRead));
-        // 40 is the resource discovery, and round-trips for the same reason.
+        // 40 is the resource discovery: it is declarable as manifest id 40, so
+        // it round-trips here and is minted from a manifest as well.
         assert_eq!(CapabilityType::AiResourceDiscovery.as_str(), "ai.resource_discovery");
         assert_eq!(CapabilityType::from_name("ai.resource_discovery"), Some(CapabilityType::AiResourceDiscovery));
     }

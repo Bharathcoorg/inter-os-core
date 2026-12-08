@@ -40,6 +40,26 @@ pub const RAPP_SIGNATURE_SIZE: usize = 64;
 pub const RAPP_MAX_INTENTS: usize = 64;
 /// The largest length of one intent's value.
 pub const RAPP_MAX_INTENT_VALUE_LEN: usize = 96;
+/// The largest id on the contiguous manifest capability ladder.
+///
+/// WHY the ladder has holes: the contiguous ladder ends at 32 because ids
+/// 33..=39 and 43 are audited per-app grants, consent-gated authority or
+/// authority with no consumer. Ids 33 (agent.task) and 34 (voice.service)
+/// are consent-gated at runtime, 35 (audio.capture) is the microphone itself,
+/// 36 (webview.bridge) binds native callbacks into an untrusted script
+/// context and 37 (webview.service) has no enforcement site at all, 38
+/// (crypto.entropy) and 39 (tls.trust.read) are minted per audited built-in
+/// client, and 43 (ota.management) has no guest consumer. A manifest must not
+/// be a second route to any of them, so the ladder stops at 32.
+pub const RAPP_CONTIGUOUS_CAPABILITY_ID_MAX: u16 = 32;
+/// The manifest capability ids declared after the contiguous ladder.
+///
+/// WHY these three: 40 (ai.resource_discovery), 41 (package.install) and 42
+/// (surface.create) name authority the kernel already enforces against a
+/// named consumer, and 41 stays platform-publisher-gated because the package
+/// registry is device-wide state. The ids the ladder skips are named in
+/// `RAPP_CONTIGUOUS_CAPABILITY_ID_MAX`.
+pub const RAPP_EXTENSION_CAPABILITY_IDS: [u16; 3] = [40, 41, 42];
 /// The size of the RAPP v5 header.
 ///
 /// WHY v5 IS LARGER THAN v4: v5 adds the length of the signature envelope
@@ -62,7 +82,12 @@ pub(crate) const fn requires_platform_publisher(id: u16) -> bool {
     // granting them ambiently from a third-party manifest would hand any
     // installed package unscoped network send/receive, so they are
     // default-denied to non-platform publishers and reached only through netd.
-    matches!(id, 11 | 12 | 13 | 14 | 18 | 22 | 27)
+    //
+    // WHY the extension ids are gated the way they are: PackageInstall (41)
+    // writes the device-wide package registry, so only a platform publisher
+    // may ask for it. The ids that are not declarable at all (33..=39 and 43)
+    // need no gate: the parser refuses them before a publisher is consulted.
+    matches!(id, 11 | 12 | 13 | 14 | 18 | 22 | 27 | 41)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -389,7 +414,14 @@ pub fn parse_rapp(data:&[u8])->Result<RappManifest,RappError>{
     for i in 0..cap_count{
         let o=header_end+i*2;
         let cap=u16::from_le_bytes([data[o],data[o+1]]);
-        if !(1..=30).contains(&cap) {
+        // WHY THE LADDER IS WRITTEN AS A LITERAL: the security contracts that
+        // pin the entropy and TLS-trust refusals read this bound out of the
+        // source, so the range the parser enforces has to be visible here
+        // rather than hidden behind a constant. `RAPP_CONTIGUOUS_CAPABILITY_ID_MAX`
+        // states the same bound for the code that needs the set, and
+        // `tests/test_capability_namespace_contract.py` holds the literal and
+        // the constant together.
+        if !(1..=32).contains(&cap) && !RAPP_EXTENSION_CAPABILITY_IDS.contains(&cap) {
             return Err(RappError::UnknownCapability);
         }
         capabilities.push(cap);
@@ -503,7 +535,14 @@ fn parse_rapp_v5(data:&[u8])->Result<RappManifest,RappError>{
     for i in 0..cap_count{
         let o=RAPP_V5_HEADER_SIZE+i*2;
         let cap=u16::from_le_bytes([data[o],data[o+1]]);
-        if !(1..=30).contains(&cap) {
+        // WHY THE LADDER IS WRITTEN AS A LITERAL: the security contracts that
+        // pin the entropy and TLS-trust refusals read this bound out of the
+        // source, so the range the parser enforces has to be visible here
+        // rather than hidden behind a constant. `RAPP_CONTIGUOUS_CAPABILITY_ID_MAX`
+        // states the same bound for the code that needs the set, and
+        // `tests/test_capability_namespace_contract.py` holds the literal and
+        // the constant together.
+        if !(1..=32).contains(&cap) && !RAPP_EXTENSION_CAPABILITY_IDS.contains(&cap) {
             return Err(RappError::UnknownCapability);
         }
         capabilities.push(cap);
@@ -766,15 +805,21 @@ mod tests {
     }
 
     #[test]
-    fn parse_rapp_accepts_all_capabilities_1_through_30() {
-        // WHY 30: 29 is MemoryHeap and 30 is ProcessThreads. The table is the ABI,
-        // and a package that asks for a capability the kernel has must be installable.
-        let all_caps: alloc::vec::Vec<u16> = (1..=30).collect();
-        let (pkg, pub_key, _) = create_signed_test_package(&all_caps, 20);
+    fn parse_rapp_accepts_the_declarable_capability_set() {
+        // WHY the set is what it is: a signed manifest may declare ids
+        // 1..=32 plus 40, 41 and 42. The contiguous ladder ends at 32 and the
+        // three extension ids are named separately, because ids 33..=39 and 43
+        // are audited per-app grants, consent-gated authority or authority
+        // with no consumer.
+        let declarable: alloc::vec::Vec<u16> = (1..=RAPP_CONTIGUOUS_CAPABILITY_ID_MAX)
+            .chain(RAPP_EXTENSION_CAPABILITY_IDS.iter().copied())
+            .collect();
+        assert_eq!(declarable.len(), 35);
+        let (pkg, pub_key, _) = create_signed_test_package(&declarable, 20);
         REVOCATION_REGISTRY.lock().grant_trust_root(pub_key, "all_caps_test").unwrap();
 
-        let manifest = parse_rapp(&pkg).expect("package requesting IDs 1..=30 must parse");
-        assert_eq!(manifest.capabilities, all_caps);
+        let manifest = parse_rapp(&pkg).expect("a package declaring every declarable id must parse");
+        assert_eq!(manifest.capabilities, declarable);
     }
 
     #[test]
@@ -784,10 +829,67 @@ mod tests {
         REVOCATION_REGISTRY.lock().grant_trust_root(pub0, "cap_zero").unwrap();
         assert_eq!(parse_rapp(&pkg0).unwrap_err(), RappError::UnknownCapability);
 
-        // Negative test: 31 is the first identifier above the table (1..=30 are valid)
-        let (pkg31, pub31, _) = create_signed_test_package(&[31], 22);
-        REVOCATION_REGISTRY.lock().grant_trust_root(pub31, "cap_31").unwrap();
-        assert_eq!(parse_rapp(&pkg31).unwrap_err(), RappError::UnknownCapability);
+        // Negative test: 33 is the first identifier above the contiguous ladder.
+        let (pkg33, pub33, _) =
+            create_signed_test_package(&[RAPP_CONTIGUOUS_CAPABILITY_ID_MAX + 1], 22);
+        REVOCATION_REGISTRY.lock().grant_trust_root(pub33, "cap_33").unwrap();
+        assert_eq!(parse_rapp(&pkg33).unwrap_err(), RappError::UnknownCapability);
+
+        // Negative test: an id above the whole ladder is rejected too.
+        let (pkg999, pub999, _) = create_signed_test_package(&[999], 23);
+        REVOCATION_REGISTRY.lock().grant_trust_root(pub999, "cap_999").unwrap();
+        assert_eq!(parse_rapp(&pkg999).unwrap_err(), RappError::UnknownCapability);
+    }
+
+    #[test]
+    fn parse_rapp_refuses_every_id_the_manifest_may_not_declare() {
+        // WHY these ids: 33..=39 and 43 are audited per-app grants,
+        // consent-gated authority or authority with no consumer, so a signed
+        // container must not be able to declare any of them. The refusal is
+        // the parser's, and it does not depend on who signed the container.
+        for id in 33u16..=39 {
+            let (pkg, pub_key, _) = create_signed_test_package(&[id], 24);
+            REVOCATION_REGISTRY.lock().grant_trust_root(pub_key, "excluded_cap_test").unwrap();
+            assert_eq!(
+                parse_rapp(&pkg).unwrap_err(),
+                RappError::UnknownCapability,
+                "id {} must be refused by the parser",
+                id
+            );
+            REVOCATION_REGISTRY.lock().trusted_keys.remove(&pub_key);
+        }
+        let (pkg, pub_key, _) = create_signed_test_package(&[43], 25);
+        REVOCATION_REGISTRY.lock().grant_trust_root(pub_key, "excluded_ota_test").unwrap();
+        assert_eq!(parse_rapp(&pkg).unwrap_err(), RappError::UnknownCapability);
+        REVOCATION_REGISTRY.lock().trusted_keys.remove(&pub_key);
+    }
+
+    #[test]
+    fn the_extension_ids_are_default_denied_to_non_platform_publishers() {
+        // WHY this test: naming an authority in a manifest must not become a
+        // second way to obtain it. Of the declarable extension ids, only 41
+        // (package.install) writes device-wide state, so only it is refused
+        // for an ordinary publisher; 31, 32, 40 and 42 stay requestable.
+        assert!(
+            requires_platform_publisher(41),
+            "id 41 (package.install) writes the device-wide package registry and must require platform trust"
+        );
+        for id in [31u16, 32, 40, 42] {
+            assert!(
+                !requires_platform_publisher(id),
+                "extension id {} names authority that is not device-wide and must stay requestable",
+                id
+            );
+        }
+        // The ids a manifest may not declare at all carry no gate: they are
+        // refused by the parser before a publisher is consulted.
+        for id in [33u16, 34, 35, 36, 37, 38, 39, 43] {
+            assert!(
+                !requires_platform_publisher(id),
+                "id {} is not declarable, so the publisher gate must not carry it",
+                id
+            );
+        }
     }
 
     #[test]
@@ -868,7 +970,7 @@ mod tests {
         use crate::services::*;
 
         let all_ids: alloc::vec::Vec<u16> = (1..=24).collect();
-        for id in [11, 12, 13, 14, 18, 22, 27] {
+        for id in [11, 12, 13, 14, 18, 22, 27, 41] {
             assert!(crate::task::user::capabilities_from_rapp(&[id], 0x1234).is_err(),
                 "ordinary publisher must not receive platform capability {id}");
             assert!(crate::task::user::capabilities_from_rapp_with_trust(&[id], 0x1234, true).is_ok(),
@@ -943,10 +1045,47 @@ mod tests {
         assert_eq!(cap30.cap_type, CapabilityType::ProcessThreads);
         assert_eq!(cap30.rights, Rights::INVOKE);
 
-        // Negative tests: unknown IDs fail closed
+        // Verify ID 31 (InferenceService): the extension names the kernel's
+        // own capability type, so the projection carries the same rights the
+        // inference syscall authorises.
+        let inference_table = crate::task::user::capabilities_from_rapp(&[31], 0)
+            .expect("ID 31 must map to InferenceService");
+        let cap31 = inference_table.get(0).expect("slot 0 for ID 31");
+        assert_eq!(cap31.cap_type, CapabilityType::InferenceService);
+        assert_eq!(cap31.rights, Rights::READ | Rights::INVOKE);
+        assert_eq!(cap31.object_id, 0);
+
+        // Negative tests: unknown IDs fail closed. WHY 33 and not 44: id 33 is
+        // the first identifier above the contiguous ladder, and 44 is above
+        // the whole declarable set.
         assert!(crate::task::user::capabilities_from_rapp(&[0], 0).is_err());
-        assert!(crate::task::user::capabilities_from_rapp(&[31], 0).is_err());
+        assert!(crate::task::user::capabilities_from_rapp(&[33], 0).is_err());
+        assert!(crate::task::user::capabilities_from_rapp(&[44], 0).is_err());
         assert!(crate::task::user::capabilities_from_rapp(&[999], 0).is_err());
+
+        // A platform-publisher-gated declarable id is refused for an ordinary
+        // publisher, so a manifest is never a second route to device-wide
+        // authority.
+        assert!(
+            crate::task::user::capabilities_from_rapp(&[41], 0).is_err(),
+            "id 41 must be refused for a non-platform publisher"
+        );
+
+        // The ids a manifest may not declare are refused for every publisher,
+        // a platform one included: a manifest is not a route to consent-gated
+        // or per-app-minted authority.
+        for refused in [33u16, 34, 35, 36, 37, 38, 39, 43] {
+            assert!(
+                crate::task::user::capabilities_from_rapp(&[refused], 0).is_err(),
+                "id {} must be refused for an ordinary publisher",
+                refused
+            );
+            assert!(
+                crate::task::user::capabilities_from_rapp_with_trust(&[refused], 0, true).is_err(),
+                "id {} must be refused even for a platform publisher",
+                refused
+            );
+        }
     }
 
     #[test]

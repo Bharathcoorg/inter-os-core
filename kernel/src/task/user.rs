@@ -846,6 +846,42 @@ pub(crate) fn capabilities_from_rapp_with_trust(
             29 => (CapabilityType::MemoryHeap, Rights::READ | Rights::WRITE, 0),
             // 30 is the thread spawning and thread-local storage capability ("process.threads").
             30 => (CapabilityType::ProcessThreads, Rights::INVOKE, 0),
+            // 31..=32 and 40..=42 are the extension that names the kernel's
+            // own capability types. WHY an extension at all: the kernel
+            // already enforces every one of these authorities
+            // (`CapabilityType::from_raw` accepts them), but a signed manifest
+            // had no way to name them, so the only way for a package to hold
+            // one was for the kernel to mint it at spawn time. The extension
+            // gives the container the name and keeps the enforcement where it
+            // already was: these are the same types, the same rights and the
+            // same object scopes the enforcing syscall checks, not a second
+            // and weaker authority.
+            //
+            // WHY the ladder has holes here: ids 33..=39 and 43 are minted by
+            // the kernel for audited built-in clients or are consent-gated at
+            // runtime, so a manifest may not declare them at all and there is
+            // no arm for them here. A manifest is never a second route around
+            // a person's consent.
+            //
+            // 31 is the on-device inference service ("ai.inference"); the
+            // inference syscall authorises INVOKE and READ against it.
+            31 => (CapabilityType::InferenceService, Rights::READ | Rights::INVOKE, 0),
+            // 32 is the system semantic search service ("search.service");
+            // the search syscall authorises READ and INVOKE against it.
+            32 => (CapabilityType::SearchService, Rights::READ | Rights::INVOKE, 0),
+            // 40 is the AI model resource namespace ("ai.resource_discovery"):
+            // the right to look a model up and to ask the device to load or
+            // unload one.
+            40 => (CapabilityType::AiResourceDiscovery, Rights::READ | Rights::INVOKE, 0),
+            // 41 is the package registry ("package.install"): the right to
+            // register and install packages. Platform-publisher-gated, because
+            // the registry is device-wide state.
+            41 => (CapabilityType::PackageInstall, Rights::READ | Rights::WRITE, 0),
+            // 42 is the compositor surface factory ("surface.create"): the
+            // right to create and present an application-owned surface. It is
+            // scoped to surfaces the caller owns, which is why it is not
+            // device-wide and is not gated.
+            42 => (CapabilityType::SurfaceCreate, Rights::WRITE, 0),
             _ => return Err("Unknown RAPP v2 capability"),
         };
         caps.insert(Capability {
@@ -2818,11 +2854,18 @@ mod tests {
             assert_ne!(cap.object_id, 0, "sensitive grant must be scoped, not whole-bus");
         }
 
-        // Sweep the whole manifest id space under trust: no slot may ever carry
-        // ProcessSpawn or ProcessKill, and any HardwarePortIo must be scoped to a
-        // non-zero object (never the unscoped whole-bus object 0). A camera
-        // request must therefore never yield whole-bus port I/O.
-        let all: alloc::vec::Vec<u16> = (1..=30).collect();
+        // Sweep the whole declarable manifest id space under trust: no slot may
+        // ever carry ProcessSpawn or ProcessKill, and any HardwarePortIo must
+        // be scoped to a non-zero object (never the unscoped whole-bus object
+        // 0). A camera request must therefore never yield whole-bus port I/O.
+        //
+        // WHY the bound is read from the ABI rather than written here: the
+        // declarable id space is the contiguous ladder plus the extension
+        // list, and a sweep that stopped at the old bound would quietly leave
+        // the extension ids untested.
+        let all: alloc::vec::Vec<u16> = (1..=crate::package::rapp::RAPP_CONTIGUOUS_CAPABILITY_ID_MAX)
+            .chain(crate::package::rapp::RAPP_EXTENSION_CAPABILITY_IDS.iter().copied())
+            .collect();
         let full = capabilities_from_rapp_with_trust(&all, 0x1234, true)
             .expect("full trusted manifest must convert");
         for slot in 0..full.capacity() {
@@ -2833,6 +2876,53 @@ mod tests {
                     assert_ne!(cap.object_id, 0, "port I/O at slot {slot} must be scoped");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn the_extension_ids_mint_the_capability_the_kernel_enforces() {
+        // WHY this test: ids 31, 32, 40, 41 and 42 name the kernel's own
+        // capability types, so the manifest grant must carry the same type,
+        // the same rights and the same object scope the enforcing syscall
+        // checks. A grant that named the right type with the wrong rights
+        // would be authority the kernel then refuses, and a grant with the
+        // wrong object scope would be authority over the wrong thing.
+        use crate::capability::{CapabilityType, Rights};
+        let cases: &[(u16, CapabilityType, Rights, u64)] = &[
+            (31, CapabilityType::InferenceService, Rights::READ | Rights::INVOKE, 0),
+            (32, CapabilityType::SearchService, Rights::READ | Rights::INVOKE, 0),
+            (40, CapabilityType::AiResourceDiscovery, Rights::READ | Rights::INVOKE, 0),
+            (41, CapabilityType::PackageInstall, Rights::READ | Rights::WRITE, 0),
+            (42, CapabilityType::SurfaceCreate, Rights::WRITE, 0),
+        ];
+        for &(id, cap_type, rights, object_id) in cases {
+            let table = capabilities_from_rapp_with_trust(&[id], 0x1234, true)
+                .expect("a trusted manifest must mint the extension capability");
+            let cap = table.get(0).expect("slot 0 for the requested id");
+            assert_eq!(cap.cap_type, cap_type, "id {} must mint the named type", id);
+            assert_eq!(cap.rights, rights, "id {} must carry the enforced rights", id);
+            assert_eq!(cap.object_id, object_id, "id {} must carry the enforced scope", id);
+        }
+    }
+
+    #[test]
+    fn the_minter_refuses_every_id_the_manifest_may_not_declare() {
+        // WHY these ids: 33..=39 and 43 are audited per-app grants,
+        // consent-gated authority or authority with no consumer. The kernel
+        // mints the first two kinds itself for the clients it audited, and a
+        // manifest must not be a second route to them -- so the minter has no
+        // arm for any of them and refuses them for every publisher.
+        for id in [33u16, 34, 35, 36, 37, 38, 39, 43] {
+            assert!(
+                capabilities_from_rapp(&[id], 0x1234).is_err(),
+                "id {} must be refused for an ordinary publisher",
+                id
+            );
+            assert!(
+                capabilities_from_rapp_with_trust(&[id], 0x1234, true).is_err(),
+                "id {} must be refused even for a platform publisher",
+                id
+            );
         }
     }
 

@@ -100,6 +100,41 @@ RAPP_CAPABILITY_IDS = {
     # the mixer/feedback control object: a player needs exactly the authority
     # to open, feed and close the PCM stream, not system audio policy.
     "CAP_AUDIO_STREAM": 28,
+    # Reading the pixels of another task's display surface. The task switcher
+    # needs this and nothing else does, so it is named on its own rather than
+    # folded into framebuffer authority.
+    "CAP_SURFACE_CAPTURE": 27,
+    # Anonymous memory mapping and userspace heap management.
+    "CAP_MEMORY_HEAP": 29,
+    # Spawning execution threads and managing thread-local storage.
+    "CAP_PROCESS_THREADS": 30,
+
+    # The extension ids 31, 32, 40, 41 and 42 name the kernel's own capability
+    # types. They are the same types, rights and object scopes the enforcing
+    # syscalls check -- a manifest that names one asks for authority the device
+    # can already grant and already audits, rather than for a second, weaker
+    # authority of its own.
+    #
+    # WHY the names below are the kernel's names: the canonical spelling of a
+    # capability is the one the kernel prints and enforces, and a host alias
+    # that renamed it would be a second spelling for the same authority.
+    #
+    # WHY this ladder has holes: the kernel's manifest parser accepts exactly
+    # 1..=32 plus 40, 41 and 42. The kernel also knows ids 33..=39 and 43,
+    # but no signed manifest may declare them: 33 agent.task and 34
+    # voice.service are consent-gated per tool at runtime, 35 audio.capture
+    # is the microphone itself, 36 webview.bridge binds native callbacks into
+    # an untrusted script context (and 37 webview.service has no enforcement
+    # site at all), 38 crypto.entropy and 39 tls.trust.read are minted by the
+    # kernel per audited built-in app, and 43 ota.management is the update
+    # authority, which has no guest consumer and must not be obtainable. A
+    # host surface that offered one of them would mint a manifest the kernel
+    # refuses.
+    "CAP_AI_INFERENCE": 31,            # ai.inference: the on-device inference service.
+    "CAP_SEARCH_SERVICE": 32,         # search.service: the system semantic search service.
+    "CAP_AI_RESOURCE_DISCOVERY": 40,  # ai.resource_discovery: the AI model resource namespace.
+    "CAP_PACKAGE_INSTALL": 41,        # package.install: the device-wide package registry.
+    "CAP_SURFACE_CREATE": 42,         # surface.create: application-owned compositor surfaces.
 
     # Template-facing aliases.
     #

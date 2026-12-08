@@ -311,8 +311,10 @@ impl SensitivePermission {
     /// consent identity alone cannot reach the manifest grant. This mapping lets
     /// the revocation boundary find the manifest grant by its resource object.
     ///
-    /// RAPP v2 id 19 (POWER) has no consent permission, so it is not revocable
-    /// through this boundary; it is revoked only when the task exits.
+    /// RAPP v2 id 19 (POWER) reaches the power control object through the
+    /// manifest's scoped SystemControl grant, but no consent permission names
+    /// power, so that grant is not revocable through this boundary; it is
+    /// revoked only when the task exits.
     pub fn manifest_control_object(&self) -> Option<u64> {
         match self {
             Self::TelephonyModem => Some(crate::services::SERVICE_TELEPHONY_CONTROL_OBJECT),

@@ -91,12 +91,28 @@ class ImportRefusedError(RuntimeError):
 
 
 # -----------------------------------------------------------------------------
-# RAPP v2 manifest capability ladder (ids 1..=30).
+# RAPP manifest capability ladder (ids 1..=32 plus 40, 41 and 42).
 #
-# Pinned to kernel/src/capability/mod.rs (CapabilityType::to_raw),
-# kernel/src/task/user.rs (capabilities_from_rapp_with_trust) and
-# docs/RAPP_FORMAT.md section 3. Package verification accepts 1..=30 only
-# (kernel/src/package/rapp.rs, parse_rapp).
+# Pinned to kernel/src/capability/mod.rs (CapabilityType::to_raw / from_raw),
+# kernel/src/task/user.rs (capabilities_from_rapp_with_trust),
+# kernel/src/package/rapp.rs (parse_rapp) and docs/RAPP_FORMAT.md section 3.
+#
+# ids 1..=30 are the original ladder. ids 31, 32, 40, 41 and 42 are the
+# extension that names the kernel's OWN capability types, so a manifest can ask
+# for authority the device already knows how to check instead of authority the
+# device only mints. 41 package.install is device-wide state, so the kernel
+# gates it behind a platform publisher (kernel/src/package/rapp.rs,
+# requires_platform_publisher).
+#
+# WHY the ladder has holes: the kernel's manifest parser accepts exactly
+# 1..=32 plus 40, 41 and 42, so this table carries no name for the ids the
+# kernel knows but no manifest may declare: 33 agent.task and 34 voice.service
+# are consent-gated per tool at runtime, 35 audio.capture is the microphone
+# itself, 36 webview.bridge binds native callbacks into an untrusted script
+# context (and 37 webview.service has no enforcement site), 38 crypto.entropy
+# and 39 tls.trust.read are minted by the kernel per audited built-in app, and
+# 43 ota.management is the update authority, which has no guest consumer and
+# must not be obtainable.
 #
 # This is the MANIFEST id space, NOT the consent id space. In the kernel raw type
 # space 4 is HardwarePortIo, 7 is ProcessSpawn and 8 is ProcessKill. In the
@@ -136,10 +152,23 @@ RAPP_MANIFEST_CAPABILITY_NAMES = {
     28: "AudioStream",
     29: "MemoryHeap",
     30: "ProcessThreads",
+    # 31, 32, 40..=42: the extension that names the kernel's own capability types.
+    31: "InferenceService",
+    32: "SearchService",
+    40: "AiResourceDiscovery",
+    41: "PackageInstall",
+    42: "SurfaceCreate",
 }
 
+# The declarable manifest ladder has holes: the kernel's parser accepts
+# 1..=32 plus the three extension ids 40, 41 and 42, and refuses every other
+# value (33..=39 and 43). MIN and MAX bound the table; they are not a range
+# check, because ids 33..=39 lie inside the bounds and are still refused.
 MANIFEST_CAPABILITY_MIN = 1
-MANIFEST_CAPABILITY_MAX = 30
+MANIFEST_CAPABILITY_MAX = 42
+
+# The ids the kernel's manifest parser accepts alongside the base range.
+MANIFEST_CAPABILITY_EXTENSION_IDS = (40, 41, 42)
 
 # Consent-broker permission ids (kernel/src/capability/permission.rs:37-85).
 # These are granted by a user consent prompt at runtime and are NEVER written
@@ -169,8 +198,17 @@ SENSITIVE_PERMISSION_NAMES = {
 
 
 def is_manifest_capability(cid):
-    """True when cid is inside the RAPP v2 manifest ladder the kernel accepts."""
-    return isinstance(cid, int) and MANIFEST_CAPABILITY_MIN <= cid <= MANIFEST_CAPABILITY_MAX
+    """True when cid is inside the RAPP manifest ladder the kernel accepts.
+
+    WHY this is not a range check: the declarable ladder is 1..=32 plus the
+    extension ids 40, 41 and 42, so ids 33..=39 and 43 sit inside the bounds
+    and are still refused by the kernel's parser.
+    """
+    if not isinstance(cid, int) or isinstance(cid, bool):
+        return False
+    if MANIFEST_CAPABILITY_MIN <= cid <= 32:
+        return True
+    return cid in MANIFEST_CAPABILITY_EXTENSION_IDS
 
 
 # -----------------------------------------------------------------------------
@@ -367,9 +405,11 @@ def encode_rapp_v2(app_id, version, arch_code, cap_ids, payload_bytes, priv_key=
     for cid in caps:
         if not is_manifest_capability(cid):
             raise ImportRefusedError(
-                f"capability {cid} is outside the RAPP v2 manifest ladder (1..=30); "
+                f"capability {cid} is outside the RAPP manifest ladder "
+                f"(1..=32 plus {', '.join(str(i) for i in MANIFEST_CAPABILITY_EXTENSION_IDS)}); "
                 "the kernel rejects it in parse_rapp's manifest capability check "
-                "(!(1..=30).contains(&cap), kernel/src/package/rapp.rs)"
+                "(the literal range 1..=32 plus the extension ids 40, 41 and 42, "
+                "kernel/src/package/rapp.rs)"
             )
     if priv_key is None:
         pub_key_bytes = b"\0" * 32

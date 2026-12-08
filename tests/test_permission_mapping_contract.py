@@ -33,6 +33,9 @@ The authoritative sources read here are:
                                          the consent policy derived from ids.
   * kernel/src/capability/permission.rs -- SensitivePermission, the consent id
                                          space, and the objects it mints.
+  * kernel/src/package/rapp.rs        -- the declarable manifest ladder: the
+                                         literal range 1..=32 plus the
+                                         extension ids 40, 41 and 42.
 
 The mappers under test:
   * sdk/go/rapp/builder.go        (webPermissionGrants)
@@ -63,6 +66,7 @@ KERNEL_MINTER = ROOT / "kernel" / "src" / "task" / "user.rs"
 KERNEL_CAP_TABLE = ROOT / "kernel" / "src" / "capability" / "mod.rs"
 KERNEL_POLICY = ROOT / "kernel" / "src" / "package" / "dependency.rs"
 KERNEL_CONSENT = ROOT / "kernel" / "src" / "capability" / "permission.rs"
+KERNEL_RAPP = ROOT / "kernel" / "src" / "package" / "rapp.rs"
 GO_BUILDER = ROOT / "sdk" / "go" / "rapp" / "builder.go"
 GO_TYPES = ROOT / "sdk" / "go" / "rapp" / "types.go"
 TS_BUILDER = ROOT / "sdk" / "typescript" / "src" / "builder.ts"
@@ -72,10 +76,52 @@ TS_BUILDER = ROOT / "sdk" / "typescript" / "src" / "builder.ts"
 # microphone or location authority in the manifest id space.
 FORBIDDEN_MANIFEST_IDS = frozenset({4, 7, 8})
 
+# The ids a signed manifest may declare: the kernel's manifest parser accepts
+# the literal range 1..=32 plus the three extension ids 40, 41 and 42
+# (kernel/src/package/rapp.rs, parse_rapp).
+DECLARABLE_MANIFEST_IDS = frozenset(range(1, 33)) | {40, 41, 42}
+
+# The ids the kernel knows but no manifest may declare: 33 agent.task and 34
+# voice.service are consent-gated per tool at runtime, 35 audio.capture is the
+# microphone itself, 36 webview.bridge binds native callbacks into an
+# untrusted script context (and 37 webview.service has no enforcement site),
+# 38 crypto.entropy and 39 tls.trust.read are minted by the kernel per
+# audited built-in app, and 43 ota.management is the update authority, which
+# has no guest consumer and must not be obtainable.
+NON_DECLARABLE_MANIFEST_IDS = frozenset({33, 34, 35, 36, 37, 38, 39, 43})
+
+# Manifest ids the kernel gates behind a platform publisher among the ones that
+# are still declarable (kernel/src/package/rapp.rs,
+# requires_platform_publisher). 41 package.install is device-wide state, so no
+# web permission prompt may buy it. The ids 33..=39 and 43 are not declarable
+# at all: the kernel's parser refuses them before a publisher is consulted.
+PLATFORM_PUBLISHER_GATED_IDS = frozenset({41})
+
 
 # ---------------------------------------------------------------------------
 # Kernel-side parsers
 # ---------------------------------------------------------------------------
+def kernel_contiguous_capability_max():
+    """The kernel's contiguous manifest ladder bound (RAPP_CONTIGUOUS_CAPABILITY_ID_MAX)."""
+    text = KERNEL_RAPP.read_text(encoding="utf-8")
+    m = re.search(r"pub const RAPP_CONTIGUOUS_CAPABILITY_ID_MAX:\s*u16\s*=\s*(\d+)\s*;", text)
+    if m is None:
+        raise AssertionError("the kernel no longer states RAPP_CONTIGUOUS_CAPABILITY_ID_MAX")
+    return int(m.group(1))
+
+
+def kernel_extension_capability_ids():
+    """The manifest ids the kernel declares after the contiguous ladder."""
+    text = KERNEL_RAPP.read_text(encoding="utf-8")
+    m = re.search(
+        r"pub const RAPP_EXTENSION_CAPABILITY_IDS:\s*\[\s*u16\s*;\s*\d+\s*\]\s*=\s*\[([^\]]*)\]",
+        text,
+    )
+    if m is None:
+        raise AssertionError("the kernel no longer states RAPP_EXTENSION_CAPABILITY_IDS")
+    return tuple(int(token) for token in re.findall(r"\d+", m.group(1)))
+
+
 def kernel_minter_table():
     """id -> (CapabilityType variant, rights expression, object expression)."""
     text = KERNEL_MINTER.read_text(encoding="utf-8")
@@ -310,6 +356,40 @@ def node_typescript_grants():
         return None
 
 
+def node_typescript_manifest_bounds():
+    """Executes the TypeScript SDK's own ladder check under Node.
+
+    Returns (max, accepts_42, accepts_40, accepts_41, refuses_33, refuses_43,
+    refuses_0), or None when Node cannot run .ts directly, so the static parse
+    remains the checked path.
+    """
+    node = shutil.which("node")
+    if not node:
+        return None
+    script = (
+        "const m = await import(%s);"
+        "process.stdout.write(JSON.stringify([m.MANIFEST_CAPABILITY_MAX,"
+        "m.isManifestCapability(42),m.isManifestCapability(40),m.isManifestCapability(41),"
+        "m.isManifestCapability(33),m.isManifestCapability(43),m.isManifestCapability(0)]));"
+    ) % json.dumps(TS_BUILDER.as_uri())
+    try:
+        res = subprocess.run(
+            [node, "--input-type=module", "-e", script],
+            capture_output=True, text=True, timeout=120,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if res.returncode != 0:
+        return None
+    try:
+        out = json.loads(res.stdout)
+    except ValueError:
+        return None
+    if not isinstance(out, list) or len(out) != 7:
+        return None
+    return tuple(out)
+
+
 class TestPermissionMappingContract(unittest.TestCase):
     """C2: one authoritative web-permission mapping, fail-closed on unknown."""
 
@@ -448,11 +528,21 @@ class TestPermissionMappingContract(unittest.TestCase):
                 )
 
     def test_11_every_emitted_id_is_inside_the_kernel_manifest_ladder(self):
+        declarable = set(DECLARABLE_MANIFEST_IDS)
         for name, table in (("go", self.go), ("typescript", self.ts), ("python", self.py)):
             for key, (ids, _) in table.items():
                 for cid in ids:
                     self.assertIn(cid, self.minter, f"{name}: {key!r} emits id {cid} the kernel cannot mint")
-                    self.assertTrue(1 <= cid <= 30, f"{name}: {key!r} emits out-of-ladder id {cid}")
+                    self.assertIn(cid, declarable, f"{name}: {key!r} emits out-of-ladder id {cid}")
+                    # The extension ids the kernel gates behind a platform
+                    # publisher (41 package.install) are device-wide authority:
+                    # a web permission prompt must never buy one, and a
+                    # third-party manifest that names one is refused by the
+                    # kernel.
+                    self.assertNotIn(
+                        cid, PLATFORM_PUBLISHER_GATED_IDS,
+                        f"{name}: {key!r} emits platform-publisher-gated id {cid}",
+                    )
 
     def test_12_consent_ids_are_real_sensitive_permissions(self):
         valid = set(self.consent.values())
@@ -464,7 +554,7 @@ class TestPermissionMappingContract(unittest.TestCase):
     # -- fail closed ---------------------------------------------------------
     def test_13_python_unknown_permission_is_refused(self):
         for unknown in ("", "   ", "totally-unknown", "admin", "root", "shell", "debugger",
-                        "camera;rm -rf /", "CAMERA_EXTRA", "network-all", "0", "31", "999"):
+                        "camera;rm -rf /", "CAMERA_EXTRA", "network-all", "0", "44", "999"):
             with self.assertRaises(port_web.ImportRefusedError, msg=f"unknown {unknown!r} was not refused"):
                 port_web.map_web_permission(unknown)
 
@@ -514,29 +604,41 @@ class TestPermissionMappingContract(unittest.TestCase):
         self.assertEqual(res.stdout.strip(), "THREW", "TS mapper did not throw for an unknown permission")
 
     def test_17_python_manifest_encoding_rejects_out_of_ladder_ids(self):
-        for bad in (0, 31, 39, 999):
+        # WHY these ids: 0, 44, 45 and 999 are outside the whole ladder, and
+        # 33..=39 and 43 are ids the kernel knows but refuses in a manifest --
+        # consent-gated agent and voice authority, the microphone, the webview
+        # bridge and service, the kernel-minted entropy and TLS-trust grants,
+        # and the update authority with no guest consumer.
+        for bad in (0, 33, 34, 35, 36, 37, 38, 39, 43, 44, 45, 999):
             with self.assertRaises(port_web.ImportRefusedError):
                 port_web.encode_rapp_v2("org.interos.contract", "1.0.0", 3, [bad], b"payload")
+        # The extension ids are declarable and must encode.
+        for good in (40, 41, 42):
+            port_web.encode_rapp_v2("org.interos.contract", "1.0.0", 3, [good], b"payload")
 
     # -- the SDK tables can express the correct grants -----------------------
     def test_18_go_capability_table_extends_past_18_and_matches_the_kernel(self):
         consts = go_constants("CapabilityType")
         by_value = {v: k for k, v in consts.items()}
-        for cid in range(19, 31):
+        for cid in sorted(DECLARABLE_MANIFEST_IDS):
             self.assertIn(cid, by_value, f"Go SDK cannot express manifest id {cid}")
         # 19..23 are all SystemControl, distinguished by their service object.
         for cid, obj in ((19, "POWER"), (20, "TELEPHONY"), (21, "AUDIO"), (22, "CAMERA"), (23, "SENSOR")):
             self.assertEqual(self.minter[cid][0], "SystemControl")
             self.assertIn(f"SERVICE_{obj}_CONTROL_OBJECT", self.minter[cid][2])
             self.assertTrue(by_value[cid].startswith("CapSystemControl"), by_value[cid])
-        # 24..30 carry the kernel's own variant names.
-        for cid in range(24, 31):
+        # 24..=32 and 40..=42 carry the kernel's own variant names.
+        for cid in sorted(set(range(24, 33)) | {40, 41, 42}):
             variant = self.minter[cid][0]
             self.assertEqual(self.raw[variant], cid)
             self.assertEqual(by_value[cid], "Cap" + variant, f"Go name for id {cid} does not match the kernel")
         self.assertEqual(consts["CapHardwarePortIo"], 4)
         self.assertEqual(consts["CapProcessSpawn"], 7)
         self.assertEqual(consts["CapProcessKill"], 8)
+        # The SDK must not name an id no manifest may declare: a constant for
+        # one of those would let a builder emit a manifest the kernel refuses.
+        for cid in sorted(NON_DECLARABLE_MANIFEST_IDS):
+            self.assertNotIn(cid, by_value, f"Go SDK names the non-declarable manifest id {cid}")
 
     def test_19_go_consent_table_matches_the_kernel_permission_enum(self):
         consts = go_constants("SensitivePermission")
@@ -548,29 +650,76 @@ class TestPermissionMappingContract(unittest.TestCase):
     def test_20_typescript_capability_table_extends_past_18_and_matches_the_kernel(self):
         manifest, consent = ts_constants()
         by_value = {v: k for k, v in manifest.items()}
-        for cid in range(1, 31):
+        for cid in sorted(DECLARABLE_MANIFEST_IDS):
             self.assertIn(cid, by_value, f"TypeScript SDK cannot express manifest id {cid}")
-        for cid in range(24, 31):
+        for cid in sorted(set(range(24, 33)) | {40, 41, 42}):
             self.assertEqual(by_value[cid], self.minter[cid][0], f"TS name for id {cid} differs")
         for cid, obj in ((19, "Power"), (20, "Telephony"), (21, "Audio"), (22, "Camera"), (23, "Sensor")):
             self.assertEqual(by_value[cid], "SystemControl" + obj)
         self.assertEqual(manifest["HardwarePortIo"], 4)
         self.assertEqual(manifest["ProcessSpawn"], 7)
         self.assertEqual(manifest["ProcessKill"], 8)
+        # The SDK must not name an id no manifest may declare: an entry for one
+        # of those would let a builder emit a manifest the kernel refuses.
+        for cid in sorted(NON_DECLARABLE_MANIFEST_IDS):
+            self.assertNotIn(cid, by_value, f"TypeScript SDK names the non-declarable manifest id {cid}")
         for variant, cid in self.consent.items():
             self.assertIn(variant, consent, f"TS SDK is missing consent permission {variant}")
             self.assertEqual(consent[variant], cid)
 
     def test_21_sdk_ladder_bounds_match_package_verification(self):
-        rapp = (ROOT / "kernel" / "src" / "package" / "rapp.rs").read_text(encoding="utf-8")
-        self.assertIn("if !(1..=30).contains(&cap)", rapp)
-        self.assertIn("ManifestCapabilityMax CapabilityType = 30", GO_TYPES.read_text(encoding="utf-8"))
+        rapp = KERNEL_RAPP.read_text(encoding="utf-8")
+        # The kernel's own bound: the contiguous ladder and the ids it
+        # declares after that range.
+        self.assertIn("RAPP_CONTIGUOUS_CAPABILITY_ID_MAX: u16 = 32", rapp)
+        self.assertIn("RAPP_EXTENSION_CAPABILITY_IDS: [u16; 3] = [40, 41, 42]", rapp)
+        self.assertEqual(kernel_contiguous_capability_max(), 32)
+        self.assertEqual(kernel_extension_capability_ids(), (40, 41, 42))
+        # The parser writes the range as a literal, so the bound the security
+        # contracts read out of the source is visible rather than implied.
+        self.assertIn("(1..=32).contains(&cap)", rapp)
+        self.assertIn("RAPP_EXTENSION_CAPABILITY_IDS.contains(&cap)", rapp)
+        # Every SDK surface stops where the kernel stops.
+        go_src = GO_TYPES.read_text(encoding="utf-8")
+        self.assertIn("ManifestCapabilityMax CapabilityType = 42", go_src)
         ts = TS_BUILDER.read_text(encoding="utf-8")
-        self.assertIn("export const MANIFEST_CAPABILITY_MAX = 30", ts)
-        self.assertEqual(port_web.MANIFEST_CAPABILITY_MAX, 30)
-        self.assertTrue(port_web.is_manifest_capability(30))
-        self.assertFalse(port_web.is_manifest_capability(31))
+        self.assertIn("export const MANIFEST_CAPABILITY_MAX = 42", ts)
+        self.assertEqual(port_web.MANIFEST_CAPABILITY_MAX, 42)
+        # The Go check is not a plain range: it states the contiguous bound and
+        # consults the extension ids.
+        go_check = go_src[go_src.index("func IsManifestCapability"):]
+        go_check = go_check[:go_check.index("\n}\n")]
+        self.assertIn("32", go_check, "the Go ladder check must state the contiguous bound")
+        self.assertIn("ManifestCapabilityExtensionIds", go_check,
+                      "the Go ladder check must consult the extension ids")
+        # 42 is accepted; 33 (agent.task) and 43 (ota.management) are not, and
+        # neither is 0 or the first id above the table.
+        self.assertTrue(port_web.is_manifest_capability(40))
+        self.assertTrue(port_web.is_manifest_capability(41))
+        self.assertTrue(port_web.is_manifest_capability(42))
+        self.assertFalse(port_web.is_manifest_capability(33))
+        self.assertFalse(port_web.is_manifest_capability(38))
+        self.assertFalse(port_web.is_manifest_capability(39))
+        self.assertFalse(port_web.is_manifest_capability(43))
+        self.assertFalse(port_web.is_manifest_capability(44))
         self.assertFalse(port_web.is_manifest_capability(0))
+        # The Python encoder agrees with its own bound.
+        port_web.encode_rapp_v2("org.interos.contract", "1.0.0", 3, [42], b"payload")
+        for bad in (0, 33, 43, 44):
+            with self.assertRaises(port_web.ImportRefusedError):
+                port_web.encode_rapp_v2("org.interos.contract", "1.0.0", 3, [bad], b"payload")
+        # The TypeScript SDK's own check, executed when Node can run .ts.
+        executed = node_typescript_manifest_bounds()
+        if executed is not None:
+            self.assertEqual(executed[0], 42, "the executed TypeScript bound is not 42")
+            self.assertTrue(executed[1], "the executed TypeScript ladder refuses 42")
+            self.assertTrue(executed[2], "the executed TypeScript ladder refuses 40")
+            self.assertTrue(executed[3], "the executed TypeScript ladder refuses 41")
+            self.assertFalse(executed[4], "the executed TypeScript ladder accepts 33")
+            self.assertFalse(executed[5], "the executed TypeScript ladder accepts 43")
+            self.assertFalse(executed[6], "the executed TypeScript ladder accepts 0")
+        else:
+            self.skipTest("Node cannot execute .ts directly here; static parse is the checked path")
 
     def test_22_python_consent_names_match_the_kernel_enum(self):
         for variant, cid in self.consent.items():
@@ -580,7 +729,14 @@ class TestPermissionMappingContract(unittest.TestCase):
             )
 
     def test_23_python_manifest_names_match_the_kernel_variants(self):
-        for cid, (variant, _rights, _obj) in self.minter.items():
+        raw_by_id = {raw: variant for variant, raw in self.raw.items()}
+        for cid in sorted(DECLARABLE_MANIFEST_IDS):
+            if cid in self.minter:
+                variant = self.minter[cid][0]
+            else:
+                # 4/7/8 are shaped through the consent space by the minter, so
+                # the kernel's own type name for them comes from the raw table.
+                variant = raw_by_id[cid]
             expected = port_web.RAPP_MANIFEST_CAPABILITY_NAMES.get(cid)
             self.assertIsNotNone(expected, f"port_web has no name for manifest id {cid}")
             if cid in (19, 20, 21, 22, 23):
@@ -589,6 +745,14 @@ class TestPermissionMappingContract(unittest.TestCase):
                 self.assertEqual(variant, "SystemControl")
             else:
                 self.assertEqual(expected, variant, f"port_web name for id {cid} differs from the kernel")
+        # The name tables carry no name for an id no manifest may declare: a
+        # name for one of those would let the tooling mint a manifest the
+        # kernel refuses.
+        for cid in sorted(NON_DECLARABLE_MANIFEST_IDS):
+            self.assertNotIn(
+                cid, port_web.RAPP_MANIFEST_CAPABILITY_NAMES,
+                f"port_web names the non-declarable manifest id {cid}",
+            )
 
 
 if __name__ == "__main__":

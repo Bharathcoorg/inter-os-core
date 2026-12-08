@@ -1,0 +1,21 @@
+{
+  "id": "org.interos.vault",
+  "name": "Vault",
+  "version": "1.0.0",
+  "category": "Work",
+  "description": "Vault that seals and opens raw storage sectors with keys the kernel refuses to export.",
+  "icon": "VAULT",
+  "entrypoint": {
+    "backend": "bin/vault.elf"
+  },
+  "permissions": [
+    "CAP_LOGGING",
+    "CAP_FRAMEBUFFER",
+    "CAP_EVENT_POLL",
+    "CAP_FILESYSTEM_READ",
+    "CAP_FILESYSTEM_WRITE",
+    "CAP_STORAGE_RAW",
+    "CAP_SURFACE_CREATE"
+  ],
+  "min_sdk_version": "0.1.0"
+}

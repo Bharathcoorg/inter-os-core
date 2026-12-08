@@ -15,7 +15,11 @@
     "CAP_FILESYSTEM_READ",
     "CAP_FILESYSTEM_WRITE",
     "CAP_REALTIME_CLOCK",
-    "CAP_CONTENT_INDEX"
+    "CAP_CONTENT_INDEX",
+    "CAP_AI_INFERENCE",
+    "CAP_IPC_SEND",
+    "CAP_SEARCH_SERVICE",
+    "CAP_SURFACE_CREATE"
   ],
   "intents": {
     "mime": [

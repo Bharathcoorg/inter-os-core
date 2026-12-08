@@ -4,6 +4,7 @@
   "version": "1.0.0",
   "category": "media",
   "description": "Native InterOS video and media player with banded scanout and playback controls.",
+  "icon": "VID",
   "entrypoint": {
     "backend": "bin/video_player.elf"
   },
@@ -13,7 +14,9 @@
     "CAP_EVENT_POLL",
     "CAP_FILESYSTEM_READ",
     "CAP_FILESYSTEM_WRITE",
-    "CAP_AUDIO_STREAM"
+    "CAP_AUDIO_STREAM",
+    "CAP_SURFACE_CREATE",
+    "CAP_TIMER"
   ],
   "intents": {
     "mime": [

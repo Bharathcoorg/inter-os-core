@@ -9125,7 +9125,6 @@ pub fn sys_service_package_launch(cap_slot: usize, path: &str) -> Result<crate::
 
 pub fn sys_service_heartbeat(service_id: u8) -> Result<(), SyscallResult> {
     crate::serial::service_serial_commands();
-    let task_id = SCHEDULER.lock().current_task_id().ok_or(SyscallResult::PermissionDenied)?;
     let id = match service_id {
         1 => crate::services::ServiceId::Display, 2 => crate::services::ServiceId::Input,
         3 => crate::services::ServiceId::Storage, 4 => crate::services::ServiceId::Network,
@@ -9135,6 +9134,27 @@ pub fn sys_service_heartbeat(service_id: u8) -> Result<(), SyscallResult> {
         12 => crate::services::ServiceId::Inference, 13 => crate::services::ServiceId::Search, 14 => crate::services::ServiceId::Agent, 15 => crate::services::ServiceId::Voice, 16 => crate::services::ServiceId::Keystore,
         _ => return Err(SyscallResult::InvalidArguments),
     };
+    let (task_id, is_manager) = {
+        let sched = SCHEDULER.lock();
+        let task = sched.current_task().ok_or(SyscallResult::PermissionDenied)?;
+        let task_id = task.id;
+        // WHY the manager authority is asked for here: a liveness report is a
+        // statement about the service registry, and the two callers the kernel
+        // trusts to make that statement are the service's own worker (the
+        // record binds the task that may speak for it) and the platform's
+        // service manager, which holds `SystemControl|INVOKE` bound to
+        // `SERVICE_MANAGER_OBJECT` -- the same authority
+        // `sys_service_recover_failed` and `sys_service_stop` demand. Every
+        // other task reaches the registry only through the worker path, where
+        // the record refuses a report from a task it does not name.
+        let is_manager = task.cap_table.authorize_object(CapabilityType::SystemControl, Rights::INVOKE, SERVICE_MANAGER_OBJECT);
+        (task_id, is_manager)
+    };
+    if is_manager {
+        return crate::services::heartbeat_as_supervisor(id).map_err(|e| {
+            if crate::services::is_contention(e) { SyscallResult::NotReady } else { SyscallResult::PermissionDenied }
+        });
+    }
     crate::services::heartbeat_for_task(id, task_id).map_err(|e| {
         if crate::services::is_contention(e) { SyscallResult::NotReady } else { SyscallResult::PermissionDenied }
     })

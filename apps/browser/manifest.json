@@ -18,7 +18,11 @@
     "CAP_NETWORK_SEND",
     "CAP_NETWORK_RECEIVE",
     "CAP_CONTENT_INDEX",
-    "CAP_CONTENT_INTENT"
+    "CAP_CONTENT_INTENT",
+    "CAP_PROCESS_SPAWN",
+    "CAP_SURFACE_CREATE",
+    "CAP_SYSTEM_CONTROL",
+    "CAP_TIMER"
   ],
   "intents": {
     "scheme": [

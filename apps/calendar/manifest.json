@@ -1,0 +1,25 @@
+{
+  "id": "org.interos.calendar",
+  "name": "Calendar",
+  "version": "1.0.0",
+  "category": "Work",
+  "description": "Calendar with month, week and day views, RTC-derived dates and encrypted agenda storage.",
+  "icon": "CAL",
+  "entrypoint": {
+    "backend": "bin/calendar.elf"
+  },
+  "permissions": [
+    "CAP_LOGGING",
+    "CAP_FRAMEBUFFER",
+    "CAP_EVENT_POLL",
+    "CAP_FILESYSTEM_READ",
+    "CAP_FILESYSTEM_WRITE",
+    "CAP_IPC_SEND",
+    "CAP_STORAGE_RAW",
+    "CAP_REALTIME_CLOCK",
+    "CAP_AI_INFERENCE",
+    "CAP_SEARCH_SERVICE",
+    "CAP_SURFACE_CREATE"
+  ],
+  "min_sdk_version": "0.1.0"
+}

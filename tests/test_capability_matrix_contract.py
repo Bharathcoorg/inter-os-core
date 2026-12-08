@@ -124,9 +124,15 @@ def test_every_capability_the_matrix_names_is_one_the_kernel_knows():
     # The "exercised but not declared" line of every application.
     for body in re.findall(r"^\*\*Exercised but not declared\*\*: (.+)$", text, re.M):
         used |= set(CAPABILITY_RE.findall(body))
+    # The "exercised but not declarable" line of every application.
+    for body in re.findall(r"^\*\*Exercised but not declarable\*\*: (.+)$", text, re.M):
+        used |= set(CAPABILITY_RE.findall(body))
     # The ambient-authority summary.
     summary = text.split("### Used but not declared (ambient authority)", 1)[1]
     used |= set(CAPABILITY_RE.findall(summary.split("###", 1)[0]))
+    # The kernel-minted grants summary.
+    grants = text.split("### Used but not declarable (kernel-minted grants)", 1)[1]
+    used |= set(CAPABILITY_RE.findall(grants.split("###", 1)[0]))
 
     unknown = sorted(
         name for name in used
@@ -137,26 +143,26 @@ def test_every_capability_the_matrix_names_is_one_the_kernel_knows():
     )
 
 
-def test_applications_without_a_manifest_are_named_as_such():
-    """An application with no manifest declares nothing, and the matrix says so."""
+def test_every_application_declares_a_manifest():
+    """An application with no manifest declares nothing, so there must be none."""
     text = matrix_text()
     without = [app for app in app_dirs() if not (APPS_DIR / app / "manifest.json").exists()]
+    assert not without, (
+        f"these applications declare no capability at all: {without}. A "
+        "container that names no authority is an application running on "
+        "authority the package never claimed."
+    )
 
     section = text.split("### Applications with no manifest", 1)
     assert len(section) == 2, "the matrix must have a no-manifest section"
     named = set(re.findall(r"^- `([a-z_0-9]+)`$", section[1], re.M))
-    assert named == set(without), (
-        f"the matrix names {sorted(named)} as having no manifest; the "
-        f"applications without one are {sorted(without)}"
+    assert not named, (
+        f"the matrix names {sorted(named)} as having no manifest, but every "
+        "application declares one"
     )
-
-    for app in without:
-        heading = text.split("## `%s`" % app, 1)
-        assert len(heading) == 2, f"the matrix must have a section for {app}"
-        body = heading[1].split("## `", 1)[0]
-        assert "no `manifest.json`" in body, (
-            f"the matrix's {app} section must say that it has no manifest"
-        )
+    assert "None." in section[1], (
+        "the matrix's no-manifest section must say that there are none"
+    )
 
 
 def test_the_gap_sections_agree_with_the_per_application_sections():
@@ -166,16 +172,48 @@ def test_the_gap_sections_agree_with_the_per_application_sections():
     assert len(gap_section) == 2, "the matrix must summarise the ambient-authority gaps"
     summary = gap_section[1].split("###", 1)[0]
     listed = set(re.findall(r"\*\*`([a-z_0-9]+)`\*\*", summary))
+    assert not listed, (
+        "the matrix names %s as exercising authority their manifest never "
+        "claimed, but every capability a manifest can name is declared"
+        % sorted(listed)
+    )
+    assert "None." in summary, (
+        "the matrix's ambient-authority section must say that there are none"
+    )
 
     reported = set()
     for app, body in re.findall(r"^## `([a-z_0-9]+)`$(.*?)(?=^## `|\Z)", text, re.M | re.S):
-        line = re.search(r"\*\*Exercised but not declared\*\*: (.+)", body)
-        if line and line.group(1).strip() != "none":
+        line = re.search(r"^\*\*Exercised but not declared\*\*: (.+)$", body, re.M)
+        assert line, f"the matrix's {app} section does not say what it exercises"
+        if line.group(1).strip() != "none":
             reported.add(app)
+    assert not reported, (
+        "these applications exercise a capability their manifest never "
+        f"declared: {sorted(reported)}"
+    )
 
-    assert listed == reported, (
-        "the gap summary names %s but the per-application sections report %s"
-        % (sorted(listed), sorted(reported))
+    grant_section = text.split("### Used but not declarable (kernel-minted grants)", 1)
+    assert len(grant_section) == 2, (
+        "the matrix must summarise the authority no manifest may name"
+    )
+    grants = set(
+        re.findall(
+            r"\*\*`([a-z_0-9]+)`\*\*",
+            grant_section[1].split("###", 1)[0],
+        )
+    )
+    minted = set()
+    for app, body in re.findall(r"^## `([a-z_0-9]+)`$(.*?)(?=^## `|\Z)", text, re.M | re.S):
+        line = re.search(r"^\*\*Exercised but not declarable\*\*: (.+)$", body, re.M)
+        assert line, (
+            f"the matrix's {app} section does not say which of its exercised "
+            "capabilities no manifest may name"
+        )
+        if line.group(1).strip() != "none":
+            minted.add(app)
+    assert grants == minted, (
+        "the kernel-minted grant summary names %s but the per-application "
+        "sections report %s" % (sorted(grants), sorted(minted))
     )
 
 
@@ -209,16 +247,28 @@ def test_the_structural_findings_are_still_true():
     for helper in ("fs_read_slot", "event_poll_slot", "rtc_slot"):
         assert helper in sdk, f"the SDK must still expose cap::{helper}"
 
-    # 3. `service_heartbeat` still performs no capability check.
-    start = syscalls.find("fn sys_service_heartbeat")
+    # 3. `service_heartbeat` now checks a capability before it speaks for a
+    #    service.
+    start = syscalls.find("pub fn sys_service_heartbeat")
     assert start != -1, "sys_service_heartbeat must still exist"
-    body = syscalls[start:syscalls.find("\n    }", start)]
-    assert "CapabilityType::" not in body, (
-        "sys_service_heartbeat now checks a capability: the matrix's finding "
-        "that liveness is ungated is stale and must be rewritten"
+    # WHY the whole function and not the first indented brace: the function
+    # opens with a match on the service id, and a search for the first
+    # "\n    }" would stop inside that match, before the capability check.
+    end = syscalls.find("\n}\n", start)
+    assert end != -1, "sys_service_heartbeat must still be a whole function"
+    body = syscalls[start:end]
+    assert "CapabilityType::" in body, (
+        "sys_service_heartbeat no longer checks a capability: the matrix's "
+        "finding that the liveness report is ungated must be rewritten"
+    )
+    assert "SERVICE_MANAGER_OBJECT" in body, (
+        "sys_service_heartbeat must ask for the service-manager authority"
+    )
+    assert "heartbeat_as_supervisor" in body, (
+        "sys_service_heartbeat must give the service manager its own path"
     )
 
-    # 4. The ladder and the kernel still disagree about the scoped domains.
+    # 4. The ladder and the kernel still agree about the scoped domains.
     assert '"CAP_SYSTEM_CONTROL_CAMERA": 22' in host, (
         "the ladder must still name the camera scope"
     )
@@ -228,15 +278,42 @@ def test_the_structural_findings_are_still_true():
     assert "CapabilityType::SystemControl" in syscalls, (
         "the kernel must still enforce the scoped system-control domains"
     )
+    projection = read_source("kernel/src/task/user.rs")
+    assert "SERVICE_CAMERA_CONTROL_OBJECT" in projection, (
+        "the manifest projection must bind the camera scope to the camera "
+        "control object"
+    )
 
-    # 5. The kernel-only capabilities are still outside the ladder.
+    # 5. The kernel's own capability types are nameable in a manifest except
+    #    the ones that must not be.
     ladder = host.split("RAPP_CAPABILITY_IDS = {", 1)[1].split("}", 1)[0]
-    for name in ("CAP_AGENT_TASK", "CAP_INFERENCE_SERVICE", "CAP_SEARCH_SERVICE",
-                 "CAP_CRYPTO_ENTROPY_READ", "CAP_TLS_TRUST_READ", "CAP_SURFACE_CREATE"):
-        assert name not in ladder, (
-            f"{name} has entered the manifest ladder: the matrix's claim that "
-            "it cannot be declared must be rewritten"
+    for name in ("CAP_AI_INFERENCE", "CAP_SEARCH_SERVICE", "CAP_SURFACE_CREATE",
+                 "CAP_AI_RESOURCE_DISCOVERY", "CAP_PACKAGE_INSTALL"):
+        assert name in ladder, (
+            f"{name} has left the manifest ladder: the matrix's claim that "
+            "every capability the kernel enforces can be named must be "
+            "rewritten"
         )
+    for name in ("CAP_AGENT_TASK", "CAP_VOICE_SERVICE", "CAP_AUDIO_CAPTURE",
+                 "CAP_WEBVIEW_BRIDGE", "CAP_WEBVIEW_SERVICE",
+                 "CAP_CRYPTO_ENTROPY", "CAP_TLS_TRUST_READ",
+                 "CAP_OTA_MANAGEMENT"):
+        assert name not in ladder, (
+            f"{name} is back in the manifest ladder: a signed container could "
+            "ask for authority the kernel mints for audited clients or refuses "
+            "altogether, and the matrix's claim that the ladder has holes "
+            "must be rewritten"
+        )
+    rapp = read_source("kernel/src/package/rapp.rs")
+    assert "!(1..=32).contains(&cap)" in rapp, (
+        "the kernel's manifest parser must keep the contiguous ladder bound "
+        "visible in the source, because the entropy and TLS-trust contracts "
+        "read it from there"
+    )
+    assert "RAPP_EXTENSION_CAPABILITY_IDS: [u16; 3] = [40, 41, 42];" in rapp, (
+        "the kernel's manifest parser must accept the same extension ids the "
+        "host ladder carries"
+    )
 
     # The matrix must actually carry the findings.
     assert "## Structural findings" in text, "the matrix must carry its findings"
@@ -249,7 +326,7 @@ def main():
         test_every_citation_points_at_a_real_call_site,
         test_the_declared_side_matches_the_applications_own_manifests,
         test_every_capability_the_matrix_names_is_one_the_kernel_knows,
-        test_applications_without_a_manifest_are_named_as_such,
+        test_every_application_declares_a_manifest,
         test_the_gap_sections_agree_with_the_per_application_sections,
         test_the_structural_findings_are_still_true,
     ]

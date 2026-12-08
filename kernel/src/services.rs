@@ -577,6 +577,8 @@ const REFUSAL_TASK_MISMATCH: u8 = 1 << 0;
 const REFUSAL_REGISTRY_BUSY: u8 = 1 << 1;
 /// The task the record names is no longer live, so its record cannot be revived.
 const REFUSAL_TASK_GONE: u8 = 1 << 2;
+/// The record the report names is not in a state a report can speak for.
+const REFUSAL_NOT_RUNNING: u8 = 1 << 3;
 
 /// Records a refused heartbeat and announces a kind the first time it happens.
 fn note_heartbeat_refusal(id: ServiceId, kind: u8, reason: &'static str) {
@@ -1073,6 +1075,64 @@ pub fn heartbeat_for_task(id: ServiceId, task_id: TaskId) -> Result<(), &'static
     Ok(())
 }
 
+/// Refreshes a service's liveness from the platform supervisor.
+///
+/// WHY this is separate from the worker's own report: the worker reports its
+/// own life, and the kernel checks that the report came from the task the
+/// record names. The supervisor is a different task, and it is the only other
+/// caller the kernel gives authority over the registry to. Without this path
+/// the service manager could stop and recover a service but could never speak
+/// for one.
+///
+/// WHY the named worker must still be live: the supervisor's refresh would
+/// keep the record fresh, and a record that stays fresh is a record
+/// supervision never ages out. Speaking for a worker that has exited would
+/// turn a real failure into a silent one, so the supervisor may refresh only
+/// while the task the record names is still running.
+///
+/// WHY a failed record is refused rather than revived: a worker that reports
+/// for itself is the evidence of life that revives its record. The supervisor
+/// holds no such evidence, so it leaves the failure standing for the recovery
+/// path to resolve.
+pub fn heartbeat_as_supervisor(id: ServiceId) -> Result<(), &'static str> {
+    let record = {
+        let Some(records) = SERVICE_RECORDS.try_lock() else {
+            note_heartbeat_refusal(
+                id,
+                REFUSAL_REGISTRY_BUSY,
+                "the service registry was busy when the report arrived",
+            );
+            return Err("service registry busy");
+        };
+        let Some(record) = records[id as usize] else {
+            note_heartbeat_refusal(
+                id,
+                REFUSAL_TASK_MISMATCH,
+                "the report named a service the registry does not hold",
+            );
+            return Err("service not declared");
+        };
+        record
+    };
+    if record.state == ServiceState::Failed {
+        note_heartbeat_refusal(
+            id,
+            REFUSAL_NOT_RUNNING,
+            "the report named a service the registry holds as failed",
+        );
+        return Err("service is failed");
+    }
+    if !worker_is_live(record.task) {
+        note_heartbeat_refusal(
+            id,
+            REFUSAL_TASK_GONE,
+            "the task the record names is no longer live",
+        );
+        return Err("service task is not live");
+    }
+    SERVICE_HEARTBEATS[id as usize].store(crate::interrupts::get_system_ticks(), Ordering::Release);
+    Ok(())
+}
 
 /// The tick at which the supervisor last ran.
 ///

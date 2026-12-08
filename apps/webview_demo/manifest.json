@@ -13,7 +13,7 @@
     "CAP_FRAMEBUFFER",
     "CAP_EVENT_POLL",
     "CAP_FILESYSTEM_READ",
-    "CAP_WEBVIEW_BRIDGE"
+    "CAP_SURFACE_CREATE"
   ],
   "min_sdk_version": "0.1.0"
 }

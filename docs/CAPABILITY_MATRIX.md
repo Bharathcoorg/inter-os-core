@@ -19,15 +19,21 @@ live in `sdk/rust/interos-std/src/`; the application calls live under
 whose `permissions` array is what the RAPP container carries and what the
 device reads when it mints the application's capability table.
 
-Two kinds of finding appear below and they are not the same:
+Three kinds of finding appear below and they are not the same:
 
 - **Declared but unused** -- the manifest asks for authority the application
   never exercises. It is not a vulnerability, but it is authority in the
   container that no code needs.
 - **Used but undeclared** -- the application exercises a capability its
-  manifest does not ask for. This is the ambient-authority gap: the
-  application runs with authority the container never claimed, which means
-  the container cannot be reasoned about from its own declaration.
+  manifest does not ask for, and a manifest could have asked for it. This is
+  the ambient-authority gap: the application runs with authority the
+  container never claimed, which means the container cannot be reasoned about
+  from its own declaration.
+- **Used but not declarable** -- the application exercises a capability that
+  no signed manifest may name. The kernel mints that authority to the
+  application directly, per audited built-in client, and the manifest cannot
+  be a second route to it. This is a smaller problem than the gap above and
+  it is recorded per application so that it stays visible.
 
 Where the kernel offers alternatives (`has_capability(A) ||
 has_capability(B)`), the row names the alternatives rather than claiming
@@ -53,53 +59,94 @@ application. Each was checked against the source named beside it.
    calls them, because the kernel authorises by type anyway. An application
    that calls `cap_lookup` is doing a pre-check, not the enforcement.
 
-3. **`service_heartbeat` performs no capability check.**
-   `kernel/src/syscall/mod.rs` `sys_service_heartbeat` resolves a
-   `ServiceId` and reports liveness with no capability test at all, so
-   liveness is reachable by any caller that can make a syscall.
+3. **`service_heartbeat` had no capability check, and now has two paths.**
+   `kernel/src/syscall/mod.rs` `sys_service_heartbeat` used to resolve a
+   `ServiceId` and report liveness with no capability test at all. It now
+   asks the caller's table for `SystemControl|INVOKE` bound to
+   `SERVICE_MANAGER_OBJECT` -- the same authority `sys_service_recover_failed`
+   and `sys_service_stop` demand -- and a caller that holds it refreshes the
+   record through `crate::services::heartbeat_as_supervisor`, which refuses a
+   record whose named worker has exited so a supervisor refresh cannot keep
+   a dead service alive. Every other caller keeps the worker path, where the
+   record itself refuses a report from a task it does not name.
 
-4. **The manifest ladder and the kernel disagree about the scoped
+4. **The manifest ladder and the kernel agree about the scoped
    `system.control` domains.** The ladder names
    `CAP_SYSTEM_CONTROL_CAMERA` (22) and `CAP_SYSTEM_CONTROL_AUDIO` (21)
-   (`tools/interos.py`, `RAPP_CAPABILITY_IDS`), but the kernel enforces
+   (`tools/interos.py`, `RAPP_CAPABILITY_IDS`), and the kernel enforces
    camera and audio as scoped `SystemControl` objects
-   (`kernel/src/syscall/mod.rs`, `sys_camera_capture`). A manifest that
-   named the ladder ids would not map to what the kernel checks.
+   (`kernel/src/syscall/mod.rs`, `sys_camera_capture`). The manifest
+   projection binds each id to the matching object
+   (`kernel/src/task/user.rs`, `capabilities_from_rapp_with_trust`), and the
+   consent surface names each one (`kernel/src/package/dependency.rs`): the
+   scoped power id (19) used to project to no permission at all, and now
+   projects to the power permission.
 
-5. **Some capabilities the kernel enforces cannot be declared at all.**
-   `agent.task` (33), `ai.inference` (31), `search.service` (32),
-   `crypto.entropy` (38), `tls.trust.read` (39) and `surface.create` (42)
-   are outside the manifest ladder, which stops at 28. An application that
-   exercises one of them holds authority no container could have asked for.
+5. **The manifest ladder names every capability except the ones that must
+   not be declarable.** `ai.inference` (31), `search.service` (32),
+   `surface.create` (42), `ai.resource_discovery` (40) and `package.install`
+   (41) used to sit outside the manifest ladder, which stopped at 30, so an
+   application that exercised one held authority no container could have
+   asked for. The ladder now carries ids 1..=32 plus the extension ids 40,
+   41 and 42 (`tools/interos.py`, `RAPP_CAPABILITY_IDS`; the kernel's parser
+   reads the same set in `kernel/src/package/rapp.rs` as
+   `RAPP_CONTIGUOUS_CAPABILITY_ID_MAX` and `RAPP_EXTENSION_CAPABILITY_IDS`),
+   the kernel's projection mints each id as the capability type the
+   enforcing syscall checks, and the host tool, the Go SDK, the TypeScript
+   SDK and the web importer all carry the same table. `package.install` is
+   refused for a publisher that is not a platform publisher, so naming it in
+   a manifest is not a second way to obtain it.
+
+   The ids the ladder deliberately leaves out are the ones a signed
+   container must not be able to ask for. `agent.task` (33) is
+   consent-gated per tool at runtime, so a manifest must not route around a
+   person's consent; `voice.service` (34) and `audio.capture` (35) are the
+   microphone by proxy and the microphone itself; `webview.bridge` (36)
+   binds native callbacks into an untrusted script context and
+   `webview.service` (37) has no enforcement site at all;
+   `crypto.entropy` (38) and `tls.trust.read` (39) are minted by the kernel
+   for the audited built-in clients that need them
+   (`tests/test_entropy_capability_contract.py`,
+   `tests/test_tls_trust_contract.py`); and `ota.management` (43) has no
+   guest consumer, so nothing may hold it
+   (`tests/test_package_signer_binding.py`). The ladder therefore has holes
+   in it, and every surface that can build a manifest agrees on the same
+   set rather than on a range.
 
 ## Summary
 
-| App | Manifest | Declared | Capabilities exercised | Used but undeclared |
-| --- | --- | --- | --- | --- |
-| `agent_manager` | yes | 6 | 14 | 9 |
-| `browser` | yes | 10 | 13 | 5 |
-| `calculator` | NO MANIFEST | 0 | 9 | 9 |
-| `calendar` | NO MANIFEST | 0 | 12 | 12 |
-| `camera` | NO MANIFEST | 0 | 8 | 8 |
-| `compositor` | NO MANIFEST | 0 | 6 | 6 |
-| `dialer` | NO MANIFEST | 0 | 12 | 12 |
-| `file_manager` | NO MANIFEST | 0 | 11 | 11 |
-| `gallery` | yes | 7 | 7 | 2 |
-| `launcher` | NO MANIFEST | 0 | 14 | 14 |
-| `messages` | NO MANIFEST | 0 | 13 | 13 |
-| `music` | yes | 7 | 11 | 5 |
-| `notes` | yes | 7 | 9 | 4 |
-| `settings` | yes | 6 | 14 | 9 |
-| `vault` | NO MANIFEST | 0 | 7 | 7 |
-| `video_player` | yes | 6 | 8 | 2 |
-| `webview_demo` | yes | 5 | 4 | 1 |
+| App | Manifest | Declared | Capabilities exercised | Used but undeclared | Used but not declarable |
+| --- | --- | --- | --- | --- | --- |
+| `agent_manager` | yes | 15 | 14 | 0 | none |
+| `browser` | yes | 14 | 13 | 0 | `crypto.entropy` |
+| `calculator` | yes | 9 | 9 | 0 | none |
+| `calendar` | yes | 11 | 12 | 0 | `crypto.entropy` |
+| `camera` | yes | 8 | 8 | 0 | none |
+| `compositor` | yes | 6 | 6 | 0 | none |
+| `dialer` | yes | 12 | 12 | 0 | none |
+| `file_manager` | yes | 11 | 11 | 0 | none |
+| `gallery` | yes | 9 | 7 | 0 | none |
+| `launcher` | yes | 14 | 14 | 0 | none |
+| `messages` | yes | 12 | 13 | 0 | `crypto.entropy` |
+| `music` | yes | 12 | 11 | 0 | none |
+| `notes` | yes | 11 | 9 | 0 | none |
+| `settings` | yes | 15 | 14 | 0 | none |
+| `vault` | yes | 7 | 7 | 0 | none |
+| `video_player` | yes | 8 | 8 | 0 | none |
+| `webview_demo` | yes | 5 | 4 | 0 | none |
 
-`NO MANIFEST` means the application has no `manifest.json`, so it declares no
-capability at all while still calling capability-gated syscalls.
+Every application declares every capability it exercises that a manifest can
+name. The "Used but undeclared" column is zero for every application, and
+`tests/test_app_capability_declaration_contract.py` fails if an application
+exercises a declarable capability that its own `manifest.json` does not
+declare. The last column names the capabilities an application exercises
+that no signed manifest may name: the kernel mints those to the audited
+built-in clients that need them, and the same contract fails if the kernel
+does not mint them to that application.
 
 ## `agent_manager`
 
-**Declared** (`apps/agent_manager/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_CONTENT_INDEX`, `CAP_SHM_CONSUMER`
+**Declared** (`apps/agent_manager/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_CONTENT_INDEX`, `CAP_SHM_CONSUMER`, `CAP_FILESYSTEM_WRITE`, `CAP_IPC_SEND`, `CAP_REALTIME_CLOCK`, `CAP_STORAGE_RAW`, `CAP_SURFACE_CREATE`, `CAP_SYSTEM_CONTROL`, `CAP_TIMER`, `CAP_AI_INFERENCE`, `CAP_SEARCH_SERVICE`
 
 **Exercised at runtime**:
 
@@ -123,13 +170,15 @@ capability at all while still calling capability-gated syscalls.
 
 **Declared but not exercised**: `CAP_CONTENT_INDEX`
 
-**Exercised but not declared**: `ai.inference`, `fs.write`, `ipc.send`, `rtc.read`, `search.service`, `storage.raw_block`, `surface.create`, `system.control`, `timer.tick`
+**Exercised but not declared**: none
+
+**Exercised but not declarable**: none
 
 **`no_std` / `no_main`**: yes (`apps/agent_manager/src/lib.rs`, `apps/agent_manager/src/main.rs`)
 
 ## `browser`
 
-**Declared** (`apps/browser/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_NETWORK_SOCKET`, `CAP_NETWORK_SEND`, `CAP_NETWORK_RECEIVE`, `CAP_CONTENT_INDEX`, `CAP_CONTENT_INTENT`
+**Declared** (`apps/browser/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_NETWORK_SOCKET`, `CAP_NETWORK_SEND`, `CAP_NETWORK_RECEIVE`, `CAP_CONTENT_INDEX`, `CAP_CONTENT_INTENT`, `CAP_PROCESS_SPAWN`, `CAP_SURFACE_CREATE`, `CAP_SYSTEM_CONTROL`, `CAP_TIMER`
 
 **Exercised at runtime**:
 
@@ -153,14 +202,15 @@ capability at all while still calling capability-gated syscalls.
 
 **Declared but not exercised**: `CAP_CONTENT_INDEX`, `CAP_CONTENT_INTENT`
 
-**Exercised but not declared**: `crypto.entropy`, `process.spawn`, `surface.create`, `system.control`, `timer.tick`
+**Exercised but not declared**: none
+
+**Exercised but not declarable**: `crypto.entropy` -- the kernel mints the entropy read to this application (`kernel/src/task/user.rs`, `spawn_app_browser`) and no signed manifest may name it (`tests/test_entropy_capability_contract.py`)
 
 **`no_std` / `no_main`**: yes (`apps/browser/src/js.rs`, `apps/browser/src/main.rs`)
 
 ## `calculator`
 
-**Declared**: none -- this application has no `manifest.json`, so the
-RAPP container carries no capability claim for it.
+**Declared** (`apps/calculator/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_IPC_SEND`, `CAP_AI_INFERENCE`, `CAP_SEARCH_SERVICE`, `CAP_SURFACE_CREATE`
 
 **Exercised at runtime**:
 
@@ -177,14 +227,15 @@ RAPP container carries no capability claim for it.
 
 **Declared but not exercised**: none
 
-**Exercised but not declared**: `ai.inference`, `event.poll`, `framebuffer.direct`, `fs.read`, `fs.write`, `ipc.send`, `search.service`, `serial.output`, `surface.create`
+**Exercised but not declared**: none
+
+**Exercised but not declarable**: none
 
 **`no_std` / `no_main`**: yes (`apps/calculator/src/lib.rs`, `apps/calculator/src/main.rs`)
 
 ## `calendar`
 
-**Declared**: none -- this application has no `manifest.json`, so the
-RAPP container carries no capability claim for it.
+**Declared** (`apps/calendar/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_IPC_SEND`, `CAP_STORAGE_RAW`, `CAP_REALTIME_CLOCK`, `CAP_AI_INFERENCE`, `CAP_SEARCH_SERVICE`, `CAP_SURFACE_CREATE`
 
 **Exercised at runtime**:
 
@@ -205,14 +256,15 @@ RAPP container carries no capability claim for it.
 
 **Declared but not exercised**: none
 
-**Exercised but not declared**: `ai.inference`, `crypto.entropy`, `event.poll`, `framebuffer.direct`, `fs.read`, `fs.write`, `ipc.send`, `rtc.read`, `search.service`, `serial.output`, `storage.raw_block`, `surface.create`
+**Exercised but not declared**: none
+
+**Exercised but not declarable**: `crypto.entropy` -- the kernel mints the entropy read to this application (`kernel/src/task/user.rs`, `spawn_app_calendar`) and no signed manifest may name it (`tests/test_entropy_capability_contract.py`)
 
 **`no_std` / `no_main`**: yes (`apps/calendar/src/lib.rs`, `apps/calendar/src/main.rs`)
 
 ## `camera`
 
-**Declared**: none -- this application has no `manifest.json`, so the
-RAPP container carries no capability claim for it.
+**Declared** (`apps/camera/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_HARDWARE_IO`, `CAP_SYSTEM_CONTROL`, `CAP_SURFACE_CREATE`
 
 **Exercised at runtime**:
 
@@ -232,14 +284,15 @@ RAPP container carries no capability claim for it.
 
 **Declared but not exercised**: none
 
-**Exercised but not declared**: `event.poll`, `framebuffer.direct`, `fs.read`, `fs.write`, `hardware.port_io`, `serial.output`, `surface.create`, `system.control`
+**Exercised but not declared**: none
+
+**Exercised but not declarable**: none
 
 **`no_std` / `no_main`**: yes (`apps/camera/src/lib.rs`, `apps/camera/src/main.rs`)
 
 ## `compositor`
 
-**Declared**: none -- this application has no `manifest.json`, so the
-RAPP container carries no capability claim for it.
+**Declared** (`apps/compositor/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_TIMER`, `CAP_SYSTEM_CONTROL`, `CAP_SURFACE_CREATE`
 
 **Exercised at runtime**:
 
@@ -254,14 +307,15 @@ RAPP container carries no capability claim for it.
 
 **Declared but not exercised**: none
 
-**Exercised but not declared**: `event.poll`, `framebuffer.direct`, `serial.output`, `surface.create`, `system.control`, `timer.tick`
+**Exercised but not declared**: none
+
+**Exercised but not declarable**: none
 
 **`no_std` / `no_main`**: yes (`apps/compositor/src/lib.rs`, `apps/compositor/src/main.rs`)
 
 ## `dialer`
 
-**Declared**: none -- this application has no `manifest.json`, so the
-RAPP container carries no capability claim for it.
+**Declared** (`apps/dialer/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_IPC_SEND`, `CAP_PROCESS_SPAWN`, `CAP_SYSTEM_CONTROL`, `CAP_AUDIO_STREAM`, `CAP_AI_INFERENCE`, `CAP_SEARCH_SERVICE`, `CAP_SURFACE_CREATE`
 
 **Exercised at runtime**:
 
@@ -282,14 +336,15 @@ RAPP container carries no capability claim for it.
 
 **Declared but not exercised**: none
 
-**Exercised but not declared**: `ai.inference`, `audio.stream`, `event.poll`, `framebuffer.direct`, `fs.read`, `fs.write`, `ipc.send`, `process.spawn`, `search.service`, `serial.output`, `surface.create`, `system.control`
+**Exercised but not declared**: none
+
+**Exercised but not declarable**: none
 
 **`no_std` / `no_main`**: yes (`apps/dialer/src/lib.rs`, `apps/dialer/src/main.rs`)
 
 ## `file_manager`
 
-**Declared**: none -- this application has no `manifest.json`, so the
-RAPP container carries no capability claim for it.
+**Declared** (`apps/file_manager/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_TIMER`, `CAP_IPC_SEND`, `CAP_STORAGE_RAW`, `CAP_AI_INFERENCE`, `CAP_SEARCH_SERVICE`, `CAP_SURFACE_CREATE`
 
 **Exercised at runtime**:
 
@@ -308,13 +363,15 @@ RAPP container carries no capability claim for it.
 
 **Declared but not exercised**: none
 
-**Exercised but not declared**: `ai.inference`, `event.poll`, `framebuffer.direct`, `fs.read`, `fs.write`, `ipc.send`, `search.service`, `serial.output`, `storage.raw_block`, `surface.create`, `timer.tick`
+**Exercised but not declared**: none
+
+**Exercised but not declarable**: none
 
 **`no_std` / `no_main`**: yes (`apps/file_manager/src/lib.rs`, `apps/file_manager/src/main.rs`)
 
 ## `gallery`
 
-**Declared** (`apps/gallery/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_CONTENT_INDEX`, `CAP_CONTENT_INTENT`
+**Declared** (`apps/gallery/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_CONTENT_INDEX`, `CAP_CONTENT_INTENT`, `CAP_SURFACE_CREATE`, `CAP_TIMER`
 
 **Exercised at runtime**:
 
@@ -331,14 +388,15 @@ RAPP container carries no capability claim for it.
 
 **Declared but not exercised**: `CAP_CONTENT_INDEX`, `CAP_CONTENT_INTENT`
 
-**Exercised but not declared**: `surface.create`, `timer.tick`
+**Exercised but not declared**: none
+
+**Exercised but not declarable**: none
 
 **`no_std` / `no_main`**: yes (`apps/gallery/src/lib.rs`, `apps/gallery/src/main.rs`)
 
 ## `launcher`
 
-**Declared**: none -- this application has no `manifest.json`, so the
-RAPP container carries no capability claim for it.
+**Declared** (`apps/launcher/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_TIMER`, `CAP_IPC_SEND`, `CAP_PROCESS_SPAWN`, `CAP_STORAGE_RAW`, `CAP_SHM_CONSUMER`, `CAP_SYSTEM_CONTROL`, `CAP_AI_INFERENCE`, `CAP_SEARCH_SERVICE`, `CAP_SURFACE_CREATE`
 
 **Exercised at runtime**:
 
@@ -362,14 +420,15 @@ RAPP container carries no capability claim for it.
 
 **Declared but not exercised**: none
 
-**Exercised but not declared**: `ai.inference`, `event.poll`, `framebuffer.direct`, `fs.read`, `fs.write`, `ipc.send`, `process.spawn`, `search.service`, `serial.output`, `shm.consumer`, `storage.raw_block`, `surface.create`, `system.control`, `timer.tick`
+**Exercised but not declared**: none
+
+**Exercised but not declarable**: none
 
 **`no_std` / `no_main`**: yes (`apps/launcher/src/icons.rs`, `apps/launcher/src/layout.rs`)
 
 ## `messages`
 
-**Declared**: none -- this application has no `manifest.json`, so the
-RAPP container carries no capability claim for it.
+**Declared** (`apps/messages/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_IPC_SEND`, `CAP_PROCESS_SPAWN`, `CAP_STORAGE_RAW`, `CAP_SYSTEM_CONTROL`, `CAP_AI_INFERENCE`, `CAP_SEARCH_SERVICE`, `CAP_SURFACE_CREATE`
 
 **Exercised at runtime**:
 
@@ -390,13 +449,15 @@ RAPP container carries no capability claim for it.
 
 **Declared but not exercised**: none
 
-**Exercised but not declared**: `ai.inference`, `crypto.entropy`, `event.poll`, `framebuffer.direct`, `fs.read`, `fs.write`, `ipc.send`, `process.spawn`, `search.service`, `serial.output`, `storage.raw_block`, `surface.create`, `system.control`
+**Exercised but not declared**: none
+
+**Exercised but not declarable**: `crypto.entropy` -- the kernel mints the entropy read to this application (`kernel/src/task/user.rs`, `spawn_app_messages`) and no signed manifest may name it (`tests/test_entropy_capability_contract.py`)
 
 **`no_std` / `no_main`**: yes (`apps/messages/src/gsm.rs`, `apps/messages/src/main.rs`)
 
 ## `music`
 
-**Declared** (`apps/music/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_AUDIO_STREAM`, `CAP_CONTENT_INDEX`
+**Declared** (`apps/music/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_AUDIO_STREAM`, `CAP_CONTENT_INDEX`, `CAP_AI_INFERENCE`, `CAP_IPC_SEND`, `CAP_SEARCH_SERVICE`, `CAP_SURFACE_CREATE`, `CAP_TIMER`
 
 **Exercised at runtime**:
 
@@ -418,13 +479,15 @@ RAPP container carries no capability claim for it.
 
 **Declared but not exercised**: `CAP_CONTENT_INDEX`
 
-**Exercised but not declared**: `ai.inference`, `ipc.send`, `search.service`, `surface.create`, `timer.tick`
+**Exercised but not declared**: none
+
+**Exercised but not declarable**: none
 
 **`no_std` / `no_main`**: yes (`apps/music/src/art.rs`, `apps/music/src/main.rs`)
 
 ## `notes`
 
-**Declared** (`apps/notes/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_REALTIME_CLOCK`, `CAP_CONTENT_INDEX`
+**Declared** (`apps/notes/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_REALTIME_CLOCK`, `CAP_CONTENT_INDEX`, `CAP_AI_INFERENCE`, `CAP_IPC_SEND`, `CAP_SEARCH_SERVICE`, `CAP_SURFACE_CREATE`
 
 **Exercised at runtime**:
 
@@ -439,15 +502,17 @@ RAPP container carries no capability claim for it.
 | `input_event_poll` | `event.poll` | `apps/notes/src/main.rs:3211` |
 | `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/notes/src/main.rs:3226` |
 
-**Declared but not exercised**: `CAP_CONTENT_INDEX`, `CAP_REALTIME_CLOCK`
+**Declared but not exercised**: `CAP_REALTIME_CLOCK`, `CAP_CONTENT_INDEX`
 
-**Exercised but not declared**: `ai.inference`, `ipc.send`, `search.service`, `surface.create`
+**Exercised but not declared**: none
+
+**Exercised but not declarable**: none
 
 **`no_std` / `no_main`**: yes (`apps/notes/src/lib.rs`, `apps/notes/src/main.rs`)
 
 ## `settings`
 
-**Declared** (`apps/settings/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_CONTENT_INDEX`
+**Declared** (`apps/settings/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_CONTENT_INDEX`, `CAP_AI_INFERENCE`, `CAP_IPC_SEND`, `CAP_PROCESS_SPAWN`, `CAP_REALTIME_CLOCK`, `CAP_SEARCH_SERVICE`, `CAP_STORAGE_RAW`, `CAP_SURFACE_CREATE`, `CAP_SYSTEM_CONTROL`, `CAP_TIMER`
 
 **Exercised at runtime**:
 
@@ -469,14 +534,15 @@ RAPP container carries no capability claim for it.
 
 **Declared but not exercised**: `CAP_CONTENT_INDEX`
 
-**Exercised but not declared**: `ai.inference`, `ipc.send`, `process.spawn`, `rtc.read`, `search.service`, `storage.raw_block`, `surface.create`, `system.control`, `timer.tick`
+**Exercised but not declared**: none
+
+**Exercised but not declarable**: none
 
 **`no_std` / `no_main`**: yes (`apps/settings/src/lib.rs`, `apps/settings/src/main.rs`)
 
 ## `vault`
 
-**Declared**: none -- this application has no `manifest.json`, so the
-RAPP container carries no capability claim for it.
+**Declared** (`apps/vault/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_STORAGE_RAW`, `CAP_SURFACE_CREATE`
 
 **Exercised at runtime**:
 
@@ -496,13 +562,15 @@ RAPP container carries no capability claim for it.
 
 **Declared but not exercised**: none
 
-**Exercised but not declared**: `event.poll`, `framebuffer.direct`, `fs.read`, `fs.write`, `serial.output`, `storage.raw_block`, `surface.create`
+**Exercised but not declared**: none
+
+**Exercised but not declarable**: none
 
 **`no_std` / `no_main`**: yes (`apps/vault/src/lib.rs`, `apps/vault/src/main.rs`)
 
 ## `video_player`
 
-**Declared** (`apps/video_player/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_AUDIO_STREAM`
+**Declared** (`apps/video_player/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_AUDIO_STREAM`, `CAP_SURFACE_CREATE`, `CAP_TIMER`
 
 **Exercised at runtime**:
 
@@ -521,13 +589,15 @@ RAPP container carries no capability claim for it.
 
 **Declared but not exercised**: none
 
-**Exercised but not declared**: `surface.create`, `timer.tick`
+**Exercised but not declared**: none
+
+**Exercised but not declarable**: none
 
 **`no_std` / `no_main`**: yes (`apps/video_player/src/lib.rs`, `apps/video_player/src/main.rs`)
 
 ## `webview_demo`
 
-**Declared** (`apps/webview_demo/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_WEBVIEW_BRIDGE`
+**Declared** (`apps/webview_demo/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_SURFACE_CREATE`
 
 **Exercised at runtime**:
 
@@ -540,9 +610,11 @@ RAPP container carries no capability claim for it.
 | `input_event_poll` | `event.poll` | `apps/webview_demo/src/main.rs:91` |
 | `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/webview_demo/src/main.rs:98` |
 
-**Declared but not exercised**: `CAP_FILESYSTEM_READ`, `CAP_WEBVIEW_BRIDGE`
+**Declared but not exercised**: `CAP_FILESYSTEM_READ`
 
-**Exercised but not declared**: `surface.create`
+**Exercised but not declared**: none
+
+**Exercised but not declarable**: none
 
 **`no_std` / `no_main`**: yes (`apps/webview_demo/src/lib.rs`, `apps/webview_demo/src/main.rs`)
 
@@ -550,46 +622,55 @@ RAPP container carries no capability claim for it.
 
 ### Used but not declared (ambient authority)
 
-- **`agent_manager`** exercises `ai.inference`, `fs.write`, `ipc.send`, `rtc.read`, `search.service`, `storage.raw_block`, `surface.create`, `system.control`, `timer.tick`, which its manifest does not declare.
-- **`browser`** exercises `crypto.entropy`, `process.spawn`, `surface.create`, `system.control`, `timer.tick`, which its manifest does not declare.
-- **`calculator`** exercises `ai.inference`, `event.poll`, `framebuffer.direct`, `fs.read`, `fs.write`, `ipc.send`, `search.service`, `serial.output`, `surface.create`, which its manifest does not declare. It has no `manifest.json` at all.
-- **`calendar`** exercises `ai.inference`, `crypto.entropy`, `event.poll`, `framebuffer.direct`, `fs.read`, `fs.write`, `ipc.send`, `rtc.read`, `search.service`, `serial.output`, `storage.raw_block`, `surface.create`, which its manifest does not declare. It has no `manifest.json` at all.
-- **`camera`** exercises `event.poll`, `framebuffer.direct`, `fs.read`, `fs.write`, `hardware.port_io`, `serial.output`, `surface.create`, `system.control`, which its manifest does not declare. It has no `manifest.json` at all.
-- **`compositor`** exercises `event.poll`, `framebuffer.direct`, `serial.output`, `surface.create`, `system.control`, `timer.tick`, which its manifest does not declare. It has no `manifest.json` at all.
-- **`dialer`** exercises `ai.inference`, `audio.stream`, `event.poll`, `framebuffer.direct`, `fs.read`, `fs.write`, `ipc.send`, `process.spawn`, `search.service`, `serial.output`, `surface.create`, `system.control`, which its manifest does not declare. It has no `manifest.json` at all.
-- **`file_manager`** exercises `ai.inference`, `event.poll`, `framebuffer.direct`, `fs.read`, `fs.write`, `ipc.send`, `search.service`, `serial.output`, `storage.raw_block`, `surface.create`, `timer.tick`, which its manifest does not declare. It has no `manifest.json` at all.
-- **`gallery`** exercises `surface.create`, `timer.tick`, which its manifest does not declare.
-- **`launcher`** exercises `ai.inference`, `event.poll`, `framebuffer.direct`, `fs.read`, `fs.write`, `ipc.send`, `process.spawn`, `search.service`, `serial.output`, `shm.consumer`, `storage.raw_block`, `surface.create`, `system.control`, `timer.tick`, which its manifest does not declare. It has no `manifest.json` at all.
-- **`messages`** exercises `ai.inference`, `crypto.entropy`, `event.poll`, `framebuffer.direct`, `fs.read`, `fs.write`, `ipc.send`, `process.spawn`, `search.service`, `serial.output`, `storage.raw_block`, `surface.create`, `system.control`, which its manifest does not declare. It has no `manifest.json` at all.
-- **`music`** exercises `ai.inference`, `ipc.send`, `search.service`, `surface.create`, `timer.tick`, which its manifest does not declare.
-- **`notes`** exercises `ai.inference`, `ipc.send`, `search.service`, `surface.create`, which its manifest does not declare.
-- **`settings`** exercises `ai.inference`, `ipc.send`, `process.spawn`, `rtc.read`, `search.service`, `storage.raw_block`, `surface.create`, `system.control`, `timer.tick`, which its manifest does not declare.
-- **`vault`** exercises `event.poll`, `framebuffer.direct`, `fs.read`, `fs.write`, `serial.output`, `storage.raw_block`, `surface.create`, which its manifest does not declare. It has no `manifest.json` at all.
-- **`video_player`** exercises `surface.create`, `timer.tick`, which its manifest does not declare.
-- **`webview_demo`** exercises `surface.create`, which its manifest does not declare.
+None. Every capability each application exercises at runtime that a manifest
+can name is declared in that application's own `manifest.json`, and
+`tests/test_app_capability_declaration_contract.py` fails loudly if that
+stops being true.
+
+### Used but not declarable (kernel-minted grants)
+
+These are the capabilities an application exercises that no signed manifest
+may name, because the kernel mints that authority itself to the audited
+built-in clients that need it. They are not ambient authority -- the kernel
+hands each of them to the application that needs it, in
+`kernel/src/task/user.rs`, and the manifest is not a way around that -- but
+they are listed because the manifest cannot describe them and a reader of
+the container alone would not see them.
+
+- **`browser`** exercises `crypto.entropy`, which the kernel mints to it and
+  which a signed manifest may not name
+  (`tests/test_entropy_capability_contract.py`).
+- **`calendar`** exercises `crypto.entropy`, which the kernel mints to it and
+  which a signed manifest may not name
+  (`tests/test_entropy_capability_contract.py`).
+- **`messages`** exercises `crypto.entropy`, which the kernel mints to it and
+  which a signed manifest may not name
+  (`tests/test_entropy_capability_contract.py`).
 
 ### Declared but not exercised
+
+These are declarations of authority the current code paths do not reach.
+They are not ambient authority -- the container claims more than it uses,
+not less -- and they are listed so that the claim is visible rather than
+implied.
 
 - **`agent_manager`** declares `CAP_CONTENT_INDEX` and never exercises it.
 - **`browser`** declares `CAP_CONTENT_INDEX`, `CAP_CONTENT_INTENT` and never exercises it.
 - **`gallery`** declares `CAP_CONTENT_INDEX`, `CAP_CONTENT_INTENT` and never exercises it.
 - **`music`** declares `CAP_CONTENT_INDEX` and never exercises it.
-- **`notes`** declares `CAP_CONTENT_INDEX`, `CAP_REALTIME_CLOCK` and never exercises it.
+- **`notes`** declares `CAP_REALTIME_CLOCK`, `CAP_CONTENT_INDEX` and never exercises it.
 - **`settings`** declares `CAP_CONTENT_INDEX` and never exercises it.
-- **`webview_demo`** declares `CAP_FILESYSTEM_READ`, `CAP_WEBVIEW_BRIDGE` and never exercises it.
+- **`webview_demo`** declares `CAP_FILESYSTEM_READ` and never exercises it.
+
+The webview bridge (`webview.bridge`, id 36) is the other authority a
+manifest cannot describe: the kernel mints it to the built-in webview host
+(`kernel/src/task/user.rs`, `spawn_app_webview_demo`) because it binds native
+callbacks into an untrusted script context, and the demonstrator does not
+call it yet.
 
 ### Applications with no manifest
 
-These applications have no `manifest.json`, so their RAPP container carries no
-capability claim. Each of them still calls capability-gated syscalls:
-
-- `calculator`
-- `calendar`
-- `camera`
-- `compositor`
-- `dialer`
-- `file_manager`
-- `launcher`
-- `messages`
-- `vault`
+None. All 17 applications declare a `manifest.json`, and
+`tests/test_app_capability_declaration_contract.py` fails if one of them
+loses it.
 

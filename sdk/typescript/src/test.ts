@@ -159,9 +159,9 @@ test("an unknown permission throws instead of granting ambient network", () => {
   }
 });
 
-test("the manifest ladder covers 1..=30 and matches the kernel variant names", () => {
+test("the manifest ladder is 1..=32 plus 40, 41 and 42 and matches the kernel variant names", () => {
   assert.equal(MANIFEST_CAPABILITY_MIN, 1);
-  assert.equal(MANIFEST_CAPABILITY_MAX, 30);
+  assert.equal(MANIFEST_CAPABILITY_MAX, 42);
   const kernelLadder: Readonly<Record<string, number>> = {
     SerialOutput: 1, FrameBufferDirect: 2, TimerTickRead: 3, HardwarePortIo: 4,
     IpcSend: 5, IpcReceive: 6, ProcessSpawn: 7, ProcessKill: 8,
@@ -171,10 +171,20 @@ test("the manifest ladder covers 1..=30 and matches the kernel variant names", (
     SystemControlAudio: 21, SystemControlCamera: 22, SystemControlSensor: 23,
     RealtimeClockRead: 24, ContentIndexRead: 25, ContentIntentDispatch: 26,
     SurfaceCapture: 27, AudioStream: 28, MemoryHeap: 29, ProcessThreads: 30,
+    InferenceService: 31, SearchService: 32, AiResourceDiscovery: 40,
+    PackageInstall: 41, SurfaceCreate: 42,
   };
   assert.deepEqual({ ...ManifestCapability }, kernelLadder);
-  for (let id = 1; id <= 30; id++) assert.ok(isManifestCapability(id), `id ${id}`);
-  for (const id of [0, -1, 31, 32, 39, 999, 1.5, NaN]) {
+  for (let id = 1; id <= 32; id++) assert.ok(isManifestCapability(id), `id ${id}`);
+  for (const id of [40, 41, 42]) assert.ok(isManifestCapability(id), `extension id ${id}`);
+  // The ids the kernel knows but no manifest may declare: consent-gated agent
+  // and voice authority, the microphone, the webview bridge and service, the
+  // kernel-minted entropy and TLS-trust grants, and the update authority with
+  // no guest consumer.
+  for (const id of [33, 34, 35, 36, 37, 38, 39, 43]) {
+    assert.ok(!isManifestCapability(id), `id ${id} must not be declarable`);
+  }
+  for (const id of [0, -1, 44, 45, 999, 1.5, NaN]) {
     assert.ok(!isManifestCapability(id), `id ${id} must be outside the ladder`);
   }
 });
@@ -193,7 +203,7 @@ test("the consent table matches SensitivePermission::from_u32 (1..=20)", () => {
 test("every granted id is inside the manifest ladder and the consent range", () => {
   for (const [perm, grant] of Object.entries(EXPECTED)) {
     for (const id of grant.manifest) {
-      assert.ok(isManifestCapability(id), `${perm} manifest id ${id} outside 1..=30`);
+      assert.ok(isManifestCapability(id), `${perm} manifest id ${id} outside 1..=32 plus 40, 41 and 42`);
     }
     for (const id of grant.consent) {
       assert.ok(Number.isInteger(id) && id >= 1 && id <= 20, `${perm} consent id ${id}`);
@@ -211,13 +221,33 @@ test("returned grants are copies, so a caller cannot corrupt the shared table", 
 
 test("buildBinary refuses capability ids outside the manifest ladder", () => {
   const key = new Uint8Array(32).fill(7);
-  for (const bad of [0, 31, 32, 39, 999]) {
+  // WHY these ids: 0, 44, 45 and 999 are outside the whole ladder, and
+  // 33..=39 and 43 are ids the kernel knows but refuses in a manifest --
+  // consent-gated agent and voice authority, the microphone, the webview
+  // bridge and service, the kernel-minted entropy and TLS-trust grants, and
+  // the update authority with no guest consumer.
+  for (const bad of [0, 33, 34, 35, 36, 37, 38, 39, 43, 44, 45, 999]) {
     const b = RappBuilder.create("test.ladder")
       .setPublisherKey(key)
       .setArch(ArchWeb)
       .setPayload(new Uint8Array([1, 2, 3]))
       .addCapability(bad as never);
-    assert.throws(() => b.buildBinary(), /outside the RAPP v2 manifest ladder/, `id ${bad}`);
+    assert.throws(() => b.buildBinary(), /outside the RAPP manifest ladder/, `id ${bad}`);
+  }
+  // The extension ids and the top of the ladder are inside it: 40, 41 and 42
+  // must be accepted and must land in the header's capability array.
+  for (const [id, cap] of [[40, ManifestCapability.AiResourceDiscovery],
+                           [41, ManifestCapability.PackageInstall],
+                           [42, ManifestCapability.SurfaceCreate]] as const) {
+    const accepted = RappBuilder.create("test.ladder.top")
+      .setPublisherKey(key)
+      .setArch(ArchWeb)
+      .setPayload(new Uint8Array([1, 2, 3]))
+      .addCapability(cap as never)
+      .buildBinary();
+    const acceptedView = new DataView(accepted.buffer, accepted.byteOffset, accepted.byteLength);
+    assert.equal(acceptedView.getUint16(0x4e, true), 1);
+    assert.equal(acceptedView.getUint16(0xb4, true), id);
   }
 });
 

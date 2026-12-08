@@ -632,9 +632,24 @@ class TestWebImportPermissionFailClosed(unittest.TestCase):
 
     def test_04_numeric_manifest_declaration_is_ladder_checked(self):
         self.assertEqual(port_web.map_web_permission("22"), ([22], [], ["SystemControlCamera"]))
-        for bad in ("0", "31", "39", "999", "-1"):
+        # WHY 33 and 43: the manifest ladder is ids 1..=32 plus 40, 41 and
+        # 42. The ids in between are the audited per-app grants, the
+        # consent-gated authority and the authority with no consumer, so 33
+        # (agent.task) and 43 (ota.management) are refused, as is anything
+        # above 42.
+        for bad in ("0", "33", "39", "43", "44", "999", "-1"):
             with self.assertRaises(port_web.ImportRefusedError, msg=bad):
                 port_web.map_web_permission(bad)
+        for good, name in (
+            ("31", "InferenceService"),
+            ("32", "SearchService"),
+            ("40", "AiResourceDiscovery"),
+            ("41", "PackageInstall"),
+            ("42", "SurfaceCreate"),
+        ):
+            self.assertEqual(
+                port_web.map_web_permission(good), ([int(good)], [], [name])
+            )
 
 
 if __name__ == "__main__":

@@ -198,8 +198,25 @@ Declared capability IDs map into per-process capability token table rights and o
 | `28` | `AudioStream` | `READ \| WRITE` | `0` (Global) | Open, feed, observe and close the kernel's AC'97 PCM output stream |
 | `29` | `MemoryHeap` | `READ \| WRITE` | `0` (Global) | Map anonymous memory and manage userspace heap allocations (`memory.heap`) |
 | `30` | `ProcessThreads` | `INVOKE` | `0` (Global) | Spawn execution threads and manage thread-local storage (`process.threads`) |
+| `31` | `InferenceService` | `READ \| INVOKE` | `0` (Global) | Communicate with the on-device AI inference service (`ai.inference`) |
+| `32` | `SearchService` | `READ \| INVOKE` | `0` (Global) | Query the system semantic search service (`search.service`) |
+| `40` | `AiResourceDiscovery` | `READ \| INVOKE` | `0` (Global) | Look up AI model resources and ask the device to load or unload one (`ai.resource_discovery`) |
+| `41` | `PackageInstall` | `READ \| WRITE` | `0` (Global) | Register and install packages into the system package registry (`package.install`) |
+| `42` | `SurfaceCreate` | `WRITE` | `0` (Global) | Create and present application-owned surfaces to the compositor (`surface.create`) |
 
-Package verification accepts ids `1..=30` and rejects every other value (`0`, `31+`) with `RappError::UnknownCapability` at `kernel/src/package/rapp.rs:261`; the userspace minter refuses the same set with `"Unknown RAPP v2 capability"` (`kernel/src/task/user.rs`). The capability enum itself reaches further — `kernel/src/capability/mod.rs:215` maps `InferenceService` 31 through `TlsTrustRead` 39 — but those nine identifiers are deliberately outside the manifest ladder: the kernel mints them from service policy for the built-in clients that need them, so a manifest declaring one is rejected even though the type exists.
+Package verification accepts ids `1..=32` plus the extension ids `40`, `41` and `42`, and rejects every other value (`0`, `33..=39`, `43+`) with `RappError::UnknownCapability`; the userspace minter refuses the same set with `"Unknown RAPP v2 capability"`. The kernel states the bound in two places — the literal range `1..=32` and `RAPP_EXTENSION_CAPABILITY_IDS = [40, 41, 42]` in `kernel/src/package/rapp.rs` — so the parser, the manifest-to-capability projection and the host tooling cannot drift apart. The host and SDK surfaces carry the same set: `tools/interos.py`, `tools/port_web.py`, `sdk/go/rapp` and `sdk/typescript` all refuse an id outside it.
+
+**Why the declarable ladder has holes.** The kernel knows further capability ids, and a signed manifest may not declare any of them:
+
+- `33` (`agent.task`) and `34` (`voice.service`) are consent-gated per tool at runtime: the authority is the person's decision at the moment of use, so a manifest must not be a second route to it.
+- `35` (`audio.capture`) is the microphone itself, and `34` is the microphone by proxy.
+- `36` (`webview.bridge`) binds native callbacks into an untrusted script context; `37` (`webview.service`) is the system webview rendering service and has no enforcement site at all.
+- `38` (`crypto.entropy`) and `39` (`tls.trust.read`) are minted by the kernel per audited built-in app, never declared by a package.
+- `43` (`ota.management`) is the operating-system update authority. It has no guest consumer, so the update authority must not be obtainable from a package at all.
+
+**Why ids 31, 32, 40, 41 and 42 exist.** They are the extension that names the kernel's *own* capability types. The kernel already enforced every one of these authorities (`CapabilityType::from_raw` accepts them), but a signed manifest had no way to name one, so the only way for a package to hold one was for the kernel to mint it at spawn time. The extension gives the container the name and leaves the enforcement where it already was: these are the same types, the same rights and the same object scopes that the enforcing syscalls check, not a second and weaker authority.
+
+**What the extension does not do.** It does not open a new route around a consent gate. Ids `4`, `7` and `8` remain the camera, microphone and location declarations, and they remain refused to a manifest that is not a platform publisher: no camera, microphone or location without system platform trust, and the runtime consent broker still decides per request. Id `41` (the package registry) is platform-publisher-gated for the same reason — an ordinary manifest must not be a second way to obtain device-wide authority.
 
 **Why the content layer has its own two identifiers.** `ContentIndexRead` is
 not `FileSystemRead`: the index *describes* documents — their paths, lengths,
@@ -227,7 +244,12 @@ merely undocumented:
   additionally requires a kernel-assigned privileged process identity. Until a
   trusted provisioning path can install such a publisher key, no package can
   obtain id `18`, and any manifest that declares it is refused at install and at
-  launch.
+  launch. The same holds for the other device-wide authority the ladder names:
+  id `41` (the package registry). It requires a platform publisher, and it
+  cannot be obtained on a guest with no provisioned platform publisher root.
+  The update manager (id `43`) is not in the ladder at all: no manifest may
+  name it, because no guest consumes it and the update authority must not be
+  obtainable.
 
 An alias or template in the tooling that resolves a name to one of these
 capabilities must resolve it to the identifier that actually delivers what the
@@ -248,7 +270,7 @@ it against this table.
    The trailing dot is part of the namespace, so `org.interos-evil` and
    `org.interosX` are not platform publishers.
 
-   On x86_64, manifest capabilities 11 (raw block access), 18 (global system control), 22 (camera service control), and 27 (cross-task surface capture) require a platform publisher at installation and process launch. COM1 can install an ordinary publisher root. Installing a platform publisher root requires authenticated provisioning, which is unavailable on the current guest.
+   On x86_64, manifest capabilities 11 (raw block access), 12/13/14 (network data plane), 18 (global system control), 22 (camera service control), 27 (cross-task surface capture) and 41 (package registry) require a platform publisher at installation and process launch. COM1 can install an ordinary publisher root. Installing a platform publisher root requires authenticated provisioning, which is unavailable on the current guest.
 4. **Installation & Storage**: `interos install <package>` transfers the signed bytes to the guest over QEMU COM1, verifies integrity and signatures inside the microkernel against the active trust store, and commits the package blob into persistent storage.
 5. **Execution**: The launcher or PID 1 spawns an isolated unprivileged child process (x86_64 Ring 3 / AArch64 EL0 / RISC-V U-Mode) with dedicated page tables (`W^X` enforced) and passes minted capability tokens.
 

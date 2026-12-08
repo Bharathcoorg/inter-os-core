@@ -1,0 +1,20 @@
+{
+  "id": "org.interos.compositor",
+  "name": "Compositor",
+  "version": "1.0.0",
+  "category": "Tools",
+  "description": "System compositor surface that keeps the status line current for the kernel's display pipeline.",
+  "icon": "COMP",
+  "entrypoint": {
+    "backend": "bin/compositor.elf"
+  },
+  "permissions": [
+    "CAP_LOGGING",
+    "CAP_FRAMEBUFFER",
+    "CAP_EVENT_POLL",
+    "CAP_TIMER",
+    "CAP_SYSTEM_CONTROL",
+    "CAP_SURFACE_CREATE"
+  ],
+  "min_sdk_version": "0.1.0"
+}

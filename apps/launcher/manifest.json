@@ -1,0 +1,28 @@
+{
+  "id": "org.interos.launcher",
+  "name": "Launcher",
+  "version": "1.0.0",
+  "category": "Tools",
+  "description": "Home shell that starts the device applications, searches the shared index and draws the lock screen.",
+  "icon": "HOME",
+  "entrypoint": {
+    "backend": "bin/launcher.elf"
+  },
+  "permissions": [
+    "CAP_LOGGING",
+    "CAP_FRAMEBUFFER",
+    "CAP_EVENT_POLL",
+    "CAP_FILESYSTEM_READ",
+    "CAP_FILESYSTEM_WRITE",
+    "CAP_TIMER",
+    "CAP_IPC_SEND",
+    "CAP_PROCESS_SPAWN",
+    "CAP_STORAGE_RAW",
+    "CAP_SHM_CONSUMER",
+    "CAP_SYSTEM_CONTROL",
+    "CAP_AI_INFERENCE",
+    "CAP_SEARCH_SERVICE",
+    "CAP_SURFACE_CREATE"
+  ],
+  "min_sdk_version": "0.1.0"
+}

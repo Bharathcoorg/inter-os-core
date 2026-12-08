@@ -1,0 +1,26 @@
+{
+  "id": "org.interos.messages",
+  "name": "Messages",
+  "version": "1.0.0",
+  "category": "Personal",
+  "description": "Encrypted messaging client with local threads, GSM-7 packing and an honest no-transport state.",
+  "icon": "MSG",
+  "entrypoint": {
+    "backend": "bin/messages.elf"
+  },
+  "permissions": [
+    "CAP_LOGGING",
+    "CAP_FRAMEBUFFER",
+    "CAP_EVENT_POLL",
+    "CAP_FILESYSTEM_READ",
+    "CAP_FILESYSTEM_WRITE",
+    "CAP_IPC_SEND",
+    "CAP_PROCESS_SPAWN",
+    "CAP_STORAGE_RAW",
+    "CAP_SYSTEM_CONTROL",
+    "CAP_AI_INFERENCE",
+    "CAP_SEARCH_SERVICE",
+    "CAP_SURFACE_CREATE"
+  ],
+  "min_sdk_version": "0.1.0"
+}

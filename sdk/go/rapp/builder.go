@@ -206,13 +206,13 @@ func (b *Builder) BuildBinary() ([]byte, error) {
 	if b.packageID == "" { return nil, errors.New("rapp: package ID cannot be empty") }
 	if !b.hasPublisher { return nil, errors.New("rapp: Ed25519 publisher public key is required") }
 	if len(b.capabilities) > 1024 { return nil, errors.New("rapp: too many capabilities") }
-	// Fail closed on identifiers the manifest ABI does not define. The kernel
-	// rejects anything outside 1..=30 (kernel/src/package/rapp.rs, parse_rapp), including
-	// the service-only types 31..39 that exist in CapabilityType but are never
-	// grantable from a header.
+	// Fail closed on identifiers the manifest ABI does not define. The kernel's
+	// manifest parser accepts exactly ids 1..=32 plus the extension ids 40, 41
+	// and 42 (kernel/src/package/rapp.rs, parse_rapp); the ids it skips are
+	// authority a manifest must never be a second route to.
 	for _, cap := range b.capabilities {
 		if !IsManifestCapability(cap) {
-			return nil, fmt.Errorf("rapp: capability %d is outside the RAPP v2 manifest ladder (1..=30)", uint16(cap))
+			return nil, fmt.Errorf("rapp: capability %d is outside the RAPP manifest ladder (1..=32 plus 40, 41 and 42)", uint16(cap))
 		}
 	}
 

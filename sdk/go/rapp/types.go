@@ -28,8 +28,12 @@ const (
 //
 // The ladder below is pinned to kernel/src/capability/mod.rs
 // (CapabilityType::to_raw / from_raw), kernel/src/task/user.rs
-// (capabilities_from_rapp_with_trust) and docs/RAPP_FORMAT.md section 3. Package
-// verification accepts 1..=30 only (kernel/src/package/rapp.rs, parse_rapp).
+// (capabilities_from_rapp_with_trust) and docs/RAPP_FORMAT.md section 3.
+//
+// The declarable set is ids 1..=32 plus 40, 41 and 42: the kernel's manifest
+// parser accepts exactly that set, so a manifest this SDK emits is one the
+// kernel admits. The kernel knows further ids, but no signed manifest may
+// declare them, and this SDK refuses to name them.
 type CapabilityType uint16
 
 const (
@@ -80,25 +84,87 @@ const (
 	CapAudioStream           CapabilityType = 28
 	CapMemoryHeap            CapabilityType = 29
 	CapProcessThreads        CapabilityType = 30
+
+	// 31, 32, 40, 41 and 42 are the extension that names the kernel's OWN
+	// capability types, so a manifest can ask for authority the device already
+	// knows how to check instead of authority the device only mints. The names
+	// are the kernel's variant names verbatim (kernel/src/capability/mod.rs,
+	// CapabilityType):
+	//   31 ai.inference          the on-device inference service
+	//   32 search.service        the system semantic search service
+	//   40 ai.resource_discovery the AI model resource namespace
+	//   41 package.install       the device-wide package registry
+	//   42 surface.create        application-owned compositor surfaces
+	//
+	// The kernel gates 41 package.install behind a platform publisher
+	// (kernel/src/package/rapp.rs, requires_platform_publisher): naming it in a
+	// manifest from a third-party publisher is refused.
+	CapInferenceService    CapabilityType = 31
+	CapSearchService       CapabilityType = 32
+	CapAiResourceDiscovery CapabilityType = 40
+	CapPackageInstall      CapabilityType = 41
+	CapSurfaceCreate       CapabilityType = 42
 )
 
-// ManifestCapabilityMin and ManifestCapabilityMax bound the RAPP v2 manifest
-// ladder. The kernel refuses every identifier outside this range with
-// "Unknown RAPP v2 capability" (kernel/src/package/rapp.rs, parse_rapp).
+// ManifestCapabilityMin and ManifestCapabilityMax bound the RAPP manifest
+// ladder. The kernel refuses every identifier outside its declarable set with
+// "Unknown RAPP v2 capability" (kernel/src/task/user.rs,
+// capabilities_from_rapp_with_trust) and with RappError::UnknownCapability
+// (kernel/src/package/rapp.rs, parse_rapp).
+//
+// WHY the set has holes: the declarable ladder is 1..=32 plus the three
+// extension ids 40, 41 and 42, so these bounds are NOT a range check. The
+// kernel also knows ids 33..=39 and 43, but no signed manifest may declare
+// them, and the bounds deliberately span them so a caller that only compares
+// against Min and Max still has to ask IsManifestCapability.
 const (
 	ManifestCapabilityMin CapabilityType = 1
-	ManifestCapabilityMax CapabilityType = 30
+	ManifestCapabilityMax CapabilityType = 42
 )
 
-// IsManifestCapability reports whether id is inside the RAPP v2 manifest ladder.
+// ManifestCapabilityExtensionIds are the manifest ids the kernel declares
+// after the contiguous ladder (kernel/src/package/rapp.rs,
+// RAPP_EXTENSION_CAPABILITY_IDS).
+var ManifestCapabilityExtensionIds = []CapabilityType{
+	CapAiResourceDiscovery,
+	CapPackageInstall,
+	CapSurfaceCreate,
+}
+
+// IsManifestCapability reports whether id is inside the RAPP manifest ladder.
 //
-// WHY this exists: CapabilityType also names identifiers the kernel enum defines
-// but the manifest ABI deliberately excludes (InferenceService 31 .. TlsTrustRead
-// 39, kernel/src/capability/mod.rs, service-only variants). Those are minted from service policy
-// for built-in clients; a manifest declaring one is rejected. Callers that build
-// a manifest must check the ladder, not merely the type's existence.
+// WHY this exists: the ladder and the type's own enum are two different
+// questions. The kernel's manifest parser accepts exactly ids 1..=32 plus the
+// extension ids 40, 41 and 42 (kernel/src/package/rapp.rs, parse_rapp), and
+// its minter projects each of them (kernel/src/task/user.rs,
+// capabilities_from_rapp_with_trust). Callers that build a manifest must still
+// check the ladder, because a CapabilityType outside that set is not a
+// manifest id the kernel accepts.
+//
+// WHY this is not a range check: the declarable set has holes. The kernel
+// knows further ids, but no signed manifest may declare them:
+//   33 agent.task     the agent tool broker, consent-gated per tool at runtime
+//   34 voice.service  the voice assistant and speech service
+//   35 audio.capture  live microphone capture: the microphone itself
+//   36 webview.bridge native callbacks into an untrusted script context
+//   37 webview.service the system webview rendering service, which has no
+//                     enforcement site at all
+//   38 crypto.entropy bytes from the hardware TRNG, minted by the kernel per
+//                     audited built-in app
+//   39 tls.trust.read the operator-installed TLS trust anchors, minted by the
+//                     kernel per audited built-in app
+//   43 ota.management operating-system update management: it has no guest
+//                     consumer, so the update authority must not be obtainable
 func IsManifestCapability(id CapabilityType) bool {
-	return id >= ManifestCapabilityMin && id <= ManifestCapabilityMax
+	if id >= ManifestCapabilityMin && id <= 32 {
+		return true
+	}
+	for _, extension := range ManifestCapabilityExtensionIds {
+		if id == extension {
+			return true
+		}
+	}
+	return false
 }
 
 // SensitivePermission is the kernel's CONSENT-BROKER permission ID space

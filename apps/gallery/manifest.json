@@ -15,7 +15,9 @@
     "CAP_FILESYSTEM_READ",
     "CAP_FILESYSTEM_WRITE",
     "CAP_CONTENT_INDEX",
-    "CAP_CONTENT_INTENT"
+    "CAP_CONTENT_INTENT",
+    "CAP_SURFACE_CREATE",
+    "CAP_TIMER"
   ],
   "intents": {
     "mime": [

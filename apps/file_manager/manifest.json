@@ -1,0 +1,25 @@
+{
+  "id": "org.interos.file_manager",
+  "name": "Files",
+  "version": "1.0.0",
+  "category": "Work",
+  "description": "File browser over the device filesystem and the shared document index.",
+  "icon": "FILE",
+  "entrypoint": {
+    "backend": "bin/file_manager.elf"
+  },
+  "permissions": [
+    "CAP_LOGGING",
+    "CAP_FRAMEBUFFER",
+    "CAP_EVENT_POLL",
+    "CAP_FILESYSTEM_READ",
+    "CAP_FILESYSTEM_WRITE",
+    "CAP_TIMER",
+    "CAP_IPC_SEND",
+    "CAP_STORAGE_RAW",
+    "CAP_AI_INFERENCE",
+    "CAP_SEARCH_SERVICE",
+    "CAP_SURFACE_CREATE"
+  ],
+  "min_sdk_version": "0.1.0"
+}
