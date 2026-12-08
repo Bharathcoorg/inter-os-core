@@ -133,6 +133,105 @@ def _const(source: str, name: str) -> int:
     return int(match.group(1))
 
 
+# The number words a sentence can count with.
+#
+# WHY a table and not a parse of the word: a sentence may name a count as a
+# word or as a digit, and both have to be read back as the same number before
+# they can be compared with the number the code holds.
+COUNT_WORDS = {
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+}
+
+
+def _claimed_count(token: str):
+    """The number a count token names, or None when it names none."""
+    token = token.lower()
+    if token.isdigit():
+        return int(token)
+    return COUNT_WORDS.get(token)
+
+
+def _doc_prose(source: str) -> str:
+    """The source's own prose: its doc comments, and nothing else.
+
+    WHY the doc comments and not the code: the fault this detector exists to
+    catch is a sentence that names a number the code no longer holds, and a
+    sentence is a comment. The count is read from the code; the claim is read
+    from the prose.
+    """
+    lines = []
+    for line in source.split("\n"):
+        stripped = line.lstrip()
+        if stripped.startswith("///") or stripped.startswith("//!"):
+            lines.append(stripped[3:].strip())
+    return "\n".join(lines)
+
+
+def _count_claims(prose: str, noun: str) -> list:
+    """Every count the prose puts in front of a plural noun.
+
+    WHY one word may sit between the count and the noun: a sentence may say
+    "the five model verbs" and still be counting verbs. WHY no determiner may
+    sit there: "the one the surface put at this position" counts nothing, and
+    a detector that read it as a count would fire on a sentence that is
+    saying something else entirely.
+
+    WHY the noun has to be plural: "one verb" names a single verb, while
+    "five verbs" names the set the module declares. A count of the set is
+    what can disagree with the code.
+    """
+    pattern = (
+        r"\b(one|two|three|four|five|six|seven|eight|nine|ten|\d{1,2})\s+"
+        r"(?:(?!the\b|a\b|an\b)\w+\s+){0,2}?"
+        + re.escape(noun)
+        + r"s\b"
+    )
+    claims = []
+    for match in re.finditer(pattern, prose, re.IGNORECASE):
+        claimed = _claimed_count(match.group(1))
+        if claimed is not None:
+            claims.append((claimed, match.group(0)))
+    return claims
+
+
+def _surface_count(lib: str) -> int:
+    """How many surfaces the app's own code declares."""
+    match = re.search(
+        r"impl\s+Surface\s*\{.*?pub\s+const\s+COUNT\s*:\s*usize\s*=\s*(\d+)\s*;",
+        _code(lib),
+        re.DOTALL,
+    )
+    assert match is not None, "the app does not declare `Surface::COUNT`"
+    return int(match.group(1))
+
+
+def _surface_count_faults(lib: str, main: str) -> list:
+    """Every place the app's prose names a different number of surfaces.
+
+    WHY the app's own sentences are checked: a supervisor that describes
+    itself with a number the code no longer holds is describing a version of
+    itself that does not exist. The chat surface joined the tab row and the
+    sentence about it was not updated, so the app described five surfaces
+    while it drew six.
+    """
+    count = _surface_count(lib)
+    faults = []
+    for source in (_doc_prose(lib), _doc_prose(main)):
+        for claimed, text in _count_claims(source, "surface"):
+            if claimed != count:
+                faults.append(f"{text} (the app draws {count})")
+    return faults
+
+
 def _model_layer(lib: str) -> str:
     """The model layer without its own test module.
 
@@ -501,6 +600,146 @@ def test_the_app_draws_six_surfaces_behind_one_tab_row():
         assert re.search(r"const\s+COUNT\s*:\s*usize\s*=\s*6\s*;", source), (
             f"{path} does not have six surfaces"
         )
+
+
+def _sdk_service_ids() -> dict:
+    """The service ids the platform's SDK numbers, as id -> name.
+
+    WHY the SDK and not a list written here: the numbering is the platform's,
+    and a copy of it in this contract is a copy that can drift. The SDK's
+    `ServiceId` enum is the numbering the kernel and the services themselves
+    share, so it is the one place a renumbering shows up first.
+    """
+    path = ROOT / "sdk" / "rust" / "interos-std" / "src" / "service.rs"
+    text = path.read_text(encoding="utf-8")
+    match = re.search(r"pub\s+enum\s+ServiceId\s*\{(.*?)\}", text, re.DOTALL)
+    assert match is not None, "the SDK does not declare `ServiceId`"
+    ids = {}
+    for name, value in re.findall(r"(\w+)\s*=\s*(\d+)\s*,", match.group(1)):
+        ids[int(value)] = name.lower()
+    assert ids, "the SDK's `ServiceId` enum carries no numbered variant"
+    return ids
+
+
+def _app_service_names(lib: str) -> dict:
+    """The service names the app's own table holds, as id -> name."""
+    body = _body(lib, "pub const fn service_name")
+    names = {}
+    for value, name in re.findall(r"(\d+)\s*=>\s*\"([a-z]+)\"", body):
+        names[int(value)] = name.lower()
+    assert names, "the app's service table names no service"
+    return names
+
+
+def _service_name_faults(lib: str, platform: dict) -> list:
+    """Every service the app names differently from the platform.
+
+    WHY a detector and not an inline loop: the rule is a table against a
+    table, and a rule that compares two tables has to be run over a synthetic
+    source to show that it can fail.
+    """
+    faults = []
+    names = _app_service_names(lib)
+    for service_id, platform_name in sorted(platform.items()):
+        if service_id not in names:
+            faults.append(
+                f"service {service_id} is unnamed; the platform calls it {platform_name}"
+            )
+        elif names[service_id] != platform_name:
+            faults.append(
+                f"service {service_id} is called {names[service_id]!r}; the platform "
+                f"calls it {platform_name!r}"
+            )
+    return faults
+
+
+def test_the_apps_service_names_are_the_platforms_own():
+    """The names the Runtime surface shows must be the platform's names.
+
+    WHY this matters: the registry reports service ids and the screen has to
+    show words, so the app carries a table that turns one into the other. The
+    table was written when the platform numbered its services up to the voice
+    service, and the keystore service the platform later registered was never
+    added to it, so the one service the app knew least about was the one it
+    called "unknown". A table that falls behind the platform is a table that
+    names the wrong thing without saying so.
+
+    WHY the SDK is the authority: the numbering is shared by the kernel, the
+    services and this table, and the SDK's enum is where the shared numbering
+    is written down.
+    """
+    platform = _sdk_service_ids()
+    for path, (lib, main, _theme) in SOURCES.items():
+        faults = _service_name_faults(lib, platform)
+        assert not faults, f"{path}: {faults}"
+
+
+def _model_client(path: Path) -> str:
+    """The app's model-management module, if it is present."""
+    source = path / "model_client.rs"
+    return source.read_text(encoding="utf-8") if source.is_file() else ""
+
+
+def _verb_count(module: str) -> int:
+    """How many model verbs the app's module declares."""
+    match = re.search(
+        r"pub\s+const\s+ALL\s*:\s*\[Verb;\s*(\d+)\s*\]", _code(module)
+    )
+    assert match is not None, "the app does not declare `Verb::ALL`"
+    return int(match.group(1))
+
+
+def _verb_count_faults(module: str) -> list:
+    """Every place the app's prose names a different number of model verbs.
+
+    WHY the questions are counted too: the module opens by naming the
+    questions the platform answers, and each of those questions is one of the
+    verbs the module asks. A sentence that names a sixth question is a claim
+    about a verb the module does not have.
+    """
+    count = _verb_count(module)
+    faults = []
+    for noun in ("verb", "question"):
+        for claimed, text in _count_claims(_doc_prose(module), noun):
+            if claimed != count:
+                faults.append(f"{text} (the app asks {count})")
+    return faults
+
+
+def test_the_apps_own_text_counts_the_model_verbs_it_asks():
+    """The prose may not name a different number of verbs than the module asks.
+
+    WHY this matters: the model module opens by describing the questions the
+    platform answers about the models on a device, and the count it names is
+    the count of the verbs it asks. A sixth verb added to the module without
+    the sentence being updated leaves the app describing a smaller set of
+    questions than it can put.
+    """
+    for path in COPIES:
+        module = _model_client(path)
+        if not module:
+            continue
+        faults = _verb_count_faults(module)
+        assert not faults, f"{path}: {faults}"
+
+
+def test_the_apps_own_text_counts_the_surfaces_it_draws():
+    """The app's sentences about itself have to agree with the app.
+
+    WHY this matters: the chat surface joined the tab row and the sentence
+    that introduced the enum was not updated, so the app described itself as
+    having five surfaces while it drew six. Nothing on the screen was wrong
+    -- the tab row, the titles and the geometry all came from the enum -- but
+    the source described a supervisor that does not exist, and the next
+    author reads the source.
+
+    WHY the count is read from the code and the claim from the prose: the
+    sentence is the thing that can go stale, and the enum is the thing that
+    is true.
+    """
+    for path, (lib, main, _theme) in SOURCES.items():
+        faults = _surface_count_faults(lib, main)
+        assert not faults, f"{path}: {faults}"
 
 
 def test_the_tab_row_derives_its_geometry_from_the_surface_count():
@@ -1863,6 +2102,47 @@ def test_the_contract_can_fail():
         assert _embed_notice_faults(lib, main), (
             f"the streamed-refusal detector does not catch {label}"
         )
+
+    # The prose's surface count, run over a source that names a count its code
+    # does not hold.
+    stale_count_lib = (
+        "impl Surface {\n"
+        "    pub const COUNT: usize = 6;\n"
+        "}\n"
+        "/// One of the app's five surfaces.\n"
+    )
+    assert _surface_count_faults(stale_count_lib, ""), (
+        "the detector for a stale surface count does not catch a source that "
+        "names five surfaces while its code draws six"
+    )
+
+    # The app's service names, run over a source that names a service the way
+    # the platform does not.
+    stale_service_lib = (
+        "pub const fn service_name(id: u8) -> &'static str {\n"
+        "    match id {\n"
+        '        12 => "inference",\n'
+        '        16 => "key store",\n'
+        "        _ => \"unknown\",\n"
+        "    }\n"
+        "}\n"
+    )
+    assert _service_name_faults(stale_service_lib, {12: "inference", 16: "keystore"}), (
+        "the detector for a stale service name does not catch a source that "
+        "calls the keystore service something the platform does not call it"
+    )
+
+    # The prose's verb count, run over a source that names a count its module
+    # does not declare.
+    stale_verb_module = (
+        "//! WHAT THIS IS: the five questions the platform answers.\n"
+        "//! A command that carried one of the five verbs would be wrong.\n"
+        "pub const ALL: [Verb; 4] = [Verb::List, Verb::Install, Verb::Unload, Verb::Load];\n"
+    )
+    assert _verb_count_faults(stale_verb_module), (
+        "the detector for a stale verb count does not catch a source that "
+        "names five verbs while its module declares four"
+    )
 
 
 def main() -> int:

@@ -152,11 +152,11 @@ does not mint them to that application.
 
 | SDK entry point | Capability checked by the kernel | Evidence |
 | --- | --- | --- |
-| `service_list` | `system.control` | `apps/agent_manager/src/lib.rs:2169` |
-| `ipc_send` | `ai.inference`, `ipc.send`, `search.service` | `apps/agent_manager/src/lib.rs:2795` |
-| `settings_get` | `fs.read`, `fs.write` | `apps/agent_manager/src/lib.rs:2852` |
-| `rtc_get_time` | `rtc.read` | `apps/agent_manager/src/lib.rs:2925` |
-| `storage_query` | `fs.read`, `storage.raw_block` | `apps/agent_manager/src/lib.rs:2937` |
+| `service_list` | `system.control` | `apps/agent_manager/src/lib.rs:2170` |
+| `ipc_send` | `ai.inference`, `ipc.send`, `search.service` | `apps/agent_manager/src/lib.rs:2796` |
+| `settings_get` | `fs.read`, `fs.write` | `apps/agent_manager/src/lib.rs:2853` |
+| `rtc_get_time` | `rtc.read` | `apps/agent_manager/src/lib.rs:2926` |
+| `storage_query` | `fs.read`, `storage.raw_block` | `apps/agent_manager/src/lib.rs:2938` |
 | `shm_pipe_receive` | `shm.consumer` | `apps/agent_manager/src/main.rs:904` |
 | `log` | `serial.output` | `apps/agent_manager/src/main.rs:1468` |
 | `package_install` | `fs.read`, `fs.write` | `apps/agent_manager/src/main.rs:1653` |

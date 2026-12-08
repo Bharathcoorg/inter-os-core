@@ -82,7 +82,7 @@ impl ProbeStatus {
 // The surfaces the app shows
 // -----------------------------------------------------------------------------
 
-/// One of the app's five surfaces.
+/// One of the app's six surfaces.
 ///
 /// WHY an enum and not a number: a number is a position, and the position of
 /// a surface in a tab row is not the thing the screen means. The name is.
@@ -2117,6 +2117,7 @@ pub const fn service_name(id: u8) -> &'static str {
         13 => "search",
         14 => "agent",
         15 => "voice",
+        16 => "keystore",
         _ => "unknown",
     }
 }
