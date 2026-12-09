@@ -17,6 +17,8 @@ pub mod pmic;
 pub mod storage;
 pub mod display;
 pub mod audio;
+pub mod network;
+pub mod sensor;
 
 pub use traits::{
     PlatformArch, PlatformInfo, PlatformTimer, SerialConsole, PowerController,
@@ -32,6 +34,8 @@ pub use pmic::FuelGaugePmicHal;
 pub use storage::{SdhciStorageHal, MemoryBlockStorageHal};
 pub use display::{VirtualDisplayHal, SimpleFbDisplayHal};
 pub use audio::KernelAudioHal;
+pub use network::KernelNetworkHal;
+pub use sensor::KernelSensorHal;
 
 use crate::serial_println;
 
