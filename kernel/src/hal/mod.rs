@@ -12,6 +12,7 @@ pub mod fdt;
 pub mod rtc;
 pub mod camera;
 pub mod mmio;
+pub mod touch;
 
 pub use traits::{
     PlatformArch, PlatformInfo, PlatformTimer, SerialConsole, PowerController,
@@ -22,6 +23,7 @@ pub use platform::{PLATFORM, TIMER, CONSOLE, POWER, ACTIVE_SOC_NAME};
 pub use fdt::{FdtParser, FdtNode, FdtProperty, FdtError, build_synthetic_dtb};
 pub use rtc::{DateTime, RTC};
 pub use camera::{CAMERA, CameraSensor, CameraFrame, SceneType, AutoFocusState};
+pub use touch::Gt911TouchHal;
 
 use crate::serial_println;
 
@@ -103,6 +105,21 @@ pub fn init() {
                 cam.sensor_model,
                 err
             );
+        }
+    }
+
+    // 6. Goodix GT911 Capacitive Touch Digitizer HAL Verification
+    let mut touch = Gt911TouchHal::new_simulator(1080, 2400);
+    match touch.init() {
+        Ok(id) => {
+            serial_println!(
+                "[TEST] Touch Input HAL: GT911 {:?} initialized (kind = {:?}).",
+                id,
+                touch.driver_kind()
+            );
+        }
+        Err(err) => {
+            serial_println!("[WARN] Touch Input HAL: GT911 init failed: {}", err);
         }
     }
 
