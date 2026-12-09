@@ -258,6 +258,8 @@ pub struct AppState {
     /// distinguish them. The old code discarded the result of every save,
     /// so a note could be lost while the header still read "Saved".
     pub save_failed: bool,
+    /// Feedback from the last Markdown export action in the reading dock.
+    pub export_status: Option<&'static str>,
     /// The note list's scroll position.
     ///
     /// WHY the platform's model and not a hand-rolled offset: the platform
@@ -1616,7 +1618,9 @@ fn render_note_editor(x: usize, y: usize, state: &AppState) -> u32 {
         // dirty flag, which the store cleared only after a successful write --
         // and every write silently failed, so a note that had never reached
         // the device still read "Saved".
-        let status_text: &[u8] = if state.save_failed {
+        let status_text: &[u8] = if let Some(msg) = state.export_status {
+            msg.as_bytes()
+        } else if state.save_failed {
             b"Not saved"
         } else if note.is_dirty {
             b"Editing..."
@@ -1879,6 +1883,14 @@ fn render_note_editor(x: usize, y: usize, state: &AppState) -> u32 {
                 // Type / Edit note button (Keyboard icon)
                 if in_circle(x, y, chrome::READING_TOOL_CXS[2], chrome::READING_TOOL_CY, chrome::TOOL_R) {
                     if let Some(c) = draw_keyboard_glyph(x, y, chrome::READING_TOOL_CXS[2], chrome::READING_TOOL_CY, THEME.primary) {
+                        return c;
+                    }
+                    return THEME.surface_container;
+                }
+
+                // Markdown Export button ("MD")
+                if in_circle(x, y, chrome::READING_EXPORT_CX, chrome::READING_TOOL_CY, chrome::TOOL_R) {
+                    if let Some(c) = test_text(x, y, chrome::READING_EXPORT_CX - 11, chrome::READING_TOOL_CY - 6, 1, b"MD", THEME.primary, THEME.surface_container, true) {
                         return c;
                     }
                     return THEME.surface_container;
@@ -2559,8 +2571,14 @@ fn handle_tap(state: &mut AppState, ux: usize, uy: usize) -> TapAction {
                     }
                     // Edit / Keyboard button
                     if in_circle(ux, uy, chrome::READING_TOOL_CXS[2], chrome::READING_TOOL_CY, chrome::TOOL_R) {
+                        state.export_status = None;
                         state.focus = EditorFocus::Body;
                         state.keyboard_visible = true;
+                        return TapAction::Redraw;
+                    }
+                    // Markdown Export button ("MD")
+                    if in_circle(ux, uy, chrome::READING_EXPORT_CX, chrome::READING_TOOL_CY, chrome::TOOL_R) {
+                        export_selected_note_markdown(state);
                         return TapAction::Redraw;
                     }
                     // Delete button
@@ -2790,6 +2808,32 @@ fn quarantine_failed_store(bytes: &[u8]) {
 /// during the replace leaves the staging copy holding the last known-good
 /// blob, and the loader restores it. The read-back is what turns "the write
 /// was accepted" into "the write landed".
+fn export_selected_note_markdown(state: &mut AppState) {
+    let Some(note) = state.store.get_note(state.selected_note_id) else {
+        state.export_status = Some("Export failed");
+        return;
+    };
+    let mut md_buf = [0u8; 1200];
+    let md_len = note.export_markdown(&mut md_buf);
+    if md_len == 0 {
+        state.export_status = Some("Export failed");
+        return;
+    }
+    let ok = if let Ok(fd) = std::fs_open("/data/note_export.md", std::FS_WRITE) {
+        let wrote = std::fs_write(fd, &md_buf[..md_len]).is_ok();
+        let _ = std::fs_close(fd);
+        wrote
+    } else {
+        false
+    };
+    state.export_status = Some(if ok { "Exported .md" } else { "Export failed" });
+    if ok {
+        std::log("[NOTES] Exported selected note to /data/note_export.md.").ok();
+    } else {
+        std::log("[NOTES] Markdown export failed.").ok();
+    }
+}
+
 fn save_notes_to_storage(store: &mut NotesStore) -> bool {
     // WHY the flags are cleared before the blob is built: `is_dirty` is part
     // of the serialized record, so a blob written while the flags were still
@@ -3108,6 +3152,7 @@ pub extern "C" fn _start() -> ! {
         line_spans_count: 0,
         storage: StorageState::Empty,
         save_failed: false,
+        export_status: None,
         list_scroll: ScrollState::new(0, LIST_VIEWPORT_H, 0),
         kb_scroll: ScrollState::new(keyboard::content_h(false), keyboard::viewport_h(), 0),
         pinned_only: false,

@@ -242,17 +242,17 @@ does not mint them to that application.
 | SDK entry point | Capability checked by the kernel | Evidence |
 | --- | --- | --- |
 | `settings_set` | `fs.write` | `apps/calendar/src/main.rs:92` |
-| `settings_get` | `fs.read`, `fs.write` | `apps/calendar/src/main.rs:131` |
-| `rtc_get_time` | `rtc.read` | `apps/calendar/src/main.rs:433` |
-| `log` | `serial.output` | `apps/calendar/src/main.rs:464` |
-| `get_random` | `crypto.entropy` | `apps/calendar/src/main.rs:538` |
-| `vault_encrypt_sector` | `storage.raw_block` | `apps/calendar/src/main.rs:544` |
-| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/calendar/src/main.rs:3192` |
-| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/calendar/src/main.rs:3203` |
-| `ipc_send` | `ai.inference`, `ipc.send`, `search.service` | `apps/calendar/src/main.rs:3746` |
-| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/calendar/src/main.rs:3878` |
-| `event_poll` | `event.poll` | `apps/calendar/src/main.rs:3951` |
-| `input_event_poll` | `event.poll` | `apps/calendar/src/main.rs:3963` |
+| `settings_get` | `fs.read`, `fs.write` | `apps/calendar/src/main.rs:179` |
+| `rtc_get_time` | `rtc.read` | `apps/calendar/src/main.rs:542` |
+| `log` | `serial.output` | `apps/calendar/src/main.rs:573` |
+| `get_random` | `crypto.entropy` | `apps/calendar/src/main.rs:647` |
+| `vault_encrypt_sector` | `storage.raw_block` | `apps/calendar/src/main.rs:653` |
+| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/calendar/src/main.rs:3327` |
+| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/calendar/src/main.rs:3338` |
+| `ipc_send` | `ai.inference`, `ipc.send`, `search.service` | `apps/calendar/src/main.rs:3900` |
+| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/calendar/src/main.rs:4032` |
+| `event_poll` | `event.poll` | `apps/calendar/src/main.rs:4105` |
+| `input_event_poll` | `event.poll` | `apps/calendar/src/main.rs:4117` |
 
 **Declared but not exercised**: none
 
@@ -493,14 +493,14 @@ does not mint them to that application.
 
 | SDK entry point | Capability checked by the kernel | Evidence |
 | --- | --- | --- |
-| `log` | `serial.output` | `apps/notes/src/main.rs:315` |
-| `settings_get` | `fs.read`, `fs.write` | `apps/notes/src/main.rs:476` |
-| `ipc_send` | `ai.inference`, `ipc.send`, `search.service` | `apps/notes/src/main.rs:2900` |
-| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/notes/src/main.rs:3075` |
-| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/notes/src/main.rs:3170` |
-| `event_poll` | `event.poll` | `apps/notes/src/main.rs:3199` |
-| `input_event_poll` | `event.poll` | `apps/notes/src/main.rs:3211` |
-| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/notes/src/main.rs:3226` |
+| `log` | `serial.output` | `apps/notes/src/main.rs:317` |
+| `settings_get` | `fs.read`, `fs.write` | `apps/notes/src/main.rs:478` |
+| `ipc_send` | `ai.inference`, `ipc.send`, `search.service` | `apps/notes/src/main.rs:2944` |
+| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/notes/src/main.rs:3119` |
+| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/notes/src/main.rs:3215` |
+| `event_poll` | `event.poll` | `apps/notes/src/main.rs:3244` |
+| `input_event_poll` | `event.poll` | `apps/notes/src/main.rs:3256` |
+| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/notes/src/main.rs:3271` |
 
 **Declared but not exercised**: `CAP_REALTIME_CLOCK`, `CAP_CONTENT_INDEX`
 

@@ -116,6 +116,54 @@ impl EventStore {
         false
     }
 
+    pub fn day_event_indices_with_recurrence(
+        &self,
+        year: u16,
+        month: u8,
+        day: u8,
+        recurrences: &[calendar::Recurrence],
+        out: &mut [usize],
+    ) -> usize {
+        let mut count = 0usize;
+        for i in 0..self.len as usize {
+            let rule = if i < recurrences.len() {
+                recurrences[i]
+            } else {
+                calendar::Recurrence::Once
+            };
+            if calendar::occurs_on_day(&self.records[i], rule, year, month, day) {
+                if count < out.len() {
+                    out[count] = i;
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    pub fn search_event_indices(&self, query: &[u8], out: &mut [usize]) -> usize {
+        let mut count = 0usize;
+        for i in 0..self.len as usize {
+            let title = &self.records[i].title[..self.records[i].title_len as usize];
+            let matched = if query.is_empty() {
+                true
+            } else if query.len() > title.len() {
+                false
+            } else {
+                title.windows(query.len()).any(|w| {
+                    w.iter()
+                        .zip(query.iter())
+                        .all(|(a, b)| a.to_ascii_lowercase() == b.to_ascii_lowercase())
+                })
+            };
+            if matched && count < out.len() {
+                out[count] = i;
+                count += 1;
+            }
+        }
+        count
+    }
+
     pub fn has_event_on(&self, year: u16, month: u8, day: u8) -> bool {
         for i in 0..self.len as usize {
             let r = &self.records[i];
@@ -285,6 +333,53 @@ pub enum Flow {
     Time,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgendaFilter {
+    All,
+    Today,
+    Search,
+}
+
+fn agenda_filtered_events(app: &CalendarApp, out: &mut [EventRecord; MAX_EVENTS]) -> usize {
+    match app.agenda_filter {
+        AgendaFilter::All => app.store.all_events_sorted(out),
+        AgendaFilter::Today => {
+            if !app.date_known {
+                return app.store.all_events_sorted(out);
+            }
+            let mut idxs = [0usize; MAX_EVENTS];
+            let count = app.store.day_event_indices_with_recurrence(
+                app.current_year as u16,
+                app.current_month,
+                app.current_day,
+                &app.recurrences,
+                &mut idxs,
+            );
+            for (i, &idx) in idxs[..count].iter().enumerate() {
+                if let Some(ev) = app.store.records.get(idx) {
+                    out[i] = *ev;
+                }
+            }
+            count
+        }
+        AgendaFilter::Search => {
+            let query = if app.search_len > 0 {
+                &app.search_query[..app.search_len]
+            } else {
+                b""
+            };
+            let mut idxs = [0usize; MAX_EVENTS];
+            let count = app.store.search_event_indices(query, &mut idxs);
+            for (i, &idx) in idxs[..count].iter().enumerate() {
+                if let Some(ev) = app.store.records.get(idx) {
+                    out[i] = *ev;
+                }
+            }
+            count
+        }
+    }
+}
+
 /// Production Sovereign Calendar state manager.
 pub struct CalendarApp {
     current_year: u32,
@@ -322,6 +417,15 @@ pub struct CalendarApp {
     edit_day: Option<u8>,
     edit_hour: Option<u8>,
     edit_minute: Option<u8>,
+    /// Recurrence rule selected in the event composer.
+    edit_recurrence: calendar::Recurrence,
+    /// Per-slot recurrence rules for stored events.
+    recurrences: [calendar::Recurrence; MAX_EVENTS],
+    /// Agenda filter mode (All / Today with recurrence / Search).
+    agenda_filter: AgendaFilter,
+    /// Bounded search query for Agenda search filter.
+    search_query: [u8; 16],
+    search_len: usize,
     /// What the last commit actually did, in words.
     commit_status: &'static str,
     clock: [u8; 5],
@@ -356,6 +460,11 @@ impl CalendarApp {
             edit_day: None,
             edit_hour: None,
             edit_minute: None,
+            edit_recurrence: calendar::Recurrence::Once,
+            recurrences: [calendar::Recurrence::Once; MAX_EVENTS],
+            agenda_filter: AgendaFilter::All,
+            search_query: [0; 16],
+            search_len: 0,
             commit_status: "NO EVENT CREATED YET",
             clock: [b' '; 5],
             clock_ok: false,
@@ -2101,8 +2210,20 @@ fn agenda_view_pixel(
 ) -> u32 {
     // Header (y: 176..220)
     if y >= 176 && y < 220 {
-        if let Some(c) = test_text_bold(x, y, 28, 184, 2, b"AGENDA TIMELINE", 350, THEME.on_surface, THEME.surface) {
+        if let Some(c) = test_text_bold(x, y, 28, 184, 2, b"AGENDA TIMELINE", 340, THEME.on_surface, THEME.surface) {
             return c;
+        }
+        // Filter toggle pill (x: 388..524)
+        if x >= 388 && x < 524 && y >= 178 && y < 218 {
+            let label: &[u8] = match app.agenda_filter {
+                AgendaFilter::All => b"ALL",
+                AgendaFilter::Today => b"TODAY",
+                AgendaFilter::Search => b"SEARCH",
+            };
+            if let Some(c) = test_text_bold(x, y, 404, 188, 1, label, 108, THEME.primary, THEME.surface_container_high) {
+                return c;
+            }
+            return THEME.surface_container_high;
         }
         let mut count_buf = [0u8; 16];
         let cn = fmt_count(&mut count_buf, app.store.len());
@@ -2114,7 +2235,7 @@ fn agenda_view_pixel(
     }
 
     let mut all_items = [EventRecord::EMPTY; MAX_EVENTS];
-    let total = app.store.all_events_sorted(&mut all_items);
+    let total = agenda_filtered_events(app, &mut all_items);
 
     if total == 0 {
         // Empty state card (y: 220..520)
@@ -2985,6 +3106,20 @@ fn date_step_pixel(x: usize, y: usize, app: &CalendarApp) -> u32 {
 }
 
 fn time_step_pixel(x: usize, y: usize, app: &CalendarApp) -> u32 {
+    // Recurrence toggle pill (y: 590..634, x: 44..652)
+    if x >= 44 && x < 652 && y >= 590 && y < 634 {
+        let label: &[u8] = match app.edit_recurrence {
+            calendar::Recurrence::Once => b"REPEAT: ONCE",
+            calendar::Recurrence::Daily => b"REPEAT: DAILY",
+            calendar::Recurrence::Weekly => b"REPEAT: WEEKLY",
+        };
+        let tx = centered_x(label, 2, 44, 608);
+        if let Some(c) = test_text_bold(x, y, tx, 600, 2, label, 600, THEME.primary, THEME.surface_container_high) {
+            return c;
+        }
+        return THEME.surface_container_high;
+    }
+
     let mut hour_buf = [0u8; 2];
     let (hour_str, hour_color) = stepper_value(app.edit_hour.map(|h| h as u32), &mut hour_buf, 2);
     let mut minute_buf = [0u8; 2];
@@ -3254,6 +3389,9 @@ fn commit_event(app: &mut CalendarApp) {
     }
     let conflict = app.store.has_conflict(&rec);
     if app.store.add(rec) {
+        let idx = app.store.len().saturating_sub(1).min(MAX_EVENTS - 1);
+        app.recurrences[idx] = app.edit_recurrence;
+        app.edit_recurrence = calendar::Recurrence::Once;
         app.total_events = app.store.len() as u32;
         app.commit_status = if conflict {
             "SAVED: EVENT STORED (CONFLICT)"
@@ -3429,6 +3567,14 @@ fn handle_flow_tap(app: &mut CalendarApp, x: usize, y: usize) -> Dirty {
             }
         }
         Flow::Time => {
+            if x >= 44 && x < 652 && y >= 590 && y < 634 {
+                app.edit_recurrence = match app.edit_recurrence {
+                    calendar::Recurrence::Once => calendar::Recurrence::Daily,
+                    calendar::Recurrence::Daily => calendar::Recurrence::Weekly,
+                    calendar::Recurrence::Weekly => calendar::Recurrence::Once,
+                };
+                return Dirty::CONTENT;
+            }
             if let Some((which, delta)) = stepper_button_at(x, y, &TIME_BOXES) {
                 apply_step(app, which, delta);
                 return Dirty::CONTENT;
@@ -3668,8 +3814,16 @@ fn handle_tap(app: &mut CalendarApp, x: usize, y: usize) -> Tap {
             }
         }
         ViewMode::Agenda => {
+            if x >= 388 && x < 524 && y >= 178 && y < 218 {
+                app.agenda_filter = match app.agenda_filter {
+                    AgendaFilter::All => AgendaFilter::Today,
+                    AgendaFilter::Today => AgendaFilter::Search,
+                    AgendaFilter::Search => AgendaFilter::All,
+                };
+                return Tap::Redraw(Dirty::CONTENT);
+            }
             let mut all_items = [EventRecord::EMPTY; MAX_EVENTS];
-            let total = app.store.all_events_sorted(&mut all_items);
+            let total = agenda_filtered_events(app, &mut all_items);
 
             // WHY the chain is answered from the same faces the painter inked: the
             // rung sizes the plate and its stride, so a card that grew took its

@@ -66,7 +66,12 @@ pub const EDITOR_TOOL_CY: usize = back_button::Y + back_button::SIZE / 2;
 
 /// The reading dock's four tools and the row they stand on.
 pub const READING_TOOL_CXS: [usize; 4] = [240, 340, 440, 630];
+/// Center X of the Markdown export button in the reading dock, between Edit (440) and Delete (630).
+pub const READING_EXPORT_CX: usize = 535;
 pub const READING_TOOL_CY: usize = 1358;
+
+const _: () = assert!(READING_EXPORT_CX - TOOL_R > READING_TOOL_CXS[2] + TOOL_R);
+const _: () = assert!(READING_EXPORT_CX + TOOL_R < READING_TOOL_CXS[3] - TOOL_R);
 
 /// The reading dock's plate, and the category tag drawn at its head.
 pub const READING_DOCK: Rect = Rect::new(36, 1324, 648, 68);
