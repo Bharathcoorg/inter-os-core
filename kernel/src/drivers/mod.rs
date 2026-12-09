@@ -5,7 +5,6 @@
 //!
 //! Exposes modular hardware controller drivers:
 //! - Direct Rendering Manager & KMS multi-surface compositor (`display_kms`)
-//! - Flattened Device Tree hardware discovery parser (`fdt`)
 //! - PMIC Fuel Gauge & Interactive DVFS Power Governor (`pmic`)
 //! - Capacitive Multi-Touch Digitizer & Gesture Engine (`touch_i2c`, `touch_gestures`)
 //! - ATA PIO / SDHCI Storage Controllers (`ata`, `sdhci`)
@@ -16,7 +15,6 @@ pub mod ata_dma;
 pub mod audio;
 pub mod display;
 pub mod display_kms;
-pub mod fdt;
 pub mod i2c_mmio;
 pub mod input;
 pub mod pci;
@@ -34,7 +32,6 @@ pub use audio::{
 };
 pub use display::{DisplayDriver, KmsDisplayDriver};
 pub use display_kms::{DrmKmsController, DrmPixelFormat, DrmSurface, DRM_KMS, test_drm_kms};
-pub use fdt::{DiscoveredDevice, FdtParser, test_fdt_parser};
 pub use i2c_mmio::{MmioI2cController, test_mmio_i2c_host};
 pub use input::{InputEvent, InputEventKind, INPUT_PIPELINE};
 pub use pci::{scan_pci_bus, PciAddress, PciDevice};
@@ -48,7 +45,6 @@ pub use virtio_gpu::{VirtioGpuCtrlHdr, VirtioGpuDriver, VirtioGpuRect, VIRTIO_GP
 pub fn init_and_test_drivers() {
     crate::serial_println!("--- [Testing Modular Hardware Drivers & HAL Subsystems] ---");
     test_drm_kms();
-    test_fdt_parser();
     test_pmic_dvfs();
     test_touch_gestures();
     test_gt911_pipeline();

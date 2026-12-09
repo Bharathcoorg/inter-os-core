@@ -7,6 +7,7 @@
 //! (Snapdragon, Dimensity, Tensor, Apple Silicon, and QEMU-virt AArch64).
 //! Parses Devicetree blobs passed by mobile bootloaders into peripheral descriptors.
 
+use alloc::string::String;
 use alloc::vec::Vec;
 
 /// Standard Device Tree binary magic constant (`0xd00dfeed` in big-endian).
@@ -50,6 +51,15 @@ impl<'a> FdtProperty<'a> {
             self.value
         };
         core::str::from_utf8(trimmed).ok()
+    }
+
+    /// Interprets property value as a list of null-terminated UTF-8 strings (e.g. `compatible`).
+    pub fn as_str_list(&self) -> Vec<&'a str> {
+        self.value
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| core::str::from_utf8(s).ok())
+            .collect()
     }
 
     /// Interprets property value as a big-endian 32-bit unsigned integer.
@@ -99,12 +109,20 @@ impl<'a> FdtNode<'a> {
     /// Checks if this node's `compatible` property contains the specified target string.
     pub fn is_compatible(&self, target: &str) -> bool {
         if let Some(prop) = self.get_prop("compatible") {
-            if let Some(s) = prop.as_str() {
-                return s.contains(target);
-            }
+            return prop.as_str_list().iter().any(|&s| s == target);
         }
         false
     }
+}
+
+/// Flattened peripheral device descriptor extracted from an FDT node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredDevice {
+    pub name: String,
+    pub compatible: Vec<String>,
+    pub mmio_base: Option<u64>,
+    pub mmio_size: Option<u64>,
+    pub irq: Option<u32>,
 }
 
 /// Error conditions encountered during FDT parsing.
@@ -117,7 +135,14 @@ pub enum FdtError {
     OutOfBoundsOffset,
 }
 
+/// Aligns `offset` up to the next 4-byte boundary without wrapping.
+#[inline]
+fn align_up_4(offset: usize) -> Option<usize> {
+    offset.checked_add(3).map(|v| v & !3)
+}
+
 /// Zero-allocation, high-performance Flattened Device Tree viewer.
+#[derive(Debug)]
 pub struct FdtParser<'a> {
     data: &'a [u8],
     header: FdtHeader,
@@ -126,7 +151,8 @@ pub struct FdtParser<'a> {
 impl<'a> FdtParser<'a> {
     /// Parses and validates an FDT binary blob header.
     pub fn from_slice(data: &'a [u8]) -> Result<Self, FdtError> {
-        if data.len() < 40 {
+        const HEADER_SIZE: usize = 40;
+        if data.len() < HEADER_SIZE {
             return Err(FdtError::BufferTooShort);
         }
 
@@ -149,8 +175,43 @@ impl<'a> FdtParser<'a> {
         let size_dt_strings = read_u32(32);
         let size_dt_struct = read_u32(36);
 
-        if (totalsize as usize) > data.len() {
+        let totalsize_usize = totalsize as usize;
+        if totalsize_usize < HEADER_SIZE || totalsize_usize > data.len() {
             return Err(FdtError::BufferTooShort);
+        }
+
+        if version < 16 || last_comp_version > version {
+            return Err(FdtError::UnsupportedVersion);
+        }
+
+        // Validate structure block alignment and bounds against totalsize.
+        if (off_dt_struct % 4) != 0 {
+            return Err(FdtError::MalformedStructure);
+        }
+        let struct_start = off_dt_struct as usize;
+        let struct_end = struct_start
+            .checked_add(size_dt_struct as usize)
+            .ok_or(FdtError::OutOfBoundsOffset)?;
+        if struct_start < HEADER_SIZE || struct_end > totalsize_usize {
+            return Err(FdtError::OutOfBoundsOffset);
+        }
+
+        // Validate strings block bounds against totalsize.
+        let strings_start = off_dt_strings as usize;
+        let strings_end = strings_start
+            .checked_add(size_dt_strings as usize)
+            .ok_or(FdtError::OutOfBoundsOffset)?;
+        if strings_start < HEADER_SIZE || strings_end > totalsize_usize {
+            return Err(FdtError::OutOfBoundsOffset);
+        }
+
+        // Validate memory reservation map alignment and bounds against totalsize.
+        if (off_mem_rsvmap % 8) != 0 {
+            return Err(FdtError::MalformedStructure);
+        }
+        let rsvmap_start = off_mem_rsvmap as usize;
+        if rsvmap_start < HEADER_SIZE || rsvmap_start > totalsize_usize {
+            return Err(FdtError::OutOfBoundsOffset);
         }
 
         let header = FdtHeader {
@@ -166,7 +227,10 @@ impl<'a> FdtParser<'a> {
             size_dt_struct,
         };
 
-        Ok(Self { data, header })
+        Ok(Self {
+            data: &data[..totalsize_usize],
+            header,
+        })
     }
 
     /// Returns the parsed FDT header.
@@ -176,31 +240,43 @@ impl<'a> FdtParser<'a> {
 
     /// Resolves a null-terminated property name string from the strings block.
     fn resolve_string(&self, nameoff: u32) -> Result<&'a str, FdtError> {
-        let base = self.header.off_dt_strings as usize + nameoff as usize;
-        if base >= self.data.len() {
+        // WHY checked_add + strings_end bound: `nameoff` is an untrusted u32 from
+        // an FDT_PROP record. Both the addition and the NUL scan must stay within
+        // the validated strings block (`off_dt_strings .. off_dt_strings + size_dt_strings`).
+        let strings_start = self.header.off_dt_strings as usize;
+        let strings_end = strings_start
+            .checked_add(self.header.size_dt_strings as usize)
+            .ok_or(FdtError::OutOfBoundsOffset)?;
+        let base = strings_start
+            .checked_add(nameoff as usize)
+            .ok_or(FdtError::OutOfBoundsOffset)?;
+        if base >= strings_end || strings_end > self.data.len() {
             return Err(FdtError::OutOfBoundsOffset);
         }
 
-        let mut end = base;
-        while end < self.data.len() && self.data[end] != 0 {
-            end += 1;
-        }
+        let rel_end = self.data[base..strings_end]
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or(FdtError::MalformedStructure)?;
 
-        core::str::from_utf8(&self.data[base..end]).map_err(|_| FdtError::MalformedStructure)
+        core::str::from_utf8(&self.data[base..base + rel_end]).map_err(|_| FdtError::MalformedStructure)
     }
 
     /// Scans the entire FDT structure block and enumerates all declared hardware peripheral nodes.
     pub fn enumerate_nodes(&self) -> Result<Vec<FdtNode<'a>>, FdtError> {
         let mut nodes = Vec::new();
         let mut offset = self.header.off_dt_struct as usize;
-        let struct_end = offset + self.header.size_dt_struct as usize;
+        let struct_end = offset
+            .checked_add(self.header.size_dt_struct as usize)
+            .ok_or(FdtError::OutOfBoundsOffset)?;
 
         if struct_end > self.data.len() {
             return Err(FdtError::OutOfBoundsOffset);
         }
 
         let read_u32_at = |pos: usize| -> Result<u32, FdtError> {
-            if pos + 4 > struct_end {
+            let end = pos.checked_add(4).ok_or(FdtError::OutOfBoundsOffset)?;
+            if end > struct_end {
                 return Err(FdtError::MalformedStructure);
             }
             Ok(u32::from_be_bytes([
@@ -212,24 +288,29 @@ impl<'a> FdtParser<'a> {
         };
 
         let mut node_stack: Vec<(&'a str, Vec<FdtProperty<'a>>)> = Vec::new();
+        let mut saw_end = false;
 
         while offset < struct_end {
             let token = read_u32_at(offset)?;
-            offset += 4;
+            offset = offset.checked_add(4).ok_or(FdtError::OutOfBoundsOffset)?;
 
             match token {
                 FDT_BEGIN_NODE => {
-                    // Read null-terminated node name
-                    let name_start = offset;
-                    while offset < struct_end && self.data[offset] != 0 {
-                        offset += 1;
-                    }
-                    let name_raw = &self.data[name_start..offset];
-                    let node_name = core::str::from_utf8(name_raw).unwrap_or("unnamed");
-                    offset += 1; // skip null byte
-                    // Align offset to 4 bytes
-                    while (offset % 4) != 0 && offset < struct_end {
-                        offset += 1;
+                    // Read null-terminated node name within struct_end.
+                    let rel_nul = self.data[offset..struct_end]
+                        .iter()
+                        .position(|&b| b == 0)
+                        .ok_or(FdtError::MalformedStructure)?;
+                    let name_raw = &self.data[offset..offset + rel_nul];
+                    let node_name =
+                        core::str::from_utf8(name_raw).map_err(|_| FdtError::MalformedStructure)?;
+                    offset = offset
+                        .checked_add(rel_nul)
+                        .and_then(|o| o.checked_add(1))
+                        .ok_or(FdtError::OutOfBoundsOffset)?;
+                    offset = align_up_4(offset).ok_or(FdtError::OutOfBoundsOffset)?;
+                    if offset > struct_end {
+                        return Err(FdtError::MalformedStructure);
                     }
 
                     let clean_name = if node_name.is_empty() { "/" } else { node_name };
@@ -238,37 +319,37 @@ impl<'a> FdtParser<'a> {
 
                 FDT_PROP => {
                     let val_len = read_u32_at(offset)? as usize;
-                    offset += 4;
+                    offset = offset.checked_add(4).ok_or(FdtError::OutOfBoundsOffset)?;
                     let nameoff = read_u32_at(offset)?;
-                    offset += 4;
+                    offset = offset.checked_add(4).ok_or(FdtError::OutOfBoundsOffset)?;
 
-                    if offset + val_len > struct_end {
+                    // WHY checked_add before slicing: `val_len` is an untrusted u32
+                    // from the blob; it must not overflow or extend past `struct_end`.
+                    let val_end = offset
+                        .checked_add(val_len)
+                        .ok_or(FdtError::OutOfBoundsOffset)?;
+                    if val_end > struct_end {
                         return Err(FdtError::MalformedStructure);
                     }
 
-                    let val_bytes = &self.data[offset..offset + val_len];
-                    offset += val_len;
-                    // Align offset to 4 bytes
-                    while (offset % 4) != 0 && offset < struct_end {
-                        offset += 1;
+                    let val_bytes = &self.data[offset..val_end];
+                    offset = align_up_4(val_end).ok_or(FdtError::OutOfBoundsOffset)?;
+                    if offset > struct_end {
+                        return Err(FdtError::MalformedStructure);
                     }
 
                     let prop_name = self.resolve_string(nameoff)?;
-                    if let Some(top) = node_stack.last_mut() {
-                        top.1.push(FdtProperty {
-                            name: prop_name,
-                            value: val_bytes,
-                        });
-                    }
+                    let top = node_stack.last_mut().ok_or(FdtError::MalformedStructure)?;
+                    top.1.push(FdtProperty {
+                        name: prop_name,
+                        value: val_bytes,
+                    });
                 }
 
                 FDT_END_NODE => {
-                    if let Some((name, properties)) = node_stack.pop() {
-                        nodes.push(FdtNode {
-                            name,
-                            properties,
-                        });
-                    }
+                    let (name, properties) =
+                        node_stack.pop().ok_or(FdtError::MalformedStructure)?;
+                    nodes.push(FdtNode { name, properties });
                 }
 
                 FDT_NOP => {
@@ -276,6 +357,10 @@ impl<'a> FdtParser<'a> {
                 }
 
                 FDT_END => {
+                    if !node_stack.is_empty() {
+                        return Err(FdtError::MalformedStructure);
+                    }
+                    saw_end = true;
                     break;
                 }
 
@@ -283,7 +368,40 @@ impl<'a> FdtParser<'a> {
             }
         }
 
+        if !saw_end {
+            return Err(FdtError::MalformedStructure);
+        }
+
         Ok(nodes)
+    }
+
+    /// Walks the device tree and extracts hardware peripheral descriptors.
+    pub fn discover_devices(&self) -> Result<Vec<DiscoveredDevice>, FdtError> {
+        let nodes = self.enumerate_nodes()?;
+        let mut devices = Vec::new();
+        for node in nodes {
+            let compatible: Vec<String> = node
+                .get_prop("compatible")
+                .map(|p| p.as_str_list().into_iter().map(String::from).collect())
+                .unwrap_or_default();
+            let (mmio_base, mmio_size) = node
+                .get_prop("reg")
+                .and_then(|p| p.as_reg_u64())
+                .map(|(b, s)| (Some(b), Some(s)))
+                .unwrap_or((None, None));
+            let irq = node.get_prop("interrupts").and_then(|p| p.as_u32());
+
+            if !compatible.is_empty() || mmio_base.is_some() {
+                devices.push(DiscoveredDevice {
+                    name: String::from(node.name),
+                    compatible,
+                    mmio_base,
+                    mmio_size,
+                    irq,
+                });
+            }
+        }
+        Ok(devices)
     }
 
     /// Finds the first device node matching the specified `compatible` string.
@@ -422,4 +540,113 @@ pub fn build_synthetic_dtb() -> Vec<u8> {
     dtb.extend_from_slice(&strings);
 
     dtb
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn first_prop_len_offset(dtb: &[u8]) -> usize {
+        let off_struct = u32::from_be_bytes([dtb[8], dtb[9], dtb[10], dtb[11]]) as usize;
+        let mut i = off_struct;
+        while i + 4 <= dtb.len() {
+            let token = u32::from_be_bytes([dtb[i], dtb[i + 1], dtb[i + 2], dtb[i + 3]]);
+            if token == FDT_PROP {
+                return i + 4;
+            }
+            i += 4;
+        }
+        panic!("fixture must contain at least one FDT_PROP");
+    }
+
+    #[test]
+    fn fdt_bounds_oversized_property_refused_without_slice_panic() {
+        let mut dtb = build_synthetic_dtb();
+        let len_at = first_prop_len_offset(&dtb);
+        dtb[len_at..len_at + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+        let parser = FdtParser::from_slice(&dtb).expect("header still valid");
+        assert!(matches!(
+            parser.enumerate_nodes(),
+            Err(FdtError::OutOfBoundsOffset | FdtError::MalformedStructure)
+        ));
+    }
+
+    #[test]
+    fn fdt_bounds_property_len_just_past_totalsize_refused() {
+        let mut dtb = build_synthetic_dtb();
+        let len_at = first_prop_len_offset(&dtb);
+        let off_struct = u32::from_be_bytes([dtb[8], dtb[9], dtb[10], dtb[11]]) as usize;
+        let size_struct = u32::from_be_bytes([dtb[36], dtb[37], dtb[38], dtb[39]]) as usize;
+        let struct_end = off_struct + size_struct;
+        let forged = (struct_end - (len_at + 8) + 1) as u32;
+        dtb[len_at..len_at + 4].copy_from_slice(&forged.to_be_bytes());
+        let parser = FdtParser::from_slice(&dtb).expect("header still valid");
+        assert_eq!(parser.enumerate_nodes().unwrap_err(), FdtError::MalformedStructure);
+    }
+
+    #[test]
+    fn fdt_bounds_forged_nameoff_and_unterminated_strings_do_not_panic() {
+        let mut dtb = build_synthetic_dtb();
+        let len_at = first_prop_len_offset(&dtb);
+        dtb[len_at + 4..len_at + 8].copy_from_slice(&u32::MAX.to_be_bytes());
+        let parser = FdtParser::from_slice(&dtb).expect("header still valid");
+        assert_eq!(parser.enumerate_nodes().unwrap_err(), FdtError::OutOfBoundsOffset);
+
+        let mut dtb2 = build_synthetic_dtb();
+        let off_strings = u32::from_be_bytes([dtb2[12], dtb2[13], dtb2[14], dtb2[15]]) as usize;
+        for b in &mut dtb2[off_strings..] {
+            *b = b'A';
+        }
+        let parser2 = FdtParser::from_slice(&dtb2).expect("header still valid");
+        assert_eq!(parser2.enumerate_nodes().unwrap_err(), FdtError::MalformedStructure);
+    }
+
+    #[test]
+    fn fdt_bounds_malformed_header_offsets_and_alignment_refused() {
+        let mut dtb = build_synthetic_dtb();
+        // Unaligned off_dt_struct
+        dtb[8..12].copy_from_slice(&41u32.to_be_bytes());
+        assert_eq!(FdtParser::from_slice(&dtb).unwrap_err(), FdtError::MalformedStructure);
+
+        // Overflowing off_dt_struct + size_dt_struct
+        let mut dtb2 = build_synthetic_dtb();
+        dtb2[36..40].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(FdtParser::from_slice(&dtb2).unwrap_err(), FdtError::OutOfBoundsOffset);
+
+        // Truncated totalsize smaller than header
+        let mut dtb3 = build_synthetic_dtb();
+        dtb3[4..8].copy_from_slice(&16u32.to_be_bytes());
+        assert_eq!(FdtParser::from_slice(&dtb3).unwrap_err(), FdtError::BufferTooShort);
+
+        // Unaligned off_mem_rsvmap
+        let mut dtb4 = build_synthetic_dtb();
+        dtb4[16..20].copy_from_slice(&44u32.to_be_bytes());
+        assert_eq!(FdtParser::from_slice(&dtb4).unwrap_err(), FdtError::MalformedStructure);
+    }
+
+    #[test]
+    fn fdt_bounds_valid_fixture_still_discovers_both_devices() {
+        let dtb = build_synthetic_dtb();
+        let truncated = &dtb[..dtb.len() - 4];
+        assert_eq!(FdtParser::from_slice(truncated).unwrap_err(), FdtError::BufferTooShort);
+
+        let parser = FdtParser::from_slice(&dtb).expect("valid fixture");
+        let devices = parser.discover_devices().expect("valid fixture discovers");
+        assert_eq!(devices.len(), 2);
+        std::println!("[FDT-BOUNDS] valid fixture discovered {} devices", devices.len());
+
+        let uart = devices
+            .iter()
+            .find(|d| d.compatible.iter().any(|c| c == "arm,pl011"))
+            .expect("uart device");
+        assert_eq!(uart.mmio_base, Some(0x09000000));
+        assert_eq!(uart.mmio_size, Some(0x1000));
+        assert!(uart.compatible.iter().any(|c| c == "arm,primecell"));
+
+        let touch = devices
+            .iter()
+            .find(|d| d.compatible.iter().any(|c| c == "goodix,gt911"))
+            .expect("touch device");
+        assert_eq!(touch.irq, Some(35));
+    }
 }
