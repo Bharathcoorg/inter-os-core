@@ -15,8 +15,8 @@ use interos_android_format::dex::DexPackage;
 use interos_android_format::manifest::AndroidManifest;
 use interos_android_format::resources::ResourceTable;
 pub use interos_android_format::manifest::{
-    DeclaredComponent, DeclaredComponents, ProviderDeclaration, ReceiverDeclaration,
-    ServiceDeclaration,
+    ActivityDeclaration, DeclaredComponent, DeclaredComponents, IntentFilter,
+    ProviderDeclaration, ReceiverDeclaration, ServiceDeclaration,
 };
 use crate::runtime::{DalvikVmError, DalvikVmState};
 use crate::looper::{Choreographer, Looper, TaskRecord};
@@ -283,6 +283,80 @@ pub struct ProviderAccessOutcome {
     pub on_create: Option<LifecycleStepOutcome>,
     pub operation_outcome: LifecycleStepOutcome,
     pub return_value: u32,
+}
+
+/// Bounded maximum number of receivers resolved for a single implicit broadcast intent.
+const MAX_RESOLVED_INTENT_RECEIVERS: usize = 64;
+
+/// Request describing an explicit or implicit Android `Intent` for resolution
+/// against declared application components.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntentRequest {
+    /// Intent action (e.g. `"android.intent.action.VIEW"`).
+    pub action: String,
+    /// Optional intent category (e.g. `"android.intent.category.DEFAULT"`).
+    pub category: Option<String>,
+    /// Optional URI data scheme (e.g. `"https"`).
+    pub data_scheme: Option<String>,
+    /// Optional explicit target component name (`.MyActivity`, `com.pkg.MyActivity`,
+    /// or `Lcom/pkg/MyActivity;`).
+    pub component: Option<String>,
+}
+
+impl IntentRequest {
+    /// Creates an implicit intent request for `action`.
+    pub fn implicit(action: &str) -> Self {
+        Self {
+            action: String::from(action),
+            category: None,
+            data_scheme: None,
+            component: None,
+        }
+    }
+
+    /// Creates an explicit intent request targeting `component`.
+    pub fn explicit(action: &str, component: &str) -> Self {
+        Self {
+            action: String::from(action),
+            category: None,
+            data_scheme: None,
+            component: Some(String::from(component)),
+        }
+    }
+
+    /// Attaches a required category to this intent request.
+    pub fn with_category(mut self, category: &str) -> Self {
+        self.category = Some(String::from(category));
+        self
+    }
+
+    /// Attaches a URI data scheme to this intent request.
+    pub fn with_scheme(mut self, scheme: &str) -> Self {
+        self.data_scheme = Some(String::from(scheme));
+        self
+    }
+}
+
+/// A declared component selected by explicit or implicit intent resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedIntentTarget {
+    pub pid: u32,
+    pub class_name: String,
+}
+
+/// Outcome of [`AcrManager::start_activity_by_intent`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityStartOutcome {
+    pub pid: u32,
+    pub class_name: String,
+    pub lifecycle: ActivityLifecycleOutcome,
+}
+
+/// Outcome of [`AcrManager::resolve_receiver_intents`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiverIntentResolution {
+    pub resolved: Vec<ResolvedIntentTarget>,
+    pub denied: Vec<ReceiverDenial>,
 }
 
 /// The DEX files an application runs.
@@ -679,6 +753,8 @@ pub struct AcrAppInstance {
     /// application has to be able to say whether the application asked for
     /// it, and the audit is the only thing that can answer that.
     pub granted_permissions: Vec<String>,
+    /// The activities declared by this application's manifest.
+    pub declared_activities: Vec<ActivityDeclaration>,
     /// The services, broadcast receivers, and content providers declared by
     /// this application's manifest.
     pub declared_components: DeclaredComponents,
@@ -745,6 +821,7 @@ impl AcrAppInstance {
             resource_table: None,
             data_dir,
             granted_permissions: Vec::new(),
+            declared_activities: Vec::new(),
             declared_components: DeclaredComponents::default(),
             services: BTreeMap::new(),
             providers: BTreeMap::new(),
@@ -947,6 +1024,7 @@ impl AcrManager {
         // application's own directory.
         instance.grant_permissions(profile.granted_permissions.clone());
         instance.vm.set_private_data_dir(data_dir);
+        instance.declared_activities = apk.manifest.activities.clone();
         instance.declared_components = apk.manifest.declared_components();
 
         self.apps.insert(pid, instance);
@@ -1678,6 +1756,353 @@ impl AcrManager {
             return_value,
         })
     }
+
+    /// Resolves an explicit or implicit activity [`IntentRequest`] against
+    /// `target_pid`'s declared activities, enforcing `enabled` and cross-app
+    /// `exported` checks.
+    pub fn resolve_activity_intent(
+        &self,
+        caller: ComponentCaller,
+        target_pid: u32,
+        intent: &IntentRequest,
+    ) -> Result<ResolvedIntentTarget, AcrError> {
+        ensure_caller_exists(&self.apps, caller)?;
+        let target = self.apps.get(&target_pid).ok_or(AcrError::AppNotFound)?;
+
+        if let Some(explicit) = intent.component.as_deref() {
+            let decl = target
+                .declared_activities
+                .iter()
+                .find(|a| activity_matches(a, explicit))
+                .ok_or(AcrError::ComponentNotDeclared)?;
+            if !decl.is_enabled() {
+                return Err(AcrError::ComponentDisabled);
+            }
+            authorize_component_caller(&self.apps, caller, target_pid, decl.is_exported(), None)?;
+            return Ok(ResolvedIntentTarget {
+                pid: target_pid,
+                class_name: decl.class_name.clone(),
+            });
+        }
+
+        let mut first_denial: Option<AcrError> = None;
+        for decl in target.declared_activities.iter() {
+            if !decl
+                .intent_filters
+                .iter()
+                .any(|f| intent_filter_matches(f, intent))
+            {
+                continue;
+            }
+            if !decl.is_enabled() {
+                if first_denial.is_none() {
+                    first_denial = Some(AcrError::ComponentDisabled);
+                }
+                continue;
+            }
+            match authorize_component_caller(
+                &self.apps,
+                caller,
+                target_pid,
+                decl.is_exported(),
+                None,
+            ) {
+                Ok(()) => {
+                    return Ok(ResolvedIntentTarget {
+                        pid: target_pid,
+                        class_name: decl.class_name.clone(),
+                    });
+                }
+                Err(err) => {
+                    if first_denial.is_none() {
+                        first_denial = Some(err);
+                    }
+                }
+            }
+        }
+
+        Err(first_denial.unwrap_or(AcrError::ComponentNotDeclared))
+    }
+
+    /// Resolves an explicit or implicit service [`IntentRequest`] against
+    /// `target_pid`'s declared services, enforcing `enabled`, cross-app
+    /// `exported`, and `permission` checks.
+    pub fn resolve_service_intent(
+        &self,
+        caller: ComponentCaller,
+        target_pid: u32,
+        intent: &IntentRequest,
+    ) -> Result<ResolvedIntentTarget, AcrError> {
+        ensure_caller_exists(&self.apps, caller)?;
+        let target = self.apps.get(&target_pid).ok_or(AcrError::AppNotFound)?;
+
+        if let Some(explicit) = intent.component.as_deref() {
+            let decl = target
+                .declared_components
+                .services
+                .iter()
+                .find(|s| s.matches(explicit))
+                .ok_or(AcrError::ComponentNotDeclared)?;
+            if !decl.is_enabled() {
+                return Err(AcrError::ComponentDisabled);
+            }
+            authorize_component_caller(
+                &self.apps,
+                caller,
+                target_pid,
+                decl.is_exported(),
+                decl.permission.as_deref(),
+            )?;
+            return Ok(ResolvedIntentTarget {
+                pid: target_pid,
+                class_name: decl.class_name.clone(),
+            });
+        }
+
+        let mut first_denial: Option<AcrError> = None;
+        for decl in target.declared_components.services.iter() {
+            if !decl
+                .intent_filters
+                .iter()
+                .any(|f| intent_filter_matches(f, intent))
+            {
+                continue;
+            }
+            if !decl.is_enabled() {
+                if first_denial.is_none() {
+                    first_denial = Some(AcrError::ComponentDisabled);
+                }
+                continue;
+            }
+            match authorize_component_caller(
+                &self.apps,
+                caller,
+                target_pid,
+                decl.is_exported(),
+                decl.permission.as_deref(),
+            ) {
+                Ok(()) => {
+                    return Ok(ResolvedIntentTarget {
+                        pid: target_pid,
+                        class_name: decl.class_name.clone(),
+                    });
+                }
+                Err(err) => {
+                    if first_denial.is_none() {
+                        first_denial = Some(err);
+                    }
+                }
+            }
+        }
+
+        Err(first_denial.unwrap_or(AcrError::ComponentNotDeclared))
+    }
+
+    /// Resolves an explicit or implicit broadcast [`IntentRequest`] against
+    /// `target_pid`'s declared `BroadcastReceiver`s, bounded to
+    /// [`MAX_RESOLVED_INTENT_RECEIVERS`] matching declarations.
+    ///
+    /// Explicit intents fail fast with `ComponentNotDeclared`,
+    /// `ComponentDisabled`, `ComponentNotExported`, or `PermissionDenied`.
+    /// Implicit intents partition matching receivers into `resolved` and `denied`.
+    pub fn resolve_receiver_intents(
+        &self,
+        caller: ComponentCaller,
+        target_pid: u32,
+        intent: &IntentRequest,
+    ) -> Result<ReceiverIntentResolution, AcrError> {
+        ensure_caller_exists(&self.apps, caller)?;
+        let target = self.apps.get(&target_pid).ok_or(AcrError::AppNotFound)?;
+
+        if let Some(explicit) = intent.component.as_deref() {
+            let decl = target
+                .declared_components
+                .receivers
+                .iter()
+                .find(|r| r.matches(explicit))
+                .ok_or(AcrError::ComponentNotDeclared)?;
+            if !decl.is_enabled() {
+                return Err(AcrError::ComponentDisabled);
+            }
+            authorize_component_caller(
+                &self.apps,
+                caller,
+                target_pid,
+                decl.is_exported(),
+                decl.permission.as_deref(),
+            )?;
+            return Ok(ReceiverIntentResolution {
+                resolved: alloc::vec![ResolvedIntentTarget {
+                    pid: target_pid,
+                    class_name: decl.class_name.clone(),
+                }],
+                denied: Vec::new(),
+            });
+        }
+
+        let mut resolved = Vec::new();
+        let mut denied = Vec::new();
+        for decl in target
+            .declared_components
+            .receivers
+            .iter()
+            .filter(|r| {
+                r.intent_filters
+                    .iter()
+                    .any(|f| intent_filter_matches(f, intent))
+            })
+            .take(MAX_RESOLVED_INTENT_RECEIVERS)
+        {
+            if !decl.is_enabled() {
+                denied.push(ReceiverDenial {
+                    class_name: decl.class_name.clone(),
+                    reason: AcrError::ComponentDisabled,
+                });
+                continue;
+            }
+            match authorize_component_caller(
+                &self.apps,
+                caller,
+                target_pid,
+                decl.is_exported(),
+                decl.permission.as_deref(),
+            ) {
+                Ok(()) => resolved.push(ResolvedIntentTarget {
+                    pid: target_pid,
+                    class_name: decl.class_name.clone(),
+                }),
+                Err(reason) => denied.push(ReceiverDenial {
+                    class_name: decl.class_name.clone(),
+                    reason,
+                }),
+            }
+        }
+
+        Ok(ReceiverIntentResolution { resolved, denied })
+    }
+
+    /// Resolves `intent` against `target_pid`'s declared activities and runs
+    /// `onCreate` -> `onStart` -> `onResume` on the resolved activity in the DEX
+    /// runtime.
+    pub fn start_activity_by_intent(
+        &mut self,
+        caller: ComponentCaller,
+        target_pid: u32,
+        intent: &IntentRequest,
+    ) -> Result<ActivityStartOutcome, AcrError> {
+        let resolved = self.resolve_activity_intent(caller, target_pid, intent)?;
+        let app = self.apps.get_mut(&target_pid).ok_or(AcrError::AppNotFound)?;
+        let lifecycle = run_app_activity_lifecycle(app, &resolved.class_name)?;
+        app.activity_state = lifecycle.state;
+        if let Some(view) = app.vm.content_view() {
+            app.root_view = Some(view);
+        }
+        self.active_pid = Some(target_pid);
+        Ok(ActivityStartOutcome {
+            pid: target_pid,
+            class_name: resolved.class_name,
+            lifecycle,
+        })
+    }
+
+    /// Resolves `intent` against `target_pid`'s declared services and starts
+    /// the resolved service via [`AcrManager::start_service`].
+    pub fn start_service_by_intent(
+        &mut self,
+        caller: ComponentCaller,
+        target_pid: u32,
+        intent: &IntentRequest,
+    ) -> Result<ServiceStartOutcome, AcrError> {
+        let resolved = self.resolve_service_intent(caller, target_pid, intent)?;
+        self.start_service(caller, target_pid, &resolved.class_name)
+    }
+}
+
+fn ensure_caller_exists(
+    apps: &BTreeMap<u32, AcrAppInstance>,
+    caller: ComponentCaller,
+) -> Result<(), AcrError> {
+    if let ComponentCaller::App(caller_pid) = caller {
+        if !apps.contains_key(&caller_pid) {
+            return Err(AcrError::AppNotFound);
+        }
+    }
+    Ok(())
+}
+
+fn activity_matches(decl: &ActivityDeclaration, requested: &str) -> bool {
+    if decl.name == requested || decl.class_name == requested {
+        return true;
+    }
+    let dotted = decl
+        .class_name
+        .strip_prefix('L')
+        .and_then(|s| s.strip_suffix(';'))
+        .map(|s| s.replace('/', "."));
+    dotted.as_deref() == Some(requested)
+}
+
+fn intent_filter_matches(filter: &IntentFilter, intent: &IntentRequest) -> bool {
+    if intent.action.is_empty() || !filter.actions.iter().any(|a| a == &intent.action) {
+        return false;
+    }
+    if let Some(ref category) = intent.category {
+        if !filter.categories.iter().any(|c| c == category) {
+            return false;
+        }
+    }
+    match &intent.data_scheme {
+        Some(scheme) => filter.schemes.iter().any(|s| s == scheme),
+        None => filter.schemes.is_empty(),
+    }
+}
+
+fn run_app_activity_lifecycle(
+    app: &mut AcrAppInstance,
+    activity_class: &str,
+) -> Result<ActivityLifecycleOutcome, AcrError> {
+    let dex = app
+        .parsed_dex
+        .iter()
+        .chain(app.secondary_dex.iter())
+        .find(|dex| dex_defines_class(dex, activity_class))
+        .ok_or(AcrError::ActivityClassNotFound)?;
+
+    let mut state = ActivityLifecycleState::Uninitialized;
+    let on_create = run_lifecycle_step(
+        &mut app.vm,
+        dex,
+        activity_class,
+        "onCreate",
+        true,
+        ActivityLifecycleState::Created,
+        &mut state,
+    )?;
+    let on_start = run_lifecycle_step(
+        &mut app.vm,
+        dex,
+        activity_class,
+        "onStart",
+        false,
+        ActivityLifecycleState::Started,
+        &mut state,
+    )?;
+    let on_resume = run_lifecycle_step(
+        &mut app.vm,
+        dex,
+        activity_class,
+        "onResume",
+        false,
+        ActivityLifecycleState::Resumed,
+        &mut state,
+    )?;
+
+    Ok(ActivityLifecycleOutcome {
+        state,
+        on_create,
+        on_start,
+        on_resume,
+    })
 }
 
 fn authorize_component_caller(
@@ -3415,5 +3840,262 @@ mod tests {
         assert_eq!(provider_state.query_count, 1);
         assert_eq!(provider_state.insert_count, 1);
         assert_eq!(provider_state.delete_count, 1);
+    }
+
+    #[test]
+    fn intent_resolution_covers_explicit_vs_implicit_category_scheme_and_cross_app_exported() {
+        use interos_android_format::manifest::{
+            ActivityLaunchMode, IntentFilter, ReceiverDeclaration, ServiceDeclaration,
+        };
+
+        let target_pkg = "org.example.intents";
+        let target_dex = create_multi_class_test_dex(&[
+            ("Lorg/example/intents/MainActivity;", &["onCreate"]),
+            ("Lorg/example/intents/WebViewActivity;", &["onCreate", "onStart", "onResume"]),
+            ("Lorg/example/intents/PrivateActivity;", &["onCreate"]),
+            ("Lorg/example/intents/SyncService;", &["onCreate", "onStartCommand"]),
+            ("Lorg/example/intents/PrivateService;", &["onCreate", "onStartCommand"]),
+            ("Lorg/example/intents/DeepLinkReceiver;", &["onReceive"]),
+            ("Lorg/example/intents/PrivateReceiver;", &["onReceive"]),
+        ]);
+        let target_apk = interos_android_format::apk::create_signed_test_apk_with_dex(
+            target_pkg,
+            &[],
+            &target_dex,
+        );
+
+        let caller_dex = create_multi_class_test_dex(&[(
+            "Lorg/example/caller/MainActivity;",
+            &["onCreate"],
+        )]);
+        let caller_apk = interos_android_format::apk::create_signed_test_apk_with_dex(
+            "org.example.caller",
+            &[],
+            &caller_dex,
+        );
+
+        let mut manager = AcrManager::new();
+        let target_pid = manager.install_and_launch(&target_apk, 1, 1024 * 1024).unwrap();
+        let caller_pid = manager.install_and_launch(&caller_apk, 2, 1024 * 1024).unwrap();
+
+        {
+            let target_app = manager.apps.get_mut(&target_pid).unwrap();
+            target_app.declared_activities.push(ActivityDeclaration {
+                name: String::from(".WebViewActivity"),
+                class_name: String::from("Lorg/example/intents/WebViewActivity;"),
+                exported: Some(true),
+                enabled: Some(true),
+                launch_mode: ActivityLaunchMode::Standard,
+                intent_filters: alloc::vec![IntentFilter {
+                    actions: alloc::vec![String::from("android.intent.action.VIEW")],
+                    categories: alloc::vec![
+                        String::from("android.intent.category.DEFAULT"),
+                        String::from("android.intent.category.BROWSABLE"),
+                    ],
+                    schemes: alloc::vec![String::from("https")],
+                    mime_types: Vec::new(),
+                }],
+            });
+            target_app.declared_activities.push(ActivityDeclaration {
+                name: String::from(".PrivateActivity"),
+                class_name: String::from("Lorg/example/intents/PrivateActivity;"),
+                exported: Some(false),
+                enabled: Some(true),
+                launch_mode: ActivityLaunchMode::Standard,
+                intent_filters: alloc::vec![IntentFilter {
+                    actions: alloc::vec![String::from("org.example.action.INTERNAL")],
+                    categories: Vec::new(),
+                    schemes: Vec::new(),
+                    mime_types: Vec::new(),
+                }],
+            });
+            target_app.declared_components.services.push(ServiceDeclaration {
+                name: String::from(".SyncService"),
+                class_name: String::from("Lorg/example/intents/SyncService;"),
+                exported: Some(true),
+                enabled: Some(true),
+                permission: Some(String::from("android.permission.INTERNET")),
+                intent_filters: alloc::vec![IntentFilter {
+                    actions: alloc::vec![String::from("org.example.action.SYNC")],
+                    categories: alloc::vec![String::from("android.intent.category.DEFAULT")],
+                    schemes: Vec::new(),
+                    mime_types: Vec::new(),
+                }],
+            });
+            target_app.declared_components.services.push(ServiceDeclaration {
+                name: String::from(".PrivateService"),
+                class_name: String::from("Lorg/example/intents/PrivateService;"),
+                exported: Some(false),
+                enabled: Some(true),
+                permission: None,
+                intent_filters: alloc::vec![IntentFilter {
+                    actions: alloc::vec![String::from("org.example.action.PRIVATE_SYNC")],
+                    categories: Vec::new(),
+                    schemes: Vec::new(),
+                    mime_types: Vec::new(),
+                }],
+            });
+            target_app.declared_components.receivers.push(ReceiverDeclaration {
+                name: String::from(".DeepLinkReceiver"),
+                class_name: String::from("Lorg/example/intents/DeepLinkReceiver;"),
+                exported: Some(true),
+                enabled: Some(true),
+                permission: None,
+                intent_filters: alloc::vec![IntentFilter {
+                    actions: alloc::vec![String::from("org.example.action.LINK")],
+                    categories: alloc::vec![String::from("android.intent.category.DEFAULT")],
+                    schemes: alloc::vec![String::from("interos")],
+                    mime_types: Vec::new(),
+                }],
+            });
+            target_app.declared_components.receivers.push(ReceiverDeclaration {
+                name: String::from(".PrivateReceiver"),
+                class_name: String::from("Lorg/example/intents/PrivateReceiver;"),
+                exported: Some(false),
+                enabled: Some(true),
+                permission: None,
+                intent_filters: alloc::vec![IntentFilter {
+                    actions: alloc::vec![String::from("org.example.action.LINK")],
+                    categories: alloc::vec![String::from("android.intent.category.DEFAULT")],
+                    schemes: alloc::vec![String::from("interos")],
+                    mime_types: Vec::new(),
+                }],
+            });
+        }
+
+        // 1. Implicit activity resolution with matching action + category + scheme
+        let view_intent = IntentRequest::implicit("android.intent.action.VIEW")
+            .with_category("android.intent.category.BROWSABLE")
+            .with_scheme("https");
+        let activity_outcome = manager
+            .start_activity_by_intent(ComponentCaller::App(caller_pid), target_pid, &view_intent)
+            .expect("matching implicit VIEW intent launches WebViewActivity");
+        assert_eq!(
+            activity_outcome.class_name,
+            "Lorg/example/intents/WebViewActivity;"
+        );
+        assert_eq!(
+            activity_outcome.lifecycle.state,
+            ActivityLifecycleState::Resumed
+        );
+
+        // 2. Category and scheme mismatches fail with ComponentNotDeclared
+        let wrong_category = IntentRequest::implicit("android.intent.action.VIEW")
+            .with_category("android.intent.category.HOME")
+            .with_scheme("https");
+        assert_eq!(
+            manager.resolve_activity_intent(
+                ComponentCaller::App(caller_pid),
+                target_pid,
+                &wrong_category,
+            ),
+            Err(AcrError::ComponentNotDeclared)
+        );
+        let wrong_scheme = IntentRequest::implicit("android.intent.action.VIEW")
+            .with_category("android.intent.category.BROWSABLE")
+            .with_scheme("http");
+        assert_eq!(
+            manager.resolve_activity_intent(
+                ComponentCaller::App(caller_pid),
+                target_pid,
+                &wrong_scheme,
+            ),
+            Err(AcrError::ComponentNotDeclared)
+        );
+        let missing_scheme = IntentRequest::implicit("android.intent.action.VIEW")
+            .with_category("android.intent.category.BROWSABLE");
+        assert_eq!(
+            manager.resolve_activity_intent(
+                ComponentCaller::App(caller_pid),
+                target_pid,
+                &missing_scheme,
+            ),
+            Err(AcrError::ComponentNotDeclared)
+        );
+
+        // 3. Explicit activity intent bypasses intent_filters, while still enforcing exported=false cross-app
+        let explicit_private_activity =
+            IntentRequest::explicit("android.intent.action.MAIN", ".PrivateActivity");
+        assert_eq!(
+            manager.start_activity_by_intent(
+                ComponentCaller::App(caller_pid),
+                target_pid,
+                &explicit_private_activity,
+            ),
+            Err(AcrError::ComponentNotExported)
+        );
+        // Same-app explicit activity succeeds
+        let own_private = manager
+            .start_activity_by_intent(
+                ComponentCaller::App(target_pid),
+                target_pid,
+                &explicit_private_activity,
+            )
+            .expect("same-app explicit start of unexported activity succeeds");
+        assert_eq!(
+            own_private.class_name,
+            "Lorg/example/intents/PrivateActivity;"
+        );
+
+        // 4. Implicit cross-app denial when matching only an exported=false activity/service
+        let implicit_private_activity = IntentRequest::implicit("org.example.action.INTERNAL");
+        assert_eq!(
+            manager.resolve_activity_intent(
+                ComponentCaller::App(caller_pid),
+                target_pid,
+                &implicit_private_activity,
+            ),
+            Err(AcrError::ComponentNotExported)
+        );
+        let implicit_private_service = IntentRequest::implicit("org.example.action.PRIVATE_SYNC");
+        assert_eq!(
+            manager.start_service_by_intent(
+                ComponentCaller::App(caller_pid),
+                target_pid,
+                &implicit_private_service,
+            ),
+            Err(AcrError::ComponentNotExported)
+        );
+
+        // 5. Implicit service resolution enforces permission, and System/same-app can start it
+        let sync_intent = IntentRequest::implicit("org.example.action.SYNC")
+            .with_category("android.intent.category.DEFAULT");
+        assert_eq!(
+            manager.start_service_by_intent(
+                ComponentCaller::App(caller_pid),
+                target_pid,
+                &sync_intent,
+            ),
+            Err(AcrError::PermissionDenied)
+        );
+        let service_outcome = manager
+            .start_service_by_intent(ComponentCaller::System, target_pid, &sync_intent)
+            .expect("system caller starts service via implicit intent");
+        assert_eq!(
+            service_outcome.class_name,
+            "Lorg/example/intents/SyncService;"
+        );
+        assert_eq!(service_outcome.state, ServiceLifecycleState::Started);
+
+        // 6. Receiver resolution filters by scheme + category and separates exported vs unexported
+        let link_intent = IntentRequest::implicit("org.example.action.LINK")
+            .with_category("android.intent.category.DEFAULT")
+            .with_scheme("interos");
+        let receiver_res = manager
+            .resolve_receiver_intents(ComponentCaller::App(caller_pid), target_pid, &link_intent)
+            .expect("receiver resolution succeeds");
+        assert_eq!(receiver_res.resolved.len(), 1);
+        assert_eq!(
+            receiver_res.resolved[0].class_name,
+            "Lorg/example/intents/DeepLinkReceiver;"
+        );
+        assert_eq!(receiver_res.denied.len(), 1);
+        assert_eq!(
+            receiver_res.denied[0],
+            ReceiverDenial {
+                class_name: String::from("Lorg/example/intents/PrivateReceiver;"),
+                reason: AcrError::ComponentNotExported,
+            }
+        );
     }
 }
