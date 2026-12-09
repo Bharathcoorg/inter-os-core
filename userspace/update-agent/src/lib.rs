@@ -95,7 +95,6 @@ pub struct UpdateCapabilities {
     pub fs_write: Option<CapHandle>,
     pub ipc_send: Option<CapHandle>,
     pub ipc_recv: Option<CapHandle>,
-    pub raw_block: Option<CapHandle>,
     pub system_control: Option<CapHandle>,
     pub event_poll: Option<CapHandle>,
     /// Authority to replace the image the device runs.
@@ -122,7 +121,6 @@ impl UpdateCapabilities {
             fs_write: lookup(ios::cap_type::FILE_SYSTEM_WRITE),
             ipc_send: lookup(ios::cap_type::IPC_SEND),
             ipc_recv: lookup(ios::cap_type::IPC_RECEIVE),
-            raw_block: lookup(ios::cap_type::STORAGE_RAW_BLOCK),
             system_control: lookup(ios::cap_type::SYSTEM_CONTROL),
             event_poll: lookup(ios::cap_type::EVENT_POLL),
             ota_management: lookup(ios::cap_type::OTA_MANAGEMENT),
@@ -231,7 +229,6 @@ impl UpdateError {
         match self {
             Self::CapabilityDenied("fs_read") => "capability denied: FILE_SYSTEM_READ",
             Self::CapabilityDenied("fs_write") => "capability denied: FILE_SYSTEM_WRITE",
-            Self::CapabilityDenied("raw_block") => "capability denied: STORAGE_RAW_BLOCK",
             Self::CapabilityDenied("system_control") => "capability denied: SYSTEM_CONTROL",
             Self::CapabilityDenied("ipc_send") => "capability denied: IPC_SEND",
             Self::CapabilityDenied("ipc_recv") => "capability denied: IPC_RECEIVE",
@@ -744,10 +741,6 @@ impl<P: UpdatePlatform> UpdateAgent<P> {
             self.record_failure(e);
             return Err(e);
         }
-        if let Err(e) = UpdateCapabilities::require(self.caps.raw_block, "raw_block") {
-            self.record_failure(e);
-            return Err(e);
-        }
 
         self.state = UpdateState::Applying;
         self.progress_pct = 5;
@@ -828,10 +821,6 @@ impl<P: UpdatePlatform> UpdateAgent<P> {
             self.record_failure(e);
             return Err(e);
         }
-        if let Err(e) = UpdateCapabilities::require(self.caps.raw_block, "raw_block") {
-            self.record_failure(e);
-            return Err(e);
-        }
 
         match self.platform.confirm_trial_boot() {
             Ok(()) => {
@@ -878,10 +867,6 @@ impl<P: UpdatePlatform> UpdateAgent<P> {
             return Err(e);
         }
         if let Err(e) = UpdateCapabilities::require(self.caps.system_control, "system_control") {
-            self.record_failure(e);
-            return Err(e);
-        }
-        if let Err(e) = UpdateCapabilities::require(self.caps.raw_block, "raw_block") {
             self.record_failure(e);
             return Err(e);
         }
@@ -1572,7 +1557,6 @@ mod tests {
             fs_write: Some(CapHandle(2)),
             ipc_send: Some(CapHandle(3)),
             ipc_recv: Some(CapHandle(4)),
-            raw_block: Some(CapHandle(5)),
             system_control: Some(CapHandle(6)),
             event_poll: Some(CapHandle(7)),
             ota_management: Some(CapHandle(8)),
@@ -1599,11 +1583,11 @@ mod tests {
         assert_eq!(agent.state(), UpdateState::Failed);
 
         let mut caps2 = full_caps();
-        caps2.raw_block = Some(CapHandle(0)); // zero handle is invalid
+        caps2.ota_management = Some(CapHandle(0)); // zero handle is invalid
         let mut agent2 = UpdateAgent::new(TestPlatform::new(1), caps2, 1);
         assert_eq!(
             agent2.apply_update(),
-            Err(UpdateError::CapabilityDenied("raw_block"))
+            Err(UpdateError::CapabilityDenied("ota_management"))
         );
 
         let mut caps3 = full_caps();

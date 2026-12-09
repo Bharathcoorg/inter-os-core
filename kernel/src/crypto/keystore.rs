@@ -37,6 +37,10 @@ pub enum CustodyKind {
     Unavailable = 0,
     VirtualSoftwareProvisioned = 1,
     CredentialBound = 2,
+    /// Off-disk QEMU `fw_cfg` (`opt/interos.device_rot`) mixed with on-disk `IKW1`.
+    /// `hardware_backed` remains `false`; protects against complete disk-image theft
+    /// when QEMU is provisioned with an external root-of-trust file.
+    VirtualDeviceFwCfg = 3,
 }
 
 impl CustodyKind {
@@ -45,8 +49,17 @@ impl CustodyKind {
             0 => Some(Self::Unavailable),
             1 => Some(Self::VirtualSoftwareProvisioned),
             2 => Some(Self::CredentialBound),
+            3 => Some(Self::VirtualDeviceFwCfg),
             _ => None,
         }
+    }
+
+    pub const fn hardware_backed(self) -> bool {
+        false
+    }
+
+    pub const fn protects_against_disk_theft(self) -> bool {
+        matches!(self, Self::CredentialBound | Self::VirtualDeviceFwCfg)
     }
 }
 
@@ -108,6 +121,10 @@ pub enum KeystoreError {
 pub enum SeedRecovery {
     /// The committed device root was restored from the journal.
     Restored { generation: u64 },
+    /// A legacy plaintext `IKS1` root was restored and durably migrated to `IKS2`.
+    Migrated { generation: u64 },
+    /// A legacy plaintext `IKS1` root was restored, but durable migration to `IKS2` failed.
+    RestoredUnmigrated { generation: u64 },
     /// No record existed: a fresh root was generated and committed.
     Generated { generation: u64 },
     /// A fresh root was generated but the journal could not record it, so the
@@ -348,6 +365,96 @@ pub fn unseal_seed_v2(
 
 const KERNEL_WRAP_KEY_JOURNAL_KIND: u8 = 13;
 
+#[cfg(test)]
+static TEST_OFF_DISK_ROT: spin::Mutex<Option<[u8; 32]>> = spin::Mutex::new(None);
+
+/// Reads an off-disk virtual-device root of trust from QEMU `fw_cfg`
+/// (`opt/interos.device_rot`) when running on x86_64 QEMU. Returns `None`
+/// if `fw_cfg` is unavailable or `opt/interos.device_rot` was not supplied.
+pub fn read_fw_cfg_device_rot() -> Option<[u8; 32]> {
+    #[cfg(test)]
+    if let Some(rot) = *TEST_OFF_DISK_ROT.lock() {
+        return Some(rot);
+    }
+
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    {
+        use x86_64::instructions::port::Port;
+        const FW_CFG_PORT_SEL: u16 = 0x510;
+        const FW_CFG_PORT_DATA: u16 = 0x511;
+        const FW_CFG_SIGNATURE: u16 = 0x0000;
+        const FW_CFG_FILE_DIR: u16 = 0x0019;
+        const TARGET_NAME: &[u8] = b"opt/interos.device_rot";
+
+        let mut sel = Port::<u16>::new(FW_CFG_PORT_SEL);
+        let mut data = Port::<u8>::new(FW_CFG_PORT_DATA);
+        unsafe {
+            sel.write(FW_CFG_SIGNATURE);
+            let sig = [data.read(), data.read(), data.read(), data.read()];
+            if &sig != b"QEMU" {
+                return None;
+            }
+            sel.write(FW_CFG_FILE_DIR);
+            let count_be = [data.read(), data.read(), data.read(), data.read()];
+            let count = u32::from_be_bytes(count_be).min(256);
+            for _ in 0..count {
+                let size = u32::from_be_bytes([data.read(), data.read(), data.read(), data.read()]);
+                let file_sel = u16::from_be_bytes([data.read(), data.read()]);
+                let _reserved = u16::from_be_bytes([data.read(), data.read()]);
+                let mut name = [0u8; 56];
+                for b in &mut name {
+                    *b = data.read();
+                }
+                let name_len = name.iter().position(|&b| b == 0).unwrap_or(56);
+                if &name[..name_len] == TARGET_NAME && size > 0 && size <= 1024 {
+                    sel.write(file_sel);
+                    let mut raw = [0u8; 1024];
+                    let n = size as usize;
+                    for b in &mut raw[..n] {
+                        *b = data.read();
+                    }
+                    let derived = HmacSha256::compute(b"interos.fw_cfg.rot.v1", &raw[..n]);
+                    crate::crypto::zeroize_slice(&mut raw[..n]);
+                    return Some(derived);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Returns `true` when an off-disk virtual-device root of trust is present.
+pub fn off_disk_rot_provisioned() -> bool {
+    read_fw_cfg_device_rot().is_some()
+}
+
+/// Derives an off-disk wrapping key for userspace companion secrets when
+/// `opt/interos.device_rot` is provisioned.
+pub fn derive_off_disk_companion_root(label: &[u8]) -> Option<[u8; 32]> {
+    let mut rot = read_fw_cfg_device_rot()?;
+    let out = HmacSha256::compute(&rot, label);
+    crate::crypto::zeroize_slice(&mut rot);
+    Some(out)
+}
+
+/// Combines the on-disk `IKW1` key with an optional off-disk `fw_cfg` root.
+pub fn derive_effective_wrapping_key(
+    disk_ikw1: &[u8; 32],
+    off_disk_rot: Option<&[u8; 32]>,
+) -> ([u8; 32], CustodyKind) {
+    match off_disk_rot {
+        Some(rot) => {
+            let mut input = [0u8; 54];
+            input[..22].copy_from_slice(b"interos.kernel.wrap.v1");
+            input[22..54].copy_from_slice(disk_ikw1);
+            let out = HmacSha256::compute(rot, &input);
+            crate::crypto::zeroize_slice(&mut input);
+            (out, CustodyKind::VirtualDeviceFwCfg)
+        }
+        None => (*disk_ikw1, CustodyKind::VirtualSoftwareProvisioned),
+    }
+}
+
 fn load_kernel_wrapping_key() -> Result<Option<[u8; 32]>, ()> {
     let mut wrap_buf = [0u8; WRAP_KEY_RECORD_LEN];
     match crate::storage::persistent::load_latest_kind(&mut wrap_buf, KERNEL_WRAP_KEY_JOURNAL_KIND) {
@@ -389,6 +496,67 @@ fn load_or_provision_kernel_wrapping_key() -> Result<[u8; 32], ()> {
     Ok(key)
 }
 
+fn migrate_legacy_seed_with_key(
+    master_seed: &[u8; 32],
+    legacy_generation: u64,
+    wrapping_key: &[u8; 32],
+    custody: CustodyKind,
+    commit: impl FnOnce(&[u8]) -> Result<u64, ()>,
+) -> SeedRecovery {
+    let mut salt = [0u8; 16];
+    let mut nonce = [0u8; 12];
+    if crate::crypto::try_get_random_bytes(&mut salt).is_err()
+        || crate::crypto::try_get_random_bytes(&mut nonce).is_err()
+        || nonce == [0u8; 12]
+    {
+        return SeedRecovery::RestoredUnmigrated {
+            generation: legacy_generation,
+        };
+    }
+    let Ok(mut v2) = seal_seed_v2(wrapping_key, custody, 1, master_seed, &salt, &nonce) else {
+        return SeedRecovery::RestoredUnmigrated {
+            generation: legacy_generation,
+        };
+    };
+    let res = commit(&v2);
+    crate::crypto::zeroize_slice(&mut v2);
+    match res {
+        Ok(new_gen) => SeedRecovery::Migrated {
+            generation: new_gen,
+        },
+        Err(()) => SeedRecovery::RestoredUnmigrated {
+            generation: legacy_generation,
+        },
+    }
+}
+
+fn migrate_legacy_seed_with(
+    master_seed: &[u8; 32],
+    legacy_generation: u64,
+    commit: impl FnOnce(&[u8]) -> Result<u64, ()>,
+) -> SeedRecovery {
+    let Ok(mut disk_ikw1) = load_or_provision_kernel_wrapping_key() else {
+        return SeedRecovery::RestoredUnmigrated {
+            generation: legacy_generation,
+        };
+    };
+    let mut off_disk = read_fw_cfg_device_rot();
+    let (mut wrapping_key, custody) = derive_effective_wrapping_key(&disk_ikw1, off_disk.as_ref());
+    crate::crypto::zeroize_slice(&mut disk_ikw1);
+    if let Some(ref mut r) = off_disk {
+        crate::crypto::zeroize_slice(r);
+    }
+    let outcome = migrate_legacy_seed_with_key(
+        master_seed,
+        legacy_generation,
+        &wrapping_key,
+        custody,
+        commit,
+    );
+    crate::crypto::zeroize_slice(&mut wrapping_key);
+    outcome
+}
+
 impl SecureKeystore {
     /// Boot recovery of the persistent storage root, using the journal's own
     /// recovery routine (`load_latest_kind`) rather than a second reader.
@@ -421,9 +589,16 @@ impl SecureKeystore {
                     self.master_seed = [0u8; 32];
                     return SeedRecovery::Refused;
                 }
-                let Ok(mut wrapping_key) = load_or_provision_kernel_wrapping_key() else {
+                let Ok(mut disk_ikw1) = load_or_provision_kernel_wrapping_key() else {
                     return SeedRecovery::GeneratedEphemeral;
                 };
+                let mut off_disk = read_fw_cfg_device_rot();
+                let (mut wrapping_key, custody) =
+                    derive_effective_wrapping_key(&disk_ikw1, off_disk.as_ref());
+                crate::crypto::zeroize_slice(&mut disk_ikw1);
+                if let Some(ref mut r) = off_disk {
+                    crate::crypto::zeroize_slice(r);
+                }
                 let mut salt = [0u8; 16];
                 let mut nonce = [0u8; 12];
                 if crate::crypto::try_get_random_bytes(&mut salt).is_err()
@@ -435,7 +610,7 @@ impl SecureKeystore {
                 }
                 let Ok(mut record) = seal_seed_v2(
                     &wrapping_key,
-                    CustodyKind::VirtualSoftwareProvisioned,
+                    custody,
                     1,
                     &self.master_seed,
                     &salt,
@@ -455,10 +630,42 @@ impl SecureKeystore {
             // A record exists. Either v2 AEAD-sealed IKS2 or legacy v1 IKS1 (migrated).
             Ok(Some((generation, len))) => {
                 if len == SEED_RECORD_V2_LEN {
-                    let Ok(Some(mut wrapping_key)) = load_kernel_wrapping_key() else {
+                    let record_custody = CustodyKind::from_u16(u16::from_le_bytes([
+                        seed_record[6],
+                        seed_record[7],
+                    ]));
+                    let Some(custody) = record_custody else {
                         crate::crypto::zeroize_slice(&mut seed_record);
                         return SeedRecovery::Refused;
                     };
+                    let Ok(Some(mut disk_ikw1)) = load_kernel_wrapping_key() else {
+                        crate::crypto::zeroize_slice(&mut seed_record);
+                        return SeedRecovery::Refused;
+                    };
+                    let mut off_disk = read_fw_cfg_device_rot();
+                    let mut wrapping_key = match custody {
+                        CustodyKind::VirtualDeviceFwCfg => {
+                            let Some(ref rot) = off_disk else {
+                                crate::crypto::zeroize_slice(&mut disk_ikw1);
+                                crate::crypto::zeroize_slice(&mut seed_record);
+                                return SeedRecovery::Refused;
+                            };
+                            derive_effective_wrapping_key(&disk_ikw1, Some(rot)).0
+                        }
+                        CustodyKind::VirtualSoftwareProvisioned => disk_ikw1,
+                        CustodyKind::CredentialBound | CustodyKind::Unavailable => {
+                            crate::crypto::zeroize_slice(&mut disk_ikw1);
+                            if let Some(ref mut r) = off_disk {
+                                crate::crypto::zeroize_slice(r);
+                            }
+                            crate::crypto::zeroize_slice(&mut seed_record);
+                            return SeedRecovery::Refused;
+                        }
+                    };
+                    crate::crypto::zeroize_slice(&mut disk_ikw1);
+                    if let Some(ref mut r) = off_disk {
+                        crate::crypto::zeroize_slice(r);
+                    }
                     let unseal_res = unseal_seed_v2(&wrapping_key, &seed_record[..len]);
                     crate::crypto::zeroize_slice(&mut wrapping_key);
                     crate::crypto::zeroize_slice(&mut seed_record);
@@ -476,28 +683,11 @@ impl SecureKeystore {
                         return SeedRecovery::Refused;
                     }
                     // Safe one-way migration from legacy plaintext IKS1 to sealed IKS2.
-                    if let Ok(mut wrapping_key) = load_or_provision_kernel_wrapping_key() {
-                        let mut salt = [0u8; 16];
-                        let mut nonce = [0u8; 12];
-                        if crate::crypto::try_get_random_bytes(&mut salt).is_ok()
-                            && crate::crypto::try_get_random_bytes(&mut nonce).is_ok()
-                            && nonce != [0u8; 12]
-                        {
-                            if let Ok(mut v2) = seal_seed_v2(
-                                &wrapping_key,
-                                CustodyKind::VirtualSoftwareProvisioned,
-                                1,
-                                &self.master_seed,
-                                &salt,
-                                &nonce,
-                            ) {
-                                let _ = crate::storage::persistent::commit_kind(&v2, 6);
-                                crate::crypto::zeroize_slice(&mut v2);
-                            }
-                        }
-                        crate::crypto::zeroize_slice(&mut wrapping_key);
-                    }
-                    SeedRecovery::Restored { generation }
+                    // Never discard migration write failures: report Migrated only after
+                    // durable commit succeeds.
+                    migrate_legacy_seed_with(&self.master_seed, generation, |v2| {
+                        crate::storage::persistent::commit_kind(v2, 6).map_err(|_| ())
+                    })
                 } else {
                     crate::crypto::zeroize_slice(&mut seed_record);
                     SeedRecovery::Refused
@@ -733,6 +923,18 @@ pub fn init() {
         SeedRecovery::Restored { generation } => {
             crate::serial_println!(
                 "[KEYSTORE] Restored persistent storage key generation {}.",
+                generation,
+            );
+        }
+        SeedRecovery::Migrated { generation } => {
+            crate::serial_println!(
+                "[KEYSTORE] Migrated legacy IKS1 root to AEAD-sealed IKS2 (journal generation {}).",
+                generation,
+            );
+        }
+        SeedRecovery::RestoredUnmigrated { generation } => {
+            crate::serial_println!(
+                "[KEYSTORE] WARNING: restored legacy IKS1 root (generation {}) but durable IKS2 migration failed.",
                 generation,
             );
         }
@@ -1214,5 +1416,58 @@ mod tests {
             seal_seed_v2(&wrap_key, CustodyKind::VirtualSoftwareProvisioned, 1, &seed, &salt, &[0u8; 12]),
             Err(KeystoreError::SeedUnavailable)
         );
+    }
+
+    #[test]
+    fn off_disk_fw_cfg_root_protects_against_disk_theft_and_migration_reports_write_failures() {
+        let seed = nonzero_seed(0xA7);
+        let disk_ikw1 = nonzero_seed(0x55);
+        let fw_cfg_rot = nonzero_seed(0x99);
+        let wrong_rot = nonzero_seed(0x98);
+        let salt = [0x33u8; 16];
+        let nonce = [0x44u8; 12];
+
+        let (eff_key, custody) = derive_effective_wrapping_key(&disk_ikw1, Some(&fw_cfg_rot));
+        assert_eq!(custody, CustodyKind::VirtualDeviceFwCfg);
+        assert!(!custody.hardware_backed());
+        assert!(custody.protects_against_disk_theft());
+
+        let env = seal_seed_v2(&eff_key, custody, 1, &seed, &salt, &nonce).expect("seal fw_cfg");
+        // Matching off-disk root + on-disk IKW1 unseals cleanly.
+        assert_eq!(unseal_seed_v2(&eff_key, &env), Ok(seed));
+
+        // Disk-image theft without off-disk root (only disk_ikw1) MUST fail closed.
+        let (disk_only_key, disk_only_custody) = derive_effective_wrapping_key(&disk_ikw1, None);
+        assert!(!disk_only_custody.protects_against_disk_theft());
+        assert_eq!(
+            unseal_seed_v2(&disk_only_key, &env),
+            Err(KeystoreError::IntegrityViolation)
+        );
+
+        // Wrong off-disk root MUST fail closed.
+        let (wrong_eff_key, _) = derive_effective_wrapping_key(&disk_ikw1, Some(&wrong_rot));
+        assert_eq!(
+            unseal_seed_v2(&wrong_eff_key, &env),
+            Err(KeystoreError::IntegrityViolation)
+        );
+
+        // Migration failure must never be ignored or report Migrated.
+        let fail_outcome = migrate_legacy_seed_with_key(
+            &seed,
+            4,
+            &eff_key,
+            custody,
+            |_| Err(()),
+        );
+        assert_eq!(fail_outcome, SeedRecovery::RestoredUnmigrated { generation: 4 });
+
+        let ok_outcome = migrate_legacy_seed_with_key(
+            &seed,
+            4,
+            &eff_key,
+            custody,
+            |_| Ok(5),
+        );
+        assert_eq!(ok_outcome, SeedRecovery::Migrated { generation: 5 });
     }
 }

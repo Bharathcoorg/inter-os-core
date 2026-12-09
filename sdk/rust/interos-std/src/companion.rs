@@ -117,6 +117,8 @@ pub enum RootOfTrustKind {
     Unavailable = 0,
     EmulatedSoftware = 1,
     CredentialBound = 2,
+    /// Off-disk QEMU `fw_cfg` root (`opt/interos.device_rot`) mixed with on-disk key.
+    VirtualDeviceFwCfg = 3,
 }
 
 impl RootOfTrustKind {
@@ -125,8 +127,17 @@ impl RootOfTrustKind {
             0 => Some(Self::Unavailable),
             1 => Some(Self::EmulatedSoftware),
             2 => Some(Self::CredentialBound),
+            3 => Some(Self::VirtualDeviceFwCfg),
             _ => None,
         }
+    }
+
+    pub const fn hardware_backed(self) -> bool {
+        false
+    }
+
+    pub const fn protects_against_disk_theft(self) -> bool {
+        matches!(self, Self::CredentialBound | Self::VirtualDeviceFwCfg)
     }
 }
 
@@ -330,6 +341,47 @@ impl EmulatedTrustRoot {
             return Err(RootOfTrustError::ZeroSecret);
         }
         Ok(Self { root_key })
+    }
+
+    /// Combines an on-disk wrapping key with an optional off-disk virtual-device root
+    /// (`opt/interos.device_rot`) so disk-image theft alone cannot unwrap companion secrets.
+    pub fn with_off_disk_rot(
+        disk_key: [u8; 32],
+        off_disk_rot: Option<&[u8; 32]>,
+    ) -> Result<(Self, RootOfTrustKind), RootOfTrustError> {
+        if disk_key == [0u8; 32] {
+            return Err(RootOfTrustError::ZeroSecret);
+        }
+        match off_disk_rot {
+            Some(rot) => {
+                if rot == &[0u8; 32] {
+                    return Err(RootOfTrustError::ZeroSecret);
+                }
+                let mut info = [0u8; 56];
+                info[..24].copy_from_slice(b"interos.companion.rot.v1");
+                info[24..56].copy_from_slice(&disk_key);
+                let mixed = crate::crypto::HmacSha256::compute(rot, &info);
+                secure_zero(&mut info);
+                Ok((Self { root_key: mixed }, RootOfTrustKind::VirtualDeviceFwCfg))
+            }
+            None => Ok((Self { root_key: disk_key }, RootOfTrustKind::EmulatedSoftware)),
+        }
+    }
+
+    /// Queries the kernel for an off-disk virtual-device trust root on InterOS targets
+    /// and mixes it with `disk_key`.
+    pub fn from_device_or_emulated(
+        disk_key: [u8; 32],
+    ) -> Result<(Self, RootOfTrustKind), RootOfTrustError> {
+        #[cfg(target_os = "none")]
+        {
+            if let Ok(mut off_disk) = crate::device_trust_root() {
+                let res = Self::with_off_disk_rot(disk_key, Some(&off_disk));
+                secure_zero(&mut off_disk);
+                return res;
+            }
+        }
+        Self::with_off_disk_rot(disk_key, None)
     }
 
     /// Test-only deterministic fixture key. Never compiled into production or QEMU builds.
@@ -3992,5 +4044,28 @@ mod tests {
         let mut gen = NonceGenerator::new(1000, 1);
         gen.counter = u32::MAX;
         assert!(gen.try_next_nonce().is_err());
+    }
+
+    #[test]
+    fn test_companion_off_disk_rot_protects_against_disk_theft() {
+        let disk_key = [0x31u8; 32];
+        let off_disk = [0x77u8; 32];
+        let (rot, kind) = EmulatedTrustRoot::with_off_disk_rot(disk_key, Some(&off_disk)).unwrap();
+        assert_eq!(kind, RootOfTrustKind::VirtualDeviceFwCfg);
+        assert!(!kind.hardware_backed());
+        assert!(kind.protects_against_disk_theft());
+
+        let secret = [0xAAu8; 32];
+        let sealed = rot.seal(b"companion", 1, &secret, &[0x11u8; 16], &[0x22u8; 12]).unwrap();
+        assert_eq!(rot.unseal(b"companion", &sealed), Ok(secret));
+
+        // Disk-only attacker (no off-disk root) must fail closed.
+        let (disk_only, disk_kind) = EmulatedTrustRoot::with_off_disk_rot(disk_key, None).unwrap();
+        assert_eq!(disk_kind, RootOfTrustKind::EmulatedSoftware);
+        assert!(!disk_kind.protects_against_disk_theft());
+        assert_eq!(
+            disk_only.unseal(b"companion", &sealed),
+            Err(RootOfTrustError::AuthenticationFailed)
+        );
     }
 }

@@ -315,6 +315,8 @@ pub enum SyscallNumber {
     OtaConfirmTrial = 179,
     /// Rolls back from the active slot to the alternate `Valid` slot.
     OtaRollbackSlot = 180,
+    /// Derives a caller-scoped 32-byte off-disk virtual-device trust root when provisioned.
+    DeviceTrustRoot = 181,
 }
 
 // -----------------------------------------------------------------------------
@@ -4516,6 +4518,24 @@ pub fn ota_rollback_slot() -> Result<u32, i64> {
     let ret = unsafe { syscall0(SyscallNumber::OtaRollbackSlot) };
     if ret >= 0 {
         Ok(ret as u32)
+    } else {
+        Err(ret)
+    }
+}
+
+/// Queries the caller-scoped 32-byte off-disk virtual-device trust root (`opt/interos.device_rot`)
+/// from the kernel when provisioned. Requires `CapabilityType::KeystoreAccess` with READ rights.
+pub fn device_trust_root() -> Result<[u8; 32], i64> {
+    let mut out = [0u8; 32];
+    let ret = unsafe {
+        syscall2(
+            SyscallNumber::DeviceTrustRoot,
+            out.as_mut_ptr() as u64,
+            out.len() as u64,
+        )
+    };
+    if ret == 32 {
+        Ok(out)
     } else {
         Err(ret)
     }

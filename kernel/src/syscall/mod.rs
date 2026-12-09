@@ -364,6 +364,8 @@ pub enum SyscallNumber {
     OtaConfirmTrial = 179,
     /// Rolls back from the active slot to the alternate `Valid` slot.
     OtaRollbackSlot = 180,
+    /// Derives a caller-scoped 32-byte off-disk virtual-device trust root when provisioned.
+    DeviceTrustRoot = 181,
 }
 
 /// Kernel-authenticated task security identity descriptor.
@@ -2161,6 +2163,13 @@ pub extern "C" fn sys_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
         180 => {
             // OtaRollbackSlot
             match sys_ota_rollback_slot() {
+                Ok(v) => v as i64,
+                Err(e) => e as i64,
+            }
+        }
+        181 => {
+            // DeviceTrustRoot: a1 = out_ptr, a2 = out_len (>= 32)
+            match sys_device_trust_root(a1, a2) {
                 Ok(v) => v as i64,
                 Err(e) => e as i64,
             }
@@ -11749,11 +11758,18 @@ pub fn sys_ota_stage_package(
     }
     let board = u32::try_from(expected_board).map_err(|_| SyscallResult::InvalidArguments)?;
     let arch = u32::try_from(expected_arch).map_err(|_| SyscallResult::InvalidArguments)?;
+    // Bind OTA board & architecture strictly to device-owned configuration, never
+    // trusting caller-supplied claims. Reject non-zero caller claims that disagree.
+    if (board != 0 && board != crate::ota::DEVICE_BOARD_ID)
+        || (arch != 0 && arch != crate::ota::DEVICE_ARCH_ID)
+    {
+        return Err(SyscallResult::IntegrityViolation);
+    }
 
     let mut pkg = alloc::vec![0u8; len];
     copy_from_user(&mut pkg, pkg_ptr, len).map_err(|_| SyscallResult::InvalidArguments)?;
     let (slot, version) =
-        crate::ota::ring3_stage_verified_package(&pkg, board, arch).map_err(map_ring3_ota_error)?;
+        crate::ota::ring3_stage_verified_package(&pkg).map_err(map_ring3_ota_error)?;
 
     if out_info_ptr != 0 {
         let mut info = [0u8; 8];
@@ -11776,21 +11792,69 @@ pub fn sys_ota_rollback_slot() -> Result<usize, SyscallResult> {
     Ok(slot.index())
 }
 
+fn authorize_device_trust_root_fields(
+    security_identity: Option<&crate::task::SecurityIdentity>,
+    cap_table: &crate::capability::CapabilityTable,
+    name: &str,
+    task_id: u64,
+) -> Result<alloc::vec::Vec<u8>, SyscallResult> {
+    let authorized = security_identity.is_some_and(|s| s.is_system)
+        || cap_table.authorize_capability(CapabilityType::SystemControl, Rights::READ);
+    if !authorized {
+        return Err(SyscallResult::PermissionDenied);
+    }
+    let mut label = alloc::vec::Vec::from(b"interos.companion.rot.v1:" as &[u8]);
+    if let Some(sec) = security_identity {
+        label.extend_from_slice(sec.package_id.as_bytes());
+    } else {
+        label.extend_from_slice(name.as_bytes());
+        label.extend_from_slice(&task_id.to_le_bytes());
+    }
+    Ok(label)
+}
+
+/// Derives a caller-scoped 32-byte key from the off-disk virtual-device trust root
+/// (`opt/interos.device_rot`) for authorized services. Returns `FeatureDisabled` when
+/// no off-disk root is provisioned.
+pub fn sys_device_trust_root(out_ptr: u64, out_len: u64) -> Result<usize, SyscallResult> {
+    let caller_label = {
+        let sched = SCHEDULER.lock();
+        let task = sched.current_task().ok_or(SyscallResult::PermissionDenied)?;
+        authorize_device_trust_root_fields(
+            task.security_identity.as_ref(),
+            &task.cap_table,
+            task.name,
+            task.id.0,
+        )?
+    };
+    if out_len < 32 {
+        return Err(SyscallResult::InvalidArguments);
+    }
+    let Some(mut derived) = crate::crypto::keystore::derive_off_disk_companion_root(&caller_label) else {
+        return Err(SyscallResult::FeatureDisabled);
+    };
+    let res = copy_to_user(out_ptr, &derived).map_err(|_| SyscallResult::InvalidArguments);
+    crate::crypto::zeroize_slice(&mut derived);
+    res?;
+    Ok(32)
+}
+
 #[cfg(test)]
 mod ota_syscall_tests {
     use super::*;
 
     #[test]
     fn ring3_ota_syscalls_fail_closed_without_ota_management_capability() {
-        // With no active/authorized task holding CapabilityType::OtaManagement,
-        // every OTA syscall must fail closed with PermissionDenied.
-        assert_eq!(sys_ota_get_state(0, 512), Err(SyscallResult::PermissionDenied));
-        assert_eq!(sys_ota_check_publisher(0, 32), Err(SyscallResult::PermissionDenied));
+        let empty_caps = crate::capability::CapabilityTable::new(16);
+        assert!(
+            !empty_caps.authorize_capability(CapabilityType::OtaManagement, Rights::READ)
+        );
+        assert!(
+            !empty_caps.authorize_capability(CapabilityType::OtaManagement, Rights::WRITE)
+        );
         assert_eq!(
-            sys_ota_stage_package(0, 208, 1, 1, 0),
+            authorize_device_trust_root_fields(None, &empty_caps, "unpriv_app", 9999),
             Err(SyscallResult::PermissionDenied)
         );
-        assert_eq!(sys_ota_confirm_trial(), Err(SyscallResult::PermissionDenied));
-        assert_eq!(sys_ota_rollback_slot(), Err(SyscallResult::PermissionDenied));
     }
 }

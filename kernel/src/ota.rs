@@ -842,24 +842,35 @@ pub fn rollback_slot_on_device<D: OtaBlockDevice>(
     Ok(fallback)
 }
 
+/// Device-owned OTA board identity (not caller-configurable).
+pub const DEVICE_BOARD_ID: u32 = BOARD_X86_QEMU_PHONE;
+
+/// Device-owned OTA target architecture identity (not caller-configurable).
+#[cfg(target_arch = "x86_64")]
+pub const DEVICE_ARCH_ID: u32 = ARCH_X86_64;
+#[cfg(target_arch = "aarch64")]
+pub const DEVICE_ARCH_ID: u32 = interos_ota::package::ARCH_AARCH64;
+#[cfg(target_arch = "riscv64")]
+pub const DEVICE_ARCH_ID: u32 = interos_ota::package::ARCH_RISCV64;
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
+pub const DEVICE_ARCH_ID: u32 = ARCH_X86_64;
+
 /// Ring-3 syscall backend: reads durable OTA metadata from `ATA_STAGING`.
 pub fn ring3_read_ota_state() -> Result<MetadataRecord, Ring3OtaError> {
     with_staging_device(|device, layout| read_ota_state_on_device(device, layout))
 }
 
-/// Ring-3 syscall backend: verifies and stages a signed OTA package into the inactive slot.
-pub fn ring3_stage_verified_package(
-    package: &[u8],
-    expected_board: u32,
-    expected_arch: u32,
-) -> Result<(Slot, u32), Ring3OtaError> {
+/// Ring-3 syscall backend: verifies and stages a signed OTA package into the inactive slot
+/// strictly against the device-owned board, architecture, publisher trust store, and
+/// anti-rollback floor.
+pub fn ring3_stage_verified_package(package: &[u8]) -> Result<(Slot, u32), Ring3OtaError> {
     with_staging_device(|device, layout| {
         stage_verified_package_on_device(
             device,
             layout,
             package,
-            expected_board,
-            expected_arch,
+            DEVICE_BOARD_ID,
+            DEVICE_ARCH_ID,
             |key| crate::package::REVOCATION_REGISTRY.lock().is_update_key_trusted(key),
         )
     })
