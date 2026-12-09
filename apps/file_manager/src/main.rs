@@ -4007,6 +4007,11 @@ fn render_file_manager_band(surface: u32, app: &FileManagerApp, y0: usize, y1: u
 /// the new name followed by an unlink of the old one, and the progress line
 /// says so.
 fn copy_file(source: &str, target: &str) -> Result<u64, i64> {
+    if !file_manager::is_safe_storage_subpath(source)
+        || !file_manager::is_safe_storage_subpath(target)
+    {
+        return Err(-1);
+    }
     let src = std::fs_open(source, std::FS_READ)?;
     let dst = match std::fs_open(target, std::FS_WRITE) {
         Ok(handle) => handle,
@@ -4897,6 +4902,15 @@ fn handle_appmcp_request(app: &mut FileManagerApp, raw: &[u8], sender: u64, msg_
                 return true;
             }
             if let Ok(path_str) = core::str::from_utf8(path_payload) {
+                if !file_manager::is_safe_storage_subpath(path_str) {
+                    let resp = std::appmcp::AppMcpResponse::error(
+                        std::appmcp::APPMCP_STATUS_INVALID_ARGUMENTS,
+                        req.tool_id,
+                        req.token,
+                    );
+                    let _ = std::ipc_send(sender, std::appmcp::APPMCP_MSG_RESPONSE, &resp.to_bytes());
+                    return true;
+                }
                 match std::fs_open(path_str, std::FS_READ) {
                     Ok(fd) => {
                         let mut buf = [0u8; 36];
@@ -4950,6 +4964,15 @@ fn handle_appmcp_request(app: &mut FileManagerApp, raw: &[u8], sender: u64, msg_
                 let path_bytes = &payload[..i];
                 let data_bytes = &payload[i + 1..];
                 if let Ok(path_str) = core::str::from_utf8(path_bytes) {
+                    if !file_manager::is_safe_storage_subpath(path_str) {
+                        let resp = std::appmcp::AppMcpResponse::error(
+                            std::appmcp::APPMCP_STATUS_INVALID_ARGUMENTS,
+                            req.tool_id,
+                            req.token,
+                        );
+                        let _ = std::ipc_send(sender, std::appmcp::APPMCP_MSG_RESPONSE, &resp.to_bytes());
+                        return true;
+                    }
                     match std::fs_open(path_str, std::FS_WRITE) {
                         Ok(fd) => {
                             // WHY the whole payload has to land before the

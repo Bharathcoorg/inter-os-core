@@ -107,6 +107,15 @@ impl EventStore {
         state: StoreState::Untouched,
     };
 
+    pub fn has_conflict(&self, candidate: &EventRecord) -> bool {
+        for i in 0..self.len as usize {
+            if calendar::events_overlap(&self.records[i], candidate) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn has_event_on(&self, year: u16, month: u8, day: u8) -> bool {
         for i in 0..self.len as usize {
             let r = &self.records[i];
@@ -3243,9 +3252,14 @@ fn commit_event(app: &mut CalendarApp) {
         app.commit_status = "NOT SAVED: INVALID DATE OR TIME";
         return;
     }
+    let conflict = app.store.has_conflict(&rec);
     if app.store.add(rec) {
         app.total_events = app.store.len() as u32;
-        app.commit_status = "SAVED: EVENT STORED";
+        app.commit_status = if conflict {
+            "SAVED: EVENT STORED (CONFLICT)"
+        } else {
+            "SAVED: EVENT STORED"
+        };
         app.selected_day = Some(day);
         app.flow = Flow::None;
         app.title_len = 0;
