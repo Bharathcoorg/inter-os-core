@@ -43,7 +43,7 @@ const SLOT_COUNT: u32 = 16;
 /// trust roots take kind 11. Every kind above 8 gets its own pair, and the
 /// pairs are pinned to fixed distances from the top of the journal so that
 /// adding a kind never moves an existing record.
-const EXTENSION_SLOT_COUNT: u32 = 8;
+const EXTENSION_SLOT_COUNT: u32 = 10;
 /// Every slot the journal scans, in address order.
 ///
 /// WHY this is `pub`: `storage::filesystem` derives its tail reservation from
@@ -53,7 +53,7 @@ const EXTENSION_SLOT_COUNT: u32 = 8;
 /// first, but a latent way for the filesystem to format over a live journal.
 pub const TOTAL_SLOT_COUNT: u32 = SLOT_COUNT + EXTENSION_SLOT_COUNT;
 pub const JOURNAL_MIN_KIND: u8 = 1;
-pub const JOURNAL_MAX_KIND: u8 = 12;
+pub const JOURNAL_MAX_KIND: u8 = 13;
 /// Maximum supported persistent storage capacity bound for modern smartphone storage (6 GB).
 pub const MAX_PERSISTENT_STORAGE_BYTES: u64 = 6 * 1024 * 1024 * 1024;
 pub const MAX_PERSISTENT_STORAGE_SECTORS: u32 = (6u32 * 1024 * 1024) * 2;
@@ -129,6 +129,7 @@ fn slot_base(total: u32, slot: u32) -> Option<u32> {
             18 | 19 => Some(total - 18 * SLOT_SECTORS + (slot - 18) * SLOT_SECTORS),
             20 | 21 => Some(total - 22 * SLOT_SECTORS + (slot - 20) * SLOT_SECTORS),
             22 | 23 => Some(total - 24 * SLOT_SECTORS + (slot - 22) * SLOT_SECTORS),
+            24 | 25 => Some(total - 26 * SLOT_SECTORS + (slot - 24) * SLOT_SECTORS),
             _ => None,
         }
     }
@@ -376,7 +377,7 @@ fn pair_start_for_kind(kind: u8) -> Option<usize> {
     let start = match kind {
         1 => 0usize, 2 => 2usize, 3 => 4usize, 4 => 6usize,
         5 => 8usize, 6 => 10usize, 7 => 12usize, 8 => 14usize,
-        9 => 18usize, 10 => 16usize, 11 => 20usize, 12 => 22usize,
+        9 => 18usize, 10 => 16usize, 11 => 20usize, 12 => 22usize, 13 => 24usize,
         _ => return None,
     };
     Some(start)
@@ -798,7 +799,9 @@ mod tests {
         assert_eq!(slot_base(DISK, 21), Some(DISK - 21 * 128));
         assert_eq!(slot_base(DISK, 22), Some(DISK - 24 * 128));
         assert_eq!(slot_base(DISK, 23), Some(DISK - 23 * 128));
-        assert!(slot_base(DISK, 24).is_none(), "there is no slot 24");
+        assert_eq!(slot_base(DISK, 24), Some(DISK - 26 * 128));
+        assert_eq!(slot_base(DISK, 25), Some(DISK - 25 * 128));
+        assert!(slot_base(DISK, 26).is_none(), "there is no slot 26");
     }
 
     #[test]

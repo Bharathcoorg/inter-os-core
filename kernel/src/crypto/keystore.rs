@@ -346,9 +346,11 @@ pub fn unseal_seed_v2(
     Ok(pt)
 }
 
+const KERNEL_WRAP_KEY_JOURNAL_KIND: u8 = 13;
+
 fn load_kernel_wrapping_key() -> Result<Option<[u8; 32]>, ()> {
     let mut wrap_buf = [0u8; WRAP_KEY_RECORD_LEN];
-    match crate::storage::persistent::load_latest_kind(&mut wrap_buf, 7) {
+    match crate::storage::persistent::load_latest_kind(&mut wrap_buf, KERNEL_WRAP_KEY_JOURNAL_KIND) {
         Ok(Some((_gen, len))) => {
             let res = decode_wrap_key_record(&wrap_buf[..len]);
             crate::crypto::zeroize_slice(&mut wrap_buf);
@@ -378,7 +380,7 @@ fn load_or_provision_kernel_wrapping_key() -> Result<[u8; 32], ()> {
     wrap_rec[..4].copy_from_slice(&WRAP_KEY_RECORD_MAGIC);
     wrap_rec[4..8].copy_from_slice(&1u32.to_le_bytes());
     wrap_rec[8..40].copy_from_slice(&key);
-    let commit_res = crate::storage::persistent::commit_kind(&wrap_rec, 7);
+    let commit_res = crate::storage::persistent::commit_kind(&wrap_rec, KERNEL_WRAP_KEY_JOURNAL_KIND);
     crate::crypto::zeroize_slice(&mut wrap_rec);
     if commit_res.is_err() {
         crate::crypto::zeroize_slice(&mut key);

@@ -390,14 +390,14 @@ def test_post_quantum_roots_and_the_rollback_floor_own_separate_journal_kinds() 
 
     # The journal must be large enough to hold the new kinds, and each kind must
     # have a slot pair of its own.
-    assert re.search(r"pub const JOURNAL_MAX_KIND:\s*u8\s*=\s*12;", persistent)
-    assert re.search(r"const EXTENSION_SLOT_COUNT:\s*u32\s*=\s*8;", persistent)
+    assert re.search(r"pub const JOURNAL_MAX_KIND:\s*u8\s*=\s*13;", persistent)
+    assert re.search(r"const EXTENSION_SLOT_COUNT:\s*u32\s*=\s*10;", persistent)
     pair_match = re.search(
         r"fn pair_start_for_kind\(kind: u8\) -> Option<usize> \{(.*?)\n\}", persistent, flags=re.S
     )
     assert pair_match, "pair_start_for_kind() missing"
     pair_body = pair_match.group(1)
-    for kind, slot in ((9, 18), (10, 16), (11, 20), (12, 22)):
+    for kind, slot in ((9, 18), (10, 16), (11, 20), (12, 22), (13, 24)):
         assert re.search(rf"\b{kind}\s*=>\s*{slot}usize", pair_body), (
             f"journal kind {kind} must keep its own slot pair"
         )
@@ -584,9 +584,11 @@ def test_each_journal_kind_has_exactly_one_writer() -> None:
     # (kind 11) and the verified-boot rollback floor (kind 12) must each have
     # exactly one writer, or two of them can hide one another at every boot.
     for kind, owner in (
+        (7, "kernel/src/recovery.rs"),
         (9, "kernel/src/package/revocation.rs"),
         (11, "kernel/src/package/revocation.rs"),
         (12, "kernel/src/update.rs"),
+        (13, "kernel/src/crypto/keystore.rs"),
     ):
         owners = writers.get(kind, set())
         assert owners == {owner}, (
