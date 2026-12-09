@@ -13,6 +13,8 @@ pub mod rtc;
 pub mod camera;
 pub mod mmio;
 pub mod touch;
+pub mod pmic;
+pub mod storage;
 
 pub use traits::{
     PlatformArch, PlatformInfo, PlatformTimer, SerialConsole, PowerController,
@@ -24,6 +26,8 @@ pub use fdt::{FdtParser, FdtNode, FdtProperty, FdtError, build_synthetic_dtb};
 pub use rtc::{DateTime, RTC};
 pub use camera::{CAMERA, CameraSensor, CameraFrame, SceneType, AutoFocusState};
 pub use touch::Gt911TouchHal;
+pub use pmic::FuelGaugePmicHal;
+pub use storage::{SdhciStorageHal, MemoryBlockStorageHal};
 
 use crate::serial_println;
 
