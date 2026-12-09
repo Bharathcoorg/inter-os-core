@@ -19,6 +19,7 @@ pub mod display;
 pub mod audio;
 pub mod network;
 pub mod sensor;
+pub mod radio;
 
 pub use traits::{
     PlatformArch, PlatformInfo, PlatformTimer, SerialConsole, PowerController,
@@ -36,6 +37,7 @@ pub use display::{VirtualDisplayHal, SimpleFbDisplayHal};
 pub use audio::KernelAudioHal;
 pub use network::KernelNetworkHal;
 pub use sensor::KernelSensorHal;
+pub use radio::{KernelBluetoothHal, KernelModemHal};
 
 use crate::serial_println;
 

@@ -121,3 +121,29 @@ pub static TIMER: X86Timer = X86Timer;
 pub static CONSOLE: X86SerialConsole = X86SerialConsole;
 pub static POWER: X86PowerController = X86PowerController;
 pub static ACTIVE_SOC_NAME: Mutex<&'static str> = Mutex::new("QEMU-virt/Mobile-HAL");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hal::traits::DriverKind;
+
+    #[test]
+    fn platform_info_reports_x86_64_qemu_metadata() {
+        let info = PLATFORM.info();
+        assert_eq!(info.arch, PlatformArch::X86_64);
+        assert_eq!(info.soc_name, "QEMU-virt/Mobile-HAL");
+        assert!(info.cpu_cores >= 1);
+        assert!(info.base_frequency_mhz > 0);
+        assert!(info.total_ram_bytes > 0);
+    }
+
+    #[test]
+    fn platform_timer_serial_power_report_virtual_qemu_provenance() {
+        assert_eq!(TIMER.driver_kind(), DriverKind::VirtualQemu);
+        assert!(TIMER.frequency_hz() > 0);
+        let _ticks = TIMER.read_ticks();
+
+        assert_eq!(CONSOLE.driver_kind(), DriverKind::VirtualQemu);
+        assert_eq!(POWER.driver_kind(), DriverKind::VirtualQemu);
+    }
+}
