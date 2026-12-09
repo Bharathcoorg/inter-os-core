@@ -3545,13 +3545,14 @@ impl CspDirective {
 }
 
 /// Zero-heap, bounded `Content-Security-Policy` evaluator covering
-/// `default-src`, `script-src`, `style-src`, and `img-src`.
+/// `default-src`, `script-src`, `style-src`, `img-src`, and `connect-src`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CspPolicy {
     pub default_src: CspDirective,
     pub script_src: CspDirective,
     pub style_src: CspDirective,
     pub img_src: CspDirective,
+    pub connect_src: CspDirective,
 }
 
 impl CspPolicy {
@@ -3562,6 +3563,7 @@ impl CspPolicy {
         script_src: CspDirective::UNSET,
         style_src: CspDirective::UNSET,
         img_src: CspDirective::UNSET,
+        connect_src: CspDirective::UNSET,
     };
 
     /// Parses a `Content-Security-Policy` header or meta `content` attribute.
@@ -3583,6 +3585,8 @@ impl CspPolicy {
                 &mut policy.style_src
             } else if name.eq_ignore_ascii_case(b"img-src") {
                 &mut policy.img_src
+            } else if name.eq_ignore_ascii_case(b"connect-src") {
+                &mut policy.connect_src
             } else {
                 continue;
             };
@@ -3643,10 +3647,13 @@ impl CspPolicy {
         let merged_style =
             merge_effective_directive(self.effective_style(), other.effective_style());
         let merged_img = merge_effective_directive(self.effective_image(), other.effective_image());
+        let merged_connect =
+            merge_effective_directive(self.effective_connect(), other.effective_connect());
         self.default_src = merged_default;
         self.script_src = merged_script;
         self.style_src = merged_style;
         self.img_src = merged_img;
+        self.connect_src = merged_connect;
     }
 
     fn effective_script(&self) -> Option<CspDirective> {
@@ -3679,6 +3686,16 @@ impl CspPolicy {
         }
     }
 
+    fn effective_connect(&self) -> Option<CspDirective> {
+        if self.connect_src.present {
+            Some(self.connect_src)
+        } else if self.default_src.present {
+            Some(self.default_src)
+        } else {
+            None
+        }
+    }
+
     pub fn allows_inline_script(&self) -> bool {
         let Some(dir) = self.effective_script() else {
             return true;
@@ -3699,6 +3716,10 @@ impl CspPolicy {
 
     pub fn allows_image_url(&self, page_url: &[u8], target_url: &[u8]) -> bool {
         directive_allows_url(self.effective_image(), page_url, target_url)
+    }
+
+    pub fn allows_connect_url(&self, page_url: &[u8], target_url: &[u8]) -> bool {
+        directive_allows_url(self.effective_connect(), page_url, target_url)
     }
 }
 

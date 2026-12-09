@@ -10,6 +10,187 @@
 
 use crate::layout::dom::{Dom, NodeId, NO_NODE};
 
+/// Result of evaluating a script-initiated fetch or subresource request policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsFetchDecision {
+    /// Request is allowed under Same-Origin Policy (and CSP if configured).
+    AllowSameOrigin,
+    /// Cross-origin request is allowed by CSP and validated CORS response headers.
+    AllowCrossOrigin(crate::http::CorsReport),
+    /// Cross-origin request is permitted by CSP, awaiting response CORS validation.
+    RequireCorsCheck,
+    /// Blocked because the document or target URL has an opaque or invalid origin.
+    DenyInvalidOrigin,
+    /// Blocked by the document's `Content-Security-Policy` (`connect-src` / `default-src`).
+    DenyCspConnectSrc,
+    /// Blocked by Same-Origin Policy / CORS response validation.
+    DenyCors(crate::http::CorsOutcome),
+}
+
+impl JsFetchDecision {
+    /// Returns `true` when the request (and response, if provided) is allowed.
+    pub fn is_allowed(&self) -> bool {
+        matches!(self, Self::AllowSameOrigin | Self::AllowCrossOrigin(_))
+    }
+}
+
+/// Bounded, `#![no_std]`-compatible request-policy gate for script-initiated
+/// requests (`fetch`, `XMLHttpRequest`, subresource loads).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JsFetchPolicy {
+    page_url: [u8; crate::http::MAX_URL_BYTES],
+    page_url_len: u16,
+    csp: Option<crate::http::CspPolicy>,
+}
+
+impl JsFetchPolicy {
+    /// Builds a request-policy gate for `page_url` and an optional document `CspPolicy`.
+    pub fn new(page_url: &[u8], csp: Option<crate::http::CspPolicy>) -> Self {
+        let mut buf = [0u8; crate::http::MAX_URL_BYTES];
+        let len = if page_url.len() <= crate::http::MAX_URL_BYTES {
+            buf[..page_url.len()].copy_from_slice(page_url);
+            page_url.len() as u16
+        } else {
+            0
+        };
+        Self {
+            page_url: buf,
+            page_url_len: len,
+            csp,
+        }
+    }
+
+    pub fn page_url(&self) -> &[u8] {
+        &self.page_url[..self.page_url_len as usize]
+    }
+
+    pub fn csp(&self) -> Option<&crate::http::CspPolicy> {
+        self.csp.as_ref()
+    }
+
+    /// Evaluates pre-flight policy (document origin, target origin, CSP `connect-src` /
+    /// `default-src`, and same-origin check) before a script-initiated request is sent.
+    pub fn check_request(&self, target_url: &[u8]) -> JsFetchDecision {
+        evaluate_script_fetch_policy(
+            self.page_url(),
+            target_url,
+            self.csp.as_ref(),
+            None,
+            false,
+        )
+    }
+
+    /// Evaluates full policy including cross-origin CORS response validation.
+    pub fn check_response(
+        &self,
+        target_url: &[u8],
+        raw_response: &[u8],
+        include_credentials: bool,
+    ) -> JsFetchDecision {
+        evaluate_script_fetch_policy(
+            self.page_url(),
+            target_url,
+            self.csp.as_ref(),
+            Some(raw_response),
+            include_credentials,
+        )
+    }
+}
+
+fn trim_ascii_bytes(raw: &[u8]) -> &[u8] {
+    let mut start = 0usize;
+    let mut end = raw.len();
+    while start < end && raw[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    while end > start && raw[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    &raw[start..end]
+}
+
+fn has_explicit_scheme(url: &[u8]) -> bool {
+    let Some(colon) = url.iter().position(|&b| b == b':') else {
+        return false;
+    };
+    let limit = url
+        .iter()
+        .position(|&b| matches!(b, b'/' | b'?' | b'#'))
+        .unwrap_or(url.len());
+    colon > 0
+        && colon < limit
+        && url[0].is_ascii_alphabetic()
+        && url[..colon]
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+/// Evaluates Same-Origin, CSP (`connect-src` / `default-src`), and optional CORS
+/// response headers for a script-initiated request from `page_url` to `target_url`.
+pub fn evaluate_script_fetch_policy(
+    page_url: &[u8],
+    target_url: &[u8],
+    csp: Option<&crate::http::CspPolicy>,
+    raw_response: Option<&[u8]>,
+    include_credentials: bool,
+) -> JsFetchDecision {
+    if crate::http::Origin::parse(page_url).is_none() {
+        return JsFetchDecision::DenyInvalidOrigin;
+    }
+
+    let trimmed_target = trim_ascii_bytes(target_url);
+    if trimmed_target.is_empty() {
+        return JsFetchDecision::DenyInvalidOrigin;
+    }
+
+    let mut resolved_buf = [0u8; crate::http::MAX_URL_BYTES];
+    let effective_target = if (trimmed_target.len() >= 7
+        && trimmed_target[..7].eq_ignore_ascii_case(b"http://"))
+        || (trimmed_target.len() >= 8 && trimmed_target[..8].eq_ignore_ascii_case(b"https://"))
+        || (trimmed_target.len() >= 9 && trimmed_target[..9].eq_ignore_ascii_case(b"gemini://"))
+    {
+        trimmed_target
+    } else if has_explicit_scheme(trimmed_target) {
+        return JsFetchDecision::DenyInvalidOrigin;
+    } else {
+        let Some(len) = crate::http::resolve_url(page_url, trimmed_target, &mut resolved_buf) else {
+            return JsFetchDecision::DenyInvalidOrigin;
+        };
+        &resolved_buf[..len]
+    };
+
+    if crate::http::Origin::parse(effective_target).is_none() {
+        return JsFetchDecision::DenyInvalidOrigin;
+    }
+
+    if let Some(policy) = csp {
+        if !policy.allows_connect_url(page_url, effective_target) {
+            return JsFetchDecision::DenyCspConnectSrc;
+        }
+    }
+
+    if crate::http::is_same_origin(page_url, effective_target) {
+        return JsFetchDecision::AllowSameOrigin;
+    }
+
+    match raw_response {
+        None => JsFetchDecision::RequireCorsCheck,
+        Some(resp) => {
+            let report = crate::http::validate_cors_response(
+                page_url,
+                effective_target,
+                resp,
+                include_credentials,
+            );
+            if report.is_allowed() {
+                JsFetchDecision::AllowCrossOrigin(report)
+            } else {
+                JsFetchDecision::DenyCors(report.outcome)
+            }
+        }
+    }
+}
+
 /// Maximum variables tracked in the local script execution scope.
 pub const MAX_VARS: usize = 64;
 /// Maximum AST nodes allocated in preallocated arena per script.
@@ -1691,9 +1872,11 @@ impl<'a> JsRuntime<'a> {
 
     /// Builds a runtime whose page may reach `storage` under `origin`.
     ///
-    /// WHY the origin travels with the storage: the page's scripts are only
-    /// given the entries their own origin wrote. The runtime never learns
-    /// another origin's name, so a page cannot ask for one.
+    /// WHY the origin is parsed and canonicalized with `Origin::parse`: only
+    /// valid network tuple origins (`http`, `https`, `gemini`) are permitted to
+    /// access `localStorage` / `sessionStorage`, and case/default-port variants
+    /// map to one canonical origin key. Opaque or invalid origins receive no
+    /// storage access.
     pub fn with_storage(
         dom: &'a mut Dom,
         step_budget: usize,
@@ -1701,10 +1884,12 @@ impl<'a> JsRuntime<'a> {
         origin: &[u8],
     ) -> Self {
         let mut runtime = Self::new(dom, step_budget);
-        let nlen = origin.len().min(crate::MAX_STORAGE_ORIGIN_LEN);
-        runtime.origin[..nlen].copy_from_slice(&origin[..nlen]);
-        runtime.origin_len = nlen as u8;
-        runtime.storage = Some(storage);
+        if let Some(parsed) = crate::http::Origin::parse(origin) {
+            if let Some(nlen) = parsed.format(&mut runtime.origin) {
+                runtime.origin_len = nlen as u8;
+                runtime.storage = Some(storage);
+            }
+        }
         runtime
     }
 
@@ -2199,6 +2384,9 @@ impl<'a> JsRuntime<'a> {
                     }
                     JsValue::Storage(store) => {
                         let session = store == 1;
+                        if self.origin_len == 0 {
+                            return Err(JsError::UnsupportedSyntax("storage is not available"));
+                        }
                         let Some(storage) = self.storage.as_ref() else {
                             return Err(JsError::UnsupportedSyntax("storage is not available"));
                         };
@@ -2347,6 +2535,9 @@ impl<'a> JsRuntime<'a> {
                         // naming it.
                         if let JsValue::Storage(store) = obj {
                             let session = store == 1;
+                            if self.origin_len == 0 {
+                                return Err(JsError::UnsupportedSyntax("storage is not available"));
+                            }
                             // WHY the origin is copied out first: the store is
                             // borrowed from the runtime, and the runtime is
                             // what evaluates the arguments.
@@ -4278,5 +4469,202 @@ mod tests {
         .expect("click dispatch succeeds");
         assert_eq!(click_res.fired, 1);
         assert!(click_res.default_prevented);
+    }
+
+    #[test]
+    fn script_fetch_policy_allows_same_origin_and_relative_urls() {
+        let csp = crate::http::CspPolicy::parse(b"default-src 'self'");
+        let policy = JsFetchPolicy::new(b"https://app.test/dashboard", Some(csp));
+
+        assert_eq!(
+            policy.check_request(b"HTTPS://App.Test:443/api/profile"),
+            JsFetchDecision::AllowSameOrigin
+        );
+        assert_eq!(
+            policy.check_request(b"/api/items?page=2"),
+            JsFetchDecision::AllowSameOrigin
+        );
+        assert!(policy
+            .check_response(b"/api/items", b"HTTP/1.1 200 OK\r\n\r\n{}", false)
+            .is_allowed());
+    }
+
+    #[test]
+    fn script_fetch_policy_enforces_csp_connect_src_and_default_src() {
+        let page = b"https://app.test/index.html";
+
+        // connect-src overrides default-src
+        let connect_csp =
+            crate::http::CspPolicy::parse(b"default-src 'none'; connect-src 'self' https://api.app.test");
+        let gate = JsFetchPolicy::new(page, Some(connect_csp));
+        assert_eq!(
+            gate.check_request(b"https://app.test/data.json"),
+            JsFetchDecision::AllowSameOrigin
+        );
+        assert_eq!(
+            gate.check_request(b"https://api.app.test/v1"),
+            JsFetchDecision::RequireCorsCheck
+        );
+        assert_eq!(
+            gate.check_request(b"https://evil.test/steal"),
+            JsFetchDecision::DenyCspConnectSrc
+        );
+
+        // default-src fallback when connect-src is absent
+        let default_csp = crate::http::CspPolicy::parse(b"default-src 'self'");
+        assert_eq!(
+            evaluate_script_fetch_policy(
+                page,
+                b"https://other.test/api",
+                Some(&default_csp),
+                None,
+                false,
+            ),
+            JsFetchDecision::DenyCspConnectSrc
+        );
+    }
+
+    #[test]
+    fn script_fetch_policy_enforces_cors_allow_and_deny_on_cross_origin() {
+        let csp = crate::http::CspPolicy::parse(b"connect-src 'self' https://api.example.test");
+        let policy = JsFetchPolicy::new(b"https://app.test/main", Some(csp));
+        let target = b"https://api.example.test/v1/user";
+
+        assert_eq!(policy.check_request(target), JsFetchDecision::RequireCorsCheck);
+
+        // Missing ACAO header -> denied
+        let missing_acao = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{}";
+        assert_eq!(
+            policy.check_response(target, missing_acao, false),
+            JsFetchDecision::DenyCors(crate::http::CorsOutcome::MissingAllowOrigin)
+        );
+
+        // Mismatched ACAO -> denied
+        let wrong_origin =
+            b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: https://other.test\r\n\r\n{}";
+        assert_eq!(
+            policy.check_response(target, wrong_origin, false),
+            JsFetchDecision::DenyCors(crate::http::CorsOutcome::OriginMismatch)
+        );
+
+        // Wildcard with credentials -> denied
+        let wildcard = b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\n\r\n{}";
+        assert_eq!(
+            policy.check_response(target, wildcard, true),
+            JsFetchDecision::DenyCors(crate::http::CorsOutcome::WildcardWithCredentials)
+        );
+
+        // Wildcard without credentials -> allowed
+        let ok_anon = policy.check_response(target, wildcard, false);
+        assert!(ok_anon.is_allowed());
+        assert!(matches!(ok_anon, JsFetchDecision::AllowCrossOrigin(_)));
+
+        // Exact origin + ACAC: true with credentials -> allowed
+        let cred_resp = b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: https://app.test\r\nAccess-Control-Allow-Credentials: true\r\nVary: Origin\r\n\r\n{}";
+        let ok_cred = policy.check_response(target, cred_resp, true);
+        assert!(ok_cred.is_allowed());
+    }
+
+    #[test]
+    fn script_fetch_policy_rejects_opaque_and_non_network_origins() {
+        assert_eq!(
+            evaluate_script_fetch_policy(
+                b"file:///tmp/local.html",
+                b"https://api.test/data",
+                None,
+                None,
+                false,
+            ),
+            JsFetchDecision::DenyInvalidOrigin
+        );
+        assert_eq!(
+            evaluate_script_fetch_policy(
+                b"https://app.test/index.html",
+                b"javascript:alert(1)",
+                None,
+                None,
+                false,
+            ),
+            JsFetchDecision::DenyInvalidOrigin
+        );
+        assert_eq!(
+            evaluate_script_fetch_policy(
+                b"https://app.test/index.html",
+                b"file:///etc/passwd",
+                None,
+                None,
+                false,
+            ),
+            JsFetchDecision::DenyInvalidOrigin
+        );
+    }
+
+    #[test]
+    fn storage_enforces_origin_parse_canonicalization_and_opaque_denial() {
+        let mut storage = crate::WebStorage::new();
+        let mut dom = Dom::new();
+        dom.parse(b"<html><body></body></html>");
+
+        // Write from unnormalized URL with uppercase host, default port, and path.
+        run_with_storage(
+            b"localStorage.setItem('token', 'abc'); sessionStorage.setItem('s', '1');",
+            &mut dom,
+            &mut storage,
+            b"HTTPS://App.Test:443/login?next=/home",
+        )
+        .expect("canonical network origin may write storage");
+
+        // Same canonical origin (lowercase, no port, different path) sees the entry.
+        let same = run_with_storage(
+            b"var t = localStorage.getItem('token'); var s = sessionStorage.getItem('s');",
+            &mut dom,
+            &mut storage,
+            b"https://app.test/dashboard",
+        )
+        .expect("same canonical origin may read storage");
+        assert_eq!(same, JsValue::string_from_slice(b"1"));
+        assert_eq!(
+            storage.get(b"https://app.test", b"token", false),
+            Some(&b"abc"[..])
+        );
+
+        // Different scheme or port is isolated.
+        let diff_scheme = run_with_storage(
+            b"var t = localStorage.getItem('token');",
+            &mut dom,
+            &mut storage,
+            b"http://app.test/dashboard",
+        )
+        .expect("http origin is isolated");
+        assert_eq!(diff_scheme, JsValue::Null);
+
+        let diff_port = run_with_storage(
+            b"var t = localStorage.getItem('token');",
+            &mut dom,
+            &mut storage,
+            b"https://app.test:8443/dashboard",
+        )
+        .expect("non-default port origin is isolated");
+        assert_eq!(diff_port, JsValue::Null);
+
+        // Opaque local/non-network origins cannot access localStorage or sessionStorage.
+        let file_err = run_with_storage(
+            b"localStorage.setItem('k', 'v');",
+            &mut dom,
+            &mut storage,
+            b"file:///tmp/index.html",
+        );
+        assert!(file_err.is_err(), "file:// opaque origin must not access localStorage");
+
+        let interos_err = run_with_storage(
+            b"sessionStorage.setItem('k', 'v');",
+            &mut dom,
+            &mut storage,
+            b"interos://settings",
+        );
+        assert!(
+            interos_err.is_err(),
+            "interos:// opaque origin must not access sessionStorage"
+        );
     }
 }
