@@ -1195,9 +1195,30 @@ impl SystemUpdateState {
         self.service_available && self.phase == UpdatePhase::Available
     }
 
+    pub fn can_confirm_trial(&self) -> bool {
+        self.service_available && self.trial_unconfirmed
+    }
+
+    pub fn can_rollback(&self) -> bool {
+        self.service_available
+            && !matches!(self.phase, UpdatePhase::Checking | UpdatePhase::Updating)
+            && (self.trial_unconfirmed || self.reboot_required || self.phase == UpdatePhase::Success)
+    }
+
+    /// Returns true when the backend reported `NOT IMPLEMENTED` in `reason`.
+    pub fn is_not_implemented(&self) -> bool {
+        contains_ascii_ignore_case(self.reason_bytes(), b"not implemented")
+    }
+
     pub fn status_badge(&self) -> (&'static [u8], UpdateBadgeTone) {
         match self.phase {
-            UpdatePhase::Unavailable => (b"UNAVAILABLE", UpdateBadgeTone::Neutral),
+            UpdatePhase::Unavailable => {
+                if self.is_not_implemented() {
+                    (b"NOT IMPLEMENTED", UpdateBadgeTone::Neutral)
+                } else {
+                    (b"UNAVAILABLE", UpdateBadgeTone::Neutral)
+                }
+            }
             UpdatePhase::Idle => (b"UP TO DATE", UpdateBadgeTone::Success),
             UpdatePhase::Checking => (b"CHECKING", UpdateBadgeTone::Active),
             UpdatePhase::Available => (b"AVAILABLE", UpdateBadgeTone::Active),
@@ -1206,6 +1227,50 @@ impl SystemUpdateState {
             UpdatePhase::Failed => (b"FAILED", UpdateBadgeTone::Error),
             UpdatePhase::Rollback => (b"ROLLED BACK", UpdateBadgeTone::Warning),
         }
+    }
+
+    /// Formats a concise A/B slot, trial-boot, or rollback summary into `out`.
+    pub fn format_slot_summary(&self, out: &mut [u8]) -> usize {
+        if self.trial_unconfirmed {
+            let mut n = append_bytes(out, 0, b"Trial boot unconfirmed");
+            if let RollbackState::Testing(attempts) = self.rollback_state {
+                if attempts > 0 {
+                    n = append_bytes(out, n, b" (attempts left: ");
+                    n = append_u8_decimal(out, n, attempts);
+                    n = append_bytes(out, n, b")");
+                }
+            }
+            return n;
+        }
+        if self.phase == UpdatePhase::Rollback || self.rollback_state == RollbackState::RolledBack {
+            if self.active_slot != UpdateSlot::Unknown {
+                let n = append_bytes(out, 0, b"Rolled back to ");
+                return append_bytes(out, n, self.active_slot.label());
+            }
+            return append_bytes(out, 0, b"Rolled back to previous working slot");
+        }
+        if !self.service_available {
+            if self.is_not_implemented() {
+                return append_bytes(out, 0, b"Backend OTA syscall not implemented");
+            }
+            return append_bytes(out, 0, b"Update service not reachable");
+        }
+        if self.pending_slot != UpdateSlot::Unknown && self.pending_slot != self.active_slot {
+            let n = if self.phase == UpdatePhase::Success {
+                append_bytes(out, 0, b"Staged in ")
+            } else {
+                append_bytes(out, 0, b"Next boot target: ")
+            };
+            let n = append_bytes(out, n, self.pending_slot.label());
+            if self.phase == UpdatePhase::Success {
+                return append_bytes(out, n, b" (restart to switch)");
+            }
+            return n;
+        }
+        if self.rollback_state == RollbackState::Confirmed {
+            return append_bytes(out, 0, b"Confirmed A/B system slot");
+        }
+        append_bytes(out, 0, b"Verified A/B system slots")
     }
 
     /// Formats `"<version> - Slot <A|B>"` (or honest unavailable fallback) into `out`.
@@ -1288,6 +1353,16 @@ impl SystemUpdateState {
         if let Some(tu) = json_i64(body, b"trial_unconfirmed") {
             self.trial_unconfirmed = tu != 0;
         }
+        if let Some(n) = json_str(body, b"rollback_state", &mut tmp) {
+            self.rollback_state = RollbackState::from_bytes(&tmp[..n]);
+            if matches!(self.rollback_state, RollbackState::Testing(_)) {
+                self.trial_unconfirmed = true;
+            }
+        }
+        if self.phase == UpdatePhase::Unavailable {
+            self.reboot_required = false;
+            self.progress_pct = 0;
+        }
         true
     }
 
@@ -1315,9 +1390,13 @@ impl SystemUpdateState {
         }
         if let Some(s) = active_slot {
             self.active_slot = UpdateSlot::from_bytes(s);
+        } else {
+            self.active_slot = UpdateSlot::Unknown;
         }
         if let Some(s) = target_slot {
             self.pending_slot = UpdateSlot::from_bytes(s);
+        } else {
+            self.pending_slot = UpdateSlot::Unknown;
         }
         if let Some(v) = available_version {
             let trimmed = trim_ascii(v);
@@ -1343,6 +1422,9 @@ impl SystemUpdateState {
         if let Some(rb) = rollback_state {
             self.rollback_state = RollbackState::from_bytes(rb);
             self.trial_unconfirmed = matches!(self.rollback_state, RollbackState::Testing(_));
+        } else {
+            self.rollback_state = RollbackState::None;
+            self.trial_unconfirmed = false;
         }
 
         match status.map(trim_ascii) {
@@ -1350,6 +1432,7 @@ impl SystemUpdateState {
                 self.service_available = false;
                 self.phase = UpdatePhase::Unavailable;
                 self.progress_pct = 0;
+                self.reboot_required = false;
             }
             Some(s) => {
                 self.phase = parse_phase_bytes(s);
@@ -1359,12 +1442,14 @@ impl SystemUpdateState {
                         .and_then(parse_u8_decimal)
                         .unwrap_or(0)
                         .min(100);
+                    self.reboot_required = false;
                 } else if self.phase == UpdatePhase::Success {
                     self.progress_pct = 100;
                     self.reboot_required = self.pending_slot != UpdateSlot::Unknown
                         && self.pending_slot != self.active_slot;
                 } else {
                     self.progress_pct = 0;
+                    self.reboot_required = false;
                 }
             }
         }
@@ -1434,6 +1519,18 @@ fn trim_ascii(mut b: &[u8]) -> &[u8] {
         }
     }
     b
+}
+
+fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    for i in 0..=(haystack.len() - needle.len()) {
+        if haystack[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+            return true;
+        }
+    }
+    false
 }
 
 fn copy_bounded(dst: &mut [u8], src: &[u8]) -> usize {
@@ -2305,5 +2402,160 @@ mod tests {
             None,
         );
         assert_eq!(st.progress_pct, 100);
+    }
+
+    #[test]
+    fn update_slot_parses_all_canonical_and_unknown_forms() {
+        assert_eq!(UpdateSlot::from_bytes(b"A"), UpdateSlot::SlotA);
+        assert_eq!(UpdateSlot::from_bytes(b" slot_a "), UpdateSlot::SlotA);
+        assert_eq!(UpdateSlot::from_bytes(b"SlotA"), UpdateSlot::SlotA);
+        assert_eq!(UpdateSlot::from_bytes(b"0"), UpdateSlot::SlotA);
+        assert_eq!(UpdateSlot::from_bytes(b"B"), UpdateSlot::SlotB);
+        assert_eq!(UpdateSlot::from_bytes(b"slot_b\n"), UpdateSlot::SlotB);
+        assert_eq!(UpdateSlot::from_bytes(b"SlotB"), UpdateSlot::SlotB);
+        assert_eq!(UpdateSlot::from_bytes(b"1"), UpdateSlot::SlotB);
+        assert_eq!(UpdateSlot::from_bytes(b""), UpdateSlot::Unknown);
+        assert_eq!(UpdateSlot::from_bytes(b"slot_c"), UpdateSlot::Unknown);
+        assert_eq!(UpdateSlot::SlotA.label(), b"Slot A");
+        assert_eq!(UpdateSlot::SlotB.label(), b"Slot B");
+        assert_eq!(UpdateSlot::Unknown.label(), b"Unknown");
+    }
+
+    #[test]
+    fn system_update_state_transitions_and_action_guards() {
+        let mut st = SystemUpdateState::new_unavailable();
+        assert!(!st.can_install());
+        assert!(!st.can_confirm_trial());
+        assert!(!st.can_rollback());
+
+        // Idle -> Checking -> Available -> Updating -> Success
+        st.apply_ota_settings(
+            Some(b"idle"),
+            Some(b"1"),
+            Some(b"A"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(b"confirmed"),
+        );
+        assert_eq!(st.phase, UpdatePhase::Idle);
+        assert!(st.can_check());
+        assert!(!st.can_install());
+        assert!(!st.can_confirm_trial());
+        assert!(!st.can_rollback());
+
+        st.apply_ota_settings(
+            Some(b"checking"),
+            Some(b"1"),
+            Some(b"A"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(st.phase, UpdatePhase::Checking);
+        assert!(!st.can_check());
+        assert!(!st.can_install());
+        assert!(!st.can_rollback());
+
+        st.apply_ota_settings(
+            Some(b"available"),
+            Some(b"1"),
+            Some(b"A"),
+            Some(b"B"),
+            Some(b"2"),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(st.phase, UpdatePhase::Available);
+        assert!(st.can_check());
+        assert!(st.can_install());
+        assert!(!st.can_rollback());
+
+        st.apply_ota_settings(
+            Some(b"succeeded"),
+            Some(b"1"),
+            Some(b"A"),
+            Some(b"B"),
+            Some(b"2"),
+            Some(b"2"),
+            Some(b"100"),
+            None,
+            Some(b"none"),
+        );
+        assert_eq!(st.phase, UpdatePhase::Success);
+        assert!(st.reboot_required);
+        assert!(st.can_rollback());
+
+        let mut summary = [0u8; 64];
+        let sn = st.format_slot_summary(&mut summary);
+        assert_eq!(&summary[..sn], b"Staged in Slot B (restart to switch)");
+
+        // Transitioning back to unavailable resets reboot_required and blocks mutations.
+        st.apply_ota_settings(None, None, None, None, None, None, None, None, None);
+        assert_eq!(st.phase, UpdatePhase::Unavailable);
+        assert!(!st.reboot_required);
+        assert!(!st.can_rollback());
+        assert!(!st.can_confirm_trial());
+    }
+
+    #[test]
+    fn system_update_reports_not_implemented_and_capability_refusal_honestly() {
+        let mut st = SystemUpdateState::new_unavailable();
+        st.apply_ota_settings(
+            Some(b"unavailable"),
+            Some(b"1"),
+            Some(b"A"),
+            None,
+            None,
+            None,
+            None,
+            Some(b"NOT IMPLEMENTED: Ring-3 OTA block-write syscall unavailable"),
+            None,
+        );
+        assert!(!st.service_available);
+        assert_eq!(st.phase, UpdatePhase::Unavailable);
+        assert!(st.is_not_implemented());
+        assert_eq!(
+            st.status_badge(),
+            (b"NOT IMPLEMENTED".as_slice(), UpdateBadgeTone::Neutral)
+        );
+        assert!(!st.can_install());
+        assert!(!st.can_confirm_trial());
+        assert!(!st.can_rollback());
+
+        let mut summary = [0u8; 64];
+        let sn = st.format_slot_summary(&mut summary);
+        assert_eq!(&summary[..sn], b"Backend OTA syscall not implemented");
+
+        // Capability denial during trial confirmation keeps trial_unconfirmed honest.
+        st.apply_ota_settings(
+            Some(b"failed"),
+            Some(b"2"),
+            Some(b"B"),
+            None,
+            None,
+            None,
+            None,
+            Some(b"capability denied: OTA_MANAGEMENT"),
+            Some(b"testing:2"),
+        );
+        assert!(st.service_available);
+        assert_eq!(st.phase, UpdatePhase::Failed);
+        assert!(st.trial_unconfirmed);
+        assert!(st.can_confirm_trial());
+        assert!(st.can_rollback());
+        assert_eq!(
+            st.reason_bytes(),
+            b"capability denied: OTA_MANAGEMENT"
+        );
+        let sn = st.format_slot_summary(&mut summary);
+        assert_eq!(&summary[..sn], b"Trial boot unconfirmed (attempts left: 2)");
     }
 }

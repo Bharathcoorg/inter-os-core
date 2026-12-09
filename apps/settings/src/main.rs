@@ -1532,7 +1532,7 @@ impl SettingsApp {
 
     /// Dispatches a `"confirm_trial"` command when booted into an unconfirmed trial slot.
     pub fn confirm_trial_update(&mut self) {
-        if !self.system_update.trial_unconfirmed {
+        if !self.system_update.can_confirm_trial() {
             return;
         }
         match std::settings_set("ota.command", b"confirm_trial") {
@@ -1545,6 +1545,25 @@ impl SettingsApp {
                 self.system_update_command_refused = true;
                 self.refresh_system_update();
                 std::log("[SETTINGS APP] Trial confirmation command refused.").ok();
+            }
+        }
+    }
+
+    /// Dispatches a `"rollback"` command to revert to the alternate bootable slot.
+    pub fn rollback_system_update(&mut self) {
+        if !self.system_update.can_rollback() {
+            return;
+        }
+        match std::settings_set("ota.command", b"rollback") {
+            Ok(()) => {
+                self.system_update_command_refused = false;
+                self.refresh_system_update();
+                std::log("[SETTINGS APP] Requested slot rollback from update-agent.").ok();
+            }
+            Err(_) => {
+                self.system_update_command_refused = true;
+                self.refresh_system_update();
+                std::log("[SETTINGS APP] Slot rollback command refused by settings store.").ok();
             }
         }
     }
@@ -7715,6 +7734,7 @@ enum SystemUpdateHit {
     Check,
     Install,
     ConfirmTrial,
+    Rollback,
 }
 
 const fn update_badge_color(tone: UpdateBadgeTone) -> u32 {
@@ -7777,19 +7797,8 @@ fn system_update_pixel(x: usize, y: usize, app: &SettingsApp) -> u32 {
                 return c;
             }
             let mut sub_buf = [0u8; 64];
-            let sub_line: &[u8] = if su.trial_unconfirmed {
-                b"Trial boot awaiting confirmation"
-            } else if su.phase == UpdatePhase::Rollback {
-                b"Rolled back to previous working slot"
-            } else if !su.service_available {
-                b"Update service not reachable"
-            } else if su.pending_slot != UpdateSlot::Unknown && su.pending_slot != su.active_slot {
-                let n = append_bytes_local(&mut sub_buf, 0, b"Next boot target: ");
-                let n = append_bytes_local(&mut sub_buf, n, su.pending_slot.label());
-                &sub_buf[..n]
-            } else {
-                b"Verified A/B system slots"
-            };
+            let sn = su.format_slot_summary(&mut sub_buf);
+            let sub_line: &[u8] = &sub_buf[..sn];
             if let Some(c) = boxes.ink(
                 x,
                 y,
@@ -7815,11 +7824,19 @@ fn system_update_pixel(x: usize, y: usize, app: &SettingsApp) -> u32 {
             let boxes = RowBoxes::platform();
             let mut detail_buf = [0u8; 80];
             let (title, detail, detail_ink): (&[u8], &[u8], u32) = match su.phase {
-                UpdatePhase::Unavailable => (
-                    b"Service Unavailable",
-                    b"The update service did not answer",
-                    THEME.on_surface_variant,
-                ),
+                UpdatePhase::Unavailable => {
+                    let title: &[u8] = if su.is_not_implemented() {
+                        b"Not Implemented"
+                    } else {
+                        b"Service Unavailable"
+                    };
+                    let msg = if su.reason_len > 0 {
+                        su.reason_bytes()
+                    } else {
+                        b"The update service did not answer"
+                    };
+                    (title, msg, THEME.on_surface_variant)
+                }
                 UpdatePhase::Idle => (
                     b"Up to Date",
                     b"No update staged. Tap Check for Update.",
@@ -7837,7 +7854,11 @@ fn system_update_pixel(x: usize, y: usize, app: &SettingsApp) -> u32 {
                     } else {
                         n = append_bytes_local(&mut detail_buf, n, b"new");
                     }
-                    n = append_bytes_local(&mut detail_buf, n, b" is ready to install");
+                    if su.pending_slot != UpdateSlot::Unknown {
+                        n = append_bytes_local(&mut detail_buf, n, b" -> ");
+                        n = append_bytes_local(&mut detail_buf, n, su.pending_slot.label());
+                    }
+                    n = append_bytes_local(&mut detail_buf, n, b" ready to install");
                     (b"Update Available", &detail_buf[..n], THEME.primary)
                 }
                 UpdatePhase::Updating => {
@@ -7991,18 +8012,64 @@ fn system_update_pixel(x: usize, y: usize, app: &SettingsApp) -> u32 {
         return THEME.surface;
     }
 
-    // Optional Trial Confirmation Button
-    if su.trial_unconfirmed && (SU_TRIAL_Y..SU_TRIAL_Y + BUTTON_H).contains(&y) {
-        if let Some(c) = button_pixel(
+    // Optional Trial Confirmation & Rollback Buttons
+    if (su.can_confirm_trial() || su.can_rollback())
+        && (SU_TRIAL_Y..SU_TRIAL_Y + BUTTON_H).contains(&y)
+    {
+        if su.can_confirm_trial() && su.can_rollback() {
+            if let Some(c) = button_pixel(
+                x,
+                y,
+                CONTENT_X,
+                SU_TRIAL_Y,
+                BUTTON_HALF,
+                BUTTON_H,
+                b"Confirm Trial",
+                THEME.surface_container_high,
+                THEME.on_surface,
+                Some(VISIBLE_HAIRLINE),
+            ) {
+                return c;
+            }
+            if let Some(c) = button_pixel(
+                x,
+                y,
+                CONTENT_X + BUTTON_HALF + CARD_GAP,
+                SU_TRIAL_Y,
+                BUTTON_HALF,
+                BUTTON_H,
+                b"Rollback",
+                THEME.surface_container_high,
+                THEME.error,
+                Some(VISIBLE_HAIRLINE),
+            ) {
+                return c;
+            }
+        } else if su.can_confirm_trial() {
+            if let Some(c) = button_pixel(
+                x,
+                y,
+                CONTENT_X,
+                SU_TRIAL_Y,
+                CONTENT_W,
+                BUTTON_H,
+                b"Confirm Trial Boot",
+                THEME.surface_container_high,
+                THEME.on_surface,
+                Some(VISIBLE_HAIRLINE),
+            ) {
+                return c;
+            }
+        } else if let Some(c) = button_pixel(
             x,
             y,
             CONTENT_X,
             SU_TRIAL_Y,
             CONTENT_W,
             BUTTON_H,
-            b"Confirm Trial Boot",
+            b"Rollback Slot",
             THEME.surface_container_high,
-            THEME.on_surface,
+            THEME.error,
             Some(VISIBLE_HAIRLINE),
         ) {
             return c;
@@ -8065,31 +8132,69 @@ fn system_update_at(px: u32, py: u32, app: &SettingsApp) -> Option<SystemUpdateH
             ) {
                 return Some(SystemUpdateHit::Check);
             }
-        } else if in_round_rect(
-            px as usize,
-            py as usize,
-            CONTENT_X,
-            SU_ACTION_Y,
-            CONTENT_W,
-            BUTTON_H,
-            BUTTON_H / 2,
-        ) {
+        } else if app.system_update.can_check()
+            && in_round_rect(
+                px as usize,
+                py as usize,
+                CONTENT_X,
+                SU_ACTION_Y,
+                CONTENT_W,
+                BUTTON_H,
+                BUTTON_H / 2,
+            )
+        {
             return Some(SystemUpdateHit::Check);
         }
     }
-    if app.system_update.trial_unconfirmed
-        && (SU_TRIAL_Y..SU_TRIAL_Y + BUTTON_H).contains(&(py as usize))
-        && in_round_rect(
-            px as usize,
-            py as usize,
-            CONTENT_X,
-            SU_TRIAL_Y,
-            CONTENT_W,
-            BUTTON_H,
-            BUTTON_H / 2,
-        )
-    {
-        return Some(SystemUpdateHit::ConfirmTrial);
+    if (SU_TRIAL_Y..SU_TRIAL_Y + BUTTON_H).contains(&(py as usize)) {
+        if app.system_update.can_confirm_trial() && app.system_update.can_rollback() {
+            if in_round_rect(
+                px as usize,
+                py as usize,
+                CONTENT_X,
+                SU_TRIAL_Y,
+                BUTTON_HALF,
+                BUTTON_H,
+                BUTTON_H / 2,
+            ) {
+                return Some(SystemUpdateHit::ConfirmTrial);
+            }
+            if in_round_rect(
+                px as usize,
+                py as usize,
+                CONTENT_X + BUTTON_HALF + CARD_GAP,
+                SU_TRIAL_Y,
+                BUTTON_HALF,
+                BUTTON_H,
+                BUTTON_H / 2,
+            ) {
+                return Some(SystemUpdateHit::Rollback);
+            }
+        } else if app.system_update.can_confirm_trial()
+            && in_round_rect(
+                px as usize,
+                py as usize,
+                CONTENT_X,
+                SU_TRIAL_Y,
+                CONTENT_W,
+                BUTTON_H,
+                BUTTON_H / 2,
+            )
+        {
+            return Some(SystemUpdateHit::ConfirmTrial);
+        } else if app.system_update.can_rollback()
+            && in_round_rect(
+                px as usize,
+                py as usize,
+                CONTENT_X,
+                SU_TRIAL_Y,
+                CONTENT_W,
+                BUTTON_H,
+                BUTTON_H / 2,
+            )
+        {
+            return Some(SystemUpdateHit::Rollback);
+        }
     }
     None
 }
@@ -8282,6 +8387,7 @@ fn handle_tap(
             Some(SystemUpdateHit::Check) => settings.check_for_system_update(),
             Some(SystemUpdateHit::Install) => settings.install_system_update(),
             Some(SystemUpdateHit::ConfirmTrial) => settings.confirm_trial_update(),
+            Some(SystemUpdateHit::Rollback) => settings.rollback_system_update(),
             None => {}
         }
     } else if settings.screen_lock_open {
@@ -8834,16 +8940,16 @@ pub extern "C" fn _start() -> ! {
                     }
                 }
                 if settings.system_update_open
-                    && matches!(
+                    && ((matches!(
                         settings.system_update.phase,
                         UpdatePhase::Checking | UpdatePhase::Updating
-                    )
-                    && (settings.frame_count % 4) == 0
+                    ) && (settings.frame_count % 4) == 0)
+                        || (settings.frame_count % 8) == 0)
                 {
                     let prev = settings.system_update;
                     settings.refresh_system_update();
                     if settings.system_update != prev && surface > 0 {
-                        render_settings_band(surface, &settings, SU_STATUS_Y, SU_NOTE_Y + 40);
+                        render_settings_band(surface, &settings, SU_CARD_Y, SU_NOTE_Y + 40);
                         let _ = std::surface_flip();
                     }
                 }
