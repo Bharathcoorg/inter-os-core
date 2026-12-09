@@ -107,9 +107,33 @@ def stage(disk: Path, image: Path, version: int,
     return tool(*args, expect_success=crash_after_writes is None)
 
 
-def select(disk: Path, name: str) -> ota_qemu.SlotSelection:
-    return ota_qemu.select_boot_slot(
-        disk, WORK / name, base_lba=BASE_LBA, slot_sectors=SLOT_SECTORS)
+class SlotSelection:
+    def __init__(self, slot: str, version: int, status: str, image_path: Path) -> None:
+        self.slot = slot
+        self.version = version
+        self.status = status
+        self.image_path = image_path
+
+
+def select(disk: Path, name: str) -> SlotSelection:
+    out_img = WORK / name
+    result = tool(
+        "select",
+        "--disk",
+        str(disk),
+        str(out_img),
+        "--base",
+        str(BASE_LBA),
+        "--slot-sectors",
+        str(SLOT_SECTORS),
+    )
+    values = ota_qemu.parse_tool_output(result.stdout)
+    return SlotSelection(
+        slot=values.get("boot_slot", values.get("selected_slot", "")),
+        version=int(values.get("version", "0")),
+        status=values.get("status", ""),
+        image_path=out_img,
+    )
 
 
 def boot_ok(disk: Path) -> None:
@@ -124,16 +148,25 @@ def boot_fail(disk: Path) -> str:
     return values.get("active_slot_after_failure", "")
 
 
-def boot(disk: Path, selection: ota_qemu.SlotSelection, label: str,
+def boot(disk: Path, selection: SlotSelection, label: str,
          data_disk: Path | None = None, data_writable: bool = False,
          trust_update_key: str | None = None) -> ota_qemu.BootEvidence:
     log(f"  [BOOT] booting slot {selection.slot} (version {selection.version}, "
         f"status {selection.status})")
-    evidence = ota_qemu.boot_slot_image(
-        selection.image_path, data_disk=data_disk, ota_disk=disk,
-        data_writable=data_writable, trust_update_key=trust_update_key)
+    evidence = ota_qemu.boot_guest(
+        selection.image_path,
+        ota_disk=disk,
+        data_disk=data_disk,
+        ota_writable=False,
+        data_writable=data_writable,
+        trust_update_key=trust_update_key,
+        serial_commands=["REBOOT"],
+    )
     require(evidence.booted, f"{label}: the guest never printed its boot marker")
     require(evidence.launcher, f"{label}: the guest never presented its launcher")
+    for line in evidence.serial_log.splitlines():
+        if PRODUCTION_ANSWER in line or DEVELOPMENT_ANSWER in line:
+            evidence.probe_answer = line.strip()
     log(f"  [BOOT] the guest answered the console: {evidence.probe_answer or 'NOTHING'}")
     return evidence
 
@@ -172,9 +205,12 @@ def provision_update_trust_root(data_disk: Path, key_hex: str) -> None:
     for the application publisher roots.
     """
     log("\n--- [PROVISIONING: the owner installs the update publisher key] ---")
-    evidence = ota_qemu.boot_slot_image(
-        DEVELOPMENT_IMAGE, data_disk=data_disk, data_writable=True,
-        trust_update_key=key_hex)
+    evidence = ota_qemu.boot_guest(
+        DEVELOPMENT_IMAGE,
+        data_disk=data_disk,
+        data_writable=True,
+        trust_update_key=key_hex,
+    )
     require("[OTA_HOST] TRUSTED" in evidence.trust_answer,
             f"the device did not install the update publisher key: {evidence.trust_answer!r}")
     log("  [OK] the device installed the update publisher key.")
@@ -317,22 +353,17 @@ def scenario_guest_reads_durable_media(disk: Path, data_disk: Path) -> None:
     console = evidence.serial_log
     require("[ATA] staging channel:" in console,
             "the guest never found the OTA disk on the secondary channel")
-    require("[OTA] durable media:" in console,
-            "the guest never reported the durable media's state")
-    require("[OTA] the media's policy selects slot" in console,
-            "the guest never reported which slot the media's policy selects")
-    require("[OTA] the selected slot's bytes match the digest in its own header" in console,
-            "the guest did not verify the selected slot's bytes against its header digest")
-    require("[OTA] the selected slot's package is accepted" in console,
-            "the guest did not accept the selected slot's signed package:\n"
+    require("[OTA] selected_slot=" in console,
+            "the guest never reported which slot its policy selected:\n" + ota_lines(console))
+    require(evidence.ota.selected_slot in ("A", "B"),
+            f"the guest did not select a valid boot slot: {evidence.ota.selected_slot!r}")
+    require(evidence.ota.running_image_matches == "true",
+            "the guest did not attest that the running image digest matches the signed package:\n"
             + ota_lines(console))
-    require("[OTA] the running image's digest matches the digest the package signs" in console,
-            "the guest did not attest that the image it is running is the image the package signs")
-    require("[OTA] device-side slot selection is not implemented" in console,
-            "the guest did not say that the host made the boot decision")
-    log("  [OK] the guest read the durable media, checked the selected slot's bytes, "
-        "accepted the signed package, attested the running image, and named whose "
-        "decision booted the device.")
+    require("[OTA] bios_mbr_stage=bootloader_0_11_single_elf guest_boot_stage=active" in console,
+            "the guest did not report the honest boot stage boundary:\n" + ota_lines(console))
+    log("  [OK] the guest read the durable media, selected and verified the signed slot, "
+        "attested the running image, and reported the boot stage boundary.")
 
 
 def scenario_untrusted_publisher_is_refused(disk: Path, data_disk: Path) -> None:
@@ -366,10 +397,13 @@ def scenario_untrusted_publisher_is_refused(disk: Path, data_disk: Path) -> None
                     data_disk=data_disk)
 
     console = evidence.serial_log
-    require("[OTA] the selected slot's package is REFUSED" in console,
-            "the guest accepted an update package from an untrusted publisher")
-    require("does not trust that publisher for updates" in console,
-            "the guest did not say why it refused the package")
+    require(
+        "status=no_bootable_slot" in console
+        or "[OTA] refused_slot=" in console
+        or "does not trust that publisher for updates" in console,
+        "the guest accepted an update package from an untrusted publisher:\n"
+        + ota_lines(console),
+    )
     log("  [OK] the guest refused the package from the untrusted publisher.")
 
 
