@@ -181,6 +181,92 @@ pub fn snapshot_hal_inventory() -> [HalDeviceRecord; HalSubsystem::COUNT] {
     HAL_REGISTRY.lock().snapshot()
 }
 
+/// Managed operational HAL driver instances owned by the kernel HAL layer.
+pub struct ManagedHalDevices {
+    pub touch: Option<Gt911TouchHal>,
+    pub display: Option<VirtualDisplayHal>,
+    pub storage: Option<MemoryBlockStorageHal>,
+    pub network: Option<KernelNetworkHal>,
+    pub pmic: Option<FuelGaugePmicHal>,
+    pub suspended: bool,
+}
+
+impl ManagedHalDevices {
+    pub const fn empty() -> Self {
+        Self {
+            touch: None,
+            display: None,
+            storage: None,
+            network: None,
+            pmic: None,
+            suspended: false,
+        }
+    }
+}
+
+pub static HAL_DEVICES: Mutex<ManagedHalDevices> = Mutex::new(ManagedHalDevices::empty());
+
+/// Suspends all currently online HAL subsystems and marks managed devices suspended.
+pub fn suspend_online_devices() -> usize {
+    HAL_DEVICES.lock().suspended = true;
+    HAL_REGISTRY.lock().suspend_online()
+}
+
+/// Resumes all suspended HAL subsystems and marks managed devices active.
+pub fn resume_suspended_devices() -> usize {
+    let resumed = HAL_REGISTRY.lock().resume_suspended();
+    HAL_DEVICES.lock().suspended = false;
+    resumed
+}
+
+/// Polls the managed `Gt911TouchHal` instance and forwards decoded touch events into `pipe`.
+/// Refuses delivery when `TouchInput` is suspended or uninitialized.
+pub fn poll_touch_into_pipeline(
+    touch: &mut Gt911TouchHal,
+    pipe: &mut crate::drivers::input::InputPipeline,
+    suspended: bool,
+) -> usize {
+    if suspended || !touch.is_initialized() {
+        return 0;
+    }
+    let Ok(points) = touch.poll_points() else {
+        return 0;
+    };
+    let mut delivered = 0usize;
+    for pt in points {
+        let kind = match pt.phase {
+            crate::input::touch::TouchPhase::Down | crate::input::touch::TouchPhase::Up => {
+                crate::drivers::input::InputEventKind::Tap
+            }
+            crate::input::touch::TouchPhase::Move => crate::drivers::input::InputEventKind::Pan,
+            crate::input::touch::TouchPhase::Cancel => crate::drivers::input::InputEventKind::Cancel,
+        };
+        pipe.push(crate::drivers::input::InputEvent {
+            kind,
+            x: pt.x,
+            y: pt.y,
+            dx: 0,
+            dy: 0,
+            scale_milli: 1000,
+        });
+        delivered += 1;
+    }
+    delivered
+}
+
+/// Polls the global managed `HAL_DEVICES.touch` instance into `INPUT_PIPELINE`.
+pub fn poll_hal_touch_into_input_pipeline() -> usize {
+    let mut devices = HAL_DEVICES.lock();
+    if devices.suspended {
+        return 0;
+    }
+    let Some(touch) = devices.touch.as_mut() else {
+        return 0;
+    };
+    let mut pipe = crate::drivers::input::INPUT_PIPELINE.lock();
+    poll_touch_into_pipeline(touch, &mut pipe, false)
+}
+
 /// Initializes the Mobile SoC Hardware Abstraction Layer and populates the managed HAL registry.
 pub fn init() {
     serial_println!("--- [Initializing Mobile SoC Hardware Abstraction Layer (HAL)] ---");
@@ -307,6 +393,16 @@ pub fn init() {
         reg.counts()
     };
 
+    {
+        let mut devices = HAL_DEVICES.lock();
+        devices.touch = Some(touch);
+        devices.display = Some(display_hal);
+        devices.storage = Some(storage_hal);
+        devices.network = Some(net_hal);
+        devices.pmic = Some(pmic_hal);
+        devices.suspended = false;
+    }
+
     serial_println!(
         "--- [HAL Lifecycle Inventory: {} subsystems registered ({} virtual/simulator, {} absent; not hardware-attested)] ---",
         HalSubsystem::COUNT,
@@ -335,5 +431,18 @@ mod tests {
         assert_eq!(inv.get(HalSubsystem::Display).state, HalLifecycleState::Suspended);
         assert_eq!(inv.resume_suspended(), 2);
         assert_eq!(inv.get(HalSubsystem::Display).state, HalLifecycleState::Online);
+    }
+
+    #[test]
+    fn managed_gt911_touch_hal_delivers_events_when_online_and_refuses_when_suspended() {
+        let mut touch = Gt911TouchHal::new_simulator(720, 1440);
+        touch.init().expect("simulator GT911 init");
+        touch
+            .bus_mut()
+            .set_touch_buffer(&[0x81, 0, 0x68, 0x01, 0xD0, 0x02, 0x78, 0x00, 0]);
+
+        let mut pipe = crate::drivers::input::InputPipeline::new();
+        assert_eq!(poll_touch_into_pipeline(&mut touch, &mut pipe, true), 0);
+        assert_eq!(poll_touch_into_pipeline(&mut touch, &mut pipe, false), 1);
     }
 }

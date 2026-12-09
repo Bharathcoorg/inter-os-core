@@ -5976,9 +5976,14 @@ pub fn sys_device_power(action: u32) -> Result<u32, SyscallResult> {
         return Err(SyscallResult::PermissionDenied);
     }
     match action {
-        0 => { crate::serial_println!("[POWER] restart requested by authorized system UI."); crate::hal::platform::POWER.reset(); }
+        0 => {
+            crate::serial_println!("[POWER] restart requested by authorized system UI.");
+            let _ = crate::hal::suspend_online_devices();
+            crate::hal::platform::POWER.reset();
+        }
         1 => {
             crate::serial_println!("[POWER] shutdown requested by authorized system UI.");
+            let _ = crate::hal::suspend_online_devices();
             {
                 let mut kms = crate::drivers::display_kms::DRM_KMS.lock();
                 kms.set_powered(false);
@@ -5992,6 +5997,12 @@ pub fn sys_device_power(action: u32) -> Result<u32, SyscallResult> {
             let on = kms.toggle_powered();
             let mut display = crate::drivers::KmsDisplayDriver::new(&mut kms);
             let _ = display.composite_and_flip();
+            drop(kms);
+            if on {
+                let _ = crate::hal::resume_suspended_devices();
+            } else {
+                let _ = crate::hal::suspend_online_devices();
+            }
             crate::serial_println!("[POWER] display_on={} source=system_control", on);
             Ok(on as u32)
         }
