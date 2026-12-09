@@ -1168,6 +1168,91 @@ impl Note {
     pub fn body_bytes(&self) -> &[u8] {
         &self.body[..self.body_len]
     }
+
+    /// Toggles a Markdown checklist line (`- [ ] ` <-> `- [x] ` / `- [X] `)
+    /// at 0-based `line_index` in-place within `self.body`.
+    pub fn toggle_checklist_line(&mut self, line_index: usize) -> bool {
+        let len = self.body_len.min(MAX_BODY_LEN);
+        let mut current_line = 0usize;
+        let mut line_start = 0usize;
+
+        for i in 0..=len {
+            if i == len || self.body[i] == b'\n' {
+                if current_line == line_index {
+                    let line_len = i - line_start;
+                    if line_len >= 6
+                        && self.body[line_start] == b'-'
+                        && self.body[line_start + 1] == b' '
+                        && self.body[line_start + 2] == b'['
+                        && self.body[line_start + 4] == b']'
+                        && self.body[line_start + 5] == b' '
+                    {
+                        let state = self.body[line_start + 3];
+                        if state == b' ' {
+                            self.body[line_start + 3] = b'x';
+                            self.body_len = len;
+                            self.is_dirty = true;
+                            return true;
+                        } else if state == b'x' || state == b'X' {
+                            self.body[line_start + 3] = b' ';
+                            self.body_len = len;
+                            self.is_dirty = true;
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                current_line += 1;
+                line_start = i + 1;
+            }
+        }
+        false
+    }
+
+    /// Formats the note as `# <title>\n\n<body>\n` into `out`, returning the
+    /// number of bytes written (bounded by `out.len()`).
+    pub fn export_markdown(&self, out: &mut [u8]) -> usize {
+        let mut pos = 0usize;
+        let chunks: [&[u8]; 5] = [
+            b"# ",
+            self.title_bytes(),
+            b"\n\n",
+            self.body_bytes(),
+            b"\n",
+        ];
+        for chunk in chunks {
+            let avail = out.len().saturating_sub(pos);
+            if avail == 0 {
+                break;
+            }
+            let n = chunk.len().min(avail);
+            out[pos..pos + n].copy_from_slice(&chunk[..n]);
+            pos += n;
+        }
+        pos
+    }
+}
+
+fn contains_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    for i in 0..=(haystack.len() - needle.len()) {
+        let mut matched = true;
+        for j in 0..needle.len() {
+            if haystack[i + j].to_ascii_lowercase() != needle[j].to_ascii_lowercase() {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            return true;
+        }
+    }
+    false
 }
 
 // =============================================================================
@@ -1192,6 +1277,26 @@ impl NotesStore {
 
     pub fn count(&self) -> usize {
         self.count
+    }
+
+    /// Writes IDs of notes whose title or body contains `query` (ASCII
+    /// case-insensitive) into `out_ids`, returning the number of IDs written.
+    pub fn search_matching_ids(&self, query: &str, out_ids: &mut [u32]) -> usize {
+        let needle = query.as_bytes();
+        let mut written = 0usize;
+        for i in 0..self.count.min(MAX_NOTES) {
+            if written >= out_ids.len() {
+                break;
+            }
+            let note = &self.notes[i];
+            if contains_ignore_case(note.title_bytes(), needle)
+                || contains_ignore_case(note.body_bytes(), needle)
+            {
+                out_ids[written] = note.id;
+                written += 1;
+            }
+        }
+        written
     }
 
     pub fn create_note(&mut self, title: &str, body: &str) -> Option<u32> {
@@ -2937,6 +3042,135 @@ mod tests {
                 lane
             );
         }
+    }
+
+    #[test]
+    fn test_search_matching_ids_case_insensitive_title_and_body() {
+        let mut store = NotesStore::new();
+        let id1 = store.create_note("Groceries", "Buy MILK and eggs").unwrap();
+        let id2 = store.create_note("KERNEL Ideas", "Fix syscall table").unwrap();
+        let id3 = store.create_note("Journal", "Quiet afternoon walk").unwrap();
+
+        let mut out = [0u32; MAX_NOTES];
+
+        // Matches title case-insensitively
+        let n = store.search_matching_ids("gRoCeRiEs", &mut out);
+        assert_eq!(n, 1);
+        assert_eq!(&out[..n], &[id1]);
+
+        // Matches body case-insensitively
+        let n = store.search_matching_ids("milk", &mut out);
+        assert_eq!(n, 1);
+        assert_eq!(&out[..n], &[id1]);
+
+        // Matches across both title and body of different notes
+        let n = store.search_matching_ids("kErNeL", &mut out);
+        assert_eq!(n, 1);
+        assert_eq!(&out[..n], &[id2]);
+
+        // Empty query returns all notes up to out_ids capacity
+        let n = store.search_matching_ids("", &mut out);
+        assert_eq!(n, 3);
+        assert_eq!(&out[..n], &[id1, id2, id3]);
+
+        // Bounded by out_ids slice length
+        let mut small_out = [0u32; 2];
+        let n = store.search_matching_ids("", &mut small_out);
+        assert_eq!(n, 2);
+        assert_eq!(&small_out[..n], &[id1, id2]);
+
+        // Empty output slice returns 0 without panicking
+        let mut empty_out = [];
+        assert_eq!(store.search_matching_ids("walk", &mut empty_out), 0);
+
+        // No match
+        assert_eq!(store.search_matching_ids("nonexistent", &mut out), 0);
+    }
+
+    #[test]
+    fn test_toggle_checklist_line_in_place() {
+        let mut note = Note::new(1, "Todo", "- [ ] Milk\n- [X] Bread\nPlain text\n- [ ] Eggs");
+        note.is_dirty = false;
+        let initial_len = note.body_len;
+
+        // Toggle unchecked line 0 -> checked
+        assert!(note.toggle_checklist_line(0));
+        assert!(note.is_dirty);
+        assert_eq!(note.body_len, initial_len);
+        assert_eq!(
+            note.as_body_str(),
+            "- [x] Milk\n- [X] Bread\nPlain text\n- [ ] Eggs"
+        );
+
+        // Toggle checked uppercase line 1 -> unchecked
+        note.is_dirty = false;
+        assert!(note.toggle_checklist_line(1));
+        assert!(note.is_dirty);
+        assert_eq!(
+            note.as_body_str(),
+            "- [x] Milk\n- [ ] Bread\nPlain text\n- [ ] Eggs"
+        );
+
+        // Toggle checked lowercase line 0 -> unchecked
+        assert!(note.toggle_checklist_line(0));
+        assert_eq!(
+            note.as_body_str(),
+            "- [ ] Milk\n- [ ] Bread\nPlain text\n- [ ] Eggs"
+        );
+
+        // Non-checklist line 2 must remain untouched and not mark dirty
+        note.is_dirty = false;
+        assert!(!note.toggle_checklist_line(2));
+        assert!(!note.is_dirty);
+        assert_eq!(
+            note.as_body_str(),
+            "- [ ] Milk\n- [ ] Bread\nPlain text\n- [ ] Eggs"
+        );
+
+        // Last line (without trailing newline) toggles properly
+        assert!(note.toggle_checklist_line(3));
+        assert!(note.is_dirty);
+        assert_eq!(
+            note.as_body_str(),
+            "- [ ] Milk\n- [ ] Bread\nPlain text\n- [x] Eggs"
+        );
+
+        // Out-of-bounds line index returns false and does not mark dirty
+        note.is_dirty = false;
+        assert!(!note.toggle_checklist_line(4));
+        assert!(!note.is_dirty);
+
+        // Empty note returns false
+        let mut empty = Note::empty();
+        assert!(!empty.toggle_checklist_line(0));
+        assert!(!empty.is_dirty);
+    }
+
+    #[test]
+    fn test_export_markdown_bounded() {
+        let note = Note::new(7, "Shopping", "- [ ] Apples\n- [x] Coffee");
+        let expected = b"# Shopping\n\n- [ ] Apples\n- [x] Coffee\n";
+
+        let mut buf = [0u8; 128];
+        let written = note.export_markdown(&mut buf);
+        assert_eq!(written, expected.len());
+        assert_eq!(&buf[..written], expected);
+
+        // Exact-size buffer
+        let mut exact = [0u8; 38];
+        assert_eq!(expected.len(), exact.len());
+        assert_eq!(note.export_markdown(&mut exact), expected.len());
+        assert_eq!(&exact[..], expected);
+
+        // Truncated buffer
+        let mut small = [0u8; 10];
+        let written_small = note.export_markdown(&mut small);
+        assert_eq!(written_small, 10);
+        assert_eq!(&small[..], &expected[..10]);
+
+        // Zero-length buffer
+        let mut zero = [];
+        assert_eq!(note.export_markdown(&mut zero), 0);
     }
 }
 
