@@ -525,12 +525,12 @@ does not mint them to that application.
 | `settings_set` | `fs.write` | `apps/settings/src/main.rs:1274` |
 | `rtc_get_time` | `rtc.read` | `apps/settings/src/main.rs:1356` |
 | `get_ticks` | `timer.tick` | `apps/settings/src/main.rs:1425` |
-| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/settings/src/main.rs:8265` |
-| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/settings/src/main.rs:8298` |
-| `app_launch` | `process.spawn`, `system.control` | `apps/settings/src/main.rs:8364` |
-| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/settings/src/main.rs:8681` |
-| `event_poll` | `event.poll` | `apps/settings/src/main.rs:8782` |
-| `input_event_poll` | `event.poll` | `apps/settings/src/main.rs:8860` |
+| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/settings/src/main.rs:8370` |
+| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/settings/src/main.rs:8404` |
+| `app_launch` | `process.spawn`, `system.control` | `apps/settings/src/main.rs:8470` |
+| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/settings/src/main.rs:8787` |
+| `event_poll` | `event.poll` | `apps/settings/src/main.rs:8888` |
+| `input_event_poll` | `event.poll` | `apps/settings/src/main.rs:8966` |
 
 **Declared but not exercised**: `CAP_CONTENT_INDEX`
 
