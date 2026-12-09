@@ -3502,7 +3502,11 @@ pub fn run_keystore() -> ! {
     let mut last_tick = 0u64;
 
     let secret_root = std::companion::load_or_generate_device_secret().ok();
-    let _ = std::log("[keystored] the device secret root is in custody.");
+    if secret_root.is_some() {
+        let _ = std::log("[keystored] device secret root in custody via emulated software trust root (not physical secure element).");
+    } else {
+        let _ = std::log("[keystored] device secret root unavailable; key derivation disabled.");
+    }
     let mut table = std::keystore::KeystoreTable::<64>::new();
     let mut rx_buf = [0u8; 2048];
     let mut tx_buf = [0u8; 2048];

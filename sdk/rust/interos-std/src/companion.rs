@@ -10,6 +10,7 @@
 use crate::appmcp::{ToolRiskClass, ToolConsentClass};
 use crate::crypto::chacha20_poly1305::ChaCha20Poly1305;
 use crate::crypto::hkdf;
+use crate::crypto::hmac::HmacSha256;
 
 pub const COMPANION_MAGIC: u32 = 0x434F_4D50; // "COMP"
 pub const COMPANION_VERSION: u32 = 1;
@@ -97,28 +98,483 @@ impl DeviceSecretRecord {
     }
 }
 
+pub const SEALED_SECRET_MAGIC: [u8; 4] = *b"ISDS";
+pub const SEALED_SECRET_VERSION: u16 = 2;
+pub const SEALED_SECRET_SIZE: usize = 88;
+pub const DEVICE_SECRET_CONTEXT: &[u8] = b"InterOS-DeviceSecretRoot-v2";
+
+/// Provenance of the root of trust used to seal persistent master secrets.
+///
+/// PLATFORM TRUTH: Software and QEMU trust roots are explicitly labelled as
+/// emulated or credential-bound; physical secure elements are never claimed
+/// without verified hardware backing.
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootOfTrustKind {
+    Unavailable = 0,
+    EmulatedSoftware = 1,
+    CredentialBound = 2,
+}
+
+impl RootOfTrustKind {
+    pub fn from_u16(raw: u16) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Unavailable),
+            1 => Some(Self::EmulatedSoftware),
+            2 => Some(Self::CredentialBound),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootOfTrustError {
+    Unavailable,
+    InvalidCredential,
+    AuthenticationFailed,
+    CryptoFailure,
+    MalformedRecord,
+    UnsupportedVersion,
+    ZeroSecret,
+}
+
+/// Encrypted and authenticated persistent master-seed envelope (88 bytes).
+///
+/// Format:
+/// - `[0..4]`   magic (`"ISDS"`)
+/// - `[4..6]`   version (`2`)
+/// - `[6..8]`   trust_kind (`1 = EmulatedSoftware`, `2 = CredentialBound`)
+/// - `[8..12]`  generation (monotonic key-rotation counter)
+/// - `[12..28]` salt (16 bytes)
+/// - `[28..40]` nonce (12 bytes)
+/// - `[40..72]` ciphertext (32 bytes, ChaCha20-Poly1305 encrypted master seed)
+/// - `[72..88]` Poly1305 authentication tag (16 bytes)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SealedMasterSeed {
+    pub version: u16,
+    pub trust_kind: RootOfTrustKind,
+    pub generation: u32,
+    pub salt: [u8; 16],
+    pub nonce: [u8; 12],
+    pub ciphertext: [u8; 32],
+    pub tag: [u8; 16],
+}
+
+impl SealedMasterSeed {
+    pub fn to_bytes(&self, out: &mut [u8; SEALED_SECRET_SIZE]) {
+        out[0..4].copy_from_slice(&SEALED_SECRET_MAGIC);
+        out[4..6].copy_from_slice(&self.version.to_le_bytes());
+        out[6..8].copy_from_slice(&(self.trust_kind as u16).to_le_bytes());
+        out[8..12].copy_from_slice(&self.generation.to_le_bytes());
+        out[12..28].copy_from_slice(&self.salt);
+        out[28..40].copy_from_slice(&self.nonce);
+        out[40..72].copy_from_slice(&self.ciphertext);
+        out[72..88].copy_from_slice(&self.tag);
+    }
+
+    pub fn from_bytes(buf: &[u8]) -> Result<Self, RootOfTrustError> {
+        if buf.len() != SEALED_SECRET_SIZE {
+            return Err(RootOfTrustError::MalformedRecord);
+        }
+        if &buf[0..4] != &SEALED_SECRET_MAGIC {
+            return Err(RootOfTrustError::MalformedRecord);
+        }
+        let version = u16::from_le_bytes([buf[4], buf[5]]);
+        if version != SEALED_SECRET_VERSION {
+            return Err(RootOfTrustError::UnsupportedVersion);
+        }
+        let trust_kind = RootOfTrustKind::from_u16(u16::from_le_bytes([buf[6], buf[7]]))
+            .ok_or(RootOfTrustError::MalformedRecord)?;
+        if trust_kind == RootOfTrustKind::Unavailable {
+            return Err(RootOfTrustError::Unavailable);
+        }
+        let generation = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+        let mut salt = [0u8; 16];
+        salt.copy_from_slice(&buf[12..28]);
+        let mut nonce = [0u8; 12];
+        nonce.copy_from_slice(&buf[28..40]);
+        if nonce == [0u8; 12] {
+            return Err(RootOfTrustError::MalformedRecord);
+        }
+        let mut ciphertext = [0u8; 32];
+        ciphertext.copy_from_slice(&buf[40..72]);
+        let mut tag = [0u8; 16];
+        tag.copy_from_slice(&buf[72..88]);
+        Ok(Self {
+            version,
+            trust_kind,
+            generation,
+            salt,
+            nonce,
+            ciphertext,
+            tag,
+        })
+    }
+
+    fn build_aad(&self, context: &[u8], out: &mut [u8; 96]) -> usize {
+        out[0..4].copy_from_slice(&SEALED_SECRET_MAGIC);
+        out[4..6].copy_from_slice(&self.version.to_le_bytes());
+        out[6..8].copy_from_slice(&(self.trust_kind as u16).to_le_bytes());
+        out[8..12].copy_from_slice(&self.generation.to_le_bytes());
+        out[12..28].copy_from_slice(&self.salt);
+        let ctx_len = context.len().min(out.len() - 28);
+        out[28..28 + ctx_len].copy_from_slice(&context[..ctx_len]);
+        28 + ctx_len
+    }
+}
+
+/// Portable root-of-trust interface for sealing and unsealing persistent master seeds.
+pub trait RootOfTrust {
+    fn kind(&self) -> RootOfTrustKind;
+
+    fn seal(
+        &self,
+        context: &[u8],
+        generation: u32,
+        secret: &[u8; 32],
+        salt: &[u8; 16],
+        nonce: &[u8; 12],
+    ) -> Result<SealedMasterSeed, RootOfTrustError>;
+
+    fn unseal(
+        &self,
+        context: &[u8],
+        record: &SealedMasterSeed,
+    ) -> Result<[u8; 32], RootOfTrustError>;
+}
+
+fn seal_with_key(
+    trust_kind: RootOfTrustKind,
+    wrapping_key: &[u8; 32],
+    context: &[u8],
+    generation: u32,
+    secret: &[u8; 32],
+    salt: &[u8; 16],
+    nonce: &[u8; 12],
+) -> Result<SealedMasterSeed, RootOfTrustError> {
+    if secret == &[0u8; 32] {
+        return Err(RootOfTrustError::ZeroSecret);
+    }
+    if nonce == &[0u8; 12] {
+        return Err(RootOfTrustError::MalformedRecord);
+    }
+    let mut record = SealedMasterSeed {
+        version: SEALED_SECRET_VERSION,
+        trust_kind,
+        generation,
+        salt: *salt,
+        nonce: *nonce,
+        ciphertext: [0u8; 32],
+        tag: [0u8; 16],
+    };
+    let mut aad = [0u8; 96];
+    let aad_len = record.build_aad(context, &mut aad);
+    ChaCha20Poly1305::encrypt(
+        wrapping_key,
+        nonce,
+        &aad[..aad_len],
+        secret,
+        &mut record.ciphertext,
+        &mut record.tag,
+    );
+    Ok(record)
+}
+
+fn unseal_with_key(
+    expected_kind: RootOfTrustKind,
+    wrapping_key: &[u8; 32],
+    context: &[u8],
+    record: &SealedMasterSeed,
+) -> Result<[u8; 32], RootOfTrustError> {
+    if record.version != SEALED_SECRET_VERSION {
+        return Err(RootOfTrustError::UnsupportedVersion);
+    }
+    if record.trust_kind != expected_kind {
+        return Err(RootOfTrustError::AuthenticationFailed);
+    }
+    let mut aad = [0u8; 96];
+    let aad_len = record.build_aad(context, &mut aad);
+    let mut plaintext = [0u8; 32];
+    if ChaCha20Poly1305::decrypt(
+        wrapping_key,
+        &record.nonce,
+        &aad[..aad_len],
+        &record.ciphertext,
+        &record.tag,
+        &mut plaintext,
+    )
+    .is_err()
+    {
+        secure_zero(&mut plaintext);
+        return Err(RootOfTrustError::AuthenticationFailed);
+    }
+    if plaintext == [0u8; 32] {
+        return Err(RootOfTrustError::ZeroSecret);
+    }
+    Ok(plaintext)
+}
+
+/// Explicitly emulated software trust root for QEMU and development environments.
+///
+/// PLATFORM TRUTH: This is NOT a physical secure element or hardware TPM.
+pub struct EmulatedTrustRoot {
+    root_key: [u8; 32],
+}
+
+impl EmulatedTrustRoot {
+    pub fn new(root_key: [u8; 32]) -> Result<Self, RootOfTrustError> {
+        if root_key == [0u8; 32] {
+            return Err(RootOfTrustError::ZeroSecret);
+        }
+        Ok(Self { root_key })
+    }
+
+    /// Explicit QEMU software trust-root key for deterministic guest testing.
+    pub fn qemu_emulated() -> Self {
+        Self {
+            root_key: [
+                0x49, 0x6E, 0x74, 0x65, 0x72, 0x4F, 0x53, 0x2D,
+                0x51, 0x45, 0x4D, 0x55, 0x2D, 0x45, 0x6D, 0x75,
+                0x6C, 0x61, 0x74, 0x65, 0x64, 0x2D, 0x52, 0x6F,
+                0x54, 0x2D, 0x4B, 0x65, 0x79, 0x2D, 0x76, 0x32,
+            ],
+        }
+    }
+
+    fn derive_wrapping_key(
+        &self,
+        salt: &[u8; 16],
+        context: &[u8],
+    ) -> Result<[u8; 32], RootOfTrustError> {
+        let prk = hkdf::hkdf_extract(salt, &self.root_key);
+        let mut info = [0u8; 96];
+        let prefix = b"InterOS-EmulatedRoT-v2:";
+        info[..prefix.len()].copy_from_slice(prefix);
+        let ctx_len = context.len().min(info.len() - prefix.len());
+        info[prefix.len()..prefix.len() + ctx_len].copy_from_slice(&context[..ctx_len]);
+        let mut key = [0u8; 32];
+        let res = hkdf::hkdf_expand(&prk, &info[..prefix.len() + ctx_len], &mut key);
+        secure_zero(&mut info);
+        res.map_err(|_| RootOfTrustError::CryptoFailure)?;
+        Ok(key)
+    }
+}
+
+impl Drop for EmulatedTrustRoot {
+    fn drop(&mut self) {
+        secure_zero(&mut self.root_key);
+    }
+}
+
+impl RootOfTrust for EmulatedTrustRoot {
+    fn kind(&self) -> RootOfTrustKind {
+        RootOfTrustKind::EmulatedSoftware
+    }
+
+    fn seal(
+        &self,
+        context: &[u8],
+        generation: u32,
+        secret: &[u8; 32],
+        salt: &[u8; 16],
+        nonce: &[u8; 12],
+    ) -> Result<SealedMasterSeed, RootOfTrustError> {
+        let mut wrapping_key = self.derive_wrapping_key(salt, context)?;
+        let res = seal_with_key(
+            RootOfTrustKind::EmulatedSoftware,
+            &wrapping_key,
+            context,
+            generation,
+            secret,
+            salt,
+            nonce,
+        );
+        secure_zero(&mut wrapping_key);
+        res
+    }
+
+    fn unseal(
+        &self,
+        context: &[u8],
+        record: &SealedMasterSeed,
+    ) -> Result<[u8; 32], RootOfTrustError> {
+        let mut wrapping_key = self.derive_wrapping_key(&record.salt, context)?;
+        let res = unseal_with_key(
+            RootOfTrustKind::EmulatedSoftware,
+            &wrapping_key,
+            context,
+            record,
+        );
+        secure_zero(&mut wrapping_key);
+        res
+    }
+}
+
+/// Credential-bound trust root deriving wrapping keys from a user secret + salt.
+pub struct CredentialBoundTrustRoot<'a> {
+    credential: &'a [u8],
+    uid: u32,
+    rounds: u32,
+}
+
+impl<'a> CredentialBoundTrustRoot<'a> {
+    pub const DEFAULT_ROUNDS: u32 = 1024;
+
+    pub fn new(credential: &'a [u8], uid: u32) -> Result<Self, RootOfTrustError> {
+        Self::with_rounds(credential, uid, Self::DEFAULT_ROUNDS)
+    }
+
+    pub fn with_rounds(
+        credential: &'a [u8],
+        uid: u32,
+        rounds: u32,
+    ) -> Result<Self, RootOfTrustError> {
+        if credential.is_empty() || uid == 0 || rounds == 0 {
+            return Err(RootOfTrustError::InvalidCredential);
+        }
+        Ok(Self {
+            credential,
+            uid,
+            rounds,
+        })
+    }
+
+    fn derive_wrapping_key(
+        &self,
+        salt: &[u8; 16],
+        context: &[u8],
+    ) -> Result<[u8; 32], RootOfTrustError> {
+        let mut seed_input = [0u8; 128];
+        let prefix = b"InterOS-CredRoT-v2:";
+        seed_input[..prefix.len()].copy_from_slice(prefix);
+        seed_input[prefix.len()..prefix.len() + 4].copy_from_slice(&self.uid.to_le_bytes());
+        seed_input[prefix.len() + 4..prefix.len() + 20].copy_from_slice(salt);
+        let ctx_len = context.len().min(seed_input.len() - prefix.len() - 20);
+        seed_input[prefix.len() + 20..prefix.len() + 20 + ctx_len]
+            .copy_from_slice(&context[..ctx_len]);
+        let total = prefix.len() + 20 + ctx_len;
+
+        // Iterated HMAC-SHA256 stretching bound to credential, UID, salt, and context.
+        let mut u = HmacSha256::compute(self.credential, &seed_input[..total]);
+        let mut acc = u;
+        for _ in 1..self.rounds {
+            u = HmacSha256::compute(self.credential, &u);
+            for (dst, src) in acc.iter_mut().zip(u.iter()) {
+                *dst ^= *src;
+            }
+        }
+        secure_zero(&mut u);
+        secure_zero(&mut seed_input);
+        if acc == [0u8; 32] {
+            return Err(RootOfTrustError::CryptoFailure);
+        }
+        Ok(acc)
+    }
+}
+
+impl<'a> RootOfTrust for CredentialBoundTrustRoot<'a> {
+    fn kind(&self) -> RootOfTrustKind {
+        RootOfTrustKind::CredentialBound
+    }
+
+    fn seal(
+        &self,
+        context: &[u8],
+        generation: u32,
+        secret: &[u8; 32],
+        salt: &[u8; 16],
+        nonce: &[u8; 12],
+    ) -> Result<SealedMasterSeed, RootOfTrustError> {
+        let mut wrapping_key = self.derive_wrapping_key(salt, context)?;
+        let res = seal_with_key(
+            RootOfTrustKind::CredentialBound,
+            &wrapping_key,
+            context,
+            generation,
+            secret,
+            salt,
+            nonce,
+        );
+        secure_zero(&mut wrapping_key);
+        res
+    }
+
+    fn unseal(
+        &self,
+        context: &[u8],
+        record: &SealedMasterSeed,
+    ) -> Result<[u8; 32], RootOfTrustError> {
+        let mut wrapping_key = self.derive_wrapping_key(&record.salt, context)?;
+        let res = unseal_with_key(
+            RootOfTrustKind::CredentialBound,
+            &wrapping_key,
+            context,
+            record,
+        );
+        secure_zero(&mut wrapping_key);
+        res
+    }
+}
+
+/// Rotates a persisted master seed: generates fresh CSPRNG material, increments
+/// the generation counter, seals it with `trust_root`, and zeroizes the old seed.
+pub fn rotate_master_seed(
+    trust_root: &dyn RootOfTrust,
+    context: &[u8],
+    previous_generation: u32,
+    old_secret: &mut [u8; 32],
+    new_secret_bytes: [u8; 32],
+    salt: &[u8; 16],
+    nonce: &[u8; 12],
+) -> Result<(SealedMasterSeed, [u8; 32]), RootOfTrustError> {
+    let next_gen = previous_generation
+        .checked_add(1)
+        .ok_or(RootOfTrustError::CryptoFailure)?;
+    let sealed = trust_root.seal(context, next_gen, &new_secret_bytes, salt, nonce)?;
+    secure_zero(old_secret);
+    Ok((sealed, new_secret_bytes))
+}
+
 /// Loads the persistent device secret root from `/data/.device_secret`, or generates a
-/// fresh CSPRNG random root and commits it to disk. Fails closed if randomness is unavailable.
+/// fresh CSPRNG random root, seals it via `EmulatedTrustRoot::qemu_emulated()`, and
+/// commits the encrypted+authenticated `SealedMasterSeed` envelope to disk.
+///
+/// Fails closed if the persisted envelope fails AEAD verification or if randomness is unavailable.
 pub fn load_or_generate_device_secret() -> Result<[u8; 32], ()> {
+    let trust_root = EmulatedTrustRoot::qemu_emulated();
+
     if let Ok(fd) = crate::fs_open(PATH_DEVICE_SECRET, crate::FS_READ) {
-        let mut buf = [0u8; 64];
+        let mut buf = [0u8; SEALED_SECRET_SIZE];
         let n = crate::fs_read(fd, &mut buf).unwrap_or(0);
         let _ = crate::fs_close(fd);
-        if n == 64 {
-            if let Ok(rec) = DeviceSecretRecord::deserialize(&buf) {
-                return Ok(rec.secret);
-            }
+        if n == SEALED_SECRET_SIZE {
+            let sealed = SealedMasterSeed::from_bytes(&buf).map_err(|_| ())?;
+            return trust_root.unseal(DEVICE_SECRET_CONTEXT, &sealed).map_err(|_| ());
+        }
+        // Refuse unauthenticated legacy plaintext records on disk rather than trusting them.
+        if n > 0 {
+            return Err(());
         }
     }
 
     let mut secret = [0u8; 32];
+    let mut salt = [0u8; 16];
+    let mut nonce = [0u8; 12];
     if crate::get_random(&mut secret).is_err() || secret == [0u8; 32] {
         return Err(());
     }
+    if crate::get_random(&mut salt).is_err() || crate::get_random(&mut nonce).is_err() || nonce == [0u8; 12] {
+        secure_zero(&mut secret);
+        return Err(());
+    }
 
-    let rec = DeviceSecretRecord::new(secret);
-    let mut out = [0u8; 64];
-    rec.serialize(&mut out);
+    let sealed = trust_root
+        .seal(DEVICE_SECRET_CONTEXT, 1, &secret, &salt, &nonce)
+        .map_err(|_| {
+            secure_zero(&mut secret);
+        })?;
+    let mut out = [0u8; SEALED_SECRET_SIZE];
+    sealed.to_bytes(&mut out);
 
     if let Ok(fd) = crate::fs_open(PATH_DEVICE_SECRET, crate::FS_WRITE) {
         let _ = crate::fs_write(fd, &out);
@@ -2519,6 +2975,108 @@ mod tests {
         let mut zero_sec = buf;
         zero_sec[32..64].copy_from_slice(&[0u8; 32]);
         assert!(DeviceSecretRecord::deserialize(&zero_sec).is_err());
+    }
+
+    #[test]
+    fn test_sealed_master_seed_emulated_trust_root_roundtrip_and_tamper() {
+        let rot = EmulatedTrustRoot::qemu_emulated();
+        assert_eq!(rot.kind(), RootOfTrustKind::EmulatedSoftware);
+        let secret = [0xA5u8; 32];
+        let salt = [0x11u8; 16];
+        let nonce = [0x22u8; 12];
+
+        let sealed = rot
+            .seal(DEVICE_SECRET_CONTEXT, 1, &secret, &salt, &nonce)
+            .expect("seal master seed");
+        // Ciphertext on disk must never contain the plaintext secret.
+        assert_ne!(sealed.ciphertext, secret);
+
+        let mut wire = [0u8; SEALED_SECRET_SIZE];
+        sealed.to_bytes(&mut wire);
+        assert_eq!(&wire[0..4], &SEALED_SECRET_MAGIC);
+        // No plaintext secret anywhere in the serialized envelope.
+        assert!(!wire.windows(32).any(|w| w == secret));
+
+        let parsed = SealedMasterSeed::from_bytes(&wire).expect("parse sealed envelope");
+        let unsealed = rot
+            .unseal(DEVICE_SECRET_CONTEXT, &parsed)
+            .expect("unseal master seed");
+        assert_eq!(unsealed, secret);
+
+        // Wrong context fails AEAD authentication.
+        assert_eq!(
+            rot.unseal(b"wrong-context", &parsed),
+            Err(RootOfTrustError::AuthenticationFailed)
+        );
+
+        // Tampering with ciphertext or tag fails closed.
+        let mut tampered_ct = wire;
+        tampered_ct[45] ^= 0x01;
+        let parsed_ct = SealedMasterSeed::from_bytes(&tampered_ct).expect("format ok");
+        assert_eq!(
+            rot.unseal(DEVICE_SECRET_CONTEXT, &parsed_ct),
+            Err(RootOfTrustError::AuthenticationFailed)
+        );
+
+        let mut tampered_tag = wire;
+        tampered_tag[80] ^= 0x80;
+        let parsed_tag = SealedMasterSeed::from_bytes(&tampered_tag).expect("format ok");
+        assert_eq!(
+            rot.unseal(DEVICE_SECRET_CONTEXT, &parsed_tag),
+            Err(RootOfTrustError::AuthenticationFailed)
+        );
+    }
+
+    #[test]
+    fn test_credential_bound_trust_root_and_key_rotation() {
+        let rot = CredentialBoundTrustRoot::with_rounds(b"user-passphrase-123", 1000, 16)
+            .expect("valid credential root");
+        assert_eq!(rot.kind(), RootOfTrustKind::CredentialBound);
+
+        let mut secret = [0x3Cu8; 32];
+        let salt = [0x44u8; 16];
+        let nonce = [0x55u8; 12];
+        let sealed = rot
+            .seal(DEVICE_SECRET_CONTEXT, 1, &secret, &salt, &nonce)
+            .expect("seal with credential");
+
+        // Correct credential unseals.
+        let opened = rot.unseal(DEVICE_SECRET_CONTEXT, &sealed).expect("unseal");
+        assert_eq!(opened, secret);
+
+        // Wrong credential or wrong UID fails closed.
+        let wrong_pass = CredentialBoundTrustRoot::with_rounds(b"wrong-passphrase", 1000, 16)
+            .expect("valid");
+        assert_eq!(
+            wrong_pass.unseal(DEVICE_SECRET_CONTEXT, &sealed),
+            Err(RootOfTrustError::AuthenticationFailed)
+        );
+        let wrong_uid = CredentialBoundTrustRoot::with_rounds(b"user-passphrase-123", 1001, 16)
+            .expect("valid");
+        assert_eq!(
+            wrong_uid.unseal(DEVICE_SECRET_CONTEXT, &sealed),
+            Err(RootOfTrustError::AuthenticationFailed)
+        );
+
+        // Key rotation increments generation and zeroizes old secret.
+        let next_secret = [0x7Eu8; 32];
+        let (rotated, active) = rotate_master_seed(
+            &rot,
+            DEVICE_SECRET_CONTEXT,
+            1,
+            &mut secret,
+            next_secret,
+            &[0x66u8; 16],
+            &[0x77u8; 12],
+        )
+        .expect("rotate seed");
+        assert_eq!(secret, [0u8; 32]);
+        assert_eq!(rotated.generation, 2);
+        assert_eq!(active, next_secret);
+        assert_eq!(
+            rot.unseal(DEVICE_SECRET_CONTEXT, &rotated).expect("unseal rotated"),
+            next_secret
+        );
     }
 
     #[test]
