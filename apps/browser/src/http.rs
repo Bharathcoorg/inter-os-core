@@ -711,6 +711,88 @@ impl RedirectTracker {
     }
 }
 
+/// Decision produced by [`prepare_redirect_hop`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RedirectHopPlan {
+    pub next_len: usize,
+    pub next_method: HttpMethod,
+    pub cross_origin: bool,
+    pub strip_cross_origin_credentials: bool,
+    pub keep_post_body: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RedirectRejection {
+    InvalidLocation,
+    UnsafeTargetScheme,
+    InsecureDowngrade,
+    Tracker(RedirectFault),
+}
+
+/// Validates and plans the next HTTP redirect hop under Same-Origin, scheme,
+/// downgrade, and loop/hop-limit policies.
+///
+/// WHY cross-origin redirects strip credentials and downgrade non-GET bodies:
+/// redirecting from `https://a.test` to `https://b.test` must not leak
+/// origin-scoped cookies/validators or replay sensitive POST bodies across
+/// origins, and redirecting from `https://` to `http://` must fail closed.
+pub fn prepare_redirect_hop(
+    current_url: &[u8],
+    location: &[u8],
+    status: u16,
+    current_method: HttpMethod,
+    tracker: &mut RedirectTracker,
+    next_out: &mut [u8; MAX_URL_BYTES],
+) -> Result<RedirectHopPlan, RedirectRejection> {
+    if location.is_empty() {
+        return Err(RedirectRejection::InvalidLocation);
+    }
+    if location.starts_with(b"file:")
+        || location.starts_with(b"interos:")
+        || location.starts_with(b"javascript:")
+        || location.starts_with(b"data:")
+        || location.starts_with(b"about:")
+    {
+        return Err(RedirectRejection::UnsafeTargetScheme);
+    }
+    let next_len =
+        resolve_url(current_url, location, next_out).ok_or(RedirectRejection::InvalidLocation)?;
+    let next_url = &next_out[..next_len];
+
+    // Reject local, script, or non-network redirect targets.
+    if next_url.starts_with(b"file:")
+        || next_url.starts_with(b"interos:")
+        || next_url.starts_with(b"javascript:")
+        || next_url.starts_with(b"data:")
+        || next_url.starts_with(b"about:")
+    {
+        return Err(RedirectRejection::UnsafeTargetScheme);
+    }
+
+    // Refuse HTTPS -> HTTP protocol downgrade on redirect.
+    if current_url.starts_with(b"https://") && next_url.starts_with(b"http://") {
+        return Err(RedirectRejection::InsecureDowngrade);
+    }
+
+    tracker
+        .next(next_url)
+        .map_err(RedirectRejection::Tracker)?;
+
+    let next_method = method_for_redirect(status, current_method);
+    let same_origin = is_same_origin(current_url, next_url);
+    let cross_origin = !same_origin;
+    // Strip POST bodies on method conversion OR cross-origin 307/308 redirects.
+    let keep_post_body = next_method == HttpMethod::Post && same_origin;
+
+    Ok(RedirectHopPlan {
+        next_len,
+        next_method,
+        cross_origin,
+        strip_cross_origin_credentials: cross_origin,
+        keep_post_body,
+    })
+}
+
 /// Builds the truthful reader page shown when redirects stop.
 ///
 /// The page names the limit and the last address. It contains no invented
@@ -6067,6 +6149,66 @@ mod tests {
         assert!(text2.starts_with("GET / HTTP/1.1\r\nHost: example.com\r\n"));
         assert!(!text2.contains("Content-Length:"));
         assert!(text2.ends_with("\r\n\r\n"));
+    }
+
+    #[test]
+    fn prepare_redirect_hop_enforces_same_origin_downgrade_and_scheme_safety() {
+        let mut tracker = RedirectTracker::new();
+        let mut next = [0u8; MAX_URL_BYTES];
+
+        // Same-origin 307 keeps POST body and does not strip credentials.
+        let same = prepare_redirect_hop(
+            b"https://app.example.com/start",
+            b"/next",
+            307,
+            HttpMethod::Post,
+            &mut tracker,
+            &mut next,
+        )
+        .expect("same-origin redirect allowed");
+        assert!(!same.cross_origin);
+        assert!(!same.strip_cross_origin_credentials);
+        assert!(same.keep_post_body);
+
+        // Cross-origin 307 strips credentials and drops POST body.
+        let cross = prepare_redirect_hop(
+            b"https://app.example.com/next",
+            b"https://other.example.com/collect",
+            307,
+            HttpMethod::Post,
+            &mut tracker,
+            &mut next,
+        )
+        .expect("cross-origin https redirect allowed");
+        assert!(cross.cross_origin);
+        assert!(cross.strip_cross_origin_credentials);
+        assert!(!cross.keep_post_body);
+
+        // HTTPS -> HTTP downgrade refused.
+        assert_eq!(
+            prepare_redirect_hop(
+                b"https://app.example.com/start",
+                b"http://app.example.com/plain",
+                302,
+                HttpMethod::Get,
+                &mut tracker,
+                &mut next,
+            ),
+            Err(RedirectRejection::InsecureDowngrade)
+        );
+
+        // Local/script redirect refused.
+        assert_eq!(
+            prepare_redirect_hop(
+                b"https://app.example.com/start",
+                b"file:///etc/passwd",
+                302,
+                HttpMethod::Get,
+                &mut tracker,
+                &mut next,
+            ),
+            Err(RedirectRejection::UnsafeTargetScheme)
+        );
     }
 
     /// Re-seals a persisted jar after a fault was injected into it.

@@ -5306,6 +5306,22 @@ impl BrowserApp {
     }
 
     /// Executes an inline script or event handler with deterministic step and memory budgets,
+    /// enforcing active `CspPolicy` before executing any script code.
+    /// Returns true if the DOM was mutated by script execution.
+    pub fn run_script_with_csp(
+        code: &[u8],
+        dom: &mut layout::Dom,
+        csp: &browser::http::CspPolicy,
+        context: &str,
+    ) -> bool {
+        if !csp.allows_inline_script() {
+            std::log("[BROWSER APP] Inline script blocked by Content-Security-Policy.").ok();
+            return false;
+        }
+        Self::run_script(code, dom, context)
+    }
+
+    /// Executes an inline script or event handler with deterministic step and memory budgets,
     /// and logs clear diagnostic messages for unsupported syntax and budget overruns.
     /// Returns true if the DOM was mutated by script execution.
     pub fn run_script(code: &[u8], dom: &mut layout::Dom, context: &str) -> bool {
@@ -7536,47 +7552,37 @@ impl BrowserApp {
                 if browser::http::status_is_redirect(status) {
                     let mut location = [0u8; browser::http::MAX_URL_BYTES];
                     let location_len = envelope_field(rx_slice, b"location", &mut location);
-                    if location_len == 0 {
-                        protocol_fault = true;
-                        break;
-                    }
                     let mut next = [0u8; browser::http::MAX_URL_BYTES];
-                    let Some(next_len) = browser::http::resolve_url(
+                    match browser::http::prepare_redirect_hop(
                         &hop_buf[..hop_len],
                         &location[..location_len],
+                        status,
+                        method,
+                        &mut tracker,
                         &mut next,
-                    ) else {
-                        protocol_fault = true;
-                        break;
-                    };
-                    if browser::parse_uri(&next[..next_len]).scheme.is_local() {
-                        protocol_fault = true;
-                        break;
-                    }
-                    match tracker.next(&next[..next_len]) {
-                        Ok(()) => {
-                            method = browser::http::method_for_redirect(status, method);
-                            if method != browser::http::HttpMethod::Post {
+                    ) {
+                        Ok(plan) => {
+                            method = plan.next_method;
+                            if !plan.keep_post_body {
                                 post_len = 0;
                             }
-                            // WHY the redirecting host becomes the initiator:
-                            // the redirect is what asked for the next hop, so
-                            // that hop's cookies are judged against the site
-                            // that redirected, not against the site the
-                            // person started from.
                             let redirecting_host = hop_parsed.host;
                             let redirecting_len = redirecting_host.len().min(initiator.len());
                             initiator[..redirecting_len]
                                 .copy_from_slice(&redirecting_host[..redirecting_len]);
                             initiator_len = redirecting_len;
-                            hop_buf[..next_len].copy_from_slice(&next[..next_len]);
-                            hop_len = next_len;
+                            hop_buf[..plan.next_len].copy_from_slice(&next[..plan.next_len]);
+                            hop_len = plan.next_len;
                             redirected = true;
                             std::log("[BROWSER APP] The origin redirected; the browser follows the Location under its own hop bound.").ok();
                             continue;
                         }
-                        Err(fault) => {
+                        Err(browser::http::RedirectRejection::Tracker(fault)) => {
                             redirect_fault = Some(fault);
+                            break;
+                        }
+                        Err(_) => {
+                            protocol_fault = true;
                             break;
                         }
                     }
@@ -7760,22 +7766,17 @@ impl BrowserApp {
                     break;
                 };
                 let mut next = [0u8; browser::http::MAX_URL_BYTES];
-                let Some(next_len) = browser::http::resolve_url(
+                match browser::http::prepare_redirect_hop(
                     &hop_buf[..hop_len],
                     location,
+                    resp.status_code,
+                    method,
+                    &mut tracker,
                     &mut next,
-                ) else {
-                    protocol_fault = true;
-                    break;
-                };
-                if browser::parse_uri(&next[..next_len]).scheme.is_local() {
-                    protocol_fault = true;
-                    break;
-                }
-                match tracker.next(&next[..next_len]) {
-                    Ok(()) => {
-                        method = browser::http::method_for_redirect(resp.status_code, method);
-                        if method != browser::http::HttpMethod::Post {
+                ) {
+                    Ok(plan) => {
+                        method = plan.next_method;
+                        if !plan.keep_post_body {
                             post_len = 0;
                         }
                         let redirecting_host = hop_parsed.host;
@@ -7783,14 +7784,18 @@ impl BrowserApp {
                         initiator[..redirecting_len]
                             .copy_from_slice(&redirecting_host[..redirecting_len]);
                         initiator_len = redirecting_len;
-                        hop_buf[..next_len].copy_from_slice(&next[..next_len]);
-                        hop_len = next_len;
+                        hop_buf[..plan.next_len].copy_from_slice(&next[..plan.next_len]);
+                        hop_len = plan.next_len;
                         redirected = true;
                         std::log("[BROWSER APP] The origin redirected; the browser follows the Location under its own hop bound.").ok();
                         continue;
                     }
-                    Err(fault) => {
+                    Err(browser::http::RedirectRejection::Tracker(fault)) => {
                         redirect_fault = Some(fault);
+                        break;
+                    }
+                    Err(_) => {
+                        protocol_fault = true;
                         break;
                     }
                 }
