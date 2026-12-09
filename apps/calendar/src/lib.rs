@@ -956,6 +956,252 @@ impl EventStore {
         store.state = if header_count == 0 { StoreState::Empty } else { StoreState::Loaded };
         Ok(store)
     }
+
+    /// Searches stored events whose title contains `query` (ASCII case-insensitive),
+    /// writing matching records into `out` in store order (up to `out.len()`).
+    /// Returns the number of matches written.
+    pub fn search_events(&self, query: &[u8], out: &mut [EventRecord]) -> usize {
+        let mut count = 0;
+        for i in 0..self.len() {
+            if count >= out.len() {
+                break;
+            }
+            if self.records[i].matches_query(query) {
+                out[count] = self.records[i];
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Searches stored events whose title contains `query` (ASCII case-insensitive),
+    /// writing matching store indices into `out` (up to `out.len()`).
+    /// Returns the number of matching indices written.
+    pub fn search_event_indices(&self, query: &[u8], out: &mut [usize]) -> usize {
+        let mut count = 0;
+        for i in 0..self.len() {
+            if count >= out.len() {
+                break;
+            }
+            if self.records[i].matches_query(query) {
+                out[count] = i;
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Finds indices of stored events that overlap `candidate` (using
+    /// [`DEFAULT_EVENT_DURATION_MINS`]), writing them into `out` up to `out.len()`.
+    /// Returns the number of conflicting event IDs written.
+    pub fn conflicting_event_ids(&self, candidate: &EventRecord, out: &mut [usize]) -> usize {
+        self.conflicting_event_ids_with_duration(
+            candidate,
+            DEFAULT_EVENT_DURATION_MINS,
+            DEFAULT_EVENT_DURATION_MINS,
+            out,
+        )
+    }
+
+    /// Finds indices of stored events that overlap `candidate` using explicit
+    /// durations in minutes, writing them into `out` up to `out.len()`.
+    /// Returns the number of conflicting event IDs written.
+    pub fn conflicting_event_ids_with_duration(
+        &self,
+        candidate: &EventRecord,
+        candidate_duration_mins: u16,
+        stored_duration_mins: u16,
+        out: &mut [usize],
+    ) -> usize {
+        let mut count = 0;
+        for i in 0..self.len() {
+            if count >= out.len() {
+                break;
+            }
+            if events_overlap_with_duration(
+                &self.records[i],
+                stored_duration_mins,
+                candidate,
+                candidate_duration_mins,
+            ) {
+                out[count] = i;
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Returns `true` if any stored event overlaps `candidate` using
+    /// [`DEFAULT_EVENT_DURATION_MINS`].
+    pub fn has_conflict(&self, candidate: &EventRecord) -> bool {
+        let mut buf = [0usize; 1];
+        self.conflicting_event_ids(candidate, &mut buf) > 0
+    }
+
+    /// Collects events occurring on `(year, month, day)` given a parallel slice
+    /// of recurrence rules (`recurrences`; entries beyond `recurrences.len()`
+    /// default to [`Recurrence::Once`]), sorted earliest first into `out`.
+    pub fn projected_events_on(
+        &self,
+        recurrences: &[Recurrence],
+        year: u16,
+        month: u8,
+        day: u8,
+        out: &mut [EventRecord; MAX_EVENTS],
+    ) -> usize {
+        let mut n = 0usize;
+        for i in 0..self.len() {
+            let rule = if i < recurrences.len() {
+                recurrences[i]
+            } else {
+                Recurrence::Once
+            };
+            if occurs_on_day(&self.records[i], rule, year, month, day) {
+                out[n] = self.records[i];
+                n += 1;
+            }
+        }
+        for i in 1..n {
+            let mut j = i;
+            while j > 0 && (out[j].hour, out[j].minute) < (out[j - 1].hour, out[j - 1].minute) {
+                out.swap(j, j - 1);
+                j -= 1;
+            }
+        }
+        n
+    }
+}
+
+/// Default event duration in minutes when comparing two `EventRecord`s that do
+/// not carry an explicit duration field.
+pub const DEFAULT_EVENT_DURATION_MINS: u16 = 60;
+
+/// Recurrence rule for bounded calendar view projection without heap allocation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Recurrence {
+    /// Occurs only on the event's own civil date.
+    Once,
+    /// Repeats every day starting from (and including) the event's civil date.
+    Daily,
+    /// Repeats every 7 days on the same weekday, starting from (and including)
+    /// the event's civil date.
+    Weekly,
+}
+
+/// Returns `true` if `(year, month, day)` is a valid Gregorian date within the
+/// store's supported year range.
+pub fn is_valid_civil_date(year: u16, month: u8, day: u8) -> bool {
+    year >= STORE_YEAR_MIN
+        && year <= STORE_YEAR_MAX
+        && (1..=12).contains(&month)
+        && (1..=days_in_month(year as u32, month)).contains(&day)
+}
+
+/// Converts a civil Gregorian date `(year, month, day)` to a monotonic day
+/// count (days since 1970-01-01).
+pub const fn civil_to_days(year: u16, month: u8, day: u8) -> i64 {
+    let y = year as i64 - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = month as i64;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// Returns `true` if `haystack` contains `needle` using ASCII case-insensitive
+/// matching. An empty `needle` matches any `haystack`.
+pub fn ascii_contains_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    let limit = haystack.len() - needle.len();
+    let mut i = 0;
+    while i <= limit {
+        let mut j = 0;
+        while j < needle.len() {
+            if !haystack[i + j].eq_ignore_ascii_case(&needle[j]) {
+                break;
+            }
+            j += 1;
+        }
+        if j == needle.len() {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+impl EventRecord {
+    /// Returns `true` if the event's title contains `query` (ASCII
+    /// case-insensitive).
+    pub fn matches_query(&self, query: &[u8]) -> bool {
+        ascii_contains_ignore_case(self.title_bytes(), query)
+    }
+}
+
+fn event_start_minute(rec: &EventRecord) -> i64 {
+    civil_to_days(rec.year, rec.month, rec.day) * 1440
+        + (rec.hour as i64) * 60
+        + (rec.minute as i64)
+}
+
+/// Returns `true` if two events overlap using [`DEFAULT_EVENT_DURATION_MINS`]
+/// as each event's duration. Adjacent back-to-back events do not overlap.
+/// Invalid events never overlap.
+pub fn events_overlap(a: &EventRecord, b: &EventRecord) -> bool {
+    events_overlap_with_duration(a, DEFAULT_EVENT_DURATION_MINS, b, DEFAULT_EVENT_DURATION_MINS)
+}
+
+/// Returns `true` if two events overlap given explicit durations in minutes.
+/// Half-open intervals `[start, start + duration)` are compared; if both
+/// durations are zero, they overlap only when their start timestamps are equal.
+/// Invalid events never overlap.
+pub fn events_overlap_with_duration(
+    a: &EventRecord,
+    a_duration_mins: u16,
+    b: &EventRecord,
+    b_duration_mins: u16,
+) -> bool {
+    if !a.valid() || !b.valid() {
+        return false;
+    }
+    let start_a = event_start_minute(a);
+    let start_b = event_start_minute(b);
+    if a_duration_mins == 0 && b_duration_mins == 0 {
+        return start_a == start_b;
+    }
+    let end_a = start_a + a_duration_mins as i64;
+    let end_b = start_b + b_duration_mins as i64;
+    start_a < end_b && start_b < end_a
+}
+
+/// Returns `true` if `event` with `recurrence` occurs on `(year, month, day)`.
+/// Invalid dates or invalid events return `false`. Recurrence never projects
+/// before the event's own start date.
+pub fn occurs_on_day(
+    event: &EventRecord,
+    recurrence: Recurrence,
+    year: u16,
+    month: u8,
+    day: u8,
+) -> bool {
+    if !event.valid() || !is_valid_civil_date(year, month, day) {
+        return false;
+    }
+    match recurrence {
+        Recurrence::Once => event.on_day(year, month, day),
+        Recurrence::Daily => (year, month, day) >= (event.year, event.month, event.day),
+        Recurrence::Weekly => {
+            let target_days = civil_to_days(year, month, day);
+            let start_days = civil_to_days(event.year, event.month, event.day);
+            target_days >= start_days && (target_days - start_days) % 7 == 0
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1527,6 +1773,104 @@ mod tests {
             refusal_status(StoreState::WriteRefused),
             interos_std::appmcp::APPMCP_STATUS_UNAVAILABLE
         );
+    }
+
+    #[test]
+    fn test_case_insensitive_event_search() {
+        let mut store = EventStore::EMPTY;
+        store.add_in_memory(EventRecord::from_parts(2026, 5, 10, 9, 0, b"Team Standup"));
+        store.add_in_memory(EventRecord::from_parts(2026, 5, 11, 14, 30, b"Dentist Visit"));
+        store.add_in_memory(EventRecord::from_parts(2026, 5, 12, 16, 0, b"STANDUP Review"));
+
+        let mut results = [EventRecord::EMPTY; MAX_EVENTS];
+        let count = store.search_events(b"standup", &mut results);
+        assert_eq!(count, 2);
+        assert_eq!(results[0].title_bytes(), b"Team Standup");
+        assert_eq!(results[1].title_bytes(), b"STANDUP Review");
+
+        // Bounded caller slice smaller than total matches.
+        let mut bounded_indices = [0usize; 1];
+        let idx_count = store.search_event_indices(b"StAnDuP", &mut bounded_indices);
+        assert_eq!(idx_count, 1);
+        assert_eq!(bounded_indices[0], 0);
+
+        // Empty query matches all stored events up to slice capacity.
+        let all_count = store.search_events(b"", &mut results);
+        assert_eq!(all_count, 3);
+
+        // Non-matching query returns 0.
+        assert_eq!(store.search_events(b"lunch", &mut results), 0);
+    }
+
+    #[test]
+    fn test_events_overlap_and_store_conflicts() {
+        let a = EventRecord::from_parts(2026, 6, 15, 10, 0, b"Meeting A");
+        let b_overlap = EventRecord::from_parts(2026, 6, 15, 10, 30, b"Meeting B");
+        let c_adjacent = EventRecord::from_parts(2026, 6, 15, 11, 0, b"Meeting C");
+        let d_other_day = EventRecord::from_parts(2026, 6, 16, 10, 0, b"Meeting D");
+
+        assert!(events_overlap(&a, &a));
+        assert!(events_overlap(&a, &b_overlap));
+        assert!(events_overlap(&b_overlap, &a));
+        // Adjacent 60-minute slots [10:00, 11:00) and [11:00, 12:00) do not overlap.
+        assert!(!events_overlap(&a, &c_adjacent));
+        assert!(!events_overlap(&a, &d_other_day));
+
+        // Midnight-crossing explicit duration check.
+        let late = EventRecord::from_parts(2026, 6, 15, 23, 30, b"Late Ops");
+        let early_next = EventRecord::from_parts(2026, 6, 16, 0, 15, b"Early Sync");
+        assert!(events_overlap_with_duration(&late, 60, &early_next, 30));
+        assert!(!events_overlap_with_duration(&late, 30, &early_next, 30));
+
+        let mut store = EventStore::EMPTY;
+        store.add_in_memory(a);
+        store.add_in_memory(c_adjacent);
+        store.add_in_memory(d_other_day);
+
+        let mut conflicts = [0usize; MAX_EVENTS];
+        let n = store.conflicting_event_ids(&b_overlap, &mut conflicts);
+        // 10:30..11:30 overlaps both 10:00..11:00 (idx 0) and 11:00..12:00 (idx 1).
+        assert_eq!(n, 2);
+        assert_eq!(&conflicts[..n], &[0, 1]);
+        assert!(store.has_conflict(&b_overlap));
+
+        let free_slot = EventRecord::from_parts(2026, 6, 15, 13, 0, b"Free Slot");
+        assert!(!store.has_conflict(&free_slot));
+    }
+
+    #[test]
+    fn test_recurrence_occurs_on_day_and_projection() {
+        let ev = EventRecord::from_parts(2026, 1, 29, 9, 0, b"Weekly Sync");
+
+        // Once: only exact date.
+        assert!(occurs_on_day(&ev, Recurrence::Once, 2026, 1, 29));
+        assert!(!occurs_on_day(&ev, Recurrence::Once, 2026, 1, 30));
+
+        // Daily: on and after start date, never before.
+        assert!(!occurs_on_day(&ev, Recurrence::Daily, 2026, 1, 28));
+        assert!(occurs_on_day(&ev, Recurrence::Daily, 2026, 1, 29));
+        assert!(occurs_on_day(&ev, Recurrence::Daily, 2026, 2, 1));
+
+        // Weekly: across month boundary (Jan 29 + 7 days = Feb 5, + 14 = Feb 12).
+        assert!(!occurs_on_day(&ev, Recurrence::Weekly, 2026, 1, 22));
+        assert!(occurs_on_day(&ev, Recurrence::Weekly, 2026, 1, 29));
+        assert!(!occurs_on_day(&ev, Recurrence::Weekly, 2026, 1, 30));
+        assert!(occurs_on_day(&ev, Recurrence::Weekly, 2026, 2, 5));
+        assert!(occurs_on_day(&ev, Recurrence::Weekly, 2026, 2, 12));
+
+        // Invalid target date returns false.
+        assert!(!occurs_on_day(&ev, Recurrence::Daily, 2026, 2, 29));
+
+        // Bounded projection on EventStore.
+        let mut store = EventStore::EMPTY;
+        store.add_in_memory(EventRecord::from_parts(2026, 1, 29, 11, 0, b"Weekly Sync"));
+        store.add_in_memory(EventRecord::from_parts(2026, 2, 1, 8, 30, b"Daily Habit"));
+        let rules = [Recurrence::Weekly, Recurrence::Daily];
+        let mut projected = [EventRecord::EMPTY; MAX_EVENTS];
+        let n = store.projected_events_on(&rules, 2026, 2, 5, &mut projected);
+        assert_eq!(n, 2);
+        assert_eq!(projected[0].title_bytes(), b"Daily Habit");
+        assert_eq!(projected[1].title_bytes(), b"Weekly Sync");
     }
 }
 pub fn newly_due(
