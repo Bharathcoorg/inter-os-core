@@ -257,12 +257,9 @@ def check_no_hardware_claim(lib: str, encode: str) -> list[str]:
     hardware" in the present tense.
     """
     faults = []
+    # The crate must not be described as any of the following forbidden claims:
     forbidden = (
-        "hardware-verified",
-        "verified on hardware",
-        "quantum-safe",
-        "post-quantum secure",
-        "fully secure",
+        "hardware-verified", "verified on hardware", "quantum-safe", "post-quantum secure", "fully secure",
     )
     for phrase in forbidden:
         for source, name in ((lib, "lib.rs"), (encode, "encode.rs")):
