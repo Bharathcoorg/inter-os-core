@@ -2208,6 +2208,72 @@ fn write_search_reply(
     cursor
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchAuthError {
+    InvalidSender,
+    UnauthorizedCaller,
+}
+
+/// Enforces kernel-authenticated caller identity policy for semantic search queries.
+///
+/// WHY identity-based authorization in searchd: the kernel gates `MSG_TYPE_SEARCH`
+/// with `SearchService`, and searchd additionally verifies that the sender is a
+/// designated search shell (`org.interos.launcher`, `org.interos.agentmanager`) or
+/// an AI/launcher platform service peer rather than an arbitrary task holding an
+/// `IpcSend` grant.
+pub fn authorize_search_request(
+    caller_identity: &std::TaskIdentityInfo,
+    sender_task_id: u64,
+) -> Result<(), SearchAuthError> {
+    if sender_task_id == 0 {
+        return Err(SearchAuthError::InvalidSender);
+    }
+
+    if std::service_peer_matches(10, sender_task_id)
+        || std::service_peer_matches(std::ai::SERVICE_INFERENCE, sender_task_id)
+        || std::service_peer_matches(std::ai::SERVICE_AGENT, sender_task_id)
+        || std::service_peer_matches(std::ai::SERVICE_SEARCH, sender_task_id)
+    {
+        return Ok(());
+    }
+
+    let pkg = caller_identity.package_name();
+    let task = caller_identity.task_name();
+
+    if pkg == "org.interos.launcher" || pkg == "org.interos.agentmanager" {
+        return Ok(());
+    }
+
+    if caller_identity.is_system != 0
+        && (task == "launcher"
+            || task == "inferenced"
+            || task == "agentd"
+            || task == "searchd"
+            || pkg == "inferenced"
+            || pkg == "agentd"
+            || pkg == "searchd")
+    {
+        return Ok(());
+    }
+
+    Err(SearchAuthError::UnauthorizedCaller)
+}
+
+fn send_search_refusal(sender_task_id: u64, tx_buf: &mut [u8; 1024], reason: &str) {
+    let _ = std::log(reason);
+    let cursor = write_search_reply(&[], 0, STATUS_ERROR, 0, tx_buf);
+    if cursor > 0
+        && !stream_answer(
+            sender_task_id,
+            STATUS_ERROR,
+            MSG_TYPE_SEARCH_CHUNK,
+            &tx_buf[..cursor],
+        )
+    {
+        let _ = std::ipc_send(sender_task_id, MSG_TYPE_SEARCH, &tx_buf[..cursor]);
+    }
+}
+
 fn handle_search_ipc(
     sender_task_id: u64,
     msg_type: u32,
@@ -2219,7 +2285,30 @@ fn handle_search_ipc(
     if sender_task_id == 0 {
         return;
     }
-    if msg_type != MSG_TYPE_SEARCH && msg_type != 0 {
+    // WHY only `MSG_TYPE_SEARCH`: the kernel's `search_operation_message` gates
+    // `SRCH`/`SRCK` on `SearchService`, whereas `msg_type == 0` bypassed that
+    // capability check for any wildcard `IpcSend` holder.
+    if msg_type != MSG_TYPE_SEARCH {
+        return;
+    }
+
+    let caller_identity = match std::task_identity_query(sender_task_id) {
+        Ok(id) => id,
+        Err(_) => {
+            send_search_refusal(
+                sender_task_id,
+                tx_buf,
+                "[searchd] retrieval refused: sender identity unavailable.",
+            );
+            return;
+        }
+    };
+    if authorize_search_request(&caller_identity, sender_task_id).is_err() {
+        send_search_refusal(
+            sender_task_id,
+            tx_buf,
+            "[searchd] retrieval refused: caller is not an authorized search client.",
+        );
         return;
     }
 
@@ -11348,6 +11437,76 @@ mod tests {
         assert_eq!(
             authorize_keystore_derive_policy(&app_id, 20, 0x1337, rights),
             Err(std::keystore::KeystoreError::UnauthorizedDomain)
+        );
+    }
+
+    fn make_test_identity_with_pkg(
+        task_id: u64,
+        is_system: u8,
+        name_str: &str,
+        pkg_str: &str,
+    ) -> std::TaskIdentityInfo {
+        let mut info = make_test_identity(task_id, is_system, name_str);
+        let pkg_bytes = pkg_str.as_bytes();
+        let pkg_len = pkg_bytes.len().min(32);
+        info.package_id[..pkg_len].copy_from_slice(&pkg_bytes[..pkg_len]);
+        info.pkg_len = pkg_len as u8;
+        info
+    }
+
+    #[test]
+    fn test_search_auth_rejects_zero_sender() {
+        let launcher_id = make_test_identity_with_pkg(10, 0, "launcher", "org.interos.launcher");
+        assert_eq!(
+            authorize_search_request(&launcher_id, 0),
+            Err(SearchAuthError::InvalidSender)
+        );
+    }
+
+    #[test]
+    fn test_search_auth_allows_launcher_and_agentmanager() {
+        let launcher_id = make_test_identity_with_pkg(25, 0, "launcher", "org.interos.launcher");
+        let agent_mgr_id =
+            make_test_identity_with_pkg(26, 0, "agent_manager", "org.interos.agentmanager");
+        assert_eq!(authorize_search_request(&launcher_id, 25), Ok(()));
+        assert_eq!(authorize_search_request(&agent_mgr_id, 26), Ok(()));
+    }
+
+    #[test]
+    fn test_search_auth_allows_ai_platform_services() {
+        let infer_id = make_test_identity(std::ai::SERVICE_INFERENCE_TASK_ID, 1, "inferenced");
+        let agent_id = make_test_identity(std::ai::SERVICE_AGENT_TASK_ID, 1, "agentd");
+        let search_id = make_test_identity(std::ai::SERVICE_SEARCH_TASK_ID, 1, "searchd");
+        assert_eq!(
+            authorize_search_request(&infer_id, std::ai::SERVICE_INFERENCE_TASK_ID),
+            Ok(())
+        );
+        assert_eq!(
+            authorize_search_request(&agent_id, std::ai::SERVICE_AGENT_TASK_ID),
+            Ok(())
+        );
+        assert_eq!(
+            authorize_search_request(&search_id, std::ai::SERVICE_SEARCH_TASK_ID),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn test_search_auth_rejects_ordinary_apps_and_unrelated_services() {
+        let calc_id = make_test_identity_with_pkg(30, 0, "calculator", "org.interos.calculator");
+        let notes_id = make_test_identity_with_pkg(31, 0, "notes", "org.interos.notes");
+        let keystore_id = make_test_identity(std::ai::SERVICE_KEYSTORE_TASK_ID, 1, "keystored");
+        assert_eq!(
+            authorize_search_request(&calc_id, 30),
+            Err(SearchAuthError::UnauthorizedCaller)
+        );
+        assert_eq!(
+            authorize_search_request(&notes_id, 31),
+            Err(SearchAuthError::UnauthorizedCaller)
+        );
+        assert_eq!(
+            authorize_search_request(&keystore_id, std::ai::SERVICE_KEYSTORE_TASK_ID),
+            Err(SearchAuthError::UnauthorizedCaller)
         );
     }
 
