@@ -228,6 +228,90 @@ pub fn parse_vfs_entries(data: &[u8], entries: &mut [RuntimeFileEntry; MAX_PARSE
     entry_count
 }
 
+/// Validates that `path` is a safe `/storage/...` path or relative filename
+/// without empty inputs, NUL bytes, backslashes, or `.` / `..` traversal segments.
+pub fn is_safe_storage_subpath(path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let bytes = path.as_bytes();
+    if bytes.contains(&0) || bytes.contains(&b'\\') {
+        return false;
+    }
+    if path.starts_with('/') && path != "/storage" && !path.starts_with("/storage/") {
+        return false;
+    }
+    for segment in path.split('/') {
+        if segment == "." || segment == ".." {
+            return false;
+        }
+    }
+    true
+}
+
+/// Filters `entries` by case-insensitive substring match of `query` against
+/// entry names, writing matching indices into `out_indices` and returning the
+/// number of matches written.
+pub fn filter_entries<'a>(
+    entries: &'a [RuntimeFileEntry],
+    query: &str,
+    out_indices: &mut [usize],
+) -> usize {
+    let q = query.as_bytes();
+    let mut written = 0usize;
+    for (idx, entry) in entries.iter().enumerate() {
+        if written >= out_indices.len() {
+            break;
+        }
+        if entry.name_len == 0 {
+            continue;
+        }
+        let name = &entry.name[..entry.name_len.min(MAX_ENTRY_NAME_LEN)];
+        let matched = if q.is_empty() {
+            true
+        } else if name.len() < q.len() {
+            false
+        } else {
+            name.windows(q.len()).any(|w| w.eq_ignore_ascii_case(q))
+        };
+        if matched {
+            out_indices[written] = idx;
+            written += 1;
+        }
+    }
+    written
+}
+
+/// Formats `bytes` into human-readable `B`, `KB`, `MB`, or `GB` units into
+/// `out` without heap allocations; returns the number of bytes written.
+pub fn format_human_size(mut bytes: u64, out: &mut [u8]) -> usize {
+    if out.is_empty() {
+        return 0;
+    }
+    if bytes < 1024 {
+        let n = fmt_u64(bytes, out);
+        return append_bytes(out, n, b" B");
+    }
+    let (divisor, unit): (u64, &[u8]) = if bytes < 1024 * 1024 {
+        (1024, b" KB")
+    } else if bytes < 1024 * 1024 * 1024 {
+        (1024 * 1024, b" MB")
+    } else {
+        (1024 * 1024 * 1024, b" GB")
+    };
+    let whole = bytes / divisor;
+    bytes %= divisor;
+    let tenth = (bytes * 10 + divisor / 2) / divisor;
+    let tenth = if tenth == 10 { 9 } else { tenth };
+    let mut n = fmt_u64(whole, out);
+    if n + 2 <= out.len() {
+        out[n] = b'.';
+        out[n + 1] = b'0' + tenth as u8;
+        n += 2;
+    }
+    append_bytes(out, n, unit)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FileMime {
     Directory,
@@ -6543,5 +6627,76 @@ mod tests {
             fs_error_status(-12),
             interos_std::appmcp::APPMCP_STATUS_INTERNAL_ERROR
         );
+    }
+
+    #[test]
+    fn safe_storage_subpath_rejects_traversal_and_unsafe_paths() {
+        assert!(!is_safe_storage_subpath(""));
+        assert!(!is_safe_storage_subpath("/"));
+        assert!(!is_safe_storage_subpath("/etc/passwd"));
+        assert!(!is_safe_storage_subpath("/storage_other/file.txt"));
+        assert!(!is_safe_storage_subpath("foo\0bar"));
+        assert!(!is_safe_storage_subpath("foo\\bar"));
+        assert!(!is_safe_storage_subpath("/storage\\file.txt"));
+        assert!(!is_safe_storage_subpath("."));
+        assert!(!is_safe_storage_subpath(".."));
+        assert!(!is_safe_storage_subpath("./notes.txt"));
+        assert!(!is_safe_storage_subpath("../notes.txt"));
+        assert!(!is_safe_storage_subpath("docs/../secret.txt"));
+        assert!(!is_safe_storage_subpath("/storage/docs/../secret.txt"));
+        assert!(!is_safe_storage_subpath("/storage/./secret.txt"));
+
+        assert!(is_safe_storage_subpath("/storage"));
+        assert!(is_safe_storage_subpath("/storage/"));
+        assert!(is_safe_storage_subpath("/storage/photos/img.png"));
+        assert!(is_safe_storage_subpath("notes.txt"));
+        assert!(is_safe_storage_subpath("docs/readme.md"));
+        assert!(is_safe_storage_subpath(".hidden"));
+        assert!(is_safe_storage_subpath("archive..tar.gz"));
+    }
+
+    #[test]
+    fn filter_entries_matches_case_insensitively_and_respects_bounds() {
+        let raw = b"Notes.txt|128|file\nphotos|0|dir\nREPORT_2026.PDF|4096|file\nreadme.md|64|file\n";
+        let mut entries = [RuntimeFileEntry::EMPTY; MAX_PARSED_ENTRIES];
+        let count = parse_vfs_entries(raw, &mut entries);
+        assert_eq!(count, 4);
+
+        let mut indices = [0usize; 8];
+        let matched = filter_entries(&entries[..count], "note", &mut indices);
+        assert_eq!(matched, 1);
+        assert_eq!(indices[0], 0);
+
+        let matched = filter_entries(&entries[..count], "REPORT", &mut indices);
+        assert_eq!(matched, 1);
+        assert_eq!(indices[0], 2);
+
+        let matched = filter_entries(&entries[..count], "E", &mut indices);
+        assert_eq!(matched, 3);
+        assert_eq!(&indices[..matched], &[0, 2, 3]);
+
+        // Empty query returns all populated entries up to out_indices capacity.
+        let mut small_out = [0usize; 2];
+        let matched = filter_entries(&entries[..count], "", &mut small_out);
+        assert_eq!(matched, 2);
+        assert_eq!(&small_out, &[0, 1]);
+    }
+
+    #[test]
+    fn format_human_size_formats_b_kb_mb_gb_without_heap() {
+        let mut buf = [0u8; 24];
+        let n = format_human_size(0, &mut buf);
+        assert_eq!(&buf[..n], b"0 B");
+        let n = format_human_size(512, &mut buf);
+        assert_eq!(&buf[..n], b"512 B");
+        let n = format_human_size(1536, &mut buf);
+        assert_eq!(&buf[..n], b"1.5 KB");
+        let n = format_human_size(3 * 1024 * 1024, &mut buf);
+        assert_eq!(&buf[..n], b"3.0 MB");
+        let n = format_human_size(2 * 1024 * 1024 * 1024, &mut buf);
+        assert_eq!(&buf[..n], b"2.0 GB");
+
+        let mut empty = [];
+        assert_eq!(format_human_size(100, &mut empty), 0);
     }
 }
