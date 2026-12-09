@@ -4047,6 +4047,356 @@ fn host_token_matches_target(
     }
 }
 
+// =============================================================================
+// Same-Origin Policy (SOP) and CORS Evaluator
+// =============================================================================
+
+/// A parsed network origin (`scheme`, `host`, and effective `port`).
+///
+/// Only network schemes (`http`, `https`, `gemini`) with a non-empty host and
+/// non-zero port produce a tuple origin. Local (`file`, `interos`) and unknown
+/// URLs are treated as opaque origins and never compare equal.
+#[derive(Debug, Clone, Copy, Eq)]
+pub struct Origin<'a> {
+    pub scheme: UriScheme,
+    pub host: &'a [u8],
+    pub port: u16,
+}
+
+impl PartialEq for Origin<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.scheme == other.scheme
+            && self.port == other.port
+            && self.host.eq_ignore_ascii_case(other.host)
+    }
+}
+
+impl<'a> Origin<'a> {
+    /// Parses the tuple origin `(scheme, host, port)` of a URL.
+    pub fn parse(url: &'a [u8]) -> Option<Self> {
+        let trimmed = trim_ascii(url);
+        if trimmed.is_empty() || trimmed.len() > MAX_URL_BYTES {
+            return None;
+        }
+        let parsed = parse_uri(trimmed);
+        if !matches!(
+            parsed.scheme,
+            UriScheme::Http | UriScheme::Https | UriScheme::Gemini
+        ) {
+            return None;
+        }
+        if parsed.host.is_empty() || parsed.port == 0 {
+            return None;
+        }
+        if parsed
+            .host
+            .iter()
+            .any(|&b| b.is_ascii_whitespace() || matches!(b, b'/' | b'?' | b'#' | b'@'))
+        {
+            return None;
+        }
+        Some(Self {
+            scheme: parsed.scheme,
+            host: parsed.host,
+            port: parsed.port,
+        })
+    }
+
+    /// Parses a serialized `Origin` or `Access-Control-Allow-Origin` header value.
+    ///
+    /// Rejects values containing paths, queries, fragments, or userinfo (`@`).
+    pub fn parse_serialized(header_value: &'a [u8]) -> Option<Self> {
+        let trimmed = trim_ascii(header_value);
+        let scheme_sep = trimmed.windows(3).position(|w| w == b"://")?;
+        let after_scheme = &trimmed[scheme_sep + 3..];
+        if after_scheme
+            .iter()
+            .any(|&b| b.is_ascii_whitespace() || matches!(b, b'/' | b'?' | b'#' | b'@'))
+        {
+            return None;
+        }
+        Self::parse(trimmed)
+    }
+
+    /// Formats the canonical ASCII origin (`scheme://lowercased-host[:port]`).
+    ///
+    /// Omits the default port (`80` for `http`, `443` for `https`, `1965` for
+    /// `gemini`). Returns `None` if `out` is too small.
+    pub fn format(&self, out: &mut [u8]) -> Option<usize> {
+        let scheme = self.scheme.as_str().as_bytes();
+        let mut needed = scheme.len() + 3 + self.host.len();
+        let include_port = self.port != self.scheme.default_port();
+        let mut port_digits = [0u8; 5];
+        let mut port_len = 0usize;
+        if include_port {
+            let mut val = self.port;
+            while val > 0 && port_len < port_digits.len() {
+                port_digits[port_len] = b'0' + (val % 10) as u8;
+                val /= 10;
+                port_len += 1;
+            }
+            needed += 1 + port_len;
+        }
+        if out.len() < needed {
+            return None;
+        }
+        let mut n = 0usize;
+        out[..scheme.len()].copy_from_slice(scheme);
+        n += scheme.len();
+        out[n..n + 3].copy_from_slice(b"://");
+        n += 3;
+        for &b in self.host {
+            out[n] = b.to_ascii_lowercase();
+            n += 1;
+        }
+        if include_port {
+            out[n] = b':';
+            n += 1;
+            for idx in (0..port_len).rev() {
+                out[n] = port_digits[idx];
+                n += 1;
+            }
+        }
+        Some(n)
+    }
+}
+
+/// Returns `true` iff `url_a` and `url_b` share the exact same network origin
+/// `(scheme, case-insensitive host, effective port)`.
+///
+/// Opaque, malformed, or local (`file://`, `interos://`) URLs always return `false`.
+pub fn is_same_origin(url_a: &[u8], url_b: &[u8]) -> bool {
+    match (Origin::parse(url_a), Origin::parse(url_b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Result of evaluating Same-Origin Policy and CORS headers for a response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CorsOutcome {
+    /// Request origin and target URL share the same `(scheme, host, port)` tuple.
+    SameOrigin,
+    /// Cross-origin response passed all CORS header checks.
+    Allowed,
+    /// Request origin or target URL is opaque or malformed.
+    InvalidOrigin,
+    /// Cross-origin response omitted `Access-Control-Allow-Origin`.
+    MissingAllowOrigin,
+    /// Cross-origin response contained multiple `Access-Control-Allow-Origin` headers.
+    MultipleAllowOrigin,
+    /// `Access-Control-Allow-Origin: *` is forbidden with credentials or
+    /// `Access-Control-Allow-Credentials: true`.
+    WildcardWithCredentials,
+    /// `Access-Control-Allow-Origin` did not match the request origin.
+    OriginMismatch,
+    /// Credentialed request lacked `Access-Control-Allow-Credentials: true`.
+    CredentialsNotAllowed,
+    /// `Access-Control-Allow-Methods` did not permit the requested method.
+    MethodNotAllowed,
+}
+
+/// Detailed CORS evaluation result for a raw HTTP response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CorsReport {
+    pub outcome: CorsOutcome,
+    pub is_wildcard: bool,
+    pub allow_credentials: bool,
+    pub vary_origin: bool,
+}
+
+impl CorsReport {
+    const fn denied(outcome: CorsOutcome, allow_credentials: bool, vary_origin: bool) -> Self {
+        Self {
+            outcome,
+            is_wildcard: false,
+            allow_credentials,
+            vary_origin,
+        }
+    }
+
+    /// True when the request was same-origin or passed CORS validation.
+    pub fn is_allowed(&self) -> bool {
+        matches!(self.outcome, CorsOutcome::SameOrigin | CorsOutcome::Allowed)
+    }
+
+    /// True when a cross-origin response may be safely cached across origins
+    /// (either `Access-Control-Allow-Origin: *` or `Vary` includes `Origin`/`*`).
+    pub fn is_cacheable_for_origin(&self) -> bool {
+        match self.outcome {
+            CorsOutcome::SameOrigin => true,
+            CorsOutcome::Allowed => self.is_wildcard || self.vary_origin,
+            _ => false,
+        }
+    }
+}
+
+/// Returns `true` if any `Vary` header in `raw_response` includes `Origin`
+/// (case-insensitive) or `*`.
+pub fn response_varies_on_origin(raw_response: &[u8]) -> bool {
+    let mut varies = false;
+    for_each_header_value(raw_response, b"Vary", |value| {
+        if varies {
+            return;
+        }
+        for token in value.split(|&b| b == b',') {
+            let token = trim_ascii(token);
+            if token == b"*" || token.eq_ignore_ascii_case(b"origin") {
+                varies = true;
+                return;
+            }
+        }
+    });
+    varies
+}
+
+/// Returns `true` if `Access-Control-Allow-Methods` in `raw_response` permits
+/// `method` (or `*` when `include_credentials` is `false`).
+pub fn cors_allows_method(
+    raw_response: &[u8],
+    method: &[u8],
+    include_credentials: bool,
+) -> bool {
+    let wanted = trim_ascii(method);
+    if wanted.is_empty() {
+        return false;
+    }
+    let mut allowed = false;
+    for_each_header_value(raw_response, b"Access-Control-Allow-Methods", |value| {
+        if allowed {
+            return;
+        }
+        for token in value.split(|&b| b == b',') {
+            let token = trim_ascii(token);
+            if token.is_empty() {
+                continue;
+            }
+            if token == b"*" && !include_credentials {
+                allowed = true;
+                return;
+            }
+            if token == wanted {
+                allowed = true;
+                return;
+            }
+        }
+    });
+    allowed
+}
+
+/// Evaluates Same-Origin Policy and CORS response headers for a fetch from
+/// `request_origin_url` to `target_url`.
+pub fn validate_cors_response(
+    request_origin_url: &[u8],
+    target_url: &[u8],
+    raw_response: &[u8],
+    include_credentials: bool,
+) -> CorsReport {
+    let vary_origin = response_varies_on_origin(raw_response);
+    let allow_credentials = find_header(raw_response, b"Access-Control-Allow-Credentials")
+        .map(|v| trim_ascii(v) == b"true")
+        .unwrap_or(false);
+
+    let Some(req_origin) = Origin::parse(request_origin_url) else {
+        return CorsReport::denied(CorsOutcome::InvalidOrigin, allow_credentials, vary_origin);
+    };
+    let Some(target_origin) = Origin::parse(target_url) else {
+        return CorsReport::denied(CorsOutcome::InvalidOrigin, allow_credentials, vary_origin);
+    };
+    if req_origin == target_origin {
+        return CorsReport {
+            outcome: CorsOutcome::SameOrigin,
+            is_wildcard: false,
+            allow_credentials,
+            vary_origin,
+        };
+    }
+
+    let mut acao_count = 0usize;
+    let mut acao_value: &[u8] = b"";
+    for_each_header_value(raw_response, b"Access-Control-Allow-Origin", |value| {
+        acao_count += 1;
+        if acao_count == 1 {
+            acao_value = trim_ascii(value);
+        }
+    });
+
+    if acao_count == 0 || acao_value.is_empty() {
+        return CorsReport::denied(
+            CorsOutcome::MissingAllowOrigin,
+            allow_credentials,
+            vary_origin,
+        );
+    }
+    if acao_count > 1 {
+        return CorsReport::denied(
+            CorsOutcome::MultipleAllowOrigin,
+            allow_credentials,
+            vary_origin,
+        );
+    }
+
+    if acao_value == b"*" {
+        if include_credentials || allow_credentials {
+            return CorsReport::denied(
+                CorsOutcome::WildcardWithCredentials,
+                allow_credentials,
+                vary_origin,
+            );
+        }
+        return CorsReport {
+            outcome: CorsOutcome::Allowed,
+            is_wildcard: true,
+            allow_credentials: false,
+            vary_origin,
+        };
+    }
+
+    let Some(allowed_origin) = Origin::parse_serialized(acao_value) else {
+        return CorsReport::denied(CorsOutcome::OriginMismatch, allow_credentials, vary_origin);
+    };
+    if allowed_origin != req_origin {
+        return CorsReport::denied(CorsOutcome::OriginMismatch, allow_credentials, vary_origin);
+    }
+    if include_credentials && !allow_credentials {
+        return CorsReport::denied(
+            CorsOutcome::CredentialsNotAllowed,
+            allow_credentials,
+            vary_origin,
+        );
+    }
+
+    CorsReport {
+        outcome: CorsOutcome::Allowed,
+        is_wildcard: false,
+        allow_credentials,
+        vary_origin,
+    }
+}
+
+/// Evaluates Same-Origin Policy and CORS preflight response headers, including
+/// `Access-Control-Allow-Methods` verification for `method`.
+pub fn validate_cors_preflight(
+    request_origin_url: &[u8],
+    target_url: &[u8],
+    method: &[u8],
+    raw_response: &[u8],
+    include_credentials: bool,
+) -> CorsReport {
+    let mut report = validate_cors_response(
+        request_origin_url,
+        target_url,
+        raw_response,
+        include_credentials,
+    );
+    if report.outcome == CorsOutcome::Allowed
+        && !cors_allows_method(raw_response, method, include_credentials)
+    {
+        report.outcome = CorsOutcome::MethodNotAllowed;
+    }
+    report
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5998,6 +6348,162 @@ mod tests {
         assert!(
             restored.cookie(2).map(|cookie| cookie.created_at())
                 > restored.cookie(1).map(|cookie| cookie.created_at())
+        );
+    }
+
+    #[test]
+    fn same_origin_checks_scheme_host_and_default_or_explicit_port() {
+        assert!(is_same_origin(
+            b"http://Example.COM/a",
+            b"HTTP://example.com:80/b?x=1"
+        ));
+        assert!(is_same_origin(
+            b"https://app.test/index.html",
+            b"https://APP.TEST:443/api/v1"
+        ));
+        assert!(is_same_origin(
+            b"https://[::1]:8443/a",
+            b"https://[::1]:8443/b"
+        ));
+
+        // Scheme mismatch
+        assert!(!is_same_origin(
+            b"http://example.com/a",
+            b"https://example.com/a"
+        ));
+        // Host / subdomain mismatch
+        assert!(!is_same_origin(
+            b"https://example.com/a",
+            b"https://sub.example.com/a"
+        ));
+        // Port mismatch
+        assert!(!is_same_origin(
+            b"https://example.com/a",
+            b"https://example.com:8443/a"
+        ));
+        assert!(!is_same_origin(
+            b"http://example.com:8080/a",
+            b"http://example.com/a"
+        ));
+        // Opaque / local schemes are never same-origin
+        assert!(!is_same_origin(
+            b"file:///tmp/a.html",
+            b"file:///tmp/a.html"
+        ));
+        assert!(!is_same_origin(
+            b"interos://settings",
+            b"interos://settings"
+        ));
+        assert!(!is_same_origin(b"javascript:alert(1)", b"https://example.com"));
+
+        let mut buf = [0u8; 64];
+        let origin = Origin::parse(b"HTTPS://Api.Example.COM:443/v1").unwrap();
+        let n = origin.format(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"https://api.example.com");
+        assert!(Origin::parse_serialized(b"https://api.example.com/path").is_none());
+        assert!(Origin::parse_serialized(b"https://user@api.example.com").is_none());
+    }
+
+    #[test]
+    fn cors_wildcard_allows_non_credentialed_and_rejects_credentialed() {
+        let req = b"https://app.example.com/page";
+        let target = b"https://api.other.test/data";
+
+        let ok_resp = b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\n\r\n{}";
+        let ok = validate_cors_response(req, target, ok_resp, false);
+        assert_eq!(ok.outcome, CorsOutcome::Allowed);
+        assert!(ok.is_allowed());
+        assert!(ok.is_wildcard);
+        assert!(ok.is_cacheable_for_origin());
+
+        // Wildcard must be rejected when request includes credentials.
+        let cred_req = validate_cors_response(req, target, ok_resp, true);
+        assert_eq!(cred_req.outcome, CorsOutcome::WildcardWithCredentials);
+        assert!(!cred_req.is_allowed());
+
+        // Wildcard combined with Access-Control-Allow-Credentials: true is always rejected.
+        let bad_server = b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Credentials: true\r\n\r\n{}";
+        assert_eq!(
+            validate_cors_response(req, target, bad_server, false).outcome,
+            CorsOutcome::WildcardWithCredentials
+        );
+        assert_eq!(
+            validate_cors_response(req, target, bad_server, true).outcome,
+            CorsOutcome::WildcardWithCredentials
+        );
+    }
+
+    #[test]
+    fn cors_exact_origin_allow_deny_and_vary_and_methods() {
+        let req = b"https://app.example.com:443/home";
+        let target = b"https://api.example.com/items";
+
+        let exact_with_vary = b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: https://app.example.com\r\nAccess-Control-Allow-Credentials: true\r\nVary: Accept-Encoding, Origin\r\nAccess-Control-Allow-Methods: GET, POST, DELETE\r\n\r\n[]";
+        let report = validate_cors_response(req, target, exact_with_vary, true);
+        assert_eq!(report.outcome, CorsOutcome::Allowed);
+        assert!(report.is_allowed());
+        assert!(report.allow_credentials);
+        assert!(report.vary_origin);
+        assert!(report.is_cacheable_for_origin());
+
+        // Missing Vary: Origin makes a specific-origin response non-cacheable across origins.
+        let no_vary = b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: https://app.example.com\r\n\r\n[]";
+        let no_vary_report = validate_cors_response(req, target, no_vary, false);
+        assert_eq!(no_vary_report.outcome, CorsOutcome::Allowed);
+        assert!(!no_vary_report.vary_origin);
+        assert!(!no_vary_report.is_cacheable_for_origin());
+
+        // Credentialed request without ACAC: true (or wrong case) is denied.
+        assert_eq!(
+            validate_cors_response(req, target, no_vary, true).outcome,
+            CorsOutcome::CredentialsNotAllowed
+        );
+        let wrong_case_acac = b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: https://app.example.com\r\nAccess-Control-Allow-Credentials: True\r\n\r\n";
+        assert_eq!(
+            validate_cors_response(req, target, wrong_case_acac, true).outcome,
+            CorsOutcome::CredentialsNotAllowed
+        );
+
+        // Origin mismatch, missing header, and multiple ACAO headers are denied.
+        let mismatch = b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: https://other.example.com\r\n\r\n";
+        assert_eq!(
+            validate_cors_response(req, target, mismatch, false).outcome,
+            CorsOutcome::OriginMismatch
+        );
+        let missing = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n";
+        assert_eq!(
+            validate_cors_response(req, target, missing, false).outcome,
+            CorsOutcome::MissingAllowOrigin
+        );
+        let multi = b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: https://app.example.com\r\nAccess-Control-Allow-Origin: https://other.test\r\n\r\n";
+        assert_eq!(
+            validate_cors_response(req, target, multi, false).outcome,
+            CorsOutcome::MultipleAllowOrigin
+        );
+
+        // Same-origin bypasses CORS header requirement.
+        assert_eq!(
+            validate_cors_response(req, b"https://app.example.com/api", missing, true).outcome,
+            CorsOutcome::SameOrigin
+        );
+
+        // Preflight method checks.
+        assert_eq!(
+            validate_cors_preflight(req, target, b"DELETE", exact_with_vary, true).outcome,
+            CorsOutcome::Allowed
+        );
+        assert_eq!(
+            validate_cors_preflight(req, target, b"PATCH", exact_with_vary, true).outcome,
+            CorsOutcome::MethodNotAllowed
+        );
+        let wildcard_methods = b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: https://app.example.com\r\nAccess-Control-Allow-Credentials: true\r\nAccess-Control-Allow-Methods: *\r\n\r\n";
+        assert_eq!(
+            validate_cors_preflight(req, target, b"PUT", wildcard_methods, true).outcome,
+            CorsOutcome::MethodNotAllowed
+        );
+        assert_eq!(
+            validate_cors_preflight(req, target, b"PUT", wildcard_methods, false).outcome,
+            CorsOutcome::Allowed
         );
     }
 }
