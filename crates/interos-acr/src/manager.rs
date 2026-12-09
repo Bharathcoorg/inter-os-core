@@ -14,7 +14,10 @@ use interos_android_format::apk::{is_valid_package_name, AcrAuditStatus, ApkPack
 use interos_android_format::dex::DexPackage;
 use interos_android_format::manifest::AndroidManifest;
 use interos_android_format::resources::ResourceTable;
-pub use interos_android_format::manifest::{DeclaredComponent, DeclaredComponents};
+pub use interos_android_format::manifest::{
+    DeclaredComponent, DeclaredComponents, ProviderDeclaration, ReceiverDeclaration,
+    ServiceDeclaration,
+};
 use crate::runtime::{DalvikVmError, DalvikVmState};
 use crate::looper::{Choreographer, Looper, TaskRecord};
 use crate::framework::ActivityLifecycleState;
@@ -50,6 +53,18 @@ pub enum AcrError {
     ActivityNotDeclared,
     /// The application's activity defines no `onCreate` to run.
     LifecycleMethodMissing,
+    /// The requested service, receiver, or provider is not declared in the
+    /// application's manifest.
+    ComponentNotDeclared,
+    /// The manifest declares the component, but none of the application's DEX
+    /// files define its class.
+    ComponentClassNotFound,
+    /// The declared component has `android:enabled="false"`.
+    ComponentDisabled,
+    /// A cross-app caller attempted to access a component that is not exported.
+    ComponentNotExported,
+    /// The caller lacks the permission required by the target component.
+    PermissionDenied,
 }
 
 /// The private directory an application keeps its own files in.
@@ -144,6 +159,130 @@ pub struct ActivityLifecycleOutcome {
     pub on_create: LifecycleStepOutcome,
     pub on_start: LifecycleStepOutcome,
     pub on_resume: LifecycleStepOutcome,
+}
+
+/// Identifies who is invoking an application component (Service, BroadcastReceiver,
+/// or ContentProvider).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComponentCaller {
+    /// Platform/system caller (bypasses `exported` and app-level permission checks).
+    System,
+    /// An application instance managed by [`AcrManager`].
+    App(u32),
+}
+
+/// Lifecycle state of an Android `Service` instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceLifecycleState {
+    Created,
+    Started,
+    Bound,
+    StartedAndBound,
+    Destroyed,
+}
+
+/// Runtime tracking record for a `Service` inside an [`AcrAppInstance`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceRuntimeState {
+    pub class_name: String,
+    pub state: ServiceLifecycleState,
+    pub started: bool,
+    pub bind_count: u32,
+    pub start_count: u32,
+}
+
+/// Outcome of [`AcrManager::start_service`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceStartOutcome {
+    pub class_name: String,
+    pub on_create: Option<LifecycleStepOutcome>,
+    pub on_start_command: LifecycleStepOutcome,
+    pub state: ServiceLifecycleState,
+    pub start_count: u32,
+    pub bind_count: u32,
+}
+
+/// Outcome of [`AcrManager::bind_service`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceBindOutcome {
+    pub class_name: String,
+    pub on_create: Option<LifecycleStepOutcome>,
+    pub on_bind: LifecycleStepOutcome,
+    pub state: ServiceLifecycleState,
+    pub started: bool,
+    pub bind_count: u32,
+}
+
+/// Outcome of [`AcrManager::stop_service`] or [`AcrManager::unbind_service`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceStopOutcome {
+    pub class_name: String,
+    pub stopped: bool,
+    pub destroyed: bool,
+    pub on_destroy: Option<LifecycleStepOutcome>,
+    pub state: ServiceLifecycleState,
+}
+
+/// Result of delivering a broadcast to a single `BroadcastReceiver`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiverDispatchResult {
+    pub class_name: String,
+    pub on_receive: LifecycleStepOutcome,
+}
+
+/// A declared `BroadcastReceiver` that matched a broadcast action but was denied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiverDenial {
+    pub class_name: String,
+    pub reason: AcrError,
+}
+
+/// Outcome of [`AcrManager::send_broadcast`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BroadcastDispatchOutcome {
+    pub action: String,
+    pub delivered: Vec<ReceiverDispatchResult>,
+    pub denied: Vec<ReceiverDenial>,
+}
+
+/// Runtime tracking record for an initialized `ContentProvider`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderRuntimeState {
+    pub class_name: String,
+    pub authorities: Vec<String>,
+    pub initialized: bool,
+    pub query_count: u32,
+    pub insert_count: u32,
+    pub delete_count: u32,
+}
+
+/// Outcome of [`AcrManager::acquire_provider`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderAcquireOutcome {
+    pub class_name: String,
+    pub authority: String,
+    pub on_create: Option<LifecycleStepOutcome>,
+    pub initialized: bool,
+}
+
+/// ContentProvider operation kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderOperation {
+    Query,
+    Insert,
+    Delete,
+}
+
+/// Outcome of [`AcrManager::query_provider`], [`AcrManager::insert_provider`],
+/// or [`AcrManager::delete_provider`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderAccessOutcome {
+    pub class_name: String,
+    pub authority: String,
+    pub operation: ProviderOperation,
+    pub on_create: Option<LifecycleStepOutcome>,
+    pub operation_outcome: LifecycleStepOutcome,
+    pub return_value: u32,
 }
 
 /// The DEX files an application runs.
@@ -540,6 +679,13 @@ pub struct AcrAppInstance {
     /// application has to be able to say whether the application asked for
     /// it, and the audit is the only thing that can answer that.
     pub granted_permissions: Vec<String>,
+    /// The services, broadcast receivers, and content providers declared by
+    /// this application's manifest.
+    pub declared_components: DeclaredComponents,
+    /// Active and started/bound service instances tracked by canonical DEX class name.
+    pub services: BTreeMap<String, ServiceRuntimeState>,
+    /// Initialized content provider instances tracked by canonical DEX class name.
+    pub providers: BTreeMap<String, ProviderRuntimeState>,
 }
 
 impl AcrAppInstance {
@@ -599,6 +745,9 @@ impl AcrAppInstance {
             resource_table: None,
             data_dir,
             granted_permissions: Vec::new(),
+            declared_components: DeclaredComponents::default(),
+            services: BTreeMap::new(),
+            providers: BTreeMap::new(),
         }
     }
 
@@ -798,6 +947,7 @@ impl AcrManager {
         // application's own directory.
         instance.grant_permissions(profile.granted_permissions.clone());
         instance.vm.set_private_data_dir(data_dir);
+        instance.declared_components = apk.manifest.declared_components();
 
         self.apps.insert(pid, instance);
         self.active_pid = Some(pid);
@@ -947,6 +1097,697 @@ impl AcrManager {
         self.active_pid = Some(pid);
         true
     }
+
+    /// Starts a declared `Service` in `target_pid`, enforcing `enabled`,
+    /// `exported`, and permission checks and running `onCreate` (if not yet
+    /// created) followed by `onStartCommand` in the DEX runtime.
+    pub fn start_service(
+        &mut self,
+        caller: ComponentCaller,
+        target_pid: u32,
+        service_name: &str,
+    ) -> Result<ServiceStartOutcome, AcrError> {
+        let decl = {
+            let target = self.apps.get(&target_pid).ok_or(AcrError::AppNotFound)?;
+            target
+                .declared_components
+                .services
+                .iter()
+                .find(|s| s.matches(service_name))
+                .cloned()
+                .ok_or(AcrError::ComponentNotDeclared)?
+        };
+        if !decl.is_enabled() {
+            return Err(AcrError::ComponentDisabled);
+        }
+        authorize_component_caller(
+            &self.apps,
+            caller,
+            target_pid,
+            decl.is_exported(),
+            decl.permission.as_deref(),
+        )?;
+
+        let app = self.apps.get_mut(&target_pid).ok_or(AcrError::AppNotFound)?;
+        let already_created = app
+            .services
+            .get(&decl.class_name)
+            .map(|s| s.state != ServiceLifecycleState::Destroyed)
+            .unwrap_or(false);
+
+        let on_create = if !already_created {
+            let dex = find_component_dex(
+                &app.parsed_dex,
+                &app.secondary_dex,
+                &decl.class_name,
+                Some("onCreate"),
+            )?;
+            let (step, _) =
+                invoke_optional_component_method(&mut app.vm, dex, &decl.class_name, "onCreate")?;
+            Some(step)
+        } else {
+            None
+        };
+
+        let dex = find_component_dex(
+            &app.parsed_dex,
+            &app.secondary_dex,
+            &decl.class_name,
+            Some("onStartCommand"),
+        )?;
+        let (on_start_command, _) = invoke_optional_component_method(
+            &mut app.vm,
+            dex,
+            &decl.class_name,
+            "onStartCommand",
+        )?;
+
+        let entry = app
+            .services
+            .entry(decl.class_name.clone())
+            .or_insert_with(|| ServiceRuntimeState {
+                class_name: decl.class_name.clone(),
+                state: ServiceLifecycleState::Created,
+                started: false,
+                bind_count: 0,
+                start_count: 0,
+            });
+        entry.started = true;
+        entry.start_count = entry.start_count.saturating_add(1);
+        entry.state = if entry.bind_count > 0 {
+            ServiceLifecycleState::StartedAndBound
+        } else {
+            ServiceLifecycleState::Started
+        };
+
+        Ok(ServiceStartOutcome {
+            class_name: decl.class_name,
+            on_create,
+            on_start_command,
+            state: entry.state,
+            start_count: entry.start_count,
+            bind_count: entry.bind_count,
+        })
+    }
+
+    /// Binds to a declared `Service` in `target_pid`, enforcing `enabled`,
+    /// `exported`, and permission checks and running `onCreate` (if not yet
+    /// created) followed by `onBind` in the DEX runtime.
+    pub fn bind_service(
+        &mut self,
+        caller: ComponentCaller,
+        target_pid: u32,
+        service_name: &str,
+    ) -> Result<ServiceBindOutcome, AcrError> {
+        let decl = {
+            let target = self.apps.get(&target_pid).ok_or(AcrError::AppNotFound)?;
+            target
+                .declared_components
+                .services
+                .iter()
+                .find(|s| s.matches(service_name))
+                .cloned()
+                .ok_or(AcrError::ComponentNotDeclared)?
+        };
+        if !decl.is_enabled() {
+            return Err(AcrError::ComponentDisabled);
+        }
+        authorize_component_caller(
+            &self.apps,
+            caller,
+            target_pid,
+            decl.is_exported(),
+            decl.permission.as_deref(),
+        )?;
+
+        let app = self.apps.get_mut(&target_pid).ok_or(AcrError::AppNotFound)?;
+        let already_created = app
+            .services
+            .get(&decl.class_name)
+            .map(|s| s.state != ServiceLifecycleState::Destroyed)
+            .unwrap_or(false);
+
+        let on_create = if !already_created {
+            let dex = find_component_dex(
+                &app.parsed_dex,
+                &app.secondary_dex,
+                &decl.class_name,
+                Some("onCreate"),
+            )?;
+            let (step, _) =
+                invoke_optional_component_method(&mut app.vm, dex, &decl.class_name, "onCreate")?;
+            Some(step)
+        } else {
+            None
+        };
+
+        let dex = find_component_dex(
+            &app.parsed_dex,
+            &app.secondary_dex,
+            &decl.class_name,
+            Some("onBind"),
+        )?;
+        let (on_bind, _) =
+            invoke_optional_component_method(&mut app.vm, dex, &decl.class_name, "onBind")?;
+
+        let entry = app
+            .services
+            .entry(decl.class_name.clone())
+            .or_insert_with(|| ServiceRuntimeState {
+                class_name: decl.class_name.clone(),
+                state: ServiceLifecycleState::Created,
+                started: false,
+                bind_count: 0,
+                start_count: 0,
+            });
+        entry.bind_count = entry.bind_count.checked_add(1).ok_or(AcrError::OutOfMemory)?;
+        entry.state = if entry.started {
+            ServiceLifecycleState::StartedAndBound
+        } else {
+            ServiceLifecycleState::Bound
+        };
+
+        Ok(ServiceBindOutcome {
+            class_name: decl.class_name,
+            on_create,
+            on_bind,
+            state: entry.state,
+            started: entry.started,
+            bind_count: entry.bind_count,
+        })
+    }
+
+    /// Stops a declared `Service` in `target_pid`. If no active bindings remain,
+    /// invokes `onDestroy` in the DEX runtime and removes the active service state.
+    pub fn stop_service(
+        &mut self,
+        caller: ComponentCaller,
+        target_pid: u32,
+        service_name: &str,
+    ) -> Result<ServiceStopOutcome, AcrError> {
+        let decl = {
+            let target = self.apps.get(&target_pid).ok_or(AcrError::AppNotFound)?;
+            target
+                .declared_components
+                .services
+                .iter()
+                .find(|s| s.matches(service_name))
+                .cloned()
+                .ok_or(AcrError::ComponentNotDeclared)?
+        };
+        if !decl.is_enabled() {
+            return Err(AcrError::ComponentDisabled);
+        }
+        authorize_component_caller(
+            &self.apps,
+            caller,
+            target_pid,
+            decl.is_exported(),
+            decl.permission.as_deref(),
+        )?;
+
+        let app = self.apps.get_mut(&target_pid).ok_or(AcrError::AppNotFound)?;
+        let Some(existing) = app.services.get_mut(&decl.class_name) else {
+            return Ok(ServiceStopOutcome {
+                class_name: decl.class_name,
+                stopped: false,
+                destroyed: false,
+                on_destroy: None,
+                state: ServiceLifecycleState::Destroyed,
+            });
+        };
+
+        if !existing.started && existing.bind_count == 0 {
+            app.services.remove(&decl.class_name);
+            return Ok(ServiceStopOutcome {
+                class_name: decl.class_name,
+                stopped: false,
+                destroyed: false,
+                on_destroy: None,
+                state: ServiceLifecycleState::Destroyed,
+            });
+        }
+
+        existing.started = false;
+        if existing.bind_count > 0 {
+            existing.state = ServiceLifecycleState::Bound;
+            return Ok(ServiceStopOutcome {
+                class_name: decl.class_name,
+                stopped: true,
+                destroyed: false,
+                on_destroy: None,
+                state: ServiceLifecycleState::Bound,
+            });
+        }
+
+        let dex = find_component_dex(
+            &app.parsed_dex,
+            &app.secondary_dex,
+            &decl.class_name,
+            Some("onDestroy"),
+        )?;
+        let (on_destroy, _) =
+            invoke_optional_component_method(&mut app.vm, dex, &decl.class_name, "onDestroy")?;
+        app.services.remove(&decl.class_name);
+
+        Ok(ServiceStopOutcome {
+            class_name: decl.class_name,
+            stopped: true,
+            destroyed: true,
+            on_destroy: Some(on_destroy),
+            state: ServiceLifecycleState::Destroyed,
+        })
+    }
+
+    /// Releases one binding to a declared `Service` in `target_pid`. If the
+    /// service is neither started nor bound afterward, runs `onDestroy`.
+    pub fn unbind_service(
+        &mut self,
+        caller: ComponentCaller,
+        target_pid: u32,
+        service_name: &str,
+    ) -> Result<ServiceStopOutcome, AcrError> {
+        let decl = {
+            let target = self.apps.get(&target_pid).ok_or(AcrError::AppNotFound)?;
+            target
+                .declared_components
+                .services
+                .iter()
+                .find(|s| s.matches(service_name))
+                .cloned()
+                .ok_or(AcrError::ComponentNotDeclared)?
+        };
+        authorize_component_caller(
+            &self.apps,
+            caller,
+            target_pid,
+            decl.is_exported(),
+            decl.permission.as_deref(),
+        )?;
+
+        let app = self.apps.get_mut(&target_pid).ok_or(AcrError::AppNotFound)?;
+        let Some(existing) = app.services.get_mut(&decl.class_name) else {
+            return Ok(ServiceStopOutcome {
+                class_name: decl.class_name,
+                stopped: false,
+                destroyed: false,
+                on_destroy: None,
+                state: ServiceLifecycleState::Destroyed,
+            });
+        };
+
+        existing.bind_count = existing.bind_count.saturating_sub(1);
+        if existing.bind_count == 0 && !existing.started {
+            let dex = find_component_dex(
+                &app.parsed_dex,
+                &app.secondary_dex,
+                &decl.class_name,
+                Some("onDestroy"),
+            )?;
+            let (on_destroy, _) =
+                invoke_optional_component_method(&mut app.vm, dex, &decl.class_name, "onDestroy")?;
+            app.services.remove(&decl.class_name);
+            return Ok(ServiceStopOutcome {
+                class_name: decl.class_name,
+                stopped: true,
+                destroyed: true,
+                on_destroy: Some(on_destroy),
+                state: ServiceLifecycleState::Destroyed,
+            });
+        }
+
+        existing.state = if existing.bind_count > 0 && existing.started {
+            ServiceLifecycleState::StartedAndBound
+        } else if existing.bind_count > 0 {
+            ServiceLifecycleState::Bound
+        } else {
+            ServiceLifecycleState::Started
+        };
+
+        Ok(ServiceStopOutcome {
+            class_name: decl.class_name,
+            stopped: false,
+            destroyed: false,
+            on_destroy: None,
+            state: existing.state,
+        })
+    }
+
+    /// Dispatches a broadcast to matching `BroadcastReceiver` declarations in
+    /// `target_pid`, enforcing `enabled`, `exported`, and permission checks and
+    /// executing `onReceive` in the DEX runtime.
+    ///
+    /// When `receiver_name` is `Some`, an explicit broadcast is sent to that
+    /// receiver (failing with `ComponentNotDeclared` / `ComponentNotExported` /
+    /// `PermissionDenied` on mismatch or denial). When `receiver_name` is `None`,
+    /// an implicit broadcast is matched against `intent_filters` for `action`
+    /// and records both `delivered` and `denied` receivers.
+    pub fn send_broadcast(
+        &mut self,
+        caller: ComponentCaller,
+        target_pid: u32,
+        action: &str,
+        receiver_name: Option<&str>,
+    ) -> Result<BroadcastDispatchOutcome, AcrError> {
+        if let ComponentCaller::App(caller_pid) = caller {
+            if !self.apps.contains_key(&caller_pid) {
+                return Err(AcrError::AppNotFound);
+            }
+        }
+
+        let candidates: Vec<ReceiverDeclaration> = {
+            let target = self.apps.get(&target_pid).ok_or(AcrError::AppNotFound)?;
+            if let Some(explicit) = receiver_name {
+                let decl = target
+                    .declared_components
+                    .receivers
+                    .iter()
+                    .find(|r| r.matches(explicit))
+                    .cloned()
+                    .ok_or(AcrError::ComponentNotDeclared)?;
+                alloc::vec![decl]
+            } else {
+                target
+                    .declared_components
+                    .receivers
+                    .iter()
+                    .filter(|r| {
+                        r.intent_filters
+                            .iter()
+                            .any(|f| f.actions.iter().any(|a| a == action))
+                    })
+                    .cloned()
+                    .collect()
+            }
+        };
+
+        let is_explicit = receiver_name.is_some();
+        let mut delivered = Vec::new();
+        let mut denied = Vec::new();
+
+        for decl in candidates {
+            if !decl.is_enabled() {
+                if is_explicit {
+                    return Err(AcrError::ComponentDisabled);
+                }
+                denied.push(ReceiverDenial {
+                    class_name: decl.class_name,
+                    reason: AcrError::ComponentDisabled,
+                });
+                continue;
+            }
+
+            if let Err(reason) = authorize_component_caller(
+                &self.apps,
+                caller,
+                target_pid,
+                decl.is_exported(),
+                decl.permission.as_deref(),
+            ) {
+                if is_explicit {
+                    return Err(reason);
+                }
+                denied.push(ReceiverDenial {
+                    class_name: decl.class_name,
+                    reason,
+                });
+                continue;
+            }
+
+            let app = self.apps.get_mut(&target_pid).ok_or(AcrError::AppNotFound)?;
+            let dex = find_component_dex(
+                &app.parsed_dex,
+                &app.secondary_dex,
+                &decl.class_name,
+                Some("onReceive"),
+            )?;
+            let (on_receive, _) =
+                invoke_required_component_method(&mut app.vm, dex, &decl.class_name, "onReceive")?;
+            delivered.push(ReceiverDispatchResult {
+                class_name: decl.class_name,
+                on_receive,
+            });
+        }
+
+        Ok(BroadcastDispatchOutcome {
+            action: String::from(action),
+            delivered,
+            denied,
+        })
+    }
+
+    /// Acquires and initializes (via `onCreate`) a `ContentProvider` matching
+    /// `authority` in `target_pid`, enforcing `enabled` and `exported` checks.
+    pub fn acquire_provider(
+        &mut self,
+        caller: ComponentCaller,
+        target_pid: u32,
+        authority: &str,
+    ) -> Result<ProviderAcquireOutcome, AcrError> {
+        let decl = {
+            let target = self.apps.get(&target_pid).ok_or(AcrError::AppNotFound)?;
+            target
+                .declared_components
+                .providers
+                .iter()
+                .find(|p| p.authorities.iter().any(|a| a == authority))
+                .cloned()
+                .ok_or(AcrError::ComponentNotDeclared)?
+        };
+        if !decl.is_enabled() {
+            return Err(AcrError::ComponentDisabled);
+        }
+        authorize_component_caller(&self.apps, caller, target_pid, decl.is_exported(), None)?;
+
+        let app = self.apps.get_mut(&target_pid).ok_or(AcrError::AppNotFound)?;
+        let on_create = ensure_provider_initialized(app, &decl)?;
+
+        Ok(ProviderAcquireOutcome {
+            class_name: decl.class_name,
+            authority: String::from(authority),
+            on_create,
+            initialized: true,
+        })
+    }
+
+    /// Queries a `ContentProvider` matching `authority` in `target_pid`,
+    /// enforcing `exported` and `read_permission`, initializing `onCreate` if
+    /// needed, and executing `query` in the DEX runtime.
+    pub fn query_provider(
+        &mut self,
+        caller: ComponentCaller,
+        target_pid: u32,
+        authority: &str,
+    ) -> Result<ProviderAccessOutcome, AcrError> {
+        self.access_provider(caller, target_pid, authority, ProviderOperation::Query)
+    }
+
+    /// Inserts into a `ContentProvider` matching `authority` in `target_pid`,
+    /// enforcing `exported` and `write_permission`, initializing `onCreate` if
+    /// needed, and executing `insert` in the DEX runtime.
+    pub fn insert_provider(
+        &mut self,
+        caller: ComponentCaller,
+        target_pid: u32,
+        authority: &str,
+    ) -> Result<ProviderAccessOutcome, AcrError> {
+        self.access_provider(caller, target_pid, authority, ProviderOperation::Insert)
+    }
+
+    /// Deletes from a `ContentProvider` matching `authority` in `target_pid`,
+    /// enforcing `exported` and `write_permission`, initializing `onCreate` if
+    /// needed, and executing `delete` in the DEX runtime.
+    pub fn delete_provider(
+        &mut self,
+        caller: ComponentCaller,
+        target_pid: u32,
+        authority: &str,
+    ) -> Result<ProviderAccessOutcome, AcrError> {
+        self.access_provider(caller, target_pid, authority, ProviderOperation::Delete)
+    }
+
+    fn access_provider(
+        &mut self,
+        caller: ComponentCaller,
+        target_pid: u32,
+        authority: &str,
+        operation: ProviderOperation,
+    ) -> Result<ProviderAccessOutcome, AcrError> {
+        let decl = {
+            let target = self.apps.get(&target_pid).ok_or(AcrError::AppNotFound)?;
+            target
+                .declared_components
+                .providers
+                .iter()
+                .find(|p| p.authorities.iter().any(|a| a == authority))
+                .cloned()
+                .ok_or(AcrError::ComponentNotDeclared)?
+        };
+        if !decl.is_enabled() {
+            return Err(AcrError::ComponentDisabled);
+        }
+        let required_permission = match operation {
+            ProviderOperation::Query => decl.read_permission.as_deref(),
+            ProviderOperation::Insert | ProviderOperation::Delete => {
+                decl.write_permission.as_deref()
+            }
+        };
+        authorize_component_caller(
+            &self.apps,
+            caller,
+            target_pid,
+            decl.is_exported(),
+            required_permission,
+        )?;
+
+        let app = self.apps.get_mut(&target_pid).ok_or(AcrError::AppNotFound)?;
+        let on_create = ensure_provider_initialized(app, &decl)?;
+
+        let method_name = match operation {
+            ProviderOperation::Query => "query",
+            ProviderOperation::Insert => "insert",
+            ProviderOperation::Delete => "delete",
+        };
+        let dex = find_component_dex(
+            &app.parsed_dex,
+            &app.secondary_dex,
+            &decl.class_name,
+            Some(method_name),
+        )?;
+        let (operation_outcome, return_value) =
+            invoke_optional_component_method(&mut app.vm, dex, &decl.class_name, method_name)?;
+
+        if let Some(state) = app.providers.get_mut(&decl.class_name) {
+            match operation {
+                ProviderOperation::Query => state.query_count = state.query_count.saturating_add(1),
+                ProviderOperation::Insert => {
+                    state.insert_count = state.insert_count.saturating_add(1)
+                }
+                ProviderOperation::Delete => {
+                    state.delete_count = state.delete_count.saturating_add(1)
+                }
+            }
+        }
+
+        Ok(ProviderAccessOutcome {
+            class_name: decl.class_name,
+            authority: String::from(authority),
+            operation,
+            on_create,
+            operation_outcome,
+            return_value,
+        })
+    }
+}
+
+fn authorize_component_caller(
+    apps: &BTreeMap<u32, AcrAppInstance>,
+    caller: ComponentCaller,
+    target_pid: u32,
+    is_exported: bool,
+    required_permission: Option<&str>,
+) -> Result<(), AcrError> {
+    match caller {
+        ComponentCaller::System => Ok(()),
+        ComponentCaller::App(caller_pid) => {
+            let caller_app = apps.get(&caller_pid).ok_or(AcrError::AppNotFound)?;
+            if caller_pid == target_pid {
+                return Ok(());
+            }
+            if !is_exported {
+                return Err(AcrError::ComponentNotExported);
+            }
+            if let Some(perm) = required_permission {
+                if !caller_app.granted_permissions.iter().any(|p| p == perm) {
+                    return Err(AcrError::PermissionDenied);
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn find_component_dex<'a>(
+    parsed_dex: &'a Option<DexPackage>,
+    secondary_dex: &'a [DexPackage],
+    class_name: &str,
+    preferred_method: Option<&str>,
+) -> Result<&'a DexPackage, AcrError> {
+    if let Some(method_name) = preferred_method {
+        if let Some(dex) = parsed_dex.iter().chain(secondary_dex.iter()).find(|dex| {
+            dex.methods.iter().any(|m| {
+                m.class_name == class_name && m.method_name == method_name && m.code_offset > 0
+            })
+        }) {
+            return Ok(dex);
+        }
+    }
+    parsed_dex
+        .iter()
+        .chain(secondary_dex.iter())
+        .find(|dex| dex_defines_class(dex, class_name))
+        .ok_or(AcrError::ComponentClassNotFound)
+}
+
+fn invoke_optional_component_method(
+    vm: &mut DalvikVmState,
+    dex: &DexPackage,
+    class_name: &str,
+    method_name: &str,
+) -> Result<(LifecycleStepOutcome, u32), AcrError> {
+    match vm.invoke_method(dex, class_name, method_name) {
+        Ok(val) => Ok((LifecycleStepOutcome::ApplicationCode, val)),
+        Err(DalvikVmError::MethodNotFound) => Ok((LifecycleStepOutcome::FrameworkDefault, 0)),
+        Err(_) => Err(AcrError::MethodExecutionFailed),
+    }
+}
+
+fn invoke_required_component_method(
+    vm: &mut DalvikVmState,
+    dex: &DexPackage,
+    class_name: &str,
+    method_name: &str,
+) -> Result<(LifecycleStepOutcome, u32), AcrError> {
+    match vm.invoke_method(dex, class_name, method_name) {
+        Ok(val) => Ok((LifecycleStepOutcome::ApplicationCode, val)),
+        Err(DalvikVmError::MethodNotFound) => Err(AcrError::LifecycleMethodMissing),
+        Err(_) => Err(AcrError::MethodExecutionFailed),
+    }
+}
+
+fn ensure_provider_initialized(
+    app: &mut AcrAppInstance,
+    decl: &ProviderDeclaration,
+) -> Result<Option<LifecycleStepOutcome>, AcrError> {
+    let already_initialized = app
+        .providers
+        .get(&decl.class_name)
+        .map(|p| p.initialized)
+        .unwrap_or(false);
+    if already_initialized {
+        return Ok(None);
+    }
+
+    let dex = find_component_dex(
+        &app.parsed_dex,
+        &app.secondary_dex,
+        &decl.class_name,
+        Some("onCreate"),
+    )?;
+    let (on_create, _) =
+        invoke_optional_component_method(&mut app.vm, dex, &decl.class_name, "onCreate")?;
+    app.providers.insert(
+        decl.class_name.clone(),
+        ProviderRuntimeState {
+            class_name: decl.class_name.clone(),
+            authorities: decl.authorities.clone(),
+            initialized: true,
+            query_count: 0,
+            insert_count: 0,
+            delete_count: 0,
+        },
+    );
+    Ok(Some(on_create))
 }
 
 #[cfg(test)]
@@ -1934,5 +2775,645 @@ mod tests {
                 .is_none(),
             "an activity is not a service, a receiver or a provider"
         );
+    }
+
+    /// Synthesizes a valid Dalvik Executable (`classes.dex`) defining multiple
+    /// classes and methods, each executing `const-string` + `return-void`.
+    fn create_multi_class_test_dex(classes: &[(&str, &[&str])]) -> Vec<u8> {
+        let mut strings: Vec<String> = alloc::vec![
+            String::from("V"),
+            String::from("Ljava/lang/Object;"),
+            String::from("component"),
+        ];
+        let mut intern = |s: &str| -> u32 {
+            if let Some(pos) = strings.iter().position(|existing| existing == s) {
+                pos as u32
+            } else {
+                strings.push(String::from(s));
+                (strings.len() - 1) as u32
+            }
+        };
+
+        let mut class_type_indices = Vec::with_capacity(classes.len());
+        let mut method_entries: Vec<(u16, u32)> = Vec::new();
+        let mut class_method_ranges: Vec<(usize, usize)> = Vec::with_capacity(classes.len());
+
+        for (class_name, methods) in classes {
+            let str_idx = intern(class_name);
+            // type_ids: 0 = "V", 1 = "Ljava/lang/Object;", 2.. = classes
+            let type_idx = (2 + class_type_indices.len()) as u16;
+            class_type_indices.push(str_idx);
+            let start = method_entries.len();
+            for method_name in *methods {
+                let name_idx = intern(method_name);
+                method_entries.push((type_idx, name_idx));
+            }
+            let end = method_entries.len();
+            class_method_ranges.push((start, end));
+        }
+
+        // DEX requires string_ids to be sorted lexicographically? Wait: DexPackage::parse
+        // reads by index directly, and create_lifecycle_test_dex does not sort them.
+        let dex_header_size = 0x70usize;
+        let string_ids_off = dex_header_size;
+        let string_ids_size = strings.len();
+        let type_ids_off = string_ids_off + string_ids_size * 4;
+        let type_ids_size = 2 + class_type_indices.len();
+        let proto_ids_off = type_ids_off + type_ids_size * 4;
+        let proto_ids_size = 1usize;
+        let method_ids_off = proto_ids_off + proto_ids_size * 12;
+        let method_ids_size = method_entries.len();
+        let class_defs_off = method_ids_off + method_ids_size * 8;
+        let class_defs_size = classes.len();
+        let data_off = class_defs_off + class_defs_size * 32;
+
+        let mut dex = alloc::vec![0u8; data_off];
+
+        let mut string_offsets = Vec::with_capacity(strings.len());
+        for s in &strings {
+            let off = dex.len() as u32;
+            string_offsets.push(off);
+            let bytes = s.as_bytes();
+            dex.push(bytes.len() as u8);
+            dex.extend_from_slice(bytes);
+            dex.push(0);
+        }
+        while dex.len() % 4 != 0 {
+            dex.push(0);
+        }
+
+        let mut code_offsets = Vec::with_capacity(method_entries.len());
+        for _ in &method_entries {
+            let code_off = dex.len() as u32;
+            code_offsets.push(code_off);
+            dex.extend_from_slice(&2u16.to_le_bytes()); // registers_size
+            dex.extend_from_slice(&1u16.to_le_bytes()); // ins_size
+            dex.extend_from_slice(&2u16.to_le_bytes()); // outs_size
+            dex.extend_from_slice(&0u16.to_le_bytes()); // tries_size
+            dex.extend_from_slice(&0u32.to_le_bytes()); // debug_info_off
+            dex.extend_from_slice(&4u32.to_le_bytes()); // insns_size = 4
+            dex.extend_from_slice(&[0x1a, 0x00, 0x02, 0x00]); // const-string v0, "component"
+            dex.extend_from_slice(&[0x0e, 0x00, 0x00, 0x00]); // return-void
+        }
+        while dex.len() % 4 != 0 {
+            dex.push(0);
+        }
+
+        let mut class_data_offsets = Vec::with_capacity(classes.len());
+        for &(start, end) in &class_method_ranges {
+            let class_data_off = dex.len() as u32;
+            class_data_offsets.push(class_data_off);
+            dex.push(0); // static_fields_size
+            dex.push(0); // instance_fields_size
+            dex.push((end - start) as u8); // direct_methods_size
+            dex.push(0); // virtual_methods_size
+            for idx in start..end {
+                let diff = if idx == start { idx as u32 } else { 1 };
+                // encode uleb128 for diff
+                let mut val = diff;
+                loop {
+                    let mut byte = (val & 0x7f) as u8;
+                    val >>= 7;
+                    if val != 0 {
+                        byte |= 0x80;
+                    }
+                    dex.push(byte);
+                    if val == 0 {
+                        break;
+                    }
+                }
+                dex.push(1); // access_flags = ACC_PUBLIC
+                let mut coff = code_offsets[idx];
+                loop {
+                    let mut byte = (coff & 0x7f) as u8;
+                    coff >>= 7;
+                    if coff != 0 {
+                        byte |= 0x80;
+                    }
+                    dex.push(byte);
+                    if coff == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let file_size = dex.len() as u32;
+        dex[0..8].copy_from_slice(b"dex\n035\0");
+        dex[32..36].copy_from_slice(&file_size.to_le_bytes());
+        dex[36..40].copy_from_slice(&(dex_header_size as u32).to_le_bytes());
+        dex[40..44].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        dex[56..60].copy_from_slice(&(string_ids_size as u32).to_le_bytes());
+        dex[60..64].copy_from_slice(&(string_ids_off as u32).to_le_bytes());
+        dex[64..68].copy_from_slice(&(type_ids_size as u32).to_le_bytes());
+        dex[68..72].copy_from_slice(&(type_ids_off as u32).to_le_bytes());
+        dex[72..76].copy_from_slice(&(proto_ids_size as u32).to_le_bytes());
+        dex[76..80].copy_from_slice(&(proto_ids_off as u32).to_le_bytes());
+        dex[88..92].copy_from_slice(&(method_ids_size as u32).to_le_bytes());
+        dex[92..96].copy_from_slice(&(method_ids_off as u32).to_le_bytes());
+        dex[96..100].copy_from_slice(&(class_defs_size as u32).to_le_bytes());
+        dex[100..104].copy_from_slice(&(class_defs_off as u32).to_le_bytes());
+        dex[104..108].copy_from_slice(&(file_size - data_off as u32).to_le_bytes());
+        dex[108..112].copy_from_slice(&(data_off as u32).to_le_bytes());
+
+        for (i, off) in string_offsets.iter().enumerate() {
+            let pos = string_ids_off + i * 4;
+            dex[pos..pos + 4].copy_from_slice(&off.to_le_bytes());
+        }
+        dex[type_ids_off..type_ids_off + 4].copy_from_slice(&0u32.to_le_bytes());
+        dex[type_ids_off + 4..type_ids_off + 8].copy_from_slice(&1u32.to_le_bytes());
+        for (i, &s_idx) in class_type_indices.iter().enumerate() {
+            let pos = type_ids_off + (2 + i) * 4;
+            dex[pos..pos + 4].copy_from_slice(&s_idx.to_le_bytes());
+        }
+        // proto_id[0] = ()V -> all zeros
+        for (i, &(class_idx, name_idx)) in method_entries.iter().enumerate() {
+            let pos = method_ids_off + i * 8;
+            dex[pos..pos + 2].copy_from_slice(&class_idx.to_le_bytes());
+            dex[pos + 2..pos + 4].copy_from_slice(&0u16.to_le_bytes());
+            dex[pos + 4..pos + 8].copy_from_slice(&name_idx.to_le_bytes());
+        }
+        for (i, &class_data_off) in class_data_offsets.iter().enumerate() {
+            let pos = class_defs_off + i * 32;
+            let type_idx = (2 + i) as u32;
+            dex[pos..pos + 4].copy_from_slice(&type_idx.to_le_bytes());
+            dex[pos + 4..pos + 8].copy_from_slice(&1u32.to_le_bytes());
+            dex[pos + 8..pos + 12].copy_from_slice(&1u32.to_le_bytes());
+            dex[pos + 24..pos + 28].copy_from_slice(&class_data_off.to_le_bytes());
+        }
+
+        let mut a: u32 = 1;
+        let mut b: u32 = 0;
+        for &byte in &dex[12..] {
+            a = (a + byte as u32) % 65521;
+            b = (b + a) % 65521;
+        }
+        let checksum = (b << 16) | a;
+        dex[8..12].copy_from_slice(&checksum.to_le_bytes());
+
+        dex
+    }
+
+    #[test]
+    fn service_lifecycle_start_bind_stop_unbind_runs_dex_methods_and_tracks_state() {
+        use interos_android_format::apk::FixtureComponent;
+
+        let package = "org.example.services";
+        let dex = create_multi_class_test_dex(&[
+            ("Lorg/example/services/MainActivity;", &["onCreate"]),
+            (
+                "Lorg/example/services/SyncService;",
+                &["onCreate", "onStartCommand", "onBind", "onDestroy"],
+            ),
+        ]);
+        let apk = interos_android_format::apk::create_signed_test_apk_with_components(
+            package,
+            &[],
+            &dex,
+            &[FixtureComponent::Service {
+                name: ".SyncService",
+                permission: None,
+                exported: Some(true),
+                intent_filter: true,
+            }],
+        );
+
+        let mut manager = AcrManager::new();
+        let pid = manager
+            .install_and_launch(&apk, 1, 1024 * 1024)
+            .expect("service host APK launches");
+
+        // 1. start_service runs onCreate + onStartCommand
+        let start1 = manager
+            .start_service(ComponentCaller::App(pid), pid, ".SyncService")
+            .expect("start_service succeeds");
+        assert_eq!(start1.on_create, Some(LifecycleStepOutcome::ApplicationCode));
+        assert_eq!(start1.on_start_command, LifecycleStepOutcome::ApplicationCode);
+        assert_eq!(start1.state, ServiceLifecycleState::Started);
+        assert_eq!(start1.start_count, 1);
+
+        // 2. Second start_service does not re-run onCreate
+        let start2 = manager
+            .start_service(ComponentCaller::App(pid), pid, "org.example.services.SyncService")
+            .expect("second start_service succeeds");
+        assert_eq!(start2.on_create, None);
+        assert_eq!(start2.on_start_command, LifecycleStepOutcome::ApplicationCode);
+        assert_eq!(start2.start_count, 2);
+
+        // 3. bind_service transitions Started -> StartedAndBound
+        let bind1 = manager
+            .bind_service(ComponentCaller::App(pid), pid, ".SyncService")
+            .expect("bind_service succeeds");
+        assert_eq!(bind1.on_create, None);
+        assert_eq!(bind1.on_bind, LifecycleStepOutcome::ApplicationCode);
+        assert_eq!(bind1.state, ServiceLifecycleState::StartedAndBound);
+        assert_eq!(bind1.bind_count, 1);
+
+        // 4. stop_service while bound stops started flag without destroying
+        let stop_while_bound = manager
+            .stop_service(ComponentCaller::App(pid), pid, ".SyncService")
+            .expect("stop_service while bound succeeds");
+        assert!(stop_while_bound.stopped);
+        assert!(!stop_while_bound.destroyed);
+        assert_eq!(stop_while_bound.on_destroy, None);
+        assert_eq!(stop_while_bound.state, ServiceLifecycleState::Bound);
+
+        // 5. unbind_service drops bind_count to 0 and runs onDestroy
+        let unbind1 = manager
+            .unbind_service(ComponentCaller::App(pid), pid, ".SyncService")
+            .expect("unbind_service succeeds");
+        assert!(unbind1.destroyed);
+        assert_eq!(unbind1.on_destroy, Some(LifecycleStepOutcome::ApplicationCode));
+        assert_eq!(unbind1.state, ServiceLifecycleState::Destroyed);
+        assert!(
+            !manager.apps.get(&pid).unwrap().services.contains_key("Lorg/example/services/SyncService;")
+        );
+    }
+
+    #[test]
+    fn service_access_enforces_exported_and_permission_checks() {
+        use interos_android_format::apk::FixtureComponent;
+
+        let target_pkg = "org.example.targetsvc";
+        let target_dex = create_multi_class_test_dex(&[
+            ("Lorg/example/targetsvc/MainActivity;", &["onCreate"]),
+            (
+                "Lorg/example/targetsvc/PrivateService;",
+                &["onCreate", "onStartCommand"],
+            ),
+            (
+                "Lorg/example/targetsvc/ProtectedService;",
+                &["onCreate", "onStartCommand", "onBind", "onDestroy"],
+            ),
+        ]);
+        let target_apk = interos_android_format::apk::create_signed_test_apk_with_components(
+            target_pkg,
+            &[],
+            &target_dex,
+            &[
+                FixtureComponent::Service {
+                    name: ".PrivateService",
+                    permission: None,
+                    exported: Some(false),
+                    intent_filter: false,
+                },
+                FixtureComponent::Service {
+                    name: ".ProtectedService",
+                    permission: Some("android.permission.INTERNET"),
+                    exported: Some(true),
+                    intent_filter: true,
+                },
+            ],
+        );
+
+        let caller_no_perm_dex = create_multi_class_test_dex(&[(
+            "Lorg/example/callernoperm/MainActivity;",
+            &["onCreate"],
+        )]);
+        let caller_no_perm_apk = interos_android_format::apk::create_signed_test_apk_with_dex(
+            "org.example.callernoperm",
+            &[],
+            &caller_no_perm_dex,
+        );
+
+        let caller_with_perm_dex = create_multi_class_test_dex(&[(
+            "Lorg/example/callerperm/MainActivity;",
+            &["onCreate"],
+        )]);
+        let caller_with_perm_apk = interos_android_format::apk::create_signed_test_apk_with_dex(
+            "org.example.callerperm",
+            &["android.permission.INTERNET"],
+            &caller_with_perm_dex,
+        );
+
+        let mut manager = AcrManager::new();
+        let target_pid = manager.install_and_launch(&target_apk, 1, 1024 * 1024).unwrap();
+        let caller_no_perm_pid = manager
+            .install_and_launch(&caller_no_perm_apk, 2, 1024 * 1024)
+            .unwrap();
+        let caller_with_perm_pid = manager
+            .install_and_launch(&caller_with_perm_apk, 3, 1024 * 1024)
+            .unwrap();
+
+        // Cross-app access to unexported service is denied
+        assert_eq!(
+            manager.start_service(
+                ComponentCaller::App(caller_with_perm_pid),
+                target_pid,
+                ".PrivateService",
+            ),
+            Err(AcrError::ComponentNotExported)
+        );
+        // Same-app access to unexported service succeeds
+        assert!(manager
+            .start_service(ComponentCaller::App(target_pid), target_pid, ".PrivateService")
+            .is_ok());
+
+        // Cross-app access to permission-protected service without permission is denied
+        assert_eq!(
+            manager.bind_service(
+                ComponentCaller::App(caller_no_perm_pid),
+                target_pid,
+                ".ProtectedService",
+            ),
+            Err(AcrError::PermissionDenied)
+        );
+        // Cross-app access with granted permission succeeds
+        let bound = manager
+            .bind_service(
+                ComponentCaller::App(caller_with_perm_pid),
+                target_pid,
+                ".ProtectedService",
+            )
+            .expect("caller holding required permission can bind");
+        assert_eq!(bound.state, ServiceLifecycleState::Bound);
+
+        // Undeclared service is rejected
+        assert_eq!(
+            manager.start_service(ComponentCaller::System, target_pid, ".MissingService"),
+            Err(AcrError::ComponentNotDeclared)
+        );
+    }
+
+    #[test]
+    fn broadcast_receiver_dispatches_on_receive_and_enforces_exported_and_permissions() {
+        use interos_android_format::apk::FixtureComponent;
+
+        let target_pkg = "org.example.receivers";
+        let target_dex = create_multi_class_test_dex(&[
+            ("Lorg/example/receivers/MainActivity;", &["onCreate"]),
+            ("Lorg/example/receivers/BootReceiver;", &["onReceive"]),
+            ("Lorg/example/receivers/PrivateReceiver;", &["onReceive"]),
+        ]);
+        let target_apk = interos_android_format::apk::create_signed_test_apk_with_components(
+            target_pkg,
+            &[],
+            &target_dex,
+            &[
+                FixtureComponent::Receiver {
+                    name: ".BootReceiver",
+                    permission: Some("android.permission.CAMERA"),
+                    exported: Some(true),
+                    intent_filter: true,
+                },
+                FixtureComponent::Receiver {
+                    name: ".PrivateReceiver",
+                    permission: None,
+                    exported: Some(false),
+                    intent_filter: true,
+                },
+            ],
+        );
+
+        let caller_no_perm_dex = create_multi_class_test_dex(&[(
+            "Lorg/example/bcastnoperm/MainActivity;",
+            &["onCreate"],
+        )]);
+        let caller_no_perm_apk = interos_android_format::apk::create_signed_test_apk_with_dex(
+            "org.example.bcastnoperm",
+            &[],
+            &caller_no_perm_dex,
+        );
+
+        let caller_with_perm_dex = create_multi_class_test_dex(&[(
+            "Lorg/example/bcastperm/MainActivity;",
+            &["onCreate"],
+        )]);
+        let caller_with_perm_apk = interos_android_format::apk::create_signed_test_apk_with_dex(
+            "org.example.bcastperm",
+            &["android.permission.CAMERA"],
+            &caller_with_perm_dex,
+        );
+
+        let mut manager = AcrManager::new();
+        let target_pid = manager.install_and_launch(&target_apk, 1, 1024 * 1024).unwrap();
+        let no_perm_pid = manager
+            .install_and_launch(&caller_no_perm_apk, 2, 1024 * 1024)
+            .unwrap();
+        let with_perm_pid = manager
+            .install_and_launch(&caller_with_perm_apk, 3, 1024 * 1024)
+            .unwrap();
+
+        // Implicit broadcast from unauthorized caller records both denials
+        let denied_outcome = manager
+            .send_broadcast(
+                ComponentCaller::App(no_perm_pid),
+                target_pid,
+                "android.intent.action.BOOT_COMPLETED",
+                None,
+            )
+            .expect("implicit broadcast completes with denial records");
+        assert!(denied_outcome.delivered.is_empty());
+        assert_eq!(denied_outcome.denied.len(), 2);
+        assert!(denied_outcome
+            .denied
+            .iter()
+            .any(|d| d.class_name == "Lorg/example/receivers/BootReceiver;"
+                && d.reason == AcrError::PermissionDenied));
+        assert!(denied_outcome
+            .denied
+            .iter()
+            .any(|d| d.class_name == "Lorg/example/receivers/PrivateReceiver;"
+                && d.reason == AcrError::ComponentNotExported));
+
+        // Implicit broadcast from authorized caller delivers to BootReceiver and denies PrivateReceiver
+        let partial_outcome = manager
+            .send_broadcast(
+                ComponentCaller::App(with_perm_pid),
+                target_pid,
+                "android.intent.action.BOOT_COMPLETED",
+                None,
+            )
+            .expect("authorized caller delivers to BootReceiver");
+        assert_eq!(partial_outcome.delivered.len(), 1);
+        assert_eq!(
+            partial_outcome.delivered[0].class_name,
+            "Lorg/example/receivers/BootReceiver;"
+        );
+        assert_eq!(
+            partial_outcome.delivered[0].on_receive,
+            LifecycleStepOutcome::ApplicationCode
+        );
+        assert_eq!(partial_outcome.denied.len(), 1);
+
+        // Explicit broadcast to unexported receiver from another app returns error
+        assert_eq!(
+            manager.send_broadcast(
+                ComponentCaller::App(with_perm_pid),
+                target_pid,
+                "android.intent.action.BOOT_COMPLETED",
+                Some(".PrivateReceiver"),
+            ),
+            Err(AcrError::ComponentNotExported)
+        );
+
+        // System broadcast delivers to both receivers
+        let sys_outcome = manager
+            .send_broadcast(
+                ComponentCaller::System,
+                target_pid,
+                "android.intent.action.BOOT_COMPLETED",
+                None,
+            )
+            .expect("system broadcast delivers to all matching receivers");
+        assert_eq!(sys_outcome.delivered.len(), 2);
+        assert!(sys_outcome.denied.is_empty());
+    }
+
+    #[test]
+    fn content_provider_initializes_once_and_enforces_read_and_write_permissions() {
+        use interos_android_format::apk::FixtureComponent;
+
+        let target_pkg = "org.example.providers";
+        let target_dex = create_multi_class_test_dex(&[
+            ("Lorg/example/providers/MainActivity;", &["onCreate"]),
+            (
+                "Lorg/example/providers/AppProvider;",
+                &["onCreate", "query", "insert", "delete"],
+            ),
+            (
+                "Lorg/example/providers/PrivateProvider;",
+                &["onCreate", "query"],
+            ),
+        ]);
+        let target_apk = interos_android_format::apk::create_signed_test_apk_with_components(
+            target_pkg,
+            &[],
+            &target_dex,
+            &[
+                FixtureComponent::Provider {
+                    name: ".AppProvider",
+                    authorities: "org.example.providers.public",
+                    read_permission: Some("android.permission.READ_EXTERNAL_STORAGE"),
+                    write_permission: Some("android.permission.WRITE_EXTERNAL_STORAGE"),
+                    exported: Some(true),
+                },
+                FixtureComponent::Provider {
+                    name: ".PrivateProvider",
+                    authorities: "org.example.providers.private",
+                    read_permission: None,
+                    write_permission: None,
+                    exported: None,
+                },
+            ],
+        );
+
+        let reader_dex = create_multi_class_test_dex(&[(
+            "Lorg/example/reader/MainActivity;",
+            &["onCreate"],
+        )]);
+        let reader_apk = interos_android_format::apk::create_signed_test_apk_with_dex(
+            "org.example.reader",
+            &["android.permission.READ_EXTERNAL_STORAGE"],
+            &reader_dex,
+        );
+
+        let writer_dex = create_multi_class_test_dex(&[(
+            "Lorg/example/writer/MainActivity;",
+            &["onCreate"],
+        )]);
+        let writer_apk = interos_android_format::apk::create_signed_test_apk_with_dex(
+            "org.example.writer",
+            &["android.permission.WRITE_EXTERNAL_STORAGE"],
+            &writer_dex,
+        );
+
+        let mut manager = AcrManager::new();
+        let target_pid = manager.install_and_launch(&target_apk, 1, 1024 * 1024).unwrap();
+        let reader_pid = manager.install_and_launch(&reader_apk, 2, 1024 * 1024).unwrap();
+        let writer_pid = manager.install_and_launch(&writer_apk, 3, 1024 * 1024).unwrap();
+
+        // Cross-app access to non-exported provider (exported: None -> false) is denied
+        assert_eq!(
+            manager.query_provider(
+                ComponentCaller::App(reader_pid),
+                target_pid,
+                "org.example.providers.private",
+            ),
+            Err(AcrError::ComponentNotExported)
+        );
+        // Same-app access to non-exported provider succeeds and initializes onCreate
+        let own_query = manager
+            .query_provider(
+                ComponentCaller::App(target_pid),
+                target_pid,
+                "org.example.providers.private",
+            )
+            .expect("same-app query succeeds");
+        assert_eq!(own_query.on_create, Some(LifecycleStepOutcome::ApplicationCode));
+        assert_eq!(own_query.operation_outcome, LifecycleStepOutcome::ApplicationCode);
+
+        // Reader can query public provider (initializes onCreate once)
+        let read_res = manager
+            .query_provider(
+                ComponentCaller::App(reader_pid),
+                target_pid,
+                "org.example.providers.public",
+            )
+            .expect("reader with READ_CONTACTS can query");
+        assert_eq!(read_res.on_create, Some(LifecycleStepOutcome::ApplicationCode));
+        assert_eq!(read_res.operation_outcome, LifecycleStepOutcome::ApplicationCode);
+
+        // Reader cannot insert or delete without WRITE_CONTACTS
+        assert_eq!(
+            manager.insert_provider(
+                ComponentCaller::App(reader_pid),
+                target_pid,
+                "org.example.providers.public",
+            ),
+            Err(AcrError::PermissionDenied)
+        );
+        assert_eq!(
+            manager.delete_provider(
+                ComponentCaller::App(reader_pid),
+                target_pid,
+                "org.example.providers.public",
+            ),
+            Err(AcrError::PermissionDenied)
+        );
+
+        // Writer can insert and delete, and onCreate is not re-run since already initialized
+        let insert_res = manager
+            .insert_provider(
+                ComponentCaller::App(writer_pid),
+                target_pid,
+                "org.example.providers.public",
+            )
+            .expect("writer with WRITE_CONTACTS can insert");
+        assert_eq!(insert_res.on_create, None);
+        assert_eq!(insert_res.operation_outcome, LifecycleStepOutcome::ApplicationCode);
+
+        let delete_res = manager
+            .delete_provider(
+                ComponentCaller::App(writer_pid),
+                target_pid,
+                "org.example.providers.public",
+            )
+            .expect("writer with WRITE_CONTACTS can delete");
+        assert_eq!(delete_res.on_create, None);
+        assert_eq!(delete_res.operation_outcome, LifecycleStepOutcome::ApplicationCode);
+
+        // Writer without READ_CONTACTS cannot query
+        assert_eq!(
+            manager.query_provider(
+                ComponentCaller::App(writer_pid),
+                target_pid,
+                "org.example.providers.public",
+            ),
+            Err(AcrError::PermissionDenied)
+        );
+
+        // Verify tracked counts on provider runtime state
+        let provider_state = manager
+            .apps
+            .get(&target_pid)
+            .unwrap()
+            .providers
+            .get("Lorg/example/providers/AppProvider;")
+            .unwrap();
+        assert!(provider_state.initialized);
+        assert_eq!(provider_state.query_count, 1);
+        assert_eq!(provider_state.insert_count, 1);
+        assert_eq!(provider_state.delete_count, 1);
     }
 }
