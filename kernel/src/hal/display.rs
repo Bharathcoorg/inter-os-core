@@ -208,6 +208,7 @@ mod tests {
 
     #[test]
     fn virtual_qemu_display_reports_resolution_and_flushes_kms() {
+        let _guard = crate::framebuffer::PRESENT_TEST_LOCK.lock();
         let mut hal = VirtualDisplayHal::new_virtual_qemu(64, 64);
         assert_eq!(hal.driver_kind(), DriverKind::VirtualQemu);
         assert_eq!(hal.resolution(), (64, 64));

@@ -2491,8 +2491,12 @@ pub fn present_argb8888_offset(pixels: &[u32], width: u32, height: u32, dirty_ro
 
 
 #[cfg(test)]
+pub(crate) static PRESENT_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
+#[cfg(test)]
 mod present_band_tests {
     use super::*;
+    use super::PRESENT_TEST_LOCK as PRESENT_LOCK;
     use alloc::vec;
     use alloc::vec::Vec;
 
@@ -2500,7 +2504,6 @@ mod present_band_tests {
     /// and `LAST_CLEAR_BOUNDS` that `present_argb8888` locks, the same way the
     /// display driver drives them at runtime, so only one may be installed at a
     /// time.
-    static PRESENT_LOCK: spin::Mutex<()> = spin::Mutex::new(());
 
     /// Physical-framebuffer stand-in for the host test build.
     ///

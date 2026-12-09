@@ -3691,6 +3691,7 @@ mod tests {
         assert_eq!(display.write_surface_pixels(id, 10, 0, &pixels), Ok(1080));
         assert!(display.commit_surface(id, 10).is_ok());
 
+        let _guard = crate::framebuffer::PRESENT_TEST_LOCK.lock();
         let flip_res = display.composite_and_flip();
         assert!(flip_res.is_ok());
         assert!(display.destroy_surface(id, 10).is_ok());
@@ -3801,6 +3802,7 @@ mod tests {
         assert_eq!(display.write_surface_pixels(id, 10, 0, &pixels), Ok(1080));
         assert!(display.commit_surface(id, 10).is_ok());
 
+        let _guard = crate::framebuffer::PRESENT_TEST_LOCK.lock();
         let flip_res = display.composite_and_flip();
         assert!(flip_res.is_ok());
         assert!(display.destroy_surface(id, 10).is_ok());

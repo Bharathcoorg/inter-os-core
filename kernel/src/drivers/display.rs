@@ -215,6 +215,7 @@ mod tests {
 
     #[test]
     fn kms_adapter_enforces_surface_owner() {
+        let _guard = crate::framebuffer::PRESENT_TEST_LOCK.lock();
         let mut kms = DrmKmsController::new(64, 64);
         let mut display = KmsDisplayDriver::new(&mut kms);
         let id = display.create_surface(2, 2, 0, 10).unwrap();
