@@ -40,8 +40,148 @@ pub use sensor::KernelSensorHal;
 pub use radio::{KernelBluetoothHal, KernelModemHal};
 
 use crate::serial_println;
+use spin::Mutex;
 
-/// Initializes the Mobile SoC Hardware Abstraction Layer and executes automated self-tests.
+/// Canonical HAL subsystem identifiers corresponding to `hal::traits`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum HalSubsystem {
+    PlatformTimer = 0,
+    SerialConsole = 1,
+    PowerController = 2,
+    Display = 3,
+    TouchInput = 4,
+    Storage = 5,
+    Network = 6,
+    Bluetooth = 7,
+    Audio = 8,
+    Camera = 9,
+    Sensor = 10,
+    Modem = 11,
+    Pmic = 12,
+}
+
+impl HalSubsystem {
+    pub const COUNT: usize = 13;
+
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::PlatformTimer,
+        Self::SerialConsole,
+        Self::PowerController,
+        Self::Display,
+        Self::TouchInput,
+        Self::Storage,
+        Self::Network,
+        Self::Bluetooth,
+        Self::Audio,
+        Self::Camera,
+        Self::Sensor,
+        Self::Modem,
+        Self::Pmic,
+    ];
+}
+
+/// Managed lifecycle state for a registered HAL device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HalLifecycleState {
+    Absent,
+    Online,
+    Suspended,
+    Faulted,
+}
+
+/// Live status record for one HAL subsystem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HalDeviceRecord {
+    pub subsystem: HalSubsystem,
+    pub driver_kind: DriverKind,
+    pub state: HalLifecycleState,
+}
+
+/// Managed HAL device inventory tracking provenance and power/lifecycle state
+/// across all 13 HAL subsystems.
+pub struct HalDeviceInventory {
+    records: [HalDeviceRecord; HalSubsystem::COUNT],
+}
+
+impl HalDeviceInventory {
+    pub const fn new() -> Self {
+        Self {
+            records: [
+                HalDeviceRecord { subsystem: HalSubsystem::PlatformTimer, driver_kind: DriverKind::NotPresent, state: HalLifecycleState::Absent },
+                HalDeviceRecord { subsystem: HalSubsystem::SerialConsole, driver_kind: DriverKind::NotPresent, state: HalLifecycleState::Absent },
+                HalDeviceRecord { subsystem: HalSubsystem::PowerController, driver_kind: DriverKind::NotPresent, state: HalLifecycleState::Absent },
+                HalDeviceRecord { subsystem: HalSubsystem::Display, driver_kind: DriverKind::NotPresent, state: HalLifecycleState::Absent },
+                HalDeviceRecord { subsystem: HalSubsystem::TouchInput, driver_kind: DriverKind::NotPresent, state: HalLifecycleState::Absent },
+                HalDeviceRecord { subsystem: HalSubsystem::Storage, driver_kind: DriverKind::NotPresent, state: HalLifecycleState::Absent },
+                HalDeviceRecord { subsystem: HalSubsystem::Network, driver_kind: DriverKind::NotPresent, state: HalLifecycleState::Absent },
+                HalDeviceRecord { subsystem: HalSubsystem::Bluetooth, driver_kind: DriverKind::NotPresent, state: HalLifecycleState::Absent },
+                HalDeviceRecord { subsystem: HalSubsystem::Audio, driver_kind: DriverKind::NotPresent, state: HalLifecycleState::Absent },
+                HalDeviceRecord { subsystem: HalSubsystem::Camera, driver_kind: DriverKind::NotPresent, state: HalLifecycleState::Absent },
+                HalDeviceRecord { subsystem: HalSubsystem::Sensor, driver_kind: DriverKind::NotPresent, state: HalLifecycleState::Absent },
+                HalDeviceRecord { subsystem: HalSubsystem::Modem, driver_kind: DriverKind::NotPresent, state: HalLifecycleState::Absent },
+                HalDeviceRecord { subsystem: HalSubsystem::Pmic, driver_kind: DriverKind::NotPresent, state: HalLifecycleState::Absent },
+            ],
+        }
+    }
+
+    pub fn register(&mut self, subsystem: HalSubsystem, driver_kind: DriverKind, state: HalLifecycleState) {
+        let idx = subsystem as usize;
+        self.records[idx] = HalDeviceRecord {
+            subsystem,
+            driver_kind,
+            state: if driver_kind == DriverKind::NotPresent {
+                HalLifecycleState::Absent
+            } else {
+                state
+            },
+        };
+    }
+
+    pub fn get(&self, subsystem: HalSubsystem) -> HalDeviceRecord {
+        self.records[subsystem as usize]
+    }
+
+    pub fn snapshot(&self) -> [HalDeviceRecord; HalSubsystem::COUNT] {
+        self.records
+    }
+
+    pub fn suspend_online(&mut self) -> usize {
+        let mut count = 0;
+        for rec in &mut self.records {
+            if rec.state == HalLifecycleState::Online {
+                rec.state = HalLifecycleState::Suspended;
+                count += 1;
+            }
+        }
+        count
+    }
+
+    pub fn resume_suspended(&mut self) -> usize {
+        let mut count = 0;
+        for rec in &mut self.records {
+            if rec.state == HalLifecycleState::Suspended && rec.driver_kind != DriverKind::NotPresent {
+                rec.state = HalLifecycleState::Online;
+                count += 1;
+            }
+        }
+        count
+    }
+
+    pub fn counts(&self) -> (usize, usize) {
+        let active = self.records.iter().filter(|r| r.driver_kind != DriverKind::NotPresent).count();
+        let absent = HalSubsystem::COUNT - active;
+        (active, absent)
+    }
+}
+
+pub static HAL_REGISTRY: Mutex<HalDeviceInventory> = Mutex::new(HalDeviceInventory::new());
+
+pub fn snapshot_hal_inventory() -> [HalDeviceRecord; HalSubsystem::COUNT] {
+    HAL_REGISTRY.lock().snapshot()
+}
+
+/// Initializes the Mobile SoC Hardware Abstraction Layer and populates the managed HAL registry.
 pub fn init() {
     serial_println!("--- [Initializing Mobile SoC Hardware Abstraction Layer (HAL)] ---");
 
@@ -124,18 +264,76 @@ pub fn init() {
 
     // 6. Goodix GT911 Capacitive Touch Digitizer HAL Verification
     let mut touch = Gt911TouchHal::new_simulator(1080, 2400);
-    match touch.init() {
+    let touch_state = match touch.init() {
         Ok(id) => {
             serial_println!(
                 "[TEST] Touch Input HAL: GT911 {:?} initialized (kind = {:?}).",
                 id,
                 touch.driver_kind()
             );
+            HalLifecycleState::Online
         }
         Err(err) => {
             serial_println!("[WARN] Touch Input HAL: GT911 init failed: {}", err);
+            HalLifecycleState::Faulted
         }
-    }
+    };
 
-    serial_println!("--- [Mobile SoC HAL 100% Attested & Enforced] ---");
+    // 7. Register all 13 HAL subsystems in the managed lifecycle inventory with truthful provenance.
+    let display_hal = VirtualDisplayHal::new_virtual_qemu(720, 1440);
+    let storage_hal = MemoryBlockStorageHal::new_virtual_qemu(16);
+    let net_hal = KernelNetworkHal::new_simulator();
+    let bt_hal = KernelBluetoothHal::new_absent();
+    let audio_hal = KernelAudioHal::new_absent();
+    let sensor_hal = KernelSensorHal::new_absent();
+    let modem_hal = KernelModemHal::new_absent();
+    let pmic_hal = FuelGaugePmicHal::new(crate::drivers::pmic::PmicFuelGauge::new(), DriverKind::VirtualQemu);
+
+    let (active_count, absent_count) = {
+        let mut reg = HAL_REGISTRY.lock();
+        reg.register(HalSubsystem::PlatformTimer, TIMER.driver_kind(), HalLifecycleState::Online);
+        reg.register(HalSubsystem::SerialConsole, CONSOLE.driver_kind(), HalLifecycleState::Online);
+        reg.register(HalSubsystem::PowerController, POWER.driver_kind(), HalLifecycleState::Online);
+        reg.register(HalSubsystem::Display, display_hal.driver_kind(), HalLifecycleState::Online);
+        reg.register(HalSubsystem::TouchInput, touch.driver_kind(), touch_state);
+        reg.register(HalSubsystem::Storage, storage_hal.driver_kind(), HalLifecycleState::Online);
+        reg.register(HalSubsystem::Network, net_hal.driver_kind(), HalLifecycleState::Online);
+        reg.register(HalSubsystem::Bluetooth, bt_hal.driver_kind(), HalLifecycleState::Absent);
+        reg.register(HalSubsystem::Audio, audio_hal.driver_kind(), HalLifecycleState::Absent);
+        reg.register(HalSubsystem::Camera, DriverKind::Simulator, HalLifecycleState::Online);
+        reg.register(HalSubsystem::Sensor, sensor_hal.driver_kind(), HalLifecycleState::Absent);
+        reg.register(HalSubsystem::Modem, modem_hal.driver_kind(), HalLifecycleState::Absent);
+        reg.register(HalSubsystem::Pmic, pmic_hal.driver_kind(), HalLifecycleState::Online);
+        reg.counts()
+    };
+
+    serial_println!(
+        "--- [HAL Lifecycle Inventory: {} subsystems registered ({} virtual/simulator, {} absent; not hardware-attested)] ---",
+        HalSubsystem::COUNT,
+        active_count,
+        absent_count
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hal_inventory_tracks_lifecycle_and_never_claims_physical_hardware() {
+        let mut inv = HalDeviceInventory::new();
+        inv.register(HalSubsystem::Display, DriverKind::VirtualQemu, HalLifecycleState::Online);
+        inv.register(HalSubsystem::TouchInput, DriverKind::Simulator, HalLifecycleState::Online);
+        inv.register(HalSubsystem::Modem, DriverKind::NotPresent, HalLifecycleState::Online);
+
+        assert_eq!(inv.get(HalSubsystem::Display).state, HalLifecycleState::Online);
+        assert_eq!(inv.get(HalSubsystem::TouchInput).state, HalLifecycleState::Online);
+        // NotPresent must always stay Absent even if Online was passed.
+        assert_eq!(inv.get(HalSubsystem::Modem).state, HalLifecycleState::Absent);
+
+        assert_eq!(inv.suspend_online(), 2);
+        assert_eq!(inv.get(HalSubsystem::Display).state, HalLifecycleState::Suspended);
+        assert_eq!(inv.resume_suspended(), 2);
+        assert_eq!(inv.get(HalSubsystem::Display).state, HalLifecycleState::Online);
+    }
 }
