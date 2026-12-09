@@ -1349,6 +1349,15 @@ pub fn run_acr_app_runtime() -> ! {
                                 if let Some(table) = parsed_apk.as_ref().and_then(|apk| apk.resource_table.clone()) {
                                     inst.resource_table = Some(table);
                                 }
+                                if let Some(apk) = parsed_apk.as_ref() {
+                                    inst.declared_components = apk.manifest.declared_components();
+                                    let _ = std::log(&alloc::format!(
+                                        "[acr-app-runtime] STATE: ComponentsDeclared(services={}, receivers={}, providers={})",
+                                        inst.declared_components.services.len(),
+                                        inst.declared_components.receivers.len(),
+                                        inst.declared_components.providers.len()
+                                    ));
+                                }
 
                                 // The application's own lifecycle steps run in
                                 // the order Android runs them, and the state
@@ -1531,6 +1540,28 @@ pub fn run_acr_app_runtime() -> ! {
                                 }
                             }
                         }
+                        // "SVCE" (0x5356_4345), "BRCS" (0x4252_4353), "PROV" (0x5052_4F56) component lifecycle IPC from acrd
+                        0x5356_4345 | 0x4252_4353 | 0x5052_4F56 => {
+                            let sender_info = match std::task_identity_query(sender) {
+                                Ok(info) => info,
+                                Err(_) => continue,
+                            };
+                            if sender != self_id.parent_id
+                                || (sender_info.task_name() != "acrd"
+                                    && sender_info.package_name() != "org.interos.acrd")
+                            {
+                                let _ = std::log("[acr-app-runtime] STATE: Failed - unauthorized sender for component IPC");
+                                continue;
+                            }
+                            match dispatch_acr_component_command(&mut instance, magic, &rx_buf[..len]) {
+                                Ok(tag) => {
+                                    let _ = std::log(&alloc::format!("[acr-app-runtime] COMPONENT: {}", tag));
+                                }
+                                Err(err) => {
+                                    let _ = std::log(&alloc::format!("[acr-app-runtime] COMPONENT_ERR: {}", err));
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -1624,6 +1655,86 @@ pub fn run_acr_app_runtime() -> ! {
             std::yield_now();
         }
     }
+}
+
+/// Dispatches an authenticated component lifecycle command (`SVCE`, `BRCS`, or `PROV`)
+/// against the running `AcrAppInstance` via `AcrManager`.
+pub fn dispatch_acr_component_command(
+    instance: &mut Option<interos_acr::manager::AcrAppInstance>,
+    magic: u32,
+    payload: &[u8],
+) -> Result<&'static str, &'static str> {
+    let Some(inst) = instance.take() else {
+        return Err("no_instance");
+    };
+    let mut mgr = interos_acr::manager::AcrManager::new();
+    const RUNTIME_PID: u32 = 1;
+    mgr.apps.insert(RUNTIME_PID, inst);
+
+    let outcome = match magic {
+        // "SVCE": [magic(4)][op(1): 1=start,2=stop,3=bind,4=unbind][name_utf8..]
+        0x5356_4345 => {
+            if payload.len() < 6 {
+                Err("invalid_service_payload")
+            } else {
+                let op = payload[4];
+                match core::str::from_utf8(&payload[5..]) {
+                    Ok(name) if !name.is_empty() => {
+                        let caller = interos_acr::manager::ComponentCaller::System;
+                        match op {
+                            1 => mgr.start_service(caller, RUNTIME_PID, name).map(|_| "service_started").map_err(|_| "service_start_failed"),
+                            2 => mgr.stop_service(caller, RUNTIME_PID, name).map(|_| "service_stopped").map_err(|_| "service_stop_failed"),
+                            3 => mgr.bind_service(caller, RUNTIME_PID, name).map(|_| "service_bound").map_err(|_| "service_bind_failed"),
+                            4 => mgr.unbind_service(caller, RUNTIME_PID, name).map(|_| "service_unbound").map_err(|_| "service_unbind_failed"),
+                            _ => Err("unknown_service_op"),
+                        }
+                    }
+                    _ => Err("invalid_service_name"),
+                }
+            }
+        }
+        // "BRCS": [magic(4)][action_utf8..]
+        0x4252_4353 => {
+            if payload.len() < 5 {
+                Err("invalid_broadcast_payload")
+            } else {
+                match core::str::from_utf8(&payload[4..]) {
+                    Ok(action) if !action.is_empty() => mgr
+                        .send_broadcast(
+                            interos_acr::manager::ComponentCaller::System,
+                            RUNTIME_PID,
+                            action,
+                            None,
+                        )
+                        .map(|_| "broadcast_delivered")
+                        .map_err(|_| "broadcast_failed"),
+                    _ => Err("invalid_broadcast_action"),
+                }
+            }
+        }
+        // "PROV": [magic(4)][authority_utf8..]
+        0x5052_4F56 => {
+            if payload.len() < 5 {
+                Err("invalid_provider_payload")
+            } else {
+                match core::str::from_utf8(&payload[4..]) {
+                    Ok(authority) if !authority.is_empty() => mgr
+                        .query_provider(
+                            interos_acr::manager::ComponentCaller::System,
+                            RUNTIME_PID,
+                            authority,
+                        )
+                        .map(|_| "provider_queried")
+                        .map_err(|_| "provider_query_failed"),
+                    _ => Err("invalid_provider_authority"),
+                }
+            }
+        }
+        _ => Err("unknown_component_magic"),
+    };
+
+    *instance = mgr.apps.remove(&RUNTIME_PID);
+    outcome
 }
 
 /// Semantic Search & RAG daemon execution path (`searchd`).
@@ -11742,4 +11853,43 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
         core::str::from_utf8(&buf[..cursor]).unwrap_or("[PANIC in system-service]"),
     );
     std::exit_with_code(139);
+}
+
+#[cfg(test)]
+mod acr_component_ipc_tests {
+    use super::*;
+
+    #[test]
+    fn acr_component_command_requires_instance_and_valid_payloads() {
+        let mut none_inst = None;
+        assert_eq!(
+            dispatch_acr_component_command(&mut none_inst, 0x5356_4345, b"SVCE\x01.Sync"),
+            Err("no_instance")
+        );
+
+        let inst = interos_acr::manager::AcrAppInstance::new_with_uid(
+            10001,
+            42,
+            0,
+            "org.example.app",
+            34,
+            0,
+            64 * 1024 * 1024,
+            alloc::vec::Vec::new(),
+        );
+        let mut some_inst = Some(inst);
+        assert_eq!(
+            dispatch_acr_component_command(&mut some_inst, 0x5356_4345, b"SVCE\x01.Missing"),
+            Err("service_start_failed")
+        );
+        assert!(some_inst.is_some(), "instance must always be restored after dispatch");
+        assert_eq!(
+            dispatch_acr_component_command(&mut some_inst, 0x4252_4353, b"BRCS"),
+            Err("invalid_broadcast_payload")
+        );
+        assert_eq!(
+            dispatch_acr_component_command(&mut some_inst, 0x5052_4F56, b"PROV"),
+            Err("invalid_provider_payload")
+        );
+    }
 }
