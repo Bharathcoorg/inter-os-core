@@ -37,7 +37,8 @@ use interos_ota::package::{
 use interos_ota::policy::select_boot_slot;
 use interos_ota::state::{select_latest, MetadataRecord, OtaError, Slot};
 use interos_ota::store::{
-    verify_slot_from, BlockDevice as OtaBlockDevice, BlockError, Layout,
+    verify_slot_from, BlockDevice as OtaBlockDevice, BlockDeviceOtaStore, BlockError, Layout,
+    OtaStore,
 };
 
 /// The sectors one cache holds.
@@ -664,10 +665,273 @@ fn slot_name(slot: Slot) -> &'static str {
     }
 }
 
+/// Narrow error returned by kernel-mediated Ring-3 OTA operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ring3OtaError {
+    NoDevice,
+    NotCommitted,
+    InvalidPackage,
+    UntrustedPublisher,
+    VersionTooOld,
+    NoTrialSlot,
+    NoRollbackTarget,
+    PersistenceFailed,
+}
+
+fn with_staging_device<T>(
+    f: impl FnOnce(StagingDevice<'_>, Layout) -> Result<T, Ring3OtaError>,
+) -> Result<T, Ring3OtaError> {
+    let Some(mut drive) = crate::drivers::ata::ATA_STAGING.lock().take() else {
+        return Err(Ring3OtaError::NoDevice);
+    };
+    let layout = Layout::x86_phone_ota_region();
+    let result = {
+        #[cfg(target_os = "none")]
+        {
+            x86_64::instructions::interrupts::without_interrupts(|| {
+                let device = StagingDevice {
+                    drive: &mut drive,
+                    cache: [0u8; OTA_READ_CACHE_SECTORS * 512],
+                    cache_start_lba: 0,
+                    cache_sectors: 0,
+                };
+                f(device, layout)
+            })
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            let device = StagingDevice {
+                drive: &mut drive,
+                cache: [0u8; OTA_READ_CACHE_SECTORS * 512],
+                cache_start_lba: 0,
+                cache_sectors: 0,
+            };
+            f(device, layout)
+        }
+    };
+    *crate::drivers::ata::ATA_STAGING.lock() = Some(drive);
+    result
+}
+
+/// Reads the current durable `MetadataRecord` from an OTA block device.
+pub fn read_ota_state_on_device<D: OtaBlockDevice>(
+    device: D,
+    layout: Layout,
+) -> Result<MetadataRecord, Ring3OtaError> {
+    let mut store = BlockDeviceOtaStore::new(device, layout);
+    let state = store
+        .load()
+        .map_err(|_| Ring3OtaError::PersistenceFailed)?
+        .ok_or(Ring3OtaError::NotCommitted)?;
+    Ok(MetadataRecord {
+        generation: store.next_generation(),
+        state,
+    })
+}
+
+/// Verifies a signed OTA package and writes it ONLY to the inactive slot on `device`,
+/// then promotes that slot to `Testing` with trial attempts armed.
+pub fn stage_verified_package_on_device<D: OtaBlockDevice>(
+    device: D,
+    layout: Layout,
+    package: &[u8],
+    expected_board: u32,
+    expected_arch: u32,
+    is_trusted: impl Fn(&[u8; 32]) -> bool,
+) -> Result<(Slot, u32), Ring3OtaError> {
+    let mut store = BlockDeviceOtaStore::new(device, layout);
+    let current = store
+        .load()
+        .map_err(|_| Ring3OtaError::PersistenceFailed)?
+        .unwrap_or_else(|| interos_ota::state::OtaState::initial(1));
+
+    let min_version = current.version_floor.max(1);
+    let manifest = interos_ota::package::verify_package(
+        package,
+        expected_board,
+        expected_arch,
+        min_version,
+        |key, sig, signed| {
+            crate::crypto::ed25519::verify_signature_with_key(key, signed, sig) && is_trusted(key)
+        },
+    )
+    .map_err(|err| match err {
+        interos_ota::package::PackageError::VersionTooOld { .. } => Ring3OtaError::VersionTooOld,
+        interos_ota::package::PackageError::SignatureInvalid => {
+            if let Ok(m) = PackageManifest::decode(package) {
+                if crate::crypto::ed25519::verify_signature_with_key(
+                    &m.publisher_key,
+                    &m.signed_bytes(),
+                    &m.signature,
+                ) && !is_trusted(&m.publisher_key)
+                {
+                    return Ring3OtaError::UntrustedPublisher;
+                }
+            }
+            Ring3OtaError::InvalidPackage
+        }
+        _ => Ring3OtaError::InvalidPackage,
+    })?;
+
+    if !interos_ota::policy::accepts_version(&current, manifest.version) {
+        return Err(Ring3OtaError::VersionTooOld);
+    }
+
+    let image = interos_ota::package::package_image(package)
+        .map_err(|_| Ring3OtaError::InvalidPackage)?;
+    let target_slot = match current.active_slot {
+        Slot::SlotA => Slot::SlotB,
+        Slot::SlotB => Slot::SlotA,
+    };
+
+    store
+        .write_slot(target_slot, image)
+        .map_err(|_| Ring3OtaError::PersistenceFailed)?;
+
+    let staged = interos_ota::policy::stage_candidate(
+        &current,
+        target_slot,
+        manifest.version,
+        manifest.image_len,
+        manifest.image_digest,
+    );
+    let testing = interos_ota::policy::promote_to_testing(&staged, target_slot);
+    store
+        .save(&testing)
+        .map_err(|_| Ring3OtaError::PersistenceFailed)?;
+
+    Ok((target_slot, manifest.version))
+}
+
+/// Confirms a `Testing` trial slot on `device`, returning `true` if a trial was promoted.
+pub fn confirm_trial_boot_on_device<D: OtaBlockDevice>(
+    device: D,
+    layout: Layout,
+) -> Result<bool, Ring3OtaError> {
+    match boot::confirm_trial_boot(device, layout) {
+        Ok(Some(_)) => Ok(true),
+        Ok(None) => Ok(false),
+        Err(_) => Err(Ring3OtaError::PersistenceFailed),
+    }
+}
+
+/// Rolls back from the current active slot to the alternate `Valid` slot when permitted
+/// by the anti-rollback version floor.
+pub fn rollback_slot_on_device<D: OtaBlockDevice>(
+    device: D,
+    layout: Layout,
+) -> Result<Slot, Ring3OtaError> {
+    let mut store = BlockDeviceOtaStore::new(device, layout);
+    let current = store
+        .load()
+        .map_err(|_| Ring3OtaError::PersistenceFailed)?
+        .ok_or(Ring3OtaError::NotCommitted)?;
+    let fallback = match current.active_slot {
+        Slot::SlotA => Slot::SlotB,
+        Slot::SlotB => Slot::SlotA,
+    };
+    if !interos_ota::policy::is_bootable_against_floor(&current, fallback) {
+        return Err(Ring3OtaError::NoRollbackTarget);
+    }
+    let demoted = interos_ota::policy::mark_unverified(&current, current.active_slot);
+    let mut rolled = interos_ota::policy::promote_to_valid(&demoted, fallback);
+    rolled.active_slot = fallback;
+    store
+        .save(&rolled)
+        .map_err(|_| Ring3OtaError::PersistenceFailed)?;
+    Ok(fallback)
+}
+
+/// Ring-3 syscall backend: reads durable OTA metadata from `ATA_STAGING`.
+pub fn ring3_read_ota_state() -> Result<MetadataRecord, Ring3OtaError> {
+    with_staging_device(|device, layout| read_ota_state_on_device(device, layout))
+}
+
+/// Ring-3 syscall backend: verifies and stages a signed OTA package into the inactive slot.
+pub fn ring3_stage_verified_package(
+    package: &[u8],
+    expected_board: u32,
+    expected_arch: u32,
+) -> Result<(Slot, u32), Ring3OtaError> {
+    with_staging_device(|device, layout| {
+        stage_verified_package_on_device(
+            device,
+            layout,
+            package,
+            expected_board,
+            expected_arch,
+            |key| crate::package::REVOCATION_REGISTRY.lock().is_update_key_trusted(key),
+        )
+    })
+}
+
+/// Ring-3 syscall backend: confirms a `Testing` trial boot durably.
+pub fn ring3_confirm_trial_boot() -> Result<bool, Ring3OtaError> {
+    with_staging_device(|device, layout| confirm_trial_boot_on_device(device, layout))
+}
+
+/// Ring-3 syscall backend: rolls back to the alternate `Valid` slot.
+pub fn ring3_rollback_slot() -> Result<Slot, Ring3OtaError> {
+    with_staging_device(|device, layout| rollback_slot_on_device(device, layout))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
+    use alloc::vec::Vec;
+    use interos_ota::package::{build_package, PackageManifest, ARCH_X86_64, BOARD_X86_QEMU_PHONE};
     use interos_ota::state::SlotStatus;
+
+    struct MemBlockDev {
+        sectors: Vec<[u8; 512]>,
+    }
+
+    impl MemBlockDev {
+        fn new(count: usize) -> Self {
+            Self {
+                sectors: vec![[0u8; 512]; count],
+            }
+        }
+    }
+
+    impl OtaBlockDevice for &mut MemBlockDev {
+        fn read_sector(&mut self, lba: u32, buf: &mut [u8; 512]) -> Result<(), BlockError> {
+            let s = self.sectors.get(lba as usize).ok_or(BlockError::LbaOutOfRange)?;
+            buf.copy_from_slice(s);
+            Ok(())
+        }
+
+        fn write_sector(&mut self, lba: u32, buf: &[u8; 512]) -> Result<(), BlockError> {
+            let s = self.sectors.get_mut(lba as usize).ok_or(BlockError::LbaOutOfRange)?;
+            s.copy_from_slice(buf);
+            Ok(())
+        }
+
+        fn sector_count(&self) -> u32 {
+            self.sectors.len() as u32
+        }
+
+        fn flush(&mut self) -> Result<(), BlockError> {
+            Ok(())
+        }
+    }
+
+    fn signed_pkg(seed: &[u8; 32], version: u32, image: &[u8]) -> (Vec<u8>, [u8; 32]) {
+        let sk = ed25519_dalek::SigningKey::from_bytes(seed);
+        let pk: [u8; 32] = sk.verifying_key().to_bytes();
+        let mut manifest = PackageManifest::for_image(
+            image,
+            BOARD_X86_QEMU_PHONE,
+            ARCH_X86_64,
+            version,
+            pk,
+        );
+        use ed25519_dalek::Signer;
+        let sig = sk.sign(&manifest.signed_bytes());
+        manifest = manifest.with_signature(sig.to_bytes());
+        (build_package(&manifest, image), pk)
+    }
 
     #[test]
     fn status_tokens_and_digest_hex_are_stable() {
@@ -678,5 +942,85 @@ mod tests {
         let hex = format_digest_hex(&[0xAB; 32], &mut buf);
         assert_eq!(hex.len(), 64);
         assert!(hex.starts_with("abab"));
+    }
+
+    #[test]
+    fn ring3_ota_stage_confirm_and_rollback_cycle_works_and_refuses_untrusted() {
+        let layout = Layout {
+            meta_a_lba: 2,
+            meta_b_lba: 3,
+            slot_a_lba: 4,
+            slot_b_lba: 24,
+            slot_payload_sectors: 16,
+        };
+        let mut dev = MemBlockDev::new(64);
+        assert_eq!(
+            read_ota_state_on_device(&mut dev, layout),
+            Err(Ring3OtaError::NotCommitted)
+        );
+
+        let seed = [0x42u8; 32];
+        let (pkg_v2, pk) = signed_pkg(&seed, 2, b"interos-v2-kernel");
+
+        // Untrusted publisher must be refused before writing slot B.
+        assert_eq!(
+            stage_verified_package_on_device(
+                &mut dev,
+                layout,
+                &pkg_v2,
+                BOARD_X86_QEMU_PHONE,
+                ARCH_X86_64,
+                |_| false
+            ),
+            Err(Ring3OtaError::UntrustedPublisher)
+        );
+
+        // Trusted publisher stages slot B as Testing v2.
+        let (slot, ver) = stage_verified_package_on_device(
+            &mut dev,
+            layout,
+            &pkg_v2,
+            BOARD_X86_QEMU_PHONE,
+            ARCH_X86_64,
+            |k| *k == pk,
+        )
+        .expect("trusted v2 package must stage");
+        assert_eq!(slot, Slot::SlotB);
+        assert_eq!(ver, 2);
+
+        let rec = read_ota_state_on_device(&mut dev, layout).expect("state committed");
+        assert_eq!(rec.state.active_slot, Slot::SlotB);
+        assert_eq!(rec.state.slot_b.status, SlotStatus::Testing);
+        assert_eq!(rec.state.slot_b.version, 2);
+
+        // Rollback from Testing B returns to Valid A.
+        let rolled = rollback_slot_on_device(&mut dev, layout).expect("rollback to A");
+        assert_eq!(rolled, Slot::SlotA);
+        let rec_after_rb = read_ota_state_on_device(&mut dev, layout).expect("state after rb");
+        assert_eq!(rec_after_rb.state.active_slot, Slot::SlotA);
+        assert_eq!(rec_after_rb.state.slot_b.status, SlotStatus::Unverified);
+
+        // No valid alternate slot remains after B is Unverified -> rollback refuses.
+        assert_eq!(
+            rollback_slot_on_device(&mut dev, layout),
+            Err(Ring3OtaError::NoRollbackTarget)
+        );
+
+        // Stage v3 into slot B and confirm trial boot -> Valid B.
+        let (pkg_v3, _) = signed_pkg(&seed, 3, b"interos-v3-kernel");
+        let (slot3, ver3) = stage_verified_package_on_device(
+            &mut dev,
+            layout,
+            &pkg_v3,
+            BOARD_X86_QEMU_PHONE,
+            ARCH_X86_64,
+            |k| *k == pk,
+        )
+        .expect("v3 stage");
+        assert_eq!(slot3, Slot::SlotB);
+        assert_eq!(ver3, 3);
+        assert_eq!(confirm_trial_boot_on_device(&mut dev, layout), Ok(true));
+        let rec_confirmed = read_ota_state_on_device(&mut dev, layout).expect("confirmed");
+        assert_eq!(rec_confirmed.state.slot_b.status, SlotStatus::Valid);
     }
 }

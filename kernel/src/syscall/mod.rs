@@ -354,6 +354,16 @@ pub enum SyscallNumber {
     MemReturn = 174,
     /// Permanently transfers ownership of memory pages to a recipient task.
     MemTransfer = 175,
+    /// Reads the durable A/B OTA metadata record (512-byte MetadataRecord).
+    OtaGetState = 176,
+    /// Queries whether an Ed25519 update publisher public key is trusted and unrevoked.
+    OtaCheckPublisher = 177,
+    /// Verifies and stages a signed OTA package into the inactive A/B slot.
+    OtaStagePackage = 178,
+    /// Confirms an active `Testing` trial boot slot as `Valid`.
+    OtaConfirmTrial = 179,
+    /// Rolls back from the active slot to the alternate `Valid` slot.
+    OtaRollbackSlot = 180,
 }
 
 /// Kernel-authenticated task security identity descriptor.
@@ -2118,6 +2128,41 @@ pub extern "C" fn sys_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
             match sys_mem_transfer(a1, a2, a3, a4) {
                 Ok(v) => v as i64,
                 Err(e) => -(e as i64),
+            }
+        }
+        176 => {
+            // OtaGetState: a1 = out_ptr, a2 = out_len (>= 512)
+            match sys_ota_get_state(a1, a2) {
+                Ok(v) => v as i64,
+                Err(e) => e as i64,
+            }
+        }
+        177 => {
+            // OtaCheckPublisher: a1 = pubkey_ptr, a2 = pubkey_len (32)
+            match sys_ota_check_publisher(a1, a2) {
+                Ok(v) => v as i64,
+                Err(e) => e as i64,
+            }
+        }
+        178 => {
+            // OtaStagePackage: a1 = pkg_ptr, a2 = pkg_len, a3 = expected_board, a4 = expected_arch, a5 = out_info_ptr
+            match sys_ota_stage_package(a1, a2, a3, a4, a5) {
+                Ok(v) => v as i64,
+                Err(e) => e as i64,
+            }
+        }
+        179 => {
+            // OtaConfirmTrial
+            match sys_ota_confirm_trial() {
+                Ok(v) => v as i64,
+                Err(e) => e as i64,
+            }
+        }
+        180 => {
+            // OtaRollbackSlot
+            match sys_ota_rollback_slot() {
+                Ok(v) => v as i64,
+                Err(e) => e as i64,
             }
         }
         10 => {
@@ -11639,4 +11684,113 @@ fn page_table_pair_orders_locks_by_arc_ptr_and_handles_aliasing() {
     let b = alloc::sync::Arc::try_unwrap(pt_b).unwrap().into_inner();
     core::mem::forget(a);
     core::mem::forget(b);
+}
+
+const MAX_RING3_OTA_PACKAGE_BYTES: usize = 16 * 1024 * 1024 + 512;
+
+fn authorize_ota_management(required_rights: Rights) -> Result<(), SyscallResult> {
+    let sched = SCHEDULER.lock();
+    let task = sched.current_task().ok_or(SyscallResult::PermissionDenied)?;
+    task.cap_table
+        .authorize_capability(CapabilityType::OtaManagement, required_rights)
+        .then_some(())
+        .ok_or(SyscallResult::PermissionDenied)?;
+    Ok(())
+}
+
+fn map_ring3_ota_error(err: crate::ota::Ring3OtaError) -> SyscallResult {
+    match err {
+        crate::ota::Ring3OtaError::NoDevice => SyscallResult::DeviceError,
+        crate::ota::Ring3OtaError::NotCommitted => SyscallResult::FileNotFound,
+        crate::ota::Ring3OtaError::InvalidPackage
+        | crate::ota::Ring3OtaError::UntrustedPublisher
+        | crate::ota::Ring3OtaError::VersionTooOld => SyscallResult::IntegrityViolation,
+        crate::ota::Ring3OtaError::NoTrialSlot
+        | crate::ota::Ring3OtaError::NoRollbackTarget => SyscallResult::InvalidArguments,
+        crate::ota::Ring3OtaError::PersistenceFailed => SyscallResult::StateSyncFailed,
+    }
+}
+
+pub fn sys_ota_get_state(out_ptr: u64, out_len: u64) -> Result<usize, SyscallResult> {
+    authorize_ota_management(Rights::READ)?;
+    if out_len < interos_ota::state::META_RECORD_SIZE as u64 {
+        return Err(SyscallResult::InvalidArguments);
+    }
+    let record = crate::ota::ring3_read_ota_state().map_err(map_ring3_ota_error)?;
+    let encoded = record.encode();
+    copy_to_user(out_ptr, &encoded).map_err(|_| SyscallResult::InvalidArguments)?;
+    Ok(encoded.len())
+}
+
+pub fn sys_ota_check_publisher(pubkey_ptr: u64, pubkey_len: u64) -> Result<usize, SyscallResult> {
+    authorize_ota_management(Rights::READ)?;
+    if pubkey_len != 32 {
+        return Err(SyscallResult::InvalidArguments);
+    }
+    let mut pubkey = [0u8; 32];
+    copy_from_user(&mut pubkey, pubkey_ptr, 32).map_err(|_| SyscallResult::InvalidArguments)?;
+    let trusted = crate::package::REVOCATION_REGISTRY
+        .lock()
+        .is_update_key_trusted(&pubkey);
+    Ok(usize::from(trusted))
+}
+
+pub fn sys_ota_stage_package(
+    pkg_ptr: u64,
+    pkg_len: u64,
+    expected_board: u64,
+    expected_arch: u64,
+    out_info_ptr: u64,
+) -> Result<usize, SyscallResult> {
+    authorize_ota_management(Rights::WRITE)?;
+    let len = usize::try_from(pkg_len).map_err(|_| SyscallResult::InvalidArguments)?;
+    if len == 0 || len > MAX_RING3_OTA_PACKAGE_BYTES {
+        return Err(SyscallResult::InvalidArguments);
+    }
+    let board = u32::try_from(expected_board).map_err(|_| SyscallResult::InvalidArguments)?;
+    let arch = u32::try_from(expected_arch).map_err(|_| SyscallResult::InvalidArguments)?;
+
+    let mut pkg = alloc::vec![0u8; len];
+    copy_from_user(&mut pkg, pkg_ptr, len).map_err(|_| SyscallResult::InvalidArguments)?;
+    let (slot, version) =
+        crate::ota::ring3_stage_verified_package(&pkg, board, arch).map_err(map_ring3_ota_error)?;
+
+    if out_info_ptr != 0 {
+        let mut info = [0u8; 8];
+        info[0..4].copy_from_slice(&(slot.index() as u32).to_le_bytes());
+        info[4..8].copy_from_slice(&version.to_le_bytes());
+        copy_to_user(out_info_ptr, &info).map_err(|_| SyscallResult::InvalidArguments)?;
+    }
+    Ok(slot.index())
+}
+
+pub fn sys_ota_confirm_trial() -> Result<usize, SyscallResult> {
+    authorize_ota_management(Rights::WRITE)?;
+    let confirmed = crate::ota::ring3_confirm_trial_boot().map_err(map_ring3_ota_error)?;
+    Ok(usize::from(confirmed))
+}
+
+pub fn sys_ota_rollback_slot() -> Result<usize, SyscallResult> {
+    authorize_ota_management(Rights::WRITE)?;
+    let slot = crate::ota::ring3_rollback_slot().map_err(map_ring3_ota_error)?;
+    Ok(slot.index())
+}
+
+#[cfg(test)]
+mod ota_syscall_tests {
+    use super::*;
+
+    #[test]
+    fn ring3_ota_syscalls_fail_closed_without_ota_management_capability() {
+        // With no active/authorized task holding CapabilityType::OtaManagement,
+        // every OTA syscall must fail closed with PermissionDenied.
+        assert_eq!(sys_ota_get_state(0, 512), Err(SyscallResult::PermissionDenied));
+        assert_eq!(sys_ota_check_publisher(0, 32), Err(SyscallResult::PermissionDenied));
+        assert_eq!(
+            sys_ota_stage_package(0, 208, 1, 1, 0),
+            Err(SyscallResult::PermissionDenied)
+        );
+        assert_eq!(sys_ota_confirm_trial(), Err(SyscallResult::PermissionDenied));
+        assert_eq!(sys_ota_rollback_slot(), Err(SyscallResult::PermissionDenied));
+    }
 }

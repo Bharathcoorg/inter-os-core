@@ -1022,9 +1022,24 @@ impl UpdatePlatform for SyscallPlatform {
     }
 
     fn current_ota_state(&mut self) -> Result<OtaState, UpdateError> {
-        Err(UpdateError::NotImplemented(
-            "NOT IMPLEMENTED: Ring-3 OTA metadata read syscall unavailable",
-        ))
+        #[cfg(target_os = "none")]
+        {
+            let mut raw = [0u8; 512];
+            match ios::ota_get_state(&mut raw) {
+                Ok(_) => interos_ota::state::MetadataRecord::decode(&raw)
+                    .map(|r| r.state)
+                    .map_err(UpdateError::Ota),
+                Err(-1) => Err(UpdateError::CapabilityDenied("ota_management")),
+                Err(-8) => Ok(OtaState::initial(1)),
+                Err(_) => Err(UpdateError::IoFailed),
+            }
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            Err(UpdateError::NotImplemented(
+                "NOT IMPLEMENTED: Ring-3 OTA metadata read requires InterOS kernel target",
+            ))
+        }
     }
 
     fn verify_ed25519(
@@ -1036,34 +1051,87 @@ impl UpdatePlatform for SyscallPlatform {
         Ok(ios::tls::ed25519::verify_ed25519(pubkey, msg, sig).is_ok())
     }
 
-    fn is_trusted_publisher(&self, _pubkey: &[u8; 32]) -> Result<bool, UpdateError> {
-        Err(UpdateError::NotImplemented(
-            "NOT IMPLEMENTED: Ring-3 OTA trust store unavailable",
-        ))
+    fn is_trusted_publisher(&self, pubkey: &[u8; 32]) -> Result<bool, UpdateError> {
+        #[cfg(target_os = "none")]
+        {
+            match ios::ota_check_publisher(pubkey) {
+                Ok(trusted) => Ok(trusted),
+                Err(-1) => Err(UpdateError::CapabilityDenied("ota_management")),
+                Err(_) => Err(UpdateError::IoFailed),
+            }
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            let _ = pubkey;
+            Err(UpdateError::NotImplemented(
+                "NOT IMPLEMENTED: Ring-3 OTA trust store requires InterOS kernel target",
+            ))
+        }
     }
 
     fn stage_verified_package(
         &mut self,
-        _package: &[u8],
-        _expected_board: u32,
-        _expected_arch: u32,
-        _on_progress: &mut dyn FnMut(u8),
+        package: &[u8],
+        expected_board: u32,
+        expected_arch: u32,
+        on_progress: &mut dyn FnMut(u8),
     ) -> Result<(Slot, u32), UpdateError> {
-        Err(UpdateError::NotImplemented(
-            "NOT IMPLEMENTED: Ring-3 raw block write syscall unavailable",
-        ))
+        #[cfg(target_os = "none")]
+        {
+            on_progress(10);
+            match ios::ota_stage_package(package, expected_board, expected_arch) {
+                Ok((slot_idx, version)) => {
+                    on_progress(100);
+                    let slot = if slot_idx == 0 { Slot::SlotA } else { Slot::SlotB };
+                    Ok((slot, version))
+                }
+                Err(-1) => Err(UpdateError::CapabilityDenied("ota_management")),
+                Err(-11) => Err(UpdateError::PublisherNotTrusted),
+                Err(_) => Err(UpdateError::IoFailed),
+            }
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            let _ = (package, expected_board, expected_arch, on_progress);
+            Err(UpdateError::NotImplemented(
+                "NOT IMPLEMENTED: Ring-3 OTA package staging requires InterOS kernel target",
+            ))
+        }
     }
 
     fn confirm_trial_boot(&mut self) -> Result<(), UpdateError> {
-        Err(UpdateError::NotImplemented(
-            "NOT IMPLEMENTED: Ring-3 OTA trial confirmation syscall unavailable",
-        ))
+        #[cfg(target_os = "none")]
+        {
+            match ios::ota_confirm_trial() {
+                Ok(_) => Ok(()),
+                Err(-1) => Err(UpdateError::CapabilityDenied("ota_management")),
+                Err(_) => Err(UpdateError::IoFailed),
+            }
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            Err(UpdateError::NotImplemented(
+                "NOT IMPLEMENTED: Ring-3 OTA trial confirmation requires InterOS kernel target",
+            ))
+        }
     }
 
     fn rollback_slot(&mut self) -> Result<Slot, UpdateError> {
-        Err(UpdateError::NotImplemented(
-            "NOT IMPLEMENTED: Ring-3 OTA rollback syscall unavailable",
-        ))
+        #[cfg(target_os = "none")]
+        {
+            match ios::ota_rollback_slot() {
+                Ok(slot_idx) => Ok(if slot_idx == 0 { Slot::SlotA } else { Slot::SlotB }),
+                Err(-1) => Err(UpdateError::CapabilityDenied("ota_management")),
+                Err(-3) => Err(UpdateError::InvalidRequest),
+                Err(_) => Err(UpdateError::IoFailed),
+            }
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            Err(UpdateError::NotImplemented(
+                "NOT IMPLEMENTED: Ring-3 OTA rollback requires InterOS kernel target",
+            ))
+        }
     }
 
     fn read_setting(&self, key: &str, out: &mut [u8]) -> Result<usize, UpdateError> {

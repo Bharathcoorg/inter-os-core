@@ -305,6 +305,16 @@ pub enum SyscallNumber {
     MemReturn = 174,
     /// Permanently transfers ownership of memory pages to a recipient task.
     MemTransfer = 175,
+    /// Reads the durable A/B OTA metadata record (512-byte MetadataRecord).
+    OtaGetState = 176,
+    /// Queries whether an Ed25519 update publisher public key is trusted and unrevoked.
+    OtaCheckPublisher = 177,
+    /// Verifies and stages a signed OTA package into the inactive A/B slot.
+    OtaStagePackage = 178,
+    /// Confirms an active `Testing` trial boot slot as `Valid`.
+    OtaConfirmTrial = 179,
+    /// Rolls back from the active slot to the alternate `Valid` slot.
+    OtaRollbackSlot = 180,
 }
 
 // -----------------------------------------------------------------------------
@@ -4422,6 +4432,90 @@ pub fn mem_transfer(receiver_task_id: u64, start_addr: u64, len: usize, out_rece
     };
     if ret >= 0 {
         Ok(ret as u64)
+    } else {
+        Err(ret)
+    }
+}
+
+/// Reads the encoded 512-byte durable OTA `MetadataRecord` from the kernel.
+/// Requires `CapabilityType::OtaManagement` with READ rights.
+pub fn ota_get_state(out_record: &mut [u8; 512]) -> Result<usize, i64> {
+    let ret = unsafe {
+        syscall2(
+            SyscallNumber::OtaGetState,
+            out_record.as_mut_ptr() as u64,
+            out_record.len() as u64,
+        )
+    };
+    if ret >= 0 {
+        Ok(ret as usize)
+    } else {
+        Err(ret)
+    }
+}
+
+/// Checks whether an Ed25519 update publisher public key is trusted and unrevoked.
+/// Requires `CapabilityType::OtaManagement` with READ rights.
+pub fn ota_check_publisher(pubkey: &[u8; 32]) -> Result<bool, i64> {
+    let ret = unsafe {
+        syscall2(
+            SyscallNumber::OtaCheckPublisher,
+            pubkey.as_ptr() as u64,
+            pubkey.len() as u64,
+        )
+    };
+    if ret >= 0 {
+        Ok(ret != 0)
+    } else {
+        Err(ret)
+    }
+}
+
+/// Verifies and stages a signed OTA package into the inactive A/B slot.
+/// Returns `(target_slot_index, version)` on success.
+/// Requires `CapabilityType::OtaManagement` with WRITE rights.
+pub fn ota_stage_package(
+    package: &[u8],
+    expected_board: u32,
+    expected_arch: u32,
+) -> Result<(u32, u32), i64> {
+    let mut info = [0u8; 8];
+    let ret = unsafe {
+        syscall5(
+            SyscallNumber::OtaStagePackage,
+            package.as_ptr() as u64,
+            package.len() as u64,
+            expected_board as u64,
+            expected_arch as u64,
+            info.as_mut_ptr() as u64,
+        )
+    };
+    if ret >= 0 {
+        let slot_idx = u32::from_le_bytes([info[0], info[1], info[2], info[3]]);
+        let version = u32::from_le_bytes([info[4], info[5], info[6], info[7]]);
+        Ok((slot_idx, version))
+    } else {
+        Err(ret)
+    }
+}
+
+/// Confirms an active `Testing` trial boot slot as `Valid`.
+/// Requires `CapabilityType::OtaManagement` with WRITE rights.
+pub fn ota_confirm_trial() -> Result<bool, i64> {
+    let ret = unsafe { syscall0(SyscallNumber::OtaConfirmTrial) };
+    if ret >= 0 {
+        Ok(ret != 0)
+    } else {
+        Err(ret)
+    }
+}
+
+/// Rolls back from the active slot to the alternate `Valid` slot, returning the new active slot index.
+/// Requires `CapabilityType::OtaManagement` with WRITE rights.
+pub fn ota_rollback_slot() -> Result<u32, i64> {
+    let ret = unsafe { syscall0(SyscallNumber::OtaRollbackSlot) };
+    if ret >= 0 {
+        Ok(ret as u32)
     } else {
         Err(ret)
     }

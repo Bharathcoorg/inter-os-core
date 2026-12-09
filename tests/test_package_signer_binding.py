@@ -215,15 +215,27 @@ def test_update_authority_has_an_explicit_capability_and_a_real_consumer():
         "the refusal must carry a reason the caller can read"
     )
 
-    # No kernel path grants the capability, so the guest update path fails
-    # closed: nothing on a device can obtain the authority today.
+    # Ring-3 OTA syscalls must consume CapabilityType::OtaManagement via
+    # authorize_ota_management, and no syscall or app loader may mint it to
+    # applications.
     syscall_src = read_source("kernel/src/syscall/mod.rs")
-    assert "OtaManagement" not in syscall_src, (
-        "no syscall may grant or consume the OTA management capability yet"
+    assert "authorize_capability(CapabilityType::OtaManagement" in syscall_src, (
+        "Ring-3 OTA syscalls must enforce CapabilityType::OtaManagement"
     )
+    for fn_name in (
+        "sys_ota_get_state",
+        "sys_ota_check_publisher",
+        "sys_ota_stage_package",
+        "sys_ota_confirm_trial",
+        "sys_ota_rollback_slot",
+    ):
+        body = rust_fn_body(syscall_src, fn_name)
+        assert "authorize_ota_management(" in body, (
+            f"{fn_name} must enforce authorize_ota_management"
+        )
     user_rs = read_source("kernel/src/task/user.rs")
     assert "OtaManagement" not in user_rs, (
-        "no application may be minted the OTA management capability yet"
+        "no application may be minted the OTA management capability"
     )
 
 
