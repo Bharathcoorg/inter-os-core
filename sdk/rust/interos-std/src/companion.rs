@@ -33,6 +33,9 @@ pub const DOMAIN_CONVERSATION_HISTORY: &[u8] = b"conversation-history";
 
 /// Protected filesystem path for software-backed secret custody in development / QEMU.
 pub const PATH_DEVICE_SECRET: &str = "/data/.device_secret";
+pub const PATH_DEVICE_SECRET_TMP: &str = "/data/.device_secret.tmp";
+pub const PATH_DEVICE_ROT_KEY: &str = "/data/.device_rot_key";
+pub const PATH_DEVICE_ROT_KEY_TMP: &str = "/data/.device_rot_key.tmp";
 pub const DEVICE_SECRET_MAGIC: [u8; 4] = *b"ISDK";
 pub const DEVICE_SECRET_VERSION: u16 = 1;
 pub const DEVICE_SECRET_FLAG_SOFTWARE: u16 = 0;
@@ -329,14 +332,15 @@ impl EmulatedTrustRoot {
         Ok(Self { root_key })
     }
 
-    /// Explicit QEMU software trust-root key for deterministic guest testing.
-    pub fn qemu_emulated() -> Self {
+    /// Test-only deterministic fixture key. Never compiled into production or QEMU builds.
+    #[cfg(test)]
+    pub fn test_fixture() -> Self {
         Self {
             root_key: [
                 0x49, 0x6E, 0x74, 0x65, 0x72, 0x4F, 0x53, 0x2D,
-                0x51, 0x45, 0x4D, 0x55, 0x2D, 0x45, 0x6D, 0x75,
-                0x6C, 0x61, 0x74, 0x65, 0x64, 0x2D, 0x52, 0x6F,
-                0x54, 0x2D, 0x4B, 0x65, 0x79, 0x2D, 0x76, 0x32,
+                0x54, 0x65, 0x73, 0x74, 0x2D, 0x46, 0x69, 0x78,
+                0x74, 0x75, 0x72, 0x65, 0x2D, 0x52, 0x6F, 0x54,
+                0x2D, 0x4B, 0x65, 0x79, 0x2D, 0x76, 0x32, 0x21,
             ],
         }
     }
@@ -410,7 +414,16 @@ impl RootOfTrust for EmulatedTrustRoot {
     }
 }
 
-/// Credential-bound trust root deriving wrapping keys from a user secret + salt.
+/// Credential-bound trust root deriving wrapping keys via RFC 2898 / RFC 8018
+/// PBKDF2-HMAC-SHA256 from a user secret, UID, salt, and domain context.
+///
+/// SECURITY LIMITATIONS (Platform Truth):
+/// - Without a physical secure element or hardware TPM, a software KDF alone
+///   cannot enforce hardware rate limiting against offline brute-force attacks
+///   on low-entropy 4–6 digit PINs if raw storage is captured.
+/// - Runtime PIN lockout and rate limiting are enforced by the kernel user
+///   authentication subsystem; high-entropy passphrases are recommended when
+///   hardware key custody is unavailable.
 pub struct CredentialBoundTrustRoot<'a> {
     credential: &'a [u8],
     uid: u32,
@@ -418,13 +431,32 @@ pub struct CredentialBoundTrustRoot<'a> {
 }
 
 impl<'a> CredentialBoundTrustRoot<'a> {
-    pub const DEFAULT_ROUNDS: u32 = 1024;
+    /// Calibrated default PBKDF2-HMAC-SHA256 iteration count for device credentials.
+    pub const DEFAULT_ROUNDS: u32 = 100_000;
+    /// Minimum permitted PBKDF2-HMAC-SHA256 iteration count in production paths.
+    pub const MIN_PRODUCTION_ROUNDS: u32 = 10_000;
 
     pub fn new(credential: &'a [u8], uid: u32) -> Result<Self, RootOfTrustError> {
-        Self::with_rounds(credential, uid, Self::DEFAULT_ROUNDS)
+        Self::new_calibrated(credential, uid, Self::DEFAULT_ROUNDS)
     }
 
-    pub fn with_rounds(
+    pub fn new_calibrated(
+        credential: &'a [u8],
+        uid: u32,
+        rounds: u32,
+    ) -> Result<Self, RootOfTrustError> {
+        if credential.is_empty() || uid == 0 || rounds < Self::MIN_PRODUCTION_ROUNDS {
+            return Err(RootOfTrustError::InvalidCredential);
+        }
+        Ok(Self {
+            credential,
+            uid,
+            rounds,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_rounds_for_test(
         credential: &'a [u8],
         uid: u32,
         rounds: u32,
@@ -444,31 +476,23 @@ impl<'a> CredentialBoundTrustRoot<'a> {
         salt: &[u8; 16],
         context: &[u8],
     ) -> Result<[u8; 32], RootOfTrustError> {
-        let mut seed_input = [0u8; 128];
-        let prefix = b"InterOS-CredRoT-v2:";
-        seed_input[..prefix.len()].copy_from_slice(prefix);
-        seed_input[prefix.len()..prefix.len() + 4].copy_from_slice(&self.uid.to_le_bytes());
-        seed_input[prefix.len() + 4..prefix.len() + 20].copy_from_slice(salt);
-        let ctx_len = context.len().min(seed_input.len() - prefix.len() - 20);
-        seed_input[prefix.len() + 20..prefix.len() + 20 + ctx_len]
+        let mut pbkdf2_salt = [0u8; 128];
+        let prefix = b"InterOS-CredRoT-PBKDF2-v2:";
+        pbkdf2_salt[..prefix.len()].copy_from_slice(prefix);
+        pbkdf2_salt[prefix.len()..prefix.len() + 4].copy_from_slice(&self.uid.to_le_bytes());
+        pbkdf2_salt[prefix.len() + 4..prefix.len() + 20].copy_from_slice(salt);
+        let ctx_len = context.len().min(pbkdf2_salt.len() - prefix.len() - 20);
+        pbkdf2_salt[prefix.len() + 20..prefix.len() + 20 + ctx_len]
             .copy_from_slice(&context[..ctx_len]);
         let total = prefix.len() + 20 + ctx_len;
 
-        // Iterated HMAC-SHA256 stretching bound to credential, UID, salt, and context.
-        let mut u = HmacSha256::compute(self.credential, &seed_input[..total]);
-        let mut acc = u;
-        for _ in 1..self.rounds {
-            u = HmacSha256::compute(self.credential, &u);
-            for (dst, src) in acc.iter_mut().zip(u.iter()) {
-                *dst ^= *src;
-            }
-        }
-        secure_zero(&mut u);
-        secure_zero(&mut seed_input);
-        if acc == [0u8; 32] {
+        let mut okm = [0u8; 32];
+        HmacSha256::pbkdf2(self.credential, &pbkdf2_salt[..total], self.rounds, &mut okm);
+        secure_zero(&mut pbkdf2_salt);
+        if okm == [0u8; 32] {
             return Err(RootOfTrustError::CryptoFailure);
         }
-        Ok(acc)
+        Ok(okm)
     }
 }
 
@@ -535,53 +559,295 @@ pub fn rotate_master_seed(
     Ok((sealed, new_secret_bytes))
 }
 
-/// Loads the persistent device secret root from `/data/.device_secret`, or generates a
-/// fresh CSPRNG random root, seals it via `EmulatedTrustRoot::qemu_emulated()`, and
-/// commits the encrypted+authenticated `SealedMasterSeed` envelope to disk.
-///
-/// Fails closed if the persisted envelope fails AEAD verification or if randomness is unavailable.
-pub fn load_or_generate_device_secret() -> Result<[u8; 32], ()> {
-    let trust_root = EmulatedTrustRoot::qemu_emulated();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretPersistenceError {
+    StorageIoError,
+    PersistenceFailed,
+    EntropyUnavailable,
+    RootOfTrust(RootOfTrustError),
+}
 
-    if let Ok(fd) = crate::fs_open(PATH_DEVICE_SECRET, crate::FS_READ) {
-        let mut buf = [0u8; SEALED_SECRET_SIZE];
-        let n = crate::fs_read(fd, &mut buf).unwrap_or(0);
-        let _ = crate::fs_close(fd);
-        if n == SEALED_SECRET_SIZE {
-            let sealed = SealedMasterSeed::from_bytes(&buf).map_err(|_| ())?;
-            return trust_root.unseal(DEVICE_SECRET_CONTEXT, &sealed).map_err(|_| ());
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadRecordOutcome {
+    Missing,
+    Present(usize),
+}
+
+/// Abstract storage backend for durable, crash-safe secret persistence.
+pub trait SecretStorageBackend {
+    /// Reads up to `buf.len()` bytes from `path`, distinguishing missing files
+    /// from I/O errors so an unreadable existing secret is never overwritten.
+    fn read_record(&mut self, path: &str, buf: &mut [u8]) -> Result<ReadRecordOutcome, ()>;
+
+    /// Durably writes `data` to `tmp_path` + fsync, then `primary_path` + fsync,
+    /// then removes `tmp_path`. Fails closed if any write or sync fails.
+    fn write_atomic(&mut self, primary_path: &str, tmp_path: &str, data: &[u8]) -> Result<(), ()>;
+
+    /// Removes a temporary or migrated file if present.
+    fn unlink(&mut self, path: &str);
+}
+
+struct VfsSecretStorage;
+
+impl SecretStorageBackend for VfsSecretStorage {
+    fn read_record(&mut self, path: &str, buf: &mut [u8]) -> Result<ReadRecordOutcome, ()> {
+        const SYSCALL_FILE_NOT_FOUND: i64 = -8;
+        match crate::fs_open(path, crate::FS_READ) {
+            Ok(fd) => {
+                let read_res = crate::fs_read(fd, buf);
+                let _ = crate::fs_close(fd);
+                match read_res {
+                    Ok(n) => Ok(ReadRecordOutcome::Present(n)),
+                    Err(_) => Err(()),
+                }
+            }
+            Err(SYSCALL_FILE_NOT_FOUND) => Ok(ReadRecordOutcome::Missing),
+            Err(_) => Err(()),
         }
-        // Refuse unauthenticated legacy plaintext records on disk rather than trusting them.
-        if n > 0 {
+    }
+
+    fn write_atomic(&mut self, primary_path: &str, tmp_path: &str, data: &[u8]) -> Result<(), ()> {
+        // 1. Write and fsync staging file first so primary is never half-written on crash.
+        let tmp_fd = crate::fs_open(tmp_path, crate::FS_WRITE).map_err(|_| ())?;
+        let tmp_write = crate::fs_write(tmp_fd, data);
+        let tmp_sync = crate::fs_fsync(tmp_fd);
+        let tmp_close = crate::fs_close(tmp_fd);
+        if tmp_write != Ok(data.len()) || tmp_sync.is_err() || tmp_close.is_err() {
+            let _ = crate::fs_unlink(tmp_path);
             return Err(());
+        }
+
+        // 2. Write and fsync primary file.
+        let pri_fd = crate::fs_open(primary_path, crate::FS_WRITE).map_err(|_| ())?;
+        let pri_write = crate::fs_write(pri_fd, data);
+        let pri_sync = crate::fs_fsync(pri_fd);
+        let pri_close = crate::fs_close(pri_fd);
+        if pri_write != Ok(data.len()) || pri_sync.is_err() || pri_close.is_err() {
+            return Err(());
+        }
+
+        let _ = crate::fs_unlink(tmp_path);
+        Ok(())
+    }
+
+    fn unlink(&mut self, path: &str) {
+        let _ = crate::fs_unlink(path);
+    }
+}
+
+fn load_or_provision_rot_key<B: SecretStorageBackend>(
+    backend: &mut B,
+    rng: &mut dyn FnMut(&mut [u8]) -> Result<(), ()>,
+) -> Result<[u8; 32], SecretPersistenceError> {
+    let mut buf = [0u8; 32];
+    match backend.read_record(PATH_DEVICE_ROT_KEY, &mut buf) {
+        Ok(ReadRecordOutcome::Present(32)) => {
+            if buf == [0u8; 32] {
+                return Err(SecretPersistenceError::RootOfTrust(RootOfTrustError::ZeroSecret));
+            }
+            return Ok(buf);
+        }
+        Ok(ReadRecordOutcome::Present(_)) => {
+            // Check crash-recovery staging file before failing closed.
+            let mut tmp_buf = [0u8; 32];
+            if let Ok(ReadRecordOutcome::Present(32)) = backend.read_record(PATH_DEVICE_ROT_KEY_TMP, &mut tmp_buf) {
+                if tmp_buf != [0u8; 32]
+                    && backend.write_atomic(PATH_DEVICE_ROT_KEY, PATH_DEVICE_ROT_KEY_TMP, &tmp_buf).is_ok()
+                {
+                    return Ok(tmp_buf);
+                }
+                secure_zero(&mut tmp_buf);
+            }
+            secure_zero(&mut buf);
+            return Err(SecretPersistenceError::RootOfTrust(RootOfTrustError::MalformedRecord));
+        }
+        Ok(ReadRecordOutcome::Missing) => {
+            // Check if a crash left a completed staging key before provisioning a new one.
+            let mut tmp_buf = [0u8; 32];
+            if let Ok(ReadRecordOutcome::Present(32)) = backend.read_record(PATH_DEVICE_ROT_KEY_TMP, &mut tmp_buf) {
+                if tmp_buf != [0u8; 32] {
+                    backend
+                        .write_atomic(PATH_DEVICE_ROT_KEY, PATH_DEVICE_ROT_KEY_TMP, &tmp_buf)
+                        .map_err(|_| {
+                            secure_zero(&mut tmp_buf);
+                            SecretPersistenceError::PersistenceFailed
+                        })?;
+                    return Ok(tmp_buf);
+                }
+                secure_zero(&mut tmp_buf);
+            }
+        }
+        Err(()) => {
+            secure_zero(&mut buf);
+            return Err(SecretPersistenceError::StorageIoError);
+        }
+    }
+
+    let mut key = [0u8; 32];
+    if rng(&mut key).is_err() || key == [0u8; 32] {
+        secure_zero(&mut key);
+        return Err(SecretPersistenceError::EntropyUnavailable);
+    }
+    if backend
+        .write_atomic(PATH_DEVICE_ROT_KEY, PATH_DEVICE_ROT_KEY_TMP, &key)
+        .is_err()
+    {
+        secure_zero(&mut key);
+        return Err(SecretPersistenceError::PersistenceFailed);
+    }
+    Ok(key)
+}
+
+/// Loads, migrates, or provisions the persistent device secret root using an
+/// abstract storage backend and CSPRNG source.
+///
+/// SECURITY & DURABILITY INVARIANTS:
+/// - Never uses a fixed publicly known wrapping key.
+/// - Never returns `Ok(secret)` if persisting or fsyncing the record failed.
+/// - Distinguishes missing records (first boot) from storage I/O or tamper
+///   errors (fail closed without overwriting).
+/// - Supports crash recovery from `.tmp` and one-way migration from legacy v1
+///   `DeviceSecretRecord` (`ISDK`) to AEAD-sealed v2 `SealedMasterSeed` (`ISDS`).
+pub fn load_or_generate_device_secret_with<B: SecretStorageBackend>(
+    backend: &mut B,
+    rng: &mut dyn FnMut(&mut [u8]) -> Result<(), ()>,
+) -> Result<[u8; 32], SecretPersistenceError> {
+    let mut rot_key = load_or_provision_rot_key(backend, rng)?;
+    let trust_root = EmulatedTrustRoot::new(rot_key).map_err(|e| {
+        secure_zero(&mut rot_key);
+        SecretPersistenceError::RootOfTrust(e)
+    })?;
+    secure_zero(&mut rot_key);
+
+    let mut buf = [0u8; SEALED_SECRET_SIZE];
+    match backend.read_record(PATH_DEVICE_SECRET, &mut buf) {
+        Ok(ReadRecordOutcome::Present(n)) if n == SEALED_SECRET_SIZE => {
+            let sealed = SealedMasterSeed::from_bytes(&buf)
+                .map_err(SecretPersistenceError::RootOfTrust)?;
+            return trust_root
+                .unseal(DEVICE_SECRET_CONTEXT, &sealed)
+                .map_err(SecretPersistenceError::RootOfTrust);
+        }
+        Ok(ReadRecordOutcome::Present(64)) => {
+            // Safe one-way migration from legacy v1 plaintext DeviceSecretRecord (`ISDK`).
+            let mut legacy = [0u8; 64];
+            legacy.copy_from_slice(&buf[..64]);
+            let rec = DeviceSecretRecord::deserialize(&legacy).map_err(|_| {
+                secure_zero(&mut legacy);
+                SecretPersistenceError::RootOfTrust(RootOfTrustError::MalformedRecord)
+            })?;
+            secure_zero(&mut legacy);
+
+            let mut secret = rec.secret;
+            let mut salt = [0u8; 16];
+            let mut nonce = [0u8; 12];
+            if rng(&mut salt).is_err() || rng(&mut nonce).is_err() || nonce == [0u8; 12] {
+                secure_zero(&mut secret);
+                return Err(SecretPersistenceError::EntropyUnavailable);
+            }
+            let sealed = trust_root
+                .seal(DEVICE_SECRET_CONTEXT, 1, &secret, &salt, &nonce)
+                .map_err(|e| {
+                    secure_zero(&mut secret);
+                    SecretPersistenceError::RootOfTrust(e)
+                })?;
+            let mut out = [0u8; SEALED_SECRET_SIZE];
+            sealed.to_bytes(&mut out);
+            if backend
+                .write_atomic(PATH_DEVICE_SECRET, PATH_DEVICE_SECRET_TMP, &out)
+                .is_err()
+            {
+                secure_zero(&mut secret);
+                return Err(SecretPersistenceError::PersistenceFailed);
+            }
+            return Ok(secret);
+        }
+        Ok(ReadRecordOutcome::Present(_)) => {
+            // Check if primary was truncated during a crash while staging holds a valid v2 envelope.
+            let mut tmp_buf = [0u8; SEALED_SECRET_SIZE];
+            if let Ok(ReadRecordOutcome::Present(n)) = backend.read_record(PATH_DEVICE_SECRET_TMP, &mut tmp_buf) {
+                if n == SEALED_SECRET_SIZE {
+                    if let Ok(sealed) = SealedMasterSeed::from_bytes(&tmp_buf) {
+                        if let Ok(secret) = trust_root.unseal(DEVICE_SECRET_CONTEXT, &sealed) {
+                            if backend
+                                .write_atomic(PATH_DEVICE_SECRET, PATH_DEVICE_SECRET_TMP, &tmp_buf)
+                                .is_ok()
+                            {
+                                return Ok(secret);
+                            }
+                        }
+                    }
+                }
+            }
+            return Err(SecretPersistenceError::RootOfTrust(RootOfTrustError::MalformedRecord));
+        }
+        Ok(ReadRecordOutcome::Missing) => {
+            // Recover from completed staging write if primary was not yet written.
+            let mut tmp_buf = [0u8; SEALED_SECRET_SIZE];
+            if let Ok(ReadRecordOutcome::Present(n)) = backend.read_record(PATH_DEVICE_SECRET_TMP, &mut tmp_buf) {
+                if n == SEALED_SECRET_SIZE {
+                    let sealed = SealedMasterSeed::from_bytes(&tmp_buf)
+                        .map_err(SecretPersistenceError::RootOfTrust)?;
+                    let mut secret = trust_root
+                        .unseal(DEVICE_SECRET_CONTEXT, &sealed)
+                        .map_err(SecretPersistenceError::RootOfTrust)?;
+                    if backend
+                        .write_atomic(PATH_DEVICE_SECRET, PATH_DEVICE_SECRET_TMP, &tmp_buf)
+                        .is_err()
+                    {
+                        secure_zero(&mut secret);
+                        return Err(SecretPersistenceError::PersistenceFailed);
+                    }
+                    return Ok(secret);
+                }
+            }
+        }
+        Err(()) => {
+            return Err(SecretPersistenceError::StorageIoError);
         }
     }
 
     let mut secret = [0u8; 32];
     let mut salt = [0u8; 16];
     let mut nonce = [0u8; 12];
-    if crate::get_random(&mut secret).is_err() || secret == [0u8; 32] {
-        return Err(());
+    if rng(&mut secret).is_err() || secret == [0u8; 32] {
+        return Err(SecretPersistenceError::EntropyUnavailable);
     }
-    if crate::get_random(&mut salt).is_err() || crate::get_random(&mut nonce).is_err() || nonce == [0u8; 12] {
+    if rng(&mut salt).is_err() || rng(&mut nonce).is_err() || nonce == [0u8; 12] {
         secure_zero(&mut secret);
-        return Err(());
+        return Err(SecretPersistenceError::EntropyUnavailable);
     }
 
     let sealed = trust_root
         .seal(DEVICE_SECRET_CONTEXT, 1, &secret, &salt, &nonce)
-        .map_err(|_| {
+        .map_err(|e| {
             secure_zero(&mut secret);
+            SecretPersistenceError::RootOfTrust(e)
         })?;
     let mut out = [0u8; SEALED_SECRET_SIZE];
     sealed.to_bytes(&mut out);
 
-    if let Ok(fd) = crate::fs_open(PATH_DEVICE_SECRET, crate::FS_WRITE) {
-        let _ = crate::fs_write(fd, &out);
-        let _ = crate::fs_fsync(fd);
-        let _ = crate::fs_close(fd);
+    if backend
+        .write_atomic(PATH_DEVICE_SECRET, PATH_DEVICE_SECRET_TMP, &out)
+        .is_err()
+    {
+        secure_zero(&mut secret);
+        return Err(SecretPersistenceError::PersistenceFailed);
     }
     Ok(secret)
+}
+
+/// Loads the persistent device secret root from `/data/.device_secret`, or provisions a
+/// unique virtual-device wrapping key and CSPRNG master seed, sealing it with
+/// `EmulatedTrustRoot` and failing closed on any storage, sync, or verification error.
+pub fn load_or_generate_device_secret() -> Result<[u8; 32], ()> {
+    let mut backend = VfsSecretStorage;
+    load_or_generate_device_secret_with(&mut backend, &mut |buf| {
+        crate::get_random(buf)
+            .and_then(|n| if n == buf.len() { Ok(()) } else { Err(-1) })
+            .map_err(|_| ())
+    })
+    .map_err(|_| ())
 }
 
 /// Volatile zeroization helper to prevent compiler dead-code elimination.
@@ -2979,7 +3245,7 @@ mod tests {
 
     #[test]
     fn test_sealed_master_seed_emulated_trust_root_roundtrip_and_tamper() {
-        let rot = EmulatedTrustRoot::qemu_emulated();
+        let rot = EmulatedTrustRoot::test_fixture();
         assert_eq!(rot.kind(), RootOfTrustKind::EmulatedSoftware);
         let secret = [0xA5u8; 32];
         let salt = [0x11u8; 16];
@@ -3029,7 +3295,13 @@ mod tests {
 
     #[test]
     fn test_credential_bound_trust_root_and_key_rotation() {
-        let rot = CredentialBoundTrustRoot::with_rounds(b"user-passphrase-123", 1000, 16)
+        // Production calibrated constructor must reject weak iteration counts.
+        assert_eq!(
+            CredentialBoundTrustRoot::new_calibrated(b"pin1234", 1000, 16).err(),
+            Some(RootOfTrustError::InvalidCredential)
+        );
+
+        let rot = CredentialBoundTrustRoot::with_rounds_for_test(b"user-passphrase-123", 1000, 16)
             .expect("valid credential root");
         assert_eq!(rot.kind(), RootOfTrustKind::CredentialBound);
 
@@ -3045,13 +3317,13 @@ mod tests {
         assert_eq!(opened, secret);
 
         // Wrong credential or wrong UID fails closed.
-        let wrong_pass = CredentialBoundTrustRoot::with_rounds(b"wrong-passphrase", 1000, 16)
+        let wrong_pass = CredentialBoundTrustRoot::with_rounds_for_test(b"wrong-passphrase", 1000, 16)
             .expect("valid");
         assert_eq!(
             wrong_pass.unseal(DEVICE_SECRET_CONTEXT, &sealed),
             Err(RootOfTrustError::AuthenticationFailed)
         );
-        let wrong_uid = CredentialBoundTrustRoot::with_rounds(b"user-passphrase-123", 1001, 16)
+        let wrong_uid = CredentialBoundTrustRoot::with_rounds_for_test(b"user-passphrase-123", 1001, 16)
             .expect("valid");
         assert_eq!(
             wrong_uid.unseal(DEVICE_SECRET_CONTEXT, &sealed),
@@ -3077,6 +3349,129 @@ mod tests {
             rot.unseal(DEVICE_SECRET_CONTEXT, &rotated).expect("unseal rotated"),
             next_secret
         );
+    }
+
+    struct MemSecretBackend {
+        files: [(&'static str, [u8; 96], usize, bool); 4],
+        fail_reads: bool,
+        fail_writes: bool,
+    }
+
+    impl MemSecretBackend {
+        fn new() -> Self {
+            Self {
+                files: [
+                    (PATH_DEVICE_SECRET, [0u8; 96], 0, false),
+                    (PATH_DEVICE_SECRET_TMP, [0u8; 96], 0, false),
+                    (PATH_DEVICE_ROT_KEY, [0u8; 96], 0, false),
+                    (PATH_DEVICE_ROT_KEY_TMP, [0u8; 96], 0, false),
+                ],
+                fail_reads: false,
+                fail_writes: false,
+            }
+        }
+    }
+
+    impl SecretStorageBackend for MemSecretBackend {
+        fn read_record(&mut self, path: &str, buf: &mut [u8]) -> Result<ReadRecordOutcome, ()> {
+            if self.fail_reads {
+                return Err(());
+            }
+            for (p, data, len, exists) in &self.files {
+                if *p == path {
+                    if !*exists {
+                        return Ok(ReadRecordOutcome::Missing);
+                    }
+                    let take = (*len).min(buf.len());
+                    buf[..take].copy_from_slice(&data[..take]);
+                    return Ok(ReadRecordOutcome::Present(take));
+                }
+            }
+            Ok(ReadRecordOutcome::Missing)
+        }
+
+        fn write_atomic(&mut self, primary_path: &str, tmp_path: &str, data: &[u8]) -> Result<(), ()> {
+            if self.fail_writes || data.len() > 96 {
+                return Err(());
+            }
+            for (p, dst, len, exists) in &mut self.files {
+                if *p == primary_path {
+                    dst[..data.len()].copy_from_slice(data);
+                    *len = data.len();
+                    *exists = true;
+                } else if *p == tmp_path {
+                    *len = 0;
+                    *exists = false;
+                }
+            }
+            Ok(())
+        }
+
+        fn unlink(&mut self, path: &str) {
+            for (p, _, len, exists) in &mut self.files {
+                if *p == path {
+                    *len = 0;
+                    *exists = false;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_device_secret_persistence_fail_closed_migration_and_crash_recovery() {
+        let mut ctr = 1u8;
+        let mut rng = |buf: &mut [u8]| -> Result<(), ()> {
+            for b in buf.iter_mut() {
+                *b = ctr;
+                ctr = ctr.wrapping_add(1).max(1);
+            }
+            Ok(())
+        };
+
+        // 1. Write failure must NEVER return Ok(secret).
+        let mut fail_write_backend = MemSecretBackend::new();
+        fail_write_backend.fail_writes = true;
+        assert_eq!(
+            load_or_generate_device_secret_with(&mut fail_write_backend, &mut rng),
+            Err(SecretPersistenceError::PersistenceFailed)
+        );
+
+        // 2. First boot provisions unique RoT key and sealed secret; second boot restores identically.
+        let mut backend = MemSecretBackend::new();
+        let s1 = load_or_generate_device_secret_with(&mut backend, &mut rng).expect("provision");
+        let s2 = load_or_generate_device_secret_with(&mut backend, &mut rng).expect("restore");
+        assert_eq!(s1, s2);
+        // Persisted secret must NOT contain plaintext s1.
+        assert!(!backend.files[0].1[..SEALED_SECRET_SIZE].windows(32).any(|w| w == s1));
+
+        // 3. Storage I/O error fails closed without overwriting.
+        backend.fail_reads = true;
+        assert_eq!(
+            load_or_generate_device_secret_with(&mut backend, &mut rng),
+            Err(SecretPersistenceError::StorageIoError)
+        );
+        backend.fail_reads = false;
+
+        // 4. Tampering fails closed without overwriting.
+        backend.files[0].1[50] ^= 0xFF;
+        assert_eq!(
+            load_or_generate_device_secret_with(&mut backend, &mut rng),
+            Err(SecretPersistenceError::RootOfTrust(RootOfTrustError::AuthenticationFailed))
+        );
+
+        // 5. Legacy v1 ISDK record migrates safely to v2 ISDS.
+        let mut mig_backend = MemSecretBackend::new();
+        let legacy_secret = [0x42u8; 32];
+        let legacy_rec = DeviceSecretRecord::new(legacy_secret);
+        let mut legacy_bytes = [0u8; 64];
+        legacy_rec.serialize(&mut legacy_bytes);
+        mig_backend.files[0].1[..64].copy_from_slice(&legacy_bytes);
+        mig_backend.files[0].2 = 64;
+        mig_backend.files[0].3 = true;
+        let migrated = load_or_generate_device_secret_with(&mut mig_backend, &mut rng).expect("migrate");
+        assert_eq!(migrated, legacy_secret);
+        assert_eq!(mig_backend.files[0].2, SEALED_SECRET_SIZE);
+        assert_eq!(&mig_backend.files[0].1[..4], &SEALED_SECRET_MAGIC);
     }
 
     #[test]

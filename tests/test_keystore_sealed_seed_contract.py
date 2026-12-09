@@ -9,6 +9,7 @@ import re
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 COMPANION_RS = REPO_ROOT / "sdk" / "rust" / "interos-std" / "src" / "companion.rs"
+KERNEL_KEYSTORE_RS = REPO_ROOT / "kernel" / "src" / "crypto" / "keystore.rs"
 
 
 def _extract_fn_body(source: str, fn_name: str) -> str:
@@ -48,8 +49,12 @@ def _validate_sealed_seed_source(source: str) -> list[str]:
     if "DeviceSecretRecord::new" in body or "DeviceSecretRecord::deserialize" in body:
         violations.append("load_or_generate_device_secret still uses plaintext DeviceSecretRecord")
     compact = re.sub(r"\s+", "", body)
-    if "trust_root.seal(" not in compact or "trust_root.unseal(" not in compact:
-        violations.append("load_or_generate_device_secret must seal and unseal via RootOfTrust")
+    if "load_or_generate_device_secret_with" not in compact:
+        violations.append("load_or_generate_device_secret must delegate to fail-closed backend helper")
+    if "fn qemu_emulated" in source:
+        violations.append("fixed publicly known qemu_emulated wrapping key must not exist in companion.rs")
+    if "HmacSha256::pbkdf2" not in source or "MIN_PRODUCTION_ROUNDS" not in source:
+        violations.append("CredentialBoundTrustRoot must use calibrated HmacSha256::pbkdf2")
     return violations
 
 
@@ -60,6 +65,15 @@ def test_device_secret_is_aead_sealed_with_honest_trust_root() -> None:
     assert not violations, f"sealed seed violations: {violations}"
 
 
+def test_kernel_master_seed_uses_aead_sealed_iks2_envelope() -> None:
+    """WHY: kernel master seed (record kind 6) must be AEAD-sealed, not plaintext IKS1."""
+    source = KERNEL_KEYSTORE_RS.read_text(encoding="utf-8")
+    assert 'SEED_RECORD_V2_MAGIC: [u8; 4] = *b"IKS2"' in source
+    assert "ChaCha20Poly1305::seal" in source
+    assert "ChaCha20Poly1305::open" in source
+    assert "load_or_provision_kernel_wrapping_key" in source
+
+
 def test_contract_can_fail_on_plaintext_device_secret_persistence() -> None:
     """WHY: a contract that cannot fail is a comment; prove plaintext fallback is caught."""
     vulnerable = """
@@ -67,6 +81,7 @@ def test_contract_can_fail_on_plaintext_device_secret_persistence() -> None:
     pub struct SealedMasterSeed {}
     pub struct EmulatedTrustRoot {}
     pub struct CredentialBoundTrustRoot {}
+    pub fn qemu_emulated() {}
     pub fn load_or_generate_device_secret() -> Result<[u8; 32], ()> {
         let rec = DeviceSecretRecord::new([1u8; 32]);
         Ok(rec.secret)

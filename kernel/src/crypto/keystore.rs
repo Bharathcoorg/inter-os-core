@@ -9,16 +9,46 @@
 
 use alloc::vec::Vec;
 use spin::Mutex;
+use crate::crypto::chacha20poly1305::ChaCha20Poly1305;
 use crate::crypto::hmac::HmacSha256;
 
 /// Maximum number of hardware key slots.
 pub const MAX_KEY_SLOTS: usize = 16;
 
-/// Record magic of the persisted storage root, at the head of the record.
+/// Legacy v1 record magic of the persisted storage root, at the head of the record.
 pub const SEED_RECORD_MAGIC: [u8; 4] = *b"IKS1";
 
-/// Byte length of the persisted storage root record.
+/// Byte length of the legacy v1 persisted storage root record.
 pub const SEED_RECORD_LEN: usize = 40;
+
+/// Authenticated, encrypted v2 record magic for the persisted kernel master seed.
+pub const SEED_RECORD_V2_MAGIC: [u8; 4] = *b"IKS2";
+pub const SEED_RECORD_V2_VERSION: u16 = 2;
+/// Byte length of the v2 sealed kernel master-seed envelope (`IKS2`).
+pub const SEED_RECORD_V2_LEN: usize = 88;
+
+/// Record magic for the per-virtual-device provisioned wrapping key (journal kind 7).
+pub const WRAP_KEY_RECORD_MAGIC: [u8; 4] = *b"IKW1";
+pub const WRAP_KEY_RECORD_LEN: usize = 40;
+
+#[repr(u16)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CustodyKind {
+    Unavailable = 0,
+    VirtualSoftwareProvisioned = 1,
+    CredentialBound = 2,
+}
+
+impl CustodyKind {
+    const fn from_u16(raw: u16) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Unavailable),
+            1 => Some(Self::VirtualSoftwareProvisioned),
+            2 => Some(Self::CredentialBound),
+            _ => None,
+        }
+    }
+}
 
 /// Pre-defined Hardware Key Slots
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -194,25 +224,179 @@ impl SecureKeystore {
         self.adopt_device_seed(seed);
         Ok(())
     }
+}
 
+fn decode_wrap_key_record(record: &[u8]) -> Option<[u8; 32]> {
+    if record.len() != WRAP_KEY_RECORD_LEN || record[..4] != WRAP_KEY_RECORD_MAGIC {
+        return None;
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&record[8..40]);
+    if key == [0u8; 32] {
+        return None;
+    }
+    Some(key)
+}
+
+fn derive_seed_aead_key(wrapping_key: &[u8; 32], salt: &[u8; 16]) -> [u8; 32] {
+    let mut msg = [0u8; 43];
+    msg[..27].copy_from_slice(b"InterOS-KernelMasterSeed-v2");
+    msg[27..43].copy_from_slice(salt);
+    let key = HmacSha256::compute(wrapping_key, &msg);
+    crate::crypto::zeroize_slice(&mut msg);
+    key
+}
+
+fn build_seed_v2_aad(
+    version: u16,
+    custody: CustodyKind,
+    generation: u32,
+    salt: &[u8; 16],
+) -> [u8; 55] {
+    let mut aad = [0u8; 55];
+    aad[0..4].copy_from_slice(&SEED_RECORD_V2_MAGIC);
+    aad[4..6].copy_from_slice(&version.to_le_bytes());
+    aad[6..8].copy_from_slice(&(custody as u16).to_le_bytes());
+    aad[8..12].copy_from_slice(&generation.to_le_bytes());
+    aad[12..28].copy_from_slice(salt);
+    aad[28..55].copy_from_slice(b"InterOS-KernelMasterSeed-v2");
+    aad
+}
+
+/// Seals a 32-byte kernel master seed into an 88-byte `IKS2` ChaCha20-Poly1305 envelope.
+pub fn seal_seed_v2(
+    wrapping_key: &[u8; 32],
+    custody: CustodyKind,
+    generation: u32,
+    seed: &[u8; 32],
+    salt: &[u8; 16],
+    nonce: &[u8; 12],
+) -> Result<[u8; SEED_RECORD_V2_LEN], KeystoreError> {
+    if wrapping_key == &[0u8; 32] || seed == &[0u8; 32] || nonce == &[0u8; 12] {
+        return Err(KeystoreError::SeedUnavailable);
+    }
+    if custody == CustodyKind::Unavailable {
+        return Err(KeystoreError::RecordUnusable);
+    }
+    let mut aead_key = derive_seed_aead_key(wrapping_key, salt);
+    let aad = build_seed_v2_aad(SEED_RECORD_V2_VERSION, custody, generation, salt);
+    let mut ct = *seed;
+    let mut tag = [0u8; 16];
+    let res = ChaCha20Poly1305::seal(&aead_key, nonce, &aad, &mut ct, &mut tag);
+    crate::crypto::zeroize_slice(&mut aead_key);
+    res.map_err(|_| KeystoreError::IntegrityViolation)?;
+
+    let mut out = [0u8; SEED_RECORD_V2_LEN];
+    out[0..4].copy_from_slice(&SEED_RECORD_V2_MAGIC);
+    out[4..6].copy_from_slice(&SEED_RECORD_V2_VERSION.to_le_bytes());
+    out[6..8].copy_from_slice(&(custody as u16).to_le_bytes());
+    out[8..12].copy_from_slice(&generation.to_le_bytes());
+    out[12..28].copy_from_slice(salt);
+    out[28..40].copy_from_slice(nonce);
+    out[40..72].copy_from_slice(&ct);
+    out[72..88].copy_from_slice(&tag);
+    crate::crypto::zeroize_slice(&mut ct);
+    Ok(out)
+}
+
+/// Verifies and unseals an 88-byte `IKS2` kernel master-seed envelope.
+pub fn unseal_seed_v2(
+    wrapping_key: &[u8; 32],
+    record: &[u8],
+) -> Result<[u8; 32], KeystoreError> {
+    if wrapping_key == &[0u8; 32] {
+        return Err(KeystoreError::SeedUnavailable);
+    }
+    if record.len() != SEED_RECORD_V2_LEN || record[0..4] != SEED_RECORD_V2_MAGIC {
+        return Err(KeystoreError::RecordUnusable);
+    }
+    let version = u16::from_le_bytes([record[4], record[5]]);
+    if version != SEED_RECORD_V2_VERSION {
+        return Err(KeystoreError::RecordUnusable);
+    }
+    let custody = CustodyKind::from_u16(u16::from_le_bytes([record[6], record[7]]))
+        .ok_or(KeystoreError::RecordUnusable)?;
+    if custody == CustodyKind::Unavailable {
+        return Err(KeystoreError::RecordUnusable);
+    }
+    let generation = u32::from_le_bytes([record[8], record[9], record[10], record[11]]);
+    let mut salt = [0u8; 16];
+    salt.copy_from_slice(&record[12..28]);
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&record[28..40]);
+    if nonce == [0u8; 12] {
+        return Err(KeystoreError::RecordUnusable);
+    }
+    let mut pt = [0u8; 32];
+    pt.copy_from_slice(&record[40..72]);
+    let mut tag = [0u8; 16];
+    tag.copy_from_slice(&record[72..88]);
+
+    let mut aead_key = derive_seed_aead_key(wrapping_key, &salt);
+    let aad = build_seed_v2_aad(version, custody, generation, &salt);
+    let open_res = ChaCha20Poly1305::open(&aead_key, &nonce, &aad, &mut pt, &tag);
+    crate::crypto::zeroize_slice(&mut aead_key);
+    if open_res.is_err() {
+        crate::crypto::zeroize_slice(&mut pt);
+        return Err(KeystoreError::IntegrityViolation);
+    }
+    if pt == [0u8; 32] {
+        return Err(KeystoreError::RecordUnusable);
+    }
+    Ok(pt)
+}
+
+fn load_kernel_wrapping_key() -> Result<Option<[u8; 32]>, ()> {
+    let mut wrap_buf = [0u8; WRAP_KEY_RECORD_LEN];
+    match crate::storage::persistent::load_latest_kind(&mut wrap_buf, 7) {
+        Ok(Some((_gen, len))) => {
+            let res = decode_wrap_key_record(&wrap_buf[..len]);
+            crate::crypto::zeroize_slice(&mut wrap_buf);
+            res.map(Some).ok_or(())
+        }
+        Ok(None) => {
+            crate::crypto::zeroize_slice(&mut wrap_buf);
+            Ok(None)
+        }
+        Err(_) => {
+            crate::crypto::zeroize_slice(&mut wrap_buf);
+            Err(())
+        }
+    }
+}
+
+fn load_or_provision_kernel_wrapping_key() -> Result<[u8; 32], ()> {
+    if let Some(key) = load_kernel_wrapping_key()? {
+        return Ok(key);
+    }
+    let mut key = [0u8; 32];
+    if crate::crypto::try_get_random_bytes(&mut key).is_err() || key == [0u8; 32] {
+        crate::crypto::zeroize_slice(&mut key);
+        return Err(());
+    }
+    let mut wrap_rec = [0u8; WRAP_KEY_RECORD_LEN];
+    wrap_rec[..4].copy_from_slice(&WRAP_KEY_RECORD_MAGIC);
+    wrap_rec[4..8].copy_from_slice(&1u32.to_le_bytes());
+    wrap_rec[8..40].copy_from_slice(&key);
+    let commit_res = crate::storage::persistent::commit_kind(&wrap_rec, 7);
+    crate::crypto::zeroize_slice(&mut wrap_rec);
+    if commit_res.is_err() {
+        crate::crypto::zeroize_slice(&mut key);
+        return Err(());
+    }
+    Ok(key)
+}
+
+impl SecureKeystore {
     /// Boot recovery of the persistent storage root, using the journal's own
     /// recovery routine (`load_latest_kind`) rather than a second reader.
     ///
-    /// Note on custody: on QEMU/generic x86_64 builds, record kind 6 uses
-    /// software key custody (`hardware_backed = false`) persisted in the
-    /// virtual journal rather than hardware-backed key storage.
-    ///
-    /// WHY the root is read from record kind 6 on its own: it is the only record
-    /// ever written before `persistent::set_journal_auth_key` publishes a key, so
-    /// it is read and written under the zero key while every other kind is
-    /// authenticated by the published key. That is also why no other keystore
-    /// state can share this kind - a record committed under the published key
-    /// would not validate at the point in boot when the key becomes available.
-    ///
-    /// WHY this must run before any journal key is published: it reads under the
-    /// zero key, and the key is derived from the root this read returns.
+    /// Note on custody: on QEMU/generic x86_64 builds, record kind 6 stores an
+    /// AEAD-sealed `IKS2` envelope under per-virtual-device provisioned software
+    /// key custody (`hardware_backed = false`) rather than a physical TPM or
+    /// secure element.
     pub fn recover(&mut self) -> SeedRecovery {
-        let mut seed_record = [0u8; SEED_RECORD_LEN];
+        let mut seed_record = [0u8; SEED_RECORD_V2_LEN];
         match crate::storage::persistent::load_latest_kind(&mut seed_record, 6) {
             // The journal is unavailable (no block device bound, an I/O error, or
             // a surviving record this buffer cannot hold). We cannot tell a first
@@ -232,42 +416,89 @@ impl SecureKeystore {
                 }
                 self.seed_established = self.master_seed != [0u8; 32];
                 if !self.seed_established {
-                    // The random source produced the absent sentinel. Refuse rather
-                    // than publish a root that is already public.
                     self.master_seed = [0u8; 32];
                     return SeedRecovery::Refused;
                 }
-                let mut record = [0u8; SEED_RECORD_LEN];
-                record[..4].copy_from_slice(&SEED_RECORD_MAGIC);
-                // WHY this field is written as a constant: the journal header
-                // already carries the authoritative generation, so the value in
-                // the payload is not read back. It is left at the value the
-                // format has always written rather than being given a meaning
-                // the recovery path does not use.
-                record[4..8].copy_from_slice(&1u32.to_le_bytes());
-                record[8..40].copy_from_slice(&self.master_seed);
+                let Ok(mut wrapping_key) = load_or_provision_kernel_wrapping_key() else {
+                    return SeedRecovery::GeneratedEphemeral;
+                };
+                let mut salt = [0u8; 16];
+                let mut nonce = [0u8; 12];
+                if crate::crypto::try_get_random_bytes(&mut salt).is_err()
+                    || crate::crypto::try_get_random_bytes(&mut nonce).is_err()
+                    || nonce == [0u8; 12]
+                {
+                    crate::crypto::zeroize_slice(&mut wrapping_key);
+                    return SeedRecovery::GeneratedEphemeral;
+                }
+                let Ok(mut record) = seal_seed_v2(
+                    &wrapping_key,
+                    CustodyKind::VirtualSoftwareProvisioned,
+                    1,
+                    &self.master_seed,
+                    &salt,
+                    &nonce,
+                ) else {
+                    crate::crypto::zeroize_slice(&mut wrapping_key);
+                    return SeedRecovery::GeneratedEphemeral;
+                };
+                crate::crypto::zeroize_slice(&mut wrapping_key);
                 let commit_res = crate::storage::persistent::commit_kind(&record, 6);
                 crate::crypto::zeroize_slice(&mut record);
                 match commit_res {
                     Ok(generation) => SeedRecovery::Generated { generation },
-                    // Reported rather than folded into Generated: without a record
-                    // this root lives only in RAM, so every credential stored under
-                    // it is lost at the next boot. Publishing it is still correct -
-                    // the device can operate - but it must not be presented as
-                    // durable.
                     Err(_) => SeedRecovery::GeneratedEphemeral,
                 }
             }
-            // A record exists. It is either the committed root or an
-            // uninterpretable one; never both.
+            // A record exists. Either v2 AEAD-sealed IKS2 or legacy v1 IKS1 (migrated).
             Ok(Some((generation, len))) => {
-                let apply_res = self.apply_seed_record(&seed_record[..len]);
-                crate::crypto::zeroize_slice(&mut seed_record);
-                match apply_res {
-                    Ok(()) => SeedRecovery::Restored { generation },
-                    // Fail closed: leave the keystore without a root instead of
-                    // quietly generating a replacement that orphans the old data.
-                    Err(_) => SeedRecovery::Refused,
+                if len == SEED_RECORD_V2_LEN {
+                    let Ok(Some(mut wrapping_key)) = load_kernel_wrapping_key() else {
+                        crate::crypto::zeroize_slice(&mut seed_record);
+                        return SeedRecovery::Refused;
+                    };
+                    let unseal_res = unseal_seed_v2(&wrapping_key, &seed_record[..len]);
+                    crate::crypto::zeroize_slice(&mut wrapping_key);
+                    crate::crypto::zeroize_slice(&mut seed_record);
+                    match unseal_res {
+                        Ok(seed) => {
+                            self.adopt_device_seed(seed);
+                            SeedRecovery::Restored { generation }
+                        }
+                        Err(_) => SeedRecovery::Refused,
+                    }
+                } else if len == SEED_RECORD_LEN {
+                    let apply_res = self.apply_seed_record(&seed_record[..len]);
+                    crate::crypto::zeroize_slice(&mut seed_record);
+                    if apply_res.is_err() {
+                        return SeedRecovery::Refused;
+                    }
+                    // Safe one-way migration from legacy plaintext IKS1 to sealed IKS2.
+                    if let Ok(mut wrapping_key) = load_or_provision_kernel_wrapping_key() {
+                        let mut salt = [0u8; 16];
+                        let mut nonce = [0u8; 12];
+                        if crate::crypto::try_get_random_bytes(&mut salt).is_ok()
+                            && crate::crypto::try_get_random_bytes(&mut nonce).is_ok()
+                            && nonce != [0u8; 12]
+                        {
+                            if let Ok(mut v2) = seal_seed_v2(
+                                &wrapping_key,
+                                CustodyKind::VirtualSoftwareProvisioned,
+                                1,
+                                &self.master_seed,
+                                &salt,
+                                &nonce,
+                            ) {
+                                let _ = crate::storage::persistent::commit_kind(&v2, 6);
+                                crate::crypto::zeroize_slice(&mut v2);
+                            }
+                        }
+                        crate::crypto::zeroize_slice(&mut wrapping_key);
+                    }
+                    SeedRecovery::Restored { generation }
+                } else {
+                    crate::crypto::zeroize_slice(&mut seed_record);
+                    SeedRecovery::Refused
                 }
             }
         }
@@ -936,5 +1167,50 @@ mod tests {
         // Each principal round-trips only its own material.
         assert_eq!(ks.retrieve_credential_as(1000, KeySlot::AppSlot(5), "tok").unwrap(), b"alice-secret");
         assert_eq!(ks.retrieve_credential_as(2000, KeySlot::AppSlot(5), "tok").unwrap(), b"bob-secret");
+    }
+
+    #[test]
+    fn iks2_sealed_seed_roundtrip_and_tamper_refused() {
+        let wrap_key = nonzero_seed(0x91);
+        let seed = nonzero_seed(0x4A);
+        let salt = [0x17u8; 16];
+        let nonce = [0x28u8; 12];
+
+        let mut env = seal_seed_v2(
+            &wrap_key,
+            CustodyKind::VirtualSoftwareProvisioned,
+            1,
+            &seed,
+            &salt,
+            &nonce,
+        )
+        .expect("seal v2");
+        assert_eq!(&env[..4], &SEED_RECORD_V2_MAGIC);
+        // Plaintext seed must never appear anywhere in the sealed record.
+        assert!(!env.windows(32).any(|w| w == seed));
+
+        let opened = unseal_seed_v2(&wrap_key, &env).expect("unseal v2");
+        assert_eq!(opened, seed);
+
+        // Wrong wrapping key fails AEAD authentication.
+        let wrong_wrap = nonzero_seed(0x92);
+        assert_eq!(unseal_seed_v2(&wrong_wrap, &env), Err(KeystoreError::IntegrityViolation));
+
+        // Tampering with ciphertext or tag fails closed.
+        env[45] ^= 0x01;
+        assert_eq!(unseal_seed_v2(&wrap_key, &env), Err(KeystoreError::IntegrityViolation));
+        env[45] ^= 0x01;
+        env[80] ^= 0x80;
+        assert_eq!(unseal_seed_v2(&wrap_key, &env), Err(KeystoreError::IntegrityViolation));
+
+        // Zero seed or zero nonce refused.
+        assert_eq!(
+            seal_seed_v2(&wrap_key, CustodyKind::VirtualSoftwareProvisioned, 1, &[0u8; 32], &salt, &nonce),
+            Err(KeystoreError::SeedUnavailable)
+        );
+        assert_eq!(
+            seal_seed_v2(&wrap_key, CustodyKind::VirtualSoftwareProvisioned, 1, &seed, &salt, &[0u8; 12]),
+            Err(KeystoreError::SeedUnavailable)
+        );
     }
 }
