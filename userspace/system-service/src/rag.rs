@@ -70,13 +70,26 @@ fn remove_index_if_present(path: &str) -> Result<(), ()> {
     Ok(())
 }
 
-fn publish_index(path: &str, expected: usize, write: impl FnOnce(u32) -> Result<(), ()>) -> Result<(), ()> {
-    let mut name = [0u8; 80];
+fn staged_index_path<'a>(path: &str, name: &'a mut [u8; 80]) -> Result<&'a str, ()> {
     if path.is_empty() || path.len() > name.len() - 4 || path.ends_with(".tmp") { return Err(()); }
     let len = path.len();
     name[..len].copy_from_slice(path.as_bytes());
     name[len..len + 4].copy_from_slice(b".tmp");
-    let temporary = core::str::from_utf8(&name[..len + 4]).map_err(|_| ())?;
+    core::str::from_utf8(&name[..len + 4]).map_err(|_| ())
+}
+
+fn read_exact(fd: u32, mut bytes: &mut [u8]) -> Result<(), ()> {
+    while !bytes.is_empty() {
+        let n = std::fs_read(fd, bytes).map_err(|_| ())?;
+        if n == 0 || n > bytes.len() { return Err(()); }
+        bytes = &mut bytes[n..];
+    }
+    Ok(())
+}
+
+fn publish_index(path: &str, expected: usize, write: impl FnOnce(u32) -> Result<(), ()>) -> Result<(), ()> {
+    let mut name = [0u8; 80];
+    let temporary = staged_index_path(path, &mut name)?;
 
     // An existing staging file might be a previous interrupted publication.
     // Refuse to destroy the only surviving complete image.
@@ -91,9 +104,11 @@ fn publish_index(path: &str, expected: usize, write: impl FnOnce(u32) -> Result<
         return Err(());
     }
 
-    // Reuse the actual staged ciphertext, not a second encryption that can
-    // fail midway. The SDK has no atomic replace syscall; keep the staging
-    // file on every publication failure.
+    copy_staged_index(path, temporary, expected)
+}
+
+fn copy_staged_index(path: &str, temporary: &str, expected: usize) -> Result<(), ()> {
+    // Reuse the actual staged bytes and retain them on publication failure.
     let input = std::fs_open(temporary, std::FS_READ).map_err(|_| ())?;
     let result = (|| {
         remove_index_if_present(path)?;
@@ -1677,68 +1692,54 @@ impl RagIndex {
     /// comparing vectors across spaces, and one that did not know its
     /// artifact could not say which model produced what it holds.
     pub fn load_from_disk(&mut self, path: &str) -> Result<usize, ()> {
-        let fd = std::fs_open(path, std::FS_READ).map_err(|_| ())?;
-
-        let mut hdr = [0u8; RAG_INDEX_HEADER_BYTES];
-        let n = std::fs_read(fd, &mut hdr).map_err(|_| {
-            self.clear(); let _ = std::fs_close(fd); () })?;
-        if n < RAG_INDEX_HEADER_BYTES {
-            let _ = std::fs_close(fd);
-            return Err(());
-        }
-
-        let (count, space, identity) = match decode_index_header(RAG_INDEX_MAGIC, &hdr) {
-            Ok(decoded) => decoded,
-            Err(()) => {
-                let _ = std::fs_close(fd);
-                return Err(());
-            }
-        };
-
-        self.clear();
-        self.vector_space = space;
-        self.is_neural = space.is_neural();
-        self.identity = identity;
-        let load_count = count;
-
-        let mut chunk_buf = [0u8; core::mem::size_of::<RagChunk>()];
-        for _ in 0..load_count {
-            let read_bytes = std::fs_read(fd, &mut chunk_buf).map_err(|_| {
-                self.clear(); let _ = std::fs_close(fd); () })?;
-            if read_bytes != core::mem::size_of::<RagChunk>() {
-                self.clear();
-                let _ = std::fs_close(fd);
-                return Err(());
-            }
-            let chunk = match decode_chunk(&chunk_buf, space) {
-                Ok(chunk) => chunk,
-                Err(()) => {
-                    self.clear();
-                    let _ = std::fs_close(fd);
-                    return Err(());
-                }
-            };
-            if !self.add_chunk(chunk) {
-                // WHY the whole load fails and not just this chunk: a chunk
-                // from another space means the file is not the index its
-                // header described, and an index that kept half of it would
-                // be holding vectors under a name they do not belong to.
-                self.clear();
-                let _ = std::fs_close(fd);
-                return Err(());
-            }
-        }
-
-        let mut trailing = [0u8; 1];
-        let complete = std::fs_read(fd, &mut trailing) == Ok(0);
-        let closed = std::fs_close(fd).is_ok();
-        if !complete || !closed || self.count != count {
-            self.clear();
-            return Err(());
-        }
-        Ok(self.count)
+        self.restore_index(path, RAG_INDEX_MAGIC, |fd, _, out| read_exact(fd, out))
     }
 
+    // Restore a complete snapshot before changing the live index. Only the
+    // exact expected record count and EOF constitute a successful load.
+    fn restore_index(
+        &mut self, path: &str, magic: u32,
+        mut read_record: impl FnMut(u32, &[u8; RAG_INDEX_HEADER_BYTES], &mut [u8; RAG_CHUNK_WIRE_BYTES]) -> Result<(), ()>,
+    ) -> Result<usize, ()> {
+        let mut temporary_buf = [0u8; 80];
+        let temporary = staged_index_path(path, &mut temporary_buf)?;
+        // The primary is preferred. A staged file is eligible only after
+        // decoding/authenticating the same complete snapshot.
+        for candidate in [path, temporary] {
+            let Ok(fd) = std::fs_open(candidate, std::FS_READ) else { continue; };
+            let mut staged = [RagChunk::default(); MAX_RAG_CHUNKS];
+            let mut hdr = [0u8; RAG_INDEX_HEADER_BYTES];
+            let read = (|| {
+                read_exact(fd, &mut hdr)?;
+                let (count, space, identity) = decode_index_header(magic, &hdr)?;
+                let mut record = [0u8; RAG_CHUNK_WIRE_BYTES];
+                for slot in &mut staged[..count] {
+                    read_record(fd, &hdr, &mut record)?;
+                    *slot = decode_chunk(&record, space)?;
+                }
+                if std::fs_read(fd, &mut record[..1]) != Ok(0) { return Err(()); }
+                Ok((count, space, identity))
+            })();
+            let closed = std::fs_close(fd).is_ok();
+            if let (Ok((count, space, identity)), true) = (read, closed) {
+                self.clear();
+                self.chunks[..count].copy_from_slice(&staged[..count]);
+                self.count = count;
+                self.vector_space = space;
+                self.is_neural = space.is_neural();
+                self.identity = identity;
+                if candidate == temporary {
+                    if let Ok(Some(size)) = index_file_size(temporary) {
+                        if let Ok(size) = usize::try_from(size) {
+                            let _ = copy_staged_index(path, temporary, size);
+                        }
+                    }
+                }
+                return Ok(count);
+            }
+        }
+        Err(())
+    }
     /// Serializes and encrypts the vector index into `out_buf` using ChaCha20-Poly1305.
     pub fn serialize_encrypted(&self, key: &[u8; 32], out_buf: &mut [u8]) -> Result<usize, ()> {
         if key == &[0u8; 32] {
@@ -1877,92 +1878,17 @@ impl RagIndex {
     }
     /// Loads and decrypts the vector index from disk using the semantic search user key.
     pub fn load_from_disk_encrypted(&mut self, path: &str, key: &[u8; 32]) -> Result<usize, ()> {
-        if key == &[0u8; 32] {
-            return Err(());
-        }
-        let fd = std::fs_open(path, std::FS_READ).map_err(|_| ())?;
-
-        let mut hdr = [0u8; RAG_INDEX_HEADER_BYTES];
-        let n = std::fs_read(fd, &mut hdr).map_err(|_| {
-            self.clear(); let _ = std::fs_close(fd); () })?;
-        if n < RAG_INDEX_HEADER_BYTES {
-            let _ = std::fs_close(fd);
-            return Err(());
-        }
-
-        let (count, space, identity) = match decode_index_header(RAG_INDEX_ENCRYPTED_MAGIC, &hdr) {
-            Ok(decoded) => decoded,
-            Err(()) => {
-                let _ = std::fs_close(fd);
-                return Err(());
-            }
-        };
-
-        self.clear();
-        self.vector_space = space;
-        self.is_neural = space.is_neural();
-        self.identity = identity;
-        let load_count = count;
-        let chunk_size = core::mem::size_of::<RagChunk>();
-
-        let mut nonce = [0u8; 12];
-        let mut tag = [0u8; 16];
-        let mut chunk_buf = [0u8; core::mem::size_of::<RagChunk>()];
-
-        for _ in 0..load_count {
-            if std::fs_read(fd, &mut nonce).map_err(|_| { self.clear(); let _ = std::fs_close(fd); () })? != 12 {
-                self.clear();
-                let _ = std::fs_close(fd);
-                return Err(());
-            }
-            if std::fs_read(fd, &mut tag).map_err(|_| { self.clear(); let _ = std::fs_close(fd); () })? != 16 {
-                self.clear();
-                let _ = std::fs_close(fd);
-                return Err(());
-            }
-            if std::fs_read(fd, &mut chunk_buf).map_err(|_| { self.clear(); let _ = std::fs_close(fd); () })? != chunk_size {
-                self.clear();
-                let _ = std::fs_close(fd);
-                return Err(());
-            }
-
-            if std::crypto::chacha20_poly1305::ChaCha20Poly1305::open_in_place(
-                key,
-                &nonce,
-                &hdr,
-                &mut chunk_buf,
-                &tag,
-            ).is_err() {
-                self.clear();
-                let _ = std::fs_close(fd);
-                return Err(());
-            }
-
-            let chunk = match decode_chunk(&chunk_buf, space) {
-                Ok(chunk) => chunk,
-                Err(()) => {
-                    self.clear();
-                    let _ = std::fs_close(fd);
-                    return Err(());
-                }
-            };
-            if !self.add_chunk(chunk) {
-                self.clear();
-                let _ = std::fs_close(fd);
-                return Err(());
-            }
-        }
-
-        let mut trailing = [0u8; 1];
-        let complete = std::fs_read(fd, &mut trailing) == Ok(0);
-        let closed = std::fs_close(fd).is_ok();
-        if !complete || !closed || self.count != count {
-            self.clear();
-            return Err(());
-        }
-        Ok(self.count)
+        if key == &[0u8; 32] { return Err(()); }
+        self.restore_index(path, RAG_INDEX_ENCRYPTED_MAGIC, |fd, hdr, out| {
+            let mut nonce = [0; 12];
+            let mut tag = [0; 16];
+            read_exact(fd, &mut nonce)?;
+            read_exact(fd, &mut tag)?;
+            read_exact(fd, out)?;
+            std::crypto::chacha20_poly1305::ChaCha20Poly1305::open_in_place(key, &nonce, hdr, out, &tag)
+                .map_err(|_| ())
+        })
     }
-
     /// Serializes and writes the vector index encrypted using opaque keystore custody.
     ///
     /// Raw cryptographic keys never enter this process.
@@ -1999,96 +1925,20 @@ impl RagIndex {
         handle: std::keystore::KeyHandle,
         keystored_task: u64,
     ) -> Result<usize, ()> {
-        let fd = std::fs_open(path, std::FS_READ).map_err(|_| ())?;
-
-        let mut hdr = [0u8; RAG_INDEX_HEADER_BYTES];
-        let n = std::fs_read(fd, &mut hdr).map_err(|_| {
-            self.clear(); let _ = std::fs_close(fd); () })?;
-        if n < RAG_INDEX_HEADER_BYTES {
-            let _ = std::fs_close(fd);
-            return Err(());
-        }
-
-        let (count, space, identity) = match decode_index_header(RAG_INDEX_ENCRYPTED_MAGIC, &hdr) {
-            Ok(decoded) => decoded,
-            Err(()) => {
-                let _ = std::fs_close(fd);
-                return Err(());
-            }
-        };
-
-        self.clear();
-        self.vector_space = space;
-        self.is_neural = space.is_neural();
-        self.identity = identity;
-        let load_count = count;
-        let chunk_size = core::mem::size_of::<RagChunk>();
-
-        let mut nonce = [0u8; 12];
-        let mut tag = [0u8; 16];
-        let mut ct_buf = [0u8; core::mem::size_of::<RagChunk>()];
-        let mut chunk_buf = [0u8; core::mem::size_of::<RagChunk>()];
-
-        for _ in 0..load_count {
-            if std::fs_read(fd, &mut nonce).map_err(|_| { self.clear(); let _ = std::fs_close(fd); () })? != 12 {
-                self.clear();
-                let _ = std::fs_close(fd);
-                return Err(());
-            }
-            if std::fs_read(fd, &mut tag).map_err(|_| { self.clear(); let _ = std::fs_close(fd); () })? != 16 {
-                self.clear();
-                let _ = std::fs_close(fd);
-                return Err(());
-            }
-            if std::fs_read(fd, &mut ct_buf).map_err(|_| { self.clear(); let _ = std::fs_close(fd); () })? != chunk_size {
-                self.clear();
-                let _ = std::fs_close(fd);
-                return Err(());
-            }
-
-            let pt_len = std::keystore::keystore_decrypt(
-                keystored_task,
-                handle,
-                &nonce,
-                &hdr,
-                &ct_buf,
-                &tag,
-                &mut chunk_buf,
-            ).map_err(|_| {
-                self.clear();
-                self.clear(); let _ = std::fs_close(fd); () })?;
-
-            if pt_len != chunk_size {
-                self.clear();
-                let _ = std::fs_close(fd);
-                return Err(());
-            }
-
-            let chunk = match decode_chunk(&chunk_buf, space) {
-                Ok(chunk) => chunk,
-                Err(()) => {
-                    self.clear();
-                    let _ = std::fs_close(fd);
-                    return Err(());
-                }
-            };
-            if !self.add_chunk(chunk) {
-                self.clear();
-                let _ = std::fs_close(fd);
-                return Err(());
-            }
-        }
-
-        let mut trailing = [0u8; 1];
-        let complete = std::fs_read(fd, &mut trailing) == Ok(0);
-        let closed = std::fs_close(fd).is_ok();
-        if !complete || !closed || self.count != count {
-            self.clear();
-            return Err(());
-        }
-        Ok(self.count)
-    }
-}
+        self.restore_index(path, RAG_INDEX_ENCRYPTED_MAGIC, |fd, hdr, out| {
+            let mut nonce = [0; 12];
+            let mut tag = [0; 16];
+            let mut ciphertext = [0; RAG_CHUNK_WIRE_BYTES];
+            read_exact(fd, &mut nonce)?;
+            read_exact(fd, &mut tag)?;
+            read_exact(fd, &mut ciphertext)?;
+            let n = std::keystore::keystore_decrypt(
+                keystored_task, handle, &nonce, hdr, &ciphertext, &tag, out,
+            ).map_err(|_| ())?;
+            if n != out.len() { return Err(()); }
+            Ok(())
+        })
+    }}
 
 /// Formats retrieved document context and query into a RAG generative prompt with exact citations.
 ///
