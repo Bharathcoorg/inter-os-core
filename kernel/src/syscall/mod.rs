@@ -4016,24 +4016,7 @@ pub extern "C" fn sys_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
             }
             let out_len = (a4 as usize).min(4096);
             let mut out = [0u8; 4096];
-            use core::fmt::Write;
-            struct W<'a>{b:&'a mut[u8],n:usize}
-            impl<'a> Write for W<'a>{
-                fn write_str(&mut self,s:&str)->core::fmt::Result{
-                    let k=s.len().min(self.b.len().saturating_sub(self.n));
-                    self.b[self.n..self.n+k].copy_from_slice(&s.as_bytes()[..k]);
-                    self.n+=k;
-                    Ok(())
-                }
-            }
-            let mut w = W{b: &mut out[..out_len], n: 0};
-            for r in &active {
-                let _ = writeln!(w, "{}|{}|{}|{}|{}|{}|{}\n",
-                    r.id, r.package_id, r.channel_id, r.priority as u8, r.timestamp_ticks, r.title, r.body);
-                if w.n >= w.b.len() { break; }
-            }
-            let written = w.n;
-            drop(w);
+            let written = crate::notification::encode_records(&active, &mut out[..out_len]);
             if copy_to_user(a3, &out[..written]).is_err() {
                 return SyscallResult::InvalidArguments as i64;
             }

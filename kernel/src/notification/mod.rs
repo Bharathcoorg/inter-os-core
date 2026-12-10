@@ -69,6 +69,33 @@ pub struct NotificationRecord {
     pub timestamp_ticks: u64,
 }
 
+/// Encode only complete records. A failed row never contributes bytes to the
+/// returned length, including when a UTF-8 field does not fit in the buffer.
+pub fn encode_records(records: &[NotificationRecord], out: &mut [u8]) -> usize {
+    use core::fmt::{self, Write};
+    struct Writer<'a> { buf: &'a mut [u8], used: usize }
+    impl Write for Writer<'_> {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            let end = self.used.checked_add(text.len()).ok_or(fmt::Error)?;
+            let dest = self.buf.get_mut(self.used..end).ok_or(fmt::Error)?;
+            dest.copy_from_slice(text.as_bytes());
+            self.used = end;
+            Ok(())
+        }
+    }
+    let mut writer = Writer { buf: out, used: 0 };
+    for record in records {
+        let start = writer.used;
+        if writeln!(writer, "{}|{}|{}|{}|{}|{}|{}", record.id, record.package_id,
+            record.channel_id, record.priority as u8, record.timestamp_ticks, record.title, record.body).is_err() {
+            writer.buf[start..writer.used].fill(0);
+            writer.used = start;
+            break;
+        }
+    }
+    writer.used
+}
+
 /// Errors returned by the notification subsystem.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotificationError {
@@ -308,6 +335,7 @@ impl NotificationManager {
                         LockscreenVisibility::Public => Some(r.clone()),
                         LockscreenVisibility::Private => {
                             let mut redacted = r.clone();
+                            redacted.title = "New notification".to_string();
                             redacted.body = "[Private Content]".to_string();
                             Some(redacted)
                         }
@@ -400,6 +428,28 @@ mod tests {
             window * 1000 + 1,
         )
         .expect("post accepted")
+    }
+
+    #[test]
+    fn bounded_query_emits_whole_records_even_at_utf8_boundaries() {
+        let mut nm = NotificationManager::new();
+        nm.seed_standard_channels();
+        post(&mut nm, "interos.notes", 0, 0);
+        nm.post("interos.messages", 1000, "system", "éé", "body",
+            NotificationPriority::Default, LockscreenVisibility::Private, 1, 2).unwrap();
+        let rows = nm.query_active(1000, false);
+        let mut one = [0u8; 256];
+        let first = encode_records(&rows[..1], &mut one);
+        let mut both = [0u8; 256];
+        let complete = encode_records(&rows, &mut both);
+        for capacity in first..complete {
+            let mut small = [0u8; 256];
+            let used = encode_records(&rows, &mut small[..capacity]);
+            assert_eq!(used, first);
+            assert_eq!(&small[..used], &one[..first]);
+            assert!(core::str::from_utf8(&small[..used]).is_ok());
+        }
+        assert_eq!(both[complete - 1], b'\n');
     }
 
     #[test]
@@ -532,6 +582,7 @@ mod tests {
             .iter()
             .find(|r| r.visibility == LockscreenVisibility::Private)
             .expect("a Private record is shown with its body redacted");
+        assert_eq!(private.title, "New notification");
         assert_eq!(private.body, "[Private Content]");
         assert_ne!(private.body, "sensitive body");
         let public = locked
