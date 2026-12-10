@@ -29,6 +29,11 @@ pub struct Message {
     pub when_ticks: u64,
 }
 
+/// Per-runtime limits prevent callback floods from exhausting guest memory.
+pub const MAX_PENDING_MESSAGES: usize = 256;
+pub const MAX_MESSAGES_PER_PUMP: usize = 64;
+pub const MAX_FRAME_CALLBACKS: usize = 128;
+
 /// A priority queue of Messages sorted by scheduled execution tick.
 #[derive(Debug, Clone, Default)]
 pub struct MessageQueue {
@@ -42,13 +47,17 @@ impl MessageQueue {
         }
     }
 
-    pub fn enqueue_message(&mut self, msg: Message) {
+    pub fn enqueue_message(&mut self, msg: Message) -> bool {
+        if self.messages.len() >= MAX_PENDING_MESSAGES || self.messages.try_reserve(1).is_err() {
+            return false;
+        }
         let insert_idx = self
             .messages
             .iter()
             .position(|m| m.when_ticks > msg.when_ticks)
             .unwrap_or(self.messages.len());
         self.messages.insert(insert_idx, msg);
+        true
     }
 
     pub fn poll_next(&mut self, current_ticks: u64) -> Option<Message> {
@@ -63,6 +72,12 @@ impl MessageQueue {
     pub fn remove_messages(&mut self, what: u32) -> usize {
         let before = self.messages.len();
         self.messages.retain(|m| m.what != what);
+        before - self.messages.len()
+    }
+
+    pub fn remove_handler_messages(&mut self, handler: u32, what: u32) -> usize {
+        let before = self.messages.len();
+        self.messages.retain(|m| m.target_handler_id != handler || m.what != what || m.obj_id != 0);
         before - self.messages.len()
     }
 
@@ -92,7 +107,7 @@ impl Looper {
         }
     }
 
-    pub fn post(&mut self, what: u32, current_ticks: u64) {
+    pub fn post(&mut self, what: u32, current_ticks: u64) -> bool {
         self.queue.enqueue_message(Message {
             what,
             arg1: 0,
@@ -100,10 +115,10 @@ impl Looper {
             obj_id: 0,
             target_handler_id: 1,
             when_ticks: current_ticks,
-        });
+        })
     }
 
-    pub fn post_delayed(&mut self, what: u32, delay_ticks: u64, current_ticks: u64) {
+    pub fn post_delayed(&mut self, what: u32, delay_ticks: u64, current_ticks: u64) -> bool {
         self.queue.enqueue_message(Message {
             what,
             arg1: 0,
@@ -111,15 +126,15 @@ impl Looper {
             obj_id: 0,
             target_handler_id: 1,
             when_ticks: current_ticks.saturating_add(delay_ticks),
-        });
+        })
     }
 
     /// Pumps all messages ready at `current_ticks`. Returns number of messages processed.
     pub fn loop_once(&mut self, current_ticks: u64) -> usize {
         let mut count = 0;
-        while let Some(_msg) = self.queue.poll_next(current_ticks) {
+        while count < MAX_MESSAGES_PER_PUMP && self.queue.poll_next(current_ticks).is_some() {
             count += 1;
-            self.messages_dispatched += 1;
+            self.messages_dispatched = self.messages_dispatched.saturating_add(1);
         }
         count
     }
@@ -142,13 +157,17 @@ impl Choreographer {
         }
     }
 
-    pub fn post_frame_callback(&mut self, cb_id: u32) {
+    pub fn post_frame_callback(&mut self, cb_id: u32) -> bool {
+        if self.frame_callbacks.len() >= MAX_FRAME_CALLBACKS || self.frame_callbacks.try_reserve(1).is_err() {
+            return false;
+        }
         self.frame_callbacks.push(cb_id);
+        true
     }
 
     pub fn do_frame(&mut self, frame_time_nanos: u64) -> usize {
         self.last_frame_time_nanos = frame_time_nanos;
-        self.frames_rendered += 1;
+        self.frames_rendered = self.frames_rendered.saturating_add(1);
         let cbs = self.frame_callbacks.len();
         self.frame_callbacks.clear();
         cbs
@@ -289,3 +308,29 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod bounded_queue_tests {
+    use super::*;
+    #[test]
+    fn callback_flood_has_bounded_memory_and_dispatch_work() {
+        let mut l = Looper::new();
+        for i in 0..MAX_PENDING_MESSAGES { assert!(l.post(i as u32, 0)); }
+        assert!(!l.post(999, 0));
+        assert_eq!(l.loop_once(0), MAX_MESSAGES_PER_PUMP);
+        assert_eq!(l.queue.len(), MAX_PENDING_MESSAGES - MAX_MESSAGES_PER_PUMP);
+        assert!(l.post(999, 0));
+    }
+
+    #[test]
+    fn removal_is_scoped_to_the_handler_and_message_kind() {
+        let mut q = MessageQueue::new();
+        for (handler, object) in [(1, 0), (2, 0), (1, 9)] {
+            assert!(q.enqueue_message(Message { what: 7, arg1: 0, arg2: 0,
+                obj_id: object, target_handler_id: handler, when_ticks: 0 }));
+        }
+        assert_eq!(q.remove_handler_messages(1, 7), 1);
+        assert_eq!(q.poll_next(0).unwrap().target_handler_id, 2);
+        assert_eq!(q.poll_next(0).unwrap().obj_id, 9);
+    }
+}

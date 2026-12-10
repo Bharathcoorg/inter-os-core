@@ -1729,8 +1729,9 @@ impl DalvikVmState {
     /// Drains all due messages from `main_looper` and invokes `Runnable.run()` on posted callbacks.
     pub fn pump_looper(&mut self, dex: &DexPackage) -> Result<usize, DalvikVmError> {
         let mut dispatched = 0usize;
-        while let Some(msg) = self.main_looper.queue.poll_next(self.now_ticks) {
-            self.main_looper.messages_dispatched += 1;
+        while dispatched < super::looper::MAX_MESSAGES_PER_PUMP {
+            let Some(msg) = self.main_looper.queue.poll_next(self.now_ticks) else { break; };
+            self.main_looper.messages_dispatched = self.main_looper.messages_dispatched.saturating_add(1);
             dispatched += 1;
             if msg.obj_id != 0 {
                 let runnable_cls = self.get_object(msg.obj_id).ok().map(|o| o.class_descriptor.clone());
@@ -8415,11 +8416,11 @@ impl DalvikVmState {
                         let delay = if method_name == "postDelayed" {
                             let lo = arg_values.get(2).copied().unwrap_or(0) as u64;
                             let hi = arg_values.get(3).copied().unwrap_or(0) as u64;
-                            (hi << 32) | lo
+                            (((hi << 32) | lo) as i64).max(0) as u64
                         } else {
                             0
                         };
-                        self.main_looper.queue.enqueue_message(super::looper::Message {
+                        let accepted = self.main_looper.queue.enqueue_message(super::looper::Message {
                             what: 0,
                             arg1: 0,
                             arg2: 0,
@@ -8427,20 +8428,20 @@ impl DalvikVmState {
                             target_handler_id: receiver_id,
                             when_ticks: self.now_ticks.saturating_add(delay),
                         });
-                        self.last_return_value = 1;
+                        self.last_return_value = u32::from(accepted);
                         self.last_return_string = None;
-                        Ok(1)
+                        Ok(u32::from(accepted))
                     }
                     "sendEmptyMessage" | "sendEmptyMessageDelayed" => {
                         let what = arg_values.get(1).copied().unwrap_or(0);
                         let delay = if method_name == "sendEmptyMessageDelayed" {
                             let lo = arg_values.get(2).copied().unwrap_or(0) as u64;
                             let hi = arg_values.get(3).copied().unwrap_or(0) as u64;
-                            (hi << 32) | lo
+                            (((hi << 32) | lo) as i64).max(0) as u64
                         } else {
                             0
                         };
-                        self.main_looper.queue.enqueue_message(super::looper::Message {
+                        let accepted = self.main_looper.queue.enqueue_message(super::looper::Message {
                             what,
                             arg1: 0,
                             arg2: 0,
@@ -8448,13 +8449,13 @@ impl DalvikVmState {
                             target_handler_id: receiver_id,
                             when_ticks: self.now_ticks.saturating_add(delay),
                         });
-                        self.last_return_value = 1;
+                        self.last_return_value = u32::from(accepted);
                         self.last_return_string = None;
-                        Ok(1)
+                        Ok(u32::from(accepted))
                     }
                     "removeMessages" => {
                         let what = arg_values.get(1).copied().unwrap_or(0);
-                        self.main_looper.queue.remove_messages(what);
+                        self.main_looper.queue.remove_handler_messages(receiver_id, what);
                         self.last_return_value = 0;
                         self.last_return_string = None;
                         Ok(0)
