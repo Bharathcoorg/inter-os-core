@@ -12,7 +12,7 @@
 //! What is deliberately *not* here: HTML parsing and CSS layout. The reader
 //! pipeline in `lib.rs` owns that, and this module hands it bytes in UTF-8.
 
-use crate::{parse_uri, UriScheme};
+use crate::{parse_uri, parse_network_uri, UriScheme};
 use interos_std::tls::{
     HandshakeReader, TlsClient, TlsError, TlsStream, MAX_HANDSHAKE_MESSAGE_BYTES,
 };
@@ -535,6 +535,10 @@ fn normalize_path(path: &[u8], out: &mut [u8]) -> Option<usize> {
 }
 
 fn normalize_absolute(url: &[u8], out: &mut [u8]) -> Option<usize> {
+    if matches!(parse_uri(url).scheme, UriScheme::Http | UriScheme::Https | UriScheme::Gemini) {
+        parse_network_uri(url)?;
+    }
+    let url = url.split(|&b| b == b'#').next()?;
     let end_of_origin = origin_end(url)?;
     let rest = &url[end_of_origin..];
     let query_at = rest.iter().position(|&b| b == b'?' || b == b'#');
@@ -576,9 +580,13 @@ pub fn resolve_url(base: &[u8], reference: &[u8], out: &mut [u8]) -> Option<usiz
     if reference.is_empty() {
         return None;
     }
-    if reference.starts_with(b"http://") || reference.starts_with(b"https://") {
+    if matches!(parse_uri(reference).scheme, UriScheme::Http | UriScheme::Https) {
         return normalize_absolute(reference, out);
     }
+    if reference.split(|&b| matches!(b, b'/' | b'?' | b'#')).next()?.contains(&b':') {
+        return None;
+    }
+    if base.len() > MAX_URL_BYTES { return None; }
     let end_of_origin = origin_end(base)?;
     let mut candidate = [0u8; MAX_URL_BYTES];
     if reference.starts_with(b"//") {
@@ -1517,7 +1525,8 @@ impl CookieJar {
     /// that case a date-based expiry cannot honestly be evaluated, but
     /// `Max-Age=0` (the universal delete instruction) still takes effect.
     pub fn store(&mut self, url: &[u8], set_cookie: &[u8], now: u64) -> CookieOutcome {
-        let parsed = parse_uri(url);
+        let Some(parsed) = parse_network_uri(url) else { return CookieOutcome::Rejected; };
+        if !matches!(parsed.scheme, UriScheme::Http | UriScheme::Https) { return CookieOutcome::Rejected; }
         let host = lower_host(parsed.host);
         if host.is_empty() {
             return CookieOutcome::Rejected;
@@ -1733,7 +1742,8 @@ impl CookieJar {
         out: &mut [u8],
     ) -> usize {
         self.remove_expired(now);
-        let parsed = parse_uri(url);
+        let Some(parsed) = parse_network_uri(url) else { return 0; };
+        if !matches!(parsed.scheme, UriScheme::Http | UriScheme::Https) { return 0; }
         let host = lower_host(parsed.host);
         if host.is_empty() {
             return 0;
@@ -2835,17 +2845,22 @@ pub fn format_http_request(request: &HttpRequest<'_>, out: &mut [u8]) -> usize {
 /// The target URL is percent-encoded in the query; cookies and validators
 /// travel as ordinary request headers, which the gateway forwards.
 pub fn format_proxy_request(request: &ProxyRequest<'_>, out: &mut [u8]) -> usize {
+    let Some(parsed) = parse_network_uri(request.url) else { return 0; };
+    if !matches!(parsed.scheme, UriScheme::Http | UriScheme::Https) { return 0; }
+    let url = request.url.split(|&b| b == b'#').next().unwrap_or(&[]);
+    let encoded_len = url.iter().map(|&b| if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') { 1usize } else { 3 }).sum::<usize>();
     let mut written = 0usize;
     if !append(out, &mut written, request.method.as_str())
         || !append(out, &mut written, b" /api/browser/proxy?url=")
+        || encoded_len > out.len().saturating_sub(written)
     {
-        return written;
+        return 0;
     }
-    append_component_encoded(request.url, out, &mut written);
+    append_component_encoded(url, out, &mut written);
     if !append(out, &mut written, b" HTTP/1.1\r\nHost: 127.0.0.1:4300\r\n") {
-        return written;
+        return 0;
     }
-    let _ = append_request_tail(
+    if !append_request_tail(
         out,
         &mut written,
         request.method,
@@ -2855,7 +2870,7 @@ pub fn format_proxy_request(request: &ProxyRequest<'_>, out: &mut [u8]) -> usize
         request.if_modified_since,
         request.content_type,
         request.body,
-    );
+    ) { return 0; }
     written
 }
 
@@ -3992,8 +4007,8 @@ fn directive_allows_url(dir: Option<CspDirective>, page_url: &[u8], target_url: 
         &resolved[..len]
     };
 
-    let page = parse_uri(page_url);
-    let target = parse_uri(effective_target);
+    let page = parse_network_uri(page_url).unwrap_or_else(|| parse_uri(b""));
+    let Some(target) = parse_network_uri(effective_target) else { return false; };
     if target.host.is_empty() || !matches!(target.scheme, UriScheme::Http | UriScheme::Https) {
         return false;
     }
@@ -4181,7 +4196,7 @@ impl<'a> Origin<'a> {
         if trimmed.is_empty() || trimmed.len() > MAX_URL_BYTES {
             return None;
         }
-        let parsed = parse_uri(trimmed);
+        let parsed = parse_network_uri(trimmed)?;
         if !matches!(
             parsed.scheme,
             UriScheme::Http | UriScheme::Https | UriScheme::Gemini

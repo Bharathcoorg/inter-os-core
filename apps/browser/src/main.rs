@@ -4253,7 +4253,10 @@ impl BrowserApp {
         }
 
         let outcome = if !subresource_via_gateway {
-            let sub_parsed = parse_uri(&url[..len]);
+            let Some(sub_parsed) = browser::parse_network_uri(&url[..len]) else {
+                self.log_stylesheet_failed(-1);
+                return 0;
+            };
             let Ok(host_str) = core::str::from_utf8(sub_parsed.host) else {
                 self.log_stylesheet_failed(-1);
                 return 0;
@@ -4588,7 +4591,9 @@ impl BrowserApp {
             let _ = images::mixed_content_block(self.document_tls_verified, false);
         }
         let outcome = if !subresource_via_gateway {
-            let sub_parsed = parse_uri(url);
+            let Some(sub_parsed) = browser::parse_network_uri(url) else {
+                return (images::ImageStatus::Refused(images::ImageRefusal::BadHeader), None, 0, 0);
+            };
             let Ok(host_str) = core::str::from_utf8(sub_parsed.host) else {
                 return (
                     images::ImageStatus::Refused(images::ImageRefusal::BadHeader),
@@ -7080,10 +7085,8 @@ impl BrowserApp {
         self.form_post_len = 0;
 
         let parsed = parse_uri(target);
-        std::log("[BROWSER APP] Navigation target URL:").ok();
-        if let Ok(url) = core::str::from_utf8(target) {
-            std::log(url).ok();
-        }
+        // Do not emit full addresses: query strings may carry private tokens.
+        std::log("[BROWSER APP] Navigation requested").ok();
 
         // WHY the address is judged before anything is requested: the
         // browser used to stand in `interos.tech` for an address that named
@@ -7162,7 +7165,10 @@ impl BrowserApp {
         let mut redirected = false;
 
         loop {
-            let hop_parsed = parse_uri(&hop_buf[..hop_len]);
+            let Some(hop_parsed) = browser::parse_network_uri(&hop_buf[..hop_len]) else {
+                protocol_fault = true;
+                break;
+            };
             // The scheme alone decides both where this hop dials and whether it
             // wraps in TLS. `|| port == 443` used to be here, which sent an
             // `http://host:443` request into a TLS client hello and, together

@@ -230,6 +230,50 @@ pub fn parse_uri(raw: &[u8]) -> ParsedUri<'_> {
     }
 }
 
+/// Strict network authority parsing for transport and security decisions.
+/// The legacy display parser remains permissive for address inspection.
+pub fn parse_network_uri(raw: &[u8]) -> Option<ParsedUri<'_>> {
+    if raw.len() > http::MAX_URL_BYTES || raw.iter().any(|&b| b <= 0x20 || b == 0x7f || b == b'\\') {
+        return None;
+    }
+    let raw = raw.split(|&b| b == b'#').next()?;
+    let parsed = parse_uri(raw);
+    if !matches!(parsed.scheme, UriScheme::Http | UriScheme::Https | UriScheme::Gemini)
+        || parsed.host.is_empty() || parsed.port == 0 {
+        return None;
+    }
+    let rest = &raw[raw.windows(3).position(|w| w == b"://")? + 3..];
+    let authority = rest.split(|&b| b == b'/' || b == b'?').next()?;
+    if authority.contains(&b'@') || !authority.starts_with(parsed.host) {
+        return None;
+    }
+    let host = parsed.host;
+    if host.starts_with(b"[") {
+        if !host.ends_with(b"]") || host.len() <= 2 {
+            return None;
+        }
+        core::str::from_utf8(&host[1..host.len()-1]).ok()?.parse::<core::net::Ipv6Addr>().ok()?;
+    } else if host.len() > 253 || host.split(|&b| b == b'.').any(|label| {
+        label.is_empty() || label.len() > 63 || label.starts_with(b"-") || label.ends_with(b"-")
+            || !label.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'-')
+    }) {
+        return None;
+    }
+    let suffix = &authority[host.len()..];
+    if !suffix.is_empty() {
+        let digits = suffix.strip_prefix(b":")?;
+        if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        let mut port = 0u16;
+        for &b in digits {
+            port = port.checked_mul(10)?.checked_add((b - b'0') as u16)?;
+        }
+        if port == 0 || port != parsed.port { return None; }
+    }
+    Some(parsed)
+}
+
 /// Line classification for Markdown and Gemtext documents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LineKind {
@@ -301,6 +345,13 @@ pub fn format_http_get(host: &[u8], path: &[u8], out: &mut [u8]) -> usize {
 /// Formats an HTTP request to the Device Studio proxy, reached through the
 /// slirp gateway at 10.0.2.2:4300.
 pub fn format_proxy_request(target_url: &[u8], out: &mut [u8]) -> usize {
+    let Some(parsed) = parse_network_uri(target_url) else { return 0; };
+    if !matches!(parsed.scheme, UriScheme::Http | UriScheme::Https) { return 0; }
+    let target_url = target_url.split(|&b| b == b'#').next().unwrap_or(&[]);
+    let encoded = target_url.iter().map(|&b| if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') { 1usize } else { 3 }).sum::<usize>();
+    let required = b"GET /api/browser/proxy?url=".len() + encoded
+        + b" HTTP/1.1\r\nHost: 127.0.0.1:4300\r\nUser-Agent: InterOS-Browser/1.0 (Mobile; Sovereign)\r\nConnection: close\r\n\r\n".len();
+    if required > out.len() { return 0; }
     let mut cursor = 0;
     let write_slice = |cur: &mut usize, src: &[u8], dst: &mut [u8]| {
         let n = src.len().min(dst.len().saturating_sub(*cur));
@@ -3156,7 +3207,8 @@ pub fn classify_address(raw: &[u8]) -> AddressOutcome {
         UriScheme::Gemini => return AddressOutcome::UnsupportedScheme,
         _ => {}
     }
-    if parsed.host.is_empty() {
+    if parsed.host.is_empty()
+        || (matches!(parsed.scheme, UriScheme::Http | UriScheme::Https) && parse_network_uri(raw).is_none()) {
         return AddressOutcome::NoHost;
     }
     AddressOutcome::Fetchable
@@ -4535,6 +4587,7 @@ pub fn origin_of(url: &[u8], out: &mut [u8]) -> usize {
     }
 
     if !parsed.scheme.is_local() {
+        if parse_network_uri(url).is_none() { return 0; }
         // parse_uri is deliberately permissive for navigation. Storage
         // identity must not inherit its fallback ports or malformed hosts.
         let Some(scheme_end) = url.iter().position(|&b| b == b':') else {
@@ -6755,5 +6808,39 @@ fits/in/the/row/and/the/row/is/still/not/wide/enough/to/be/cut/at/all/by/the/row
             !link_arrow_ink(-6, 0) && !link_arrow_ink(6, 0) && !link_arrow_ink(3, 4),
             "the glyph grows past the box it is drawn in"
         );
+    }
+}
+
+#[cfg(test)]
+mod strict_network_uri_tests {
+    use super::*;
+    #[test]
+    fn rejects_ambiguous_authorities() {
+        for url in [
+            &b"https://example.com:0/"[..], b"https://example.com:65536/",
+            b"https://example.com:bad/", b"https://example.com:/",
+            b"https://name@example.com/", b"https://[::1]tail/",
+            b"https://[::::]/", b"https://example..com/", b"https://example.com\\other/",
+            b"https://example.com/\r\nX-Injected: yes",
+        ] {
+            assert!(parse_network_uri(url).is_none());
+            assert_ne!(classify_address(url), AddressOutcome::Fetchable);
+            assert!(http::Origin::parse(url).is_none());
+        }
+        let uri = parse_network_uri(b"https://example.com:8443/path#fragment").unwrap();
+        assert_eq!(uri.port, 8443);
+        assert_eq!(uri.path, b"/path");
+        assert!(parse_network_uri(b"http://[::1]:8080/").is_some());
+    }
+
+    #[test]
+    fn proxy_requests_never_report_partial_messages() {
+        let url = b"https://example.com/path?q=value";
+        let mut tiny = [0u8; 64];
+        assert_eq!(format_proxy_request(url, &mut tiny), 0);
+        assert_eq!(http::format_proxy_request(&http::ProxyRequest::get(url), &mut tiny), 0);
+        let mut full = [0u8; 1024];
+        let n = format_proxy_request(url, &mut full);
+        assert!(n > 0 && full[..n].ends_with(b"\r\n\r\n"));
     }
 }
