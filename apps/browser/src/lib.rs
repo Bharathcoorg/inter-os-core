@@ -4061,7 +4061,7 @@ impl WebStorage {
         value: &[u8],
         session: bool,
     ) -> StorageOutcome {
-        if origin.is_empty() || origin.len() > MAX_STORAGE_ORIGIN_LEN {
+        if origin.is_empty() || origin.len() >= MAX_STORAGE_ORIGIN_LEN {
             return StorageOutcome::Refused;
         }
         if key.is_empty() || key.len() > MAX_STORAGE_KEY_LEN {
@@ -4079,6 +4079,7 @@ impl WebStorage {
                 && &entry.key[..entry.key_len as usize] == key
             {
                 let mut slot = self.entries[index];
+                slot.value.fill(0);
                 slot.value[..value.len()].copy_from_slice(value);
                 slot.value_len = value.len() as u8;
                 self.entries[index] = slot;
@@ -4309,7 +4310,7 @@ impl WebStorage {
         let Some(frame_end) = payload_end.checked_add(4) else {
             return false;
         };
-        if frame_end > data.len() {
+        if payload_len < 1 || frame_end > data.len() {
             return false;
         }
         let expected_checksum = u32::from_le_bytes([
@@ -4406,6 +4407,11 @@ impl WebStorage {
             cursor += v_len;
             entry.session = false;
 
+            // Older versions truncated origins to the full buffer width.
+            // Such records cannot be attributed unambiguously to a document.
+            if o_len == MAX_STORAGE_ORIGIN_LEN {
+                continue;
+            }
             self.entries[self.count] = entry;
             self.count += 1;
         }
@@ -4497,52 +4503,105 @@ fn normalize_file_path(path: &[u8], out: &mut [u8]) -> usize {
 /// device's own files is not a page on the web, and its storage must not be
 /// the storage of some site, nor shared across separate local documents.
 pub fn origin_of(url: &[u8], out: &mut [u8]) -> usize {
+    out.fill(0);
+    // Fragments are never part of an origin, even without an explicit path.
+    let url = url.split(|&b| b == b'#').next().unwrap_or(&[]);
     let parsed = parse_uri(url);
+    if parsed.scheme == UriScheme::Unknown {
+        return 0;
+    }
     let scheme = parsed.scheme.as_str().as_bytes();
-    let mut n = 0usize;
-    let take = scheme.len().min(out.len());
-    out[..take].copy_from_slice(&scheme[..take]);
-    n += take;
-    if n + 3 <= out.len() {
-        out[n] = b':';
-        out[n + 1] = b'/';
-        out[n + 2] = b'/';
-        n += 3;
+    let prefix_len = scheme.len() + 3;
+    // Reserve the full-width legacy key: earlier builds stored truncated
+    // identities of this length, which cannot safely be recovered.
+    let limit = out.len().min(MAX_STORAGE_ORIGIN_LEN - 1);
+    if prefix_len > limit {
+        return 0;
     }
+
     if parsed.scheme == UriScheme::File {
+        if !parsed.path.starts_with(b"/") || parsed.path.len() >= http::MAX_URL_BYTES {
+            return 0;
+        }
         let mut norm = [0u8; http::MAX_URL_BYTES];
-        let norm_len = normalize_file_path(parsed.path, &mut norm);
-        let take = norm_len.min(out.len().saturating_sub(n));
-        out[n..n + take].copy_from_slice(&norm[..take]);
-        return n + take;
+        let len = normalize_file_path(parsed.path, &mut norm);
+        if len > limit - prefix_len {
+            return 0;
+        }
+        out[..scheme.len()].copy_from_slice(scheme);
+        out[scheme.len()..prefix_len].copy_from_slice(b"://");
+        out[prefix_len..prefix_len + len].copy_from_slice(&norm[..len]);
+        return prefix_len + len;
     }
-    let take = parsed.host.len().min(out.len().saturating_sub(n));
-    for &b in &parsed.host[..take] {
+
+    if !parsed.scheme.is_local() {
+        // parse_uri is deliberately permissive for navigation. Storage
+        // identity must not inherit its fallback ports or malformed hosts.
+        let Some(scheme_end) = url.iter().position(|&b| b == b':') else {
+            return 0;
+        };
+        let Some(rest) = url.get(scheme_end + 3..) else {
+            return 0;
+        };
+        let authority = rest.split(|&b| b == b'/' || b == b'?').next().unwrap_or(&[]);
+        if parsed.host.is_empty() || authority.contains(&b'@') {
+            return 0;
+        }
+        let host = parsed.host;
+        let host_valid = if host.starts_with(b"[") && host.ends_with(b"]") {
+            host.len() > 2 && host[1..host.len()-1].iter().all(|b|
+                b.is_ascii_hexdigit() || *b == b':' || *b == b'.')
+        } else {
+            host.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'.' || *b == b'-')
+        };
+        if !host_valid || !authority.starts_with(host) {
+            return 0;
+        }
+        let suffix = &authority[host.len()..];
+        if !suffix.is_empty() {
+            let Some(digits) = suffix.strip_prefix(b":") else {
+                return 0;
+            };
+            if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+                return 0;
+            }
+            let mut port = 0u32;
+            for &digit in digits {
+                port = port.saturating_mul(10).saturating_add((digit - b'0') as u32);
+            }
+            if port == 0 || port > u16::MAX as u32 || port as u16 != parsed.port {
+                return 0;
+            }
+        }
+    }
+
+    let mut digits = [0u8; 5];
+    let mut digit_count = 0usize;
+    if parsed.port != 0 && parsed.port != parsed.scheme.default_port() {
+        let mut port = parsed.port;
+        while port > 0 {
+            digits[digit_count] = b'0' + (port % 10) as u8;
+            digit_count += 1;
+            port /= 10;
+        }
+    }
+    let port_len = if digit_count == 0 { 0 } else { 1 + digit_count };
+    if parsed.host.len() > limit - prefix_len
+        || port_len > limit - prefix_len - parsed.host.len()
+    {
+        return 0;
+    }
+    out[..scheme.len()].copy_from_slice(scheme);
+    out[scheme.len()..prefix_len].copy_from_slice(b"://");
+    let mut n = prefix_len;
+    for &b in parsed.host {
         out[n] = b.to_ascii_lowercase();
         n += 1;
     }
-    let default_port = parsed.scheme.default_port();
-    if parsed.port != 0 && parsed.port != default_port {
-        let mut digits = [0u8; 5];
-        let mut len = 0usize;
-        let mut value = parsed.port;
-        if value == 0 {
-            digits[0] = b'0';
-            len = 1;
-        }
-        while value > 0 && len < digits.len() {
-            digits[len] = b'0' + (value % 10) as u8;
-            value /= 10;
-            len += 1;
-        }
-        if n < out.len() {
-            out[n] = b':';
-            n += 1;
-        }
-        for index in (0..len).rev() {
-            if n >= out.len() {
-                break;
-            }
+    if digit_count != 0 {
+        out[n] = b':';
+        n += 1;
+        for index in (0..digit_count).rev() {
             out[n] = digits[index];
             n += 1;
         }
@@ -4641,8 +4700,61 @@ mod tests {
         // Output is strictly bounded by out.len().
         let mut tiny = [0u8; 10];
         let tiny_len = origin_of(b"file:///storage/doc1.html", &mut tiny);
-        assert_eq!(tiny_len, 10);
-        assert_eq!(&tiny[..tiny_len], b"file:///st");
+        assert_eq!(tiny_len, 0);
+        assert_eq!(tiny, [0u8; 10]);
+    }
+
+    #[test]
+    fn origins_refuse_truncation_and_ambiguous_authorities() {
+        let mut out = [0xAAu8; MAX_STORAGE_ORIGIN_LEN];
+        for url in [
+            &b"https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example/a"[..],
+            &b"https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.other/a"[..],
+            &b"https://example.test:bad/"[..],
+            &b"https://example.test:0/"[..],
+            &b"https://example.test:65536/"[..],
+            &b"https://[::1]extra/"[..],
+            &b"https:///path"[..],
+            &b"about:blank"[..],
+            &b"file:///aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"[..],
+        ] {
+            assert_eq!(origin_of(url, &mut out), 0);
+            assert_eq!(out, [0u8; MAX_STORAGE_ORIGIN_LEN]);
+        }
+        let len = origin_of(b"https://example.test#section", &mut out);
+        assert_eq!(&out[..len], b"https://example.test");
+        let len = origin_of(b"https://[::1]:8443/", &mut out);
+        assert_eq!(&out[..len], b"https://[::1]:8443");
+        let mut short = [0xAAu8; 21];
+        assert_eq!(origin_of(b"https://example.test:8443/", &mut short), 0);
+        assert_eq!(short, [0u8; 21]);
+        let mut storage = WebStorage::new();
+        assert_eq!(storage.set(&[b'a'; MAX_STORAGE_ORIGIN_LEN], b"k", b"v", false),
+            StorageOutcome::Refused);
+        assert_eq!(storage.set(b"", b"k", b"v", false), StorageOutcome::Refused);
+    }
+
+    #[test]
+    fn legacy_full_width_storage_keys_are_not_restored() {
+        let mut old = WebStorage::new();
+        let mut entry = StorageEntry::EMPTY;
+        entry.origin = [b'a'; MAX_STORAGE_ORIGIN_LEN];
+        entry.origin_len = MAX_STORAGE_ORIGIN_LEN as u8;
+        entry.key[0] = b'k';
+        entry.key_len = 1;
+        entry.value[0] = b'v';
+        entry.value_len = 1;
+        old.entries[0] = entry;
+        old.count = 1;
+        assert_eq!(old.set(b"https://example.test", b"k", b"ok", false),
+            StorageOutcome::Stored);
+        let mut blob = [0u8; 256];
+        let len = old.serialize(&mut blob);
+        assert!(len > 0);
+        let mut restored = WebStorage::new();
+        assert!(restored.deserialize_into(&blob[..len]));
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored.get(b"https://example.test", b"k", false), Some(&b"ok"[..]));
     }
 
     #[test]
