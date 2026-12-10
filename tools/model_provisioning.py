@@ -427,6 +427,18 @@ class SectorDevice:
             if total_sectors is None:
                 raise ProvisioningError("a new image needs a sector count")
             self.total = total_sectors
+            if os.name == "nt":
+                try:
+                    import ctypes
+                    import msvcrt
+                    FSCTL_SET_SPARSE = 0x000900C4
+                    handle = msvcrt.get_osfhandle(self.handle.fileno())
+                    returned = ctypes.c_uint32(0)
+                    ctypes.windll.kernel32.DeviceIoControl(
+                        handle, FSCTL_SET_SPARSE, None, 0, None, 0, ctypes.byref(returned), None
+                    )
+                except Exception:
+                    pass
             # WHY the size is set with truncate and not by seeking to the end and
             # writing: a seek past the end and a one-byte write makes the host
             # filesystem allocate and zero every sector between the old end and

@@ -29,7 +29,7 @@ import os
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-MODEL_DIR = os.path.join(ROOT, "target", "verify", "models")
+MODEL_DIR = os.path.join(ROOT, "models")
 
 # Each artifact is pinned by repository, revision, file name, byte count and
 # publisher SHA-256. The revision is the commit the file was measured against,

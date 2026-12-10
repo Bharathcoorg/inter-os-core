@@ -441,6 +441,12 @@ def main() -> int:
     scenario_guest_reads_durable_media(WORK / "guest_read.img", data_disk)
     scenario_untrusted_publisher_is_refused(WORK / "untrusted.img", data_disk)
 
+    for disposable in WORK.glob("*.img"):
+        try:
+            disposable.unlink()
+        except OSError:
+            pass
+
     log("\n" + "=" * 74)
     log("  A/B OTA update path on a real virtual disk: ALL PASS")
     log("=" * 74)
