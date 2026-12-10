@@ -498,7 +498,8 @@ impl ProvisionedRegistry {
     /// not the ones the user trusted.
     pub fn provision(&mut self, source: &str, sha256: [u8; 32], artifact_bytes: u64) -> bool {
         let bytes = source.as_bytes();
-        let len = bytes.len().min(128);
+        if bytes.is_empty() || bytes.len() > 128 || bytes.contains(&0) { return false; }
+        let len = bytes.len();
         let mut src = [0u8; 128];
         src[..len].copy_from_slice(&bytes[..len]);
         if let Some(slot) = self
@@ -506,7 +507,7 @@ impl ProvisionedRegistry {
             .iter_mut()
             .find(|e| e.active && &e.source[..e.source_len] == bytes)
         {
-            let changed = slot.sha256 != sha256;
+            let changed = slot.sha256 != sha256 || slot.artifact_bytes != artifact_bytes;
             slot.sha256 = sha256;
             slot.artifact_bytes = artifact_bytes;
             if changed {
@@ -2242,6 +2243,22 @@ mod tests {
             Some(TrustState::UserImported),
             "a changed digest kept a trust decision made about other bytes"
         );
+    }
+
+    #[test]
+    fn model_identity_is_not_truncated_and_trust_binds_length() {
+        let mut registry = ProvisionedRegistry::new();
+        let path_bytes = [b'a'; 129];
+        let path = core::str::from_utf8(&path_bytes).unwrap();
+        let digest = [7u8; 32];
+        assert!(!registry.provision(path, digest, 4));
+        assert!(registry.expected_for(&path[..128]).is_none());
+        assert!(!registry.provision("", digest, 4));
+        assert!(!registry.provision("a\0b", digest, 4));
+        assert!(registry.provision("/model", digest, 4));
+        assert!(registry.mark_trusted("/model"));
+        assert!(registry.provision("/model", digest, 5));
+        assert!(!registry.is_trusted("/model"));
     }
 
     #[test]
