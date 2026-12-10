@@ -510,52 +510,84 @@ pub fn run_sensor() -> ! {
     }
 }
 
-/// Registered OTA update service entrypoint (`update-agent` bridge).
+/// Registered OTA update service entrypoint (`updated` / `update-agent`).
 ///
-/// Uses explicit `capability_handle` lookups (zero ambient authority) and
-/// reports `unavailable` / `NOT IMPLEMENTED` honestly when Ring-3 raw block
-/// write or kernel OTA confirmation syscalls are absent.
+/// Uses explicit `cap_lookup` handles (zero ambient authority) and delegates
+/// state queries, inactive-slot staging, trial confirmation, and rollback to
+/// kernel-enforced `CapabilityType::OtaManagement` syscalls without raw block
+/// or general filesystem-write authority.
 pub fn run_update_agent() -> ! {
-    let _ = std::log("[update-agent] OTA service registered.");
-    let fs_read = std::capability_handle(std::cap_type::FILE_SYSTEM_READ, 0).ok();
-    let fs_write = std::capability_handle(std::cap_type::FILE_SYSTEM_WRITE, 0).ok();
-    let ipc_recv = std::capability_handle(std::cap_type::IPC_RECEIVE, 0).ok();
-    let ipc_send = std::capability_handle(std::cap_type::IPC_SEND, 0).ok();
-    let has_epoll = std::capability_handle(std::cap_type::EVENT_POLL, 0).is_ok();
-
-    if fs_write.is_some() {
-        let _ = std::settings_set("ota.status", b"unavailable");
-        let _ = std::settings_set(
-            "ota.failure_reason",
-            b"NOT IMPLEMENTED: Ring-3 OTA block-write syscall unavailable",
-        );
-    }
+    let _ = std::log("[updated] Ring-3 OTA update service online.");
+    let ota_cap = std::cap_lookup(std::cap_type::OTA_MANAGEMENT, 0).ok();
+    let fs_read = std::cap_lookup(std::cap_type::FILE_SYSTEM_READ, 0).ok();
+    let ipc_recv = std::cap_lookup(std::cap_type::IPC_RECEIVE, 0).ok();
+    let ipc_send = std::cap_lookup(std::cap_type::IPC_SEND, 0).ok();
+    let has_epoll = std::cap_lookup(std::cap_type::EVENT_POLL, 0).is_ok();
 
     let mut rx_buf = [0u8; 64];
-    let mut cmd_buf = [0u8; 32];
+    let mut state_rec = [0u8; 512];
+    let mut pkg_buf = [0u8; 16 * 1024];
     loop {
         if ipc_recv.is_some() {
             while let Ok((sender, msg_type, len)) = std::ipc::receive_any(&mut rx_buf) {
                 if msg_type == 0x4F54_4101 && len >= 16 && &rx_buf[0..4] == b"IOTA" && ipc_send.is_some() {
+                    let op = rx_buf[5];
                     let mut resp = [0u8; 128];
                     resp[0..4].copy_from_slice(b"IOTA");
                     resp[4] = 1;
-                    resp[5] = rx_buf[5];
-                    resp[6] = 0; // ok = false
-                    resp[7] = 7; // UpdateState::Unavailable
+                    resp[5] = op;
                     resp[16..20].copy_from_slice(&rx_buf[8..12]);
-                    let reason = b"NOT IMPLEMENTED: Ring-3 OTA syscall unavailable";
-                    resp[32] = reason.len() as u8;
-                    resp[36..36 + reason.len()].copy_from_slice(reason);
+                    let (ok, state_code, reason): (bool, u8, &[u8]) = if ota_cap.is_none() {
+                        (false, 7, b"capability denied: ota.management")
+                    } else {
+                        match op {
+                            1 | 2 => match std::ota_get_state(&mut state_rec) {
+                                Ok(_) => (true, 0, b"ok"),
+                                Err(_) => (false, 6, b"ota state read failed"),
+                            },
+                            3 => {
+                                if fs_read.is_none() {
+                                    (false, 6, b"capability denied: fs.read")
+                                } else if let Ok(fd) = std::fs_open("/data/ota/update.iota", std::FS_READ) {
+                                    let mut total = 0usize;
+                                    while total < pkg_buf.len() {
+                                        match std::fs_read(fd, &mut pkg_buf[total..]) {
+                                            Ok(0) | Err(_) => break,
+                                            Ok(n) => total += n,
+                                        }
+                                    }
+                                    let _ = std::fs_close(fd);
+                                    if total == 0 {
+                                        (false, 6, b"empty staged package at /data/ota/update.iota")
+                                    } else {
+                                        match std::ota_stage_package(&pkg_buf[..total], 0, 0) {
+                                            Ok((_slot, _ver)) => (true, 3, b"staged to inactive slot"),
+                                            Err(-1) => (false, 6, b"capability denied: ota.management"),
+                                            Err(-11) => (false, 6, b"untrusted publisher"),
+                                            Err(_) => (false, 6, b"invalid or rejected ota package"),
+                                        }
+                                    }
+                                } else {
+                                    (false, 6, b"no staged package at /data/ota/update.iota")
+                                }
+                            }
+                            4 => match std::ota_confirm_trial() {
+                                Ok(_) => (true, 4, b"trial confirmed"),
+                                Err(_) => (false, 6, b"trial confirmation failed"),
+                            },
+                            5 => match std::ota_rollback_slot() {
+                                Ok(_) => (true, 5, b"rolled back to previous slot"),
+                                Err(_) => (false, 6, b"rollback failed"),
+                            },
+                            _ => (false, 6, b"unknown ota operation"),
+                        }
+                    };
+                    resp[6] = u8::from(ok);
+                    resp[7] = state_code;
+                    let rlen = reason.len().min(64);
+                    resp[32] = rlen as u8;
+                    resp[36..36 + rlen].copy_from_slice(&reason[..rlen]);
                     let _ = std::ipc::send(sender, 0x4F54_4102, &resp);
-                }
-            }
-        }
-        if fs_read.is_some() {
-            if let Ok(n) = std::settings_get("ota.command", &mut cmd_buf) {
-                if n > 0 && fs_write.is_some() {
-                    let _ = std::settings_set("ota.command", b"");
-                    let _ = std::settings_set("ota.status", b"unavailable");
                 }
             }
         }
@@ -886,6 +918,234 @@ pub fn run_wasm() -> ! {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AcrComponentRouteKind {
+    ServiceStart = 1,
+    ServiceStop = 2,
+    ServiceBind = 3,
+    ServiceUnbind = 4,
+    Broadcast = 5,
+    ProviderQuery = 6,
+}
+
+impl AcrComponentRouteKind {
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::ServiceStart),
+            2 => Some(Self::ServiceStop),
+            3 => Some(Self::ServiceBind),
+            4 => Some(Self::ServiceUnbind),
+            5 => Some(Self::Broadcast),
+            6 => Some(Self::ProviderQuery),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AcrComponentRouteStatus {
+    Routed = 0,
+    PermissionDenied = 1,
+    NotExported = 2,
+    NotFound = 3,
+    Disabled = 4,
+    UnauthorizedCaller = 5,
+    Malformed = 6,
+}
+
+#[derive(Debug, Clone)]
+pub struct AcrSpawnedApp {
+    pub task_id: u64,
+    pub app_uid: u32,
+    pub declared_components: interos_android_format::manifest::DeclaredComponents,
+    pub uses_permissions: alloc::vec::Vec<alloc::string::String>,
+}
+
+/// Coordinates component IPC routing (`SVCE` / `BRCS` / `PROV`) from `acrd`
+/// to isolated `acr-app-runtime` child tasks, enforcing `enabled`, `exported`,
+/// and cross-application manifest permission checks before forwarding.
+#[derive(Debug, Default)]
+pub struct AcrComponentCoordinator {
+    pub apps: alloc::collections::BTreeMap<alloc::string::String, AcrSpawnedApp>,
+}
+
+impl AcrComponentCoordinator {
+    pub fn new() -> Self {
+        Self {
+            apps: alloc::collections::BTreeMap::new(),
+        }
+    }
+
+    pub fn register_app(
+        &mut self,
+        package_name: &str,
+        task_id: u64,
+        app_uid: u32,
+        declared_components: interos_android_format::manifest::DeclaredComponents,
+        uses_permissions: alloc::vec::Vec<alloc::string::String>,
+    ) {
+        self.apps.insert(
+            alloc::string::String::from(package_name),
+            AcrSpawnedApp {
+                task_id,
+                app_uid,
+                declared_components,
+                uses_permissions,
+            },
+        );
+    }
+
+    fn caller_authorized(
+        &self,
+        caller_package: Option<&str>,
+        caller_is_system: bool,
+        target_package: &str,
+        is_exported: bool,
+        required_permission: Option<&str>,
+    ) -> Result<(), AcrComponentRouteStatus> {
+        if caller_is_system {
+            return Ok(());
+        }
+        let Some(caller_pkg) = caller_package else {
+            return Err(AcrComponentRouteStatus::UnauthorizedCaller);
+        };
+        if caller_pkg == target_package {
+            return Ok(());
+        }
+        if !is_exported {
+            return Err(AcrComponentRouteStatus::NotExported);
+        }
+        if let Some(perm) = required_permission {
+            let Some(caller_app) = self.apps.get(caller_pkg) else {
+                return Err(AcrComponentRouteStatus::UnauthorizedCaller);
+            };
+            if !caller_app.uses_permissions.iter().any(|p| p == perm) {
+                return Err(AcrComponentRouteStatus::PermissionDenied);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn authorize_route(
+        &self,
+        caller_package: Option<&str>,
+        caller_is_system: bool,
+        kind: AcrComponentRouteKind,
+        target_package: &str,
+        component_or_authority: &str,
+    ) -> Result<u64, AcrComponentRouteStatus> {
+        let Some(target) = self.apps.get(target_package) else {
+            return Err(AcrComponentRouteStatus::NotFound);
+        };
+        match kind {
+            AcrComponentRouteKind::ServiceStart
+            | AcrComponentRouteKind::ServiceStop
+            | AcrComponentRouteKind::ServiceBind
+            | AcrComponentRouteKind::ServiceUnbind => {
+                let Some(svc) = target
+                    .declared_components
+                    .services
+                    .iter()
+                    .find(|s| s.matches(component_or_authority))
+                else {
+                    return Err(AcrComponentRouteStatus::NotFound);
+                };
+                if !svc.is_enabled() {
+                    return Err(AcrComponentRouteStatus::Disabled);
+                }
+                self.caller_authorized(
+                    caller_package,
+                    caller_is_system,
+                    target_package,
+                    svc.is_exported(),
+                    svc.permission.as_deref(),
+                )?;
+                Ok(target.task_id)
+            }
+            AcrComponentRouteKind::Broadcast => {
+                let Some(rcv) = target.declared_components.receivers.iter().find(|r| {
+                    r.matches(component_or_authority)
+                        || r.intent_filters
+                            .iter()
+                            .any(|f| f.actions.iter().any(|a| a == component_or_authority))
+                }) else {
+                    return Err(AcrComponentRouteStatus::NotFound);
+                };
+                if !rcv.is_enabled() {
+                    return Err(AcrComponentRouteStatus::Disabled);
+                }
+                self.caller_authorized(
+                    caller_package,
+                    caller_is_system,
+                    target_package,
+                    rcv.is_exported(),
+                    rcv.permission.as_deref(),
+                )?;
+                Ok(target.task_id)
+            }
+            AcrComponentRouteKind::ProviderQuery => {
+                let Some(prov) = target.declared_components.providers.iter().find(|p| {
+                    p.authorities.iter().any(|a| a == component_or_authority)
+                        || p.matches(component_or_authority)
+                }) else {
+                    return Err(AcrComponentRouteStatus::NotFound);
+                };
+                if !prov.is_enabled() {
+                    return Err(AcrComponentRouteStatus::Disabled);
+                }
+                self.caller_authorized(
+                    caller_package,
+                    caller_is_system,
+                    target_package,
+                    prov.is_exported(),
+                    prov.read_permission.as_deref(),
+                )?;
+                Ok(target.task_id)
+            }
+        }
+    }
+}
+
+pub fn build_acr_child_component_frame(
+    kind: AcrComponentRouteKind,
+    component_or_authority: &str,
+) -> alloc::vec::Vec<u8> {
+    let mut frame = alloc::vec::Vec::new();
+    match kind {
+        AcrComponentRouteKind::ServiceStart => {
+            frame.extend_from_slice(b"SVCE");
+            frame.push(1);
+            frame.extend_from_slice(component_or_authority.as_bytes());
+        }
+        AcrComponentRouteKind::ServiceStop => {
+            frame.extend_from_slice(b"SVCE");
+            frame.push(2);
+            frame.extend_from_slice(component_or_authority.as_bytes());
+        }
+        AcrComponentRouteKind::ServiceBind => {
+            frame.extend_from_slice(b"SVCE");
+            frame.push(3);
+            frame.extend_from_slice(component_or_authority.as_bytes());
+        }
+        AcrComponentRouteKind::ServiceUnbind => {
+            frame.extend_from_slice(b"SVCE");
+            frame.push(4);
+            frame.extend_from_slice(component_or_authority.as_bytes());
+        }
+        AcrComponentRouteKind::Broadcast => {
+            frame.extend_from_slice(b"BRCS");
+            frame.extend_from_slice(component_or_authority.as_bytes());
+        }
+        AcrComponentRouteKind::ProviderQuery => {
+            frame.extend_from_slice(b"PROV");
+            frame.extend_from_slice(component_or_authority.as_bytes());
+        }
+    }
+    frame
+}
+
 /// Android Compatibility Runtime daemon execution path (`acrd`).
 ///
 /// Designated as userspace compatibility service coordinator.
@@ -897,6 +1157,7 @@ pub fn run_acr() -> ! {
     let ipc_slot = std::cap_lookup(std::cap_type::IPC_RECEIVE, 0).ok();
     let has_epoll = std::cap_lookup(std::cap_type::EVENT_POLL, 0).is_ok();
     let mut last_tick = 0u64;
+    let mut coordinator = AcrComponentCoordinator::new();
 
     let mut rx_buf = [0u8; 1024];
 
@@ -1001,6 +1262,13 @@ pub fn run_acr() -> ! {
                                     let _ = std::log("[acrd] verified and registered Android package with stable UID");
                                     if let Ok(task_id) = std::app_launch(&apk.manifest.package_name) {
                                         let _ = std::log("[acrd] spawned isolated Android child task");
+                                        coordinator.register_app(
+                                            &apk.manifest.package_name,
+                                            task_id,
+                                            app_uid,
+                                            interos_acr::manager::report_package_components(&apk),
+                                            apk.manifest.permissions.clone(),
+                                        );
                                         // Construct compact bounded 54-byte LNCH descriptor:
                                         // magic "LNCH" (4) + version (2) + surface_id (4) + memory_quota (4) + target_sdk (4) + app_uid (4) + code_digest (32) = 54 bytes
                                         let mut lnch = [0u8; 54];
@@ -1069,6 +1337,13 @@ pub fn run_acr() -> ! {
                                             let _ = std::log("[acrd] verified and registered Android package with stable UID");
                                             if let Ok(task_id) = std::app_launch(&apk.manifest.package_name) {
                                                 let _ = std::log("[acrd] spawned isolated Android child task");
+                                                coordinator.register_app(
+                                                    &apk.manifest.package_name,
+                                                    task_id,
+                                                    app_uid,
+                                                    interos_acr::manager::report_package_components(&apk),
+                                                    apk.manifest.permissions.clone(),
+                                                );
                                                 // Construct compact bounded 54-byte LNCH descriptor:
                                                 // magic "LNCH" (4) + version (2) + surface_id (4) + memory_quota (4) + target_sdk (4) + app_uid (4) + code_digest (32) = 54 bytes
                                                 let mut lnch = [0u8; 54];
@@ -1092,6 +1367,64 @@ pub fn run_acr() -> ! {
                                     }
                                 }
                             }
+                        }
+                        // "COMP" (0x504D_4F43) Cross-app component IPC routing:
+                        // [magic(4)][kind(1)][pkg_len(1)][comp_len(2 LE)][pkg_utf8][comp_utf8]
+                        0x504D_4F43 => {
+                            let mut resp = [0u8; 16];
+                            resp[0..4].copy_from_slice(b"COMP");
+                            let kind_byte = if len >= 5 { rx_buf[4] } else { 0 };
+                            resp[4] = kind_byte;
+                            let status = if len < 8 {
+                                AcrComponentRouteStatus::Malformed
+                            } else if let Some(kind) = AcrComponentRouteKind::from_u8(kind_byte) {
+                                let pkg_len = rx_buf[5] as usize;
+                                let comp_len = u16::from_le_bytes([rx_buf[6], rx_buf[7]]) as usize;
+                                if 8 + pkg_len + comp_len > len {
+                                    AcrComponentRouteStatus::Malformed
+                                } else if let (Ok(target_pkg), Ok(comp)) = (
+                                    core::str::from_utf8(&rx_buf[8..8 + pkg_len]),
+                                    core::str::from_utf8(&rx_buf[8 + pkg_len..8 + pkg_len + comp_len]),
+                                ) {
+                                    match std::task_identity_query(sender) {
+                                        Ok(caller_id) => {
+                                            let caller_pkg = if caller_id.package_name().is_empty() {
+                                                None
+                                            } else {
+                                                Some(caller_id.package_name())
+                                            };
+                                            match coordinator.authorize_route(
+                                                caller_pkg,
+                                                caller_id.is_system != 0,
+                                                kind,
+                                                target_pkg,
+                                                comp,
+                                            ) {
+                                                Ok(target_task_id) => {
+                                                    let child_frame = build_acr_child_component_frame(kind, comp);
+                                                    if std::ipc_send(target_task_id, 0x0052_4341, &child_frame).is_ok() {
+                                                        resp[8..16].copy_from_slice(&target_task_id.to_le_bytes());
+                                                        AcrComponentRouteStatus::Routed
+                                                    } else {
+                                                        AcrComponentRouteStatus::NotFound
+                                                    }
+                                                }
+                                                Err(err_status) => {
+                                                    let _ = std::log("[acrd] component IPC route denied");
+                                                    err_status
+                                                }
+                                            }
+                                        }
+                                        Err(_) => AcrComponentRouteStatus::UnauthorizedCaller,
+                                    }
+                                } else {
+                                    AcrComponentRouteStatus::Malformed
+                                }
+                            } else {
+                                AcrComponentRouteStatus::Malformed
+                            };
+                            resp[5] = status as u8;
+                            let _ = std::ipc_send(sender, msg_type, &resp);
                         }
                         _ => {}
                     }
@@ -11890,6 +12223,161 @@ mod acr_component_ipc_tests {
         assert_eq!(
             dispatch_acr_component_command(&mut some_inst, 0x5052_4F56, b"PROV"),
             Err("invalid_provider_payload")
+        );
+    }
+
+    #[test]
+    fn acrd_component_coordinator_enforces_exported_and_permissions() {
+        use interos_android_format::manifest::{
+            DeclaredComponents, IntentFilter, ProviderDeclaration, ReceiverDeclaration,
+            ServiceDeclaration,
+        };
+
+        let mut coord = AcrComponentCoordinator::new();
+        let target_components = DeclaredComponents {
+            services: alloc::vec![
+                ServiceDeclaration {
+                    name: alloc::string::String::from(".PrivateService"),
+                    class_name: alloc::string::String::from("com.victim.app.PrivateService"),
+                    exported: Some(false),
+                    enabled: Some(true),
+                    permission: None,
+                    intent_filters: alloc::vec::Vec::new(),
+                },
+                ServiceDeclaration {
+                    name: alloc::string::String::from(".GuardedService"),
+                    class_name: alloc::string::String::from("com.victim.app.GuardedService"),
+                    exported: Some(true),
+                    enabled: Some(true),
+                    permission: Some(alloc::string::String::from("com.victim.PERM_SYNC")),
+                    intent_filters: alloc::vec::Vec::new(),
+                },
+            ],
+            receivers: alloc::vec![ReceiverDeclaration {
+                name: alloc::string::String::from(".BootReceiver"),
+                class_name: alloc::string::String::from("com.victim.app.BootReceiver"),
+                exported: None,
+                enabled: Some(true),
+                permission: None,
+                intent_filters: alloc::vec![IntentFilter {
+                    actions: alloc::vec![alloc::string::String::from("com.victim.ACTION_PING")],
+                    categories: alloc::vec::Vec::new(),
+                    schemes: alloc::vec::Vec::new(),
+                    mime_types: alloc::vec::Vec::new(),
+                }],
+            }],
+            providers: alloc::vec![ProviderDeclaration {
+                name: alloc::string::String::from(".NotesProvider"),
+                class_name: alloc::string::String::from("com.victim.app.NotesProvider"),
+                exported: Some(true),
+                enabled: Some(true),
+                read_permission: Some(alloc::string::String::from("com.victim.READ_NOTES")),
+                write_permission: None,
+                authorities: alloc::vec![alloc::string::String::from("com.victim.notes")],
+            }],
+        };
+
+        coord.register_app("com.victim.app", 101, 10001, target_components, alloc::vec::Vec::new());
+        coord.register_app(
+            "com.unprivileged.caller",
+            102,
+            10002,
+            DeclaredComponents::default(),
+            alloc::vec::Vec::new(),
+        );
+        coord.register_app(
+            "com.authorized.caller",
+            103,
+            10003,
+            DeclaredComponents::default(),
+            alloc::vec![
+                alloc::string::String::from("com.victim.PERM_SYNC"),
+                alloc::string::String::from("com.victim.READ_NOTES"),
+            ],
+        );
+
+        // Same-app access to non-exported service succeeds.
+        assert_eq!(
+            coord.authorize_route(
+                Some("com.victim.app"),
+                false,
+                AcrComponentRouteKind::ServiceStart,
+                "com.victim.app",
+                ".PrivateService",
+            ),
+            Ok(101)
+        );
+        // Cross-app access to non-exported service is refused.
+        assert_eq!(
+            coord.authorize_route(
+                Some("com.authorized.caller"),
+                false,
+                AcrComponentRouteKind::ServiceStart,
+                "com.victim.app",
+                ".PrivateService",
+            ),
+            Err(AcrComponentRouteStatus::NotExported)
+        );
+        // Cross-app access to exported guarded service without permission is refused.
+        assert_eq!(
+            coord.authorize_route(
+                Some("com.unprivileged.caller"),
+                false,
+                AcrComponentRouteKind::ServiceStart,
+                "com.victim.app",
+                ".GuardedService",
+            ),
+            Err(AcrComponentRouteStatus::PermissionDenied)
+        );
+        // Cross-app access with declared permission routes to target task and builds SVCE frame.
+        assert_eq!(
+            coord.authorize_route(
+                Some("com.authorized.caller"),
+                false,
+                AcrComponentRouteKind::ServiceStart,
+                "com.victim.app",
+                ".GuardedService",
+            ),
+            Ok(101)
+        );
+        assert_eq!(
+            build_acr_child_component_frame(AcrComponentRouteKind::ServiceStart, ".GuardedService"),
+            b"SVCE\x01.GuardedService"
+        );
+        // Exported broadcast via intent filter and guarded provider query enforce permissions.
+        assert_eq!(
+            coord.authorize_route(
+                Some("com.unprivileged.caller"),
+                false,
+                AcrComponentRouteKind::Broadcast,
+                "com.victim.app",
+                "com.victim.ACTION_PING",
+            ),
+            Ok(101)
+        );
+        assert_eq!(
+            coord.authorize_route(
+                Some("com.unprivileged.caller"),
+                false,
+                AcrComponentRouteKind::ProviderQuery,
+                "com.victim.app",
+                "com.victim.notes",
+            ),
+            Err(AcrComponentRouteStatus::PermissionDenied)
+        );
+        assert_eq!(
+            coord.authorize_route(
+                Some("com.authorized.caller"),
+                false,
+                AcrComponentRouteKind::ProviderQuery,
+                "com.victim.app",
+                "com.victim.notes",
+            ),
+            Ok(101)
+        );
+        assert_eq!(
+            build_acr_child_component_frame(AcrComponentRouteKind::ProviderQuery, "com.victim.notes"),
+            b"PROVcom.victim.notes"
         );
     }
 }

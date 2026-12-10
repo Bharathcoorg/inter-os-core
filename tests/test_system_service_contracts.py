@@ -25,7 +25,7 @@ def main():
     must(services,"set_limits(process, resource_limits(id))","resource-limit enforcement")
     must(services,"service has running dependents","dependency-aware shutdown")
     must(services,"SERVICE_FAILURES","service failure diagnostics")
-    must(services,"pub const SERVICE_SLOTS: usize = 17","full service supervision state table")
+    must(services,"pub const SERVICE_SLOTS: usize = 18","full service supervision state table")
     assert "let mut states = [None; SERVICE_SLOTS]" in services, "full service supervision state table"
     must(services,"11 => ServiceId::Sensor","sensor service lookup")
     must(process,"open_file_count","process file accounting")

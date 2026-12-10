@@ -32,6 +32,7 @@ pub enum ServiceId {
     Agent = 14,
     Voice = 15,
     Keystore = 16,
+    Update = 17,
 }
 
 impl ServiceId {
@@ -54,6 +55,7 @@ impl ServiceId {
             14 => Some(ServiceId::Agent),
             15 => Some(ServiceId::Voice),
             16 => Some(ServiceId::Keystore),
+            17 => Some(ServiceId::Update),
             _ => None,
         }
     }
@@ -290,7 +292,7 @@ pub fn descriptor(id: ServiceId) -> ServiceDescriptor {
         ServiceId::Compositor => ServiceDescriptor { id, abi_version: SERVICE_ABI_VERSION, restart: RestartPolicy::OnFailure, critical: true, dependencies: UI_DEPS },
         ServiceId::Launcher => ServiceDescriptor { id, abi_version: SERVICE_ABI_VERSION, restart: RestartPolicy::OnFailure, critical: true, dependencies: LAUNCHER_DEPS },
         ServiceId::Sensor => ServiceDescriptor { id, abi_version: SERVICE_ABI_VERSION, restart: RestartPolicy::OnFailure, critical: false, dependencies: &[ServiceId::Power] },
-        ServiceId::Inference | ServiceId::Keystore | ServiceId::Voice => {
+        ServiceId::Inference | ServiceId::Keystore | ServiceId::Voice | ServiceId::Update => {
             ServiceDescriptor { id, abi_version: SERVICE_ABI_VERSION, restart: RestartPolicy::OnFailure, critical: false, dependencies: NO_DEPS }
         }
         ServiceId::Search | ServiceId::Agent => {
@@ -471,6 +473,15 @@ pub fn capability_policy(id: ServiceId, parent_id: TaskId) -> Result<Vec<Service
             policy.push(ServiceCapabilitySpec { cap_type: CapabilityType::IpcSend, rights: Rights::WRITE, object_id: 0 });
             policy.push(ServiceCapabilitySpec { cap_type: CapabilityType::CryptoEntropyRead, rights: Rights::READ, object_id: 0 });
         }
+        // WHY the update service holds OtaManagement without StorageRawBlock or
+        // FileSystemWrite: the kernel verifies the signed package and mediates
+        // inactive-slot writes and trial confirmation behind OtaManagement, so
+        // Ring-3 never needs raw block or general filesystem-write authority.
+        ServiceId::Update => {
+            policy.push(ServiceCapabilitySpec { cap_type: CapabilityType::OtaManagement, rights: Rights::READ | Rights::WRITE | Rights::INVOKE, object_id: 0 });
+            policy.push(ServiceCapabilitySpec { cap_type: CapabilityType::FileSystemRead, rights: Rights::READ, object_id: 0 });
+            policy.push(ServiceCapabilitySpec { cap_type: CapabilityType::IpcSend, rights: Rights::WRITE, object_id: 0 });
+        }
         ServiceId::Input => {}
         ServiceId::Init => return Err("init does not use userspace service capability policy"),
     }
@@ -494,7 +505,7 @@ pub struct ServiceRecord { pub id: ServiceId, pub task: TaskId, pub state: Servi
 /// registry arrays below are indexed by id. Adding a service without growing
 /// these arrays would make the new service's record land on another
 /// service's slot, so the count lives in one place and every array reads it.
-pub const SERVICE_SLOTS: usize = 17;
+pub const SERVICE_SLOTS: usize = 18;
 
 pub static SERVICE_RECORDS: crate::sync::Mutex<[Option<ServiceRecord>; SERVICE_SLOTS]> =
     crate::sync::Mutex::new([None; SERVICE_SLOTS]);
@@ -530,7 +541,7 @@ static SERVICE_HEARTBEATS: [core::sync::atomic::AtomicU64; SERVICE_SLOTS] = [
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
-    core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
 ];
 static SERVICE_FAILURES: [core::sync::atomic::AtomicU64; SERVICE_SLOTS] = [
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
@@ -538,7 +549,7 @@ static SERVICE_FAILURES: [core::sync::atomic::AtomicU64; SERVICE_SLOTS] = [
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
-    core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
 ];
 /// How many heartbeats the kernel refused, per service.
 ///
@@ -554,7 +565,7 @@ static SERVICE_HEARTBEAT_REFUSALS: [core::sync::atomic::AtomicU32; SERVICE_SLOTS
     core::sync::atomic::AtomicU32::new(0), core::sync::atomic::AtomicU32::new(0), core::sync::atomic::AtomicU32::new(0),
     core::sync::atomic::AtomicU32::new(0), core::sync::atomic::AtomicU32::new(0), core::sync::atomic::AtomicU32::new(0),
     core::sync::atomic::AtomicU32::new(0), core::sync::atomic::AtomicU32::new(0), core::sync::atomic::AtomicU32::new(0),
-    core::sync::atomic::AtomicU32::new(0), core::sync::atomic::AtomicU32::new(0),
+    core::sync::atomic::AtomicU32::new(0), core::sync::atomic::AtomicU32::new(0), core::sync::atomic::AtomicU32::new(0),
 ];
 
 /// The kinds of refusal already reported for a service, one bit each.
@@ -568,7 +579,7 @@ static SERVICE_HEARTBEAT_REFUSAL_KINDS: [core::sync::atomic::AtomicU8; SERVICE_S
     core::sync::atomic::AtomicU8::new(0), core::sync::atomic::AtomicU8::new(0), core::sync::atomic::AtomicU8::new(0),
     core::sync::atomic::AtomicU8::new(0), core::sync::atomic::AtomicU8::new(0), core::sync::atomic::AtomicU8::new(0),
     core::sync::atomic::AtomicU8::new(0), core::sync::atomic::AtomicU8::new(0), core::sync::atomic::AtomicU8::new(0),
-    core::sync::atomic::AtomicU8::new(0), core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0), core::sync::atomic::AtomicU8::new(0), core::sync::atomic::AtomicU8::new(0),
 ];
 
 /// The heartbeat came from a task the record does not name.
@@ -611,7 +622,7 @@ static SERVICE_STARTED_AT: [core::sync::atomic::AtomicU64; SERVICE_SLOTS] = [
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
-    core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
 ];
 static SERVICE_RETRY_AFTER: [core::sync::atomic::AtomicU64; SERVICE_SLOTS] = [
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
@@ -619,7 +630,7 @@ static SERVICE_RETRY_AFTER: [core::sync::atomic::AtomicU64; SERVICE_SLOTS] = [
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
-    core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
 ];
 
 /// Registers the system-service set. PID1 owns process creation and lifecycle.
@@ -771,7 +782,7 @@ fn start_locked(id: ServiceId, parent_id: TaskId) -> Result<TaskId, &'static str
         if !matches!(record.state, ServiceState::Declared | ServiceState::Stopped | ServiceState::Failed) {
             bail!("service is not startable");
         }
-    } else if matches!(id, ServiceId::Search | ServiceId::Agent | ServiceId::Voice | ServiceId::Keystore) {
+    } else if matches!(id, ServiceId::Search | ServiceId::Agent | ServiceId::Voice | ServiceId::Keystore | ServiceId::Update) {
         let generation = 0;
         SERVICE_RECORDS.try_lock().ok_or("service registry busy")?[id as usize] = Some(ServiceRecord {
             id,
@@ -960,6 +971,7 @@ pub fn lookup(service_id: u8) -> Option<ServiceInfo> {
         14 => ServiceId::Agent,
         15 => ServiceId::Voice,
         16 => ServiceId::Keystore,
+        17 => ServiceId::Update,
         _ => return None,
     };
     info(id)

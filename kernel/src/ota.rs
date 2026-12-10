@@ -777,6 +777,36 @@ pub fn stage_verified_package_on_device<D: OtaBlockDevice>(
         return Err(Ring3OtaError::VersionTooOld);
     }
 
+    // Post-quantum hybrid OTA verification: when the device has an update PQ
+    // trust root installed (or when a trailing IOSQ envelope is attached),
+    // require both classical Ed25519 and post-quantum ML-DSA-65 verification
+    // under the device-owned Update policy; never accept classical-only as a
+    // fallback when PQ update roots are provisioned.
+    let image_end = interos_ota::package::PACKAGE_IMAGE_OFFSET
+        .checked_add(manifest.image_len as usize)
+        .ok_or(Ring3OtaError::InvalidPackage)?;
+    let has_update_pq_roots = !crate::package::revocation::REVOCATION_REGISTRY
+        .lock()
+        .trusted_update_pq_keys
+        .is_empty();
+    let trailing = package.get(image_end..).unwrap_or(&[]);
+    if has_update_pq_roots || !trailing.is_empty() {
+        let envelope = interos_pqc::SignatureEnvelope::parse(trailing)
+            .map_err(|_| Ring3OtaError::InvalidPackage)?;
+        let signed_digest = crate::crypto::sha256::Sha256::digest(&manifest.signed_bytes());
+        let policy = crate::crypto::signature_envelope::policy_for(
+            crate::crypto::signature_envelope::ArtifactClass::Update,
+        );
+        crate::crypto::signature_envelope::verify_package_envelope(
+            crate::crypto::signature_envelope::ArtifactClass::Update,
+            &policy,
+            &envelope,
+            &signed_digest,
+            &manifest.publisher_key,
+        )
+        .map_err(|_| Ring3OtaError::InvalidPackage)?;
+    }
+
     let image = interos_ota::package::package_image(package)
         .map_err(|_| Ring3OtaError::InvalidPackage)?;
     let target_slot = match current.active_slot {
@@ -955,8 +985,11 @@ mod tests {
         assert!(hex.starts_with("abab"));
     }
 
+    static OTA_TEST_MUTEX: crate::sync::Mutex<()> = crate::sync::Mutex::new(());
+
     #[test]
     fn ring3_ota_stage_confirm_and_rollback_cycle_works_and_refuses_untrusted() {
+        let _guard = OTA_TEST_MUTEX.lock();
         let layout = Layout {
             meta_a_lba: 2,
             meta_b_lba: 3,
@@ -1033,5 +1066,120 @@ mod tests {
         assert_eq!(confirm_trial_boot_on_device(&mut dev, layout), Ok(true));
         let rec_confirmed = read_ota_state_on_device(&mut dev, layout).expect("confirmed");
         assert_eq!(rec_confirmed.state.slot_b.status, SlotStatus::Valid);
+    }
+
+    #[test]
+    fn ring3_ota_hybrid_pq_policy_enforces_mldsa65_and_refuses_classical_only() {
+        let _guard = OTA_TEST_MUTEX.lock();
+        use ed25519_dalek::{Signer, SigningKey};
+        use interos_pqc::{
+            mldsa::{ml_dsa_65_keygen, ml_dsa_65_sign_deterministic},
+            SignatureAlgorithm, SignatureEntry, SignatureEnvelope, ML_DSA_65_SIGNATURE_LEN,
+        };
+        use crate::crypto::signature_envelope::key_id_for_ed25519_key;
+        use crate::package::revocation::{pq_key_id, REVOCATION_REGISTRY};
+
+        let layout = Layout {
+            meta_a_lba: 2,
+            meta_b_lba: 3,
+            slot_a_lba: 4,
+            slot_b_lba: 24,
+            slot_payload_sectors: 16,
+        };
+        let mut dev = MemBlockDev::new(64);
+        let ed_seed = [0x5Au8; 32];
+        let ed_sk = SigningKey::from_bytes(&ed_seed);
+        let ed_pk: [u8; 32] = ed_sk.verifying_key().to_bytes();
+        let ed_key_id = key_id_for_ed25519_key(&ed_pk);
+
+        let (pq_pk, pq_sk) = ml_dsa_65_keygen(&[0x6Bu8; 32]).expect("keygen");
+        let pq_id = pq_key_id(pq_pk.as_slice());
+
+        // Provision a trusted ML-DSA-65 update root in the in-memory test registry.
+        {
+            use crate::package::revocation::PqTrustRoot;
+            let mut reg = REVOCATION_REGISTRY.lock();
+            reg.trusted_update_pq_keys.insert(
+                pq_id,
+                PqTrustRoot {
+                    algorithm: SignatureAlgorithm::MlDsa65,
+                    public_key: pq_pk.as_slice().to_vec(),
+                    publisher: alloc::string::String::from("interos-ota-pq-test"),
+                },
+            );
+        }
+
+        let image = b"interos-pq-v2-kernel";
+        let (classical_only_pkg, _) = signed_pkg(&ed_seed, 2, image);
+
+        // Classical-only package without hybrid IOSQ envelope must fail closed.
+        let res_no_pq = stage_verified_package_on_device(
+            &mut dev,
+            layout,
+            &classical_only_pkg,
+            BOARD_X86_QEMU_PHONE,
+            ARCH_X86_64,
+            |k| *k == ed_pk,
+        );
+        assert_eq!(res_no_pq, Err(Ring3OtaError::InvalidPackage));
+
+        // Build valid hybrid IOSQ envelope covering Sha256(manifest.signed_bytes()).
+        let manifest = PackageManifest::decode(&classical_only_pkg).expect("manifest");
+        let digest = crate::crypto::sha256::Sha256::digest(&manifest.signed_bytes());
+        let mut env = SignatureEnvelope {
+            payload_digest: digest,
+            entries: vec![
+                SignatureEntry {
+                    algorithm: SignatureAlgorithm::Ed25519,
+                    key_id: ed_key_id,
+                    signature: vec![0u8; 64],
+                },
+                SignatureEntry {
+                    algorithm: SignatureAlgorithm::MlDsa65,
+                    key_id: pq_id,
+                    signature: vec![0u8; ML_DSA_65_SIGNATURE_LEN],
+                },
+            ],
+        };
+        let msg = env.signed_message();
+        env.entries[0].signature = ed_sk.sign(&msg).to_bytes().to_vec();
+        env.entries[1].signature = ml_dsa_65_sign_deterministic(&pq_sk, &msg, &[])
+            .expect("mldsa65 sign")
+            .as_slice()
+            .to_vec();
+        let env_bytes = env.to_bytes();
+
+        // Tamper ML-DSA-65 signature while keeping Ed25519 intact -> must fail closed.
+        let mut tampered_env = env.clone();
+        tampered_env.entries[1].signature[0] ^= 0xFF;
+        let mut tampered_pkg = classical_only_pkg.clone();
+        tampered_pkg.extend_from_slice(&tampered_env.to_bytes());
+        let res_tampered = stage_verified_package_on_device(
+            &mut dev,
+            layout,
+            &tampered_pkg,
+            BOARD_X86_QEMU_PHONE,
+            ARCH_X86_64,
+            |k| *k == ed_pk,
+        );
+        assert_eq!(res_tampered, Err(Ring3OtaError::InvalidPackage));
+
+        // Valid hybrid Ed25519 + ML-DSA-65 package -> staged to Slot B.
+        let mut hybrid_pkg = classical_only_pkg;
+        hybrid_pkg.extend_from_slice(&env_bytes);
+        let (slot, ver) = stage_verified_package_on_device(
+            &mut dev,
+            layout,
+            &hybrid_pkg,
+            BOARD_X86_QEMU_PHONE,
+            ARCH_X86_64,
+            |k| *k == ed_pk,
+        )
+        .expect("valid hybrid pq package must stage");
+        assert_eq!(slot, Slot::SlotB);
+        assert_eq!(ver, 2);
+
+        // Clean up global registry so unrelated tests remain unaffected.
+        REVOCATION_REGISTRY.lock().trusted_update_pq_keys.remove(&pq_id);
     }
 }

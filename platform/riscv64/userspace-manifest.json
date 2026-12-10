@@ -66,6 +66,11 @@
       "manifest": "userspace/system-service/Cargo.toml"
     },
     {
+      "name": "updated",
+      "kind": "system-service",
+      "manifest": "userspace/system-service/Cargo.toml"
+    },
+    {
       "name": "searchd",
       "kind": "system-service",
       "manifest": "userspace/system-service/Cargo.toml"

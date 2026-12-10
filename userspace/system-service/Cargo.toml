@@ -117,5 +117,11 @@ path = "src/bin/keystored.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "updated"
+path = "src/bin/updated.rs"
+test = false
+bench = false
+
 
 

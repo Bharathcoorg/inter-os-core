@@ -66,6 +66,7 @@ const EMBEDDED_USER_IMAGES: &[&str] = &[
     "webview_demo",
     "aid",
     "keystored",
+    "updated",
     "searchd",
     "agentd",
     "acrd",

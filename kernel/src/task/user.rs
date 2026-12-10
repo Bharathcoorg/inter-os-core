@@ -985,6 +985,7 @@ pub fn spawn_userspace_service(service_id: u8, parent_id: TaskId) -> Result<Task
         14 => crate::services::ServiceId::Agent,
         15 => crate::services::ServiceId::Voice,
         16 => crate::services::ServiceId::Keystore,
+        17 => crate::services::ServiceId::Update,
         _ => return Err("unknown userspace service"),
     };
     let image = service_image(service_id).ok_or("unknown userspace service image")?;

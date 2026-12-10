@@ -237,6 +237,18 @@ def test_update_authority_has_an_explicit_capability_and_a_real_consumer():
     assert "OtaManagement" not in user_rs, (
         "no application may be minted the OTA management capability"
     )
+    services_rs = read_source("kernel/src/services.rs")
+    policy_src = services_rs.split("pub fn capability_policy(", 1)[1]
+    assert "ServiceId::Update =>" in policy_src, (
+        "ServiceId::Update must be provisioned in kernel/src/services.rs"
+    )
+    update_arm = policy_src.split("ServiceId::Update =>", 1)[1].split("ServiceId::Input =>", 1)[0]
+    assert "CapabilityType::OtaManagement" in update_arm, (
+        "ServiceId::Update must hold CapabilityType::OtaManagement"
+    )
+    assert "StorageRawBlock" not in update_arm and "FileSystemWrite" not in update_arm, (
+        "ServiceId::Update must not hold StorageRawBlock or FileSystemWrite"
+    )
 
 
 def test_the_update_agent_refuses_mutation_without_the_ota_authority():
