@@ -8037,6 +8037,11 @@ fn rollback_receiver_transfer(
     }
 }
 
+/// Page lending and transfer must use the same target scope as IPC sends.
+fn authorize_memory_peer(table: &crate::capability::CapabilityTable, peer: u64) -> bool {
+    table.find_capability_for_object(CapabilityType::IpcSend, Rights::WRITE, peer).is_some()
+}
+
 /// Lends an exclusive mutable or shared read-only memory region to a target task.
 /// Requires `CapabilityType::MemoryHeap` with WRITE (or READ|WRITE) and
 /// `CapabilityType::IpcSend` authorized for `borrower_task_id`.
@@ -8055,8 +8060,7 @@ pub fn sys_mem_lend(
         {
             return Err(SyscallResult::PermissionDenied);
         }
-        let has_ipc_send = current_task.cap_table.authorize_object(CapabilityType::IpcSend, Rights::WRITE, borrower_task_id)
-            || current_task.cap_table.authorize_capability(CapabilityType::IpcSend, Rights::WRITE);
+        let has_ipc_send = authorize_memory_peer(&current_task.cap_table, borrower_task_id);
         if !has_ipc_send {
             return Err(SyscallResult::PermissionDenied);
         }
@@ -8319,8 +8323,7 @@ pub fn sys_mem_transfer(
         {
             return Err(SyscallResult::PermissionDenied);
         }
-        let has_ipc_send = current_task.cap_table.authorize_object(CapabilityType::IpcSend, Rights::WRITE, receiver_task_id)
-            || current_task.cap_table.authorize_capability(CapabilityType::IpcSend, Rights::WRITE);
+        let has_ipc_send = authorize_memory_peer(&current_task.cap_table, receiver_task_id);
         if !has_ipc_send {
             return Err(SyscallResult::PermissionDenied);
         }
@@ -11664,6 +11667,20 @@ fn raw_task_ids_do_not_inherit_service_ambient_authority() {
     assert_ne!(crate::services::task_id(crate::services::ServiceId::Inference), Some(dest_task));
     assert!(table.verify_object(0, CapabilityType::IpcSend, Rights::WRITE, dest_task.0).is_err());
     assert!(table.find_capability_for_object(CapabilityType::IpcSend, Rights::WRITE, dest_task.0).is_none());
+}
+
+#[test]
+fn memory_exchange_requires_authority_for_the_actual_peer() {
+    use crate::capability::{Capability, CapabilityId, CapabilityType, Rights};
+    let mut table = crate::capability::CapabilityTable::new_for_task(TaskId(9240), 8);
+    table.insert(Capability {
+        id: CapabilityId(9241), cap_type: CapabilityType::IpcSend,
+        rights: Rights::WRITE, object_id: 9242,
+    }).unwrap();
+    assert!(authorize_memory_peer(&table, 9242));
+    assert!(!authorize_memory_peer(&table, 9243));
+    assert!(table.revoke_by_id(CapabilityId(9241)));
+    assert!(!authorize_memory_peer(&table, 9242));
 }
 
 #[test]
