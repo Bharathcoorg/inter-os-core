@@ -542,12 +542,37 @@ pub fn verify_slot_from<D: BlockDevice>(
     layout: &Layout,
     slot: Slot,
 ) -> Result<Option<u32>, OtaError> {
+    verify_slot_with_expected(device, layout, slot, None)
+}
+
+/// Stream verification against both the slot header and committed metadata.
+pub fn verify_slot_against<D: BlockDevice>(
+    device: &mut D,
+    layout: &Layout,
+    slot: Slot,
+    len: u32,
+    digest: &[u8; 32],
+) -> Result<Option<u32>, OtaError> {
+    verify_slot_with_expected(device, layout, slot, Some((len, digest)))
+}
+
+fn verify_slot_with_expected<D: BlockDevice>(
+    device: &mut D,
+    layout: &Layout,
+    slot: Slot,
+    expected: Option<(u32, &[u8; 32])>,
+) -> Result<Option<u32>, OtaError> {
     let header = read_sector(device, layout.slot_base(slot))?;
     if header[0..8] != SLOT_HEADER_MAGIC {
         // No header: the slot holds no published image.
         return Ok(None);
     }
     let (len, digest) = decode_slot_header(&header)?;
+    if let Some((expected_len, expected_digest)) = expected {
+        if len != expected_len || !constant_time_eq_32(&digest, expected_digest) {
+            return Err(OtaError::SlotDigestMismatch);
+        }
+    }
     let capacity = layout.slot_capacity_bytes();
     if len as usize > capacity {
         return Err(OtaError::SlotContentTooLarge);

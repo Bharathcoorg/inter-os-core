@@ -32,15 +32,8 @@ pub const DEFAULT_BOOT_TRIES: u8 = 3;
 /// own integrity check. Booting either is exactly the failure this subsystem
 /// exists to prevent.
 pub fn select_boot_slot(state: &OtaState) -> Option<Slot> {
-    let active = state.active_slot;
-    if state.slot(active).status.is_bootable() {
-        return Some(active);
-    }
-    let alternate = active.alternate();
-    if state.slot(alternate).status.is_bootable() {
-        return Some(alternate);
-    }
-    None
+    // There must not be a second, weaker boot selection policy.
+    select_boot_slot_enforced(state)
 }
 
 /// Whether `slot` is bootable and meets the anti-rollback version floor.

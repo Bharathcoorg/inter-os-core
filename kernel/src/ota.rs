@@ -37,7 +37,7 @@ use interos_ota::package::{
 use interos_ota::policy::select_boot_slot;
 use interos_ota::state::{select_latest, MetadataRecord, OtaError, Slot};
 use interos_ota::store::{
-    verify_slot_from, BlockDevice as OtaBlockDevice, BlockDeviceOtaStore, BlockError, Layout,
+    verify_slot_against, BlockDevice as OtaBlockDevice, BlockDeviceOtaStore, BlockError, Layout,
     OtaStore,
 };
 
@@ -239,7 +239,7 @@ pub fn read_durable_state(
                 // compares them with the digest in the slot's own header, so
                 // this is a check of the media and not a restatement of the
                 // metadata.
-                let verified = match verify_slot_from(&mut device, &layout, slot) {
+                let verified = match verify_slot_against(&mut device, &layout, slot, metadata.content_len, &metadata.content_digest) {
                     Ok(Some(len)) => (true, len),
                     Ok(None) => (false, metadata.content_len),
                     Err(OtaError::SlotDigestMismatch) => (false, metadata.content_len),

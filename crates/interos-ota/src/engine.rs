@@ -32,7 +32,7 @@ use alloc::vec::Vec;
 
 use crate::package::{verify_package, PackageError, PACKAGE_IMAGE_OFFSET};
 use crate::policy::{
-    account_boot_failure, accepts_version, mark_corrupted, mark_unverified, promote_to_testing,
+    account_boot_failure, accepts_version, is_bootable_against_floor, mark_corrupted, mark_unverified, promote_to_testing,
     promote_to_valid, select_boot_slot, stage_candidate,
 };
 use crate::sha256::{constant_time_eq_32, sha256};
@@ -151,12 +151,15 @@ impl<S: OtaStore> OtaEngine<S> {
     /// reported as matching: the metadata record's own digest protects the
     /// recorded length, so this cannot be used to skip a check.
     fn verify_slot(&mut self, slot: Slot) -> Result<bool, OtaError> {
-        let expected = self.state.slot(slot).content_digest;
-        if self.state.slot(slot).content_len == 0 {
-            return Ok(true);
+        let meta = self.state.slot(slot);
+        let expected = meta.content_digest;
+        let expected_len = meta.content_len as usize;
+        if expected_len == 0 {
+            // Only the factory baseline can be stored outside the OTA region.
+            return Ok(slot == Slot::SlotA && meta.status == SlotStatus::Valid && expected == [0; 32]);
         }
         match self.store.read_slot(slot) {
-            Ok(Some(bytes)) => Ok(constant_time_eq_32(&sha256(&bytes), &expected)),
+            Ok(Some(bytes)) => Ok(bytes.len() == expected_len && constant_time_eq_32(&sha256(&bytes), &expected)),
             Ok(None) => Ok(false),
             // The bytes are there and they are not what the header says, or the
             // header itself is torn/invalid. That is a mismatch to be acted on,
@@ -197,13 +200,12 @@ impl<S: OtaStore> OtaEngine<S> {
             return Ok(());
         }
 
-        let active = self.state.active_slot;
-        if self.state.slot(active).status == SlotStatus::Testing {
-            match self.verify_slot(active) {
-                Ok(true) => {}
-                Ok(false) => self.record_corruption(active)?,
-                Err(err) => return Err(err),
-            }
+        // Verify both a trial and any previously confirmed candidate that
+        // may become the boot target. A valid status is not a media check.
+        for _ in 0..2 {
+            let Some(slot) = select_boot_slot(&self.state) else { break; };
+            if self.verify_slot(slot)? { break; }
+            self.record_corruption(slot)?;
         }
 
         if let Some(boot) = select_boot_slot(&self.state) {
@@ -243,7 +245,21 @@ impl<S: OtaStore> OtaEngine<S> {
         if !self.accepts_version(version) {
             return Err(OtaError::AntiRollback);
         }
+        if image.is_empty() { return Err(OtaError::SlotContentMissing); }
+        if image.len() > u32::MAX as usize { return Err(OtaError::SlotContentTooLarge); }
+        if !constant_time_eq_32(&sha256(image), expected_digest) {
+            return Err(OtaError::SlotDigestMismatch);
+        }
+        if self.state.active().status == SlotStatus::Testing {
+            // Preserve the only rollback slot until the trial is resolved.
+            return Err(OtaError::SlotNotBootable);
+        }
         let target = self.inactive_slot();
+        if self.state.slot(target).status.is_bootable() {
+            // Retire the old metadata before overwriting its bytes. A power
+            // loss during the write must not leave a valid-looking old slot.
+            self.commit(mark_unverified(&self.state, target))?;
+        }
 
         self.store.write_slot(target, image)?;
 
@@ -326,8 +342,15 @@ impl<S: OtaStore> OtaEngine<S> {
     /// the slot from being booted, never start it.
     pub fn commit_successful_boot(&mut self) -> Result<(), OtaError> {
         let active = self.state.active_slot;
+        if !is_bootable_against_floor(&self.state, active) {
+            return Err(OtaError::SlotNotBootable);
+        }
         match self.state.slot(active).status {
-            SlotStatus::Valid => return Ok(()),
+            SlotStatus::Valid => {
+                if self.verify_slot(active)? { return Ok(()); }
+                self.record_corruption(active)?;
+                return Err(OtaError::SlotDigestMismatch);
+            }
             SlotStatus::Testing => {}
             _ => return Err(OtaError::SlotNotBootable),
         }
@@ -337,8 +360,13 @@ impl<S: OtaStore> OtaEngine<S> {
         }
 
         let expected = self.state.slot(active).content_digest;
+        let expected_len = self.state.slot(active).content_len as usize;
         let observed = match self.store.read_slot(active) {
-            Ok(Some(bytes)) => sha256(&bytes),
+            Ok(Some(bytes)) if expected_len != 0 && bytes.len() == expected_len => sha256(&bytes),
+            Ok(Some(_)) => {
+                self.record_corruption(active)?;
+                return Err(OtaError::SlotDigestMismatch);
+            }
             Ok(None) => return Err(OtaError::SlotContentMissing),
             Err(
                 err @ (OtaError::SlotDigestMismatch
@@ -411,7 +439,11 @@ impl<S: OtaStore> OtaEngine<S> {
     pub fn rollback(&mut self) -> Result<Slot, OtaError> {
         let active = self.state.active_slot;
         let alternate = active.alternate();
-        if !self.state.slot(alternate).status.is_bootable() {
+        if !is_bootable_against_floor(&self.state, alternate) {
+            return Err(OtaError::NoBootableSlot);
+        }
+        if !self.verify_slot(alternate)? {
+            self.record_corruption(alternate)?;
             return Err(OtaError::NoBootableSlot);
         }
         let mut candidate = mark_corrupted(&self.state, active);

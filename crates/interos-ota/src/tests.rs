@@ -765,6 +765,7 @@ fn the_boot_policy_refuses_an_unverified_or_corrupted_active_slot() {
     assert_eq!(select_boot_slot(&state), None);
 
     state.slot_b.status = SlotStatus::Testing;
+    state.slot_b.version = CURRENT_VERSION + 1;
     assert_eq!(select_boot_slot(&state), Some(Slot::SlotB));
 }
 
@@ -801,4 +802,21 @@ fn engine_over(device: FakeDevice) -> OtaEngine<BlockDeviceOtaStore<FakeDevice>>
         .expect("the engine must open");
     engine.reconcile().expect("the reconcile must succeed");
     engine
+}
+
+#[test]
+fn boot_selection_cannot_bypass_the_version_floor() {
+    let mut state = OtaState::initial(CURRENT_VERSION);
+    state.version_floor = CURRENT_VERSION + 1;
+    assert_eq!(select_boot_slot(&state), None);
+}
+
+#[test]
+fn a_new_update_cannot_overwrite_a_trial_rollback_slot() {
+    let mut engine = engine(fresh_device());
+    stage(&mut engine, 550);
+    let before = *engine.state();
+    let (bytes, digest) = payload(551);
+    assert_eq!(engine.stage_image(551, &bytes, &digest), Err(OtaError::SlotNotBootable));
+    assert_eq!(*engine.state(), before);
 }
