@@ -386,6 +386,63 @@ impl RagChunk {
     }
 }
 
+// Preserve the existing index record layout for this build, but never read
+// Rust padding or construct a Rust enum directly from untrusted file bytes.
+const RAG_CHUNK_WIRE_BYTES: usize = core::mem::size_of::<RagChunk>();
+
+fn encode_chunk(chunk: &RagChunk) -> [u8; RAG_CHUNK_WIRE_BYTES] {
+    let mut wire = [0; RAG_CHUNK_WIRE_BYTES];
+    macro_rules! field {
+        ($name:ident, $bytes:expr) => {{
+            let bytes = $bytes;
+            let at = core::mem::offset_of!(RagChunk, $name);
+            wire[at..at + bytes.len()].copy_from_slice(&bytes);
+        }};
+    }
+    field!(id, chunk.id.to_le_bytes());
+    field!(source_path, chunk.source_path);
+    field!(source_path_len, [chunk.source_path_len]);
+    field!(start_offset, chunk.start_offset.to_le_bytes());
+    field!(end_offset, chunk.end_offset.to_le_bytes());
+    field!(chunk_index, chunk.chunk_index.to_le_bytes());
+    field!(text, chunk.text);
+    field!(text_len, chunk.text_len.to_le_bytes());
+    field!(vector_space, [chunk.vector_space as u8]);
+    let at = core::mem::offset_of!(RagChunk, embedding);
+    for (dst, src) in wire[at..at + RAG_VECTOR_DIM].iter_mut().zip(chunk.embedding.iter()) {
+        *dst = *src as u8;
+    }
+    wire
+}
+
+fn decode_chunk(wire: &[u8], space: VectorSpace) -> Result<RagChunk, ()> {
+    if wire.len() != RAG_CHUNK_WIRE_BYTES { return Err(()); }
+    macro_rules! field {
+        ($name:ident, $len:expr) => {{
+            let at = core::mem::offset_of!(RagChunk, $name);
+            &wire[at..at + $len]
+        }};
+    }
+    let mut chunk = RagChunk::default();
+    chunk.id = u64::from_le_bytes(field!(id, 8).try_into().map_err(|_| ())?);
+    chunk.source_path_len = field!(source_path_len, 1)[0];
+    chunk.start_offset = u32::from_le_bytes(field!(start_offset, 4).try_into().map_err(|_| ())?);
+    chunk.end_offset = u32::from_le_bytes(field!(end_offset, 4).try_into().map_err(|_| ())?);
+    chunk.chunk_index = u16::from_le_bytes(field!(chunk_index, 2).try_into().map_err(|_| ())?);
+    chunk.text_len = u16::from_le_bytes(field!(text_len, 2).try_into().map_err(|_| ())?);
+    chunk.vector_space = VectorSpace::from_u32(field!(vector_space, 1)[0] as u32).ok_or(())?;
+    if chunk.vector_space != space || chunk.source_path_len as usize > MAX_DOC_PATH_LEN
+        || chunk.text_len as usize > MAX_CHUNK_TEXT_LEN || chunk.end_offset < chunk.start_offset {
+        return Err(());
+    }
+    chunk.source_path.copy_from_slice(field!(source_path, MAX_DOC_PATH_LEN));
+    chunk.text.copy_from_slice(field!(text, MAX_CHUNK_TEXT_LEN));
+    for (dst, &src) in chunk.embedding.iter_mut().zip(field!(embedding, RAG_VECTOR_DIM)) {
+        *dst = src as i8;
+    }
+    Ok(chunk)
+}
+
 /// A ranked RAG search hit with similarity score and exact citation metadata.
 #[derive(Debug, Clone, Copy)]
 pub struct RagMatch {
@@ -1542,12 +1599,8 @@ impl RagIndex {
         // 2. Write each chunk
         for i in 0..self.count {
             let chunk = &self.chunks[i];
-            let chunk_bytes = unsafe {
-                core::slice::from_raw_parts(
-                    chunk as *const _ as *const u8,
-                    core::mem::size_of::<RagChunk>(),
-                )
-            };
+            let chunk_wire = encode_chunk(chunk);
+            let chunk_bytes = &chunk_wire[..];
             if std::fs_write(fd, chunk_bytes).is_err() {
                 let _ = std::fs_close(fd);
                 let _ = std::fs_unlink(tmp_path);
@@ -1563,12 +1616,8 @@ impl RagIndex {
             if std::fs_write(dst_fd, &hdr).is_ok() {
                 for i in 0..self.count {
                     let chunk = &self.chunks[i];
-                    let chunk_bytes = unsafe {
-                        core::slice::from_raw_parts(
-                            chunk as *const _ as *const u8,
-                            core::mem::size_of::<RagChunk>(),
-                        )
-                    };
+                    let chunk_wire = encode_chunk(chunk);
+            let chunk_bytes = &chunk_wire[..];
                     let _ = std::fs_write(dst_fd, chunk_bytes);
                 }
                 let _ = std::fs_fsync(dst_fd);
@@ -1622,8 +1671,13 @@ impl RagIndex {
             if read_bytes != core::mem::size_of::<RagChunk>() {
                 break;
             }
-            let chunk = unsafe {
-                core::ptr::read_unaligned(chunk_buf.as_ptr() as *const RagChunk)
+            let chunk = match decode_chunk(&chunk_buf, space) {
+                Ok(chunk) => chunk,
+                Err(()) => {
+                    self.clear();
+                    let _ = std::fs_close(fd);
+                    return Err(());
+                }
             };
             if !self.add_chunk(chunk) {
                 // WHY the whole load fails and not just this chunk: a chunk
@@ -1661,12 +1715,8 @@ impl RagIndex {
 
         let mut pos = RAG_INDEX_HEADER_BYTES;
         for i in 0..self.count {
-            let chunk_bytes = unsafe {
-                core::slice::from_raw_parts(
-                    &self.chunks[i] as *const _ as *const u8,
-                    chunk_size,
-                )
-            };
+            let chunk_wire = encode_chunk(&self.chunks[i]);
+            let chunk_bytes = &chunk_wire[..];
             let nonce = std::companion::generate_crypto_nonce()?;
             let mut tag = [0u8; 16];
             out_buf[pos..pos + 12].copy_from_slice(&nonce);
@@ -1717,7 +1767,6 @@ impl RagIndex {
         let mut staged = [RagChunk::default(); MAX_RAG_CHUNKS];
         let mut pos = RAG_INDEX_HEADER_BYTES;
         let mut scratch = [0u8; core::mem::size_of::<RagChunk>()];
-        let vs_offset = core::mem::offset_of!(RagChunk, vector_space);
 
         for slot in &mut staged[..count] {
             let mut nonce = [0u8; 12];
@@ -1741,18 +1790,7 @@ impl RagIndex {
                 return Err(());
             }
 
-            // Validate enum discriminant and field bounds before reading as RagChunk.
-            if VectorSpace::from_u32(scratch[vs_offset] as u32) != Some(space) {
-                return Err(());
-            }
-            let chunk = unsafe {
-                core::ptr::read_unaligned(scratch.as_ptr() as *const RagChunk)
-            };
-            if chunk.source_path_len as usize > MAX_DOC_PATH_LEN
-                || chunk.text_len as usize > MAX_CHUNK_TEXT_LEN
-            {
-                return Err(());
-            }
+            let chunk = decode_chunk(&scratch, space)?;
             *slot = chunk;
         }
 
@@ -1805,12 +1843,8 @@ impl RagIndex {
         let mut ct_chunk = [0u8; core::mem::size_of::<RagChunk>()];
         let mut tag = [0u8; 16];
         for i in 0..self.count {
-            let chunk_bytes = unsafe {
-                core::slice::from_raw_parts(
-                    &self.chunks[i] as *const _ as *const u8,
-                    chunk_size,
-                )
-            };
+            let chunk_wire = encode_chunk(&self.chunks[i]);
+            let chunk_bytes = &chunk_wire[..];
             let nonce = std::companion::generate_crypto_nonce()?;
             std::crypto::chacha20_poly1305::ChaCha20Poly1305::encrypt(
                 key,
@@ -1836,12 +1870,8 @@ impl RagIndex {
         if let Ok(dst_fd) = std::fs_open(path, std::FS_WRITE) {
             if std::fs_write(dst_fd, &hdr).is_ok() {
                 for i in 0..self.count {
-                    let chunk_bytes = unsafe {
-                        core::slice::from_raw_parts(
-                            &self.chunks[i] as *const _ as *const u8,
-                            chunk_size,
-                        )
-                    };
+                    let chunk_wire = encode_chunk(&self.chunks[i]);
+            let chunk_bytes = &chunk_wire[..];
                     if let Ok(nonce) = std::companion::generate_crypto_nonce() {
                         std::crypto::chacha20_poly1305::ChaCha20Poly1305::encrypt(
                             key,
@@ -1924,8 +1954,13 @@ impl RagIndex {
                 return Err(());
             }
 
-            let chunk = unsafe {
-                core::ptr::read_unaligned(chunk_buf.as_ptr() as *const RagChunk)
+            let chunk = match decode_chunk(&chunk_buf, space) {
+                Ok(chunk) => chunk,
+                Err(()) => {
+                    self.clear();
+                    let _ = std::fs_close(fd);
+                    return Err(());
+                }
             };
             if !self.add_chunk(chunk) {
                 self.clear();
@@ -1976,12 +2011,8 @@ impl RagIndex {
 
         let mut ct_chunk = [0u8; core::mem::size_of::<RagChunk>()];
         for i in 0..self.count {
-            let chunk_bytes = unsafe {
-                core::slice::from_raw_parts(
-                    &self.chunks[i] as *const _ as *const u8,
-                    chunk_size,
-                )
-            };
+            let chunk_wire = encode_chunk(&self.chunks[i]);
+            let chunk_bytes = &chunk_wire[..];
             let nonce = std::companion::generate_crypto_nonce()?;
             let tag = std::keystore::keystore_encrypt(
                 keystored_task,
@@ -2012,12 +2043,8 @@ impl RagIndex {
         if let Ok(dst_fd) = std::fs_open(path, std::FS_WRITE) {
             if std::fs_write(dst_fd, &hdr).is_ok() {
                 for i in 0..self.count {
-                    let chunk_bytes = unsafe {
-                        core::slice::from_raw_parts(
-                            &self.chunks[i] as *const _ as *const u8,
-                            chunk_size,
-                        )
-                    };
+                    let chunk_wire = encode_chunk(&self.chunks[i]);
+            let chunk_bytes = &chunk_wire[..];
                     if let Ok(nonce) = std::companion::generate_crypto_nonce() {
                         if let Ok(tag) = std::keystore::keystore_encrypt(
                             keystored_task,
@@ -2114,8 +2141,13 @@ impl RagIndex {
                 return Err(());
             }
 
-            let chunk = unsafe {
-                core::ptr::read_unaligned(chunk_buf.as_ptr() as *const RagChunk)
+            let chunk = match decode_chunk(&chunk_buf, space) {
+                Ok(chunk) => chunk,
+                Err(()) => {
+                    self.clear();
+                    let _ = std::fs_close(fd);
+                    return Err(());
+                }
             };
             if !self.add_chunk(chunk) {
                 self.clear();
@@ -3050,6 +3082,24 @@ memory.runtime_overhead=1000000\n";
 
         backend.destroy_session(session).expect("destroy session");
         backend.unload_model(handle).expect("unload model");
+    }
+
+    #[test]
+    fn chunk_wire_decoder_checks_enum_and_lengths_before_construction() {
+        let mut chunk = RagChunk::default();
+        chunk.id = 123;
+        chunk.embedding[0] = -127;
+        let wire = encode_chunk(&chunk);
+        let decoded = decode_chunk(&wire, VectorSpace::LexicalQ7).unwrap();
+        assert_eq!(decoded.id, 123);
+        assert_eq!(decoded.embedding[0], -127);
+        let mut invalid = wire;
+        invalid[core::mem::offset_of!(RagChunk, vector_space)] = 255;
+        assert!(decode_chunk(&invalid, VectorSpace::LexicalQ7).is_err());
+        let mut invalid = wire;
+        invalid[core::mem::offset_of!(RagChunk, source_path_len)] = 255;
+        assert!(decode_chunk(&invalid, VectorSpace::LexicalQ7).is_err());
+        assert!(decode_chunk(&wire[..wire.len()-1], VectorSpace::LexicalQ7).is_err());
     }
 
     #[test]
