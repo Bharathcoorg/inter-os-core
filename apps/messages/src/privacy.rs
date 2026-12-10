@@ -17,7 +17,8 @@
 use interos_std as std;
 
 /// The prefix of the settings key that holds a thread's privacy setting.
-pub const PRIVACY_KEY_PREFIX: &str = "messages.privacy.v1.";
+pub const PRIVACY_KEY_PREFIX: &str = "messages.privacy.v2.";
+const LEGACY_KEY_PREFIX: &str = "messages.privacy.v1.";
 
 /// The longest settings key the platform accepts.
 pub const KEY_CAP: usize = 96;
@@ -28,53 +29,59 @@ pub const HIDDEN_VALUE: &[u8] = b"1";
 /// The value stored when a thread's previews are shown.
 pub const SHOWN_VALUE: &[u8] = b"0";
 
-/// Writes the settings key that holds `peer`'s privacy setting into `out`
-/// and returns its length.
-///
-/// WHY the handle is sanitised: the settings store keys its records with an
-/// `=` separator and forbids a newline in a key, and a peer handle is
-/// whatever the user typed. A handle with an `=` in it would otherwise
-/// split one record into two and the setting would be written under a key
-/// the store can never find again.
+/// Derive a fixed-size, collision-resistant key from the complete peer handle.
 pub fn key(peer: &[u8], out: &mut [u8; KEY_CAP]) -> usize {
-    let mut at = 0usize;
-    for &byte in PRIVACY_KEY_PREFIX.as_bytes() {
-        if at >= out.len() {
-            return at;
-        }
-        out[at] = byte;
-        at += 1;
+    let prefix = PRIVACY_KEY_PREFIX.as_bytes();
+    let digest = std::crypto::Sha256::digest(peer);
+    let hex = b"0123456789abcdef";
+    out[..prefix.len()].copy_from_slice(prefix);
+    let mut at = prefix.len();
+    for byte in digest {
+        out[at] = hex[(byte >> 4) as usize];
+        out[at + 1] = hex[(byte & 15) as usize];
+        at += 2;
     }
+    at
+}
+
+/// The old key format is read only to preserve existing hidden preferences.
+/// A collision in that format cannot authorize revealing a preview.
+fn legacy_key(peer: &[u8], out: &mut [u8; KEY_CAP]) -> usize {
+    let prefix = LEGACY_KEY_PREFIX.as_bytes();
+    out[..prefix.len()].copy_from_slice(prefix);
+    let mut at = prefix.len();
     for &byte in peer {
-        if at >= out.len() {
-            return at;
-        }
-        let safe = match byte {
+        if at == out.len() { break; }
+        out[at] = match byte {
             b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'+' | b'.' | b'-' | b'_' => byte,
             _ => b'_',
         };
-        out[at] = safe;
         at += 1;
     }
     at
 }
 
-/// Whether the thread with `peer` hides its previews in the thread list.
-///
-/// A thread the app has never stored a preference for shows its previews:
-/// the setting is a choice the user makes, and the default is the one the
-/// app had before the control existed.
-pub fn previews_hidden(peer: &[u8]) -> bool {
-    let mut key_buf = [0u8; KEY_CAP];
-    let key_len = key(peer, &mut key_buf);
-    let Ok(key_str) = core::str::from_utf8(&key_buf[..key_len]) else {
-        return false;
-    };
+fn read_preference(buf: &[u8]) -> Option<bool> {
+    let key = core::str::from_utf8(buf).ok()?;
     let mut value = [0u8; 8];
-    match std::settings_get(key_str, &mut value) {
-        Ok(n) => &value[..n] == HIDDEN_VALUE,
-        Err(_) => false,
+    match std::settings_get(key, &mut value) {
+        Ok(n) => match value.get(..n) {
+            Some(SHOWN_VALUE) => Some(false),
+            Some(HIDDEN_VALUE) => Some(true),
+            _ => Some(true),
+        },
+        Err(_) => None,
     }
+}
+
+/// Read the current preference first, falling back to the legacy record only
+/// until the user saves a distinct per-thread preference.
+pub fn previews_hidden(peer: &[u8]) -> bool {
+    let mut buf = [0u8; KEY_CAP];
+    let len = key(peer, &mut buf);
+    if let Some(hidden) = read_preference(&buf[..len]) { return hidden; }
+    let len = legacy_key(peer, &mut buf);
+    read_preference(&buf[..len]) == Some(true)
 }
 
 /// Stores whether the thread with `peer` hides its previews.
@@ -97,45 +104,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_key_names_the_thread_the_setting_belongs_to() {
-        let mut buf = [0u8; KEY_CAP];
-        let len = key(b"+15550000", &mut buf);
-        let text = core::str::from_utf8(&buf[..len]).expect("the key is text");
-        assert_eq!(text, "messages.privacy.v1.+15550000");
-    }
-
-    #[test]
-    fn a_handle_that_would_break_the_settings_store_is_sanitised() {
-        // WHY: the store separates a key from its value with an `=` and
-        // forbids a newline in a key, so a handle that carries one of those
-        // characters would be stored under a key the store can never read
-        // back.
-        let mut buf = [0u8; KEY_CAP];
-        let len = key(b"a=b\nc", &mut buf);
-        let text = core::str::from_utf8(&buf[..len]).expect("the key is text");
-        assert!(!text.contains('='));
-        assert!(!text.contains('\n'));
-        assert_eq!(text, "messages.privacy.v1.a_b_c");
-    }
-
-    #[test]
-    fn two_handles_that_differ_only_in_sanitised_characters_share_a_key() {
-        // WHY this matters: two different contacts whose handles differ only
-        // in a character the store cannot carry would otherwise share one
-        // setting, and hiding one would hide the other.
+    fn current_keys_are_fixed_length_deterministic_and_store_safe() {
         let mut a = [0u8; KEY_CAP];
         let mut b = [0u8; KEY_CAP];
-        let la = key(b"a=b", &mut a);
-        let lb = key(b"a_b", &mut b);
-        assert_eq!(&a[..la], &b[..lb]);
+        let n = key(b"a=b\nc", &mut a);
+        assert_eq!(n, PRIVACY_KEY_PREFIX.len() + 64);
+        assert_eq!(key(b"a=b\nc", &mut b), n);
+        assert_eq!(&a[..n], &b[..n]);
+        let text = core::str::from_utf8(&a[..n]).unwrap();
+        assert!(text.starts_with(PRIVACY_KEY_PREFIX));
+        assert!(text[PRIVACY_KEY_PREFIX.len()..].bytes().all(|b| b.is_ascii_hexdigit()));
     }
 
     #[test]
-    fn the_key_never_exceeds_the_platform_s_limit() {
+    fn distinct_handles_and_long_suffixes_do_not_alias() {
+        let mut a = [0u8; KEY_CAP];
+        let mut b = [0u8; KEY_CAP];
+        let n = key(b"a=b", &mut a);
+        let m = key(b"a_b", &mut b);
+        assert_ne!(&a[..n], &b[..m]);
+        let long_a = [b'9'; 128];
+        let mut long_b = long_a;
+        long_b[127] = b'8';
+        let n = key(&long_a, &mut a);
+        let m = key(&long_b, &mut b);
+        assert_ne!(&a[..n], &b[..m]);
+    }
+
+    #[test]
+    fn legacy_keys_remain_readable_for_existing_preferences() {
         let mut buf = [0u8; KEY_CAP];
-        let long = [b'9'; 128];
-        let len = key(&long, &mut buf);
-        assert!(len <= KEY_CAP);
-        assert_eq!(len, KEY_CAP);
+        let n = legacy_key(b"+15550000", &mut buf);
+        assert_eq!(&buf[..n], b"messages.privacy.v1.+15550000");
+        let n = legacy_key(b"a=b\nc", &mut buf);
+        assert_eq!(&buf[..n], b"messages.privacy.v1.a_b_c");
     }
 }
