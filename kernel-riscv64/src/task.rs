@@ -578,7 +578,9 @@ impl Scheduler {
         context.set_sp(kernel_sp as u64);
         context.set_ra(user_process_entry as *const () as usize as u64);
 
-        crate::ipc::IPC_ROUTER.lock().register_task(task_id);
+        if !crate::ipc::IPC_ROUTER.lock().register_task(task_id) {
+            return 0;
+        }
 
         let satp = address_space.as_ref().map(|a| a.satp);
 
@@ -637,7 +639,9 @@ impl Scheduler {
         context.set_sp(kernel_sp as u64);
         context.set_ra(user_process_entry as *const () as usize as u64);
 
-        crate::ipc::IPC_ROUTER.lock().register_task(task_id);
+        if !crate::ipc::IPC_ROUTER.lock().register_task(task_id) {
+            return 0;
+        }
 
         let satp = address_space.as_ref().map(|a| a.satp);
 

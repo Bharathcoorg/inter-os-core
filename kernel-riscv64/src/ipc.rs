@@ -13,7 +13,7 @@ use crate::capability::{CapError, CapabilityTable, CapabilityType, Rights};
 
 pub const IPC_MAX_PAYLOAD: usize = 64;
 pub const MAILBOX_CAPACITY: usize = 8;
-pub const MAX_TASKS: usize = 16;
+pub const MAX_TASKS: usize = crate::task::MAX_TASKS;
 
 #[derive(Debug, Clone, Copy)]
 pub struct IpcMessage {
@@ -118,20 +118,21 @@ impl IpcRouter {
         }
     }
 
-    pub fn register_task(&mut self, task_id: u32) {
-        for mb in self.mailboxes.iter_mut() {
-            if mb.active && mb.task_id == task_id {
-                return;
-            }
+    /// Reserve an endpoint before publishing a runnable task.
+    pub fn register_task(&mut self, task_id: u32) -> bool {
+        if task_id == 0 || task_id == crate::task::INVALID_PID || task_id == crate::task::SUPERVISOR_PID {
+            return false;
         }
-        for mb in self.mailboxes.iter_mut() {
-            if !mb.active {
-                *mb = TaskMailbox::empty();
-                mb.task_id = task_id;
-                mb.active = true;
-                return;
-            }
+        if self.mailboxes.iter().any(|mb| mb.active && mb.task_id == task_id) {
+            return true;
         }
+        if let Some(mb) = self.mailboxes.iter_mut().find(|mb| !mb.active) {
+            *mb = TaskMailbox::empty();
+            mb.active = true;
+            mb.task_id = task_id;
+            return true;
+        }
+        false
     }
 
     pub fn unregister_task(&mut self, task_id: u32) {
@@ -243,5 +244,22 @@ mod tests {
         let slot = router.mailboxes.iter().find(|m| m.active && m.task_id == 8).unwrap();
         assert_eq!(slot.count, 0);
         assert!(slot.messages.iter().all(Option::is_none));
+    }
+}
+
+#[cfg(test)]
+mod endpoint_capacity_tests {
+    use super::*;
+    #[test]
+    fn registration_reports_capacity_and_reuses_released_endpoints() {
+        let mut router = IpcRouter::new();
+        assert!(!router.register_task(0));
+        for id in 1..=MAX_TASKS as u32 {
+            assert!(router.register_task(id));
+        }
+        assert!(router.register_task(1));
+        assert!(!router.register_task(MAX_TASKS as u32 + 1));
+        router.unregister_task(1);
+        assert!(router.register_task(MAX_TASKS as u32 + 1));
     }
 }

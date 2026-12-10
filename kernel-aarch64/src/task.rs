@@ -481,9 +481,12 @@ impl Scheduler {
         priority: u8,
         affinity_mask: u32,
     ) -> u32 {
-        let task_id = self
-            .allocate_pid()
-            .expect("PID allocation failure during kernel daemon spawn");
+        if self.tasks.len() >= MAX_TASKS {
+            return 0;
+        }
+        let Some(task_id) = self.allocate_pid() else {
+            return 0;
+        };
         let stack = Box::new([0u8; STACK_SIZE]);
 
         let stack_top = (stack.as_ptr() as u64) + STACK_SIZE as u64;
@@ -493,7 +496,9 @@ impl Scheduler {
         context.sp = aligned_sp;
         context.set_lr(kernel_task_trampoline as *const () as usize as u64);
 
-        crate::ipc::IPC_ROUTER.lock().register_task(task_id);
+        if !crate::ipc::IPC_ROUTER.lock().register_task(task_id) {
+            return 0;
+        }
 
         self.tasks.push(Box::new(TaskControlBlock {
             id: task_id,
@@ -549,7 +554,9 @@ impl Scheduler {
         context.sp = kernel_sp;
         context.set_lr(user_process_entry as *const () as usize as u64);
 
-        crate::ipc::IPC_ROUTER.lock().register_task(task_id);
+        if !crate::ipc::IPC_ROUTER.lock().register_task(task_id) {
+            return 0;
+        }
 
         let ttbr0 = address_space.as_ref().map(|a| a.ttbr0);
 
@@ -664,7 +671,9 @@ impl Scheduler {
         context.sp = kernel_sp;
         context.set_lr(user_process_entry as *const () as usize as u64);
 
-        crate::ipc::IPC_ROUTER.lock().register_task(task_id);
+        if !crate::ipc::IPC_ROUTER.lock().register_task(task_id) {
+            return 0;
+        }
 
         let ttbr0 = address_space.as_ref().map(|a| a.ttbr0);
 
