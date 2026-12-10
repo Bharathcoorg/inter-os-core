@@ -3950,6 +3950,24 @@ impl KvCache {
         Ok(())
     }
 
+    /// Erase prompt-derived state before returning cache memory to the allocator.
+    fn wipe_sensitive(&mut self) {
+        for value in self.k.iter_mut().chain(self.v.iter_mut()) {
+            // SAFETY: each reference points to an initialized, exclusively owned float.
+            unsafe { core::ptr::write_volatile(value, 0.0); }
+        }
+        for token in &mut self.tokens {
+            // SAFETY: each token is initialized and exclusively borrowed.
+            unsafe { core::ptr::write_volatile(token, 0); }
+        }
+        for token in self.tokens.spare_capacity_mut() {
+            // SAFETY: spare capacity is writable; no uninitialized value is read.
+            unsafe { core::ptr::write_volatile(token, core::mem::MaybeUninit::new(0)); }
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        self.reset();
+    }
+
     pub fn reset(&mut self) {
         self.len = 0;
         self.tokens.clear();
@@ -3997,6 +4015,12 @@ impl KvCache {
             self.tokens.clear();
         }
         self.len = pos + 1;
+    }
+}
+
+impl Drop for KvCache {
+    fn drop(&mut self) {
+        self.wipe_sensitive();
     }
 }
 
@@ -9562,6 +9586,20 @@ pub mod tests {
             out_again, out,
             "the same prompt answered differently the second time it was asked"
         );
+    }
+
+    #[test]
+    fn test_kv_cache_wipe_erases_attention_state_and_token_prefix() {
+        let mut cache = KvCache::new(&ModelConfig::default_test_config()).unwrap();
+        cache.k[0] = 1.0;
+        cache.v[0] = -2.0;
+        cache.record_token(0, 42);
+        cache.record_token(1, 77);
+        cache.truncate(1);
+        cache.wipe_sensitive();
+        assert!(cache.k.iter().chain(cache.v.iter()).all(|value| *value == 0.0));
+        assert!(cache.cached_tokens().is_empty());
+        assert_eq!(cache.len, 0);
     }
 
     #[test]

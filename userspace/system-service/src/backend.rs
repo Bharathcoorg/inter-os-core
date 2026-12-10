@@ -1184,6 +1184,7 @@ pub struct NativeGgufBackend {
     next_session_id: u64,
     kv_cache: Option<crate::inference::KvCache>,
     kv_sha256: [u8; 32],
+    kv_session_id: u64,
 }
 
 impl NativeGgufBackend {
@@ -1214,6 +1215,7 @@ impl NativeGgufBackend {
             next_session_id: 1,
             kv_cache: None,
             kv_sha256: [0u8; 32],
+            kv_session_id: 0,
         }
     }
 
@@ -1233,7 +1235,26 @@ impl NativeGgufBackend {
         self.sessions.iter().any(|s| s.active && s.id == session && s.cancelled)
     }
 
+    fn clear_kv_cache(&mut self) {
+        self.kv_cache = None;
+        self.kv_sha256 = [0u8; 32];
+        self.kv_session_id = 0;
+    }
+
+    fn clear_model_cache(&mut self, model_handle: u64) {
+        if self.sessions.iter().any(|s| {
+            s.active && s.id == self.kv_session_id && s.model_handle == model_handle
+        }) {
+            self.clear_kv_cache();
+        }
+    }
+
     pub fn reap_owner(&mut self, owner: u64) -> usize {
+        if self.sessions.iter().any(|s| {
+            s.active && s.owner == owner && s.id == self.kv_session_id
+        }) {
+            self.clear_kv_cache();
+        }
         let mut reaped = 0;
         for session in &mut self.sessions {
             if session.active && session.owner == owner {
@@ -1257,6 +1278,7 @@ impl NativeGgufBackend {
     /// Unloads a model and every session bound to it. Returns whether a model
     /// was unloaded.
     pub fn unload_active_model(&mut self, handle: u64) -> bool {
+        self.clear_model_cache(handle);
         let mut unloaded = false;
         for model in &mut self.models {
             if model.active && model.handle == handle {
@@ -1408,10 +1430,18 @@ impl InferenceBackend for NativeGgufBackend {
         let sess_idx = self.sessions.iter().position(|s| s.active && s.id == session)
             .ok_or(BackendError::SessionNotFound)?;
         if self.sessions[sess_idx].cancelled {
+            if self.kv_session_id == session {
+                self.clear_kv_cache();
+            }
             return Err(BackendError::Cancelled);
+        }
+        // A model digest identifies weights, not the authority that supplied a prompt.
+        if self.kv_session_id != session {
+            self.clear_kv_cache();
         }
         let model_handle = self.sessions[sess_idx].model_handle;
         let model = self.models.iter().find(|m| m.active && m.handle == model_handle)
+            .copied()
             .ok_or(BackendError::InvalidModel)?;
         if !model.capabilities.contains(CapabilitySet::TEXT_GENERATION) {
             return Err(BackendError::Unsupported);
@@ -1419,8 +1449,7 @@ impl InferenceBackend for NativeGgufBackend {
         if input.is_empty() {
             return Ok(());
         }
-        let mut model_sha256 = model.sha256;
-        let _ = &mut model_sha256;
+        let model_sha256 = model.sha256;
         let source_path = core::str::from_utf8(&model.source[..model.source_len])
             .map_err(|_| BackendError::InvalidModel)?;
 
@@ -1500,15 +1529,18 @@ impl InferenceBackend for NativeGgufBackend {
         let cancelled_flag = core::sync::atomic::AtomicBool::new(false);
         let is_cancelled = || cancelled_flag.load(core::sync::atomic::Ordering::Relaxed);
 
-        let needs_new_cache = self.kv_sha256 != model_sha256
+        let needs_new_cache = self.kv_session_id != session
+            || self.kv_sha256 != model_sha256
             || !self
                 .kv_cache
                 .as_ref()
                 .is_some_and(|c| c.matches_config(&config));
         if needs_new_cache {
+            self.clear_kv_cache();
             self.kv_cache = match crate::inference::KvCache::new(&config) {
                 Ok(c) => {
                     self.kv_sha256 = model_sha256;
+                    self.kv_session_id = session;
                     Some(c)
                 }
                 Err(_) => {
@@ -1548,7 +1580,7 @@ impl InferenceBackend for NativeGgufBackend {
         );
         let _ = std::fs_close(fd);
 
-        match ran {
+        let result = match ran {
             Ok(_) => {
                 if cancelled_flag.load(core::sync::atomic::Ordering::Relaxed) {
                     self.sessions[sess_idx].cancelled = true;
@@ -1565,7 +1597,11 @@ impl InferenceBackend for NativeGgufBackend {
             // what to do next from the code it is handed, and "crashed" is not a
             // fact about a file that declares a dtype this engine cannot read.
             Err(error) => Err(backend_error_for_load(error)),
+        };
+        if result.is_err() {
+            self.clear_kv_cache();
         }
+        result
     }
 
     fn embed(
@@ -1621,6 +1657,9 @@ impl InferenceBackend for NativeGgufBackend {
         let rec = self.sessions.iter_mut().find(|s| s.active && s.id == session)
             .ok_or(BackendError::SessionNotFound)?;
         rec.cancelled = true;
+        if self.kv_session_id == session {
+            self.clear_kv_cache();
+        }
         Ok(())
     }
 
@@ -1628,20 +1667,20 @@ impl InferenceBackend for NativeGgufBackend {
         let rec = self.sessions.iter_mut().find(|s| s.active && s.id == session)
             .ok_or(BackendError::SessionNotFound)?;
         *rec = BackendSessionRecord::default();
+        if self.kv_session_id == session {
+            self.clear_kv_cache();
+        }
         Ok(())
     }
 
     fn unload_model(&mut self, model_handle: u64) -> Result<(), BackendError> {
+        self.clear_model_cache(model_handle);
         let rec = self.models.iter_mut().find(|m| m.active && m.handle == model_handle)
             .ok_or(BackendError::InvalidModel)?;
         if let Ok(source_path) = core::str::from_utf8(&rec.source[..rec.source_len]) {
             if crate::get_resident_model_cache(source_path).is_some() {
                 crate::invalidate_resident_model_cache();
             }
-        }
-        if rec.sha256 == self.kv_sha256 {
-            self.kv_cache = None;
-            self.kv_sha256 = [0u8; 32];
         }
         *rec = LoadedModelRecord::default();
         for s in &mut self.sessions {
@@ -2779,6 +2818,41 @@ memory.runtime_overhead=12000000\n";
             foreground_ram_reserve(4 * 1024 * 1024 * 1024),
             1024 * 1024 * 1024
         );
+    }
+
+    #[test]
+    fn native_gguf_cache_authority_is_bound_to_the_live_session() {
+        let mut backend = NativeGgufBackend::new();
+        backend.sessions[0] = BackendSessionRecord {
+            id: 1, model_handle: 7, owner: 11, active: true, cancelled: false,
+        };
+        backend.sessions[1] = BackendSessionRecord {
+            id: 2, model_handle: 7, owner: 12, active: true, cancelled: false,
+        };
+        fn seed_cache(backend: &mut NativeGgufBackend) {
+            backend.kv_cache = Some(crate::inference::KvCache::new(
+                &crate::inference::ModelConfig::default_test_config()).unwrap());
+            backend.kv_session_id = 1;
+            backend.kv_sha256 = [9u8; 32];
+        }
+
+        seed_cache(&mut backend);
+        // Switching sessions clears old state even if the new model cannot load.
+        assert_eq!(
+            backend.generate(2, b"test", &mut |_| StreamControl::Continue),
+            Err(BackendError::InvalidModel)
+        );
+        assert!(backend.kv_cache.is_none());
+
+        seed_cache(&mut backend);
+        backend.cancel(2).unwrap();
+        assert!(backend.kv_cache.is_some());
+        assert_eq!(backend.reap_owner(12), 1);
+        assert!(backend.kv_cache.is_some());
+        backend.destroy_session(1).unwrap();
+        assert!(backend.kv_cache.is_none());
+        assert_eq!(backend.kv_session_id, 0);
+        assert_eq!(backend.kv_sha256, [0u8; 32]);
     }
 
     #[test]
