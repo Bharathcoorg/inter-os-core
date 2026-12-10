@@ -2428,33 +2428,48 @@ fn hash_exact_model_bytes(
 }
 
 fn measure_model_file(path: &str) -> Option<(u64, [u8; 32])> {
+    let fd = std::fs_open(path, std::FS_READ).ok()?;
+    let measured = measure_open_model_file(path, fd);
+    if std::fs_close(fd).is_err() { return None; }
+    measured
+}
+
+fn measure_open_model_file(path: &str, fd: u32) -> Option<(u64, [u8; 32])> {
     fn stat(path: &str) -> Option<std::FileStatRecord> {
         let mut buf = [0; std::FILE_STAT_BYTES];
-        let n = std::fs_stat(path, &mut buf).ok()?;
-        // fs_stat's return convention is the record length or success status;
-        // the initialized record is interpreted only after a successful call.
-        let _ = n;
+        if std::fs_stat(path, &mut buf).ok()? != std::FILE_STAT_BYTES { return None; }
         std::FileStatRecord::parse(&buf)
     }
     let before = stat(path)?;
     if before.file_type != 0 && before.file_type != 2 { return None; }
-    let fd = std::fs_open(path, std::FS_READ).ok()?;
     let digest = hash_exact_model_bytes(before.size, |offset, buf| {
         std::fs_read_at(fd, offset, buf).ok()
-    });
-    let closed = std::fs_close(fd).is_ok();
-    let digest = digest?;
-    if !closed { return None; }
+    })?;
     let after = stat(path)?;
     if before.inode != after.inode || before.size != after.size
         || before.mtime != after.mtime || before.ctime != after.ctime
         || before.file_type != after.file_type {
         return None;
     }
-    // A nonzero filesystem digest is additional evidence, never a substitute
-    // for the bytes that were actually read.
     if after.sha256 != [0; 32] && after.sha256 != digest { return None; }
     Some((before.size, digest))
+}
+
+/// Recheck the bytes of the actual opened descriptor against the explicit
+/// install decision. The registry lock is not held during filesystem reads.
+fn verified_open_model(path: &str, fd: u32) -> Option<(u64, [u8; 32])> {
+    let expected = {
+        let registry = PROVISIONED_MODELS.lock();
+        if !registry.is_trusted(path) { return None; }
+        registry.expected_for(path)?
+    };
+    let observed = measure_open_model_file(path, fd)?;
+    let registry = PROVISIONED_MODELS.lock();
+    if !registry.is_trusted(path) || registry.expected_for(path) != Some(expected)
+        || observed != (expected.1, expected.0) {
+        return None;
+    }
+    Some(observed)
 }
 
 /// Embeds a text with the device's own file-backed engine, and returns the
@@ -7457,6 +7472,14 @@ fn run_installed_generation(
         }
     };
     stage("the model file is open");
+    let Some((artifact_bytes, sha256)) = verified_open_model(path, fd) else {
+        let _ = std::fs_close(fd);
+        invalidate_resident_model_cache();
+        let _ = revoke_model_trust(path);
+        reply_with_answer(sender_task_id, std::ai::STATUS_UNAVAILABLE,
+            b"Generation refused: the opened artifact does not match its trusted bytes.", tx_buf);
+        return true;
+    };
     let source = weights::ModelFileDescriptor { fd };
 
     let (table, info) = if let Some((cached_table, cached_info)) = get_resident_model_cache(path) {
@@ -7655,64 +7678,7 @@ fn run_installed_generation(
         return true;
     }
 
-    // Resolve the artifact's observed identity (size + digest) from the
-    // filesystem, then verify it against the trusted provisioned digest when
-    // the installer registered one. The model is bound to the verified bytes;
-    // a file that changed since admission is unloaded and refused.
-    let mut stat_buf = [0u8; std::FILE_STAT_BYTES];
-    let observed = match std::fs_stat(path, &mut stat_buf) {
-        Ok(_) => std::FileStatRecord::parse(&stat_buf).map(|r| (r.size, r.sha256)),
-        Err(_) => None,
-    };
-    let (artifact_bytes, sha256) = match observed {
-        Some(v) => v,
-        None => {
-            let _ = std::fs_close(fd);
-            reply_with_answer(
-                sender_task_id,
-                std::ai::STATUS_UNAVAILABLE,
-                b"Generation unavailable: the installed model file could not be stat'd, so its bytes cannot be verified.",
-                tx_buf,
-            );
-            return true;
-        }
-    };
     let architecture = info.architecture();
-    // Enforce a trusted provisioned digest when one exists for this path.
-    //
-    // WHY the guard is bound to its own statement: `if let Some(..) = LOCK.lock()
-    // ..` keeps the guard alive for the whole body, and the body verifies the
-    // artifact -- work that reads the file. The route that runs after this arm
-    // asks the same registry for its trust state, so a guard held across the
-    // verify is the same thread waiting on a lock it already holds.
-    let expected = PROVISIONED_MODELS.lock().expected_for(path);
-    if let Some((expected_sha, expected_len)) = expected {
-        let manifest = backend::installed_generative_manifest(
-            architecture,
-            info.file_type,
-            path,
-            artifact_bytes,
-            sha256,
-            estimate,
-        );
-        if backend::verify_artifact(
-            &manifest,
-            expected_len,
-            &expected_sha,
-            architecture,
-        )
-        .is_err()
-        {
-            let _ = std::fs_close(fd);
-            reply_with_answer(
-                sender_task_id,
-                std::ai::STATUS_UNAVAILABLE,
-                b"Generation refused: the installed model's bytes do not match the provisioned digest; the artifact is not the model that was authorized.",
-                tx_buf,
-            );
-            return true;
-        }
-    }
 
     // The handle the ledger charges is the handle the backend hands back, so the
     // backend's own work is done in one scope and the ledger's in another: two

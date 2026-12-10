@@ -347,6 +347,14 @@ fn load(sender_task_id: u64, verb: u32, payload: &[u8]) {
             return;
         }
     };
+    if crate::verified_open_model(path, fd).is_none() {
+        let _ = std::fs_close(fd);
+        crate::invalidate_resident_model_cache();
+        let _ = crate::revoke_model_trust(path);
+        reply(sender_task_id, verb, std::ai::STATUS_ERROR,
+            b"Model load refused: artifact no longer matches its trusted bytes.");
+        return;
+    }
     let table = {
         let mut stream = gguf::GgufStream::buffered_from_file(fd);
         weights::TensorTable::walk(&mut stream)
