@@ -45,7 +45,16 @@ impl BionicMediator {
 
     /// Mediates `__android_log_print(prio, tag, text)` to safe sovereign logging.
     pub fn log_print(&mut self, prio: i32, tag: &str, text: &str) {
-        let entry = format!("[BIONIC LOG prio={}] {}: {}", prio, tag, text);
+        const MAX_LOGS: usize = 128;
+        const MAX_FIELD_BYTES: usize = 512;
+        fn prefix(text: &str) -> &str {
+            let mut end = text.len().min(MAX_FIELD_BYTES);
+            while !text.is_char_boundary(end) { end -= 1; }
+            &text[..end]
+        }
+        if self.logs.len() >= MAX_LOGS { self.logs.remove(0); }
+        if self.logs.try_reserve(1).is_err() { return; }
+        let entry = format!("[BIONIC LOG prio={}] {}: {}", prio, prefix(tag), prefix(text));
         self.logs.push(entry);
     }
 
@@ -66,7 +75,7 @@ impl BionicMediator {
 
     /// Mediates `bionic_malloc` within strict container memory budgets.
     pub fn malloc(&mut self, size: usize) -> Result<usize, ()> {
-        let new_alloc = self.memory_allocated_bytes.saturating_add(size);
+        let new_alloc = self.memory_allocated_bytes.checked_add(size).ok_or(())?;
         if new_alloc > self.memory_quota_bytes {
             return Err(());
         }
@@ -102,6 +111,18 @@ mod tests {
 
         bionic.free(256 * 1024);
         assert_eq!(bionic.memory_allocated_bytes, 256 * 1024);
+    }
+
+    #[test]
+    fn guest_memory_accounting_and_logs_are_bounded() {
+        let mut bionic = BionicMediator::new(usize::MAX);
+        assert_eq!(bionic.malloc(usize::MAX), Ok(usize::MAX));
+        assert_eq!(bionic.malloc(1), Err(()));
+        assert_eq!(bionic.memory_allocated_bytes, usize::MAX);
+        let text = "é".repeat(600);
+        for _ in 0..140 { bionic.log_print(3, "tag", &text); }
+        assert_eq!(bionic.logs.len(), 128);
+        assert!(bionic.logs.iter().all(|line| line.len() < 600));
     }
 
     #[test]
