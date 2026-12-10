@@ -323,10 +323,9 @@ pub extern "C" fn trap_handler(tf: &mut TrapFrame) {
             // Environment call from U-mode (User Syscall)
             8 => {
                 let syscall_num = tf.regs[17];
-                // Step over the ecall itself. A compressed `c.ecall` is 16 bits,
-                // so a fixed +4 would resume in the middle of the next instruction.
-                let width = unsafe { crate::mmu::instruction_len(tf.sepc) };
-                tf.sepc += width;
+                // ECALL is a 32-bit instruction even when the C extension is
+                // enabled. The trap cause identifies it without reading user code.
+                tf.sepc += 4;
                 crate::syscall::dispatch_syscall(tf);
                 if syscall_num == 2 || syscall_num == 64 {
                     if unsafe { IN_LIFECYCLE_TEST } {
