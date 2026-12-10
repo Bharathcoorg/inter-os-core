@@ -1587,25 +1587,29 @@ pub fn build_per_layer_inputs(
 
 /// Softmax activation over a mutable slice in-place.
 pub fn softmax(logits: &mut [f32]) {
-    if logits.is_empty() {
+    if logits.is_empty() { return; }
+    // Positive infinities share all probability. Masked and non-finite
+    // positions otherwise carry zero mass, including an entirely masked row.
+    let infinite = logits.iter().filter(|&&v| v == f32::INFINITY).count();
+    if infinite != 0 {
+        for v in logits.iter_mut() {
+            *v = if *v == f32::INFINITY { 1.0 / infinite as f32 } else { 0.0 };
+        }
         return;
     }
-    let mut max_val = logits[0];
+    let mut max_val = f32::NEG_INFINITY;
     for &v in logits.iter() {
-        if v > max_val {
-            max_val = v;
-        }
+        if v.is_finite() && v > max_val { max_val = v; }
     }
+    if !max_val.is_finite() { logits.fill(0.0); return; }
     let mut sum = 0.0f32;
     for v in logits.iter_mut() {
-        *v = f32_exp(*v - max_val);
+        *v = if v.is_finite() { f32_exp(*v - max_val) } else { 0.0 };
         sum += *v;
     }
     if sum > 1e-12 {
         let inv_sum = 1.0f32 / sum;
-        for v in logits.iter_mut() {
-            *v *= inv_sum;
-        }
+        for v in logits.iter_mut() { *v *= inv_sum; }
     }
 }
 
@@ -1651,18 +1655,20 @@ pub fn sample_token_calibrated(
         return 0;
     }
     // Deterministic argmax when temperature < 1e-4
-    if temperature < 1e-4 {
-        let mut best_id = 0u32;
-        let mut best_score = logits[0];
-        for (idx, &score) in logits.iter().enumerate() {
-            if score > best_score {
-                best_score = score;
-                best_id = idx as u32;
-            }
-        }
-        return best_id;
+    if let Some(idx) = logits.iter().position(|&v| v == f32::INFINITY) {
+        return idx as u32;
     }
-
+    let mut best = None;
+    for (idx, &score) in logits.iter().enumerate() {
+        if score.is_finite() && best.map_or(true, |(_, current)| score > current) {
+            best = Some((idx, score));
+        }
+    }
+    let Some((best_id, best_score)) = best else { return 0; };
+    if !temperature.is_finite() || temperature < 1e-4 {
+        return best_id as u32;
+    }
+    let top_p = if top_p.is_finite() { top_p.clamp(0.0, 1.0) } else { DEFAULT_TOP_P };
     let inv_t = 1.0f32 / temperature;
     let k_bound = top_k.min(TOP_K_CANDIDATE_CAP).min(logits.len()).max(1);
 
@@ -1672,7 +1678,9 @@ pub fn sample_token_calibrated(
 
     // 1. Top-K filtering: maintain sorted top-K candidates
     for (idx, &raw_logit) in logits.iter().enumerate() {
-        let scaled_logit = raw_logit * inv_t;
+        if !raw_logit.is_finite() { continue; }
+        // Subtract the largest logit before temperature scaling.
+        let scaled_logit = (raw_logit - best_score) * inv_t;
         if count < k_bound {
             let mut pos = count;
             while pos > 0 && cand_logits[pos - 1] < scaled_logit {
@@ -1754,7 +1762,7 @@ pub fn sample_token_calibrated(
     let mut cumulative = 0.0f32;
     for i in 0..nucleus_count {
         cumulative += cand_probs[i];
-        if r <= cumulative || i == nucleus_count - 1 {
+        if r < cumulative || i == nucleus_count - 1 {
             return cand_indices[i];
         }
     }
@@ -10006,3 +10014,23 @@ pub mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod numerical_regressions {
+    use super::*;
+    #[test]
+    fn masked_attention_rows_do_not_produce_nan() {
+        let mut row = [f32::NEG_INFINITY, f32::NAN, f32::NEG_INFINITY];
+        softmax(&mut row);
+        assert_eq!(row, [0.0; 3]);
+        let mut row = [f32::INFINITY, 4.0, f32::INFINITY];
+        softmax(&mut row);
+        assert_eq!(row, [0.5, 0.0, 0.5]);
+    }
+    #[test]
+    fn nonfinite_logits_do_not_hide_valid_argmax() {
+        let logits = [f32::NAN, -2.0, 3.0, f32::NEG_INFINITY];
+        assert_eq!(sample_token(&logits, 0.0), 2);
+        assert_eq!(sample_token_calibrated(&logits, 1.0, 1, 0.9, 42), 2);
+    }
+}
