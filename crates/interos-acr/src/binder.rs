@@ -145,6 +145,7 @@ pub struct BinderSecurityAudit {
 pub struct BinderMediator {
     registered_services: BTreeMap<String, u32>,
     audit_log: Vec<BinderSecurityAudit>,
+    violations: usize,
 }
 
 impl BinderMediator {
@@ -153,6 +154,7 @@ impl BinderMediator {
         Self {
             registered_services: BTreeMap::new(),
             audit_log: Vec::new(),
+            violations: 0,
         }
     }
 
@@ -176,8 +178,8 @@ impl BinderMediator {
         transaction: &BinderTransaction,
     ) -> Result<BinderReturn, BinderReturn> {
         // ServiceManager query (Handle 0, Code 1 = getService)
-        if transaction.data.len() > 64 * 1024 {
-            self.audit_log.push(BinderSecurityAudit {
+        if transaction.data.len() > MAX_PARCEL_CAPACITY {
+            self.record_violation(BinderSecurityAudit {
                 caller_task: caller,
                 target_handle: transaction.target_handle,
                 code: transaction.code,
@@ -189,6 +191,12 @@ impl BinderMediator {
             // ServiceManager enumeration is intentionally read-only and carries no
             // arbitrary transaction payload or native capability.
             if transaction.code != 1 || !transaction.data.is_empty() {
+                self.record_violation(BinderSecurityAudit {
+                    caller_task: caller,
+                    target_handle: transaction.target_handle,
+                    code: transaction.code,
+                    reason: "Malformed ServiceManager query",
+                });
                 return Err(BinderReturn::BrSecurityDenied);
             }
             return Ok(BinderReturn::BrTransactionComplete);
@@ -196,7 +204,7 @@ impl BinderMediator {
 
         // Bounded Service Call: Verify capability token
         if caller_caps.authorize_object(CapabilityType::IpcSend, Rights::WRITE, binder_service_object(transaction.target_handle)) == false {
-            self.audit_log.push(BinderSecurityAudit {
+            self.record_violation(BinderSecurityAudit {
                 caller_task: caller,
                 target_handle: transaction.target_handle,
                 code: transaction.code,
@@ -263,7 +271,7 @@ impl BinderMediator {
             Rights::WRITE,
             binder_service_object(target_handle),
         ) {
-            self.audit_log.push(BinderSecurityAudit {
+            self.record_violation(BinderSecurityAudit {
                 caller_task: TaskId(0),
                 target_handle,
                 code,
@@ -274,9 +282,19 @@ impl BinderMediator {
         self.handle_microg_transaction(target_handle, code, data, reply)
     }
 
+    /// Bound retained diagnostics independently of the denial counter.
+    fn record_violation(&mut self, event: BinderSecurityAudit) {
+        const MAX_AUDIT_ENTRIES: usize = 128;
+        self.violations = self.violations.saturating_add(1);
+        if self.audit_log.len() == MAX_AUDIT_ENTRIES {
+            self.audit_log.remove(0);
+        }
+        self.audit_log.push(event);
+    }
+
     /// Returns the total number of security violations intercepted and blocked.
     pub fn violation_count(&self) -> usize {
-        self.audit_log.len()
+        self.violations
     }
 }
 
@@ -619,24 +637,33 @@ impl<'a> ParcelReader<'a> {
     }
 
     pub fn read_interface_token(&mut self) -> Option<&'a [u8]> {
-        let _strict_mode = self.read_i32()?;
-        let raw_count = self.read_i32()?;
-        if raw_count < 0 {
-            return None;
+        let checkpoint = self.offset;
+        let result = (|| {
+            let _strict_mode = self.read_i32()?;
+            let count = self.read_i32()?;
+            if count < 0 || count as usize > MAX_STRING_LENGTH {
+                return None;
+            }
+            let bytes = (count as usize).checked_mul(2)?;
+            let token_end = self.offset.checked_add(bytes)?;
+            let wire_len = bytes.checked_add(2)?.checked_add(3)? & !3;
+            let end = self.offset.checked_add(wire_len)?;
+            let token = self.data.get(self.offset..token_end)?;
+            let tail = self.data.get(token_end..end)?;
+            if tail.iter().any(|&b| b != 0) {
+                return None;
+            }
+            if char::decode_utf16(token.chunks_exact(2).map(|pair|
+                u16::from_le_bytes([pair[0], pair[1]]))).any(|unit| unit.is_err()) {
+                return None;
+            }
+            self.offset = end;
+            Some(token)
+        })();
+        if result.is_none() {
+            self.offset = checkpoint;
         }
-        let char_count = raw_count as usize;
-        if char_count > MAX_STRING_LENGTH {
-            return None;
-        }
-        let byte_len = char_count.checked_mul(2)?;
-        let padded_len = byte_len.checked_add(3)? & !3;
-        let end = self.offset.checked_add(padded_len)?;
-        if end > self.data.len() {
-            return None;
-        }
-        let token_bytes = &self.data[self.offset..self.offset + byte_len];
-        self.offset = end;
-        Some(token_bytes)
+        result
     }
 }
 
@@ -685,7 +712,23 @@ impl<'a> ParcelWriter<'a> {
         self.write_i32(EX_NONE)
     }
 
+    fn preflight_string16(&self, text: &str, prefix: usize) -> Result<(), ()> {
+        let units = text.encode_utf16().count();
+        if units > MAX_STRING_LENGTH {
+            return Err(());
+        }
+        let payload = units.checked_mul(2).ok_or(())?
+            .checked_add(5).ok_or(())? & !3;
+        let required = prefix.checked_add(4).ok_or(())?
+            .checked_add(payload).ok_or(())?;
+        if required > self.buffer.len().saturating_sub(self.offset) {
+            return Err(());
+        }
+        Ok(())
+    }
+
     pub fn write_exception(&mut self, code: i32, msg: &str) -> Result<(), ()> {
+        self.preflight_string16(msg, 4)?;
         self.write_i32(code)?;
         self.write_string16_utf8(msg)
     }
@@ -695,6 +738,7 @@ impl<'a> ParcelWriter<'a> {
         if utf16_units > MAX_STRING_LENGTH {
             return Err(());
         }
+        self.preflight_string16(text, 0)?;
         self.write_i32(utf16_units as i32)?;
 
         let byte_len = utf16_units.checked_mul(2).ok_or(())?;
@@ -727,6 +771,10 @@ impl<'a> ParcelWriter<'a> {
         if byte_len > MAX_STRING_LENGTH {
             return Err(());
         }
+        let required = byte_len.checked_add(4).ok_or(())? & !3;
+        if required.checked_add(4).ok_or(())? > self.buffer.len().saturating_sub(self.offset) {
+            return Err(());
+        }
         self.write_i32(byte_len as i32)?;
 
         let with_null = byte_len.checked_add(1).ok_or(())?;
@@ -748,6 +796,7 @@ impl<'a> ParcelWriter<'a> {
     }
 
     pub fn write_interface_token(&mut self, descriptor: &str) -> Result<(), ()> {
+        self.preflight_string16(descriptor, 4)?;
         self.write_i32(STRICT_MODE_PENALTY_GATHER)?;
         self.write_string16_utf8(descriptor)
     }
@@ -755,6 +804,10 @@ impl<'a> ParcelWriter<'a> {
     pub fn write_byte_array(&mut self, slice: &[u8]) -> Result<(), ()> {
         let len = slice.len();
         if len > MAX_ARRAY_LENGTH {
+            return Err(());
+        }
+        let required = len.checked_add(3).ok_or(())? & !3;
+        if required.checked_add(4).ok_or(())? > self.buffer.len().saturating_sub(self.offset) {
             return Err(());
         }
         self.write_i32(len as i32)?;
@@ -1043,6 +1096,55 @@ pub static BINDER_MEDIATOR: Mutex<BinderMediator> = Mutex::new(BinderMediator::n
 mod tests {
     use super::*;
     use interos_android_format::manifest::{Capability, CapabilityId};
+
+    #[test]
+    fn denied_transactions_have_bounded_diagnostics() {
+        let mut mediator = BinderMediator::new();
+        let caps = CapabilityTable::new(4);
+        let tx = BinderTransaction {
+            target_handle: HANDLE_NETWORK,
+            code: 1,
+            flags: 0,
+            data: Vec::new(),
+        };
+        for _ in 0..512 {
+            assert_eq!(mediator.dispatch_transaction(TaskId(1), &caps, 0, &tx),
+                Err(BinderReturn::BrSecurityDenied));
+        }
+        assert_eq!(mediator.violation_count(), 512);
+        assert_eq!(mediator.audit_log.len(), 128);
+    }
+
+    #[test]
+    fn interface_tokens_consume_terminator_and_padding() {
+        for name in ["AB", "ABC", "A\u{1f600}"] {
+            let mut bytes = [0u8; 64];
+            let mut writer = ParcelWriter::new(&mut bytes);
+            writer.write_interface_token(name).unwrap();
+            writer.write_i32(42).unwrap();
+            let mut reader = ParcelReader::new(writer.as_slice());
+            assert_eq!(reader.read_interface_token().unwrap().len(), name.encode_utf16().count() * 2);
+            assert_eq!(reader.read_i32(), Some(42));
+        }
+        let mut bytes = [0u8; 12];
+        bytes[4..8].copy_from_slice(&2i32.to_le_bytes());
+        let mut reader = ParcelReader::new(&bytes);
+        assert_eq!(reader.read_interface_token(), None);
+        assert_eq!(reader.offset(), 0);
+    }
+
+    #[test]
+    fn failed_parcel_writes_leave_no_partial_record() {
+        let mut bytes = [0xAAu8; 8];
+        let mut writer = ParcelWriter::new(&mut bytes);
+        assert!(writer.write_string16_utf8("AB").is_err());
+        assert!(writer.write_string8_utf8("ABCD").is_err());
+        assert!(writer.write_byte_array(b"ABCDE").is_err());
+        assert!(writer.write_interface_token("A").is_err());
+        assert!(writer.write_exception(EX_SECURITY, "A").is_err());
+        assert_eq!(writer.len(), 0);
+        assert_eq!(bytes, [0xAA; 8]);
+    }
 
     #[test]
     fn test_service_manager_enumeration_contract() {

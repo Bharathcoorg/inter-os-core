@@ -43,25 +43,30 @@ pub struct AndroidIntentBridge;
 impl AndroidIntentBridge {
     /// Translates an incoming Android Intent into a verified sovereign action string.
     pub fn translate_intent(intent: &AndroidIntent) -> Result<&'static str, AndroidBridgeError> {
-        // Zero-Trust Boundary Guard: strictly reject attempts to access host OS paths via file:// or content://
-        if intent.data_uri.contains("file://")
-            || intent.data_uri.contains("content://")
-            || intent.data_uri.contains("policy.json")
-            || intent.data_uri.contains("..")
+        // Reject host-file and provider references regardless of scheme case.
+        // Do not decode or forward opaque file paths through this bridge.
+        let uri = intent.data_uri.as_bytes();
+        if uri.windows(7).any(|w| w.eq_ignore_ascii_case(b"file://"))
+            || uri.windows(10).any(|w| w.eq_ignore_ascii_case(b"content://"))
+            || uri.windows(11).any(|w| w.eq_ignore_ascii_case(b"policy.json"))
+            || uri.windows(2).any(|w| w == b"..")
+            || uri.iter().any(|b| b.is_ascii_control() || *b == b'\\')
         {
             return Err(AndroidBridgeError::SecurityViolation);
         }
 
         match intent.action {
             "android.intent.action.VIEW" => {
-                if intent.data_uri.starts_with("upi://") || intent.data_uri.contains("pay") {
+                if intent.data_uri.starts_with("upi://pay?")
+                    && intent.data_uri.len() > "upi://pay?".len()
+                {
                     Ok("INTENT_PAY")
                 } else if intent.data_uri.starts_with("http://") || intent.data_uri.starts_with("https://") {
                     Ok("INTENT_BROWSER_URL")
                 } else if intent.data_uri.starts_with("geo:") {
                     Ok("INTENT_MAPS_VIEW")
                 } else {
-                    Ok("INTENT_VIEW_DEFAULT")
+                    Err(AndroidBridgeError::UnsupportedAction)
                 }
             }
             "android.intent.action.DIAL" | "android.intent.action.CALL" => {
@@ -104,7 +109,13 @@ mod tests {
         assert_eq!(AndroidIntentBridge::translate_intent(&i_geo), Ok("INTENT_MAPS_VIEW"));
 
         let i_def = AndroidIntent::new("android.intent.action.VIEW", "custom://item");
-        assert_eq!(AndroidIntentBridge::translate_intent(&i_def), Ok("INTENT_VIEW_DEFAULT"));
+        assert_eq!(AndroidIntentBridge::translate_intent(&i_def), Err(AndroidBridgeError::UnsupportedAction));
+
+        let web_payment = AndroidIntent::new("android.intent.action.VIEW", "https://example.com/payment");
+        assert_eq!(AndroidIntentBridge::translate_intent(&web_payment), Ok("INTENT_BROWSER_URL"));
+
+        let bad_upi = AndroidIntent::new("android.intent.action.VIEW", "upi://unrecognised");
+        assert_eq!(AndroidIntentBridge::translate_intent(&bad_upi), Err(AndroidBridgeError::UnsupportedAction));
     }
 
     #[test]
@@ -136,6 +147,9 @@ mod tests {
 
         let bad_content = AndroidIntent::new("android.intent.action.VIEW", "content://com.android.providers/contacts");
         assert_eq!(AndroidIntentBridge::translate_intent(&bad_content), Err(AndroidBridgeError::SecurityViolation));
+
+        let mixed_case = AndroidIntent::new("android.intent.action.VIEW", "FiLe:///private");
+        assert_eq!(AndroidIntentBridge::translate_intent(&mixed_case), Err(AndroidBridgeError::SecurityViolation));
 
         let bad_traversal = AndroidIntent::new("android.intent.action.VIEW", "https://example.com/../../etc/passwd");
         assert_eq!(AndroidIntentBridge::translate_intent(&bad_traversal), Err(AndroidBridgeError::SecurityViolation));
