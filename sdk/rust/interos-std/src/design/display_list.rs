@@ -210,8 +210,13 @@ impl<const CAP: usize> DisplayList<CAP> {
     /// Sets or overrides the explicit dirty damage rectangle.
     pub fn set_dirty_rect(&mut self, rect: Rect) {
         self.dirty_rect = Some(rect);
-        self.damage_y0 = rect.y;
-        self.damage_y1 = rect.y.saturating_add(rect.h);
+        if rect.w == 0 || rect.h == 0 {
+            self.damage_y0 = usize::MAX;
+            self.damage_y1 = 0;
+        } else {
+            self.damage_y0 = rect.y;
+            self.damage_y1 = rect.y.saturating_add(rect.h);
+        }
     }
 
     /// Returns the damaged vertical scanline row band `[y0, y1)` clamped to `max_height`.
@@ -508,7 +513,7 @@ impl<const CAP: usize> DisplayList<CAP> {
         let bg_color = u32::from_le_bytes(data[8..12].try_into().unwrap());
         let mut dl = Self::new(bg_color);
         let mut offset = 12;
-        let mut saw_damage = false;
+        let mut explicit_damage = None;
         if data[5] & !1 != 0 || data[6] != 0 || data[7] != 0 { return Err("invalid display list flags"); }
 
         while offset < data.len() {
@@ -621,14 +626,14 @@ impl<const CAP: usize> DisplayList<CAP> {
                     let rw = u16::from_le_bytes(data[offset + 4..offset + 6].try_into().unwrap()) as usize;
                     let rh = u16::from_le_bytes(data[offset + 6..offset + 8].try_into().unwrap()) as usize;
                     offset += 8;
-                    if saw_damage || offset != 21 || data[5] & 1 == 0 { return Err("unexpected display list damage rectangle"); }
-                    saw_damage = true;
-                    dl.set_dirty_rect(Rect::new(rx, ry, rw, rh));
+                    if explicit_damage.is_some() || offset != 21 || data[5] & 1 == 0 { return Err("unexpected display list damage rectangle"); }
+                    explicit_damage = Some(Rect::new(rx, ry, rw, rh));
                 }
                 _ => return Err("unknown display list opcode"),
             }
         }
-        if saw_damage != (data[5] & 1 != 0) { return Err("missing display list damage rectangle"); }
+        if explicit_damage.is_some() != (data[5] & 1 != 0) { return Err("missing display list damage rectangle"); }
+        if let Some(rect) = explicit_damage { dl.set_dirty_rect(rect); }
         Ok(dl)
     }
 
@@ -991,6 +996,25 @@ mod tests {
         let decoded = DisplayList::<16>::decode_from_slice(&buf[..bytes_written]).expect("decode display list");
         assert_eq!(decoded.bg_color, 0xFF101010);
         assert_eq!(decoded.len(), 4);
+    }
+
+    #[test]
+    fn explicit_damage_survives_roundtrip_without_command_expansion() {
+        let mut list = DisplayList::<4>::new(0);
+        assert!(list.push_fill_rect(Rect::new(0, 0, 100, 100), 1));
+        let damage = Rect::new(5, 6, 7, 8);
+        list.set_dirty_rect(damage);
+        let mut buf = [0u8; 128];
+        let n = list.encode_to_slice(&mut buf).unwrap();
+        let decoded = DisplayList::<4>::decode_from_slice(&buf[..n]).unwrap();
+        assert_eq!(decoded.dirty_rect(), Some(damage));
+        assert_eq!((decoded.damage_y0, decoded.damage_y1), (6, 14));
+        list.set_dirty_rect(Rect::new(5, 6, 0, 8));
+        let n = list.encode_to_slice(&mut buf).unwrap();
+        let decoded = DisplayList::<4>::decode_from_slice(&buf[..n]).unwrap();
+        let mut pixels = [9u32; 16];
+        assert_eq!(decoded.rasterize_damaged(&mut pixels, 4, 4), (0, 0));
+        assert_eq!(pixels, [9; 16]);
     }
 
     #[test]
