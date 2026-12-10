@@ -164,18 +164,14 @@ impl CapabilityTable {
     }
 
     pub fn check(&self, cap_type: CapabilityType, required_rights: Rights) -> Result<&Capability, CapError> {
-        for slot in self.entries.iter() {
-            if let Some(cap) = slot {
-                if cap.cap_type == cap_type {
-                    if cap.rights.contains(required_rights) {
-                        return Ok(cap);
-                    } else {
-                        return Err(CapError::PermissionDenied);
-                    }
-                }
+        let mut found = false;
+        for cap in self.entries.iter().flatten() {
+            if cap.cap_type == cap_type {
+                found = true;
+                if cap.rights.contains(required_rights) { return Ok(cap); }
             }
         }
-        Err(CapError::CapabilityNotFound)
+        Err(if found { CapError::PermissionDenied } else { CapError::CapabilityNotFound })
     }
 
     pub fn check_targeted(&self, cap_type: CapabilityType, required_rights: Rights, target: u32) -> Result<&Capability, CapError> {
@@ -203,6 +199,15 @@ impl CapabilityTable {
 #[cfg(test)]
 mod object_identity_tests {
     use super::*;
+
+    #[test]
+    fn check_considers_later_grants_without_combining_rights() {
+        let mut caps = CapabilityTable::new();
+        let _ = caps.mint(CapabilityType::IpcSend, Rights::READ, None);
+        let _ = caps.mint(CapabilityType::IpcSend, Rights::WRITE, None);
+        assert!(caps.check(CapabilityType::IpcSend, Rights::WRITE).is_ok());
+        assert!(caps.check(CapabilityType::IpcSend, Rights::READ | Rights::WRITE).is_err());
+    }
 
     #[test]
     fn targeted_lookup_considers_all_matching_grants_without_widening_scope() {
