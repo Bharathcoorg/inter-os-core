@@ -49,6 +49,30 @@ def _extract_ws_args_block(script_source):
     return script_source[start:end + 2]
 
 
+class RfbFramingTests(unittest.TestCase):
+    def test_partial_header_timeout_is_not_an_idle_timeout(self):
+        client = server.VncScanoutClient()
+        class PartialSocket:
+            def __init__(self):
+                self.calls = 0
+            def recv_into(self, view):
+                self.calls += 1
+                if self.calls == 1:
+                    view[0] = 0
+                    return 1
+                raise socket.timeout()
+        with self.assertRaises(ConnectionError):
+            client._recv_exact(PartialSocket(), 4)
+
+    def test_idle_timeout_remains_retryable(self):
+        client = server.VncScanoutClient()
+        class IdleSocket:
+            def recv_into(self, view):
+                raise socket.timeout()
+        with self.assertRaises(socket.timeout):
+            client._recv_exact(IdleSocket(), 4)
+
+
 class FrameCacheRaceTests(unittest.TestCase):
     def test_encode_cannot_republish_a_disconnected_frame(self):
         client = server.VncScanoutClient()

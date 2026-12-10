@@ -2265,7 +2265,12 @@ class VncScanoutClient:
         view = memoryview(buf)
         pos = 0
         while pos < n:
-            chunk = s.recv_into(view[pos:])
+            try:
+                chunk = s.recv_into(view[pos:])
+            except socket.timeout:
+                if pos:
+                    raise ConnectionError("Timeout within RFB message")
+                raise
             if chunk == 0:
                 raise EOFError("Socket closed")
             pos += chunk
@@ -2291,10 +2296,13 @@ class VncScanoutClient:
         s.sendall(b'RFB 003.008\n')
 
         cnt = self._recv_exact(s, 1)
-        if not cnt:
+        if cnt[0] == 0:
             s.close()
             return
-        self._recv_exact(s, cnt[0])
+        offered = self._recv_exact(s, cnt[0])
+        if 1 not in offered:
+            s.close()
+            return
         s.sendall(b'\x01')  # Security: None
         sec_res = self._recv_exact(s, 4)
         if sec_res != b'\x00\x00\x00\x00':
@@ -2335,6 +2343,10 @@ class VncScanoutClient:
         self._last_scanout_probe = 0.0
         self.connected = True
 
+        # Explicitly negotiate 32-bit little-endian BGRX pixels. The server's
+        # default format is not necessarily the format used by the raster path.
+        s.sendall(struct.pack('>BxxxBBBBHHHBBBxxx', 0, 32, 24, 0, 1, 255, 255, 255, 16, 8, 0))
+
         # Encodings: Raw (0), DesktopSize (-239)
         s.sendall(struct.pack('>BxHii', 2, 2, 0, -239))
 
@@ -2343,11 +2355,15 @@ class VncScanoutClient:
         s.settimeout(0.8)
 
         while self.running and not self._force_reconnect:
+            update_started = False
             try:
                 hdr = self._recv_exact(s, 4)
+                update_started = True
                 msg_type, _, num_rects = struct.unpack('>BBH', hdr)
                 if msg_type != 0:
-                    continue
+                    # This client only negotiates framebuffer updates; an
+                    # unparsed variable-size message cannot be skipped safely.
+                    raise ConnectionError(f"Unexpected RFB message {msg_type}")
 
                 t_frame_start = time.time()
                 for _ in range(num_rects):
@@ -2434,7 +2450,7 @@ class VncScanoutClient:
                 # costs almost nothing and interaction stays live.
                 s.sendall(struct.pack('>BBHHHH', 3, 1, 0, 0, self.width, self.height))
             except socket.timeout:
-                if self._force_reconnect:
+                if self._force_reconnect or update_started:
                     break
                 try:
                     s.sendall(struct.pack('>BBHHHH', 3, 1, 0, 0, self.width, self.height))
