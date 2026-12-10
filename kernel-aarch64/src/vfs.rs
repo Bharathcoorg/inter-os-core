@@ -91,6 +91,7 @@ pub struct OpenFile {
     pub inode: u64,
     pub offset: usize,
     pub is_write: bool,
+    pub is_read: bool,
 }
 
 pub struct Vfs {
@@ -236,6 +237,7 @@ impl Vfs {
         self.ensure_initialized();
         if !valid_path(path) || rights == 0 || rights & !3 != 0 { return Err(-22); }
         let is_write = (rights & 2) != 0;
+        let is_read = (rights & 1) != 0;
         if is_write && protected_path(path) { return Err(-30); }
         if self.descriptors.get(&task_id).is_some_and(|fds| fds.len() >= MAX_FD_PER_TASK) {
             return Err(-24);
@@ -299,7 +301,7 @@ impl Vfs {
 
         self.next_fd.insert(task_id, next_fd);
         self.descriptors.entry(task_id).or_insert_with(BTreeMap::new).insert(fd, OpenFile {
-            inode, offset: 0, is_write,
+            inode, offset: 0, is_write, is_read,
         });
         Ok(fd)
     }
@@ -322,6 +324,7 @@ impl Vfs {
         }
         let task_fds = self.descriptors.get_mut(&task_id).ok_or(-9i64)?;
         let open_file = task_fds.get_mut(&fd).ok_or(-9i64)?;
+        if !open_file.is_read { return Err(-9); }
         let inode = open_file.inode;
         let offset = open_file.offset;
 
@@ -359,6 +362,7 @@ impl Vfs {
         }
         let task_fds = self.descriptors.get(&task_id).ok_or(-9i64)?;
         let open_file = task_fds.get(&fd).ok_or(-9i64)?;
+        if !open_file.is_read { return Err(-9); }
         let inode = open_file.inode;
 
         let node = self
@@ -783,6 +787,19 @@ mod tests {
     }
 
     #[test]
+    fn write_only_descriptor_cannot_be_used_for_read_or_read_at() {
+        let mut vfs = Vfs::empty();
+        let mut caps = CapabilityTable::new();
+        let _ = caps.mint(CapabilityType::FileSystemRead, Rights::READ, None);
+        vfs.descriptors.entry(7).or_default().insert(41, OpenFile {
+            inode: 1, offset: 0, is_write: true, is_read: false,
+        });
+        let mut bytes = [0u8; 4];
+        assert_eq!(vfs.read(7, 41, &mut bytes, &caps), Err(-9));
+        assert_eq!(vfs.read_at(7, 41, 0, &mut bytes, &caps), Err(-9));
+    }
+
+    #[test]
     fn validates_canonical_paths_and_cleans_task_descriptors() {
         for path in ["relative", "/data/../system", "/data//a", "/data/./a", "/data/a\n"] {
             assert!(!valid_path(path));
@@ -791,7 +808,7 @@ mod tests {
         assert!(protected_path("/system/etc/new"));
         let mut vfs = Vfs::empty();
         vfs.next_fd.insert(7, 42);
-        vfs.descriptors.entry(7).or_default().insert(41, OpenFile { inode: 1, offset: 0, is_write: false });
+        vfs.descriptors.entry(7).or_default().insert(41, OpenFile { inode: 1, offset: 0, is_write: false, is_read: true });
         vfs.cleanup_task(7);
         assert!(!vfs.next_fd.contains_key(&7));
         assert!(!vfs.descriptors.contains_key(&7));
