@@ -94,6 +94,17 @@ pub struct OpenFile {
     pub is_read: bool,
 }
 
+// Internal VFS tags are not the public FsStat wire tags.
+fn stat_file_type(tag: u32) -> Result<u32, i64> {
+    match tag {
+        1 => Ok(0), // regular
+        2 => Ok(2), // read-only system
+        3 => Ok(1), // directory
+        4 => Ok(3), // device
+        _ => Err(-22),
+    }
+}
+
 pub struct Vfs {
     nodes: BTreeMap<String, VfsNode>,
     next_inode: u64,
@@ -492,7 +503,7 @@ impl Vfs {
         out[20..28].copy_from_slice(&node.mtime.to_le_bytes()); // atime
         out[28..36].copy_from_slice(&node.mtime.to_le_bytes()); // mtime
         out[36..44].copy_from_slice(&node.mtime.to_le_bytes()); // ctime
-        out[44..48].copy_from_slice(&node.file_type.to_le_bytes());
+        out[44..48].copy_from_slice(&stat_file_type(node.file_type)?.to_le_bytes());
         out[48] = if node.read_only { 1 } else { 0 };
         out[88..96].copy_from_slice(&(node.data.len() as u64).to_le_bytes());
         Ok(FILE_STAT_BYTES)
@@ -691,6 +702,15 @@ mod tests {
         let mut bytes = [0u8; 4];
         assert_eq!(vfs.read(7, 41, &mut bytes, &caps), Err(-9));
         assert_eq!(vfs.read_at(7, 41, 0, &mut bytes, &caps), Err(-9));
+    }
+
+    #[test]
+    fn stat_tags_match_the_sdk_abi() {
+        assert_eq!(stat_file_type(1), Ok(0));
+        assert_eq!(stat_file_type(2), Ok(2));
+        assert_eq!(stat_file_type(3), Ok(1));
+        assert_eq!(stat_file_type(4), Ok(3));
+        assert_eq!(stat_file_type(0), Err(-22));
     }
 
     #[test]

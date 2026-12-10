@@ -3080,6 +3080,9 @@ impl FileStatRecord {
         if buf.len() < FILE_STAT_BYTES {
             return None;
         }
+        let file_type = u32::from_le_bytes(buf[44..48].try_into().ok()?);
+        let read_only = u64::from_le_bytes(buf[48..56].try_into().ok()?);
+        if file_type > 3 || read_only > 1 { return None; }
         Some(FileStatRecord {
             inode: u64::from_le_bytes(buf[0..8].try_into().ok()?),
             uid: u32::from_le_bytes(buf[8..12].try_into().ok()?),
@@ -3089,8 +3092,8 @@ impl FileStatRecord {
             atime: u64::from_le_bytes(buf[20..28].try_into().ok()?),
             mtime: u64::from_le_bytes(buf[28..36].try_into().ok()?),
             ctime: u64::from_le_bytes(buf[36..44].try_into().ok()?),
-            file_type: buf[44],
-            read_only: buf[48] != 0,
+            file_type: file_type as u8,
+            read_only: read_only == 1,
             sha256: {
                 let mut digest = [0u8; 32];
                 digest.copy_from_slice(&buf[56..88]);
@@ -4700,6 +4703,16 @@ mod abi_tests {
 
     /// A short buffer must be refused, not filled with zeroes: a truncated stat
     /// would otherwise report a wrong size that looks self-consistent.
+    #[test]
+    fn malformed_stat_tags_are_refused_without_truncation() {
+        let mut buf = [0u8; FILE_STAT_BYTES];
+        buf[45] = 1;
+        assert!(FileStatRecord::parse(&buf).is_none());
+        buf[45] = 0;
+        buf[49] = 1;
+        assert!(FileStatRecord::parse(&buf).is_none());
+    }
+
     #[test]
     fn a_short_stat_record_is_refused() {
         assert!(FileStatRecord::parse(&[0u8; FILE_STAT_BYTES - 1]).is_none());
