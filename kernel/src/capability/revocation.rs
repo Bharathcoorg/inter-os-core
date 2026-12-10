@@ -330,7 +330,7 @@ pub fn revoke_grantor_delegations(grantor: TaskId) -> usize {
 /// Number of published revocations. Diagnostics only.
 pub fn revoked_count() -> usize {
     REVOKED.lock().iter().fold(0usize, |total, &(start, end)| {
-        total.saturating_add((end - start + 1) as usize)
+        total.saturating_add(end.saturating_sub(start).saturating_add(1) as usize)
     })
 }
 

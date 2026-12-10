@@ -105,11 +105,13 @@ pub static PROCESS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub fn register_leader(task: TaskId, parent_task: TaskId) -> Option<ProcessId> {
     if task == TaskId(0) { return None; }
-    let id = ProcessId(NEXT_PROCESS_ID.fetch_add(1, Ordering::Relaxed));
+    let id = ProcessId(NEXT_PROCESS_ID.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
+        |next| next.checked_add(1)).ok()?);
     let record = ProcessRecord { id, leader_task: task, parent_task, state: ProcessState::Running, exit_code: 0, thread_count: 1, open_file_count: 0, network_socket_count: 0, ipc_endpoint_count: 0, address_space_bytes: 0, limits: ResourceLimits::default(), user_id: 0, is_application: false, background_started_ticks: 0, background_cpu_ticks: 0, background_ipc: 0, background_network_bytes: 0 };
     let mut table = PROCESS_TABLE.lock();
     let Some(slot) = table.iter_mut().find(|slot| slot.is_none()) else { return None; };
     let mut threads = THREAD_TABLE.lock();
+    if threads.iter().flatten().any(|entry| entry.task == task) { return None; }
     let Some(thread_slot) = threads.iter_mut().find(|slot| slot.is_none()) else { return None; };
     *slot = Some(record);
     *thread_slot = Some(ThreadRecord { task, process: id });
@@ -409,7 +411,9 @@ pub fn consume_background_network(task: TaskId, bytes: usize) -> Result<(), &'st
     let mut table = PROCESS_TABLE.lock();
     let r = table.iter_mut().flatten().find(|r| r.id == process).ok_or("process not found")?;
     if r.state != ProcessState::Background { return Ok(()); }
-    let next = r.background_network_bytes.saturating_add(bytes as u32);
+    let charge = u32::try_from(bytes).map_err(|_| "background network quota exceeded")?;
+    let next = r.background_network_bytes.checked_add(charge)
+        .ok_or("background network quota exceeded")?;
     if next > r.limits.max_background_network_bytes { return Err("background network quota exceeded"); }
     r.background_network_bytes = next;
     Ok(())
@@ -556,7 +560,18 @@ pub fn cancel_thread_reservation(process: ProcessId) {
 
 pub fn bind_reserved_thread(process: ProcessId, task: TaskId) -> Result<(), &'static str> {
     if task == TaskId(0) { return Err("invalid thread task"); }
+    let table = PROCESS_TABLE.lock();
+    let record = table.iter().flatten().find(|record| record.id == process)
+        .ok_or("process not found")?;
+    if record.state != ProcessState::Running { return Err("process is not running"); }
     let mut threads = THREAD_TABLE.lock();
+    if threads.iter().flatten().any(|entry| entry.task == task) {
+        return Err("thread task already registered");
+    }
+    let bound = threads.iter().flatten().filter(|entry| entry.process == process).count();
+    if bound >= record.thread_count as usize {
+        return Err("thread reservation missing");
+    }
     if let Some(slot) = threads.iter_mut().find(|slot| slot.is_none()) {
         *slot = Some(ThreadRecord { task, process });
         Ok(())
@@ -626,6 +641,8 @@ pub fn try_reap(task: TaskId) -> Result<(), ReapError> {
     let process = threads[thread_idx].as_ref().unwrap().process;
 
     let Some(slot) = table.iter_mut().find(|slot| slot.as_ref().map(|r| r.id == process).unwrap_or(false)) else {
+        // The stale binding cannot remain allocated after its owner is gone.
+        threads[thread_idx] = None;
         return Err(ReapError::ProcessRecordMissing);
     };
 
@@ -643,6 +660,7 @@ pub fn try_reap(task: TaskId) -> Result<(), ReapError> {
             // Preserve the zombie record for lifecycle accounting while clearing
             // the stale task identity that no longer has a thread-table binding.
             record.leader_task = TaskId(0);
+            record.thread_count = record.thread_count.saturating_sub(1).max(1);
             record.state = ProcessState::Zombie;
         }
         return Ok(());
@@ -764,7 +782,8 @@ pub fn set_limits(process: ProcessId, limits: ResourceLimits) -> Result<(), &'st
     let record = table.iter_mut().flatten().find(|r| r.id == process).ok_or("process not found")?;
     if limits.max_threads == 0 || limits.max_open_files == 0 || limits.max_network_sockets == 0 || limits.max_ipc_endpoints == 0 || limits.max_address_space_bytes < 4096 { return Err("invalid resource limits"); }
     if record.thread_count > limits.max_threads { return Err("limits below current usage"); }
-    if record.open_file_count as u16 > limits.max_open_files { return Err("limits below current open-file usage"); }
+    if record.open_file_count > limits.max_open_files { return Err("limits below current open-file usage"); }
+    if record.network_socket_count > limits.max_network_sockets { return Err("limits below current network socket usage"); }
     if record.ipc_endpoint_count > limits.max_ipc_endpoints { return Err("limits below current IPC endpoint usage"); }
     if record.address_space_bytes > limits.max_address_space_bytes { return Err("limits below current address-space usage"); }
     record.limits = limits;
@@ -825,4 +844,43 @@ pub fn snapshot(out: &mut [u8]) -> usize {
     let table=PROCESS_TABLE.lock(); let mut w=W{b:out,n:0};
     for r in table.iter().flatten() { let _=writeln!(w,"{}|{}|{}|{}|{}|{}|{}|{}\n",r.id.0,r.leader_task.0,r.parent_task.0,r.state as u8,r.thread_count,r.open_file_count,r.ipc_endpoint_count,r.address_space_bytes); }
     w.n
+}
+
+#[cfg(test)]
+mod lifecycle_regressions {
+    use super::*;
+
+    #[test]
+    fn duplicate_bindings_and_leader_reap_preserve_accounting() {
+        let _guard = PROCESS_TEST_LOCK.lock().unwrap();
+        let leader = TaskId(0x7fff_1001);
+        let child = TaskId(0x7fff_1002);
+        let process = register_leader(leader, TaskId(0)).unwrap();
+        assert!(register_leader(leader, TaskId(0)).is_none());
+        assert!(bind_reserved_thread(process, child).is_err());
+        register_thread(process, child).unwrap();
+        assert!(register_thread(process, child).is_err());
+        assert_eq!(record_for_process(process).unwrap().thread_count, 2);
+        mark_zombie(leader, 0);
+        reap(leader).unwrap();
+        assert_eq!(record_for_process(process).unwrap().thread_count, 1);
+        reap(child).unwrap();
+        assert!(record_for_process(process).is_none());
+    }
+
+    #[test]
+    fn socket_limits_cannot_be_reduced_below_current_usage() {
+        let _guard = PROCESS_TEST_LOCK.lock().unwrap();
+        let leader = TaskId(0x7fff_1003);
+        let process = register_leader(leader, TaskId(0)).unwrap();
+        reserve_network_socket(process).unwrap();
+        reserve_network_socket(process).unwrap();
+        let mut limits = record_for_process(process).unwrap().limits;
+        limits.max_network_sockets = 1;
+        assert!(set_limits(process, limits).is_err());
+        release_network_socket(process);
+        release_network_socket(process);
+        mark_zombie(leader, 0);
+        reap(leader).unwrap();
+    }
 }

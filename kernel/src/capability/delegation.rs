@@ -24,8 +24,10 @@ pub static DELEGATION_REGISTRY: Mutex<Vec<DelegatedLease>> = Mutex::new(Vec::new
 static NEXT_LEASE_ID: AtomicU64 = AtomicU64::new(1);
 
 pub fn allocate_lease_id() -> u64 {
-    let id = NEXT_LEASE_ID.fetch_add(1, Ordering::Relaxed) & 0x7FFF_FFFF_FFFF_FFFF;
-    if id == 0 { 1 } else { id }
+    // Zero is an exhaustion sentinel; it is never a valid lease identity.
+    NEXT_LEASE_ID.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+        if next == 0 || next > 0x7FFF_FFFF_FFFF_FFFF { None } else { next.checked_add(1) }
+    }).unwrap_or(0)
 }
 
 /// A time-bounded, usage-constrained capability delegation lease.
@@ -71,7 +73,8 @@ impl DelegatedLease {
         duration_ticks: u64,
         current_ticks: u64,
     ) -> Result<Self, CapError> {
-        if max_invocations == 0 || duration_ticks == 0 {
+        if lease_id == 0 || lease_id > 0x7FFF_FFFF_FFFF_FFFF
+            || max_invocations == 0 || duration_ticks == 0 {
             return Err(CapError::InvalidSlot);
         }
 
@@ -108,7 +111,7 @@ impl DelegatedLease {
             max_invocations: safe_invocations,
             remaining_invocations: safe_invocations,
             created_at_ticks: current_ticks,
-            expiry_ticks: current_ticks.saturating_add(safe_duration),
+            expiry_ticks: current_ticks.checked_add(safe_duration).ok_or(CapError::InvalidSlot)?,
             revoked: false,
         })
     }
@@ -215,7 +218,7 @@ pub fn init() {
         object_id: 42,
     };
     let ipc_lease = DelegatedLease::new(
-        3,
+        allocate_lease_id(),
         &ipc_parent,
         TaskId(1),
         TaskId(2),
@@ -273,7 +276,8 @@ pub fn init() {
     );
     assert_eq!(illegal, Err(CapError::InsufficientRights), "Deriving unheld rights must be rejected");
 
-    DELEGATION_REGISTRY.lock().clear();
+    // Retire only the fixture lease, not unrelated registered authority.
+    DELEGATION_REGISTRY.lock().retain(|entry| entry.lease_id != ipc_lease.lease_id);
 
     serial_println!(
         "[TEST] Attenuated Capability Delegation: Monotonic rights attenuation, tick lease, and quota enforcement VERIFIED."
@@ -290,7 +294,12 @@ pub fn register_lease(lease: DelegatedLease) -> bool {
     // state about authority that nothing can use, and it must not grow without
     // bound.
     prune_locked(&mut registry, crate::interrupts::get_system_ticks());
-    if registry.len() >= MAX_GLOBAL_DELEGATIONS {
+    if registry.len() >= MAX_GLOBAL_DELEGATIONS
+        || lease.lease_id == 0 || lease.lease_id > 0x7FFF_FFFF_FFFF_FFFF
+        || lease.revoked || lease.remaining_invocations == 0
+        || lease.expiry_ticks <= crate::interrupts::get_system_ticks()
+        || registry.iter().any(|existing| existing.lease_id == lease.lease_id)
+    {
         return false;
     }
     registry.push(lease);
@@ -447,4 +456,25 @@ pub fn consume_invocation(
         .find(|lease| lease.lease_id == lease_id)
         .ok_or(CapError::InvalidSlot)?;
     lease.consume_invocation(caller, current_ticks, required_rights)
+}
+
+#[cfg(test)]
+mod lease_bounds_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_invalid_identity_and_expiry_overflow() {
+        let parent = Capability {
+            id: CapabilityId(123),
+            cap_type: CapabilityType::IpcSend,
+            rights: Rights::WRITE.union(Rights::GRANT),
+            object_id: 42,
+        };
+        for id in [0, 0x8000_0000_0000_0000] {
+            assert!(DelegatedLease::new(id, &parent, TaskId(1), TaskId(2),
+                Rights::WRITE, 1, 5, 0).is_err());
+        }
+        assert!(DelegatedLease::new(1, &parent, TaskId(1), TaskId(2),
+            Rights::WRITE, 1, 5, u64::MAX - 1).is_err());
+    }
 }
