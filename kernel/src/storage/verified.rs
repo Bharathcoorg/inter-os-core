@@ -90,6 +90,12 @@ impl MerkleVerifier {
         leaf_index: usize,
         audit_path: &[[u8; SHA256_DIGEST_LENGTH]],
     ) -> Result<(), StorageError> {
+        if audit_path.len() > MAX_MERKLE_PROOF_DEPTH {
+            return Err(StorageError::BlockOutOfRange);
+        }
+        if leaf_index >> audit_path.len() != 0 {
+            return Err(StorageError::GeometryMismatch);
+        }
         let mut current_hash = Sha256::digest(leaf_data);
         let mut idx = leaf_index;
         for sibling in audit_path {
@@ -118,8 +124,12 @@ impl MerkleVerifier {
         if block_index >= total_blocks {
             return Err(StorageError::BlockOutOfRange);
         }
-        if proof.len() > MAX_MERKLE_PROOF_DEPTH {
+        let depth = SystemImageGeometry::compute_depth(total_blocks);
+        if depth > MAX_MERKLE_PROOF_DEPTH || proof.len() > MAX_MERKLE_PROOF_DEPTH {
             return Err(StorageError::BlockOutOfRange);
+        }
+        if proof.len() != depth {
+            return Err(StorageError::GeometryMismatch);
         }
         if block_data.len() != VERIFIED_BLOCK_SIZE {
             return Err(StorageError::IntegrityViolation);
@@ -712,18 +722,28 @@ impl<D: BlockDevice> AuthenticatedBlockReader<D> {
         proof: &[[u8; SHA256_DIGEST_LENGTH]],
         out: &mut [u8; VERIFIED_BLOCK_SIZE],
     ) -> Result<(), StorageError> {
+        out.fill(0);
         if block_index >= self.total_blocks {
             return Err(StorageError::BlockOutOfRange);
         }
-        if proof.len() > MAX_MERKLE_PROOF_DEPTH {
+        let depth = SystemImageGeometry::compute_depth(self.total_blocks);
+        if depth > MAX_MERKLE_PROOF_DEPTH || proof.len() > MAX_MERKLE_PROOF_DEPTH {
             return Err(StorageError::BlockOutOfRange);
         }
+        if proof.len() != depth {
+            return Err(StorageError::GeometryMismatch);
+        }
 
+        let mut candidate = [0u8; VERIFIED_BLOCK_SIZE];
         self.device
-            .read_sector(block_index as u32, out)
+            .read_sector(block_index as u32, &mut candidate)
             .map_err(|_| StorageError::DeviceError)?;
 
-        self.verifier.verify_branch_proof(out, block_index, proof)
+        self.verifier.verify_authenticated_read(
+            block_index, self.total_blocks, &candidate, proof,
+        )?;
+        out.copy_from_slice(&candidate);
+        Ok(())
     }
 }
 
@@ -757,7 +777,9 @@ impl SystemImageGeometry {
             return Err(StorageError::BlockOutOfRange);
         }
         let depth = Self::compute_depth(block_count);
-        if depth > MAX_MERKLE_PROOF_DEPTH {
+        if depth > MAX_MERKLE_PROOF_DEPTH
+            || start_lba.checked_add((block_count - 1) as u32).is_none()
+        {
             return Err(StorageError::BlockOutOfRange);
         }
         Ok(Self {
@@ -790,9 +812,13 @@ impl<D> ProtectedSystemImage<D> {
         if root_digest == [0u8; SHA256_DIGEST_LENGTH] {
             return Err(StorageError::UnauthenticatedRoot);
         }
+        let canonical = SystemImageGeometry::new(geometry.start_lba, geometry.block_count)?;
+        if geometry != canonical {
+            return Err(StorageError::GeometryMismatch);
+        }
         Ok(Self {
             device,
-            geometry,
+            geometry: canonical,
             verifier: MerkleVerifier::new(root_digest),
         })
     }
@@ -853,7 +879,9 @@ impl<D: BlockDevice> ProtectedSystemImage<D> {
         }
 
         // 5. Cryptographic Merkle branch verification against authenticated root
-        match self.verifier.verify_branch_proof(&temp_buf, relative_lba, proof) {
+        match self.verifier.verify_authenticated_read(
+            relative_lba, self.geometry.block_count, &temp_buf, proof,
+        ) {
             Ok(()) => {
                 out.copy_from_slice(&temp_buf);
                 Ok(())
@@ -929,6 +957,12 @@ mod tests {
         // Valid proof for leaf 2: audit path = [h3, parent0]
         assert_eq!(verifier.verify_branch_proof(leaf2, 2, &[h3, parent0]), Ok(()));
 
+        // A proof cannot be reused at a position outside its tree.
+        assert_eq!(
+            verifier.verify_branch_proof(leaf0, 4, &[h1, parent1]),
+            Err(StorageError::GeometryMismatch)
+        );
+
         // Tampered leaf data must be rejected
         let tampered_leaf = b"Partition block 0 TAMPERED";
         assert_eq!(
@@ -997,18 +1031,56 @@ mod tests {
             Err(StorageError::BlockOutOfRange)
         );
 
+        assert_eq!(out, [0u8; VERIFIED_BLOCK_SIZE]);
+
+        // A short proof must not authenticate a block in a larger tree.
+        out.fill(0xAA);
+        assert_eq!(
+            reader.read_authenticated_block(0, &[], &mut out),
+            Err(StorageError::GeometryMismatch)
+        );
+        assert_eq!(out, [0u8; VERIFIED_BLOCK_SIZE]);
+
         // 5. Tampered block on storage device
+        out.fill(0xAA);
         reader.device_mut().blocks[0][0] ^= 0x55;
         assert_eq!(
             reader.read_authenticated_block(0, &[h1, parent1], &mut out),
             Err(StorageError::IntegrityViolation)
         );
 
+        assert_eq!(out, [0u8; VERIFIED_BLOCK_SIZE]);
+
         // 6. Device I/O failure
+        out.fill(0xAA);
         reader.device_mut().fail_reads = true;
         assert_eq!(
             reader.read_authenticated_block(2, &[h3, parent0], &mut out),
             Err(StorageError::DeviceError)
+        );
+        assert_eq!(out, [0u8; VERIFIED_BLOCK_SIZE]);
+    }
+
+    #[test]
+    fn authenticated_read_rejects_inconsistent_tree_geometry() {
+        let block = [7u8; VERIFIED_BLOCK_SIZE];
+        let root = Sha256::digest(&block);
+        let verifier = MerkleVerifier::new(root);
+        assert_eq!(verifier.verify_authenticated_read(0, 1, &block, &[]), Ok(()));
+        assert_eq!(
+            verifier.verify_authenticated_read(0, 2, &block, &[]),
+            Err(StorageError::GeometryMismatch)
+        );
+        assert_eq!(
+            SystemImageGeometry::new(u32::MAX, 2),
+            Err(StorageError::BlockOutOfRange)
+        );
+        let mut geometry = SystemImageGeometry::new(0, 4).unwrap();
+        geometry.tree_depth = 0;
+        let dev = MockBlockDevice { start_lba: 0, blocks: [block; 4], fail_reads: false };
+        assert_eq!(
+            ProtectedSystemImage::new(dev, geometry, root).map(|_| ()),
+            Err(StorageError::GeometryMismatch)
         );
     }
 
