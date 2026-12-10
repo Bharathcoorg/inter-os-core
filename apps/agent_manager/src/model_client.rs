@@ -243,14 +243,21 @@ pub fn drain(answer: &Answer, out: &mut [u8]) -> usize {
 pub fn parse_command(bytes: &[u8]) -> Option<(Verb, std::ai::ModelCommand)> {
     let command = std::ai::ModelCommand::from_bytes(bytes)?;
     let verb = Verb::from_code(command.verb)?;
+    if bytes.len() != 2 + command.id_len as usize
+        || verb.names_model() != (command.id_len != 0)
+        || core::str::from_utf8(&command.id[..command.id_len as usize]).is_err()
+    {
+        return None;
+    }
     Some((verb, command))
 }
 
 /// The command the platform would send for one verb on one model.
 pub fn command(verb: Verb, id: Option<&str>) -> Option<std::ai::ModelCommand> {
-    match id {
-        Some(id) => std::ai::ModelCommand::for_id(verb.code(), id),
-        None => Some(std::ai::ModelCommand::for_list(verb.code())),
+    match (verb.names_model(), id) {
+        (true, Some(id)) if !id.is_empty() => std::ai::ModelCommand::for_id(verb.code(), id),
+        (false, None) => Some(std::ai::ModelCommand::for_list(verb.code())),
+        _ => None,
     }
 }
 
@@ -311,6 +318,18 @@ mod tests {
         wire[0] = 9;
         wire[1] = 0;
         assert!(parse_command(&wire[..2]).is_none());
+    }
+
+    #[test]
+    fn commands_must_name_exactly_the_model_the_verb_requires() {
+        assert!(command(Verb::Load, None).is_none());
+        assert!(command(Verb::Load, Some("")).is_none());
+        assert!(command(Verb::List, Some("one")).is_none());
+        assert!(parse_command(&[Verb::Load.code(), 0]).is_none());
+        assert!(parse_command(&[Verb::List.code(), 1, b'a']).is_none());
+        assert!(parse_command(&[Verb::Load.code(), 1, 0xff]).is_none());
+        assert!(parse_command(&[Verb::Load.code(), 1, b'a', b'b']).is_none());
+        assert!(parse_command(&[Verb::Load.code(), 1, b'a']).is_some());
     }
 
     #[test]
