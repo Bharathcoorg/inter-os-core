@@ -3951,7 +3951,7 @@ pub extern "C" fn sys_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
                 title,
                 body,
                 crate::notification::NotificationPriority::Default,
-                crate::notification::LockscreenVisibility::Public,
+                crate::notification::LockscreenVisibility::Private,
                 1,
                 current_ticks,
             ) {
@@ -3975,14 +3975,20 @@ pub extern "C" fn sys_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
             // Same identity binding as post: a caller may only cancel the
             // notifications of the package it actually is, or hold system control.
             if let Err(e) = require_package_or_delegated(pkg) { return e as i64; }
+            let Some(uid) = caller_user_id() else {
+                return SyscallResult::PermissionDenied as i64;
+            };
             let mut nm = crate::notification::NOTIFICATION_MANAGER.lock();
             if a3 == 0 {
-                if let Some(uid) = caller_user_id() {
+                if pkg.is_empty() {
+                    // Empty package already required notification control authority.
                     nm.cancel_all_for_user(uid);
-                    return SyscallResult::Success as i64;
+                } else {
+                    nm.cancel_all_for_package(pkg, uid);
                 }
+                return SyscallResult::Success as i64;
             }
-            match nm.cancel(pkg, a3) {
+            match nm.cancel(pkg, uid, a3) {
                 Ok(()) => SyscallResult::Success as i64,
                 Err(_) => SyscallResult::TargetNotFound as i64,
             }

@@ -91,7 +91,7 @@ pub struct NotificationManager {
     max_active: usize,
     // Per-package notification flood control. The broker remains authoritative;
     // package identity is already verified at the syscall boundary.
-    rate_state: BTreeMap<String, (u64, u16)>,
+    rate_state: BTreeMap<(u32, String), (u64, u16)>,
 }
 
 impl NotificationManager {
@@ -176,7 +176,21 @@ impl NotificationManager {
         // anchored to the first accepted post and resets after it expires.
         const RATE_WINDOW_TICKS: u64 = 1000;
         const RATE_LIMIT: u16 = 20;
-        let rate = self.rate_state.entry(package_id.to_string()).or_insert((current_tick, 0));
+        // Validate fields before allocating rate state or serializing a record.
+        if package_id.is_empty() || package_id.len() > 64 || channel_id.len() > 64
+            || title.len() > 256 || body.len() > 1024
+            || [package_id, channel_id, title, body].iter().any(|s| {
+                s.chars().any(|c| c.is_control() || c == '|')
+            })
+        {
+            return Err(NotificationError::PermissionDenied);
+        }
+        self.rate_state.retain(|_, rate| current_tick.saturating_sub(rate.0) < RATE_WINDOW_TICKS);
+        let rate_key = (user_id, package_id.to_string());
+        if !self.rate_state.contains_key(&rate_key) && self.rate_state.len() >= 256 {
+            return Err(NotificationError::RateLimited);
+        }
+        let rate = self.rate_state.entry(rate_key.clone()).or_insert((current_tick, 0));
         if current_tick.saturating_sub(rate.0) >= RATE_WINDOW_TICKS {
             *rate = (current_tick, 0);
         }
@@ -201,7 +215,9 @@ impl NotificationManager {
         }
 
         let id = self.next_id;
-        self.next_id = self.next_id.saturating_add(1);
+        // The syscall returns a signed integer; never publish an ambiguous ID.
+        if id > i64::MAX as u64 { return Err(NotificationError::MaxNotificationsExceeded); }
+        self.next_id += 1;
 
         let record = NotificationRecord {
             id,
@@ -217,7 +233,7 @@ impl NotificationManager {
         };
 
         self.records.push(record);
-        if let Some(rate) = self.rate_state.get_mut(package_id) {
+        if let Some(rate) = self.rate_state.get_mut(&rate_key) {
             rate.1 = rate.1.saturating_add(1);
         }
         // A suspended package is eligible for notification-driven wakeup. The
@@ -243,10 +259,10 @@ impl NotificationManager {
     /// shade had stopped showing. max_active bounded what the person could see, never
     /// what the kernel held, and each remaining reader paid for the whole trail on
     /// every call.
-    pub fn cancel(&mut self, package_id: &str, id: u64) -> Result<(), NotificationError> {
+    pub fn cancel(&mut self, package_id: &str, user_id: u32, id: u64) -> Result<(), NotificationError> {
         let before = self.records.len();
         self.records.retain(|r| {
-            !(r.id == id && (package_id.is_empty() || r.package_id == package_id))
+            !(r.id == id && r.user_id == user_id && (package_id.is_empty() || r.package_id == package_id))
         });
         if self.records.len() == before {
             return Err(NotificationError::NotificationNotFound);
@@ -318,7 +334,7 @@ impl NotificationManager {
     /// Drops package-specific notification policy when the package is removed.
     pub fn remove_app_policy(&mut self, package_id: &str) {
         self.app_blocks.remove(package_id);
-        self.rate_state.remove(package_id);
+        self.rate_state.retain(|(_, pkg), _| pkg != package_id);
     }
 
     /// Returns total active unread badge count for a package.
@@ -395,7 +411,7 @@ mod tests {
         nm.seed_standard_channels();
         let id = post(&mut nm, "interos.calendar", 0, 1);
         assert_eq!(nm.records.len(), 1);
-        assert!(nm.cancel("interos.calendar", id).is_ok());
+        assert!(nm.cancel("interos.calendar", 1000, id).is_ok());
         assert_eq!(nm.records.len(), 0, "a cancelled record is still in the store");
         assert!(nm.query_active(1000, false).is_empty());
         assert_eq!(
@@ -404,7 +420,7 @@ mod tests {
             "the badge survived a notification the person dismissed"
         );
         // Cancelling it a second time is not a success, and not a panic either.
-        assert_eq!(nm.cancel("interos.calendar", id), Err(NotificationError::NotificationNotFound));
+        assert_eq!(nm.cancel("interos.calendar", 1000, id), Err(NotificationError::NotificationNotFound));
     }
 
     #[test]
@@ -416,7 +432,7 @@ mod tests {
         nm.seed_standard_channels();
         for cycle in 0..200u64 {
             let id = post(&mut nm, "interos.messages", cycle / 20, cycle);
-            assert!(nm.cancel("interos.messages", id).is_ok());
+            assert!(nm.cancel("interos.messages", 1000, id).is_ok());
         }
         assert_eq!(
             nm.records.len(),
@@ -602,5 +618,20 @@ mod tests {
         assert_eq!(nm.records[0].user_id, 0, "user 0's record was destroyed by another account's cancellation");
         assert_eq!(nm.get_badge_count("interos.messages", 0), 1);
         assert_eq!(nm.get_badge_count("interos.messages", 1000), 0);
+    }
+}
+
+#[cfg(test)]
+mod ownership_regressions {
+    use super::*;
+    #[test]
+    fn cancel_cannot_cross_account_boundary() {
+        let mut n = NotificationManager::new();
+        n.seed_standard_channels();
+        let id = n.post("app", 2, "general", "title", "body", NotificationPriority::Default,
+            LockscreenVisibility::Private, 1, 0).unwrap();
+        assert_eq!(n.cancel("app", 1, id), Err(NotificationError::NotificationNotFound));
+        assert_eq!(n.query_active(2, false).len(), 1);
+        assert!(n.cancel("app", 2, id).is_ok());
     }
 }
