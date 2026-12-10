@@ -394,6 +394,42 @@ impl UpdateTransaction {
         Ok(())
     }
 
+    /// Verifies an `IOSQ` hybrid signature envelope (`Ed25519` + `ML-DSA-65`)
+    /// over `SHA-256(manifest.canonical_bytes())` using the device-owned
+    /// `ArtifactClass::Update` policy (`signature_envelope::policy_for`).
+    ///
+    /// Classical-only envelopes and untrusted/missing PQ roots fail closed.
+    pub fn verify_hybrid_envelope(
+        &mut self,
+        envelope_bytes: &[u8],
+    ) -> Result<interos_pqc::ProtectionReport, UpdateError> {
+        use crate::crypto::signature_envelope::{
+            policy_for, verify_envelope_with_policy, ArtifactClass,
+        };
+        let envelope = match interos_pqc::SignatureEnvelope::parse(envelope_bytes) {
+            Ok(env) => env,
+            Err(_) => {
+                self.state = UpdateState::Rejected;
+                return Err(UpdateError::InvalidFormat);
+            }
+        };
+        let data = self.manifest.canonical_bytes();
+        let mut hasher = Sha256::new();
+        hasher.update(&data);
+        let digest = hasher.finalize();
+        let policy = policy_for(ArtifactClass::Update);
+        match verify_envelope_with_policy(ArtifactClass::Update, &policy, &envelope, &digest) {
+            Ok(report) => {
+                self.state = UpdateState::Verified;
+                Ok(report)
+            }
+            Err(_) => {
+                self.state = UpdateState::Rejected;
+                Err(UpdateError::InvalidSignature)
+            }
+        }
+    }
+
     pub fn commit(&mut self) -> Result<(), UpdateError> {
         if self.state != UpdateState::Verified { return Err(UpdateError::InvalidFormat); }
         self.state = UpdateState::Committed;
@@ -602,6 +638,109 @@ mod tests {
         // never staged.
         assert!(a.begin_boot().is_ok());
         assert_eq!(a.boot_attempts, 0);
+    }
+
+    #[test]
+    fn verify_hybrid_envelope_enforces_ed25519_plus_mldsa65_and_rejects_classical_only() {
+        use crate::crypto::signature_envelope::key_id_for_ed25519_key;
+        use crate::package::revocation::REVOCATION_REGISTRY;
+        use ed25519_dalek::{Signer, SigningKey};
+        use interos_pqc::{
+            ml_dsa_65_keygen, ml_dsa_65_sign_deterministic, ProtectionLevel,
+            SignatureAlgorithm, SignatureEntry, SignatureEnvelope,
+        };
+
+        let payload = b"update-image-payload-v2";
+        let payload_sha256 = {
+            let mut h = Sha256::new();
+            h.update(payload);
+            h.finalize()
+        };
+        let manifest = UpdateManifest::new(2, payload.len() as u64, payload_sha256);
+        let canonical = manifest.canonical_bytes();
+        let digest = {
+            let mut h = Sha256::new();
+            h.update(&canonical);
+            h.finalize()
+        };
+
+        let signing_key = SigningKey::from_bytes(&[0x7Au8; 32]);
+        let ed_pub = signing_key.verifying_key().to_bytes();
+        let ed_key_id = key_id_for_ed25519_key(&ed_pub);
+
+        let (ml_pk, ml_sk) = ml_dsa_65_keygen(&[0x7Bu8; 32]).unwrap();
+        let ml_key_id = {
+            let mut h = Sha256::new();
+            h.update(ml_pk.as_slice());
+            h.finalize()
+        };
+
+        {
+            let mut reg = REVOCATION_REGISTRY.lock();
+            reg.trusted_update_keys.insert(ed_pub, alloc::string::String::from("interos-ota-test"));
+            reg.grant_pq_trust_root(
+                true,
+                SignatureAlgorithm::MlDsa65,
+                ml_pk.as_slice(),
+                "interos-ota-pq",
+            )
+            .unwrap();
+        }
+
+        // 1. Classical-only envelope must be refused fail-closed.
+        let mut classical_env = SignatureEnvelope {
+            payload_digest: digest,
+            entries: alloc::vec![SignatureEntry {
+                algorithm: SignatureAlgorithm::Ed25519,
+                key_id: ed_key_id,
+                signature: alloc::vec![0u8; 64],
+            }],
+        };
+        let ed_msg = classical_env.signed_message();
+        classical_env.entries[0].signature = signing_key.sign(&ed_msg).to_bytes().to_vec();
+        let classical_bytes = classical_env.to_bytes();
+
+        let mut tx_classical = UpdateTransaction::stage(manifest.clone(), payload, 1).unwrap();
+        assert_eq!(
+            tx_classical.verify_hybrid_envelope(&classical_bytes),
+            Err(UpdateError::InvalidSignature)
+        );
+        assert_eq!(tx_classical.state, UpdateState::Rejected);
+
+        // 2. Hybrid (Ed25519 + ML-DSA-65) envelope must verify and advance to Verified.
+        let mut hybrid_env = SignatureEnvelope {
+            payload_digest: digest,
+            entries: alloc::vec![
+                SignatureEntry {
+                    algorithm: SignatureAlgorithm::Ed25519,
+                    key_id: ed_key_id,
+                    signature: alloc::vec![0u8; 64],
+                },
+                SignatureEntry {
+                    algorithm: SignatureAlgorithm::MlDsa65,
+                    key_id: ml_key_id,
+                    signature: alloc::vec![0u8; interos_pqc::ML_DSA_65_SIGNATURE_LEN],
+                },
+            ],
+        };
+        let hybrid_msg = hybrid_env.signed_message();
+        hybrid_env.entries[0].signature = signing_key.sign(&hybrid_msg).to_bytes().to_vec();
+        hybrid_env.entries[1].signature = ml_dsa_65_sign_deterministic(&ml_sk, &hybrid_msg, &[])
+            .unwrap()
+            .as_slice()
+            .to_vec();
+        let hybrid_bytes = hybrid_env.to_bytes();
+
+        let mut tx_hybrid = UpdateTransaction::stage(manifest, payload, 1).unwrap();
+        let report = tx_hybrid
+            .verify_hybrid_envelope(&hybrid_bytes)
+            .expect("hybrid Ed25519 + ML-DSA-65 update envelope must verify");
+        assert_eq!(report.level, ProtectionLevel::Hybrid);
+        assert_eq!(tx_hybrid.state, UpdateState::Verified);
+
+        let mut reg = REVOCATION_REGISTRY.lock();
+        reg.trusted_update_keys.remove(&ed_pub);
+        reg.trusted_update_pq_keys.remove(&ml_key_id);
     }
 
     #[test]
