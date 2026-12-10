@@ -225,7 +225,7 @@ fn install(sender_task_id: u64, verb: u32, payload: &[u8]) {
     }
     // The trust decision: the bytes the filesystem reports for this file are
     // the bytes the decision is made about.
-    match crate::trust_installed_model_file(path) {
+    match crate::trust_catalogue_model_file(path, entry.size_bytes, entry.digest) {
         Some(bytes) => {
             crate::note_model_namespace_changed();
             let mut notice = crate::Notice::new(&mut text);
@@ -240,7 +240,7 @@ fn install(sender_task_id: u64, verb: u32, payload: &[u8]) {
         }
         None => {
             let mut notice = crate::Notice::new(&mut text);
-            notice.word(b"The model's bytes could not be read for the trust decision, so no decision was recorded.");
+            notice.word(b"The model's measured bytes do not match the catalogue, or could not be read. Trust was not granted.");
             reply(sender_task_id, verb, std::ai::STATUS_ERROR, notice.finish());
         }
     }

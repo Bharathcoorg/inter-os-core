@@ -2403,29 +2403,58 @@ const MODEL_DIGEST_WINDOW_BYTES: usize = 16 * 1024;
 /// installed 333 MB model costs one full pass over the file, which is a
 /// price a corpus rebuild can pay and a query cannot.
 fn installed_embedding_model_digest(model_path: &str) -> Option<[u8; 32]> {
-    let fd = std::fs_open(model_path, std::FS_READ).ok()?;
+    measure_model_file(model_path).map(|(_, digest)| digest)
+}
+
+/// Hash exactly the recorded artifact length, refusing short reads, impossible
+/// read counts and extra bytes. The caller supplies the file transport.
+fn hash_exact_model_bytes(
+    size: u64,
+    mut read: impl FnMut(u64, &mut [u8]) -> Option<usize>,
+) -> Option<[u8; 32]> {
+    if size == 0 { return None; }
     let mut hasher = std::crypto::Sha256::new();
     let mut window = [0u8; MODEL_DIGEST_WINDOW_BYTES];
     let mut offset = 0u64;
-    let mut refused = false;
-    loop {
-        match std::fs_read_at(fd, offset, &mut window) {
-            Ok(0) => break,
-            Ok(read) => {
-                hasher.update(&window[..read]);
-                offset += read as u64;
-            }
-            Err(_) => {
-                refused = true;
-                break;
-            }
-        }
+    while offset < size {
+        let want = (size - offset).min(window.len() as u64) as usize;
+        let n = read(offset, &mut window[..want])?;
+        if n == 0 || n > want { return None; }
+        hasher.update(&window[..n]);
+        offset = offset.checked_add(n as u64)?;
     }
-    let _ = std::fs_close(fd);
-    if refused {
+    if read(size, &mut window[..1])? != 0 { return None; }
+    Some(hasher.finalize())
+}
+
+fn measure_model_file(path: &str) -> Option<(u64, [u8; 32])> {
+    fn stat(path: &str) -> Option<std::FileStatRecord> {
+        let mut buf = [0; std::FILE_STAT_BYTES];
+        let n = std::fs_stat(path, &mut buf).ok()?;
+        // fs_stat's return convention is the record length or success status;
+        // the initialized record is interpreted only after a successful call.
+        let _ = n;
+        std::FileStatRecord::parse(&buf)
+    }
+    let before = stat(path)?;
+    if before.file_type != 0 && before.file_type != 2 { return None; }
+    let fd = std::fs_open(path, std::FS_READ).ok()?;
+    let digest = hash_exact_model_bytes(before.size, |offset, buf| {
+        std::fs_read_at(fd, offset, buf).ok()
+    });
+    let closed = std::fs_close(fd).is_ok();
+    let digest = digest?;
+    if !closed { return None; }
+    let after = stat(path)?;
+    if before.inode != after.inode || before.size != after.size
+        || before.mtime != after.mtime || before.ctime != after.ctime
+        || before.file_type != after.file_type {
         return None;
     }
-    Some(hasher.finalize())
+    // A nonzero filesystem digest is additional evidence, never a substitute
+    // for the bytes that were actually read.
+    if after.sha256 != [0; 32] && after.sha256 != digest { return None; }
+    Some((before.size, digest))
 }
 
 /// Embeds a text with the device's own file-backed engine, and returns the
@@ -5723,21 +5752,27 @@ pub fn trust_installed_model(source: &str) -> bool {
 /// the decision was made about, and the only measurement of them is the one
 /// this function took while it hashed them.
 pub(crate) fn trust_installed_model_file(path: &str) -> Option<u64> {
-    let mut stat_buf = [0u8; std::FILE_STAT_BYTES];
-    let observed = match std::fs_stat(path, &mut stat_buf) {
-        Ok(_) => std::FileStatRecord::parse(&stat_buf).map(|r| (r.size, r.sha256)),
-        Err(_) => None,
+    trust_measured_model_file(path, None)
+}
+
+/// Named catalogue installs require the published digest as well as the size.
+pub(crate) fn trust_catalogue_model_file(path: &str, size: u64, digest: [u8; 32]) -> Option<u64> {
+    if digest == [0; 32] || size == 0 { return None; }
+    trust_measured_model_file(path, Some((size, digest)))
+}
+
+fn trust_measured_model_file(path: &str, expected: Option<(u64, [u8; 32])>) -> Option<u64> {
+    let measured = measure_model_file(path);
+    let (size, sha256) = match measured {
+        Some(value) if expected.map_or(true, |entry| entry == value) => value,
+        _ => {
+            let _ = revoke_model_trust(path);
+            return None;
+        }
     };
-    let (size, sha256) = observed?;
     let mut registry = PROVISIONED_MODELS.lock();
-    if !registry.provision(path, sha256, size) {
-        return None;
-    }
-    if registry.mark_trusted(path) {
-        Some(size)
-    } else {
-        None
-    }
+    if !registry.provision(path, sha256, size) { return None; }
+    if registry.mark_trusted(path) { Some(size) } else { None }
 }
 
 /// Revokes cryptographic trust for a model source (returns it to user-imported)
@@ -6074,6 +6109,7 @@ fn install_model_file(sender_task_id: u64, tx_buf: &mut [u8; 1024]) {
         }
     };
 
+    let mut outcome = outcome;
     match outcome {
         InstallOutcome::Installed(_) => {
             MODEL_NAMESPACE_CHANGED.store(true, core::sync::atomic::Ordering::Relaxed);
@@ -6082,7 +6118,9 @@ fn install_model_file(sender_task_id: u64, tx_buf: &mut [u8; 1024]) {
             // filesystem reports for the installed path, and marked trusted by
             // the request that installed it. A model that was never installed
             // stays untrusted and is refused.
-            trust_installed_model_file(gguf::PATH_LOCAL_MODEL_DATA);
+            if trust_installed_model_file(gguf::PATH_LOCAL_MODEL_DATA).is_none() {
+                outcome = InstallOutcome::AdoptionRefused;
+            }
         }
         InstallOutcome::Adopted(_, _) => {
             // The adoption already took the trust decision against the bytes
@@ -13008,5 +13046,26 @@ mod acr_component_ipc_tests {
         .expect("tts synthesis succeeds");
         assert_eq!(written, 45);
         assert!(pcm16[..written].iter().any(|&s| s.abs() > 1000));
+    }
+}
+
+#[cfg(test)]
+mod artifact_measurement_tests {
+    use super::*;
+
+    #[test]
+    fn hash_requires_all_and_only_the_recorded_bytes() {
+        let data = b"real model bytes";
+        let read = |offset: u64, out: &mut [u8]| {
+            let tail = data.get(offset as usize..)?;
+            let n = tail.len().min(out.len()).min(3);
+            out[..n].copy_from_slice(&tail[..n]);
+            Some(n)
+        };
+        assert_eq!(hash_exact_model_bytes(data.len() as u64, read), Some(std::crypto::Sha256::digest(data)));
+        assert!(hash_exact_model_bytes(data.len() as u64 + 1, read).is_none());
+        assert!(hash_exact_model_bytes(data.len() as u64 - 1, read).is_none());
+        assert!(hash_exact_model_bytes(4, |_, out| Some(out.len() + 1)).is_none());
+        assert!(hash_exact_model_bytes(4, |_, _| None).is_none());
     }
 }
