@@ -49,6 +49,41 @@ def _extract_ws_args_block(script_source):
     return script_source[start:end + 2]
 
 
+class FrameCacheRaceTests(unittest.TestCase):
+    def test_encode_cannot_republish_a_disconnected_frame(self):
+        client = server.VncScanoutClient()
+        client.connected = True
+        client.latest_raw_rgba = bytes([1, 2, 3, 255])
+        client.latest_raw_w = client.latest_raw_h = 1
+        client.latest_raw_seq = 1
+
+        def invalidate_during_encode(*args, **kwargs):
+            client.force_reconnect()
+
+        from PIL import Image
+        with patch.object(Image.Image, "save", side_effect=invalidate_during_encode):
+            self.assertEqual(client.get_image_frame(), (None, None))
+        self.assertIsNone(client.latest_jpeg)
+
+    def test_old_encoder_cannot_poison_new_frame_cache(self):
+        client = server.VncScanoutClient()
+        client.connected = True
+        client.latest_raw_rgba = bytes([1, 2, 3, 255])
+        client.latest_raw_w = client.latest_raw_h = 1
+        client.latest_raw_seq = 1
+
+        def publish_during_encode(buffer, **kwargs):
+            with client.frame_cond:
+                client.latest_raw_seq += 1
+                client.latest_raw_rgba = bytes([4, 5, 6, 255])
+            buffer.write(b"old-frame")
+
+        from PIL import Image
+        with patch.object(Image.Image, "save", side_effect=publish_during_encode):
+            self.assertEqual(client.get_image_frame(), (b"old-frame", "image/jpeg"))
+        self.assertIsNone(client.latest_jpeg)
+
+
 class StudioSecurityTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

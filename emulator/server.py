@@ -2069,6 +2069,7 @@ class VncScanoutClient:
         self.latest_raw_w = 0
         self.latest_raw_h = 0
         self.latest_raw_seq = 0
+        self._frame_epoch = 0
         self.latest_raw_time = 0.0
         self.latest_binary_msg = None
         self.latest_jpeg = None
@@ -2143,6 +2144,7 @@ class VncScanoutClient:
     def _invalidate_cached_frame(self):
         """Drops the published frame so consumers see 503, not stale pixels."""
         with self.frame_cond:
+            self._frame_epoch += 1
             self.latest_raw_rgba = None
             self.latest_raw_w = 0
             self.latest_raw_h = 0
@@ -2354,8 +2356,10 @@ class VncScanoutClient:
                     if enc == -239:
                         if (rw <= 0 or rh_val <= 0 or rw > MAX_SCANOUT_DIM or rh_val > MAX_SCANOUT_DIM):
                             self._abort_session(s, f"invalid VNC desktop size {rw}x{rh_val}")
-                        self.width, self.height = rw, rh_val
-                        self.scanout_buf = bytearray(rw * rh_val * 4)
+                        self._invalidate_cached_frame()
+                        with self._buf_lock:
+                            self.width, self.height = rw, rh_val
+                            self.scanout_buf = bytearray(rw * rh_val * 4)
                         if is_canonical_scanout(rw, rh_val):
                             # The guest engaged the phone scanout: this session
                             # now describes the live surface.
@@ -2442,13 +2446,16 @@ class VncScanoutClient:
             s.close()
         except Exception:
             pass
-        # The session is gone: withdraw its pixels so the screen routes answer
-        # 503 instead of serving a dead session's last frame as live.
-        self._invalidate_cached_frame()
+        # Withdraw session identity before invalidating cached pixels.
         self.connected = False
+        self._invalidate_cached_frame()
 
     def _publish_frame(self, t_start):
         now = time.time()
+        with self.frame_cond:
+            if not self.connected or self._awaiting_canonical:
+                return
+            epoch = self._frame_epoch
         w, h = self.width, self.height
         is_landscape = (current_device_orientation == 'landscape')
         # WHY resync a session whose desktop is not the native portrait surface:
@@ -2498,11 +2505,13 @@ class VncScanoutClient:
             timer.cancel()
             self._pending_publish_timer = None
 
-        off_x, off_y, x2, y2 = box
+        off_x, off_y, x2, y2 = (0, 0, w, h) if is_landscape else box
         crop_w = x2 - off_x
         crop_h = y2 - off_y
 
         with self._buf_lock:
+            if (w, h) != (self.width, self.height):
+                return
             try:
                 import numpy as np
                 arr = np.frombuffer(self.scanout_buf, dtype=np.uint8).reshape((h, w, 4))
@@ -2511,7 +2520,9 @@ class VncScanoutClient:
                     crop_w, crop_h = w, h
                 else:
                     crop = arr[off_y:y2, off_x:x2]
-                rgba = crop[:, :, [2, 1, 0, 3]].tobytes()
+                rgba_arr = crop[:, :, [2, 1, 0, 3]]
+                rgba_arr[:, :, 3] = 255  # RFB padding byte is not alpha.
+                rgba = rgba_arr.tobytes()
             except Exception:
                 # Fallback pure-python slice & BGRA->RGBA
                 out = bytearray(crop_w * crop_h * 4)
@@ -2532,11 +2543,13 @@ class VncScanoutClient:
         # sequence, push megabytes down every stream and re-render the
         # monitor for zero changed pixels. Only real damage advances the
         # stream, so transport fps means visible changes per second.
-        if rgba == self._last_published_rgba:
-            return
-        self._last_published_rgba = rgba
-
         with self.frame_cond:
+            if not self.connected or self._frame_epoch != epoch or self._awaiting_canonical:
+                return
+            if (rgba == self._last_published_rgba and
+                    (crop_w, crop_h) == (self.latest_raw_w, self.latest_raw_h)):
+                return
+            self._last_published_rgba = rgba
             self.seq += 1
             self.latest_raw_rgba = rgba
             self.latest_raw_w = crop_w
@@ -2588,7 +2601,7 @@ class VncScanoutClient:
 
     def get_image_frame(self, prefer_jpeg=True):
         with self.frame_cond:
-            if not self.latest_raw_rgba:
+            if not self.connected or not self.latest_raw_rgba:
                 return None, None
             if prefer_jpeg and self.latest_jpeg:
                 return self.latest_jpeg, "image/jpeg"
@@ -2597,6 +2610,7 @@ class VncScanoutClient:
 
             w, h = self.latest_raw_w, self.latest_raw_h
             rgba = self.latest_raw_rgba
+            epoch, seq = self._frame_epoch, self.latest_raw_seq
 
         from PIL import Image
         img = Image.frombuffer("RGBA", (w, h), rgba, "raw", "RGBA", 0, 1)
@@ -2606,13 +2620,19 @@ class VncScanoutClient:
             rgb_img.save(buf, format="JPEG", quality=90)
             data = buf.getvalue()
             with self.frame_cond:
-                self.latest_jpeg = data
+                if not self.connected or epoch != self._frame_epoch:
+                    return None, None
+                if seq == self.latest_raw_seq:
+                    self.latest_jpeg = data
             return data, "image/jpeg"
         else:
             rgb_img.save(buf, format="PNG", compress_level=1)
             data = buf.getvalue()
             with self.frame_cond:
-                self.latest_png = data
+                if not self.connected or epoch != self._frame_epoch:
+                    return None, None
+                if seq == self.latest_raw_seq:
+                    self.latest_png = data
             return data, "image/png"
 
 
