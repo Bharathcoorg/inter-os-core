@@ -383,6 +383,17 @@ impl ChaCha20Poly1305 {
     ///
     /// Returns `Ok(())` on success writing plaintext to `plaintext`, or `Err(())` if authentication fails.
     /// `plaintext` length must equal `ciphertext.len()`.
+    /// Encrypts a caller-owned plaintext buffer and authenticates the ciphertext.
+    pub fn seal_in_place(
+        key: &[u8; KEY_LEN],
+        nonce: &[u8; NONCE_LEN],
+        aad: &[u8],
+        data: &mut [u8],
+    ) -> [u8; TAG_LEN] {
+        chacha20_xor(key, 1, nonce, data);
+        expected_tag(key, nonce, aad, data)
+    }
+
     pub fn decrypt(
         key: &[u8; KEY_LEN],
         nonce: &[u8; NONCE_LEN],

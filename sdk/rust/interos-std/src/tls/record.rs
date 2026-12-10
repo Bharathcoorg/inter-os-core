@@ -87,65 +87,32 @@ impl RecordCipher {
         plaintext: &[u8],
         out: &mut [u8],
     ) -> Result<usize, TlsError> {
-        let inner_len = plaintext.len() + 1; // +1 for inner ContentType byte
+        if plaintext.len() > MAX_PLAINTEXT_LEN {
+            return Err(TlsError::RecordTooLarge);
+        }
+        if !matches!(inner_type, ContentType::ApplicationData | ContentType::Handshake | ContentType::Alert) {
+            return Err(TlsError::InvalidContentType);
+        }
+        let inner_len = plaintext.len() + 1;
         let ciphertext_len = inner_len + TAG_LEN;
         let total_record_len = RECORD_HEADER_LEN + ciphertext_len;
-
         if total_record_len > out.len() {
             return Err(TlsError::BufferTooSmall);
         }
-        if inner_len > MAX_PLAINTEXT_LEN {
-            return Err(TlsError::RecordTooLarge);
-        }
-
-        // 1. Construct 5-byte outer record header (legacy TLS 1.2 framing)
-        out[0] = ContentType::ApplicationData as u8;
-        out[1..3].copy_from_slice(&TLS_LEGACY_VERSION.to_be_bytes());
-        out[3..5].copy_from_slice(&(ciphertext_len as u16).to_be_bytes());
-
-        // 2. Compute per-record nonce
+        let next_seq = self.seq.checked_add(1).ok_or(TlsError::KeyDerivationError)?;
         let nonce = compute_nonce(&self.iv, self.seq);
-        // The nonce is IV xor seq: at 2^64 records it would repeat, and
-        // repeating a nonce under AES-GCM is catastrophic. Fail closed.
-        self.seq = self
-            .seq
-            .checked_add(1)
-            .ok_or(TlsError::KeyDerivationError)?;
 
-        // 3. Prepare inner plaintext in-place inside `out`
-        // We write plaintext at out[5..5 + plaintext.len()], inner_type at out[5 + plaintext.len()]
-        let payload_start = RECORD_HEADER_LEN;
-        out[payload_start..payload_start + plaintext.len()].copy_from_slice(plaintext);
-        out[payload_start + plaintext.len()] = inner_type as u8;
-
-        // 4. AEAD encryption
-        let mut tag = [0u8; TAG_LEN];
-        let mut aad = [0u8; RECORD_HEADER_LEN];
-        aad.copy_from_slice(&out[..RECORD_HEADER_LEN]);
-
-        // Temporary scratch for ciphertext + tag
-        // Since we want zero heap allocation, we can encrypt directly or in a stack buffer.
-        // For no_std safety, we encrypt in-place chunk by chunk or using a stack buffer.
-        // Let's copy inner plaintext to a stack buffer or encrypt in place.
-        // Notice: ChaCha20Poly1305::encrypt needs separate plaintext and ciphertext buffers,
-        // or we can encrypt in place by doing it in a local buffer for small packets or chunking.
-        let mut inner_buf = [0u8; 2048];
-        if inner_len <= inner_buf.len() {
-            inner_buf[..plaintext.len()].copy_from_slice(plaintext);
-            inner_buf[plaintext.len()] = inner_type as u8;
-            ChaCha20Poly1305::encrypt(
-                &self.key,
-                &nonce,
-                &aad,
-                &inner_buf[..inner_len],
-                &mut out[payload_start..payload_start + inner_len],
-                &mut tag,
-            );
-            out[payload_start + inner_len..total_record_len].copy_from_slice(&tag);
-            Ok(total_record_len)
-        } else {
-            Err(TlsError::RecordTooLarge)
-        }
+        let (aad, body) = out[..total_record_len].split_at_mut(RECORD_HEADER_LEN);
+        aad[0] = ContentType::ApplicationData as u8;
+        aad[1..3].copy_from_slice(&TLS_LEGACY_VERSION.to_be_bytes());
+        aad[3..5].copy_from_slice(&(ciphertext_len as u16).to_be_bytes());
+        let (data, tag_out) = body.split_at_mut(inner_len);
+        data[..plaintext.len()].copy_from_slice(plaintext);
+        data[plaintext.len()] = inner_type as u8;
+        let tag = ChaCha20Poly1305::seal_in_place(&self.key, &nonce, aad, data);
+        tag_out.copy_from_slice(&tag);
+        self.seq = next_seq;
+        Ok(total_record_len)
     }
 
     /// Decrypts a TLS 1.3 record.
@@ -303,5 +270,36 @@ impl Drop for RecordCipher {
     fn drop(&mut self) {
         crate::crypto::zeroize_slice(&mut self.key);
         crate::crypto::zeroize_slice(&mut self.iv);
+    }
+}
+
+#[cfg(test)]
+mod transmit_tests {
+    use super::*;
+
+    #[test]
+    fn full_tls_fragment_round_trips_without_a_small_scratch_limit() {
+        let mut tx = RecordCipher::new([7; KEY_LEN], [3; NONCE_LEN]);
+        let mut rx = RecordCipher::new([7; KEY_LEN], [3; NONCE_LEN]);
+        let input = [0xa5; MAX_PLAINTEXT_LEN];
+        let mut wire = [0; MAX_RECORD_WIRE_LEN];
+        let mut out = [0; MAX_PROTECTED_LEN];
+        let len = tx.encrypt_record(ContentType::ApplicationData, &input, &mut wire).unwrap();
+        assert_eq!(len, MAX_RECORD_WIRE_LEN);
+        assert_eq!(rx.decrypt_record(&wire[..len], &mut out).unwrap(), (ContentType::ApplicationData, input.len()));
+        assert_eq!(&out[..input.len()], &input);
+        assert_eq!(tx.sequence_number(), 1);
+    }
+
+    #[test]
+    fn failed_transmit_does_not_consume_sequence_or_expose_plaintext() {
+        let mut tx = RecordCipher::new([7; KEY_LEN], [3; NONCE_LEN]);
+        let mut wire = [0x55; 32];
+        assert!(tx.encrypt_record(ContentType::ApplicationData, &[1; 64], &mut wire).is_err());
+        assert!(tx.encrypt_record(ContentType::ChangeCipherSpec, b"bad", &mut wire).is_err());
+        tx.seq = u64::MAX;
+        assert!(tx.encrypt_record(ContentType::ApplicationData, b"secret", &mut wire).is_err());
+        assert_eq!(wire, [0x55; 32]);
+        assert_eq!(tx.sequence_number(), u64::MAX);
     }
 }
