@@ -200,6 +200,20 @@ impl CapabilityTable {
     }
 
     pub fn authorize_object(&self, expected_type: CapabilityType, required_rights: Rights, expected_object_id: u64) -> bool {
-        self.check_targeted(expected_type, required_rights, expected_object_id as u32).is_ok()
+        self.check_targeted(expected_type, required_rights, match u32::try_from(expected_object_id) { Ok(id) => id, Err(_) => return false }).is_ok()
+    }
+}
+
+#[cfg(test)]
+mod object_identity_tests {
+    use super::*;
+
+    #[test]
+    fn wide_object_ids_cannot_alias_an_authorized_target() {
+        let mut caps = CapabilityTable::new();
+        let _ = caps.mint(CapabilityType::IpcSend, Rights::INVOKE, Some(7));
+        assert!(caps.authorize_object(CapabilityType::IpcSend, Rights::INVOKE, 7));
+        assert!(!caps.authorize_object(CapabilityType::IpcSend, Rights::INVOKE, (1u64 << 32) | 7));
+        assert!(!caps.authorize_object(CapabilityType::IpcSend, Rights::INVOKE, u64::MAX));
     }
 }
