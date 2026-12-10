@@ -41,6 +41,40 @@ pub enum SovereignIntent {
 pub struct AndroidIntentBridge;
 
 impl AndroidIntentBridge {
+    // Validate the authority before handing a web URI across the guest boundary.
+    // Keep percent escapes and user-info out of the authority to avoid divergent
+    // interpretations by the bridge and the native browser.
+    fn valid_web_authority(uri: &str) -> bool {
+        let Some(rest) = uri.strip_prefix("https://").or_else(|| uri.strip_prefix("http://")) else {
+            return false;
+        };
+        if uri.chars().any(char::is_whitespace) { return false; }
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() || authority.contains('@') || authority.contains('%') {
+            return false;
+        }
+        let (host, port) = if let Some(ip) = authority.strip_prefix('[') {
+            let Some((address, suffix)) = ip.split_once(']') else { return false; };
+            if address.parse::<core::net::Ipv6Addr>().is_err() { return false; }
+            let port = if suffix.is_empty() { None } else {
+                let Some(port) = suffix.strip_prefix(':') else { return false; };
+                Some(port)
+            };
+            (address, port)
+        } else {
+            let (host, port) = match authority.split_once(':') {
+                Some((host, port)) => (host, Some(port)),
+                None => (authority, None),
+            };
+            if host.is_empty() || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+                || host.trim_end_matches('.').split('.').any(|label| label.is_empty() || label.starts_with('-') || label.ends_with('-')) {
+                return false;
+            }
+            (host, port)
+        };
+        !host.is_empty() && port.map_or(true, |p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|n| n != 0))
+    }
+
     /// Translates an incoming Android Intent into a verified sovereign action string.
     pub fn translate_intent(intent: &AndroidIntent) -> Result<&'static str, AndroidBridgeError> {
         // Reject host-file and provider references regardless of scheme case.
@@ -62,21 +96,26 @@ impl AndroidIntentBridge {
                 {
                     Ok("INTENT_PAY")
                 } else if intent.data_uri.starts_with("http://") || intent.data_uri.starts_with("https://") {
+                    if !Self::valid_web_authority(intent.data_uri) { return Err(AndroidBridgeError::MalformedUri); }
                     Ok("INTENT_BROWSER_URL")
                 } else if intent.data_uri.starts_with("geo:") {
+                    if intent.data_uri.len() == "geo:".len() { return Err(AndroidBridgeError::MalformedUri); }
                     Ok("INTENT_MAPS_VIEW")
                 } else {
                     Err(AndroidBridgeError::UnsupportedAction)
                 }
             }
             "android.intent.action.DIAL" | "android.intent.action.CALL" => {
+                if intent.action == "android.intent.action.CALL" && intent.data_uri.is_empty() {
+                    return Err(AndroidBridgeError::MalformedUri);
+                }
                 if !intent.data_uri.is_empty() {
                     let num = if let Some(tel) = intent.data_uri.strip_prefix("tel:") {
                         tel
                     } else {
                         return Err(AndroidBridgeError::MalformedUri);
                     };
-                    if num.is_empty() || !num.chars().all(|c| c.is_ascii_digit() || c == '+' || c == '-' || c == '*' || c == '#') {
+                    if !num.bytes().any(|b| b.is_ascii_digit()) || !num.chars().all(|c| c.is_ascii_digit() || c == '+' || c == '-' || c == '*' || c == '#') {
                         return Err(AndroidBridgeError::MalformedUri);
                     }
                 }
@@ -153,6 +192,18 @@ mod tests {
 
         let bad_traversal = AndroidIntent::new("android.intent.action.VIEW", "https://example.com/../../etc/passwd");
         assert_eq!(AndroidIntentBridge::translate_intent(&bad_traversal), Err(AndroidBridgeError::SecurityViolation));
+    }
+
+    #[test]
+    fn cross_zone_web_intents_require_unambiguous_authorities() {
+        for uri in ["https://", "https:///path", "https://user@example.com", "https://%65xample.com", "https://example.com:bad", "https://example.com:0", "https://example.com/a b", "https://[broken]/"] {
+            assert_eq!(AndroidIntentBridge::translate_intent(&AndroidIntent::new("android.intent.action.VIEW", uri)), Err(AndroidBridgeError::MalformedUri));
+        }
+        for uri in ["https://example.com:443/docs", "http://[::1]:8080/", "https://example.com?q=1"] {
+            assert_eq!(AndroidIntentBridge::translate_intent(&AndroidIntent::new("android.intent.action.VIEW", uri)), Ok("INTENT_BROWSER_URL"));
+        }
+        assert_eq!(AndroidIntentBridge::translate_intent(&AndroidIntent::new("android.intent.action.CALL", "")), Err(AndroidBridgeError::MalformedUri));
+        assert_eq!(AndroidIntentBridge::translate_intent(&AndroidIntent::new("android.intent.action.DIAL", "tel:+++")), Err(AndroidBridgeError::MalformedUri));
     }
 
     #[test]
