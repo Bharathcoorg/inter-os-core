@@ -66,11 +66,11 @@ impl UnblockList {
         }
     }
 
-    pub fn push(&mut self, id: TaskId) {
-        if self.len < self.tasks.len() {
-            self.tasks[self.len] = id;
-            self.len += 1;
-        }
+    pub fn push(&mut self, id: TaskId) -> bool {
+        if self.len == self.tasks.len() { return false; }
+        self.tasks[self.len] = id;
+        self.len += 1;
+        true
     }
 
     pub fn is_empty(&self) -> bool {
@@ -99,6 +99,7 @@ impl EventReactor {
     pub fn register_interest(&mut self, task_id: TaskId, interest_mask: u32) {
         if let Some(sub) = self.subscriptions.iter_mut().find(|s| s.task_id == task_id) {
             sub.interest_mask = interest_mask;
+            sub.pending_mask &= interest_mask;
         } else {
             self.subscriptions.push(EventSubscription {
                 task_id,
@@ -141,9 +142,10 @@ impl EventReactor {
             let matched = event_mask & sub.interest_mask;
             if matched != 0 {
                 sub.pending_mask |= matched;
-                if sub.is_waiting {
+                // A full wake list defers the remaining waiters to on_tick.
+                // Their pending event and waiting flag must stay intact.
+                if sub.is_waiting && unblock.push(sub.task_id) {
                     sub.is_waiting = false;
-                    unblock.push(sub.task_id);
                 }
             }
         }
@@ -164,6 +166,7 @@ impl EventReactor {
         // Find or create subscription
         let idx = if let Some(pos) = self.subscriptions.iter().position(|s| s.task_id == task_id) {
             self.subscriptions[pos].interest_mask = interest_mask;
+            self.subscriptions[pos].pending_mask &= interest_mask;
             pos
         } else {
             self.subscriptions.push(EventSubscription {
@@ -181,11 +184,14 @@ impl EventReactor {
         if ready != 0 {
             sub.pending_mask &= !ready;
             sub.is_waiting = false;
+            sub.wait_until_tick = 0;
             return (ready, false);
         }
 
         if timeout_ticks == 0 {
-            // Non-blocking poll with no events pending
+            // Replace any earlier wait rather than leaving a stale deadline.
+            sub.is_waiting = false;
+            sub.wait_until_tick = 0;
             return (0, false);
         }
 
@@ -206,6 +212,7 @@ impl EventReactor {
             let ready = sub.pending_mask & interest_mask;
             sub.pending_mask &= !ready;
             sub.is_waiting = false;
+            sub.wait_until_tick = 0;
             ready
         } else {
             0
@@ -224,8 +231,9 @@ impl EventReactor {
                     if has_timed_out && (sub.interest_mask & EVENT_TIMER_TICK) != 0 {
                         sub.pending_mask |= EVENT_TIMER_TICK;
                     }
-                    sub.is_waiting = false;
-                    unblock.push(sub.task_id);
+                    if unblock.push(sub.task_id) {
+                        sub.is_waiting = false;
+                    }
                 }
             }
         }
@@ -333,7 +341,7 @@ pub fn on_timer_tick(current_ticks: u64) {
 
 /// Initializes the Sovereign Event Reactor subsystem and runs self-tests.
 pub fn init() {
-    let mut reactor = EVENT_REACTOR.lock();
+    let mut reactor = EventReactor::new();
     let test_task = TaskId(999);
     reactor.register_interest(test_task, EVENT_IPC_MSG | EVENT_TIMER_TICK | EVENT_SHM_READABLE);
 
@@ -359,4 +367,35 @@ pub fn init() {
 
     drop(reactor);
     serial_println!("[TEST] Sovereign Event Reactor: epoll/kqueue multi-source event dispatch & non-busy wait PASSED.");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn broadcast_overflow_keeps_remaining_waiters_pending() {
+        let mut r = EventReactor::new();
+        for id in 1..=80 {
+            assert_eq!(r.poll(TaskId(id), EVENT_IPC_MSG, 100, 1), (0, true));
+        }
+        let first = r.broadcast_event(EVENT_IPC_MSG);
+        let second = r.on_tick(2);
+        let third = r.on_tick(3);
+        assert_eq!((first.len, second.len, third.len), (32, 32, 16));
+        for id in 1..=80 {
+            assert!(!r.is_waiting(TaskId(id)));
+            assert_eq!(r.check_woken(TaskId(id), EVENT_IPC_MSG), EVENT_IPC_MSG);
+        }
+    }
+    #[test]
+    fn timeout_overflow_and_nonblocking_repoll_are_safe() {
+        let mut r = EventReactor::new();
+        for id in 1..=40 {
+            r.poll(TaskId(id), EVENT_TIMER_TICK, 1, 1);
+        }
+        assert_eq!(r.poll(TaskId(40), EVENT_TIMER_TICK, 0, 1), (0, false));
+        assert_eq!(r.on_tick(2).len, 32);
+        assert_eq!(r.on_tick(3).len, 7);
+        assert_eq!(r.check_woken(TaskId(40), EVENT_TIMER_TICK), 0);
+    }
 }
