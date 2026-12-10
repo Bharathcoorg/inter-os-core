@@ -29,7 +29,8 @@ pub use client::{
     TlsConfig, TlsStream,
 };
 pub use handshake::{
-    HandshakeClient, HandshakeState, TLS_CIPHER_CHACHA20_POLY1305_SHA256, TLS_VERSION_1_3,
+    HandshakeClient, HandshakeState, KeyExchangePolicy, TLS_CIPHER_CHACHA20_POLY1305_SHA256,
+    TLS_VERSION_1_3,
 };
 pub use record::{
     compute_nonce, ContentType, RecordCipher, MAX_PLAINTEXT_LEN, RECORD_HEADER_LEN,
@@ -62,6 +63,7 @@ pub enum TlsError {
     VerifyDataMismatch,
     IoError,
     KeyDerivationError,
+    PostQuantumKeyExchangeRequired,
     UnsupportedSignatureScheme,
     Unavailable,
 }

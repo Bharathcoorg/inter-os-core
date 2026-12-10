@@ -298,6 +298,12 @@ impl<'a> TlsClientSession<'a> {
         }
     }
 
+    /// Configures the post-quantum key-exchange policy for this TLS session.
+    pub fn with_key_exchange_policy(mut self, policy: super::KeyExchangePolicy) -> Self {
+        self.handshake.key_exchange_policy = policy;
+        self
+    }
+
     /// The reference identity this session is allowed to use, or nothing.
     ///
     /// Enforces, on every live handshake entry point (so a hand-built `TlsConfig`

@@ -115,6 +115,15 @@ const _: () = assert!(MAX_CLIENT_HELLO_BODY_LEN <= 2048);
 pub const MAX_CHAIN_DEPTH: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyExchangePolicy {
+    /// Prefer `X25519MLKEM768` (0x11EC) and permit classical `X25519` (0x001D)
+    /// fallback if the server only supports classical X25519.
+    HybridPreferredWithClassicalFallback,
+    /// Require `X25519MLKEM768` (0x11EC) and refuse classical `X25519` fallback.
+    HybridRequired,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HandshakeState {
     Initial,
     ClientHelloSent,
@@ -153,6 +162,7 @@ pub struct HandshakeClient {
     mlkem_dk: [u8; ML_KEM_768_DK_LEN],
     mlkem_ct: [u8; ML_KEM_768_CT_LEN],
     mlkem_ready: bool,
+    pub key_exchange_policy: KeyExchangePolicy,
     pub negotiated_group: u16,
     pub client_handshake_traffic_secret: [u8; 32],
     pub server_handshake_traffic_secret: [u8; 32],
@@ -176,6 +186,16 @@ pub struct HandshakeClient {
 }
 
 impl HandshakeClient {
+    pub const fn negotiated_key_exchange_is_hybrid(&self) -> bool {
+        self.negotiated_group == GROUP_X25519_MLKEM768
+    }
+
+    /// Certificate authentication currently remains classical (Ed25519/ECDSA/RSA)
+    /// even when hybrid PQ key exchange (`X25519MLKEM768`) is negotiated.
+    pub const fn authentication_is_post_quantum(&self) -> bool {
+        false
+    }
+
     /// Creates a new handshake state machine with the given client X25519 private key
     /// and fresh TRNG entropy for the ML-KEM-768 keypair.
     pub fn new(client_private_key: [u8; 32]) -> Self {
@@ -234,6 +254,7 @@ impl HandshakeClient {
             mlkem_dk,
             mlkem_ct: [0u8; ML_KEM_768_CT_LEN],
             mlkem_ready,
+            key_exchange_policy: KeyExchangePolicy::HybridPreferredWithClassicalFallback,
             negotiated_group: 0,
             client_handshake_traffic_secret: [0u8; 32],
             server_handshake_traffic_secret: [0u8; 32],
@@ -585,6 +606,9 @@ impl HandshakeClient {
                                 found_key_share = true;
                             }
                             GROUP_X25519 if key_len == X25519_KEY_LEN => {
+                                if self.key_exchange_policy == KeyExchangePolicy::HybridRequired {
+                                    return Err(TlsError::PostQuantumKeyExchangeRequired);
+                                }
                                 let candidate: [u8; 32] = ext_data[4..4 + key_len]
                                     .try_into()
                                     .map_err(|_| TlsError::BadHandshakeMessage)?;
@@ -1657,5 +1681,28 @@ mod tests {
             hs.process_server_hello(&sh_msg[..sh_len_bad]),
             Err(TlsError::BadHandshakeMessage)
         );
+    }
+
+    #[test]
+    fn hybrid_required_policy_rejects_classical_x25519_fallback() {
+        let mut hs = HandshakeClient::new_with_mlkem_seed(
+            [0x33u8; 32],
+            &[0x11u8; 32],
+            &[0x22u8; 32],
+        )
+        .unwrap();
+        hs.key_exchange_policy = KeyExchangePolicy::HybridRequired;
+        let mut ch_record = [0u8; 2060];
+        hs.encode_client_hello(&[0x44u8; 32], Some("strict.pq.test"), &mut ch_record)
+            .unwrap();
+
+        let mut sh_msg = [0u8; 256];
+        let sh_len = build_server_hello_msg(GROUP_X25519, &[0x55u8; 32], &mut sh_msg);
+        assert_eq!(
+            hs.process_server_hello(&sh_msg[..sh_len]),
+            Err(TlsError::PostQuantumKeyExchangeRequired)
+        );
+        assert!(!hs.negotiated_key_exchange_is_hybrid());
+        assert!(!hs.authentication_is_post_quantum());
     }
 }
