@@ -48,8 +48,8 @@ impl Rect {
         }
         let x0 = self.x.min(other.x);
         let y0 = self.y.min(other.y);
-        let x1 = (self.x + self.w).max(other.x + other.w);
-        let y1 = (self.y + self.h).max(other.y + other.h);
+        let x1 = self.x.saturating_add(self.w).max(other.x.saturating_add(other.w));
+        let y1 = self.y.saturating_add(self.h).max(other.y.saturating_add(other.h));
         Self {
             x: x0,
             y: y0,
@@ -64,7 +64,7 @@ impl Rect {
             (0, 0)
         } else {
             let y0 = self.y.min(max_height);
-            let y1 = (self.y + self.h).min(max_height);
+            let y1 = self.y.saturating_add(self.h).min(max_height);
             (y0, y1)
         }
     }
@@ -194,7 +194,7 @@ impl<const CAP: usize> DisplayList<CAP> {
             return;
         }
         self.damage_y0 = self.damage_y0.min(r.y);
-        self.damage_y1 = self.damage_y1.max(r.y + r.h);
+        self.damage_y1 = self.damage_y1.max(r.y.saturating_add(r.h));
         self.dirty_rect = Some(match self.dirty_rect {
             None => r,
             Some(cur) => cur.union(&r),
@@ -211,7 +211,7 @@ impl<const CAP: usize> DisplayList<CAP> {
     pub fn set_dirty_rect(&mut self, rect: Rect) {
         self.dirty_rect = Some(rect);
         self.damage_y0 = rect.y;
-        self.damage_y1 = rect.y + rect.h;
+        self.damage_y1 = rect.y.saturating_add(rect.h);
     }
 
     /// Returns the damaged vertical scanline row band `[y0, y1)` clamped to `max_height`.
@@ -316,8 +316,8 @@ impl<const CAP: usize> DisplayList<CAP> {
         if self.len >= CAP {
             return false;
         }
-        let sx = (rect.x as i32 + offset_x).max(0) as usize;
-        let sy = (rect.y as i32 + offset_y).max(0) as usize;
+        let sx = rect.x.saturating_add_signed(offset_x as isize);
+        let sy = rect.y.saturating_add_signed(offset_y as isize);
         self.update_damage(Rect::new(sx, sy, rect.w, rect.h));
         self.commands[self.len] = Some(DrawCmd::DrawShadow { rect, radius, shadow_color, offset_x, offset_y });
         self.len += 1;
@@ -635,10 +635,11 @@ impl<const CAP: usize> DisplayList<CAP> {
     /// Rasterizes horizontal scanout rows in range `[y0, y1)` across width `w` into `out`.
     pub fn rasterize_band(&self, y0: usize, y1: usize, w: usize, out: &mut [u32]) {
         let row_count = y1.saturating_sub(y0);
-        if row_count == 0 || w == 0 || out.len() < row_count * w {
+        let Some(pixel_count) = row_count.checked_mul(w) else { return; };
+        if row_count == 0 || w == 0 || out.len() < pixel_count {
             return;
         }
-        for px in out[..row_count * w].iter_mut() {
+        for px in out[..pixel_count].iter_mut() {
             *px = self.bg_color;
         }
 
@@ -648,10 +649,10 @@ impl<const CAP: usize> DisplayList<CAP> {
             match cmd {
                 DrawCmd::FillRect { rect, fill } => {
                     let ry0 = rect.y.max(y0);
-                    let ry1 = (rect.y + rect.h).min(y1);
+                    let ry1 = rect.y.saturating_add(rect.h).min(y1);
                     if ry1 <= ry0 { continue; }
                     let rx0 = rect.x.min(w);
-                    let rx1 = (rect.x + rect.w).min(w);
+                    let rx1 = rect.x.saturating_add(rect.w).min(w);
                     if rx1 <= rx0 { continue; }
 
                     for y in ry0..ry1 {
@@ -661,40 +662,40 @@ impl<const CAP: usize> DisplayList<CAP> {
                 }
                 DrawCmd::Border { rect, color, width, radius } => {
                     let ry0 = rect.y.max(y0);
-                    let ry1 = (rect.y + rect.h).min(y1);
+                    let ry1 = rect.y.saturating_add(rect.h).min(y1);
                     if ry1 <= ry0 { continue; }
                     let rx0 = rect.x.min(w);
-                    let rx1 = (rect.x + rect.w).min(w);
+                    let rx1 = rect.x.saturating_add(rect.w).min(w);
                     if rx1 <= rx0 { continue; }
-                    let bw = (*width).max(1);
+                    let bw = (*width).max(1).min(rect.w.min(rect.h));
 
                     for y in ry0..ry1 {
                         let out_row_idx = (y - y0) * w;
                         for x in rx0..rx1 {
-                            let is_outer_border = x < rect.x + bw
-                                || x >= rect.x + rect.w.saturating_sub(bw)
-                                || y < rect.y + bw
-                                || y >= rect.y + rect.h.saturating_sub(bw);
+                            let is_outer_border = x < rect.x.saturating_add(bw)
+                                || x >= rect.x.saturating_add(rect.w.saturating_sub(bw))
+                                || y < rect.y.saturating_add(bw)
+                                || y >= rect.y.saturating_add(rect.h.saturating_sub(bw));
 
-                            if *radius > 0 {
-                                let r = *radius;
-                                let is_left = x < rect.x + r;
-                                let is_right = x >= rect.x + rect.w.saturating_sub(r);
-                                let is_top = y < rect.y + r;
-                                let is_bottom = y >= rect.y + rect.h.saturating_sub(r);
+                            let r = (*radius).min(rect.w.min(rect.h) / 2).min(u16::MAX as usize);
+                            if r > 0 {
+                                let is_left = x < rect.x.saturating_add(r);
+                                let is_right = x >= rect.x.saturating_add(rect.w.saturating_sub(r));
+                                let is_top = y < rect.y.saturating_add(r);
+                                let is_bottom = y >= rect.y.saturating_add(rect.h.saturating_sub(r));
 
                                 if (is_left || is_right) && (is_top || is_bottom) {
-                                    let cx = if is_left { rect.x + r } else { rect.x + rect.w - r - 1 };
-                                    let cy = if is_top { rect.y + r } else { rect.y + rect.h - r - 1 };
-                                    let dx = (x as i32) - (cx as i32);
-                                    let dy = (y as i32) - (cy as i32);
+                                    let cx = if is_left { rect.x.saturating_add(r) } else { rect.x.saturating_add(rect.w - r - 1) };
+                                    let cy = if is_top { rect.y.saturating_add(r) } else { rect.y.saturating_add(rect.h - r - 1) };
+                                    let dx = x.abs_diff(cx).min(r + 1) as u128;
+                                    let dy = y.abs_diff(cy).min(r + 1) as u128;
                                     let dist2 = dx * dx + dy * dy;
-                                    let r_out2 = (r as i32) * (r as i32);
+                                    let r_out2 = (r as u128) * (r as u128);
                                     if dist2 > r_out2 {
                                         continue;
                                     }
                                     if r > bw {
-                                        let r_in = (r - bw) as i32;
+                                        let r_in = (r - bw) as u128;
                                         if dist2 < r_in * r_in {
                                             continue;
                                         }
@@ -711,38 +712,38 @@ impl<const CAP: usize> DisplayList<CAP> {
                 }
                 DrawCmd::Squircle { rect, fill, radius, border } => {
                     let ry0 = rect.y.max(y0);
-                    let ry1 = (rect.y + rect.h).min(y1);
+                    let ry1 = rect.y.saturating_add(rect.h).min(y1);
                     if ry1 <= ry0 { continue; }
                     let rx0 = rect.x.min(w);
-                    let rx1 = (rect.x + rect.w).min(w);
+                    let rx1 = rect.x.saturating_add(rect.w).min(w);
                     if rx1 <= rx0 { continue; }
 
                     for y in ry0..ry1 {
                         let out_row_idx = (y - y0) * w;
                         for x in rx0..rx1 {
-                            if *radius > 0 {
-                                let r = *radius;
-                                let is_left = x < rect.x + r;
-                                let is_right = x >= rect.x + rect.w.saturating_sub(r);
-                                let is_top = y < rect.y + r;
-                                let is_bottom = y >= rect.y + rect.h.saturating_sub(r);
+                            let r = (*radius).min(rect.w.min(rect.h) / 2).min(u16::MAX as usize);
+                            if r > 0 {
+                                let is_left = x < rect.x.saturating_add(r);
+                                let is_right = x >= rect.x.saturating_add(rect.w.saturating_sub(r));
+                                let is_top = y < rect.y.saturating_add(r);
+                                let is_bottom = y >= rect.y.saturating_add(rect.h.saturating_sub(r));
 
                                 if (is_left || is_right) && (is_top || is_bottom) {
-                                    let cx = if is_left { rect.x + r } else { rect.x + rect.w - r - 1 };
-                                    let cy = if is_top { rect.y + r } else { rect.y + rect.h - r - 1 };
-                                    let dx = (x as i32) - (cx as i32);
-                                    let dy = (y as i32) - (cy as i32);
+                                    let cx = if is_left { rect.x.saturating_add(r) } else { rect.x.saturating_add(rect.w - r - 1) };
+                                    let cy = if is_top { rect.y.saturating_add(r) } else { rect.y.saturating_add(rect.h - r - 1) };
+                                    let dx = x.abs_diff(cx).min(r + 1) as u128;
+                                    let dy = y.abs_diff(cy).min(r + 1) as u128;
                                     // Quartic superellipse curvature: dx^4 + dy^4 <= r^4
-                                    let dx2 = (dx * dx) as u64;
-                                    let dy2 = (dy * dy) as u64;
-                                    let r2 = (r as u64) * (r as u64);
+                                    let dx2 = dx * dx;
+                                    let dy2 = dy * dy;
+                                    let r2 = (r as u128) * (r as u128);
                                     if dx2 * dx2 + dy2 * dy2 > r2 * r2 {
                                         continue;
                                     }
                                 }
                             }
                             if let Some(b_color) = border {
-                                if x == rect.x || x == rect.x + rect.w - 1 || y == rect.y || y == rect.y + rect.h - 1 {
+                                if x == rect.x || x == rect.x.saturating_add(rect.w - 1) || y == rect.y || y == rect.y.saturating_add(rect.h - 1) {
                                     out[out_row_idx + x] = *b_color;
                                     continue;
                                 }
@@ -753,34 +754,34 @@ impl<const CAP: usize> DisplayList<CAP> {
                 }
                 DrawCmd::Rect { rect, fill, radius, border } | DrawCmd::DrawRoundedRect { rect, fill, radius, border } => {
                     let ry0 = rect.y.max(y0);
-                    let ry1 = (rect.y + rect.h).min(y1);
+                    let ry1 = rect.y.saturating_add(rect.h).min(y1);
                     if ry1 <= ry0 { continue; }
                     let rx0 = rect.x.min(w);
-                    let rx1 = (rect.x + rect.w).min(w);
+                    let rx1 = rect.x.saturating_add(rect.w).min(w);
                     if rx1 <= rx0 { continue; }
 
                     for y in ry0..ry1 {
                         let out_row_idx = (y - y0) * w;
                         for x in rx0..rx1 {
-                            if *radius > 0 {
-                                let r = *radius;
-                                let is_left = x < rect.x + r;
-                                let is_right = x >= rect.x + rect.w.saturating_sub(r);
-                                let is_top = y < rect.y + r;
-                                let is_bottom = y >= rect.y + rect.h.saturating_sub(r);
+                            let r = (*radius).min(rect.w.min(rect.h) / 2).min(u16::MAX as usize);
+                            if r > 0 {
+                                let is_left = x < rect.x.saturating_add(r);
+                                let is_right = x >= rect.x.saturating_add(rect.w.saturating_sub(r));
+                                let is_top = y < rect.y.saturating_add(r);
+                                let is_bottom = y >= rect.y.saturating_add(rect.h.saturating_sub(r));
 
                                 if (is_left || is_right) && (is_top || is_bottom) {
-                                    let cx = if is_left { rect.x + r } else { rect.x + rect.w - r - 1 };
-                                    let cy = if is_top { rect.y + r } else { rect.y + rect.h - r - 1 };
-                                    let dx = (x as i32) - (cx as i32);
-                                    let dy = (y as i32) - (cy as i32);
-                                    if dx * dx + dy * dy > (r as i32) * (r as i32) {
+                                    let cx = if is_left { rect.x.saturating_add(r) } else { rect.x.saturating_add(rect.w - r - 1) };
+                                    let cy = if is_top { rect.y.saturating_add(r) } else { rect.y.saturating_add(rect.h - r - 1) };
+                                    let dx = x.abs_diff(cx).min(r + 1) as u128;
+                                    let dy = y.abs_diff(cy).min(r + 1) as u128;
+                                    if dx * dx + dy * dy > (r as u128) * (r as u128) {
                                         continue;
                                     }
                                 }
                             }
                             if let Some(b_color) = border {
-                                if x == rect.x || x == rect.x + rect.w - 1 || y == rect.y || y == rect.y + rect.h - 1 {
+                                if x == rect.x || x == rect.x.saturating_add(rect.w - 1) || y == rect.y || y == rect.y.saturating_add(rect.h - 1) {
                                     out[out_row_idx + x] = *b_color;
                                     continue;
                                 }
@@ -792,11 +793,11 @@ impl<const CAP: usize> DisplayList<CAP> {
                 DrawCmd::Text { x, y, scale, color, bold, len, bytes } | DrawCmd::DrawGlyphRun { x, y, scale, color, bold, len, bytes } => {
                     let th = font::line_height(*scale);
                     let ty0 = (*y).max(y0);
-                    let ty1 = (*y + th).min(y1);
+                    let ty1 = y.saturating_add(th).min(y1);
                     if ty1 <= ty0 { continue; }
                     let tw = font::measure_weighted(&bytes[..*len], *scale, *bold);
                     let tx0 = (*x).min(w);
-                    let tx1 = (*x + tw).min(w);
+                    let tx1 = x.saturating_add(tw).min(w);
                     if tx1 <= tx0 { continue; }
 
                     for py in ty0..ty1 {
@@ -810,12 +811,12 @@ impl<const CAP: usize> DisplayList<CAP> {
                     }
                 }
                 DrawCmd::DrawShadow { rect, radius: _, shadow_color, offset_x, offset_y } => {
-                    let sx0 = ((rect.x as i32 + offset_x).max(0) as usize).min(w);
-                    let sy0 = (rect.y as i32 + offset_y).max(0) as usize;
+                    let sx0 = (rect.x.saturating_add_signed(*offset_x as isize)).min(w);
+                    let sy0 = rect.y.saturating_add_signed(*offset_y as isize);
                     let ry0 = sy0.max(y0);
-                    let ry1 = (sy0 + rect.h).min(y1);
+                    let ry1 = sy0.saturating_add(rect.h).min(y1);
                     if ry1 <= ry0 { continue; }
-                    let rx1 = (sx0 + rect.w).min(w);
+                    let rx1 = sx0.saturating_add(rect.w).min(w);
                     if rx1 <= sx0 { continue; }
 
                     for y in ry0..ry1 {
@@ -828,10 +829,10 @@ impl<const CAP: usize> DisplayList<CAP> {
                 DrawCmd::DrawSurface { surface_id: _, src_rect: _, dst_rect, alpha: _ }
                 | DrawCmd::Blit { surface_id: _, src_rect: _, dst_rect, alpha: _ } => {
                     let ry0 = dst_rect.y.max(y0);
-                    let ry1 = (dst_rect.y + dst_rect.h).min(y1);
+                    let ry1 = dst_rect.y.saturating_add(dst_rect.h).min(y1);
                     if ry1 <= ry0 { continue; }
                     let rx0 = dst_rect.x.min(w);
-                    let rx1 = (dst_rect.x + dst_rect.w).min(w);
+                    let rx1 = dst_rect.x.saturating_add(dst_rect.w).min(w);
                     if rx1 <= rx0 { continue; }
                 }
             }
@@ -850,10 +851,11 @@ impl<const CAP: usize> DisplayList<CAP> {
     /// Returns the half-open scanline row band `[y0, y1)` that was updated.
     pub fn rasterize_damaged(&self, out: &mut [u32], w: usize, max_height: usize) -> (usize, usize) {
         let (y0, y1) = self.damage_row_band(max_height);
-        if y0 >= y1 || w == 0 || out.len() < y1 * w {
+        let Some(end) = y1.checked_mul(w) else { return (0, 0); };
+        if y0 >= y1 || w == 0 || out.len() < end {
             return (0, 0);
         }
-        let slice = &mut out[y0 * w..y1 * w];
+        let slice = &mut out[y0 * w..end];
         self.rasterize_band(y0, y1, w, slice);
         (y0, y1)
     }
@@ -931,6 +933,22 @@ mod tests {
         assert_eq!(band[0], 0xFF000000);
         // Inside rect is white or text ink
         assert_ne!(band[15 * 100 + 20], 0xFF000000);
+    }
+
+    #[test]
+    fn rasterizer_handles_untrusted_geometry_without_wrapping() {
+        let mut dl = DisplayList::<4>::new(0);
+        assert!(dl.push_rounded_rect(Rect::new(0, 0, 4, 4), 1, usize::MAX, None));
+        assert!(dl.push_squircle(Rect::new(0, 0, 4, 4), 2, usize::MAX, None));
+        assert!(dl.push_border(Rect::new(0, 0, 4, 4), 3, usize::MAX, usize::MAX));
+        assert!(dl.push_fill_rect(Rect::new(usize::MAX - 1, 0, 10, 10), 4));
+        let mut pixels = [0u32; 16];
+        dl.rasterize_band(0, 4, 4, &mut pixels);
+        assert!(pixels.iter().any(|&p| p != 0));
+        let previous = pixels;
+        dl.rasterize_band(0, usize::MAX, 4, &mut pixels);
+        assert_eq!(pixels, previous);
+        assert_eq!(dl.rasterize_damaged(&mut pixels, usize::MAX, 4), (0, 0));
     }
 
     #[test]
