@@ -417,6 +417,8 @@ impl InterWebView {
                 self.parse_and_apply_html(html_str);
             } else {
                 self.line_count = 0;
+                self.title_len = 0;
+                self.scroll.offset = 0;
                 let text_str = core::str::from_utf8(body).unwrap_or("");
                 for line in text_str.lines() {
                     if self.line_count >= MAX_TEXT_LINES {
@@ -438,12 +440,15 @@ impl InterWebView {
 
     fn parse_and_apply_html(&mut self, html: &str) {
         self.line_count = 0;
+        self.title_len = 0;
+        self.scroll.offset = 0;
 
         // Extract title tag
         if let Some(t_start) = html.find("<title>") {
             if let Some(t_end) = html[t_start..].find("</title>") {
                 let text = &html[t_start + 7..t_start + t_end];
-                let len = text.len().min(self.title.len());
+                let mut len = text.len().min(self.title.len());
+                while !text.is_char_boundary(len) { len -= 1; }
                 self.title[..len].copy_from_slice(text.as_bytes());
                 self.title_len = len;
                 let mut title_buf = [0u8; MAX_TITLE_BYTES];
@@ -452,29 +457,33 @@ impl InterWebView {
             }
         }
 
-        // Simple line parser extracting headings and paragraphs
+        // Preserve source order across the supported block elements.
         let mut cur = html;
         while !cur.is_empty() && self.line_count < MAX_TEXT_LINES {
-            if let Some(h1_start) = cur.find("<h1>") {
-                if let Some(h1_end) = cur[h1_start..].find("</h1>") {
-                    let text = &cur[h1_start + 4..h1_start + h1_end];
-                    self.add_render_line(text.as_bytes(), true, 0xFFFFFFFF);
-                    cur = &cur[h1_start + h1_end + 5..];
-                    continue;
+            let heading = cur.find("<h1>");
+            let paragraph = cur.match_indices("<p").find_map(|(i, _)| {
+                match cur.as_bytes().get(i + 2) {
+                    Some(b'>') | Some(b' ') | Some(b'\t') | Some(b'\r') | Some(b'\n') => Some(i),
+                    _ => None,
                 }
-            }
-            if let Some(p_start) = cur.find("<p") {
-                if let Some(tag_close) = cur[p_start..].find('>') {
-                    let body_start = p_start + tag_close + 1;
-                    if let Some(p_end) = cur[body_start..].find("</p>") {
-                        let text = &cur[body_start..body_start + p_end];
-                        self.add_render_line(text.as_bytes(), false, 0xFFCCCCCC);
-                        cur = &cur[body_start + p_end + 4..];
-                        continue;
-                    }
-                }
-            }
-            break;
+            });
+            let (start, is_heading) = match (heading, paragraph) {
+                (Some(h), Some(p)) if h < p => (h, true),
+                (_, Some(p)) => (p, false),
+                (Some(h), None) => (h, true),
+                (None, None) => break,
+            };
+            let Some(tag_close) = cur[start..].find('>') else { break; };
+            let body_start = start + tag_close + 1;
+            let closing = if is_heading { "</h1>" } else { "</p>" };
+            let Some(body_end) = cur[body_start..].find(closing) else {
+                cur = &cur[body_start..];
+                continue;
+            };
+            let text = &cur[body_start..body_start + body_end];
+            self.add_render_line(text.as_bytes(), is_heading,
+                if is_heading { 0xFFFFFFFF } else { 0xFFCCCCCC });
+            cur = &cur[body_start + body_end + closing.len()..];
         }
 
         // Execute inline script if JavaScript is enabled
@@ -497,9 +506,11 @@ impl InterWebView {
     /// NOT a full modern browser engine (does not support flexbox, grid, subframes, or arbitrary DOM/CSS APIs).
     pub fn load_html(&mut self, html: &str, base_url: Option<&str>) -> Result<(), &'static str> {
         self.state = WebViewState::Loading;
+        self.current_url_len = 0;
         if let Some(base) = base_url {
             let bytes = base.as_bytes();
-            let len = bytes.len().min(self.current_url.len());
+            let mut len = bytes.len().min(self.current_url.len());
+            while !base.is_char_boundary(len) { len -= 1; }
             self.current_url[..len].copy_from_slice(&bytes[..len]);
             self.current_url_len = len;
         }
@@ -521,7 +532,10 @@ impl InterWebView {
             return;
         }
         let mut line = RenderLine::EMPTY;
-        let len = text.len().min(LINE_STR_MAX);
+        let mut len = text.len().min(LINE_STR_MAX);
+        if let Ok(valid) = core::str::from_utf8(text) {
+            while !valid.is_char_boundary(len) { len -= 1; }
+        }
         line.text[..len].copy_from_slice(&text[..len]);
         line.len = len;
         line.is_heading = is_heading;
@@ -826,6 +840,21 @@ mod tests {
         assert!(started);
         assert!(finished);
         assert!(title_changed);
+    }
+
+    #[test]
+    fn document_blocks_preserve_order_and_new_document_clears_old_metadata() {
+        let mut view = InterWebView::create_webview(WebViewConfig::default_portrait()).unwrap();
+        view.load_html("<title>Old</title><p>First</p><h1>Second</h1><p>Third</p>", Some("file:///old")).unwrap();
+        assert_eq!(view.line_count, 3);
+        assert_eq!(&view.lines[0].text[..view.lines[0].len], b"First");
+        assert_eq!(&view.lines[1].text[..view.lines[1].len], b"Second");
+        assert!(view.lines[1].is_heading);
+        assert_eq!(&view.lines[2].text[..view.lines[2].len], b"Third");
+        view.load_html("<p>New</p>", None).unwrap();
+        assert_eq!(view.title(), "Untitled");
+        assert_eq!(view.current_url(), "");
+        assert_eq!(view.scroll.offset, 0);
     }
 
     #[test]
