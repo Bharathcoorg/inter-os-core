@@ -137,6 +137,10 @@ impl TouchDigitizer {
 
         match phase {
             TouchPhase::Down => {
+                // A repeated down is not a new contact until the current one ends.
+                if self.trackers[slot_idx].is_active {
+                    return None;
+                }
                 self.active_contacts[slot_idx] = Some(contact);
                 self.trackers[slot_idx] = SlotTracker {
                     start_x: x,
@@ -201,6 +205,9 @@ impl TouchDigitizer {
 
     /// Convenience helper for direct single-touch screen tap.
     pub fn tap_screen(&mut self, x: u32, y: u32) -> Option<TouchGesture> {
+        if self.trackers[0].is_active {
+            return None;
+        }
         self.update_touch(0, x, y, 512, TouchPhase::Down);
         self.update_touch(0, x, y, 0, TouchPhase::Up)
     }
@@ -222,6 +229,19 @@ mod tests {
         assert_eq!(d.update_touch(0, 50, 50, 0, TouchPhase::Up),
             Some(TouchGesture::Release { x: 50, y: 50 }));
         assert_eq!(d.total_taps_detected, 0);
+    }
+    #[test]
+    fn duplicate_down_and_synthetic_tap_cannot_reset_an_active_drag() {
+        let mut d = TouchDigitizer::new();
+        d.update_touch(0, 50, 50, 512, TouchPhase::Down);
+        d.update_touch(0, 100, 50, 512, TouchPhase::Move);
+        assert_eq!(d.update_touch(0, 100, 50, 512, TouchPhase::Down), None);
+        assert_eq!(d.tap_screen(100, 50), None);
+        assert_eq!(d.active_touch_count(), 1);
+        assert_eq!(d.update_touch(0, 100, 50, 0, TouchPhase::Up),
+            Some(TouchGesture::Release { x: 100, y: 50 }));
+        assert_eq!(d.total_taps_detected, 0);
+        assert_eq!(d.tap_screen(100, 50), Some(TouchGesture::Tap { x: 100, y: 50 }));
     }
     #[test]
     fn edge_release_and_extreme_coordinates_do_not_alias_or_overflow() {
