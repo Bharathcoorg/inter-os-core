@@ -3139,8 +3139,151 @@ fn handle_search_ipc(
     }
 }
 
-static mut AGENT_FILE_BUF: [u8; std::companion::COMPANION_STORAGE_BUDGET_MAX as usize] = [0u8; 65536];
-static mut AGENT_SLOT_B_BUF: [u8; std::companion::COMPANION_STORAGE_BUDGET_MAX as usize] = [0u8; 65536];
+// The opaque AEAD operation currently admits at most 1024 record bytes.
+const AGENT_RECORD_BYTES: usize = std::companion::COMPANION_HEADER_SIZE + 1024;
+
+fn read_agent_file(path: &str, out: &mut [u8]) -> Result<Option<usize>, ()> {
+    let fd = match std::fs_open(path, std::FS_READ) {
+        Ok(fd) => fd,
+        Err(-8) => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    let result = (|| {
+        let mut pos = 0;
+        while pos < out.len() {
+            let n = std::fs_read(fd, &mut out[pos..]).map_err(|_| ())?;
+            if n == 0 { return Ok(Some(pos)); }
+            if n > out.len() - pos { return Err(()); }
+            pos += n;
+        }
+        let mut extra = [0u8; 1];
+        if std::fs_read(fd, &mut extra).map_err(|_| ())? != 0 { return Err(()); }
+        Ok(Some(pos))
+    })();
+    std::fs_close(fd).map_err(|_| ())?;
+    result
+}
+
+fn write_agent_file(path: &str, bytes: &[u8]) -> Result<(), ()> {
+    if bytes.is_empty() { return Err(()); }
+    let fd = std::fs_open(path, std::FS_WRITE).map_err(|_| ())?;
+    let written = std::fs_write(fd, bytes) == Ok(bytes.len());
+    let synced = written && std::fs_fsync(fd).is_ok();
+    let closed = std::fs_close(fd).is_ok();
+    if synced && closed { Ok(()) } else { Err(()) }
+}
+
+fn agent_record_len(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < std::companion::COMPANION_HEADER_SIZE
+        || bytes[..4] != std::companion::COMPANION_FORMAT_MAGIC
+    { return None; }
+    let payload = u32::from_le_bytes(bytes[24..28].try_into().ok()?) as usize;
+    let len = std::companion::COMPANION_HEADER_SIZE.checked_add(payload)?;
+    if len > AGENT_RECORD_BYTES || len > bytes.len() { return None; }
+    // Earlier overwrites did not truncate files. Only the exact authenticated
+    // record prefix is used, never stale bytes remaining after it.
+    Some(len)
+}
+
+struct AgentJournalRecord {
+    state: std::companion::CompanionState,
+    len: u32,
+    crc: u32,
+}
+
+fn read_agent_record(path: &str, uid: u32, floor: u64, handle: std::keystore::KeyHandle)
+    -> Result<Option<AgentJournalRecord>, ()>
+{
+    let mut bytes = [0u8; AGENT_RECORD_BYTES];
+    let Some(n) = read_agent_file(path, &mut bytes)? else { return Ok(None); };
+    let len = agent_record_len(&bytes[..n]).ok_or(())?;
+    let mut state = std::companion::CompanionState::new();
+    state.deserialize_encrypted_for_user_with_handle(
+        handle, &bytes[..len], uid, floor, std::ai::SERVICE_KEYSTORE_TASK_ID,
+    )?;
+    let crc = std::companion::crc32(&bytes[..len]);
+    std::companion::secure_zero(&mut bytes);
+    Ok(Some(AgentJournalRecord { state, len: len as u32, crc }))
+}
+
+fn agent_marker_matches(
+    marker: &std::companion::SlotMarker, uid: u32, floor: u64, generation: u64,
+    len: u32, crc: u32,
+) -> bool {
+    marker.user_id == uid && marker.generation >= floor
+        && marker.generation == generation && marker.record_len == len
+        && marker.payload_crc32 == crc
+}
+
+/// Recover the committed slot first; use the highest authenticated generation
+/// only when its marker cannot be validated. Never initialize empty memory
+/// over a corrupt existing journal.
+fn recover_agent_journal(
+    state: &mut std::companion::CompanionState, uid: u32,
+    handle: std::keystore::KeyHandle,
+) -> Result<u8, ()> {
+    let mut p = [0u8; 64];
+    let mut floor_bytes = [0u8; 8];
+    let floor = match read_agent_file(std::companion::companion_user_gen_path(uid, &mut p)?, &mut floor_bytes)? {
+        Some(8) => u64::from_le_bytes(floor_bytes),
+        None => 0,
+        _ => return Err(()),
+    };
+    let mut marker_bytes = [0u8; 32];
+    let marker_read = read_agent_file(
+        std::companion::companion_user_marker_path(uid, &mut p)?, &mut marker_bytes,
+    );
+    let marker = if marker_read == Ok(Some(32)) {
+        std::companion::SlotMarker::deserialize(&marker_bytes).ok()
+    } else { None };
+    let mut a = read_agent_record(std::companion::companion_user_slot_a_path(uid, &mut p)?, uid, floor, handle);
+    let mut b = read_agent_record(std::companion::companion_user_slot_b_path(uid, &mut p)?, uid, floor, handle);
+    let ar = a.as_ref().ok().and_then(|r| r.as_ref());
+    let br = b.as_ref().ok().and_then(|r| r.as_ref());
+    let marked = marker.as_ref().and_then(|m| {
+        let record = if m.active_slot == b'A' { ar } else { br }?;
+        agent_marker_matches(m, uid, floor, record.state.generation, record.len, record.crc)
+            .then_some(m.active_slot)
+    });
+    let selected = marked.or_else(|| match (ar, br) {
+        (Some(x), Some(y)) => Some(if x.state.generation >= y.state.generation { b'A' } else { b'B' }),
+        (Some(_), None) => Some(b'A'),
+        (None, Some(_)) => Some(b'B'),
+        _ => None,
+    });
+    if let Some(slot) = selected {
+        let record = if slot == b'A' { a.as_mut().ok().and_then(Option::take) }
+            else { b.as_mut().ok().and_then(Option::take) }.ok_or(())?;
+        if let Ok(Some(mut other)) = a { other.state.wipe_in_memory_plaintext(); }
+        if let Ok(Some(mut other)) = b { other.state.wipe_in_memory_plaintext(); }
+        state.wipe_in_memory_plaintext();
+        *state = record.state;
+        return Ok(slot);
+    }
+    if !matches!(a, Ok(None)) || !matches!(b, Ok(None)) || marker_read != Ok(None) || floor != 0 {
+        return Err(());
+    }
+    if let Some(record) = read_agent_record(
+        std::companion::companion_user_storage_path(uid, &mut p)?, uid, 0, handle,
+    )? {
+        state.wipe_in_memory_plaintext();
+        *state = record.state;
+    }
+    Ok(b'A')
+}
+
+#[cfg(test)]
+#[test]
+fn agent_journal_marker_requires_exact_authenticated_record_identity() {
+    let marker = std::companion::SlotMarker::new(b'A', 7, 1000, 64, 0x1234);
+    assert!(agent_marker_matches(&marker, 1000, 6, 7, 64, 0x1234));
+    assert!(!agent_marker_matches(&marker, 1001, 6, 7, 64, 0x1234));
+    assert!(!agent_marker_matches(&marker, 1000, 8, 7, 64, 0x1234));
+    assert!(!agent_marker_matches(&marker, 1000, 6, 8, 64, 0x1234));
+    assert!(!agent_marker_matches(&marker, 1000, 6, 7, 65, 0x1234));
+    assert!(!agent_marker_matches(&marker, 1000, 6, 7, 64, 0x1235));
+}
+
 
 fn is_authorized_agent_admin(sender_task_id: u64) -> bool {
     if sender_task_id == 0 {
@@ -3226,7 +3369,6 @@ fn populate_default_installed_tools(registry: &mut std::appmcp::DynamicToolRegis
 /// Owns the user's CompanionState (preferences, routines, corrections, tool stats),
 /// AppMCP dynamic tool dispatch, interactive execution plans, lock sanitization,
 /// and privacy modes.
-#[allow(static_mut_refs)]
 pub fn run_agent() -> ! {
     let _ = std::log("[agentd] userspace Companion & Agent runtime daemon online.");
     set_liveness_service_id(std::ai::SERVICE_AGENT);
@@ -3247,140 +3389,14 @@ pub fn run_agent() -> ! {
         state.user_id = uid;
     }
 
-    // Sole custody of master secret root belongs to keystored. Ordinary services query keystored.
-    let enc_handle = if uid > 0 {
-        std::keystore::keystore_derive_key(
-            std::ai::SERVICE_KEYSTORE_TASK_ID,
-            std::keystore::DOMAIN_COMPANION,
-            std::keystore::RIGHT_ENCRYPT | std::keystore::RIGHT_DECRYPT,
-            b"companion_state",
-        ).ok()
-    } else {
-        None
-    };
-    if enc_handle.is_none() {
-        state.set_locked(true);
-    }
-
-    let mut marker_buf = [0u8; 64];
-    let mut slot_a_buf = [0u8; 64];
-    let mut slot_b_buf = [0u8; 64];
+    let mut enc_handle = None;
     let mut active_slot = b'A';
-
-    let marker_path = std::companion::companion_user_marker_path(uid, &mut marker_buf).ok();
-    let slot_a_path = std::companion::companion_user_slot_a_path(uid, &mut slot_a_buf).ok();
-    let slot_b_path = std::companion::companion_user_slot_b_path(uid, &mut slot_b_buf).ok();
-
-    let mut loaded = false;
-
-    // Read generation.meta to establish anti-rollback minimum generation
-    let mut min_expected_gen = 0u64;
-    let mut gen_buf = [0u8; 64];
-    if uid > 0 {
-        if let Ok(gpath) = std::companion::companion_user_gen_path(uid, &mut gen_buf) {
-            if let Ok(gh) = std::fs_open(gpath, std::FS_READ) {
-                let mut graw = [0u8; 8];
-                if let Ok(n) = std::fs_read(gh, &mut graw) {
-                    if n == 8 {
-                        min_expected_gen = u64::from_le_bytes(graw);
-                    }
-                }
-                let _ = std::fs_close(gh);
-            }
-        }
-    }
-
-    // 1. Two-Slot Journal: check marker first if authenticated and handle is present
-    if let (Some(handle), true) = (enc_handle.as_ref(), uid > 0) {
-        if let Some(mpath) = marker_path {
-            let mut mraw = [0u8; 32];
-            if let Ok(h) = std::fs_open(mpath, std::FS_READ) {
-                let n = std::fs_read(h, &mut mraw).unwrap_or(0);
-                let _ = std::fs_close(h);
-                if n == 32 {
-                    if let Ok(marker) = std::companion::SlotMarker::deserialize(&mraw) {
-                        if marker.user_id == uid && marker.generation >= min_expected_gen {
-                            let target_path = if marker.active_slot == b'B' { slot_b_path } else { slot_a_path };
-                            if let Some(p) = target_path {
-                                if let Ok(h) = std::fs_open(p, std::FS_READ) {
-                                    let bytes = unsafe { std::fs_read(h, &mut AGENT_FILE_BUF).unwrap_or(0) };
-                                    let _ = std::fs_close(h);
-                                    if bytes > 0 && bytes == marker.record_len as usize {
-                                        let crc = unsafe { std::companion::crc32(&AGENT_FILE_BUF[..bytes]) };
-                                        if crc == marker.payload_crc32 {
-                                            if unsafe { state.deserialize_encrypted_for_user_with_handle(*handle, &AGENT_FILE_BUF[..bytes], uid, marker.generation, std::ai::SERVICE_KEYSTORE_TASK_ID).is_ok() } {
-                                                active_slot = marker.active_slot;
-                                                loaded = true;
-                                                let _ = std::log("[agentd] companion two-slot journal state loaded and verified via keystore.");
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if !loaded {
-            // 2. Fallback: inspect both slots and select highest valid generation >= min_expected_gen
-            let mut best_gen = min_expected_gen;
-            let mut best_slot = None;
-            if let Some(pa) = slot_a_path {
-                if let Ok(h) = std::fs_open(pa, std::FS_READ) {
-                    let bytes = unsafe { std::fs_read(h, &mut AGENT_FILE_BUF).unwrap_or(0) };
-                    let _ = std::fs_close(h);
-                    if bytes > 0 {
-                        let mut test_state = std::companion::CompanionState::new();
-                        if unsafe { test_state.deserialize_encrypted_for_user_with_handle(*handle, &AGENT_FILE_BUF[..bytes], uid, min_expected_gen, std::ai::SERVICE_KEYSTORE_TASK_ID).is_ok() } {
-                            best_gen = test_state.generation;
-                            best_slot = Some(b'A');
-                        }
-                    }
-                }
-            }
-            if let Some(pb) = slot_b_path {
-                if let Ok(h) = std::fs_open(pb, std::FS_READ) {
-                    let bytes = unsafe { std::fs_read(h, &mut AGENT_SLOT_B_BUF).unwrap_or(0) };
-                    let _ = std::fs_close(h);
-                    if bytes > 0 {
-                        let mut test_state = std::companion::CompanionState::new();
-                        if unsafe { test_state.deserialize_encrypted_for_user_with_handle(*handle, &AGENT_SLOT_B_BUF[..bytes], uid, min_expected_gen, std::ai::SERVICE_KEYSTORE_TASK_ID).is_ok() } {
-                            if test_state.generation > best_gen || best_slot.is_none() {
-                                best_gen = test_state.generation;
-                                best_slot = Some(b'B');
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(slot) = best_slot {
-                active_slot = slot;
-                let src = if slot == b'B' { unsafe { &AGENT_SLOT_B_BUF } } else { unsafe { &AGENT_FILE_BUF } };
-                let _ = state.deserialize_encrypted_for_user_with_handle(*handle, src, uid, best_gen, std::ai::SERVICE_KEYSTORE_TASK_ID);
-                loaded = true;
-            }
-        }
-
-        if !loaded {
-            // 3. Legacy path fallback
-            let mut path_buf = [0u8; 64];
-            if let Ok(user_path) = std::companion::companion_user_storage_path(uid, &mut path_buf) {
-                if let Ok(handle_fd) = std::fs_open(user_path, std::FS_READ) {
-                    let bytes = unsafe { std::fs_read(handle_fd, &mut AGENT_FILE_BUF).unwrap_or(0) };
-                    let _ = std::fs_close(handle_fd);
-                    if bytes > 0 {
-                        let _ = state.deserialize_encrypted_for_user_with_handle(*handle, unsafe { &AGENT_FILE_BUF[..bytes] }, uid, min_expected_gen, std::ai::SERVICE_KEYSTORE_TASK_ID);
-                    }
-                }
-            }
-        }
-    }
-
-    let _ = std::log("[agentd] journal recovery: crash-safe: yes | authenticated integrity: yes | hardware-backed anti-rollback: no");
-
     let mut nonce_gen = std::companion::NonceGenerator::new(uid, state.generation);
+    let mut reload_needed = true;
+    let mut explicit_lock = false;
+    state.set_locked(true);
+    let mut last_recovery_attempt = None;
+    let mut journal_buf = [0u8; AGENT_RECORD_BYTES];
 
     let mut rx_buf = [0u8; 1024];
     let mut tx_buf = [0u8; 1024];
@@ -3389,33 +3405,80 @@ pub fn run_agent() -> ! {
     loop {
         let _ = std::service_heartbeat(std::ai::SERVICE_AGENT);
         if !bound_user_unlocked(uid) {
-            invalidate_agent_session(&mut state, &mut tool_registry);
+            if !state.is_locked || !reload_needed {
+                invalidate_agent_session(&mut state, &mut tool_registry);
+            }
+            reload_needed = true;
+            explicit_lock = false;
+            last_recovery_attempt = None;
             std::companion::secure_zero(&mut rx_buf);
             std::companion::secure_zero(&mut tx_buf);
+        } else if reload_needed && !explicit_lock {
+            if let Ok(now) = std::get_ticks() {
+                if last_recovery_attempt.map_or(true, |last: u64| now.saturating_sub(last) >= 1000) {
+                    last_recovery_attempt = Some(now);
+                    if enc_handle.is_none() {
+                        enc_handle = std::keystore::keystore_derive_key(
+                            std::ai::SERVICE_KEYSTORE_TASK_ID, std::keystore::DOMAIN_COMPANION,
+                            std::keystore::RIGHT_ENCRYPT | std::keystore::RIGHT_DECRYPT,
+                            b"companion_state",
+                        ).ok();
+                    }
+                    if let Some(handle) = enc_handle {
+                        let previous_generation = state.generation;
+                        if let Ok(slot) = recover_agent_journal(&mut state, uid, handle) {
+                            if let Some(generation) = state.generation.max(previous_generation).checked_add(1) {
+                                if bound_user_unlocked(uid) {
+                                    state.generation = generation;
+                                    state.set_locked(false);
+                                    active_slot = slot;
+                                    reload_needed = false;
+                                    nonce_gen = std::companion::NonceGenerator::new(uid, generation);
+                                    let _ = std::log("[agentd] companion journal ready; hardware-backed anti-rollback unavailable.");
+                                }
+                            }
+                        }
+                        if reload_needed { state.set_locked(true); }
+                    }
+                }
+            }
         }
 
         if let Some(_) = ipc_slot {
             if let Ok((sender_task_id, msg_type, len)) = std::ipc::receive_any(&mut rx_buf) {
                 if len > 0 {
-                    handle_agent_ipc(
-                        sender_task_id,
-                        msg_type,
-                        &rx_buf[..len],
-                        &mut state,
-                        &mut tool_registry,
-                        &mut tx_buf,
-                    );
-                }
-            } else if let Ok(len) = std::ipc_recv(&mut rx_buf) {
-                if len > 0 {
-                    handle_agent_ipc(
-                        0,
-                        0,
-                        &rx_buf[..len],
-                        &mut state,
-                        &mut tool_registry,
-                        &mut tx_buf,
-                    );
+                    // A lock notification can arrive before the kernel lock.
+                    // Hold it until an actual lock/unlock or an authenticated
+                    // unlock notification; do not reopen memory in between.
+                    if reload_needed {
+                        let lock_notice = msg_type == std::ai::MSG_TYPE_COMPANION_QUERY
+                            && len == 2 && rx_buf[0] == 1 && rx_buf[1] <= 1
+                            && is_authorized_agent_admin(sender_task_id);
+                        if lock_notice && rx_buf[1] == 1 {
+                            explicit_lock = bound_user_unlocked(uid);
+                            emit_agent_ack(sender_task_id, msg_type, 0, b"LOCK_ACK", &mut tx_buf);
+                        } else {
+                            if lock_notice && rx_buf[1] == 0 && bound_user_unlocked(uid) {
+                                explicit_lock = false;
+                                last_recovery_attempt = None;
+                            }
+                            emit_agent_ack(sender_task_id, msg_type, 4, b"MEMORY_UNAVAILABLE", &mut tx_buf);
+                        }
+                    } else {
+                        handle_agent_ipc(
+                            sender_task_id,
+                            msg_type,
+                            &rx_buf[..len],
+                            &mut state,
+                            &mut tool_registry,
+                            &mut tx_buf,
+                        );
+                        if state.is_locked {
+                            reload_needed = true;
+                            explicit_lock = bound_user_unlocked(uid);
+                            last_recovery_attempt = None;
+                        }
+                    }
                 }
             }
         }
@@ -3424,56 +3487,60 @@ pub fn run_agent() -> ! {
             if let Ok(ticks) = std::get_ticks() {
                 if ticks.saturating_sub(last_save_tick) >= 30_000 {
                     last_save_tick = ticks;
-                    if let (Some(handle), true) = (enc_handle.as_ref(), uid > 0) {
-                        if bound_user_unlocked(uid) && !state.is_locked
-                            && !state.is_private_session
+                    let pending_plan = state.active_plan.as_ref().is_some_and(|plan| {
+                        matches!(plan.status, std::companion::PlanStatus::Proposed
+                            | std::companion::PlanStatus::AwaitingConsent
+                            | std::companion::PlanStatus::Running)
+                    });
+                    if let Some(handle) = enc_handle {
+                        if !reload_needed && bound_user_unlocked(uid) && !state.is_locked
+                            && !state.is_private_session && !pending_plan
                             && state.learning_mode != std::companion::LearningMode::Disabled
                             && state.learning_mode != std::companion::LearningMode::Off
                         {
-                            let next_slot = if active_slot == b'A' { b'B' } else { b'A' };
-                            let target_path = if next_slot == b'B' { slot_b_path } else { slot_a_path };
-                            if let Some(tpath) = target_path {
-                                state.generation = state.generation.saturating_add(1);
-                                if let Ok(nonce) = nonce_gen.next_nonce() {
-                                    if let Ok(enc_len) = unsafe { state.serialize_encrypted_with_handle(*handle, &nonce, &mut AGENT_FILE_BUF, std::ai::SERVICE_KEYSTORE_TASK_ID) } {
-                                        if enc_len <= std::companion::COMPANION_STORAGE_BUDGET_MAX as usize {
-                                            if let Ok(handle) = std::fs_open(tpath, std::FS_WRITE) {
-                                                let _ = unsafe { std::fs_write(handle, &AGENT_FILE_BUF[..enc_len]) };
-                                                let _ = std::fs_fsync(handle);
-                                                let _ = std::fs_close(handle);
-
-                                                let payload_crc = unsafe { std::companion::crc32(&AGENT_FILE_BUF[..enc_len]) };
-                                                if let Some(mpath) = marker_path {
-                                                    let marker = std::companion::SlotMarker::new(
-                                                        next_slot,
-                                                        state.generation,
-                                                        uid,
-                                                        enc_len as u32,
-                                                        payload_crc,
-                                                    );
-                                                    let mut mbytes = [0u8; 32];
-                                                    marker.serialize(&mut mbytes);
-                                                    if let Ok(mh) = std::fs_open(mpath, std::FS_WRITE) {
-                                                        let _ = std::fs_write(mh, &mbytes);
-                                                        let _ = std::fs_fsync(mh);
-                                                        let _ = std::fs_close(mh);
-                                                        active_slot = next_slot;
-                                                    }
-                                                }
-
-                                                let mut gen_buf = [0u8; 64];
-                                                if let Ok(gpath) = std::companion::companion_user_gen_path(uid, &mut gen_buf) {
-                                                    if let Ok(gh) = std::fs_open(gpath, std::FS_WRITE) {
-                                                        let gen_bytes = state.generation.to_le_bytes();
-                                                        let _ = std::fs_write(gh, &gen_bytes);
-                                                        let _ = std::fs_fsync(gh);
-                                                        let _ = std::fs_close(gh);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
+                            let result = (|| {
+                                state.generation = state.generation.checked_add(1).ok_or(())?;
+                                let nonce = nonce_gen.next_nonce()?;
+                                let len = state.serialize_encrypted_with_handle(
+                                    handle, &nonce, &mut journal_buf, std::ai::SERVICE_KEYSTORE_TASK_ID,
+                                )?;
+                                if len == 0 || len > journal_buf.len() || !bound_user_unlocked(uid) {
+                                    return Err(());
                                 }
+                                let next_slot = if active_slot == b'A' { b'B' } else { b'A' };
+                                let mut path = [0u8; 64];
+                                let target = if next_slot == b'A' {
+                                    std::companion::companion_user_slot_a_path(uid, &mut path)?
+                                } else {
+                                    std::companion::companion_user_slot_b_path(uid, &mut path)?
+                                };
+                                // Only the inactive slot may be removed to ensure exact length.
+                                match std::fs_unlink(target) {
+                                    Ok(()) | Err(-8) => {}
+                                    Err(_) => return Err(()),
+                                }
+                                write_agent_file(target, &journal_buf[..len])?;
+                                if !bound_user_unlocked(uid) { return Err(()); }
+                                let marker = std::companion::SlotMarker::new(
+                                    next_slot, state.generation, uid, len as u32,
+                                    std::companion::crc32(&journal_buf[..len]),
+                                );
+                                let mut marker_bytes = [0u8; 32];
+                                marker.serialize(&mut marker_bytes);
+                                write_agent_file(
+                                    std::companion::companion_user_marker_path(uid, &mut path)?,
+                                    &marker_bytes,
+                                )?;
+                                // Publish the floor only after the slot and marker are durable.
+                                active_slot = next_slot;
+                                write_agent_file(
+                                    std::companion::companion_user_gen_path(uid, &mut path)?,
+                                    &state.generation.to_le_bytes(),
+                                )
+                            })();
+                            std::companion::secure_zero(&mut journal_buf);
+                            if result.is_err() {
+                                let _ = std::log("[agentd] companion journal write not confirmed.");
                             }
                         }
                     }
