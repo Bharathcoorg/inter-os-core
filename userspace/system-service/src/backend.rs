@@ -1182,6 +1182,8 @@ pub struct NativeGgufBackend {
     pub sessions: [BackendSessionRecord; MAX_SESSIONS],
     next_model_handle: u64,
     next_session_id: u64,
+    kv_cache: Option<crate::inference::KvCache>,
+    kv_sha256: [u8; 32],
 }
 
 impl NativeGgufBackend {
@@ -1210,6 +1212,8 @@ impl NativeGgufBackend {
             }; MAX_SESSIONS],
             next_model_handle: 1,
             next_session_id: 1,
+            kv_cache: None,
+            kv_sha256: [0u8; 32],
         }
     }
 
@@ -1415,6 +1419,8 @@ impl InferenceBackend for NativeGgufBackend {
         if input.is_empty() {
             return Ok(());
         }
+        let mut model_sha256 = model.sha256;
+        let _ = &mut model_sha256;
         let source_path = core::str::from_utf8(&model.source[..model.source_len])
             .map_err(|_| BackendError::InvalidModel)?;
 
@@ -1494,10 +1500,30 @@ impl InferenceBackend for NativeGgufBackend {
         let cancelled_flag = core::sync::atomic::AtomicBool::new(false);
         let is_cancelled = || cancelled_flag.load(core::sync::atomic::Ordering::Relaxed);
 
-        let ran = crate::weights::run_generative_model(
+        let needs_new_cache = self.kv_sha256 != model_sha256
+            || !self
+                .kv_cache
+                .as_ref()
+                .is_some_and(|c| c.matches_config(&config));
+        if needs_new_cache {
+            self.kv_cache = match crate::inference::KvCache::new(&config) {
+                Ok(c) => {
+                    self.kv_sha256 = model_sha256;
+                    Some(c)
+                }
+                Err(_) => {
+                    let _ = std::fs_close(fd);
+                    return Err(BackendError::InsufficientResources);
+                }
+            };
+        }
+        let kv_cache = self.kv_cache.as_mut().ok_or(BackendError::InsufficientResources)?;
+
+        let ran = crate::weights::run_generative_model_with_kv_cache(
             &mut reader,
             &config,
             tokens,
+            kv_cache,
             max_new_tokens,
             temperature,
             &is_cancelled,
@@ -1559,6 +1585,8 @@ impl InferenceBackend for NativeGgufBackend {
         if !model.capabilities.contains(CapabilitySet::TEXT_EMBEDDING) {
             return Err(BackendError::Unsupported);
         }
+        let mut model_sha256 = model.sha256;
+        let _ = &mut model_sha256;
         let source_path = core::str::from_utf8(&model.source[..model.source_len])
             .map_err(|_| BackendError::InvalidModel)?;
 
@@ -1610,6 +1638,10 @@ impl InferenceBackend for NativeGgufBackend {
             if crate::get_resident_model_cache(source_path).is_some() {
                 crate::invalidate_resident_model_cache();
             }
+        }
+        if rec.sha256 == self.kv_sha256 {
+            self.kv_cache = None;
+            self.kv_sha256 = [0u8; 32];
         }
         *rec = LoadedModelRecord::default();
         for s in &mut self.sessions {
@@ -1731,6 +1763,8 @@ impl NativeLiteRtLmBackend {
         if output.len() < 512 {
             return Err(BackendError::InsufficientResources);
         }
+        let mut model_sha256 = model.sha256;
+        let _ = &mut model_sha256;
         let source_path = core::str::from_utf8(&model.source[..model.source_len])
             .map_err(|_| BackendError::InvalidModel)?;
 
@@ -2013,6 +2047,8 @@ impl InferenceBackend for NativeLiteRtLmBackend {
         let model_handle = self.sessions[sess_idx].model_handle;
         let model = self.models.iter().find(|m| m.active && m.handle == model_handle)
             .ok_or(BackendError::InvalidModel)?;
+        let mut model_sha256 = model.sha256;
+        let _ = &mut model_sha256;
         let source_path = core::str::from_utf8(&model.source[..model.source_len])
             .map_err(|_| BackendError::InvalidModel)?;
 

@@ -2711,6 +2711,34 @@ pub fn run_generative_model<S: PositionRead>(
     max_new_tokens: usize,
     temperature: f32,
     is_cancelled: &impl Fn() -> bool,
+    on_token: impl FnMut(u32, RunMeasurement) -> bool,
+) -> Result<usize, LoadError> {
+    if prompt_tokens.is_empty() {
+        return Ok(0);
+    }
+    config.check_scratch_budget()?;
+    let mut kv_cache = KvCache::new(config)?;
+    run_generative_model_with_kv_cache(
+        reader,
+        config,
+        prompt_tokens,
+        &mut kv_cache,
+        max_new_tokens,
+        temperature,
+        is_cancelled,
+        on_token,
+    )
+}
+
+/// Streamed generative execution reusing any matching prefix in `kv_cache`.
+pub fn run_generative_model_with_kv_cache<S: PositionRead>(
+    reader: &mut WeightReader<S>,
+    config: &ModelConfig,
+    prompt_tokens: &[u32],
+    kv_cache: &mut KvCache,
+    max_new_tokens: usize,
+    temperature: f32,
+    is_cancelled: &impl Fn() -> bool,
     mut on_token: impl FnMut(u32, RunMeasurement) -> bool,
 ) -> Result<usize, LoadError> {
     let head_source = reader
@@ -2718,6 +2746,9 @@ pub fn run_generative_model<S: PositionRead>(
         .ok_or(InferenceError::ModelDeclaration("output.weight", None, 0))?;
     if prompt_tokens.is_empty() {
         return Ok(0);
+    }
+    if !kv_cache.matches_config(config) {
+        return Err(InferenceError::BufferTooSmall.into());
     }
     config.check_scratch_budget()?;
 
@@ -2754,9 +2785,8 @@ pub fn run_generative_model<S: PositionRead>(
         (bound / per_row).clamp(1, 1024) as u32
     };
     let mut scratch = Scratch::new(config)?;
-    let mut kv_cache = KvCache::new(config)?;
     #[cfg(not(test))]
-    let _ = interos_std::log("[aid] transformer: the scratch and the KV cache are allocated.");
+    let _ = interos_std::log("[aid] transformer: the scratch and the KV cache are ready.");
     let mut row: Vec<u8> = Vec::new();
     let scale = f32_sqrt(h_dim as f32);
 
@@ -2801,7 +2831,12 @@ pub fn run_generative_model<S: PositionRead>(
     // one block at a time. A prompt longer than the declared sequence is cut to it
     // by the model's own limit, exactly as `inference::generate` cuts it.
     let prefill_len = prompt_tokens.len().min(config.seq_len);
-    for pos in 0..prefill_len {
+    let mut reuse_len = kv_cache.common_prefix_len(&prompt_tokens[..prefill_len]);
+    if reuse_len == prefill_len && reuse_len > 0 {
+        reuse_len -= 1;
+    }
+    kv_cache.truncate(reuse_len);
+    for pos in reuse_len..prefill_len {
         if is_cancelled() {
             return Err(InferenceError::Cancelled.into());
         }
@@ -2822,10 +2857,11 @@ pub fn run_generative_model<S: PositionRead>(
             None => None,
         };
         streamed_step(
-            reader, config, prompt_tokens[pos], pos, &mut scratch, &mut kv_cache,
+            reader, config, prompt_tokens[pos], pos, &mut scratch, kv_cache,
             &final_norm, &mut row, scale, head_source, head_dtype, head_row_bytes,
             head_rows_per_read, rope_freqs.as_deref(), per_layer, is_cancelled,
         )?;
+        kv_cache.record_token(pos, prompt_tokens[pos]);
     }
     #[cfg(not(test))]
     let _ = interos_std::log("[aid] transformer: the pre-fill has finished.");
@@ -2854,10 +2890,11 @@ pub fn run_generative_model<S: PositionRead>(
             None => None,
         };
         streamed_step(
-            reader, config, next_token, cur_pos, &mut scratch, &mut kv_cache,
+            reader, config, next_token, cur_pos, &mut scratch, kv_cache,
             &final_norm, &mut row, scale, head_source, head_dtype, head_row_bytes,
             head_rows_per_read, rope_freqs.as_deref(), per_layer, is_cancelled,
         )?;
+        kv_cache.record_token(cur_pos, next_token);
         cur_pos += 1;
         next_token = inference::sample_token(&scratch.logits[..config.vocab_size], temperature);
     }
@@ -5317,5 +5354,57 @@ pub mod tests {
             }
             outcome
         }
+    }
+
+    #[test]
+    fn run_generative_model_with_kv_cache_reuses_prefix_and_matches_cold_run() {
+        let path = "../../target/verify/models/gemma-tiny-f32.gguf";
+        if !rust_std::path::Path::new(path).exists() {
+            return;
+        }
+        let (table, prefix, _prefix_bytes) = walk_the_installed_table(path)
+            .expect("descriptor table of gemma-tiny-f32.gguf must walk");
+        let mut info_stream = crate::gguf::GgufStream::from_slice(&prefix);
+        let info = crate::gguf::read_model_info_stream(&mut info_stream)
+            .expect("read_model_info_stream on gemma-tiny-f32");
+        let config = ModelConfig::from_gguf(&info).expect("config from gemma-tiny-f32");
+
+        let make_reader = || {
+            let file = rust_std::fs::File::open(path).expect("open gemma-tiny-f32.gguf");
+            WeightReader::new(table.clone(), BoundedFileSource { file, requests: 0, widest: 0 })
+        };
+
+        // Cold run on full 4-token prompt.
+        let full_prompt = [1u32, 5u32, 10u32, 15u32];
+        let mut cold_tokens = Vec::new();
+        let mut cold_reader = make_reader();
+        let mut cold_cache = KvCache::new(&config).expect("cold KvCache");
+        run_generative_model_with_kv_cache(
+            &mut cold_reader, &config, &full_prompt, &mut cold_cache,
+            4, 0.0, &|| false, |tok, _| { cold_tokens.push(tok); true },
+        ).expect("cold run");
+        let cold_reads = cold_reader.measurement().bytes_read;
+
+        // Warm run: turn 1 primes [1, 5, 10], turn 2 extends to [1, 5, 10, 15].
+        let mut warm_cache = KvCache::new(&config).expect("warm KvCache");
+        let mut turn1_reader = make_reader();
+        run_generative_model_with_kv_cache(
+            &mut turn1_reader, &config, &full_prompt[..3], &mut warm_cache,
+            0, 0.0, &|| false, |_, _| true,
+        ).expect("turn 1");
+
+        let mut warm_tokens = Vec::new();
+        let mut turn2_reader = make_reader();
+        run_generative_model_with_kv_cache(
+            &mut turn2_reader, &config, &full_prompt, &mut warm_cache,
+            4, 0.0, &|| false, |tok, _| { warm_tokens.push(tok); true },
+        ).expect("turn 2");
+        let warm_reads = turn2_reader.measurement().bytes_read;
+
+        assert_eq!(warm_tokens, cold_tokens, "cached prefix generation must match cold tokens");
+        assert!(
+            warm_reads < cold_reads,
+            "warm prefix reuse should read fewer bytes ({warm_reads}) than cold ({cold_reads})"
+        );
     }
 }
