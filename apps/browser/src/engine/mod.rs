@@ -366,6 +366,9 @@ impl NativeFlowEngine {
         base_url: Option<&str>,
         http_csp_header: Option<&[u8]>,
     ) -> Result<(), &'static str> {
+        if base_url.is_some_and(|base| base.len() > self.current_url.len()) {
+            return Err("base address too long");
+        }
         self.csp = match http_csp_header {
             Some(header) if !header.is_empty() => crate::http::CspPolicy::parse(header),
             _ => crate::http::CspPolicy::UNRESTRICTED,
@@ -493,10 +496,17 @@ impl NativeFlowEngine {
             if bytes.len() > self.current_url.len() {
                 return Err("base address too long");
             }
+            self.current_url.fill(0);
             self.current_url[..bytes.len()].copy_from_slice(bytes);
             self.current_url_len = bytes.len();
+        } else if self.status != EngineStatus::Loading {
+            // A standalone document has no inherited network authority.
+            self.current_url.fill(0);
+            self.current_url_len = 0;
         }
 
+        self.title.fill(0);
+        self.title_len = 0;
         if let Some(t_start) = html.find("<title>") {
             if let Some(t_end) = html[t_start..].find("</title>") {
                 let title_content = &html[t_start + 7..t_start + t_end];
@@ -634,7 +644,7 @@ impl BrowserEngine for NativeFlowEngine {
 
     fn scroll(&mut self, dy: i32) {
         let max_scroll = (self.layout.height as i32).saturating_sub(self.viewport_h as i32).max(0);
-        self.scroll_y = (self.scroll_y + dy).clamp(0, max_scroll);
+        self.scroll_y = self.scroll_y.saturating_add(dy).clamp(0, max_scroll);
     }
 
     fn render_pixel(&self, x: usize, y: usize) -> u32 {
@@ -754,10 +764,12 @@ impl BrowserEngine for NativeFlowEngine {
     }
 
     fn handle_touch(&mut self, x: u32, y: u32, kind: u8) -> EngineAction {
-        if kind != 1 {
+        if kind != 1 || self.status != EngineStatus::Ready
+            || x >= self.viewport_w || y >= self.viewport_h
+        {
             return EngineAction::None;
         }
-        let doc_y = y as i32 + self.scroll_y;
+        let doc_y = (y.min(i32::MAX as u32) as i32).saturating_add(self.scroll_y);
         if doc_y < 0 {
             return EngineAction::None;
         }
@@ -779,8 +791,11 @@ impl BrowserEngine for NativeFlowEngine {
             if !prevented {
                 if let Some(href) = self.dom.link_href(link_id) {
                     let mut buf = [0u8; 256];
-                    let len = href.len().min(buf.len());
-                    buf[..len].copy_from_slice(&href[..len]);
+                    if href.len() > buf.len() {
+                        return EngineAction::None;
+                    }
+                    let len = href.len();
+                    buf[..len].copy_from_slice(href);
                     return EngineAction::Navigate(buf, len);
                 }
             }
@@ -850,6 +865,34 @@ mod tests {
         assert_eq!(engine.title(), "Test Doc");
         assert_eq!(engine.url(), "https://example.com/test");
         assert!(engine.layout().run_count > 0);
+    }
+
+    #[test]
+    fn rejected_document_does_not_replace_active_policy() {
+        let mut engine = NativeFlowEngine::new(720, 1234);
+        engine.load_html_with_csp(
+            "<title>Protected</title>",
+            Some("https://example.test/"),
+            Some(b"default-src 'self'"),
+        ).unwrap();
+        let oversized = [b'a'; 257];
+        let address = core::str::from_utf8(&oversized).unwrap();
+        assert!(engine.load_html_with_csp("<p>Other</p>", Some(address), None).is_err());
+        assert!(!engine.csp().allows_inline_script());
+        assert_eq!(engine.title(), "Protected");
+        assert_eq!(engine.url(), "https://example.test/");
+    }
+
+    #[test]
+    fn standalone_document_does_not_inherit_url_or_title() {
+        let mut engine = NativeFlowEngine::new(720, 1234);
+        engine.load_html("<title>Previous</title>", Some("https://example.test/")).unwrap();
+        engine.load_html("<p>Standalone</p>", None).unwrap();
+        assert_eq!(engine.url(), "");
+        assert_eq!(engine.title(), "Untitled");
+        assert_eq!(engine.handle_touch(720, 1234, 1), EngineAction::None);
+        engine.scroll(i32::MAX);
+        engine.scroll(i32::MAX);
     }
 
     #[test]
