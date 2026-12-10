@@ -257,9 +257,13 @@ pub enum ViewKind {
     View,
     TextView,
     Button,
+    EditText,
+    ImageView,
     LinearLayoutVertical,
     LinearLayoutHorizontal,
     FrameLayout,
+    RelativeLayout,
+    ScrollView,
 }
 
 /// VM-managed payload for stateful Java and Android objects.
@@ -427,6 +431,23 @@ impl DalvikObject {
 pub const DEFAULT_HEAP_MAX_BYTES: usize = 16 * 1024 * 1024; // 16 MB default quota
 pub const MAX_HEAP_CEILING_BYTES: usize = 64 * 1024 * 1024; // 64 MB maximum ceiling
 pub const MAX_REGISTERS_LIMIT: usize = 2048;
+/// Reserved DalvikObject field slots for VM-managed View properties.
+const FIELD_VIEW_PADDING_L: u16 = 0xFFEC;
+const FIELD_VIEW_PADDING_T: u16 = 0xFFED;
+const FIELD_VIEW_PADDING_R: u16 = 0xFFEE;
+const FIELD_VIEW_PADDING_B: u16 = 0xFFEF;
+const FIELD_VIEW_HAS_ID: u16 = 0xFFF0;
+const FIELD_VIEW_ID: u16 = 0xFFF1;
+const FIELD_VIEW_VISIBILITY: u16 = 0xFFF2;
+const FIELD_VIEW_HAS_BG_COLOR: u16 = 0xFFF3;
+const FIELD_VIEW_BG_COLOR: u16 = 0xFFF4;
+const FIELD_VIEW_HAS_TEXT_COLOR: u16 = 0xFFF5;
+const FIELD_VIEW_TEXT_COLOR: u16 = 0xFFF6;
+const FIELD_VIEW_TEXT_SIZE: u16 = 0xFFF7;
+const FIELD_VIEW_CLICKABLE_OVERRIDE: u16 = 0xFFF8;
+const FIELD_VIEW_CLICKABLE: u16 = 0xFFF9;
+const FIELD_VIEW_IMAGE_RES: u16 = 0xFFFA;
+const FIELD_VIEW_HAS_PADDING: u16 = 0xFFFB;
 /// Reserved DalvikObject field slot holding an application click DEX index (0 = primary, 1+ = secondary[idx - 1]).
 const FIELD_ON_CLICK_DEX: u16 = 0xFFFD;
 /// Reserved DalvikObject field slot holding an application click method handle.
@@ -1667,13 +1688,21 @@ impl DalvikVmState {
             | "android/view/ViewGroup"
             | "android/widget/TextView"
             | "android/widget/Button"
+            | "android/widget/EditText"
+            | "android/widget/ImageView"
             | "android/widget/LinearLayout"
-            | "android/widget/FrameLayout" => match method_name {
+            | "android/widget/FrameLayout"
+            | "android/widget/RelativeLayout"
+            | "android/widget/ScrollView" => match method_name {
                 "<init>" => {
                     let kind = match class {
                         "android/widget/TextView" => ViewKind::TextView,
                         "android/widget/Button" => ViewKind::Button,
+                        "android/widget/EditText" => ViewKind::EditText,
+                        "android/widget/ImageView" => ViewKind::ImageView,
                         "android/widget/FrameLayout" => ViewKind::FrameLayout,
+                        "android/widget/RelativeLayout" => ViewKind::RelativeLayout,
+                        "android/widget/ScrollView" => ViewKind::ScrollView,
                         "android/widget/LinearLayout" => ViewKind::LinearLayoutVertical,
                         "android/view/ViewGroup" => ViewKind::LinearLayoutVertical,
                         _ => ViewKind::View,
@@ -1726,6 +1755,214 @@ impl DalvikVmState {
                     self.last_return_string = None;
                     Ok(Some(0))
                 }
+                "getText" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in TextView.getText")));
+                    }
+                    let text = match self.get_object(receiver) {
+                        Ok(obj) => match &obj.payload {
+                            ObjectPayload::View { text, .. } => text.clone(),
+                            _ => String::new(),
+                        },
+                        Err(_) => String::new(),
+                    };
+                    let str_id = self.allocate_string(&text)?;
+                    self.last_return_value = str_id;
+                    self.last_return_string = Some(text);
+                    Ok(Some(str_id))
+                }
+                "setTextColor" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in TextView.setTextColor")));
+                    }
+                    let color = arg_values.get(1).copied().unwrap_or(0);
+                    if let Ok(obj) = self.get_object_mut(receiver) {
+                        obj.set_field(FIELD_VIEW_HAS_TEXT_COLOR, 1);
+                        obj.set_field(FIELD_VIEW_TEXT_COLOR, color);
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(Some(0))
+                }
+                "setTextSize" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in TextView.setTextSize")));
+                    }
+                    // Supports both setTextSize(float size) and setTextSize(int unit, float size)
+                    let size_bits = if arg_values.len() >= 3 {
+                        arg_values[2]
+                    } else {
+                        arg_values.get(1).copied().unwrap_or(0)
+                    };
+                    let size_f = f32::from_bits(size_bits);
+                    if size_f.is_finite() && size_f > 0.0 {
+                        let px = ((size_f + 0.5) as u32).clamp(1, 512);
+                        if let Ok(obj) = self.get_object_mut(receiver) {
+                            obj.set_field(FIELD_VIEW_TEXT_SIZE, px);
+                        }
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(Some(0))
+                }
+                "setId" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in View.setId")));
+                    }
+                    let view_id = arg_values.get(1).copied().unwrap_or(0);
+                    if let Ok(obj) = self.get_object_mut(receiver) {
+                        obj.set_field(FIELD_VIEW_HAS_ID, 1);
+                        obj.set_field(FIELD_VIEW_ID, view_id);
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(Some(0))
+                }
+                "getId" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in View.getId")));
+                    }
+                    let id = match self.get_object(receiver) {
+                        Ok(obj) if obj.get_field(FIELD_VIEW_HAS_ID) != 0 => obj.get_field(FIELD_VIEW_ID),
+                        _ => (-1i32) as u32,
+                    };
+                    self.last_return_value = id;
+                    self.last_return_string = None;
+                    Ok(Some(id))
+                }
+                "findViewById" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in View.findViewById")));
+                    }
+                    let target_id = arg_values.get(1).copied().unwrap_or(0);
+                    let found = self.find_view_by_id_in_subtree(receiver, target_id);
+                    self.last_return_value = found;
+                    self.last_return_string = None;
+                    Ok(Some(found))
+                }
+                "setVisibility" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in View.setVisibility")));
+                    }
+                    let vis = arg_values.get(1).copied().unwrap_or(0);
+                    if matches!(vis, 0 | 4 | 8) {
+                        if let Ok(obj) = self.get_object_mut(receiver) {
+                            obj.set_field(FIELD_VIEW_VISIBILITY, vis);
+                        }
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(Some(0))
+                }
+                "getVisibility" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in View.getVisibility")));
+                    }
+                    let vis = self
+                        .get_object(receiver)
+                        .map(|o| o.get_field(FIELD_VIEW_VISIBILITY))
+                        .unwrap_or(0);
+                    self.last_return_value = vis;
+                    self.last_return_string = None;
+                    Ok(Some(vis))
+                }
+                "setBackgroundColor" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in View.setBackgroundColor")));
+                    }
+                    let color = arg_values.get(1).copied().unwrap_or(0);
+                    if let Ok(obj) = self.get_object_mut(receiver) {
+                        obj.set_field(FIELD_VIEW_HAS_BG_COLOR, 1);
+                        obj.set_field(FIELD_VIEW_BG_COLOR, color);
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(Some(0))
+                }
+                "setPadding" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in View.setPadding")));
+                    }
+                    let l = (arg_values.get(1).copied().unwrap_or(0) as i32).max(0) as u32;
+                    let t = (arg_values.get(2).copied().unwrap_or(0) as i32).max(0) as u32;
+                    let r = (arg_values.get(3).copied().unwrap_or(0) as i32).max(0) as u32;
+                    let b = (arg_values.get(4).copied().unwrap_or(0) as i32).max(0) as u32;
+                    if let Ok(obj) = self.get_object_mut(receiver) {
+                        obj.set_field(FIELD_VIEW_HAS_PADDING, 1);
+                        obj.set_field(FIELD_VIEW_PADDING_L, l);
+                        obj.set_field(FIELD_VIEW_PADDING_T, t);
+                        obj.set_field(FIELD_VIEW_PADDING_R, r);
+                        obj.set_field(FIELD_VIEW_PADDING_B, b);
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(Some(0))
+                }
+                "setClickable" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in View.setClickable")));
+                    }
+                    let clickable = if arg_values.get(1).copied().unwrap_or(0) != 0 { 1 } else { 0 };
+                    if let Ok(obj) = self.get_object_mut(receiver) {
+                        obj.set_field(FIELD_VIEW_CLICKABLE_OVERRIDE, 1);
+                        obj.set_field(FIELD_VIEW_CLICKABLE, clickable);
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(Some(0))
+                }
+                "isClickable" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in View.isClickable")));
+                    }
+                    let clickable = match self.get_object(receiver) {
+                        Ok(obj) if obj.get_field(FIELD_VIEW_CLICKABLE_OVERRIDE) != 0 => {
+                            obj.get_field(FIELD_VIEW_CLICKABLE) != 0
+                        }
+                        Ok(obj) => {
+                            matches!(obj.payload, ObjectPayload::View { kind: ViewKind::Button, .. })
+                                || obj.get_field(FIELD_ON_CLICK_METHOD) != 0
+                                || obj.get_field(FIELD_ON_CLICK_DEX) != 0
+                        }
+                        Err(_) => false,
+                    };
+                    let res = if clickable { 1 } else { 0 };
+                    self.last_return_value = res;
+                    self.last_return_string = None;
+                    Ok(Some(res))
+                }
+                "setOrientation" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in LinearLayout.setOrientation")));
+                    }
+                    let orientation = arg_values.get(1).copied().unwrap_or(1);
+                    if let Ok(obj) = self.get_object_mut(receiver) {
+                        if let ObjectPayload::View { kind, .. } = &mut obj.payload {
+                            if matches!(kind, ViewKind::LinearLayoutVertical | ViewKind::LinearLayoutHorizontal) {
+                                *kind = if orientation == 0 {
+                                    ViewKind::LinearLayoutHorizontal
+                                } else {
+                                    ViewKind::LinearLayoutVertical
+                                };
+                            }
+                        }
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(Some(0))
+                }
+                "setImageResource" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in ImageView.setImageResource")));
+                    }
+                    let res_id = arg_values.get(1).copied().unwrap_or(0);
+                    if let Ok(obj) = self.get_object_mut(receiver) {
+                        obj.set_field(FIELD_VIEW_IMAGE_RES, res_id);
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(Some(0))
+                }
                 "addView" => {
                     if receiver == 0 {
                         return Err(self.throw_npe(Some("Null receiver in ViewGroup.addView")));
@@ -1764,6 +2001,10 @@ impl DalvikVmState {
                     if let Ok(obj) = self.get_object_mut(receiver) {
                         obj.set_field(FIELD_ON_CLICK_DEX, dex_idx);
                         obj.set_field(FIELD_ON_CLICK_METHOD, handle);
+                        if listener != 0 {
+                            obj.set_field(FIELD_VIEW_CLICKABLE_OVERRIDE, 1);
+                            obj.set_field(FIELD_VIEW_CLICKABLE, 1);
+                        }
                     }
                     self.last_return_value = 0;
                     self.last_return_string = None;
@@ -1771,18 +2012,66 @@ impl DalvikVmState {
                 }
                 _ => Ok(None),
             },
-            "android/app/Activity" if method_name == "setContentView" => {
-                let view_id = arg_values.get(1).copied().unwrap_or(0);
-                if view_id == 0 {
-                    return Err(self.throw_npe(Some("Null content view in Activity.setContentView")));
+            "android/app/Activity"
+            | "androidx/appcompat/app/AppCompatActivity"
+            | "androidx/fragment/app/FragmentActivity" => match method_name {
+                "setContentView" => {
+                    let view_id = arg_values.get(1).copied().unwrap_or(0);
+                    if view_id == 0 {
+                        return Err(self.throw_npe(Some("Null content view in Activity.setContentView")));
+                    }
+                    self.content_view_id = Some(view_id);
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(Some(0))
                 }
-                self.content_view_id = Some(view_id);
-                self.last_return_value = 0;
-                self.last_return_string = None;
-                Ok(Some(0))
-            }
+                "findViewById" => {
+                    let target_id = arg_values.get(1).copied().unwrap_or(0);
+                    let found = match self.content_view_id {
+                        Some(root_id) => self.find_view_by_id_in_subtree(root_id, target_id),
+                        None => 0,
+                    };
+                    self.last_return_value = found;
+                    self.last_return_string = None;
+                    Ok(Some(found))
+                }
+                _ => Ok(None),
+            },
             _ => Ok(None),
         }
+    }
+
+    /// Cycle-safe, depth-bounded DFS for `findViewById` over a VM view subtree.
+    fn find_view_by_id_in_subtree(&self, root_id: u32, target_id: u32) -> u32 {
+        let mut visited = alloc::collections::BTreeSet::new();
+        self.find_view_by_id_inner(root_id, target_id, 0, &mut visited)
+    }
+
+    fn find_view_by_id_inner(
+        &self,
+        id: u32,
+        target_id: u32,
+        depth: usize,
+        visited: &mut alloc::collections::BTreeSet<u32>,
+    ) -> u32 {
+        if depth > 64 || !visited.insert(id) {
+            return 0;
+        }
+        let Ok(obj) = self.get_object(id) else {
+            return 0;
+        };
+        if obj.get_field(FIELD_VIEW_HAS_ID) != 0 && obj.get_field(FIELD_VIEW_ID) == target_id {
+            return id;
+        }
+        if let ObjectPayload::View { children, .. } = &obj.payload {
+            for &child_id in children {
+                let found = self.find_view_by_id_inner(child_id, target_id, depth + 1, visited);
+                if found != 0 {
+                    return found;
+                }
+            }
+        }
+        0
     }
 
     /// Recursively builds a renderable [`crate::view::View`] tree from a VM
@@ -1808,26 +2097,92 @@ impl DalvikVmState {
         let ObjectPayload::View { kind, text, children } = &obj.payload else {
             return None;
         };
+        let effective_id = if obj.get_field(FIELD_VIEW_HAS_ID) != 0 {
+            obj.get_field(FIELD_VIEW_ID) as i32
+        } else {
+            id as i32
+        };
+        let text_size_override = obj.get_field(FIELD_VIEW_TEXT_SIZE);
+        let has_text_color = obj.get_field(FIELD_VIEW_HAS_TEXT_COLOR) != 0;
+        let text_color_override = obj.get_field(FIELD_VIEW_TEXT_COLOR);
         let mut view = match kind {
-            ViewKind::TextView => crate::view::View::text_view(id as i32, text, 16, 0xFFFF_FFFF),
-            ViewKind::Button => crate::view::View::button(id as i32, text, 14, 0xFF00_FF00),
-            ViewKind::View => crate::view::View::new(id as i32, crate::view::ViewType::Plain),
-            ViewKind::LinearLayoutVertical => crate::view::View::linear_layout(id as i32, true),
-            ViewKind::LinearLayoutHorizontal => crate::view::View::linear_layout(id as i32, false),
+            ViewKind::TextView => crate::view::View::text_view(
+                effective_id,
+                text,
+                if text_size_override != 0 { text_size_override } else { 16 },
+                if has_text_color { text_color_override } else { 0xFFFF_FFFF },
+            ),
+            ViewKind::Button => crate::view::View::button(
+                effective_id,
+                text,
+                if text_size_override != 0 { text_size_override } else { 14 },
+                if has_text_color { text_color_override } else { 0xFF00_FF00 },
+            ),
+            ViewKind::EditText => crate::view::View::new(
+                effective_id,
+                crate::view::ViewType::EditText {
+                    hint: String::new(),
+                    text: text.clone(),
+                },
+            ),
+            ViewKind::ImageView => crate::view::View::new(
+                effective_id,
+                crate::view::ViewType::ImageView {
+                    image_res_id: obj.get_field(FIELD_VIEW_IMAGE_RES),
+                    tint_color: None,
+                },
+            ),
+            ViewKind::View => crate::view::View::new(effective_id, crate::view::ViewType::Plain),
+            ViewKind::LinearLayoutVertical => crate::view::View::linear_layout(effective_id, true),
+            ViewKind::LinearLayoutHorizontal => crate::view::View::linear_layout(effective_id, false),
             ViewKind::FrameLayout => crate::view::View::new(
-                id as i32,
+                effective_id,
                 crate::view::ViewType::ViewGroup {
                     kind: crate::view::ViewGroupKind::FrameLayout,
                     children: Vec::new(),
                 },
             ),
+            ViewKind::RelativeLayout => crate::view::View::new(
+                effective_id,
+                crate::view::ViewType::ViewGroup {
+                    kind: crate::view::ViewGroupKind::RelativeLayout,
+                    children: Vec::new(),
+                },
+            ),
+            ViewKind::ScrollView => crate::view::View::new(
+                effective_id,
+                crate::view::ViewType::ViewGroup {
+                    kind: crate::view::ViewGroupKind::ScrollView,
+                    children: Vec::new(),
+                },
+            ),
         };
+        view.visibility = match obj.get_field(FIELD_VIEW_VISIBILITY) {
+            4 => crate::view::ViewVisibility::Invisible,
+            8 => crate::view::ViewVisibility::Gone,
+            _ => crate::view::ViewVisibility::Visible,
+        };
+        if obj.get_field(FIELD_VIEW_HAS_BG_COLOR) != 0 {
+            view.background_color = Some(obj.get_field(FIELD_VIEW_BG_COLOR));
+        }
+        if obj.get_field(FIELD_VIEW_HAS_PADDING) != 0 {
+            view.padding = crate::view::EdgeOffsets {
+                left: obj.get_field(FIELD_VIEW_PADDING_L),
+                top: obj.get_field(FIELD_VIEW_PADDING_T),
+                right: obj.get_field(FIELD_VIEW_PADDING_R),
+                bottom: obj.get_field(FIELD_VIEW_PADDING_B),
+            };
+        }
         // Carry the application click callback (set via setOnClickListener) onto
         // the render node so a touch can execute the real DEX method.
         let click_dex = obj.get_field(FIELD_ON_CLICK_DEX);
         let click_handle = obj.get_field(FIELD_ON_CLICK_METHOD);
         if click_handle != 0 || click_dex != 0 {
             view.on_click_callback = Some((click_dex << 16) | (click_handle & 0xFFFF));
+            view.is_clickable = true;
+        }
+        if obj.get_field(FIELD_VIEW_CLICKABLE_OVERRIDE) != 0 {
+            view.is_clickable = obj.get_field(FIELD_VIEW_CLICKABLE) != 0;
         }
         for &child_id in children {
             if let Some(child) = self.build_view_inner(child_id, depth + 1, visited) {
@@ -4124,6 +4479,8 @@ impl DalvikVmState {
                 self.dispatch_context_method(dex, method_name, arg_registers, arg_values)
             }
             "android/app/Activity"
+            | "androidx/appcompat/app/AppCompatActivity"
+            | "androidx/fragment/app/FragmentActivity"
                 if matches!(
                     method_name,
                     "getResources"
@@ -8883,6 +9240,172 @@ mod tests {
         assert_eq!(btn_obj.get_field(FIELD_ON_CLICK_METHOD), 0);
         let view = vm.content_view().expect("content view");
         assert_eq!(view.on_click_callback, Some(0x0001_0000));
+    }
+
+    #[test]
+    fn vm_view_find_view_by_id_and_id_roundtrip() {
+        let dex_bytes = create_test_dex("Lorg/interos/Test;", "onCreate", "test");
+        let dex = DexPackage::parse(&dex_bytes).expect("test DEX");
+        let mut vm = DalvikVmState::new();
+
+        let act_id = vm.allocate_object("Landroidx/appcompat/app/AppCompatActivity;").unwrap();
+        let root_id = vm.allocate_object("Landroid/widget/LinearLayout;").unwrap();
+        let nested_id = vm.allocate_object("Landroid/widget/FrameLayout;").unwrap();
+        let tv_id = vm.allocate_object("Landroid/widget/TextView;").unwrap();
+
+        vm.dispatch_framework_method(&dex, "Landroid/widget/LinearLayout;", "<init>", &[0], &[root_id]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/FrameLayout;", "<init>", &[0], &[nested_id]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/TextView;", "<init>", &[0], &[tv_id]).unwrap();
+
+        // Unset ID returns View.NO_ID (-1)
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/widget/TextView;", "getId", &[0], &[tv_id]).unwrap(),
+            (-1i32) as u32
+        );
+
+        // Set IDs and wire hierarchy
+        vm.dispatch_framework_method(&dex, "Landroid/widget/LinearLayout;", "setId", &[0, 1], &[root_id, 0x7f08_0001]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/TextView;", "setId", &[0, 1], &[tv_id, 0x7f08_0002]).unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/widget/TextView;", "getId", &[0], &[tv_id]).unwrap(),
+            0x7f08_0002
+        );
+
+        vm.dispatch_framework_method(&dex, "Landroid/widget/FrameLayout;", "addView", &[0, 1], &[nested_id, tv_id]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/LinearLayout;", "addView", &[0, 1], &[root_id, nested_id]).unwrap();
+        vm.dispatch_framework_method(
+            &dex,
+            "Landroidx/appcompat/app/AppCompatActivity;",
+            "setContentView",
+            &[0, 1],
+            &[act_id, root_id],
+        )
+        .unwrap();
+
+        // Activity.findViewById finds nested TextView and returns 0 (null) for missing IDs
+        assert_eq!(
+            vm.dispatch_framework_method(
+                &dex,
+                "Landroidx/appcompat/app/AppCompatActivity;",
+                "findViewById",
+                &[0, 1],
+                &[act_id, 0x7f08_0002],
+            )
+            .unwrap(),
+            tv_id
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(
+                &dex,
+                "Landroid/app/Activity;",
+                "findViewById",
+                &[0, 1],
+                &[act_id, 0x7f08_9999],
+            )
+            .unwrap(),
+            0
+        );
+        // View.findViewById searches its own subtree
+        assert_eq!(
+            vm.dispatch_framework_method(
+                &dex,
+                "Landroid/widget/FrameLayout;",
+                "findViewById",
+                &[0, 1],
+                &[nested_id, 0x7f08_0002],
+            )
+            .unwrap(),
+            tv_id
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(
+                &dex,
+                "Landroid/widget/FrameLayout;",
+                "findViewById",
+                &[0, 1],
+                &[nested_id, 0x7f08_0001],
+            )
+            .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn vm_view_properties_orientation_widgets_and_render_sync() {
+        let dex_bytes = create_test_dex("Lorg/interos/Test;", "onCreate", "test");
+        let dex = DexPackage::parse(&dex_bytes).expect("test DEX");
+        let mut vm = DalvikVmState::new();
+
+        let act_id = vm.allocate_object("Landroid/app/Activity;").unwrap();
+        let scroll_id = vm.allocate_object("Landroid/widget/ScrollView;").unwrap();
+        let row_id = vm.allocate_object("Landroid/widget/LinearLayout;").unwrap();
+        let edit_id = vm.allocate_object("Landroid/widget/EditText;").unwrap();
+        let img_id = vm.allocate_object("Landroid/widget/ImageView;").unwrap();
+        let tv_id = vm.allocate_object("Landroid/widget/TextView;").unwrap();
+
+        vm.dispatch_framework_method(&dex, "Landroid/widget/ScrollView;", "<init>", &[0], &[scroll_id]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/LinearLayout;", "<init>", &[0], &[row_id]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/EditText;", "<init>", &[0], &[edit_id]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/ImageView;", "<init>", &[0], &[img_id]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/TextView;", "<init>", &[0], &[tv_id]).unwrap();
+
+        // LinearLayout.setOrientation(HORIZONTAL = 0)
+        vm.dispatch_framework_method(&dex, "Landroid/widget/LinearLayout;", "setOrientation", &[0, 1], &[row_id, 0]).unwrap();
+
+        // EditText setText / getText roundtrip
+        let input_str = vm.allocate_string("user@interos").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/EditText;", "setText", &[0, 1], &[edit_id, input_str]).unwrap();
+        let got_id = vm.dispatch_framework_method(&dex, "Landroid/widget/EditText;", "getText", &[0], &[edit_id]).unwrap();
+        assert_eq!(vm.get_string_payload(got_id).as_deref(), Some("user@interos"));
+
+        // ImageView.setImageResource
+        vm.dispatch_framework_method(&dex, "Landroid/widget/ImageView;", "setImageResource", &[0, 1], &[img_id, 0x7f07_0042]).unwrap();
+
+        // TextView styling, visibility, padding, background, and clickable via setOnClickListener
+        let label_str = vm.allocate_string("Tap me").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/TextView;", "setText", &[0, 1], &[tv_id, label_str]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/TextView;", "setTextColor", &[0, 1], &[tv_id, 0xFF11_2233]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/TextView;", "setTextSize", &[0, 1], &[tv_id, 22.0f32.to_bits()]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/TextView;", "setVisibility", &[0, 1], &[tv_id, 4]).unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/widget/TextView;", "getVisibility", &[0], &[tv_id]).unwrap(),
+            4
+        );
+        vm.dispatch_framework_method(&dex, "Landroid/widget/TextView;", "setBackgroundColor", &[0, 1], &[tv_id, 0xFFAA_BBCC]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/TextView;", "setPadding", &[0, 1, 2, 3, 4], &[tv_id, 4, 8, 12, 16]).unwrap();
+        let listener_id = vm.allocate_object("Lorg/interos/Test;").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/TextView;", "setOnClickListener", &[0, 1], &[tv_id, listener_id]).unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/widget/TextView;", "isClickable", &[0], &[tv_id]).unwrap(),
+            1
+        );
+
+        vm.dispatch_framework_method(&dex, "Landroid/widget/LinearLayout;", "addView", &[0, 1], &[row_id, edit_id]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/LinearLayout;", "addView", &[0, 1], &[row_id, img_id]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/LinearLayout;", "addView", &[0, 1], &[row_id, tv_id]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/ScrollView;", "addView", &[0, 1], &[scroll_id, row_id]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/app/Activity;", "setContentView", &[0, 1], &[act_id, scroll_id]).unwrap();
+
+        let rendered = vm.content_view().expect("content view should render");
+        let crate::view::ViewType::ViewGroup { kind: crate::view::ViewGroupKind::ScrollView, children: scroll_children } = rendered.view_type else {
+            panic!("expected ScrollView");
+        };
+        assert_eq!(scroll_children.len(), 1);
+        let crate::view::ViewType::ViewGroup { kind: crate::view::ViewGroupKind::LinearLayoutHorizontal, children } = &scroll_children[0].view_type else {
+            panic!("expected horizontal LinearLayout");
+        };
+        assert_eq!(children.len(), 3);
+        assert!(matches!(&children[0].view_type, crate::view::ViewType::EditText { text, .. } if text == "user@interos"));
+        assert!(matches!(&children[1].view_type, crate::view::ViewType::ImageView { image_res_id: 0x7f07_0042, .. }));
+        let tv_view = &children[2];
+        assert_eq!(tv_view.visibility, crate::view::ViewVisibility::Invisible);
+        assert_eq!(tv_view.background_color, Some(0xFFAA_BBCC));
+        assert_eq!(tv_view.padding, crate::view::EdgeOffsets { left: 4, top: 8, right: 12, bottom: 16 });
+        assert!(tv_view.is_clickable);
+        assert!(matches!(
+            &tv_view.view_type,
+            crate::view::ViewType::TextView { text, text_size: 22, text_color: 0xFF11_2233 } if text == "Tap me"
+        ));
     }
 }
 
