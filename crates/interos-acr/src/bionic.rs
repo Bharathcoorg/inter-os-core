@@ -15,258 +15,17 @@
 //!   `__system_property_get`, memory quotas, monotonic clock) routed safely to
 //!   InterOS sovereign services.
 
-use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-pub const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
-
-pub const ELFCLASS32: u8 = 1;
-pub const ELFCLASS64: u8 = 2;
-pub const ELFDATA2LSB: u8 = 1; // Little-endian
-
-pub const ET_EXEC: u16 = 2;
-pub const ET_DYN: u16 = 3; // Shared object (.so)
-
-pub const EM_ARM: u16 = 40;
-pub const EM_X86_64: u16 = 62;
-pub const EM_AARCH64: u16 = 183;
-
-pub const PT_LOAD: u32 = 1;
-pub const PT_DYNAMIC: u32 = 2;
-
-pub const PF_X: u32 = 1;
-pub const PF_W: u32 = 2;
-pub const PF_R: u32 = 4;
-
-/// Maximum memory bytes permitted per ELF segment (and cumulative loaded ELF image).
-pub const MAX_SEGMENT_MEM_BYTES: usize = 64 * 1024 * 1024;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MemoryProtection {
-    None,
-    ReadOnly,
-    ReadWrite,
-    ReadExecute,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ElfError {
-    TooSmall,
-    InvalidMagic,
-    UnsupportedClass,
-    UnsupportedEndianness,
-    UnsupportedMachine(u16),
-    InvalidProgramHeaders,
-    MemoryExhaustion,
-    WxViolation,
-}
-
-/// A parsed and loaded ELF segment with its enforced memory protection state.
-#[derive(Debug, Clone)]
-pub struct LoadedSegment {
-    pub vaddr: u64,
-    pub memsz: usize,
-    pub data: Vec<u8>,
-    pub protection: MemoryProtection,
-}
-
-/// A loaded Android ELF shared object or executable.
-#[derive(Debug, Clone)]
-pub struct LoadedElf {
-    pub is_64bit: bool,
-    pub machine: u16,
-    pub entry_point: u64,
-    pub segments: Vec<LoadedSegment>,
-    pub exported_symbols: BTreeMap<String, u64>,
-}
-
-fn read_u16_le(bytes: &[u8], offset: usize) -> Result<u16, ElfError> {
-    let end = offset.checked_add(2).ok_or(ElfError::InvalidProgramHeaders)?;
-    let slice = bytes.get(offset..end).ok_or(ElfError::InvalidProgramHeaders)?;
-    Ok(u16::from_le_bytes([slice[0], slice[1]]))
-}
-
-fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, ElfError> {
-    let end = offset.checked_add(4).ok_or(ElfError::InvalidProgramHeaders)?;
-    let slice = bytes.get(offset..end).ok_or(ElfError::InvalidProgramHeaders)?;
-    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-}
-
-fn read_u64_le(bytes: &[u8], offset: usize) -> Result<u64, ElfError> {
-    let end = offset.checked_add(8).ok_or(ElfError::InvalidProgramHeaders)?;
-    let slice = bytes.get(offset..end).ok_or(ElfError::InvalidProgramHeaders)?;
-    Ok(u64::from_le_bytes([
-        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
-    ]))
-}
-
-impl LoadedElf {
-    /// Parses and loads an Android ELF binary buffer with strict W^X policy.
-    pub fn parse_and_load(elf_bytes: &[u8]) -> Result<Self, ElfError> {
-        if elf_bytes.len() < 52 {
-            return Err(ElfError::TooSmall);
-        }
-
-        if elf_bytes[0..4] != ELF_MAGIC {
-            return Err(ElfError::InvalidMagic);
-        }
-
-        let class = elf_bytes[4];
-        let endianness = elf_bytes[5];
-        if endianness != ELFDATA2LSB {
-            return Err(ElfError::UnsupportedEndianness);
-        }
-
-        let is_64bit = match class {
-            ELFCLASS32 => false,
-            ELFCLASS64 => true,
-            _ => return Err(ElfError::UnsupportedClass),
-        };
-
-        let _e_type = read_u16_le(elf_bytes, 16)?;
-        let e_machine = read_u16_le(elf_bytes, 18)?;
-
-        if e_machine != EM_AARCH64 && e_machine != EM_X86_64 && e_machine != EM_ARM {
-            return Err(ElfError::UnsupportedMachine(e_machine));
-        }
-
-        let (entry_point, phoff, phentsize, phnum) = if is_64bit {
-            if elf_bytes.len() < 64 {
-                return Err(ElfError::TooSmall);
-            }
-            let entry = read_u64_le(elf_bytes, 24)?;
-            let off = usize::try_from(read_u64_le(elf_bytes, 32)?)
-                .map_err(|_| ElfError::InvalidProgramHeaders)?;
-            let entsize = read_u16_le(elf_bytes, 54)? as usize;
-            let num = read_u16_le(elf_bytes, 56)? as usize;
-            (entry, off, entsize, num)
-        } else {
-            let entry = read_u32_le(elf_bytes, 24)? as u64;
-            let off = usize::try_from(read_u32_le(elf_bytes, 28)?)
-                .map_err(|_| ElfError::InvalidProgramHeaders)?;
-            let entsize = read_u16_le(elf_bytes, 42)? as usize;
-            let num = read_u16_le(elf_bytes, 44)? as usize;
-            (entry, off, entsize, num)
-        };
-
-        let min_phentsize = if is_64bit { 56 } else { 32 };
-        if phentsize < min_phentsize {
-            return Err(ElfError::InvalidProgramHeaders);
-        }
-
-        let ph_table_bytes = phnum
-            .checked_mul(phentsize)
-            .ok_or(ElfError::InvalidProgramHeaders)?;
-        let ph_table_end = phoff
-            .checked_add(ph_table_bytes)
-            .ok_or(ElfError::InvalidProgramHeaders)?;
-        if ph_table_end > elf_bytes.len() {
-            return Err(ElfError::InvalidProgramHeaders);
-        }
-
-        let mut segments = Vec::new();
-        let mut total_memsz: usize = 0;
-
-        // Pass 1: Load segments into memory in RW mode (for relocations/initialization)
-        for i in 0..phnum {
-            let cur = i
-                .checked_mul(phentsize)
-                .and_then(|off| phoff.checked_add(off))
-                .ok_or(ElfError::InvalidProgramHeaders)?;
-            let ph_end = cur
-                .checked_add(phentsize)
-                .ok_or(ElfError::InvalidProgramHeaders)?;
-            if ph_end > elf_bytes.len() {
-                return Err(ElfError::InvalidProgramHeaders);
-            }
-
-            let (p_type, p_flags, p_offset, p_vaddr, p_filesz, p_memsz) = if is_64bit {
-                let p_type = read_u32_le(elf_bytes, cur)?;
-                let p_flags = read_u32_le(elf_bytes, cur + 4)?;
-                let p_offset = usize::try_from(read_u64_le(elf_bytes, cur + 8)?)
-                    .map_err(|_| ElfError::InvalidProgramHeaders)?;
-                let p_vaddr = read_u64_le(elf_bytes, cur + 16)?;
-                let p_filesz = usize::try_from(read_u64_le(elf_bytes, cur + 32)?)
-                    .map_err(|_| ElfError::InvalidProgramHeaders)?;
-                let p_memsz = usize::try_from(read_u64_le(elf_bytes, cur + 40)?)
-                    .map_err(|_| ElfError::InvalidProgramHeaders)?;
-                (p_type, p_flags, p_offset, p_vaddr, p_filesz, p_memsz)
-            } else {
-                let p_type = read_u32_le(elf_bytes, cur)?;
-                let p_offset = usize::try_from(read_u32_le(elf_bytes, cur + 4)?)
-                    .map_err(|_| ElfError::InvalidProgramHeaders)?;
-                let p_vaddr = read_u32_le(elf_bytes, cur + 8)? as u64;
-                let p_filesz = usize::try_from(read_u32_le(elf_bytes, cur + 16)?)
-                    .map_err(|_| ElfError::InvalidProgramHeaders)?;
-                let p_memsz = usize::try_from(read_u32_le(elf_bytes, cur + 20)?)
-                    .map_err(|_| ElfError::InvalidProgramHeaders)?;
-                let p_flags = read_u32_le(elf_bytes, cur + 24)?;
-                (p_type, p_flags, p_offset, p_vaddr, p_filesz, p_memsz)
-            };
-
-            if p_type == PT_LOAD && p_memsz > 0 {
-                if p_memsz > MAX_SEGMENT_MEM_BYTES {
-                    return Err(ElfError::MemoryExhaustion);
-                }
-                total_memsz = total_memsz
-                    .checked_add(p_memsz)
-                    .ok_or(ElfError::MemoryExhaustion)?;
-                if total_memsz > MAX_SEGMENT_MEM_BYTES {
-                    return Err(ElfError::MemoryExhaustion);
-                }
-                let file_end = p_offset
-                    .checked_add(p_filesz)
-                    .ok_or(ElfError::InvalidProgramHeaders)?;
-                if file_end > elf_bytes.len() || p_filesz > p_memsz {
-                    return Err(ElfError::InvalidProgramHeaders);
-                }
-                let memsz_u64 = u64::try_from(p_memsz).map_err(|_| ElfError::MemoryExhaustion)?;
-                if p_vaddr.checked_add(memsz_u64).is_none() {
-                    return Err(ElfError::InvalidProgramHeaders);
-                }
-
-                // Check W^X invariant: segment MUST NOT declare both W and X
-                let is_writable = (p_flags & PF_W) != 0;
-                let is_executable = (p_flags & PF_X) != 0;
-                if is_writable && is_executable {
-                    return Err(ElfError::WxViolation);
-                }
-
-                let mut data = alloc::vec![0u8; p_memsz];
-                data[..p_filesz].copy_from_slice(&elf_bytes[p_offset..p_offset + p_filesz]);
-
-                // Map initially as ReadWrite for loading/relocation
-                let mut segment = LoadedSegment {
-                    vaddr: p_vaddr,
-                    memsz: p_memsz,
-                    data,
-                    protection: MemoryProtection::ReadWrite,
-                };
-
-                // Pass 2: Enforce final W^X protection
-                if is_executable {
-                    segment.protection = MemoryProtection::ReadExecute;
-                } else if is_writable {
-                    segment.protection = MemoryProtection::ReadWrite;
-                } else {
-                    segment.protection = MemoryProtection::ReadOnly;
-                }
-
-                segments.push(segment);
-            }
-        }
-
-        Ok(Self {
-            is_64bit,
-            machine: e_machine,
-            entry_point,
-            segments,
-            exported_symbols: BTreeMap::new(),
-        })
-    }
-}
+// One parser and load-plan representation for the unprivileged runtime and
+// format inspection. The runtime must not bypass the format crate's checks.
+pub use interos_android_format::elf::{
+    ELF_MAGIC, ELFCLASS32, ELFCLASS64, ELFDATA2LSB, ET_EXEC, ET_DYN,
+    EM_ARM, EM_X86_64, EM_AARCH64, PT_LOAD, PT_DYNAMIC, PF_X, PF_W, PF_R,
+    MAX_SEGMENT_MEM_BYTES, MemoryProtection, ElfError, LoadedSegment, LoadedElf,
+};
 
 /// Bionic ABI System Call & Property Mediator.
 pub struct BionicMediator {
@@ -343,6 +102,14 @@ mod tests {
 
         bionic.free(256 * 1024);
         assert_eq!(bionic.memory_allocated_bytes, 256 * 1024);
+    }
+
+    #[test]
+    fn runtime_uses_the_same_elf_type_and_load_policy_as_format_inspection() {
+        let bytes = [0u8; 64];
+        let result: Result<interos_android_format::LoadedElf, interos_android_format::ElfError>
+            = LoadedElf::parse_and_load(&bytes);
+        assert_eq!(result.unwrap_err(), ElfError::InvalidMagic);
     }
 
     #[test]

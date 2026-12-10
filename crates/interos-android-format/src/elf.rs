@@ -220,6 +220,8 @@ impl LoadedElf {
             (entry, off, entsize, num)
         };
 
+        // Bound header scanning and pairwise load-range validation.
+        if phnum > 256 { return Err(ElfError::InvalidProgramHeaders); }
         let ph_table_bytes = phnum
             .checked_mul(phentsize)
             .ok_or(ElfError::InvalidProgramHeaders)?;
@@ -266,6 +268,9 @@ impl LoadedElf {
                 (p_type, p_flags, p_offset, p_vaddr, p_filesz, p_memsz)
             };
 
+            if p_type == PT_LOAD && p_filesz > p_memsz {
+                return Err(ElfError::InvalidProgramHeaders);
+            }
             if p_type == PT_LOAD && p_memsz > 0 {
                 let seg_file_end = p_offset
                     .checked_add(p_filesz)
