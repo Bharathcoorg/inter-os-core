@@ -98,6 +98,7 @@ impl AndroidCaller {
     /// Constructs a validated application caller identity.
     pub fn new(package_name: &str, app_id: u32, caps: AndroidStorageCaps) -> Result<Self, AndroidFsError> {
         if package_name.is_empty()
+            || package_name == "android.system"
             || package_name.len() > 128
             || package_name.contains('/')
             || package_name.contains('\\')
@@ -173,7 +174,7 @@ fn is_protected_path(path: &str) -> bool {
 }
 
 fn normalize_path_pure(path: &str) -> Result<String, AndroidFsError> {
-    if path.is_empty() || path.contains('\0') {
+    if path.is_empty() || path.len() > MAX_PATH_LENGTH || path.contains('\0') {
         return Err(AndroidFsError::SecurityViolation);
     }
 
@@ -202,7 +203,7 @@ fn normalize_path_pure(path: &str) -> Result<String, AndroidFsError> {
         canonical.push_str(seg);
     }
 
-    if is_protected_path(&canonical) {
+    if canonical.len() > MAX_PATH_LENGTH || is_protected_path(&canonical) {
         return Err(AndroidFsError::SecurityViolation);
     }
 
@@ -253,8 +254,11 @@ impl AndroidSandboxFs {
         self.create_directory("/sdcard/Documents");
     }
 
-    /// Provisions per-application isolated directories for a given package.
+    /// Provisions per-application isolated directories for a validated package.
     pub fn provision_app_sandbox(&mut self, package_name: &str) {
+        if AndroidCaller::new(package_name, 0, AndroidStorageCaps::isolated()).is_err() {
+            return;
+        }
         let internal_base = format!("/data/data/{}", package_name);
         self.create_directory(&internal_base);
         self.create_directory(&format!("{}/files", internal_base));
@@ -284,29 +288,77 @@ impl AndroidSandboxFs {
     /// Resolves intermediate and terminal symlinks iteratively up to MAX_SYMLINK_HOPS,
     /// preventing symlink directory escapes and infinite cycles.
     fn resolve_symlinks(&mut self, start_path: &str) -> Result<String, AndroidFsError> {
-        let normalized = self.canonicalize_path(start_path)?;
-        let segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
-        let mut current_resolved = String::new();
+        let mut normalized = self.canonicalize_path(start_path)?;
         let mut hops = 0;
 
-        for seg in segments {
-            current_resolved.push('/');
-            current_resolved.push_str(seg);
-
-            // Follow symlinks on the current resolved path prefix
-            while let Some(target) = self.inodes.get(&current_resolved).and_then(|i| i.symlink_target.clone()) {
-                hops += 1;
-                if hops > MAX_SYMLINK_HOPS {
-                    self.security_violations += 1;
-                    return Err(AndroidFsError::SecurityViolation);
+        'resolve: loop {
+            let segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+            let mut prefix = String::new();
+            for (idx, segment) in segments.iter().enumerate() {
+                prefix.push('/');
+                prefix.push_str(segment);
+                if let Some(inode) = self.inodes.get(&prefix) {
+                    if let Some(target) = inode.symlink_target.as_ref() {
+                        hops += 1;
+                        if hops > MAX_SYMLINK_HOPS {
+                            self.security_violations += 1;
+                            return Err(AndroidFsError::SecurityViolation);
+                        }
+                        // Restart at the target root. A target can itself contain
+                        // intermediate symlinks, not just a terminal symlink.
+                        let mut expanded = target.clone();
+                        for suffix in &segments[idx + 1..] {
+                            expanded.push('/');
+                            expanded.push_str(suffix);
+                        }
+                        normalized = self.canonicalize_path(&expanded)?;
+                        continue 'resolve;
+                    }
+                    if !inode.is_directory && idx + 1 < segments.len() {
+                        return Err(AndroidFsError::NotFound);
+                    }
                 }
-                current_resolved = self.canonicalize_path(&target)?;
+            }
+            return Ok(normalized);
+        }
+    }
+
+    /// Resolve a directory entry without following the final symlink. Unlink
+    /// and rename operate on the entry itself, not the file it references.
+    fn resolve_entry(&mut self, path: &str) -> Result<String, AndroidFsError> {
+        let normalized = self.canonicalize_path(path)?;
+        let (parent, name) = normalized.rsplit_once('/').ok_or(AndroidFsError::SecurityViolation)?;
+        if name.is_empty() {
+            return Err(AndroidFsError::PermissionDenied);
+        }
+        let parent = self.resolve_symlinks(if parent.is_empty() { "/" } else { parent })?;
+        let entry = format!("{}/{}", parent.trim_end_matches('/'), name);
+        self.canonicalize_path(&entry)
+    }
+
+    fn ensure_parent_directory(&self, path: &str) -> Result<(), AndroidFsError> {
+        let (parent, _) = path.rsplit_once('/').ok_or(AndroidFsError::SecurityViolation)?;
+        if parent.is_empty() || self.inodes.get(parent).is_some_and(|inode| inode.is_directory) {
+            Ok(())
+        } else {
+            Err(AndroidFsError::NotFound)
+        }
+    }
+
+    fn ensure_write_budget(&self, path: &str, bytes: usize) -> Result<(), AndroidFsError> {
+        if !self.inodes.contains_key(path) && self.inodes.len() >= MAX_SNAPSHOT_INODES {
+            return Err(AndroidFsError::PermissionDenied);
+        }
+        let mut total = bytes;
+        for (key, inode) in &self.inodes {
+            if key != path {
+                total = total.checked_add(inode.data.len()).ok_or(AndroidFsError::PermissionDenied)?;
             }
         }
-        if current_resolved.is_empty() {
-            current_resolved.push('/');
+        if total > MAX_SNAPSHOT_DATA_SIZE {
+            return Err(AndroidFsError::PermissionDenied);
         }
-        Ok(current_resolved)
+        Ok(())
     }
 
     /// Checks if a caller is authorized to access the canonical target path.
@@ -348,15 +400,12 @@ impl AndroidSandboxFs {
             if pkg_owner == caller.package_name {
                 return Ok(());
             }
-            // Another app's scoped external data requires manage_external_storage
-            if !caller.caps.manage_external_storage {
-                return Err(AndroidFsError::PermissionDenied);
-            }
-            return Ok(());
+            // All-files access does not grant another app's private scoped data.
+            return Err(AndroidFsError::PermissionDenied);
         }
 
         // 3. Shared external storage: /sdcard/**
-        if canonical_path.starts_with("/sdcard") {
+        if canonical_path == "/sdcard" || canonical_path.starts_with("/sdcard/") {
             if caller.caps.manage_external_storage {
                 return Ok(());
             }
@@ -373,7 +422,7 @@ impl AndroidSandboxFs {
         }
 
         // 4. System framework paths: /system/** (read-only for apps)
-        if canonical_path.starts_with("/system") {
+        if canonical_path == "/system" || canonical_path.starts_with("/system/") {
             if is_write {
                 return Err(AndroidFsError::PermissionDenied);
             }
@@ -381,7 +430,7 @@ impl AndroidSandboxFs {
         }
 
         // 5. Installed app APK directory: /data/app/** (read-only for apps)
-        if canonical_path.starts_with("/data/app") {
+        if canonical_path == "/data/app" || canonical_path.starts_with("/data/app/") {
             if is_write {
                 return Err(AndroidFsError::PermissionDenied);
             }
@@ -417,14 +466,25 @@ impl AndroidSandboxFs {
     ) -> Result<(), AndroidFsError> {
         let canonical = self.resolve_symlinks(target_path)?;
         self.check_caller_access(caller, &canonical, true)?;
+        self.ensure_parent_directory(&canonical)?;
+        if self.inodes.get(&canonical).is_some_and(|inode| inode.is_directory) {
+            return Err(AndroidFsError::PermissionDenied);
+        }
+        self.ensure_write_budget(&canonical, data.len())?;
         self.create_file(&canonical, data);
         Ok(())
     }
 
     /// Deletes a file with caller capability gating.
     pub fn delete_file_as(&mut self, caller: &AndroidCaller, target_path: &str) -> Result<bool, AndroidFsError> {
-        let canonical = self.resolve_symlinks(target_path)?;
+        let canonical = self.resolve_entry(target_path)?;
         self.check_caller_access(caller, &canonical, true)?;
+        if self.inodes.get(&canonical).is_some_and(|inode| inode.is_directory) {
+            let prefix = format!("{}/", canonical);
+            if self.inodes.keys().any(|path| path.starts_with(&prefix)) {
+                return Err(AndroidFsError::PermissionDenied);
+            }
+        }
         Ok(self.inodes.remove(&canonical).is_some())
     }
 
@@ -435,9 +495,14 @@ impl AndroidSandboxFs {
         link_path: &str,
         target_path: &str,
     ) -> Result<(), AndroidFsError> {
-        let canonical_link = self.canonicalize_path(link_path)?;
+        let canonical_link = self.resolve_entry(link_path)?;
         let canonical_target = self.canonicalize_path(target_path)?;
         self.check_caller_access(caller, &canonical_link, true)?;
+        self.ensure_parent_directory(&canonical_link)?;
+        if self.inodes.contains_key(&canonical_link) {
+            return Err(AndroidFsError::PermissionDenied);
+        }
+        self.ensure_write_budget(&canonical_link, 0)?;
 
         self.inodes.insert(
             canonical_link.clone(),
@@ -458,10 +523,20 @@ impl AndroidSandboxFs {
         from_path: &str,
         to_path: &str,
     ) -> Result<(), AndroidFsError> {
-        let from_canon = self.resolve_symlinks(from_path)?;
-        let to_canon = self.canonicalize_path(to_path)?;
+        let from_canon = self.resolve_entry(from_path)?;
+        let to_canon = self.resolve_entry(to_path)?;
         self.check_caller_access(caller, &from_canon, true)?;
         self.check_caller_access(caller, &to_canon, true)?;
+        self.ensure_parent_directory(&to_canon)?;
+        let source = self.inodes.get(&from_canon).ok_or(AndroidFsError::NotFound)?;
+        if from_canon == to_canon {
+            return Ok(());
+        }
+        // This operation renames files and links. Moving a directory requires
+        // an atomic subtree rewrite; refuse it instead of orphaning children.
+        if source.is_directory || self.inodes.get(&to_canon).is_some_and(|inode| inode.is_directory) {
+            return Err(AndroidFsError::PermissionDenied);
+        }
 
         if let Some(mut inode) = self.inodes.remove(&from_canon) {
             inode.path = to_canon.clone();
@@ -486,12 +561,17 @@ impl AndroidSandboxFs {
             }
             return Err(AndroidFsError::PermissionDenied);
         }
+        self.ensure_parent_directory(&canonical)?;
+        self.ensure_write_budget(&canonical, 0)?;
         self.create_directory(&canonical);
         Ok(true)
     }
 
     /// Creates a directory in the virtual Android sandbox.
     pub fn create_directory(&mut self, path: &str) {
+        if self.inodes.contains_key(path) {
+            return;
+        }
         self.inodes.insert(
             String::from(path),
             AndroidVirtualInode {
@@ -600,6 +680,12 @@ impl AndroidSandboxFs {
             return Err(AndroidFsError::SecurityViolation);
         }
         let canonical = normalize_path_pure(target_path)?;
+        if canonical != "/" {
+            let inode = self.inodes.get(&canonical).ok_or(AndroidFsError::NotFound)?;
+            if !inode.is_directory {
+                return Err(AndroidFsError::PermissionDenied);
+            }
+        }
         let prefix = if canonical == "/" {
             String::from("/")
         } else {
@@ -694,11 +780,20 @@ impl AndroidSandboxFs {
             let path_str = core::str::from_utf8(&bytes[offset..offset + path_len])
                 .map_err(|_| AndroidFsError::CorruptSnapshot)?;
             offset += path_len;
+            if normalize_path_pure(path_str).ok().as_deref() != Some(path_str)
+                || restored_inodes.contains_key(path_str)
+            {
+                return Err(AndroidFsError::CorruptSnapshot);
+            }
 
             if offset >= payload_len {
                 return Err(AndroidFsError::CorruptSnapshot);
             }
-            let is_directory = bytes[offset] == 1;
+            let is_directory = match bytes[offset] {
+                0 => false,
+                1 => true,
+                _ => return Err(AndroidFsError::CorruptSnapshot),
+            };
             offset += 1;
 
             if offset + 4 > payload_len {
@@ -714,6 +809,9 @@ impl AndroidSandboxFs {
                 let target_str = core::str::from_utf8(&bytes[offset..offset + symlink_len])
                     .map_err(|_| AndroidFsError::CorruptSnapshot)?;
                 offset += symlink_len;
+                if normalize_path_pure(target_str).ok().as_deref() != Some(target_str) {
+                    return Err(AndroidFsError::CorruptSnapshot);
+                }
                 Some(String::from(target_str))
             } else {
                 None
@@ -726,6 +824,11 @@ impl AndroidSandboxFs {
             offset += 4;
             total_data_bytes = total_data_bytes.saturating_add(data_len);
             if total_data_bytes > MAX_SNAPSHOT_DATA_SIZE || offset + data_len > payload_len {
+                return Err(AndroidFsError::CorruptSnapshot);
+            }
+            if (is_directory && (data_len != 0 || symlink_target.is_some()))
+                || (symlink_target.is_some() && data_len != 0)
+            {
                 return Err(AndroidFsError::CorruptSnapshot);
             }
             let data = bytes[offset..offset + data_len].to_vec();
@@ -742,6 +845,18 @@ impl AndroidSandboxFs {
             );
         }
 
+        if offset != payload_len {
+            return Err(AndroidFsError::CorruptSnapshot);
+        }
+        // Validate the entire graph before replacing any live filesystem state.
+        for path in restored_inodes.keys() {
+            let (parent, _) = path.rsplit_once('/').ok_or(AndroidFsError::CorruptSnapshot)?;
+            if !parent.is_empty()
+                && !restored_inodes.get(parent).is_some_and(|inode| inode.is_directory)
+            {
+                return Err(AndroidFsError::CorruptSnapshot);
+            }
+        }
         self.inodes = restored_inodes;
         Ok(())
     }
@@ -875,6 +990,71 @@ mod tests {
         fs.create_symlink_as(&app, link_b, link_a).unwrap();
 
         assert_eq!(fs.open_read_as(&app, link_a), Err(AndroidFsError::SecurityViolation));
+    }
+
+    #[test]
+    fn nested_symlink_targets_resolve_and_unlink_preserves_referenced_file() {
+        let mut fs = AndroidSandboxFs::empty();
+        fs.populate_defaults();
+        let caller = AndroidCaller::new("com.links.app", 10009, AndroidStorageCaps::isolated()).unwrap();
+        fs.provision_app_sandbox("com.links.app");
+        let base = "/data/data/com.links.app/files";
+        let dir = format!("{}/real", base);
+        let file = format!("{}/item", dir);
+        let alias = format!("{}/alias", base);
+        let link = format!("{}/link", base);
+        fs.create_directory_as(&caller, &dir).unwrap();
+        fs.open_write_as(&caller, &file, b"value").unwrap();
+        fs.create_symlink_as(&caller, &alias, &dir).unwrap();
+        fs.create_symlink_as(&caller, &link, &format!("{}/item", alias)).unwrap();
+        assert_eq!(fs.open_read_as(&caller, &link), Ok(&b"value"[..]));
+        assert_eq!(fs.delete_file_as(&caller, &link), Ok(true));
+        assert_eq!(fs.open_read_as(&caller, &file), Ok(&b"value"[..]));
+        assert_eq!(fs.delete_file_as(&caller, &dir), Err(AndroidFsError::PermissionDenied));
+        assert_eq!(fs.open_write_as(&caller, &dir, b"bad"), Err(AndroidFsError::PermissionDenied));
+        let destination = format!("{}/renamed", alias);
+        fs.rename_file_as(&caller, &file, &destination).unwrap();
+        assert_eq!(fs.open_read_as(&caller, &format!("{}/renamed", dir)), Ok(&b"value"[..]));
+    }
+
+    #[test]
+    fn scoped_storage_rejects_prefix_aliases_and_foreign_private_external_data() {
+        let mut fs = AndroidSandboxFs::empty();
+        fs.populate_defaults();
+        fs.provision_app_sandbox("com.victim.app");
+        let caller = AndroidCaller::new("com.manager.app", 10010, AndroidStorageCaps::all_files_access()).unwrap();
+        fs.create_file("/sdcard/Android/data/com.victim.app/files/private", b"private");
+        fs.create_file("/sdcardevil/private", b"private");
+        for path in ["/sdcardevil/private", "/sdcard/Android/data/com.victim.app/files/private"] {
+            assert_eq!(fs.open_read_as(&caller, path), Err(AndroidFsError::PermissionDenied));
+        }
+        assert!(AndroidCaller::new("android.system", 1000, AndroidStorageCaps::all_files_access()).is_err());
+    }
+
+    #[test]
+    fn snapshot_rejects_duplicate_entries_bad_flags_and_trailing_data_without_mutation() {
+        fn seal(mut bytes: Vec<u8>) -> Vec<u8> {
+            let checksum = compute_adler32(&bytes);
+            bytes.extend_from_slice(&checksum.to_le_bytes());
+            bytes
+        }
+        let mut source = AndroidSandboxFs::empty();
+        source.create_file("/file", b"data");
+        let snapshot = source.export_snapshot();
+        let body = &snapshot[..snapshot.len() - 4];
+        let mut duplicate = body.to_vec();
+        duplicate[16..20].copy_from_slice(&2u32.to_le_bytes());
+        duplicate.extend_from_slice(&body[20..]);
+        let mut invalid_flag = body.to_vec();
+        invalid_flag[20 + 4 + "/file".len()] = 2;
+        let mut trailing = body.to_vec();
+        trailing.push(0);
+        let mut destination = AndroidSandboxFs::empty();
+        destination.create_file("/existing", b"unchanged");
+        for invalid in [duplicate, invalid_flag, trailing] {
+            assert_eq!(destination.restore_snapshot(&seal(invalid)), Err(AndroidFsError::CorruptSnapshot));
+            assert_eq!(destination.open_read("/existing"), Ok(&b"unchanged"[..]));
+        }
     }
 
     #[test]
