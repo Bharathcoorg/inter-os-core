@@ -221,6 +221,7 @@ pub struct View {
     pub is_dirty: bool,
     pub dirty_rect: Option<ViewRect>,
     pub is_clickable: bool,
+    pub is_focused: bool,
     pub view_type: ViewType,
     pub on_click_callback: Option<u32>, // Listener or method handle
     pub clicked_count: u32,
@@ -259,6 +260,7 @@ impl View {
             is_dirty: true,
             dirty_rect: None,
             is_clickable,
+            is_focused: false,
             view_type,
             on_click_callback: None,
             clicked_count: 0,
@@ -424,7 +426,15 @@ impl View {
                 };
 
                 for child in children.iter_mut() {
-                    child.measure(child_w_spec, child_h_spec);
+                    let cw_spec = match child.layout_width {
+                        LayoutDimension::Exact(px) => MeasureSpec::make(px, MeasureMode::Exactly),
+                        _ => child_w_spec,
+                    };
+                    let ch_spec = match child.layout_height {
+                        LayoutDimension::Exact(px) => MeasureSpec::make(px, MeasureMode::Exactly),
+                        _ => child_h_spec,
+                    };
+                    child.measure(cw_spec, ch_spec);
                     let cw = child.measured_width + child.margins.left + child.margins.right;
                     let ch = child.measured_height + child.margins.top + child.margins.bottom;
 
@@ -510,10 +520,16 @@ impl View {
                         child.layout(cl, ct, cr, cb);
                         cur_x = cr + (child.margins.right as i32);
                     }
-                    ViewGroupKind::FrameLayout | ViewGroupKind::RelativeLayout | ViewGroupKind::ScrollView => {
+                    ViewGroupKind::FrameLayout | ViewGroupKind::RelativeLayout => {
                         let cr = (cl + cw).min(inner_right);
                         let cb = (ct + ch).min(inner_bottom);
                         child.layout(cl, ct, cr, cb);
+                    }
+                    ViewGroupKind::ScrollView => {
+                        let child_top = ct - self.scroll_y;
+                        let cr = (cl + cw).min(inner_right);
+                        let cb = child_top + ch;
+                        child.layout(cl, child_top, cr, cb);
                     }
                 }
             }
@@ -637,14 +653,16 @@ impl View {
                     color,
                     size: 14,
                 });
-                // Render cursor if active
-                let cursor_x = self.bounds.left + 4 + (text.len() as i32 * 9);
-                let _ = draw_list.push(DrawOp::DrawVLine {
-                    x: cursor_x,
-                    y: self.bounds.top + 4,
-                    height: 16,
-                    color: 0xFFFFFFFF,
-                });
+                // Render cursor when focused
+                if self.is_focused {
+                    let cursor_x = self.bounds.left + 4 + (text.len() as i32 * 9);
+                    let _ = draw_list.push(DrawOp::DrawVLine {
+                        x: cursor_x,
+                        y: self.bounds.top + 4,
+                        height: 16,
+                        color: 0xFFFFFFFF,
+                    });
+                }
             }
             ViewType::ImageView { image_res_id, .. } => {
                 let _ = draw_list.push(DrawOp::FillRect {
@@ -712,6 +730,7 @@ impl View {
                     if let ViewType::Button { is_pressed, .. } = &mut self.view_type {
                         *is_pressed = false;
                     }
+                    self.is_focused = true;
                     self.clicked_count += 1;
                     // Record the application-defined callback (method handle) for
                     // the owner to execute; no label is fabricated here.
@@ -729,6 +748,72 @@ impl View {
             }
         }
 
+        false
+    }
+
+    /// Maximum vertical scroll offset for `ScrollView` containers.
+    pub fn max_scroll_y(&self) -> i32 {
+        let ViewType::ViewGroup { kind: ViewGroupKind::ScrollView, children } = &self.view_type else {
+            return 0;
+        };
+        let viewport_h = self.bounds.height()
+            .saturating_sub(self.padding.top + self.padding.bottom) as i32;
+        let content_h = children
+            .iter()
+            .map(|c| c.measured_height as i32)
+            .max()
+            .unwrap_or(0);
+        content_h.saturating_sub(viewport_h).max(0)
+    }
+
+    /// Dispatches a vertical scroll delta `(dy)` at `(x, y)` to the deepest `ScrollView`.
+    pub fn dispatch_scroll(&mut self, x: i32, y: i32, dy: i32) -> bool {
+        if self.visibility != ViewVisibility::Visible || !self.bounds.contains(x, y) {
+            return false;
+        }
+        if let ViewType::ViewGroup { children, .. } = &mut self.view_type {
+            for child in children.iter_mut().rev() {
+                if child.dispatch_scroll(x, y, dy) {
+                    return true;
+                }
+            }
+        }
+        if matches!(self.view_type, ViewType::ViewGroup { kind: ViewGroupKind::ScrollView, .. }) {
+            let max_y = self.max_scroll_y();
+            self.scroll_y = (self.scroll_y.saturating_add(dy)).clamp(0, max_y);
+            self.layout(self.bounds.left, self.bounds.top, self.bounds.right, self.bounds.bottom);
+            self.is_dirty = true;
+            return true;
+        }
+        false
+    }
+
+    /// Dispatches a character key event to the focused `EditText` in the hierarchy.
+    pub fn dispatch_key_event(&mut self, ch: char) -> bool {
+        if self.visibility != ViewVisibility::Visible {
+            return false;
+        }
+        if let ViewType::ViewGroup { children, .. } = &mut self.view_type {
+            for child in children.iter_mut() {
+                if child.dispatch_key_event(ch) {
+                    return true;
+                }
+            }
+        }
+        if let ViewType::EditText { text, .. } = &mut self.view_type {
+            if self.is_focused {
+                if ch == '\x08' || ch == '\x7f' {
+                    text.pop();
+                    self.is_dirty = true;
+                    return true;
+                }
+                if !ch.is_control() && text.len() < 4096 {
+                    text.push(ch);
+                    self.is_dirty = true;
+                    return true;
+                }
+            }
+        }
         false
     }
 }
@@ -828,6 +913,69 @@ mod tests {
         gone_view.measure(MeasureSpec::make(100, MeasureMode::Exactly), MeasureSpec::make(100, MeasureMode::Exactly));
         assert_eq!(gone_view.measured_width, 0);
         assert_eq!(gone_view.measured_height, 0);
+    }
+
+    #[test]
+    fn scroll_view_lays_out_tall_content_and_clamps_scroll_offset() {
+        let mut sv = View::new(1, ViewType::ViewGroup { kind: ViewGroupKind::ScrollView, children: Vec::new() });
+        let mut child = View::text_view(2, "TallContent", 16, 0xFFFFFFFF);
+        child.layout_height = LayoutDimension::Exact(1000);
+        sv.add_child(child);
+
+        sv.measure(MeasureSpec::make(300, MeasureMode::Exactly), MeasureSpec::make(400, MeasureMode::Exactly));
+        sv.layout(0, 0, 300, 400);
+        assert_eq!(sv.max_scroll_y(), 600);
+
+        assert!(sv.dispatch_scroll(150, 200, 250));
+        assert_eq!(sv.scroll_y, 250);
+        if let ViewType::ViewGroup { children, .. } = &sv.view_type {
+            assert_eq!(children[0].bounds.top, -250);
+            assert_eq!(children[0].bounds.bottom, 750);
+        } else {
+            panic!("expected ViewGroup");
+        }
+
+        // Clamp at max_scroll_y and 0
+        assert!(sv.dispatch_scroll(150, 200, 10_000));
+        assert_eq!(sv.scroll_y, 600);
+        assert!(sv.dispatch_scroll(150, 200, -10_000));
+        assert_eq!(sv.scroll_y, 0);
+    }
+
+    #[test]
+    fn edit_text_tap_focuses_and_accepts_keyboard_input_and_backspace() {
+        let mut ed = View::new(
+            10,
+            ViewType::EditText {
+                hint: String::from("Type here"),
+                text: String::new(),
+            },
+        );
+        ed.is_clickable = true;
+        ed.measure(MeasureSpec::make(240, MeasureMode::Exactly), MeasureSpec::make(48, MeasureMode::Exactly));
+        ed.layout(10, 20, 250, 68);
+
+        // Key before focus is ignored
+        assert!(!ed.dispatch_key_event('a'));
+
+        // Tap focuses EditText
+        assert!(ed.dispatch_touch_event(&MotionEvent {
+            action: MotionAction::Up,
+            x: 50,
+            y: 40,
+            timestamp_ms: 10,
+        }));
+        assert!(ed.is_focused);
+
+        assert!(ed.dispatch_key_event('H'));
+        assert!(ed.dispatch_key_event('i'));
+        assert!(ed.dispatch_key_event('!'));
+        assert!(ed.dispatch_key_event('\x08'));
+        if let ViewType::EditText { text, .. } = &ed.view_type {
+            assert_eq!(text, "Hi");
+        } else {
+            panic!("expected EditText");
+        }
     }
 }
 
