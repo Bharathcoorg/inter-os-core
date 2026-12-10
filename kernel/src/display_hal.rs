@@ -70,7 +70,7 @@ impl core::ops::Add for Dp {
     type Output = Self;
     #[inline]
     fn add(self, rhs: Self) -> Self {
-        Self(self.0 + rhs.0)
+        Self(self.0.saturating_add(rhs.0))
     }
 }
 
@@ -78,7 +78,7 @@ impl core::ops::Sub for Dp {
     type Output = Self;
     #[inline]
     fn sub(self, rhs: Self) -> Self {
-        Self(self.0 - rhs.0)
+        Self(self.0.saturating_sub(rhs.0))
     }
 }
 
@@ -91,7 +91,7 @@ impl core::ops::Add for Px {
     type Output = Self;
     #[inline]
     fn add(self, rhs: Self) -> Self {
-        Self(self.0 + rhs.0)
+        Self(self.0.saturating_add(rhs.0))
     }
 }
 
@@ -99,7 +99,7 @@ impl core::ops::Sub for Px {
     type Output = Self;
     #[inline]
     fn sub(self, rhs: Self) -> Self {
-        Self(self.0 - rhs.0)
+        Self(self.0.saturating_sub(rhs.0))
     }
 }
 
@@ -194,7 +194,7 @@ impl DisplayMetrics {
         let sign = if v >= 0 { 1 } else { -1 };
         let abs_v = if v >= 0 { v } else { -v };
         let px = (abs_v * permille + 500) / 1000;
-        Px((sign * px) as i32)
+        Px(clamp_i32(sign * px))
     }
 
     /// Converts physical pixels to logical DP using rounding half-up.
@@ -208,7 +208,7 @@ impl DisplayMetrics {
         let sign = if v >= 0 { 1 } else { -1 };
         let abs_v = if v >= 0 { v } else { -v };
         let dp = (abs_v * 1000 + (permille / 2)) / permille;
-        Dp((sign * dp) as i32)
+        Dp(clamp_i32(sign * dp))
     }
 
     /// Returns the exact physical pixel hairline width (always 1 physical pixel).
@@ -255,26 +255,27 @@ impl DisplayMetrics {
             )
         };
 
-        let new_insets = match new_orientation {
-            Orientation::Portrait => SafeAreaInsetsPx {
+        let turns = (new_orientation as u8 + 4 - self.orientation as u8) % 4;
+        let new_insets = match turns {
+            0 => SafeAreaInsetsPx {
                 top: self.safe_insets_px.top,
                 bottom: self.safe_insets_px.bottom,
                 left: self.safe_insets_px.left,
                 right: self.safe_insets_px.right,
             },
-            Orientation::LandscapeRight => SafeAreaInsetsPx {
+            1 => SafeAreaInsetsPx {
                 top: self.safe_insets_px.left,
                 bottom: self.safe_insets_px.right,
                 left: self.safe_insets_px.bottom,
                 right: self.safe_insets_px.top,
             },
-            Orientation::PortraitInverted => SafeAreaInsetsPx {
+            2 => SafeAreaInsetsPx {
                 top: self.safe_insets_px.bottom,
                 bottom: self.safe_insets_px.top,
                 left: self.safe_insets_px.right,
                 right: self.safe_insets_px.left,
             },
-            Orientation::LandscapeLeft => SafeAreaInsetsPx {
+            _ => SafeAreaInsetsPx {
                 top: self.safe_insets_px.right,
                 bottom: self.safe_insets_px.left,
                 left: self.safe_insets_px.top,
@@ -293,5 +294,34 @@ impl DisplayMetrics {
             safe_insets_px: new_insets,
             refresh_rate_hz: self.refresh_rate_hz,
         }
+    }
+}
+
+const fn clamp_i32(v: i64) -> i32 {
+    if v > i32::MAX as i64 { i32::MAX }
+    else if v < i32::MIN as i64 { i32::MIN }
+    else { v as i32 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rotation_is_relative_and_reversible() {
+        let mut m = DisplayMetrics::canonical_phone();
+        m.safe_insets_px = SafeAreaInsetsPx { top: Px(10), right: Px(20), bottom: Px(30), left: Px(40) };
+        for orientation in [Orientation::Portrait, Orientation::LandscapeRight,
+            Orientation::PortraitInverted, Orientation::LandscapeLeft] {
+            let rotated = m.with_orientation(orientation);
+            assert_eq!(rotated.with_orientation(orientation), rotated);
+            assert_eq!(rotated.with_orientation(Orientation::Portrait), m);
+        }
+    }
+    #[test]
+    fn oversized_density_cannot_wrap_pixels() {
+        let mut m = DisplayMetrics::canonical_phone();
+        m.scale_factor_permille = u32::MAX;
+        assert_eq!(m.dp_to_px(Dp(i32::MAX)), Px(i32::MAX));
+        assert_eq!(m.dp_to_px(Dp(i32::MIN)), Px(i32::MIN));
     }
 }
