@@ -814,6 +814,17 @@ fn candidate_owner_for(
     CandidateOwner::process(task_id.0).ok_or(SyscallResult::PermissionDenied)
 }
 
+/// User credential copies must be erased on every exit, including partial
+/// copy failures and unsuccessful authentication.
+struct CredentialScratch([u8; 64]);
+
+impl Drop for CredentialScratch {
+    fn drop(&mut self) {
+        crate::crypto::zeroize_slice(&mut self.0);
+    }
+}
+
+
 /// Requires `SystemControl|INVOKE` bound to the administration object of the
 /// account `uid`.
 ///
@@ -3700,12 +3711,12 @@ pub extern "C" fn sys_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
             if let Err(e) = require_user_control_object(target_uid) { return e as i64; }
             let len = a3 as usize;
             if len == 0 || len > 64 { return SyscallResult::InvalidArguments as i64; }
-            let mut secret_buf = [0u8; 64];
-            if copy_from_user(&mut secret_buf[..len], a2, len).is_err() {
+            let mut secret_buf = CredentialScratch([0; 64]);
+            if copy_from_user(&mut secret_buf.0[..len], a2, len).is_err() {
                 return SyscallResult::InvalidArguments as i64;
             }
             let mut mgr = crate::user::USER_MANAGER.lock();
-            match mgr.clear_credential(crate::user::UserId(target_uid), &secret_buf[..len]) {
+            match mgr.clear_credential(crate::user::UserId(target_uid), &secret_buf.0[..len]) {
                 Ok(()) => SyscallResult::Success as i64,
                 Err(crate::user::UserError::AuthenticationFailed) => SyscallResult::PermissionDenied as i64,
                 Err(crate::user::UserError::InvalidCredential) => SyscallResult::InvalidArguments as i64,
@@ -3718,22 +3729,22 @@ pub extern "C" fn sys_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
             if let Err(e) = require_user_control_object(target_uid) { return e as i64; }
             let len = a3 as usize;
             if len == 0 || len > 64 { return SyscallResult::InvalidArguments as i64; }
-            let mut secret_buf = [0u8; 64];
-            if copy_from_user(&mut secret_buf[..len], a2, len).is_err() {
+            let mut secret_buf = CredentialScratch([0; 64]);
+            if copy_from_user(&mut secret_buf.0[..len], a2, len).is_err() {
                 return SyscallResult::InvalidArguments as i64;
             }
             let old_len = a5 as usize;
-            let mut old_buf = [0u8; 64];
+            let mut old_buf = CredentialScratch([0; 64]);
             let old_secret = if old_len > 0 {
-                if old_len > 64 || copy_from_user(&mut old_buf[..old_len], a4, old_len).is_err() {
+                if old_len > 64 || copy_from_user(&mut old_buf.0[..old_len], a4, old_len).is_err() {
                     return SyscallResult::InvalidArguments as i64;
                 }
-                Some(&old_buf[..old_len])
+                Some(&old_buf.0[..old_len])
             } else {
                 None
             };
             let mut mgr = crate::user::USER_MANAGER.lock();
-            match mgr.change_credential(crate::user::UserId(target_uid), old_secret, &secret_buf[..len]) {
+            match mgr.change_credential(crate::user::UserId(target_uid), old_secret, &secret_buf.0[..len]) {
                 Ok(()) => SyscallResult::Success as i64,
                 Err(crate::user::UserError::AuthenticationFailed) => SyscallResult::PermissionDenied as i64,
                 Err(crate::user::UserError::InvalidCredential) => SyscallResult::InvalidArguments as i64,
@@ -3884,13 +3895,13 @@ pub extern "C" fn sys_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
             if let Err(e) = require_user_control_object(target_uid) { return e as i64; }
             let len = a3 as usize;
             if len > 64 { return SyscallResult::InvalidArguments as i64; }
-            let mut secret_buf = [0u8; 64];
-            if copy_from_user(&mut secret_buf[..len], a2, len).is_err() {
+            let mut secret_buf = CredentialScratch([0; 64]);
+            if copy_from_user(&mut secret_buf.0[..len], a2, len).is_err() {
                 return SyscallResult::InvalidArguments as i64;
             }
             let current_ticks = crate::interrupts::get_system_ticks();
             let mut mgr = crate::user::USER_MANAGER.lock();
-            match mgr.unlock(crate::user::UserId(target_uid), &secret_buf[..len], current_ticks) {
+            match mgr.unlock(crate::user::UserId(target_uid), &secret_buf.0[..len], current_ticks) {
                 Ok(()) => SyscallResult::Success as i64,
                 Err(crate::user::UserError::LockoutActive) => SyscallResult::PermissionDenied as i64,
                 Err(crate::user::UserError::AuthenticationFailed) => SyscallResult::PermissionDenied as i64,
