@@ -633,6 +633,9 @@ fn read_leb128_u32(bytes: &[u8]) -> Result<(u32, usize), WasmError> {
 
     for &byte in bytes {
         count += 1;
+        if shift == 28 && byte & 0xF0 != 0 {
+            return Err(WasmError::Trap("LEB128 overflow".to_string()));
+        }
         result |= ((byte & 0x7F) as u32) << shift;
         if (byte & 0x80) == 0 {
             return Ok((result, count));
@@ -652,6 +655,9 @@ fn read_leb128_i32(bytes: &[u8]) -> Result<(i32, usize), WasmError> {
 
     for &byte in bytes {
         count += 1;
+        if shift == 28 && !matches!(byte, 0x00..=0x07 | 0x78..=0x7f) {
+            return Err(WasmError::Trap("LEB128 overflow".to_string()));
+        }
         result |= ((byte & 0x7F) as i32) << shift;
         shift += 7;
         if (byte & 0x80) == 0 {
@@ -674,6 +680,9 @@ fn read_leb128_i64(bytes: &[u8]) -> Result<(i64, usize), WasmError> {
 
     for &byte in bytes {
         count += 1;
+        if shift == 63 && !matches!(byte, 0x00 | 0x7f) {
+            return Err(WasmError::Trap("LEB128 overflow".to_string()));
+        }
         result |= ((byte & 0x7F) as i64) << shift;
         shift += 7;
         if (byte & 0x80) == 0 {
@@ -1071,5 +1080,19 @@ mod call_frame_regressions {
         let mut vm = WasmVm::new(m, WasmMemory::new(1, 1), 100);
         assert_eq!(vm.execute_function(caller, &[]), Ok(Some(Value::I32(9))));
         assert!(vm.stack.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod leb_terminal_tests {
+    use super::*;
+    #[test]
+    fn final_leb_byte_must_fit_the_integer_width() {
+        assert_eq!(read_leb128_u32(&[0xff,0xff,0xff,0xff,0x0f]), Ok((u32::MAX,5)));
+        assert!(read_leb128_u32(&[0x80,0x80,0x80,0x80,0x10]).is_err());
+        assert_eq!(read_leb128_i32(&[0x80,0x80,0x80,0x80,0x78]), Ok((i32::MIN,5)));
+        assert!(read_leb128_i32(&[0x80,0x80,0x80,0x80,0x08]).is_err());
+        assert_eq!(read_leb128_i64(&[0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x7f]), Ok((i64::MIN,10)));
+        assert!(read_leb128_i64(&[0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x01]).is_err());
     }
 }
