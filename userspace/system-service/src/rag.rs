@@ -544,6 +544,20 @@ impl RagIndex {
         self.count = 0;
     }
 
+    /// Erase every slot and invalidate model identity at a user-session boundary.
+    /// A subsequent authorized retrieval must rebuild the corpus.
+    pub fn reset_user_session(&mut self) {
+        for chunk in self.chunks.iter_mut() {
+            // Each pointer references an initialized, exclusively borrowed slot.
+            unsafe { core::ptr::write_volatile(chunk, RagChunk::default()) };
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        self.count = 0;
+        self.vector_space = VectorSpace::LexicalQ7;
+        self.identity = VectorSpaceIdentity::lexical_baseline();
+        self.is_neural = false;
+    }
+
     /// Rebinds the index to a neural model artifact, invalidating any stale
     /// chunks if the vector space or artifact identity changed.
     ///

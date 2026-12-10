@@ -2188,6 +2188,17 @@ pub fn run_search() -> ! {
     loop {
         let _ = std::service_heartbeat(std::ai::SERVICE_SEARCH);
 
+        // The index and its key were opened for this service's startup user.
+        // Never keep that user's indexed plaintext available while locked or
+        // after a foreground account change.
+        if !bound_user_unlocked(uid)
+            && (index.count != 0 || index.vector_space != rag::VectorSpace::LexicalQ7)
+        {
+            index.reset_user_session();
+            tx_buf.fill(0);
+            rx_buf.fill(0);
+        }
+
         if let Some(_) = ipc_slot {
             while let Ok((sender_task_id, msg_type, len)) = std::ipc::receive_any(&mut rx_buf) {
                 if len > 0 && sender_task_id != 0 {
@@ -2198,6 +2209,7 @@ pub fn run_search() -> ! {
                         &mut index,
                         &mut tx_buf,
                         search_handle,
+                        uid,
                     );
                 }
             }
@@ -2842,6 +2854,21 @@ pub fn synthesize_kokoro_tts_audio(
     )
 }
 
+fn user_session_matches(
+    bound_uid: u32,
+    active_uid: u32,
+    lock_state: Option<std::UserLockState>,
+) -> bool {
+    bound_uid != 0
+        && bound_uid == active_uid
+        && matches!(lock_state, Some(std::UserLockState::Unlocked))
+}
+
+fn bound_user_unlocked(uid: u32) -> bool {
+    let active_uid = std::user_get_current();
+    user_session_matches(uid, active_uid, std::user_get_lock_state(active_uid).ok())
+}
+
 fn handle_search_ipc(
     sender_task_id: u64,
     msg_type: u32,
@@ -2849,6 +2876,7 @@ fn handle_search_ipc(
     index: &mut rag::RagIndex,
     tx_buf: &mut [u8; 1024],
     search_handle: Option<std::keystore::KeyHandle>,
+    bound_uid: u32,
 ) {
     if sender_task_id == 0 {
         return;
@@ -2876,6 +2904,28 @@ fn handle_search_ipc(
             sender_task_id,
             tx_buf,
             "[searchd] retrieval refused: caller is not an authorized search client.",
+        );
+        return;
+    }
+
+    if !bound_user_unlocked(bound_uid) {
+        index.reset_user_session();
+        tx_buf.fill(0);
+        send_search_refusal(
+            sender_task_id,
+            tx_buf,
+            "[searchd] retrieval refused: bound user is not active and unlocked.",
+        );
+        return;
+    }
+    if caller_identity.is_application != 0
+        && caller_identity.is_system == 0
+        && caller_identity.user_id != bound_uid
+    {
+        send_search_refusal(
+            sender_task_id,
+            tx_buf,
+            "[searchd] retrieval refused: caller belongs to another user.",
         );
         return;
     }
@@ -2959,6 +3009,17 @@ fn handle_search_ipc(
             );
             let _ = std::log(line.as_str());
         }
+        // Corpus construction may outlive the foreground session.
+        if !bound_user_unlocked(bound_uid) {
+            index.reset_user_session();
+            tx_buf.fill(0);
+            send_search_refusal(
+                sender_task_id,
+                tx_buf,
+                "[searchd] retrieval refused: user session changed during indexing.",
+            );
+            return;
+        }
         if let Some(handle) = search_handle {
             let _ = index.save_to_disk_with_handle(
                 rag::PATH_SEARCH_INDEX_STORAGE,
@@ -3002,6 +3063,18 @@ fn handle_search_ipc(
     // 1000 converts elapsed milliseconds to nominal microseconds for the wire
     // descriptor `AiInferenceResponse.latency_micros`.
     let latency_micros = end_tick.saturating_sub(start_tick).saturating_mul(1000);
+
+    // Inference can be slow. Check again before logging or releasing a result.
+    if !bound_user_unlocked(bound_uid) {
+        index.reset_user_session();
+        tx_buf.fill(0);
+        send_search_refusal(
+            sender_task_id,
+            tx_buf,
+            "[searchd] retrieval refused: user session changed during retrieval.",
+        );
+        return;
+    }
 
     // The daemon's own account of the answer it is about to send.
     //
@@ -12062,6 +12135,16 @@ mod tests {
         info.package_id[..pkg_len].copy_from_slice(&pkg_bytes[..pkg_len]);
         info.pkg_len = pkg_len as u8;
         info
+    }
+
+    #[test]
+    fn test_bound_search_user_requires_active_unlocked_account() {
+        use std::UserLockState;
+        assert!(user_session_matches(1000, 1000, Some(UserLockState::Unlocked)));
+        assert!(!user_session_matches(1000, 1001, Some(UserLockState::Unlocked)));
+        assert!(!user_session_matches(0, 0, Some(UserLockState::Unlocked)));
+        assert!(!user_session_matches(1000, 1000, Some(UserLockState::Locked)));
+        assert!(!user_session_matches(1000, 1000, None));
     }
 
     #[test]
