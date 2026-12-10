@@ -4461,7 +4461,9 @@ impl WebStorage {
 
             // Older versions truncated origins to the full buffer width.
             // Such records cannot be attributed unambiguously to a document.
-            if o_len == MAX_STORAGE_ORIGIN_LEN {
+            if o_len == MAX_STORAGE_ORIGIN_LEN
+                || entry.origin[..o_len].eq_ignore_ascii_case(b"interos://localhost")
+                || entry.origin[..o_len].eq_ignore_ascii_case(b"interlayer://localhost") {
                 continue;
             }
             self.entries[self.count] = entry;
@@ -4571,6 +4573,9 @@ pub fn origin_of(url: &[u8], out: &mut [u8]) -> usize {
         return 0;
     }
 
+    // The interos/interlayer schemes do not yet have a verified per-document
+    // principal. Never treat unrelated local documents as one localhost origin.
+    if parsed.scheme == UriScheme::InterLayer { return 0; }
     if parsed.scheme == UriScheme::File {
         if !parsed.path.starts_with(b"/") || parsed.path.len() >= http::MAX_URL_BYTES {
             return 0;
@@ -6842,5 +6847,17 @@ mod strict_network_uri_tests {
         let mut full = [0u8; 1024];
         let n = format_proxy_request(url, &mut full);
         assert!(n > 0 && full[..n].ends_with(b"\r\n\r\n"));
+    }
+}
+
+#[cfg(test)]
+mod local_principal_tests {
+    use super::*;
+    #[test]
+    fn unbound_local_scheme_is_not_a_shared_origin() {
+        let mut out = [0u8; MAX_STORAGE_ORIGIN_LEN];
+        assert_eq!(origin_of(b"interos://one.html", &mut out), 0);
+        assert_eq!(origin_of(b"interlayer://two.html", &mut out), 0);
+        assert!(out.iter().all(|&b| b == 0));
     }
 }
