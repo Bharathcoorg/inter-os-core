@@ -159,6 +159,18 @@ pub fn load_user_elf_into_page_table(
     page_table: &mut crate::memory::TaskPageTable,
     stack_top_addr: usize,
 ) -> Result<(usize, usize), &'static str> {
+    load_user_elf_with_budget(elf_data, page_table, stack_top_addr, user_address_space_limit() as u64)
+}
+
+/// Apply the caller's resource policy before populating the process page table.
+/// The dynamic machine limit remains an upper bound on any supplied policy.
+fn load_user_elf_with_budget(
+    elf_data: &[u8],
+    page_table: &mut crate::memory::TaskPageTable,
+    stack_top_addr: usize,
+    budget: u64,
+) -> Result<(usize, usize), &'static str> {
+    let budget = budget.min(user_address_space_limit() as u64);
     if elf_data.len() < 64 {
         return Err("ELF header too small");
     }
@@ -236,7 +248,7 @@ pub fn load_user_elf_into_page_table(
     let stack_guard_end = stack_top_addr;
     preflight_load_segments(elf_data, e_phoff, e_phnum, e_entry as u64,
         0x0000_8000_0000_0000, stack_guard_start as u64, stack_guard_end as u64,
-        USER_STACK_SIZE as u64, user_address_space_limit() as u64)?;
+        USER_STACK_SIZE as u64, budget)?;
 
     // 3. Process each program header
     for i in 0..e_phnum {
@@ -302,8 +314,8 @@ pub fn load_user_elf_into_page_table(
         mapped_address_space = mapped_address_space
             .checked_add(((seg_end_vaddr + 4095) & !4095) - (p_vaddr & !4095))
             .ok_or("userspace address-space size overflow")?;
-        let addr_space_limit = user_address_space_limit();
-        if mapped_address_space.checked_add(USER_STACK_SIZE).ok_or("userspace address-space size overflow")? > addr_space_limit {
+        let addr_space_limit = budget;
+        if mapped_address_space.checked_add(USER_STACK_SIZE).ok_or("userspace address-space size overflow")? as u64 > addr_space_limit {
             crate::serial_println!(
                 "[ELF] userspace address-space limit exceeded: requested {} bytes > limit {} bytes",
                 mapped_address_space.saturating_add(USER_STACK_SIZE),
@@ -419,8 +431,16 @@ pub fn map_user_thread_stack(
     }
 
     let bottom = top - USER_STACK_SIZE;
+    let guard = VirtAddr::new((bottom - 4096) as u64);
+    if page_table.translate(guard).is_some() {
+        return Err("thread stack guard page already mapped");
+    }
     let start = Page::<Size4KiB>::containing_address(VirtAddr::new(bottom as u64));
     let end = Page::<Size4KiB>::containing_address(VirtAddr::new((top - 1) as u64));
+    // Check the entire range before allocating frames.
+    if Page::range_inclusive(start, end).any(|page| page_table.translate(page.start_address()).is_some()) {
+        return Err("thread stack virtual range already mapped");
+    }
     let flags = PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::NO_EXECUTE;
     let mut mapped = alloc::vec::Vec::new();
 
@@ -692,7 +712,9 @@ fn spawn_user_process_inner(
 
     let mut pt = crate::memory::TaskPageTable::create_user_page_table()?;
     let stack_top = USER_STACK_TOP;
-    let (user_entry, user_stack_top) = load_user_elf_into_page_table(elf_data, &mut pt, stack_top)?;
+    let (user_entry, user_stack_top) = load_user_elf_with_budget(
+        elf_data, &mut pt, stack_top, limits.max_address_space_bytes,
+    )?;
     let address_space_bytes = pt.user_mapped_bytes();
     if address_space_bytes as u64 > limits.max_address_space_bytes {
         return Err("userspace address-space budget exceeded");
@@ -1196,12 +1218,16 @@ pub fn spawn_android_app_process(
 
     let mut pt = crate::memory::TaskPageTable::create_user_page_table()?;
     let stack_top = USER_STACK_TOP;
-    let (user_entry, user_stack_top) = load_user_elf_into_page_table(
+    let (user_entry, user_stack_top) = load_user_elf_with_budget(
         crate::task::images::ACR_APP_RUNTIME_ELF,
         &mut pt,
         stack_top,
+        limits.max_address_space_bytes,
     )?;
     let address_space_bytes = pt.user_mapped_bytes();
+    if address_space_bytes as u64 > limits.max_address_space_bytes {
+        return Err("userspace address-space budget exceeded");
+    }
 
     let cr3_val = pt.frame().start_address().as_u64();
     let mut tcb = crate::task::TaskControlBlock::new(process_name, user_process_entry, caps, 6);
