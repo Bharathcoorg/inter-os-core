@@ -33,6 +33,94 @@ use interos_std as std;
 use crate::embedding::compute_embedding_768;
 use crate::backend::InferenceBackend;
 
+// The guest write API does not offer an atomic rename. Never report a
+// replacement as durable unless the complete staged bytes reached the
+// destination. Keep the staging file if publishing fails.
+fn write_exact(fd: u32, mut bytes: &[u8]) -> Result<(), ()> {
+    while !bytes.is_empty() {
+        let n = std::fs_write(fd, bytes).map_err(|_| ())?;
+        if n == 0 || n > bytes.len() { return Err(()); }
+        bytes = &bytes[n..];
+    }
+    Ok(())
+}
+
+fn finish_index_write(fd: u32, result: Result<(), ()>) -> Result<(), ()> {
+    let flushed = if result.is_ok() { std::fs_fsync(fd).map_err(|_| ()) } else { Err(()) };
+    let closed = std::fs_close(fd).map_err(|_| ());
+    result.and(flushed).and(closed)
+}
+
+fn index_file_size(path: &str) -> Result<Option<u64>, ()> {
+    let mut stat = [0u8; std::FILE_STAT_BYTES];
+    match std::fs_stat(path, &mut stat) {
+        Ok(n) if n == stat.len() => Ok(Some(std::FileStatRecord::parse(&stat).ok_or(())?.size)),
+        #[cfg(target_arch = "x86_64")]
+        Err(-8) => Ok(None),
+        #[cfg(not(target_arch = "x86_64"))]
+        Err(-2) => Ok(None),
+        _ => Err(()),
+    }
+}
+
+fn remove_index_if_present(path: &str) -> Result<(), ()> {
+    if index_file_size(path)?.is_some() {
+        std::fs_unlink(path).map_err(|_| ())?;
+    }
+    Ok(())
+}
+
+fn publish_index(path: &str, expected: usize, write: impl FnOnce(u32) -> Result<(), ()>) -> Result<(), ()> {
+    let mut name = [0u8; 80];
+    if path.is_empty() || path.len() > name.len() - 4 || path.ends_with(".tmp") { return Err(()); }
+    let len = path.len();
+    name[..len].copy_from_slice(path.as_bytes());
+    name[len..len + 4].copy_from_slice(b".tmp");
+    let temporary = core::str::from_utf8(&name[..len + 4]).map_err(|_| ())?;
+
+    // An existing staging file might be a previous interrupted publication.
+    // Refuse to destroy the only surviving complete image.
+    if index_file_size(temporary)?.is_some() && index_file_size(path)?.is_none() {
+        return Err(());
+    }
+    remove_index_if_present(temporary)?;
+    let fd = std::fs_open(temporary, std::FS_WRITE).map_err(|_| ())?;
+    if finish_index_write(fd, write(fd)).is_err()
+        || index_file_size(temporary) != Ok(Some(expected as u64)) {
+        let _ = std::fs_unlink(temporary);
+        return Err(());
+    }
+
+    // Reuse the actual staged ciphertext, not a second encryption that can
+    // fail midway. The SDK has no atomic replace syscall; keep the staging
+    // file on every publication failure.
+    let input = std::fs_open(temporary, std::FS_READ).map_err(|_| ())?;
+    let result = (|| {
+        remove_index_if_present(path)?;
+        let output = std::fs_open(path, std::FS_WRITE).map_err(|_| ())?;
+        let copied = (|| {
+            let mut remaining = expected;
+            let mut buf = [0u8; 1024];
+            while remaining > 0 {
+                let ask = remaining.min(buf.len());
+                let n = std::fs_read(input, &mut buf[..ask]).map_err(|_| ())?;
+                if n == 0 || n > ask { return Err(()); }
+                write_exact(output, &buf[..n])?;
+                remaining -= n;
+            }
+            if std::fs_read(input, &mut buf[..1]) != Ok(0) { return Err(()); }
+            Ok(())
+        })();
+        finish_index_write(output, copied)?;
+        if index_file_size(path)? != Some(expected as u64) { return Err(()); }
+        Ok(())
+    })();
+    let closed = std::fs_close(input).map_err(|_| ());
+    result.and(closed)?;
+    std::fs_unlink(temporary).map_err(|_| ())?;
+    Ok(())
+}
+
 /// Maximum byte length for a source document path string.
 pub const MAX_DOC_PATH_LEN: usize = 64;
 
@@ -1571,64 +1659,17 @@ impl RagIndex {
     /// Respects the platform 512 KiB search storage budget and performs atomic
     /// persistence via a synchronized temporary file.
     pub fn save_to_disk(&self, path: &str) -> Result<(), ()> {
-        let total_size = RAG_INDEX_HEADER_BYTES + self.count * core::mem::size_of::<RagChunk>();
-        if total_size > SEARCH_STORAGE_BUDGET_BYTES {
-            return Err(());
-        }
-
-        let mut tmp_path_buf = [0u8; 80];
-        let p_len = path.len().min(75);
-        tmp_path_buf[..p_len].copy_from_slice(&path.as_bytes()[..p_len]);
-        tmp_path_buf[p_len..p_len + 4].copy_from_slice(b".tmp");
-        let tmp_path = core::str::from_utf8(&tmp_path_buf[..p_len + 4]).map_err(|_| ())?;
-
-        let fd = std::fs_open(tmp_path, std::FS_WRITE).map_err(|_| ())?;
-
-        let hdr = encode_index_header(
-            RAG_INDEX_MAGIC,
-            self.count,
-            self.vector_space,
-            &self.identity,
-        );
-        if std::fs_write(fd, &hdr).is_err() {
-            let _ = std::fs_close(fd);
-            let _ = std::fs_unlink(tmp_path);
-            return Err(());
-        }
-
-        // 2. Write each chunk
-        for i in 0..self.count {
-            let chunk = &self.chunks[i];
-            let chunk_wire = encode_chunk(chunk);
-            let chunk_bytes = &chunk_wire[..];
-            if std::fs_write(fd, chunk_bytes).is_err() {
-                let _ = std::fs_close(fd);
-                let _ = std::fs_unlink(tmp_path);
-                return Err(());
+        let total = RAG_INDEX_HEADER_BYTES + self.count * RAG_CHUNK_WIRE_BYTES;
+        if total > SEARCH_STORAGE_BUDGET_BYTES { return Err(()); }
+        let hdr = encode_index_header(RAG_INDEX_MAGIC, self.count, self.vector_space, &self.identity);
+        publish_index(path, total, |fd| {
+            write_exact(fd, &hdr)?;
+            for chunk in &self.chunks[..self.count] {
+                write_exact(fd, &encode_chunk(chunk))?;
             }
-        }
-
-        let _ = std::fs_fsync(fd);
-        let _ = std::fs_close(fd);
-
-        // Synchronize into destination
-        if let Ok(dst_fd) = std::fs_open(path, std::FS_WRITE) {
-            if std::fs_write(dst_fd, &hdr).is_ok() {
-                for i in 0..self.count {
-                    let chunk = &self.chunks[i];
-                    let chunk_wire = encode_chunk(chunk);
-            let chunk_bytes = &chunk_wire[..];
-                    let _ = std::fs_write(dst_fd, chunk_bytes);
-                }
-                let _ = std::fs_fsync(dst_fd);
-            }
-            let _ = std::fs_close(dst_fd);
-        }
-        let _ = std::fs_unlink(tmp_path);
-
-        Ok(())
+            Ok(())
+        })
     }
-
     /// Loads and verifies a vector index from disk.
     ///
     /// WHY the space and the identity come back with the chunks: a restored
@@ -1814,91 +1855,26 @@ impl RagIndex {
 
     /// Serializes and writes the vector index encrypted with the semantic search user key.
     pub fn save_to_disk_encrypted(&self, path: &str, key: &[u8; 32]) -> Result<(), ()> {
-        if key == &[0u8; 32] {
-            return Err(());
-        }
-        let chunk_size = core::mem::size_of::<RagChunk>();
-        let rec_size = 12 + 16 + chunk_size;
-        let total_size = RAG_INDEX_HEADER_BYTES + self.count * rec_size;
-        if total_size > SEARCH_STORAGE_BUDGET_BYTES {
-            return Err(());
-        }
-
-        let mut tmp_path_buf = [0u8; 80];
-        let p_len = path.len().min(75);
-        tmp_path_buf[..p_len].copy_from_slice(&path.as_bytes()[..p_len]);
-        tmp_path_buf[p_len..p_len + 4].copy_from_slice(b".tmp");
-        let tmp_path = core::str::from_utf8(&tmp_path_buf[..p_len + 4]).map_err(|_| ())?;
-
-        let fd = std::fs_open(tmp_path, std::FS_WRITE).map_err(|_| ())?;
-
-        let hdr = encode_index_header(
-            RAG_INDEX_ENCRYPTED_MAGIC,
-            self.count,
-            self.vector_space,
-            &self.identity,
-        );
-        if std::fs_write(fd, &hdr).is_err() {
-            let _ = std::fs_close(fd);
-            let _ = std::fs_unlink(tmp_path);
-            return Err(());
-        }
-
-        let mut ct_chunk = [0u8; core::mem::size_of::<RagChunk>()];
-        let mut tag = [0u8; 16];
-        for i in 0..self.count {
-            let chunk_wire = encode_chunk(&self.chunks[i]);
-            let chunk_bytes = &chunk_wire[..];
-            let nonce = std::companion::generate_crypto_nonce()?;
-            std::crypto::chacha20_poly1305::ChaCha20Poly1305::encrypt(
-                key,
-                &nonce,
-                &hdr,
-                chunk_bytes,
-                &mut ct_chunk,
-                &mut tag,
-            );
-            if std::fs_write(fd, &nonce).is_err()
-                || std::fs_write(fd, &tag).is_err()
-                || std::fs_write(fd, &ct_chunk).is_err()
-            {
-                let _ = std::fs_close(fd);
-                let _ = std::fs_unlink(tmp_path);
-                return Err(());
+        if key == &[0u8; 32] { return Err(()); }
+        let total = RAG_INDEX_HEADER_BYTES + self.count * (28 + RAG_CHUNK_WIRE_BYTES);
+        if total > SEARCH_STORAGE_BUDGET_BYTES { return Err(()); }
+        let hdr = encode_index_header(RAG_INDEX_ENCRYPTED_MAGIC, self.count, self.vector_space, &self.identity);
+        publish_index(path, total, |fd| {
+            write_exact(fd, &hdr)?;
+            let mut ciphertext = [0; RAG_CHUNK_WIRE_BYTES];
+            for chunk in &self.chunks[..self.count] {
+                let nonce = std::companion::generate_crypto_nonce()?;
+                let mut tag = [0; 16];
+                std::crypto::chacha20_poly1305::ChaCha20Poly1305::encrypt(
+                    key, &nonce, &hdr, &encode_chunk(chunk), &mut ciphertext, &mut tag,
+                );
+                write_exact(fd, &nonce)?;
+                write_exact(fd, &tag)?;
+                write_exact(fd, &ciphertext)?;
             }
-        }
-
-        let _ = std::fs_fsync(fd);
-        let _ = std::fs_close(fd);
-
-        if let Ok(dst_fd) = std::fs_open(path, std::FS_WRITE) {
-            if std::fs_write(dst_fd, &hdr).is_ok() {
-                for i in 0..self.count {
-                    let chunk_wire = encode_chunk(&self.chunks[i]);
-            let chunk_bytes = &chunk_wire[..];
-                    if let Ok(nonce) = std::companion::generate_crypto_nonce() {
-                        std::crypto::chacha20_poly1305::ChaCha20Poly1305::encrypt(
-                            key,
-                            &nonce,
-                            &hdr,
-                            chunk_bytes,
-                            &mut ct_chunk,
-                            &mut tag,
-                        );
-                        let _ = std::fs_write(dst_fd, &nonce);
-                        let _ = std::fs_write(dst_fd, &tag);
-                        let _ = std::fs_write(dst_fd, &ct_chunk);
-                    }
-                }
-                let _ = std::fs_fsync(dst_fd);
-            }
-            let _ = std::fs_close(dst_fd);
-        }
-        let _ = std::fs_unlink(tmp_path);
-
-        Ok(())
+            Ok(())
+        })
     }
-
     /// Loads and decrypts the vector index from disk using the semantic search user key.
     pub fn load_from_disk_encrypted(&mut self, path: &str, key: &[u8; 32]) -> Result<usize, ()> {
         if key == &[0u8; 32] {
@@ -1996,93 +1972,24 @@ impl RagIndex {
         handle: std::keystore::KeyHandle,
         keystored_task: u64,
     ) -> Result<(), ()> {
-        let chunk_size = core::mem::size_of::<RagChunk>();
-        let rec_size = 12 + 16 + chunk_size;
-        let total_size = RAG_INDEX_HEADER_BYTES + self.count * rec_size;
-        if total_size > SEARCH_STORAGE_BUDGET_BYTES {
-            return Err(());
-        }
-
-        let mut tmp_path_buf = [0u8; 80];
-        let p_len = path.len().min(75);
-        tmp_path_buf[..p_len].copy_from_slice(&path.as_bytes()[..p_len]);
-        tmp_path_buf[p_len..p_len + 4].copy_from_slice(b".tmp");
-        let tmp_path = core::str::from_utf8(&tmp_path_buf[..p_len + 4]).map_err(|_| ())?;
-
-        let fd = std::fs_open(tmp_path, std::FS_WRITE).map_err(|_| ())?;
-
-        let hdr = encode_index_header(
-            RAG_INDEX_ENCRYPTED_MAGIC,
-            self.count,
-            self.vector_space,
-            &self.identity,
-        );
-        if std::fs_write(fd, &hdr).is_err() {
-            let _ = std::fs_close(fd);
-            let _ = std::fs_unlink(tmp_path);
-            return Err(());
-        }
-
-        let mut ct_chunk = [0u8; core::mem::size_of::<RagChunk>()];
-        for i in 0..self.count {
-            let chunk_wire = encode_chunk(&self.chunks[i]);
-            let chunk_bytes = &chunk_wire[..];
-            let nonce = std::companion::generate_crypto_nonce()?;
-            let tag = std::keystore::keystore_encrypt(
-                keystored_task,
-                handle,
-                &nonce,
-                &hdr,
-                chunk_bytes,
-                &mut ct_chunk,
-            ).map_err(|_| {
-                let _ = std::fs_close(fd);
-                let _ = std::fs_unlink(tmp_path);
-                ()
-            })?;
-
-            if std::fs_write(fd, &nonce).is_err()
-                || std::fs_write(fd, &tag).is_err()
-                || std::fs_write(fd, &ct_chunk).is_err()
-            {
-                let _ = std::fs_close(fd);
-                let _ = std::fs_unlink(tmp_path);
-                return Err(());
+        let total = RAG_INDEX_HEADER_BYTES + self.count * (28 + RAG_CHUNK_WIRE_BYTES);
+        if total > SEARCH_STORAGE_BUDGET_BYTES { return Err(()); }
+        let hdr = encode_index_header(RAG_INDEX_ENCRYPTED_MAGIC, self.count, self.vector_space, &self.identity);
+        publish_index(path, total, |fd| {
+            write_exact(fd, &hdr)?;
+            let mut ciphertext = [0; RAG_CHUNK_WIRE_BYTES];
+            for chunk in &self.chunks[..self.count] {
+                let nonce = std::companion::generate_crypto_nonce()?;
+                let tag = std::keystore::keystore_encrypt(
+                    keystored_task, handle, &nonce, &hdr, &encode_chunk(chunk), &mut ciphertext,
+                ).map_err(|_| ())?;
+                write_exact(fd, &nonce)?;
+                write_exact(fd, &tag)?;
+                write_exact(fd, &ciphertext)?;
             }
-        }
-
-        let _ = std::fs_fsync(fd);
-        let _ = std::fs_close(fd);
-
-        if let Ok(dst_fd) = std::fs_open(path, std::FS_WRITE) {
-            if std::fs_write(dst_fd, &hdr).is_ok() {
-                for i in 0..self.count {
-                    let chunk_wire = encode_chunk(&self.chunks[i]);
-            let chunk_bytes = &chunk_wire[..];
-                    if let Ok(nonce) = std::companion::generate_crypto_nonce() {
-                        if let Ok(tag) = std::keystore::keystore_encrypt(
-                            keystored_task,
-                            handle,
-                            &nonce,
-                            &hdr,
-                            chunk_bytes,
-                            &mut ct_chunk,
-                        ) {
-                            let _ = std::fs_write(dst_fd, &nonce);
-                            let _ = std::fs_write(dst_fd, &tag);
-                            let _ = std::fs_write(dst_fd, &ct_chunk);
-                        }
-                    }
-                }
-                let _ = std::fs_fsync(dst_fd);
-            }
-            let _ = std::fs_close(dst_fd);
-        }
-        let _ = std::fs_unlink(tmp_path);
-
-        Ok(())
+            Ok(())
+        })
     }
-
     /// Loads and decrypts the vector index from disk using opaque keystore custody.
     ///
     /// Raw cryptographic keys never enter this process.
