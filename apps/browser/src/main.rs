@@ -384,6 +384,7 @@ fn publish_page_origin(url: &[u8]) {
     let mut origin = [0u8; browser::MAX_STORAGE_ORIGIN_LEN];
     let len = browser::origin_of(url, &mut origin);
     let slot = unsafe { &mut *core::ptr::addr_of_mut!(PAGE_ORIGIN) };
+    slot.fill(0);
     slot[..len].copy_from_slice(&origin[..len]);
     unsafe {
         *core::ptr::addr_of_mut!(PAGE_ORIGIN_LEN) = len;
@@ -436,8 +437,14 @@ static mut TIMER_COUNT: usize = 0;
 fn schedule_timers(timers: &[browser::js::ScheduledTimer], count: usize, now_ticks: u64) -> usize {
     let mut scheduled = 0usize;
     let mut index = 0usize;
-    while index < count && scheduled < browser::js::MAX_TIMERS {
+    while index < count.min(timers.len()) && scheduled < browser::js::MAX_TIMERS {
         let timer = &timers[index];
+        if timer.function_len as usize > timer.function.len()
+            || timer.function_len == 0
+        {
+            index += 1;
+            continue;
+        }
         let slot = unsafe { &mut *core::ptr::addr_of_mut!(TIMER_QUEUE) };
         let used = unsafe { *core::ptr::addr_of!(TIMER_COUNT) };
         if used >= browser::js::MAX_TIMERS {
@@ -7031,9 +7038,13 @@ impl BrowserApp {
         // cut down to this buffer's size.
         self.current_url[..target.len()].copy_from_slice(target);
         self.current_url_len = target.len();
-        // WHY the origin is published here: the page that is about to be
-        // fetched belongs to this origin, and its scripts may reach this
-        // origin's storage and no other origin's.
+        // Retire the old executable document before assigning the new address.
+        // No stale script, handler or timer may observe the next page's origin.
+        unsafe { (&mut *core::ptr::addr_of_mut!(PAGE_DOM)).parse(b""); }
+        self.doc_line_count = 0;
+        self.doc_total_lines = 0;
+        self.image_count = 0;
+        self.image_arena_used = 0;
         publish_page_origin(&self.current_url[..self.current_url_len]);
         // WHY the old timers are forgotten: they belonged to the page that
         // was on screen, and a callback that ran against the page that
@@ -7960,8 +7971,12 @@ impl BrowserApp {
                 self.current_url[..hop_len].copy_from_slice(&hop_buf[..hop_len]);
                 self.current_url_len = hop_len;
             } else {
-                self.current_url_len =
-                    browser::origin_of(&hop_buf[..hop_len], &mut self.current_url);
+                publish_page_origin(b"");
+                self.status = PageStatus::AddressTooLong;
+                self.loading_progress = 0;
+                self.tabs.active_tab_mut().loading_state = LoadingState::Failed;
+                self.tabs.active_tab_mut().error_code = -22;
+                return false;
             }
             let final_url = &self.current_url[..self.current_url_len];
             let tab = self.tabs.active_tab_mut();
@@ -8081,6 +8096,14 @@ impl BrowserApp {
         // the web, so it has no origin, and a script on it must not reach
         // any origin's storage.
         publish_page_origin(&self.current_url[..self.current_url_len]);
+        clear_timers();
+        self.listeners.clear();
+        self.document_tls_verified = false;
+        self.response_csp = browser::http::CspPolicy::UNRESTRICTED;
+        self.csp = browser::http::CspPolicy::UNRESTRICTED;
+        self.initiator_host_len = 0;
+        self.initiator_armed = false;
+        unsafe { (&mut *core::ptr::addr_of_mut!(PAGE_DOM)).parse(b""); }
         self.address_len = 0;
         self.address_focused = false;
         self.select_all = false;
@@ -8105,6 +8128,25 @@ impl BrowserApp {
         self.response_len = 0;
         self.loading_progress = 0;
         self.error_code = 0;
+    }
+
+    /// Restore the selected tab through a fresh navigation. The browser has
+    /// one live DOM and one session store, not a renderer per tab. Discard
+    /// transient state when changing tabs rather than sharing it across them.
+    fn restore_active_tab(&mut self) {
+        let mut target = [0u8; browser::MAX_URL_LEN];
+        let url = self.tabs.active_tab().url();
+        let n = url.len();
+        if n <= target.len() {
+            target[..n].copy_from_slice(url);
+        }
+        unsafe {
+            (*core::ptr::addr_of_mut!(WEB_STORAGE)).clear_sessions();
+        }
+        self.show_home();
+        if n != 0 && n <= target.len() && &target[..n] != b"about:blank" {
+            self.navigate_again(&target[..n]);
+        }
     }
 
     pub fn go_back(&mut self) {
@@ -13093,11 +13135,9 @@ fn handle_tap(app: &mut BrowserApp, px: u32, py: u32) -> Tap<'static> {
                 match row {
                     0 => {
                         // New Tab
-                        app.tabs.new_tab(b"about:blank");
-                        let start = b"about:blank";
-                        app.current_url[..start.len()].copy_from_slice(start);
-                        app.current_url_len = start.len();
-                        app.status = PageStatus::Blank;
+                        if app.tabs.new_tab(b"about:blank").is_some() {
+                            app.restore_active_tab();
+                        }
                     }
                     1 => app.overlay = SheetOverlay::Bookmarks,
                     2 => app.overlay = SheetOverlay::History,
@@ -13136,11 +13176,9 @@ fn handle_tap(app: &mut BrowserApp, px: u32, py: u32) -> Tap<'static> {
             // New Tab button in the header.
             if NEW_TAB_BTN.contains(x, y) {
                 let _ = std::audio_haptic_click();
-                app.tabs.new_tab(b"about:blank");
-                let start = b"about:blank";
-                app.current_url[..start.len()].copy_from_slice(start);
-                app.current_url_len = start.len();
-                app.status = PageStatus::Blank;
+                if app.tabs.new_tab(b"about:blank").is_some() {
+                    app.restore_active_tab();
+                }
                 app.overlay = SheetOverlay::None;
                 return Tap::Redraw;
             }
@@ -13152,33 +13190,20 @@ fn handle_tap(app: &mut BrowserApp, px: u32, py: u32) -> Tap<'static> {
                     let _ = std::audio_haptic_click();
                     // Close target tapped?
                     if tab_close_rect(card_y).contains(x, y) {
-                        app.tabs.close_tab(i);
-                        // WHY the session store goes with the tab: a session
-                        // store belongs to the browsing session, not to the
-                        // origin, so closing a tab drops it and the origins'
-                        // own storage stays.
-                        unsafe {
-                            (*core::ptr::addr_of_mut!(WEB_STORAGE)).clear_sessions();
+                        let was_active = app.tabs.active_tab_index() == i;
+                        if app.tabs.close_tab(i) && was_active {
+                            app.restore_active_tab();
                         }
-                        let cur = app.tabs.active_tab().url();
-                        let n = cur.len().min(app.current_url.len());
-                        app.current_url[..n].copy_from_slice(&cur[..n]);
-                        app.current_url_len = n;
-                        publish_page_origin(&app.current_url[..app.current_url_len]);
                     } else if app.tabs.tab(i).is_some() {
-                        app.tabs.switch_tab(i);
-                        let cur = app.tabs.active_tab().url();
-                        let n = cur.len().min(app.current_url.len());
-                        app.current_url[..n].copy_from_slice(&cur[..n]);
-                        app.current_url_len = n;
+                        let was_active = app.tabs.active_tab_index() == i;
+                        if app.tabs.switch_tab(i) && !was_active {
+                            app.restore_active_tab();
+                        }
                         app.overlay = SheetOverlay::None;
                     } else {
-                        // Empty slot tapped: create new tab
-                        app.tabs.new_tab(b"about:blank");
-                        let start = b"about:blank";
-                        app.current_url[..start.len()].copy_from_slice(start);
-                        app.current_url_len = start.len();
-                        app.status = PageStatus::Blank;
+                        if app.tabs.new_tab(b"about:blank").is_some() {
+                            app.restore_active_tab();
+                        }
                         app.overlay = SheetOverlay::None;
                     }
                     return Tap::Redraw;
@@ -14210,7 +14235,10 @@ pub extern "C" fn _start() -> ! {
                     // device with no clock cannot say a timer is due, so no
                     // timer is run on a guess.
                     if let Ok(now) = std::get_ticks() {
-                        if fire_due_timers(now) > 0 {
+                        if browser.status == PageStatus::Loaded
+                            && browser.html_view && browser.csp.allows_inline_script()
+                            && fire_due_timers(now) > 0
+                        {
                             browser.relayout_page();
                             if surface > 0 {
                                 render_browser_ui(surface, &browser);
