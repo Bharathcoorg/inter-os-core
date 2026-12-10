@@ -2466,12 +2466,14 @@ class VncScanoutClient:
         self.connected = False
         self._invalidate_cached_frame()
 
-    def _publish_frame(self, t_start):
+    def _publish_frame(self, t_start, expected_epoch=None):
         now = time.time()
         with self.frame_cond:
             if not self.connected or self._awaiting_canonical:
                 return
             epoch = self._frame_epoch
+            if expected_epoch is not None and epoch != expected_epoch:
+                return
         w, h = self.width, self.height
         is_landscape = (current_device_orientation == 'landscape')
         # WHY resync a session whose desktop is not the native portrait surface:
@@ -2513,13 +2515,16 @@ class VncScanoutClient:
 
         elapsed_since_last = now - self.latest_raw_time
         if elapsed_since_last < 0.033:
-            self._schedule_trailing_publish(t_start, max(0.001, 0.033 - elapsed_since_last))
+            self._schedule_trailing_publish(t_start, max(0.001, 0.033 - elapsed_since_last), epoch)
             return
 
-        timer = getattr(self, "_pending_publish_timer", None)
-        if timer is not None:
-            timer.cancel()
-            self._pending_publish_timer = None
+        with self.frame_cond:
+            if epoch != self._frame_epoch:
+                return
+            timer = self._pending_publish_timer
+            if timer is not None:
+                timer.cancel()
+                self._pending_publish_timer = None
 
         off_x, off_y, x2, y2 = (0, 0, w, h) if is_landscape else box
         crop_w = x2 - off_x
@@ -2592,26 +2597,34 @@ class VncScanoutClient:
 
             self.frame_cond.notify_all()
 
-    def _schedule_trailing_publish(self, t_start, delay):
-        self._pending_publish_t_start = t_start
-        existing = self._pending_publish_timer
-        if existing is not None and existing.is_alive():
-            return
-        timer = threading.Timer(delay, self._flush_trailing_publish)
-        timer.daemon = True
-        self._pending_publish_timer = timer
-        timer.start()
+    def _schedule_trailing_publish(self, t_start, delay, epoch):
+        with self.frame_cond:
+            if epoch != self._frame_epoch or not self.connected:
+                return
+            self._pending_publish_t_start = t_start
+            existing = self._pending_publish_timer
+            if existing is not None and existing.is_alive():
+                return
+            timer = threading.Timer(delay, lambda: self._flush_trailing_publish(epoch, timer))
+            timer.daemon = True
+            self._pending_publish_timer = timer
+            timer.start()
 
-    def _flush_trailing_publish(self):
-        self._pending_publish_timer = None
-        if self.running and self.connected:
-            self._publish_frame(self._pending_publish_t_start or time.time())
+    def _flush_trailing_publish(self, epoch, timer):
+        with self.frame_cond:
+            if epoch != self._frame_epoch or timer is not self._pending_publish_timer:
+                return
+            self._pending_publish_timer = None
+            started = self._pending_publish_t_start or time.time()
+            if not self.running or not self.connected:
+                return
+        self._publish_frame(started, expected_epoch=epoch)
 
     def get_binary_frame(self, client_seq=0, timeout=0.040):
         with self.frame_cond:
             if self.seq <= client_seq and self.connected:
                 self.frame_cond.wait(timeout)
-            if self.seq <= client_seq:
+            if not self.connected or self.seq <= client_seq or self.latest_binary_msg is None:
                 return None, self.seq
             return self.latest_binary_msg, self.seq
 

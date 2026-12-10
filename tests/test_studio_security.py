@@ -74,6 +74,30 @@ class RfbFramingTests(unittest.TestCase):
 
 
 class FrameCacheRaceTests(unittest.TestCase):
+    def test_old_timer_cannot_clear_new_sessions_pending_frame(self):
+        client = server.VncScanoutClient()
+        client.connected = True
+        client.running = True
+        old_epoch = client._frame_epoch
+        old_timer = threading.Timer(60, lambda: None)
+        client._pending_publish_timer = old_timer
+        client.force_reconnect()
+        client.connected = True
+        new_timer = threading.Timer(60, lambda: None)
+        client._pending_publish_timer = new_timer
+        with patch.object(client, "_publish_frame") as publish:
+            client._flush_trailing_publish(old_epoch, old_timer)
+            publish.assert_not_called()
+        self.assertIs(client._pending_publish_timer, new_timer)
+        client.force_reconnect()
+
+    def test_binary_stream_refuses_disconnected_frame(self):
+        client = server.VncScanoutClient()
+        client.seq = 5
+        client.latest_binary_msg = b"stale"
+        client.connected = False
+        self.assertEqual(client.get_binary_frame(4), (None, 5))
+
     def test_encode_cannot_republish_a_disconnected_frame(self):
         client = server.VncScanoutClient()
         client.connected = True
