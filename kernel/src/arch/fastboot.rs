@@ -126,8 +126,9 @@ impl FastbootBootImage {
         while cmdline_len < hdr.cmdline.len() && hdr.cmdline[cmdline_len] != 0 {
             cmdline_len += 1;
         }
+        // Invalid image metadata must not be replaced with trusted-looking arguments.
         let cmdline_str = core::str::from_utf8(&hdr.cmdline[..cmdline_len])
-            .unwrap_or("console=ttyAMA0 capability=strict");
+            .map_err(|_| FastbootError::UnsupportedLayout)?;
 
         // Parse OS version: (major << 25) | (minor << 14) | (patch)
         let os_ver = u32::from_le(hdr.os_version);
@@ -267,7 +268,11 @@ impl FastbootBootImage {
 
         // Cmdline
         let cmd_bytes = cmdline.as_bytes();
-        let len = cmd_bytes.len().min(511);
+        let mut len = cmd_bytes.len().min(BOOT_ARGS_SIZE - 1);
+        // Keep the existing field size without cutting a UTF-8 scalar in half.
+        while !cmdline.is_char_boundary(len) {
+            len -= 1;
+        }
         hdr.cmdline[..len].copy_from_slice(&cmd_bytes[..len]);
 
         // Compute SHA-256 for id
@@ -378,6 +383,27 @@ mod tests {
         let recovery = core::mem::offset_of!(BootImgHeaderV2, recovery_dtbo_size);
         image[recovery..recovery + 4].copy_from_slice(&1u32.to_le_bytes());
         assert!(matches!(FastbootBootImage::parse(&image), Err(FastbootError::UnsupportedLayout)));
+    }
+
+    #[test]
+    fn malformed_command_line_is_not_replaced_with_security_defaults() {
+        let mut image = FastbootBootImage::synthesize(b"kernel", b"ramdisk", b"dtb", "quiet");
+        let offset = core::mem::offset_of!(BootImgHeaderV2, cmdline);
+        image[offset] = 0xff;
+        assert!(matches!(FastbootBootImage::parse(&image), Err(FastbootError::UnsupportedLayout)));
+    }
+
+    #[test]
+    fn command_line_truncation_preserves_utf8() {
+        let mut cmdline = "a".repeat(BOOT_ARGS_SIZE - 2);
+        cmdline.push('é');
+        let image = FastbootBootImage::synthesize(b"kernel", b"ramdisk", b"dtb", &cmdline);
+        let parsed = FastbootBootImage::parse(&image).unwrap();
+        assert_eq!(parsed.cmdline, "a".repeat(BOOT_ARGS_SIZE - 2));
+        parsed.verify_integrity(&image).unwrap();
+
+        let image = FastbootBootImage::synthesize(b"kernel", b"ramdisk", b"dtb", "console=ttyAMA0 é");
+        assert_eq!(FastbootBootImage::parse(&image).unwrap().cmdline, "console=ttyAMA0 é");
     }
 
     #[test]
