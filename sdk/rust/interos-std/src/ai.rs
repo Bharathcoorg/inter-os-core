@@ -392,35 +392,42 @@ pub fn cosine_similarity_q7(a: &[i8], b: &[i8]) -> i16 {
         return 0;
     }
 
-    let mut dot: i64 = 0;
-    let mut norm_a: u64 = 0;
-    let mut norm_b: u64 = 0;
+    let mut dot: i128 = 0;
+    let mut norm_a: u128 = 0;
+    let mut norm_b: u128 = 0;
 
     for i in 0..len {
-        let va = a[i] as i64;
-        let vb = b[i] as i64;
+        let va = a[i] as i128;
+        let vb = b[i] as i128;
         dot += va * vb;
-        norm_a += (va * va) as u64;
-        norm_b += (vb * vb) as u64;
+        norm_a += (va * va) as u128;
+        norm_b += (vb * vb) as u128;
     }
 
-    if norm_a == 0 || norm_b == 0 {
-        return 0;
-    }
-
-    let denom = integer_sqrt(norm_a * norm_b);
-    if denom == 0 {
-        return 0;
-    }
-
-    let scaled = (dot * 32767) / (denom as i64);
-    if scaled > 32767 {
-        32767
-    } else if scaled < -32768 {
-        -32768
+    if norm_a == 0 || norm_b == 0 { return 0; }
+    let Some(product) = norm_a.checked_mul(norm_b) else { return 0; };
+    let denom = if product <= u64::MAX as u128 {
+        integer_sqrt(product as u64) as u128
     } else {
-        scaled as i16
-    }
+        // Restoring integer square root, with two input bits per iteration.
+        let mut remainder = product;
+        let mut root = 0u128;
+        let mut bit = 1u128 << 126;
+        while bit > remainder { bit >>= 2; }
+        while bit != 0 {
+            if remainder >= root + bit {
+                remainder -= root + bit;
+                root = (root >> 1) + bit;
+            } else {
+                root >>= 1;
+            }
+            bit >>= 2;
+        }
+        root
+    };
+    if denom == 0 { return 0; }
+    let scaled = (dot * 32767) / denom as i128;
+    scaled.clamp(-32767, 32767) as i16
 }
 
 /// Software single-precision floating-point square root via Newton-Raphson.
@@ -1095,6 +1102,15 @@ mod tests {
         assert_eq!(MatryoshkaDim::from_u32(512), Some(MatryoshkaDim::Dim512));
         assert_eq!(MatryoshkaDim::from_u32(768), Some(MatryoshkaDim::Dim768));
         assert_eq!(MatryoshkaDim::from_u32(1024), None);
+    }
+
+    #[test]
+    fn cosine_large_norm_product_does_not_wrap() {
+        let a = std::vec![127i8; 300_000];
+        let b = std::vec![-127i8; 300_000];
+        assert_eq!(cosine_similarity_q7(&a, &a), 32767);
+        assert_eq!(cosine_similarity_q7(&a, &b), -32767);
+        assert_eq!(cosine_similarity_q7(&a, &b[..128]), -32767);
     }
 
     #[test]
