@@ -829,7 +829,7 @@ fn a_page_sized_record_is_gathered_from_a_transport_that_hands_out_two_kib() {
 /// hand the caller a page that was cut in the middle.
 #[test]
 fn a_record_beyond_the_protocol_limit_is_refused() {
-    let claimed = (MAX_PLAINTEXT_LEN + TAG_LEN + 100) as u16;
+    let claimed = (interos_std::tls::record::MAX_CIPHERTEXT_LEN + 1) as u16;
     let mut wire = vec![ContentType::ApplicationData as u8, 3, 3];
     wire.extend_from_slice(&claimed.to_be_bytes());
     wire.extend_from_slice(&[0u8; 64]);

@@ -34,10 +34,10 @@ use core::panic::PanicInfo;
 
 #[macro_export]
 macro_rules! print {
-    ($($arg:tt)*) => {
+    ($($arg:tt)*) => {{
         let mut console = $crate::sbi::SbiConsole;
         let _ = core::fmt::write(&mut console, format_args!($($arg)*));
-    };
+    }};
 }
 
 #[macro_export]

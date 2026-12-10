@@ -802,7 +802,7 @@ mod tests {
         let mut mediator = BinderMediator::new();
         let caps = CapabilityTable::new(4);
         let tx = BinderTransaction {
-            target_handle: HANDLE_NETWORK,
+            target_handle: HANDLE_MICROG_LOCATION,
             code: 1,
             flags: 0,
             data: Vec::new(),
