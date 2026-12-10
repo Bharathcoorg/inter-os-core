@@ -705,7 +705,16 @@ fn run_lifecycle_step(
     state_after_step: ActivityLifecycleState,
     state: &mut ActivityLifecycleState,
 ) -> Result<LifecycleStepOutcome, AcrError> {
-    match vm.invoke_method(dex, activity_class, method) {
+    finish_lifecycle_step(vm.invoke_method(dex, activity_class, method), required, state_after_step, state)
+}
+
+fn finish_lifecycle_step(
+    result: Result<u32, DalvikVmError>,
+    required: bool,
+    state_after_step: ActivityLifecycleState,
+    state: &mut ActivityLifecycleState,
+) -> Result<LifecycleStepOutcome, AcrError> {
+    match result {
         Ok(_) => {
             *state = state_after_step;
             Ok(LifecycleStepOutcome::ApplicationCode)
@@ -840,6 +849,35 @@ impl AcrAppInstance {
     pub fn grant_permissions(&mut self, permissions: Vec<String>) {
         self.vm.set_granted_permissions(permissions.iter().cloned());
         self.granted_permissions = permissions;
+    }
+
+    /// Binds the unprivileged storage identity before application bytecode runs.
+    pub fn bind_storage_context(&mut self) {
+        let caller = crate::vfs::AndroidCaller::app(
+            self.uid, &self.package_name, self.granted_permissions.clone(),
+        );
+        if !caller.package_name.is_empty() {
+            let mut fs = crate::vfs::ANDROID_SANDBOX_FS.lock();
+            fs.populate_defaults();
+            fs.provision_app_sandbox(&caller.package_name);
+        }
+        self.vm.set_caller_context(caller);
+    }
+
+    /// Synchronizes the presented view after application code changes its content.
+    pub fn refresh_content_view(&mut self) {
+        let Some(mut updated) = self.vm.content_view() else { return; };
+        if let Some(prev) = &self.root_view {
+            let b = prev.bounds;
+            if b.width() > 0 && b.height() > 0 {
+                updated.measure(
+                    crate::view::MeasureSpec::make(b.width(), crate::view::MeasureMode::Exactly),
+                    crate::view::MeasureSpec::make(b.height(), crate::view::MeasureMode::Exactly),
+                );
+                updated.layout(b.left, b.top, b.right, b.bottom);
+            }
+        }
+        self.root_view = Some(updated);
     }
 
     /// Every DEX file this application runs, in container order.
@@ -1138,19 +1176,7 @@ impl AcrManager {
             self.invoke_app_method(pid, &dex, &class_name, &method_name)
                 .map_err(|_| AcrError::CallbackExecutionFailed)?;
             if let Some(app) = self.apps.get_mut(&pid) {
-                if let Some(mut updated_view) = app.vm.content_view() {
-                    if let Some(prev) = &app.root_view {
-                        let b = prev.bounds;
-                        if b.width() > 0 && b.height() > 0 {
-                            updated_view.measure(
-                                crate::view::MeasureSpec::make(b.width(), crate::view::MeasureMode::Exactly),
-                                crate::view::MeasureSpec::make(b.height(), crate::view::MeasureMode::Exactly),
-                            );
-                            updated_view.layout(b.left, b.top, b.right, b.bottom);
-                        }
-                    }
-                    app.root_view = Some(updated_view);
-                }
+                app.refresh_content_view();
             }
         }
         Ok(consumed)
@@ -1192,6 +1218,38 @@ impl AcrManager {
             app.vm = vm;
         }
         res
+    }
+
+    /// Runs a verified activity in its registered instance with the component host attached.
+    pub fn run_managed_activity_lifecycle(
+        &mut self,
+        pid: u32,
+        activity_class: &str,
+    ) -> Result<ActivityLifecycleOutcome, AcrError> {
+        let dex = {
+            let app = self.apps.get(&pid).ok_or(AcrError::AppNotFound)?;
+            let source = find_component_dex(
+                &app.parsed_dex, &app.secondary_dex, activity_class, Some("onCreate"),
+            ).map_err(|_| AcrError::ActivityClassNotFound)?;
+            DexPackage::parse(&source.raw).map_err(|_| AcrError::DexParseFailed)?
+        };
+        let mut state = ActivityLifecycleState::Uninitialized;
+        let on_create = finish_lifecycle_step(
+            self.invoke_app_method(pid, &dex, activity_class, "onCreate"),
+            true, ActivityLifecycleState::Created, &mut state,
+        )?;
+        let on_start = finish_lifecycle_step(
+            self.invoke_app_method(pid, &dex, activity_class, "onStart"),
+            false, ActivityLifecycleState::Started, &mut state,
+        )?;
+        let on_resume = finish_lifecycle_step(
+            self.invoke_app_method(pid, &dex, activity_class, "onResume"),
+            false, ActivityLifecycleState::Resumed, &mut state,
+        )?;
+        let app = self.apps.get_mut(&pid).ok_or(AcrError::AppNotFound)?;
+        app.activity_state = state;
+        app.refresh_content_view();
+        Ok(ActivityLifecycleOutcome { state, on_create, on_start, on_resume })
     }
 
     /// Drives a Choreographer vsync tick and Looper message processing for an application.
@@ -2095,12 +2153,7 @@ impl AcrManager {
         intent: &IntentRequest,
     ) -> Result<ActivityStartOutcome, AcrError> {
         let resolved = self.resolve_activity_intent(caller, target_pid, intent)?;
-        let app = self.apps.get_mut(&target_pid).ok_or(AcrError::AppNotFound)?;
-        let lifecycle = run_app_activity_lifecycle(app, &resolved.class_name)?;
-        app.activity_state = lifecycle.state;
-        if let Some(view) = app.vm.content_view() {
-            app.root_view = Some(view);
-        }
+        let lifecycle = self.run_managed_activity_lifecycle(target_pid, &resolved.class_name)?;
         self.active_pid = Some(target_pid);
         Ok(ActivityStartOutcome {
             pid: target_pid,
@@ -2397,54 +2450,6 @@ fn intent_filter_matches(filter: &IntentFilter, intent: &IntentRequest) -> bool 
         Some(scheme) => filter.schemes.iter().any(|s| s == scheme),
         None => filter.schemes.is_empty(),
     }
-}
-
-fn run_app_activity_lifecycle(
-    app: &mut AcrAppInstance,
-    activity_class: &str,
-) -> Result<ActivityLifecycleOutcome, AcrError> {
-    let dex = app
-        .parsed_dex
-        .iter()
-        .chain(app.secondary_dex.iter())
-        .find(|dex| dex_defines_class(dex, activity_class))
-        .ok_or(AcrError::ActivityClassNotFound)?;
-
-    let mut state = ActivityLifecycleState::Uninitialized;
-    let on_create = run_lifecycle_step(
-        &mut app.vm,
-        dex,
-        activity_class,
-        "onCreate",
-        true,
-        ActivityLifecycleState::Created,
-        &mut state,
-    )?;
-    let on_start = run_lifecycle_step(
-        &mut app.vm,
-        dex,
-        activity_class,
-        "onStart",
-        false,
-        ActivityLifecycleState::Started,
-        &mut state,
-    )?;
-    let on_resume = run_lifecycle_step(
-        &mut app.vm,
-        dex,
-        activity_class,
-        "onResume",
-        false,
-        ActivityLifecycleState::Resumed,
-        &mut state,
-    )?;
-
-    Ok(ActivityLifecycleOutcome {
-        state,
-        on_create,
-        on_start,
-        on_resume,
-    })
 }
 
 fn authorize_component_caller(
@@ -3330,6 +3335,42 @@ mod tests {
         } else {
             panic!("expected ViewGroup root after refresh");
         }
+    }
+
+    #[test]
+    fn managed_activity_uses_registered_multidex_instance_and_sandbox() {
+        let package = "org.example.managedlifecycle";
+        let class = "Lorg/example/managedlifecycle/MainActivity;";
+        let raw = interos_android_format::dex::create_lifecycle_test_dex(class, None);
+        let primary = interos_android_format::dex::create_test_dex(
+            "Lorg/example/managedlifecycle/Other;", "other", "unused",
+        );
+        let mut app = AcrAppInstance::new_with_uid(
+            77, 42, 10077, package, 34, 0, 1024 * 1024, primary.clone(),
+        );
+        app.parsed_dex = Some(DexPackage::parse(&primary).unwrap());
+        app.secondary_dex.push(DexPackage::parse(&raw).unwrap());
+        app.bind_storage_context();
+        let mut manager = AcrManager::new();
+        manager.apps.insert(77, app);
+        let result = manager.run_managed_activity_lifecycle(77, class).unwrap();
+        assert_eq!(result.state, ActivityLifecycleState::Resumed);
+        assert_eq!(result.on_create, LifecycleStepOutcome::ApplicationCode);
+        let app = manager.apps.get(&77).unwrap();
+        assert_eq!(app.activity_state, ActivityLifecycleState::Resumed);
+        assert_eq!(app.vm.pid, 77);
+        let caller = app.vm.caller_context.as_ref().unwrap();
+        assert_eq!(caller.app_id, 10077);
+        assert_eq!(caller.package_name, package);
+        assert!(!caller.caps.manage_external_storage);
+        assert!(crate::vfs::ANDROID_SANDBOX_FS.lock().is_directory_as(
+            caller, "/data/data/org.example.managedlifecycle/files",
+        ));
+        assert_eq!(
+            manager.run_managed_activity_lifecycle(77, "Lorg/example/Missing;"),
+            Err(AcrError::ActivityClassNotFound)
+        );
+        assert!(manager.apps.contains_key(&77));
     }
 
     #[test]

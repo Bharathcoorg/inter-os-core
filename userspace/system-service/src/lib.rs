@@ -1470,7 +1470,6 @@ pub fn run_acr_app_runtime() -> ! {
     };
 
     let mut instance: Option<interos_acr::manager::AcrAppInstance> = None;
-    let mut root_widget: Option<interos_acr::view::View> = None;
     let mut shared_render_buf: Option<alloc::vec::Vec<u32>> = None;
     let mut rx_buf = [0u8; 1024];
 
@@ -1680,9 +1679,11 @@ pub fn run_acr_app_runtime() -> ! {
                                     }
                                 }
                                 if let Some(table) = parsed_apk.as_ref().and_then(|apk| apk.resource_table.clone()) {
+                                    inst.vm.set_resource_table(table.clone());
                                     inst.resource_table = Some(table);
                                 }
                                 if let Some(apk) = parsed_apk.as_ref() {
+                                    inst.declared_activities = apk.manifest.activities.clone();
                                     inst.declared_components = apk.manifest.declared_components();
                                     let _ = std::log(&alloc::format!(
                                         "[acr-app-runtime] STATE: ComponentsDeclared(services={}, receivers={}, providers={})",
@@ -1696,23 +1697,22 @@ pub fn run_acr_app_runtime() -> ! {
                                 // the order Android runs them, and the state
                                 // reported is the state the application's
                                 // bytecode actually reached.
-                                let lifecycle_state = match parsed_apk.as_ref() {
-                                    Some(apk) => interos_acr::manager::run_manifest_activity_lifecycle_state(
-                                        &mut inst.vm,
-                                        &parsed_dexes,
-                                        apk,
-                                        pkg_name,
-                                        None,
-                                    ),
-                                    None => interos_acr::manager::run_activity_lifecycle(
-                                        &mut inst.vm,
-                                        &parsed_dexes,
-                                        &entry_activity,
-                                    ),
+                                // The local host may resolve this APK's components only.
+                                // Cross-process dispatch remains coordinator-owned.
+                                inst.parsed_dex = Some(parsed_dexes.remove(0));
+                                inst.secondary_dex = parsed_dexes;
+                                inst.bind_storage_context();
+                                let pid = inst.pid;
+                                let mut manager = interos_acr::manager::AcrManager::new();
+                                manager.apps.insert(pid, inst);
+                                let lifecycle = manager.run_managed_activity_lifecycle(pid, &entry_activity);
+                                let Some(mut inst) = manager.apps.remove(&pid) else {
+                                    let _ = std::log("[acr-app-runtime] STATE: Failed - lifecycle instance lost");
+                                    continue;
                                 };
-                                match lifecycle_state {
-                                    Ok(state) => {
-                                        inst.activity_state = state;
+                                match lifecycle {
+                                    Ok(outcome) => {
+                                        inst.activity_state = outcome.state;
                                         let _ = std::log("[acr-app-runtime] STATE: ActivityCreated");
                                         let _ = std::log("[acr-app-runtime] STATE: ActivityStarted");
                                         let _ = std::log("[acr-app-runtime] STATE: ActivityResumed");
@@ -1798,22 +1798,7 @@ pub fn run_acr_app_runtime() -> ! {
                                     }
                                 }
 
-                                root_widget = Some(root_view);
-                                // Retain the validated, owned DEX on the
-                                // instance. It is dropped when the instance is
-                                // replaced or torn down -- no leak, no per-frame
-                                // re-parse, and no silent fallback to a scheduler
-                                // that cannot execute bytecode.
-                                // WHY the primary DEX is kept apart from the
-                                // secondary ones: the instance's own `classes.dex`
-                                // is the one the platform verified, and the
-                                // secondary files are the rest of the application.
-                                inst.parsed_dex = if parsed_dexes.is_empty() {
-                                    None
-                                } else {
-                                    Some(parsed_dexes.remove(0))
-                                };
-                                inst.secondary_dex = parsed_dexes;
+                                inst.root_view = Some(root_view);
                                 let _ = std::log("[acr-app-runtime] STATE: DexCached");
                                 instance = Some(inst);
                             }
@@ -1922,10 +1907,18 @@ pub fn run_acr_app_runtime() -> ! {
                 }
             }
 
-            if let (Some(ref mut inst), Some(ref mut root)) = (&mut instance, &mut root_widget) {
+            if instance.is_some() {
                 let mut input_event = std::InputEvent { kind: 0, x: 0, y: 0, dx: 0, dy: 0, scale_milli: 1000 };
                 while std::input_event_poll(&mut input_event).is_ok() {
-                    let changed = route_acr_input_event(inst, root, &input_event, now);
+                    let changed = match route_acr_input_event(&mut instance, &input_event, now) {
+                        Ok(changed) => changed,
+                        Err(error) => {
+                            let _ = std::log(&alloc::format!("[acr-app-runtime] input dispatch failed: {:?}", error));
+                            continue;
+                        }
+                    };
+                    let Some(inst) = instance.as_ref() else { break; };
+                    let Some(root) = inst.root_view.as_ref() else { continue; };
                     if changed || (1..=3).contains(&input_event.kind) {
                         if inst.surface_id > 0 {
                             let write_surface_fn = interos_std::surface_write;
@@ -1993,96 +1986,59 @@ pub fn run_acr_app_runtime() -> ! {
 /// - `Key` (11): dispatches Unicode / backspace key events to the focused
 ///   `EditText` and synchronizes edited text back into `DalvikVmState`.
 pub fn route_acr_input_event(
-    inst: &mut interos_acr::manager::AcrAppInstance,
-    root: &mut interos_acr::view::View,
+    instance: &mut Option<interos_acr::manager::AcrAppInstance>,
     input_event: &std::InputEvent,
     now: u64,
-) -> bool {
+) -> Result<bool, interos_acr::manager::AcrError> {
+    use interos_acr::manager::{AcrError, AcrManager};
+    use interos_acr::view::{MotionAction, MotionEvent};
+
     let x = input_event.x as i32;
     let y = input_event.y as i32;
+    if (1..=3).contains(&input_event.kind) {
+        let inst = instance.take().ok_or(AcrError::AppNotFound)?;
+        let pid = inst.pid;
+        let mut manager = AcrManager::new();
+        manager.apps.insert(pid, inst);
+        let result = (|| {
+            let down = manager.dispatch_touch_checked(pid, &MotionEvent {
+                action: MotionAction::Down, x, y, timestamp_ms: now,
+            })?;
+            let up = manager.dispatch_touch_checked(pid, &MotionEvent {
+                action: MotionAction::Up, x, y, timestamp_ms: now.saturating_add(16),
+            })?;
+            Ok(down || up)
+        })();
+        *instance = manager.apps.remove(&pid);
+        return result;
+    }
+
+    let inst = instance.as_mut().ok_or(AcrError::AppNotFound)?;
+    let Some(root) = inst.root_view.as_mut() else { return Ok(false); };
     match input_event.kind {
-        1 | 2 | 3 => {
-            let me_down = interos_acr::view::MotionEvent {
-                action: interos_acr::view::MotionAction::Down,
-                x,
-                y,
-                timestamp_ms: now,
-            };
-            let me_up = interos_acr::view::MotionEvent {
-                action: interos_acr::view::MotionAction::Up,
-                x,
-                y,
-                timestamp_ms: now.saturating_add(16),
-            };
-            let hit_down = root.dispatch_touch_event(&me_down);
-            let hit_up = root.dispatch_touch_event(&me_up);
-            if let Some(callback_handle) = root.take_pending_click() {
-                if let Some((view_id, updated)) = root.focused_edit_text() {
-                    let _ = inst.vm.sync_view_text_by_id(view_id, updated);
-                }
-                let dex_tag = (callback_handle >> 16) as usize;
-                let method_index = callback_handle & 0xFFFF;
-                let target_dex = if dex_tag == 0 {
-                    inst.parsed_dex.as_ref()
-                } else {
-                    inst.secondary_dex.get(dex_tag - 1)
-                };
-                if let Some(dex) = target_dex {
-                    let target_method = dex
-                        .methods
-                        .iter()
-                        .find(|m| m.method_index as u32 == method_index)
-                        .map(|m| (m.class_name.clone(), m.method_name.clone()));
-                    if let Some((class_name, method_name)) = target_method {
-                        let _ = inst.vm.invoke_method(dex, &class_name, &method_name);
-                        let bounds = root.bounds;
-                        if let Some(mut refreshed) = inst.vm.content_view() {
-                            refreshed.measure(
-                                interos_acr::view::MeasureSpec::make(bounds.width(), interos_acr::view::MeasureMode::Exactly),
-                                interos_acr::view::MeasureSpec::make(bounds.height(), interos_acr::view::MeasureMode::Exactly),
-                            );
-                            refreshed.layout(bounds.left, bounds.top, bounds.right, bounds.bottom);
-                            *root = refreshed;
-                        }
+        4 | 10 => {
+            let moved = root.dispatch_touch_event(&MotionEvent {
+                action: MotionAction::Move, x, y, timestamp_ms: now,
+            });
+            let scrolled = root.dispatch_scroll(x, y, input_event.dy.saturating_neg());
+            Ok(moved || scrolled)
+        }
+        9 => Ok(root.dispatch_touch_event(&MotionEvent {
+            action: MotionAction::Cancel, x, y, timestamp_ms: now,
+        })),
+        std::INPUT_EVENT_KIND_KEY => {
+            let Some(ch) = char::from_u32(input_event.x) else { return Ok(false); };
+            let consumed = root.dispatch_key_event(ch);
+            if consumed {
+                if let Some((view_id, text)) = root.focused_edit_text() {
+                    if inst.vm.content_view_id().is_some() && !inst.vm.sync_view_text_by_id(view_id, text) {
+                        return Err(AcrError::MethodExecutionFailed);
                     }
                 }
             }
-            hit_down || hit_up
+            Ok(consumed)
         }
-        4 | 10 => {
-            let me_move = interos_acr::view::MotionEvent {
-                action: interos_acr::view::MotionAction::Move,
-                x,
-                y,
-                timestamp_ms: now,
-            };
-            let moved = root.dispatch_touch_event(&me_move);
-            let scrolled = root.dispatch_scroll(x, y, -input_event.dy);
-            moved || scrolled
-        }
-        9 => {
-            let me_cancel = interos_acr::view::MotionEvent {
-                action: interos_acr::view::MotionAction::Cancel,
-                x,
-                y,
-                timestamp_ms: now,
-            };
-            root.dispatch_touch_event(&me_cancel)
-        }
-        std::INPUT_EVENT_KIND_KEY => {
-            let Some(ch) = char::from_u32(input_event.x) else {
-                return false;
-            };
-            if root.dispatch_key_event(ch) {
-                if let Some((view_id, updated)) = root.focused_edit_text() {
-                    let _ = inst.vm.sync_view_text_by_id(view_id, updated);
-                }
-                true
-            } else {
-                false
-            }
-        }
-        _ => false,
+        _ => Ok(false),
     }
 }
 
@@ -2097,8 +2053,8 @@ pub fn dispatch_acr_component_command(
         return Err("no_instance");
     };
     let mut mgr = interos_acr::manager::AcrManager::new();
-    const RUNTIME_PID: u32 = 1;
-    mgr.apps.insert(RUNTIME_PID, inst);
+    let runtime_pid = inst.pid;
+    mgr.apps.insert(runtime_pid, inst);
 
     let outcome = match magic {
         // "SVCE": [magic(4)][op(1): 1=start,2=stop,3=bind,4=unbind][name_utf8..]
@@ -2111,10 +2067,10 @@ pub fn dispatch_acr_component_command(
                     Ok(name) if !name.is_empty() => {
                         let caller = interos_acr::manager::ComponentCaller::System;
                         match op {
-                            1 => mgr.start_service(caller, RUNTIME_PID, name).map(|_| "service_started").map_err(|_| "service_start_failed"),
-                            2 => mgr.stop_service(caller, RUNTIME_PID, name).map(|_| "service_stopped").map_err(|_| "service_stop_failed"),
-                            3 => mgr.bind_service(caller, RUNTIME_PID, name).map(|_| "service_bound").map_err(|_| "service_bind_failed"),
-                            4 => mgr.unbind_service(caller, RUNTIME_PID, name).map(|_| "service_unbound").map_err(|_| "service_unbind_failed"),
+                            1 => mgr.start_service(caller, runtime_pid, name).map(|_| "service_started").map_err(|_| "service_start_failed"),
+                            2 => mgr.stop_service(caller, runtime_pid, name).map(|_| "service_stopped").map_err(|_| "service_stop_failed"),
+                            3 => mgr.bind_service(caller, runtime_pid, name).map(|_| "service_bound").map_err(|_| "service_bind_failed"),
+                            4 => mgr.unbind_service(caller, runtime_pid, name).map(|_| "service_unbound").map_err(|_| "service_unbind_failed"),
                             _ => Err("unknown_service_op"),
                         }
                     }
@@ -2131,7 +2087,7 @@ pub fn dispatch_acr_component_command(
                     Ok(action) if !action.is_empty() => mgr
                         .send_broadcast(
                             interos_acr::manager::ComponentCaller::System,
-                            RUNTIME_PID,
+                            runtime_pid,
                             action,
                             None,
                         )
@@ -2150,7 +2106,7 @@ pub fn dispatch_acr_component_command(
                     Ok(authority) if !authority.is_empty() => mgr
                         .query_provider(
                             interos_acr::manager::ComponentCaller::System,
-                            RUNTIME_PID,
+                            runtime_pid,
                             authority,
                         )
                         .map(|_| "provider_queried")
@@ -2162,7 +2118,12 @@ pub fn dispatch_acr_component_command(
         _ => Err("unknown_component_magic"),
     };
 
-    *instance = mgr.apps.remove(&RUNTIME_PID);
+    *instance = mgr.apps.remove(&runtime_pid);
+    if outcome.is_ok() {
+        if let Some(inst) = instance.as_mut() {
+            inst.refresh_content_view();
+        }
+    }
     outcome
 }
 
@@ -12612,11 +12573,14 @@ mod acr_component_ipc_tests {
         sv.measure(MeasureSpec::make(300, MeasureMode::Exactly), MeasureSpec::make(400, MeasureMode::Exactly));
         sv.layout(0, 0, 300, 400);
 
+        inst.root_view = Some(sv);
+        let mut instance = Some(inst);
+
         // Pan (kind=4) over button must NOT fire a synthetic click!
         let pan_evt = std::InputEvent { kind: 4, x: 50, y: 70, dx: 0, dy: -120, scale_milli: 1000 };
-        assert!(route_acr_input_event(&mut inst, &mut sv, &pan_evt, 10));
-        assert_eq!(sv.scroll_y, 120);
-        if let ViewType::ViewGroup { children, .. } = &sv.view_type {
+        assert!(route_acr_input_event(&mut instance, &pan_evt, 10).unwrap());
+        assert_eq!(instance.as_ref().unwrap().root_view.as_ref().unwrap().scroll_y, 120);
+        if let ViewType::ViewGroup { children, .. } = &instance.as_ref().unwrap().root_view.as_ref().unwrap().view_type {
             if let ViewType::ViewGroup { children: col_children, .. } = &children[0].view_type {
                 assert_eq!(col_children[1].clicked_count, 0, "Pan must not fire synthetic click");
             }
@@ -12624,23 +12588,23 @@ mod acr_component_ipc_tests {
 
         // Scroll back to top, tap EditText (kind=1), and type Unicode + backspace (kind=11)
         let pan_up = std::InputEvent { kind: 4, x: 50, y: 70, dx: 0, dy: 120, scale_milli: 1000 };
-        assert!(route_acr_input_event(&mut inst, &mut sv, &pan_up, 20));
-        assert_eq!(sv.scroll_y, 0);
+        assert!(route_acr_input_event(&mut instance, &pan_up, 20).unwrap());
+        assert_eq!(instance.as_ref().unwrap().root_view.as_ref().unwrap().scroll_y, 0);
 
         let tap_ed = std::InputEvent { kind: 1, x: 50, y: 20, dx: 0, dy: 0, scale_milli: 1000 };
-        assert!(route_acr_input_event(&mut inst, &mut sv, &tap_ed, 30));
-        assert_eq!(sv.focused_edit_text(), Some((10, "")));
+        assert!(route_acr_input_event(&mut instance, &tap_ed, 30).unwrap());
+        assert_eq!(instance.as_ref().unwrap().root_view.as_ref().unwrap().focused_edit_text(), Some((10, "")));
 
         for ch in ['O', 'K', '!', '\x08'] {
             let key_evt = std::InputEvent { kind: std::INPUT_EVENT_KIND_KEY, x: ch as u32, y: 0, dx: 0, dy: 0, scale_milli: 1000 };
-            assert!(route_acr_input_event(&mut inst, &mut sv, &key_evt, 40));
+            assert!(route_acr_input_event(&mut instance, &key_evt, 40).unwrap());
         }
-        assert_eq!(sv.focused_edit_text(), Some((10, "OK")));
+        assert_eq!(instance.as_ref().unwrap().root_view.as_ref().unwrap().focused_edit_text(), Some((10, "OK")));
 
         // Cancel (kind=9) on button must NOT increment clicked_count
         let cancel_evt = std::InputEvent { kind: 9, x: 50, y: 70, dx: 0, dy: 0, scale_milli: 1000 };
-        assert!(route_acr_input_event(&mut inst, &mut sv, &cancel_evt, 50));
-        if let ViewType::ViewGroup { children, .. } = &sv.view_type {
+        assert!(route_acr_input_event(&mut instance, &cancel_evt, 50).unwrap());
+        if let ViewType::ViewGroup { children, .. } = &instance.as_ref().unwrap().root_view.as_ref().unwrap().view_type {
             if let ViewType::ViewGroup { children: col_children, .. } = &children[0].view_type {
                 assert_eq!(col_children[1].clicked_count, 0, "Cancel must not fire click");
             }

@@ -75,7 +75,7 @@ def test_acr_app_runtime_binary_and_child_execution():
     # lifecycle, with the entry activity taken from the application's own
     # manifest rather than a name the runtime invented.
     assert "interos_acr::manager::resolve_entry_activity_for_artifact(" in service_lib
-    assert "interos_acr::manager::run_activity_lifecycle(" in service_lib
+    assert "manager.run_managed_activity_lifecycle(pid, &entry_activity)" in service_lib
     assert "MainActivity" not in service_lib
     # The states reported are the ones the application's bytecode reached.
     assert "[acr-app-runtime] STATE: ActivityCreated" in service_lib
@@ -93,7 +93,13 @@ def test_the_app_runtime_runs_the_manifest_activity_across_every_dex_file():
     # platform verified -- not from a name the runtime invented.
     assert "interos_android_format::apk::ApkPackage::parse(" in service_lib
     assert "interos_acr::manager::resolve_manifest_activity_reporting(" in service_lib
-    assert "interos_acr::manager::run_manifest_activity_lifecycle_state(" in service_lib
+    assert "manager.run_managed_activity_lifecycle(pid, &entry_activity)" in service_lib
+    assert "inst.bind_storage_context();" in service_lib
+    assert "manager.apps.insert(pid, inst);" in service_lib
+    manager = read_source("crates/interos-acr/src/manager.rs")
+    assert "pub fn run_managed_activity_lifecycle(" in manager
+    assert 'self.invoke_app_method(pid, &dex, activity_class, "onCreate")' in manager
+    assert "vm.invoke_method_with_host(dex, class_name, method_name, Some(self))" in manager
 
     # WHY every DEX file is parsed: the class the manifest names may live in
     # any file the application ships, so the runtime parses the container's
