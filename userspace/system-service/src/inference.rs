@@ -1071,50 +1071,160 @@ pub fn gemv(
             }
             Ok(())
         }
-        // GGML_TYPE_Q5_K / Q6_K / TQ2_0: dequantise each row through the
-        // canonical block decoders, then take the dot product. A scratch row is
-        // reused across rows so the allocation is per call, not per row.
-        13 | 14 | 35 => {
-            if cols % 256 != 0 {
+        // GGML_TYPE_Q5_K: fused on-the-fly dot product without row scratch allocation.
+        13 => {
+            if cols % Q5_K_WEIGHTS != 0 {
                 return Err(InferenceError::CorruptedWeights);
             }
-            let blocks_per_row = cols / 256;
-            let row_stride_bytes = match w_type {
-                13 => blocks_per_row
-                    .checked_mul(Q5_K_BLOCK_BYTES)
-                    .ok_or(InferenceError::CorruptedWeights)?,
-                14 => blocks_per_row
-                    .checked_mul(Q6_K_BLOCK_BYTES)
-                    .ok_or(InferenceError::CorruptedWeights)?,
-                _ => blocks_per_row
-                    .checked_mul(TQ2_0_BLOCK_BYTES)
-                    .ok_or(InferenceError::CorruptedWeights)?,
-            };
+            let blocks_per_row = cols / Q5_K_WEIGHTS;
+            let row_stride_bytes = blocks_per_row
+                .checked_mul(Q5_K_BLOCK_BYTES)
+                .ok_or(InferenceError::CorruptedWeights)?;
             let needed = rows
                 .checked_mul(row_stride_bytes)
                 .ok_or(InferenceError::CorruptedWeights)?;
             if w_bytes.len() < needed {
                 return Err(InferenceError::CorruptedWeights);
             }
-            let mut row = alloc::vec![0f32; cols];
             for i in 0..rows {
-                // WHY the report is here: one row of this loop is the smallest
-                // unit of work the engine does, and a whole matrix-vector
-                // product is long enough on an emulated device for the kernel
-                // to declare this service dead while it is still multiplying.
                 crate::report_inference_liveness();
                 let row_slice = &w_bytes[i * row_stride_bytes..(i + 1) * row_stride_bytes];
-                let produced = match w_type {
-                    13 => dequantize_q5_k(row_slice, &mut row)?,
-                    14 => dequantize_q6_k(row_slice, &mut row)?,
-                    _ => dequantize_tq2_0(row_slice, &mut row)?,
-                };
-                if produced != cols {
-                    return Err(InferenceError::CorruptedWeights);
-                }
                 let mut sum = 0.0f32;
-                for j in 0..cols {
-                    sum += row[j] * x[j];
+                for b in 0..blocks_per_row {
+                    let blk = &row_slice[b * Q5_K_BLOCK_BYTES..(b + 1) * Q5_K_BLOCK_BYTES];
+                    let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                    let dmin = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+                    let scales = &blk[4..16];
+                    let qh = &blk[16..48];
+                    let qs = &blk[48..176];
+                    for k in 0..8 {
+                        let (scale, min) = q4_k_scale_min(scales, k);
+                        let group = k / 2;
+                        let hi_half = k % 2;
+                        let mask = if hi_half == 0 {
+                            1u8 << (2 * group)
+                        } else {
+                            2u8 << (2 * group)
+                        };
+                        let x_base = b * Q5_K_WEIGHTS + k * 32;
+                        let mut products = 0.0f32;
+                        let mut activations = 0.0f32;
+                        for e in 0..32 {
+                            let byte = qs[group * 32 + e];
+                            let low = if hi_half == 0 { byte & 0x0f } else { byte >> 4 };
+                            let high = if qh[e] & mask != 0 { 16u8 } else { 0u8 };
+                            let q = (low + high) as f32;
+                            let xv = x[x_base + e];
+                            products += q * xv;
+                            activations += xv;
+                        }
+                        sum += d * (scale as f32) * products - dmin * (min as f32) * activations;
+                    }
+                }
+                out[i] = sum;
+            }
+            Ok(())
+        }
+        // GGML_TYPE_Q6_K: fused on-the-fly dot product without row scratch allocation,
+        // factoring each 16-element quarter's signed scale and block scale out of the inner loop.
+        14 => {
+            if cols % Q6_K_WEIGHTS != 0 {
+                return Err(InferenceError::CorruptedWeights);
+            }
+            let blocks_per_row = cols / Q6_K_WEIGHTS;
+            let row_stride_bytes = blocks_per_row
+                .checked_mul(Q6_K_BLOCK_BYTES)
+                .ok_or(InferenceError::CorruptedWeights)?;
+            let needed = rows
+                .checked_mul(row_stride_bytes)
+                .ok_or(InferenceError::CorruptedWeights)?;
+            if w_bytes.len() < needed {
+                return Err(InferenceError::CorruptedWeights);
+            }
+            for i in 0..rows {
+                crate::report_inference_liveness();
+                let row_slice = &w_bytes[i * row_stride_bytes..(i + 1) * row_stride_bytes];
+                let mut sum = 0.0f32;
+                for b in 0..blocks_per_row {
+                    let blk = &row_slice[b * Q6_K_BLOCK_BYTES..(b + 1) * Q6_K_BLOCK_BYTES];
+                    let ql = &blk[..128];
+                    let qh = &blk[128..192];
+                    let sc = &blk[192..208];
+                    let d = f16_to_f32(u16::from_le_bytes([blk[208], blk[209]]));
+                    let mut block_sum = 0.0f32;
+                    for half in 0..2 {
+                        let qlh = &ql[half * 64..half * 64 + 64];
+                        let qhh = &qh[half * 32..half * 32 + 32];
+                        let sch = &sc[half * 8..half * 8 + 8];
+                        let x_half = b * Q6_K_WEIGHTS + half * 128;
+                        for is in 0..2 {
+                            let mut acc0 = 0.0f32;
+                            let mut acc1 = 0.0f32;
+                            let mut acc2 = 0.0f32;
+                            let mut acc3 = 0.0f32;
+                            let l_start = is * 16;
+                            for l_off in 0..16 {
+                                let l = l_start + l_off;
+                                let q1 = ((qlh[l] & 0x0f) | ((qhh[l] & 3) << 4)) as i32 - 32;
+                                let q2 =
+                                    ((qlh[l + 32] & 0x0f) | (((qhh[l] >> 2) & 3) << 4)) as i32 - 32;
+                                let q3 =
+                                    ((qlh[l] >> 4) | (((qhh[l] >> 4) & 3) << 4)) as i32 - 32;
+                                let q4 =
+                                    ((qlh[l + 32] >> 4) | (((qhh[l] >> 6) & 3) << 4)) as i32 - 32;
+                                acc0 += (q1 as f32) * x[x_half + l];
+                                acc1 += (q2 as f32) * x[x_half + l + 32];
+                                acc2 += (q3 as f32) * x[x_half + l + 64];
+                                acc3 += (q4 as f32) * x[x_half + l + 96];
+                            }
+                            block_sum += (sch[is] as i8 as f32) * acc0
+                                + (sch[is + 2] as i8 as f32) * acc1
+                                + (sch[is + 4] as i8 as f32) * acc2
+                                + (sch[is + 6] as i8 as f32) * acc3;
+                        }
+                    }
+                    sum += d * block_sum;
+                }
+                out[i] = sum;
+            }
+            Ok(())
+        }
+        // GGML_TYPE_TQ2_0: fused on-the-fly dot product without row scratch allocation.
+        35 => {
+            if cols % TQ2_0_WEIGHTS != 0 {
+                return Err(InferenceError::CorruptedWeights);
+            }
+            let blocks_per_row = cols / TQ2_0_WEIGHTS;
+            let row_stride_bytes = blocks_per_row
+                .checked_mul(TQ2_0_BLOCK_BYTES)
+                .ok_or(InferenceError::CorruptedWeights)?;
+            let needed = rows
+                .checked_mul(row_stride_bytes)
+                .ok_or(InferenceError::CorruptedWeights)?;
+            if w_bytes.len() < needed {
+                return Err(InferenceError::CorruptedWeights);
+            }
+            for i in 0..rows {
+                crate::report_inference_liveness();
+                let row_slice = &w_bytes[i * row_stride_bytes..(i + 1) * row_stride_bytes];
+                let mut sum = 0.0f32;
+                for b in 0..blocks_per_row {
+                    let blk = &row_slice[b * TQ2_0_BLOCK_BYTES..(b + 1) * TQ2_0_BLOCK_BYTES];
+                    let qs = &blk[..64];
+                    let d = f16_to_f32(u16::from_le_bytes([blk[64], blk[65]]));
+                    let x_base = b * TQ2_0_WEIGHTS;
+                    let mut b_sum = 0.0f32;
+                    for chunk in 0..2 {
+                        for plane in 0..4 {
+                            let x_plane = x_base + chunk * 128 + plane * 32;
+                            let shift = 2 * plane;
+                            for m in 0..32 {
+                                let q = ((qs[chunk * 32 + m] >> shift) & 3) as i32 - 1;
+                                b_sum += (q as f32) * x[x_plane + m];
+                            }
+                        }
+                    }
+                    sum += d * b_sum;
                 }
                 out[i] = sum;
             }
@@ -8320,6 +8430,152 @@ pub mod tests {
             );
         }
         assert!(max_abs <= 1.0, "tq2_0 max_abs {max_abs} max_rel {max_rel}");
+    }
+
+    fn make_deterministic_x(len: usize) -> alloc::vec::Vec<f32> {
+        let mut x = alloc::vec![0f32; len];
+        for (i, slot) in x.iter_mut().enumerate() {
+            // Deterministic bounded values in [-1.5, 1.5]
+            let centered = ((i * 37 + 11) % 31) as f32 - 15.0;
+            *slot = centered * 0.1;
+        }
+        x
+    }
+
+    fn make_deterministic_bytes(len: usize, seed: u8) -> alloc::vec::Vec<u8> {
+        let mut buf = alloc::vec![0u8; len];
+        let mut state = seed.wrapping_mul(73).wrapping_add(19);
+        for b in buf.iter_mut() {
+            state = state.wrapping_mul(167).wrapping_add(43);
+            *b = state;
+        }
+        buf
+    }
+
+    #[test]
+    fn gemv_q5_k_matches_dequantized_dot_product() {
+        let rows = 2;
+        let cols = Q5_K_WEIGHTS * 2;
+        let blocks_per_row = cols / Q5_K_WEIGHTS;
+        let row_bytes = blocks_per_row * Q5_K_BLOCK_BYTES;
+        let mut w = make_deterministic_bytes(rows * row_bytes, 5);
+        // Set valid bounded FP16 d and dmin in each block (avoid NaN/Inf).
+        for r in 0..rows {
+            for b in 0..blocks_per_row {
+                let off = r * row_bytes + b * Q5_K_BLOCK_BYTES;
+                w[off..off + 2].copy_from_slice(&0x3C00u16.to_le_bytes()); // d = 1.0
+                w[off + 2..off + 4].copy_from_slice(&0x3800u16.to_le_bytes()); // dmin = 0.5
+            }
+        }
+        let x = make_deterministic_x(cols);
+        let mut fused_out = alloc::vec![0f32; rows];
+        gemv(&w, 13, &x, &mut fused_out, rows, cols).expect("fused q5_k gemv");
+
+        let mut deq_row = alloc::vec![0f32; cols];
+        for r in 0..rows {
+            let slice = &w[r * row_bytes..(r + 1) * row_bytes];
+            assert_eq!(dequantize_q5_k(slice, &mut deq_row).unwrap(), cols);
+            let ref_dot: f32 = deq_row.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
+            let diff = (fused_out[r] - ref_dot).abs();
+            let tol = 1e-4 * ref_dot.abs().max(1.0);
+            assert!(
+                diff <= tol,
+                "q5_k row {r}: fused={} vs ref={ref_dot} (diff {diff})",
+                fused_out[r]
+            );
+        }
+
+        // Unaligned cols and short weight buffer are refused.
+        assert_eq!(
+            gemv(&w, 13, &x, &mut fused_out, 1, 128),
+            Err(InferenceError::CorruptedWeights)
+        );
+        assert_eq!(
+            gemv(&w[..row_bytes - 1], 13, &x, &mut fused_out, 1, cols),
+            Err(InferenceError::CorruptedWeights)
+        );
+    }
+
+    #[test]
+    fn gemv_q6_k_matches_dequantized_dot_product() {
+        let rows = 2;
+        let cols = Q6_K_WEIGHTS * 2;
+        let blocks_per_row = cols / Q6_K_WEIGHTS;
+        let row_bytes = blocks_per_row * Q6_K_BLOCK_BYTES;
+        let mut w = make_deterministic_bytes(rows * row_bytes, 6);
+        for r in 0..rows {
+            for b in 0..blocks_per_row {
+                let off = r * row_bytes + b * Q6_K_BLOCK_BYTES;
+                w[off + 208..off + 210].copy_from_slice(&0x3A00u16.to_le_bytes()); // d = 0.75
+            }
+        }
+        let x = make_deterministic_x(cols);
+        let mut fused_out = alloc::vec![0f32; rows];
+        gemv(&w, 14, &x, &mut fused_out, rows, cols).expect("fused q6_k gemv");
+
+        let mut deq_row = alloc::vec![0f32; cols];
+        for r in 0..rows {
+            let slice = &w[r * row_bytes..(r + 1) * row_bytes];
+            assert_eq!(dequantize_q6_k(slice, &mut deq_row).unwrap(), cols);
+            let ref_dot: f32 = deq_row.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
+            let diff = (fused_out[r] - ref_dot).abs();
+            let tol = 1e-4 * ref_dot.abs().max(1.0);
+            assert!(
+                diff <= tol,
+                "q6_k row {r}: fused={} vs ref={ref_dot} (diff {diff})",
+                fused_out[r]
+            );
+        }
+
+        assert_eq!(
+            gemv(&w, 14, &x, &mut fused_out, 1, 128),
+            Err(InferenceError::CorruptedWeights)
+        );
+        assert_eq!(
+            gemv(&w[..row_bytes - 1], 14, &x, &mut fused_out, 1, cols),
+            Err(InferenceError::CorruptedWeights)
+        );
+    }
+
+    #[test]
+    fn gemv_tq2_0_matches_dequantized_dot_product() {
+        let rows = 2;
+        let cols = TQ2_0_WEIGHTS * 2;
+        let blocks_per_row = cols / TQ2_0_WEIGHTS;
+        let row_bytes = blocks_per_row * TQ2_0_BLOCK_BYTES;
+        let mut w = make_deterministic_bytes(rows * row_bytes, 35);
+        for r in 0..rows {
+            for b in 0..blocks_per_row {
+                let off = r * row_bytes + b * TQ2_0_BLOCK_BYTES;
+                w[off + 64..off + 66].copy_from_slice(&0x3C00u16.to_le_bytes()); // d = 1.0
+            }
+        }
+        let x = make_deterministic_x(cols);
+        let mut fused_out = alloc::vec![0f32; rows];
+        gemv(&w, 35, &x, &mut fused_out, rows, cols).expect("fused tq2_0 gemv");
+
+        let mut deq_row = alloc::vec![0f32; cols];
+        for r in 0..rows {
+            let slice = &w[r * row_bytes..(r + 1) * row_bytes];
+            assert_eq!(dequantize_tq2_0(slice, &mut deq_row).unwrap(), cols);
+            let ref_dot: f32 = deq_row.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
+            let diff = (fused_out[r] - ref_dot).abs();
+            let tol = 1e-4 * ref_dot.abs().max(1.0);
+            assert!(
+                diff <= tol,
+                "tq2_0 row {r}: fused={} vs ref={ref_dot} (diff {diff})",
+                fused_out[r]
+            );
+        }
+
+        assert_eq!(
+            gemv(&w, 35, &x, &mut fused_out, 1, 128),
+            Err(InferenceError::CorruptedWeights)
+        );
+        assert_eq!(
+            gemv(&w[..row_bytes - 1], 35, &x, &mut fused_out, 1, cols),
+            Err(InferenceError::CorruptedWeights)
+        );
     }
 
     /// Real published-model embedding on the HOST engine -- deterministic, no

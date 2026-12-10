@@ -531,13 +531,159 @@ impl RagIndex {
         true
     }
 
-    /// Clears all indexed chunks.
+    /// Clears all indexed chunks and zeroes vacated slots in memory.
     ///
     /// WHY the space and the identity survive: they describe the vectors the
     /// index holds, and an index that has been emptied still answers queries
     /// in the space its next corpus will be embedded in.
     pub fn clear(&mut self) {
+        let limit = self.count.min(MAX_RAG_CHUNKS);
+        for i in 0..limit {
+            self.chunks[i] = RagChunk::default();
+        }
         self.count = 0;
+    }
+
+    /// Rebinds the index to a neural model artifact, invalidating any stale
+    /// chunks if the vector space or artifact identity changed.
+    ///
+    /// Returns `None` if `artifact_digest` is all zeros. Otherwise returns
+    /// `Some(invalidated_count)`: `Some(0)` if the index already held this exact
+    /// artifact identity (leaving existing chunks intact), or the number of
+    /// cleared chunks when switching models or transitioning from lexical space.
+    pub fn rebind_neural_artifact(
+        &mut self,
+        artifact_digest: [u8; 32],
+        artifact_inode: u64,
+        artifact_size: u64,
+        artifact_mtime: u64,
+    ) -> Option<usize> {
+        if !artifact_digest.iter().any(|byte| *byte != 0) {
+            return None;
+        }
+        let target_identity = VectorSpaceIdentity::neural_gemma_q7(
+            artifact_digest,
+            artifact_inode,
+            artifact_size,
+            artifact_mtime,
+        );
+        if self.vector_space == VectorSpace::NeuralGemmaQ7
+            && self.is_neural
+            && self.identity == target_identity
+        {
+            return Some(0);
+        }
+        let invalidated = self.count;
+        self.clear();
+        self.vector_space = VectorSpace::NeuralGemmaQ7;
+        self.is_neural = true;
+        self.identity = target_identity;
+        Some(invalidated)
+    }
+
+    /// Transitions the index to the deterministic lexical baseline space,
+    /// invalidating any stale neural chunks if the space changed.
+    ///
+    /// Returns the number of invalidated chunks (`0` if already in lexical baseline).
+    pub fn switch_to_lexical(&mut self) -> usize {
+        let target_identity = VectorSpaceIdentity::lexical_baseline();
+        if self.vector_space == VectorSpace::LexicalQ7
+            && !self.is_neural
+            && self.identity == target_identity
+        {
+            return 0;
+        }
+        let invalidated = self.count;
+        self.clear();
+        self.vector_space = VectorSpace::LexicalQ7;
+        self.is_neural = false;
+        self.identity = target_identity;
+        invalidated
+    }
+
+    /// Removes all indexed chunks belonging to `path`, compacting remaining
+    /// chunks in order and zeroing vacated slots.
+    ///
+    /// Returns the number of chunks removed.
+    pub fn remove_document(&mut self, path: &[u8]) -> usize {
+        if path.is_empty() || self.count == 0 {
+            return 0;
+        }
+        let target_len = path.len().min(MAX_DOC_PATH_LEN);
+        let target = &path[..target_len];
+        let old_count = self.count.min(MAX_RAG_CHUNKS);
+        let mut write_idx = 0usize;
+        let mut removed = 0usize;
+
+        for read_idx in 0..old_count {
+            let len = self.chunks[read_idx].source_path_len as usize;
+            if len == target_len && &self.chunks[read_idx].source_path[..len] == target {
+                removed += 1;
+            } else {
+                if write_idx != read_idx {
+                    self.chunks[write_idx] = self.chunks[read_idx];
+                }
+                write_idx += 1;
+            }
+        }
+
+        for i in write_idx..old_count {
+            self.chunks[i] = RagChunk::default();
+        }
+        self.count = write_idx;
+        removed
+    }
+
+    /// Atomically replaces any existing chunks for `path` and ingests `content`
+    /// in lexical baseline mode.
+    ///
+    /// Returns `0` without modifying the index if the index is not in `LexicalQ7`.
+    pub fn reingest_document(&mut self, path: &[u8], content: &[u8]) -> usize {
+        if self.vector_space != VectorSpace::LexicalQ7 {
+            return 0;
+        }
+        self.remove_document(path);
+        self.ingest_document(path, content)
+    }
+
+    /// Atomically replaces any existing chunks for `path` and ingests up to
+    /// `max_chunks` using the caller's neural embedding closure.
+    ///
+    /// Returns `0` without modifying the index if the index is not bound to `NeuralGemmaQ7`.
+    pub fn reingest_document_neural_bounded(
+        &mut self,
+        path: &[u8],
+        content: &[u8],
+        max_chunks: usize,
+        embed: &mut dyn FnMut(&[u8]) -> Option<[i8; RAG_VECTOR_DIM]>,
+    ) -> usize {
+        if self.vector_space != VectorSpace::NeuralGemmaQ7 || !self.identity.is_bound() {
+            return 0;
+        }
+        self.remove_document(path);
+        self.ingest_document_neural_bounded(path, content, max_chunks, embed)
+    }
+
+    /// Atomically replaces any existing chunks for `path` and ingests `content`
+    /// using a verified inference backend.
+    ///
+    /// Returns `0` without modifying existing chunks if the index is unbound or
+    /// the backend session's artifact digest does not match the index identity.
+    pub fn reingest_document_with_backend<B: InferenceBackend>(
+        &mut self,
+        path: &[u8],
+        content: &[u8],
+        backend: &mut B,
+        session: u64,
+    ) -> usize {
+        if self.vector_space != VectorSpace::NeuralGemmaQ7 || !self.identity.is_bound() {
+            return 0;
+        }
+        if backend.session_artifact_digest(session) != Some(self.identity.artifact_digest) {
+            return 0;
+        }
+        self.remove_document(path);
+        self.ingest_document_with_backend(path, content, backend, session)
     }
 
     /// Adds a pre-formed chunk to the index if space remains.
@@ -2776,5 +2922,174 @@ memory.runtime_overhead=1000000\n";
         let added = index.ingest_document(b"/storage/notes/safe.txt", b"safe public note content");
         assert_eq!(added, 1);
         assert_eq!(index.count, 1);
+    }
+
+    #[test]
+    fn test_remove_document_compacts_and_zeroes_slots() {
+        let mut index = RagIndex::new(false);
+        assert_eq!(index.ingest_document(b"/storage/notes/a.txt", b"alpha note content"), 1);
+        assert_eq!(index.ingest_document(b"/storage/notes/b.txt", b"beta note content"), 1);
+        assert_eq!(index.ingest_document(b"/storage/notes/c.txt", b"gamma note content"), 1);
+        assert_eq!(index.count, 3);
+
+        let removed = index.remove_document(b"/storage/notes/b.txt");
+        assert_eq!(removed, 1);
+        assert_eq!(index.count, 2);
+        assert_eq!(index.chunks[0].source_path_str(), "/storage/notes/a.txt");
+        assert_eq!(index.chunks[1].source_path_str(), "/storage/notes/c.txt");
+        // Vacated tail slot must be zeroed so stale plaintext/vectors do not linger.
+        assert_eq!(index.chunks[2].source_path_len, 0);
+        assert_eq!(index.chunks[2].text_len, 0);
+        assert_eq!(index.chunks[2].id, 0);
+
+        // Removing a non-existent path is a no-op.
+        assert_eq!(index.remove_document(b"/storage/notes/missing.txt"), 0);
+        assert_eq!(index.count, 2);
+    }
+
+    #[test]
+    fn test_reingest_document_replaces_stale_chunks_without_duplication() {
+        let mut index = RagIndex::new(false);
+        assert_eq!(
+            index.ingest_document(b"/storage/notes/todo.md", b"old task: buy milk"),
+            1
+        );
+        assert_eq!(
+            index.ingest_document(b"/storage/notes/keep.md", b"unrelated persistent note"),
+            1
+        );
+        assert_eq!(index.count, 2);
+
+        let replaced = index.reingest_document(
+            b"/storage/notes/todo.md",
+            b"updated task: deploy kernel patch",
+        );
+        assert_eq!(replaced, 1);
+        assert_eq!(index.count, 2);
+
+        let mut matches = [RagMatch::default(); 4];
+        let hits = index.search(b"milk", 256, 4, 50, &mut matches);
+        assert_eq!(hits, 0, "stale content from replaced document must not match");
+
+        let hits_new = index.search(b"kernel patch", 256, 4, 1, &mut matches);
+        assert!(hits_new >= 1);
+        assert_eq!(matches[0].source_path_str(), "/storage/notes/todo.md");
+    }
+
+    #[test]
+    fn test_reingest_document_with_backend_guards_mismatched_session() {
+        let digest_a = [0x11u8; 32];
+        let digest_b = [0x22u8; 32];
+        let mut backend_a = FakeBackend::new(digest_a, 0);
+        let mut backend_b = FakeBackend::new(digest_b, 1);
+
+        let mut index = RagIndex::new(true);
+        assert!(index.bind_neural_artifact(digest_a, 10, 1024, 500));
+        assert_eq!(
+            index.ingest_document_with_backend(
+                b"/storage/notes/doc.txt",
+                b"initial neural content",
+                &mut backend_a,
+                1,
+            ),
+            1
+        );
+        assert_eq!(index.count, 1);
+
+        // Mismatched backend must be refused without wiping the existing chunk.
+        assert_eq!(
+            index.reingest_document_with_backend(
+                b"/storage/notes/doc.txt",
+                b"replacement neural content",
+                &mut backend_b,
+                1,
+            ),
+            0
+        );
+        assert_eq!(index.count, 1);
+        assert_eq!(index.chunks[0].text_str(), "initial neural content");
+
+        // Matching backend replaces the document cleanly.
+        assert_eq!(
+            index.reingest_document_with_backend(
+                b"/storage/notes/doc.txt",
+                b"replacement neural content",
+                &mut backend_a,
+                1,
+            ),
+            1
+        );
+        assert_eq!(index.count, 1);
+        assert_eq!(index.chunks[0].text_str(), "replacement neural content");
+    }
+
+    #[test]
+    fn test_rebind_neural_artifact_invalidates_stale_model_vectors() {
+        let digest_a = [0xAAu8; 32];
+        let digest_b = [0xBBu8; 32];
+
+        let mut index = RagIndex::new(false);
+        assert_eq!(index.ingest_document(b"/storage/notes/lex.txt", b"lexical chunk"), 1);
+        assert_eq!(index.count, 1);
+
+        // All-zero digest is refused without disturbing existing index.
+        assert_eq!(index.rebind_neural_artifact([0u8; 32], 1, 100, 200), None);
+        assert_eq!(index.count, 1);
+        assert_eq!(index.vector_space, VectorSpace::LexicalQ7);
+
+        // Transitioning from LexicalQ7 to NeuralGemmaQ7 invalidates lexical chunks.
+        assert_eq!(index.rebind_neural_artifact(digest_a, 1, 100, 200), Some(1));
+        assert_eq!(index.count, 0);
+        assert_eq!(index.vector_space, VectorSpace::NeuralGemmaQ7);
+        assert!(index.is_neural);
+        assert_eq!(index.identity.artifact_digest, digest_a);
+
+        // Ingest a neural chunk under model A.
+        let mut backend_a = FakeBackend::new(digest_a, 0);
+        assert_eq!(
+            index.ingest_document_with_backend(
+                b"/storage/notes/neural.txt",
+                b"model A vector",
+                &mut backend_a,
+                1,
+            ),
+            1
+        );
+
+        // Rebinding to the identical artifact identity preserves existing chunks.
+        assert_eq!(index.rebind_neural_artifact(digest_a, 1, 100, 200), Some(0));
+        assert_eq!(index.count, 1);
+
+        // Switching to model B invalidates model A's chunks and zeroes the slot.
+        assert_eq!(index.rebind_neural_artifact(digest_b, 2, 200, 300), Some(1));
+        assert_eq!(index.count, 0);
+        assert_eq!(index.identity.artifact_digest, digest_b);
+        assert_eq!(index.chunks[0].id, 0);
+        assert_eq!(index.chunks[0].text_len, 0);
+    }
+
+    #[test]
+    fn test_switch_to_lexical_invalidates_neural_vectors() {
+        let digest = [0xCCu8; 32];
+        let mut backend = FakeBackend::new(digest, 0);
+        let mut index = RagIndex::new(true);
+        assert!(index.bind_neural_artifact(digest, 5, 512, 600));
+        assert_eq!(
+            index.ingest_document_with_backend(
+                b"/storage/notes/n.txt",
+                b"neural vector",
+                &mut backend,
+                1,
+            ),
+            1
+        );
+
+        assert_eq!(index.switch_to_lexical(), 1);
+        assert_eq!(index.count, 0);
+        assert!(!index.is_neural);
+        assert_eq!(index.vector_space, VectorSpace::LexicalQ7);
+        assert_eq!(index.identity, VectorSpaceIdentity::lexical_baseline());
+        // Calling switch_to_lexical again is a no-op.
+        assert_eq!(index.switch_to_lexical(), 0);
     }
 }
