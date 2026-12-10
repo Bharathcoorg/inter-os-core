@@ -4004,7 +4004,7 @@ impl KvCache {
 
     /// Truncates the valid KV-cache length to `new_len` positions.
     pub fn truncate(&mut self, new_len: usize) {
-        let clamped = new_len.min(self.seq_len);
+        let clamped = new_len.min(self.len).min(self.seq_len);
         self.len = clamped;
         if self.tokens.len() > clamped {
             self.tokens.truncate(clamped);
@@ -4013,13 +4013,14 @@ impl KvCache {
 
     /// Records that `token_id` was evaluated and cached at `pos`.
     pub fn record_token(&mut self, pos: usize, token_id: u32) {
+        if pos >= self.seq_len { return; }
         if pos < self.tokens.len() {
             self.tokens[pos] = token_id;
             self.tokens.truncate(pos + 1);
         } else if pos == self.tokens.len() && self.tokens.len() < self.tokens.capacity() {
             self.tokens.push(token_id);
-        } else if pos > self.tokens.len() {
-            // Non-contiguous write invalidates prefix tracking.
+        } else {
+            // Non-contiguous writes or an exhausted token buffer invalidate prefix tracking.
             self.tokens.clear();
         }
         self.len = pos + 1;
