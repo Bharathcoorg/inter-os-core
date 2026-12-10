@@ -51,7 +51,8 @@ impl SignedIpcFrame {
 
     /// Verifies the cryptographic HMAC-SHA256 signature against the shared session key.
     pub fn verify(&self, key: &[u8; 32]) -> bool {
-        if self.payload_len as usize > MAX_IPC_PAYLOAD {
+        let len = self.payload_len as usize;
+        if len > MAX_IPC_PAYLOAD || self.payload[len..].iter().any(|&byte| byte != 0) {
             return false;
         }
         let expected = self.compute_hmac(key);
@@ -273,6 +274,21 @@ mod tests {
         mgr.next_session_id = u64::MAX;
         assert_eq!(mgr.create_session(TaskId(3), TaskId(4), [9; 32]),
             Err(SecureIpcError::SessionLimitReached));
+    }
+
+    #[test]
+    fn unsigned_padding_cannot_be_smuggled_into_authenticated_frames() {
+        let mut mgr = SecureChannelManager::new();
+        let sid = mgr.create_session(TaskId(1), TaskId(2), [7; 32]).unwrap();
+        let session = mgr.get_session_mut(sid).unwrap();
+        let original = session.sign_message(b"abc").unwrap();
+        let mut altered = original;
+        altered.payload[63] = 1;
+        assert_eq!(session.verify_incoming(&altered), Err(SecureIpcError::SignatureInvalid));
+        assert_eq!(session.seq_in, 0);
+        assert_eq!(session.verify_incoming(&original), Ok(()));
+        let full = session.sign_message(&[9; MAX_IPC_PAYLOAD]).unwrap();
+        assert_eq!(session.verify_incoming(&full), Ok(()));
     }
 
     #[test]
