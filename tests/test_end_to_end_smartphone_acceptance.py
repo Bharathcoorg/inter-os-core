@@ -1090,7 +1090,7 @@ def run_acceptance_suite() -> int:
         apk_gen = ensure_test_apk_generator()
         apk_hello_bytes = generate_apk(apk_gen, "com.example.hello", artifact_dir / "app_hello.apk")
         time.sleep(0.5)
-        stage_apk_to_qemu(reader1, "com.example.hello", apk_hello_bytes)
+        stage_apk_to_qemu(reader1, "com.example.hello", apk_hello_bytes, publisher="com.example.acceptance")
         assert reader1.wait_for("[ACR] Spawned Android process: pkg='com.example.hello'", timeout=35.0,
                                 print_keywords=["ACR", "APK_HOST"]), "Failed to spawn com.example.hello"
         assert reader1.wait_for("[acr-app-runtime] rendered View hierarchy and presented pixels to compositor", timeout=30.0), (
