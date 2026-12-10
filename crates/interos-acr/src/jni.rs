@@ -364,6 +364,13 @@ impl JniEnv {
     }
 
     /// Tracks a newly allocated object in the active local frame.
+    fn reserve_local_ref(&mut self) -> bool {
+        let Some(frame) = self.local_frames.last_mut() else { return false; };
+        // JNI guarantees a minimum capacity, but permits growth up to the
+        // runtime ceiling. Reserve before allocating an object.
+        frame.refs.len() < MAX_LOCAL_FRAME_CAPACITY && frame.refs.try_reserve(1).is_ok()
+    }
+
     fn track_local_ref(&mut self, obj_id: u32) {
         if let Some(frame) = self.local_frames.last_mut() {
             frame.refs.push(obj_id);
@@ -375,11 +382,12 @@ impl JniEnv {
         if capacity > MAX_LOCAL_FRAME_CAPACITY {
             return JNI_ERR;
         }
-        if let Some(frame) = self.local_frames.last_mut() {
-            if frame.capacity < capacity {
-                frame.capacity = capacity;
-            }
+        let Some(frame) = self.local_frames.last_mut() else { return JNI_ERR; };
+        let Some(required) = frame.refs.len().checked_add(capacity) else { return JNI_ERR; };
+        if required > MAX_LOCAL_FRAME_CAPACITY || frame.refs.try_reserve(capacity).is_err() {
+            return JNI_ERR;
         }
+        frame.capacity = frame.capacity.max(required);
         JNI_OK
     }
 
@@ -398,10 +406,11 @@ impl JniEnv {
         if self.local_frames.len() >= MAX_LOCAL_FRAME_DEPTH || capacity > MAX_LOCAL_FRAME_CAPACITY {
             return JNI_ERR;
         }
-        self.local_frames.push(LocalFrame {
-            capacity,
-            refs: Vec::new(),
-        });
+        let mut refs = Vec::new();
+        if refs.try_reserve_exact(capacity).is_err() || self.local_frames.try_reserve(1).is_err() {
+            return JNI_ERR;
+        }
+        self.local_frames.push(LocalFrame { capacity, refs });
         JNI_OK
     }
 
@@ -412,9 +421,9 @@ impl JniEnv {
         if self.local_frames.len() > 1 {
             self.local_frames.pop();
         }
-        if result > 0 {
-            self.track_local_ref(result);
-        }
+        if result == 0 { return 0; }
+        if !self.objects.contains_key(&result) || !self.reserve_local_ref() { return 0; }
+        self.track_local_ref(result);
         result
     }
 
@@ -609,9 +618,11 @@ impl JniEnv {
 
     /// JNI `NewStringUTF(const char* bytes)`
     pub fn new_string_utf(&mut self, s: &str) -> u32 {
+        if !self.reserve_local_ref() { return 0; }
+        let Some(next) = self.next_object_id.checked_add(1) else { return 0; };
         let str_class = self.register_class("java/lang/String");
         let id = self.next_object_id;
-        self.next_object_id += 1;
+        self.next_object_id = next;
 
         let obj = JniObject {
             id,
@@ -697,8 +708,10 @@ impl JniEnv {
 
     /// JNI `NewObject(jclass clazz, jmethodID methodID, ...)`
     pub fn new_object(&mut self, class_id: u32) -> u32 {
+        if !self.classes.contains_key(&class_id) || !self.reserve_local_ref() { return 0; }
+        let Some(next) = self.next_object_id.checked_add(1) else { return 0; };
         let id = self.next_object_id;
-        self.next_object_id += 1;
+        self.next_object_id = next;
 
         let obj = JniObject {
             id,
@@ -721,8 +734,11 @@ impl JniEnv {
             self.throw_new("java/lang/OutOfMemoryError", "JNI object array length exceeds bound");
             return 0;
         }
+        if !self.classes.contains_key(&element_class_id) || !self.reserve_local_ref() { return 0; }
+        let mut elements = Vec::new();
+        if elements.try_reserve_exact(length).is_err() { return 0; }
+        elements.resize(length, initial_element);
         let Some(next_id) = self.next_object_id.checked_add(1) else {
-            self.throw_new("java/lang/OutOfMemoryError", "JNI object ID space exhausted");
             return 0;
         };
         let id = self.next_object_id;
@@ -735,7 +751,7 @@ impl JniEnv {
             int_fields: BTreeMap::new(),
             long_fields: BTreeMap::new(),
             object_fields: BTreeMap::new(),
-            array_elements: Some(alloc::vec![initial_element; length]),
+            array_elements: Some(elements),
         };
 
         self.objects.insert(id, obj);
@@ -789,6 +805,7 @@ impl JniEnv {
     pub fn throw_new(&mut self, class_name: &str, message: &str) -> i32 {
         let class_id = self.find_class(class_name).unwrap_or_else(|| self.register_class(class_name));
         let ex_obj = self.new_object(class_id);
+        if ex_obj == 0 { return JNI_ERR; }
         if let Some(obj) = self.objects.get_mut(&ex_obj) {
             obj.string_val = Some(String::from(message));
         }
@@ -1100,6 +1117,21 @@ mod tests {
         assert!(!env.is_reachable(obj_str));
         let swept2 = env.collect_garbage();
         assert_eq!(swept2, 1);
+    }
+
+    #[test]
+    fn local_reference_ceiling_prevents_untracked_allocations() {
+        let mut env = JniEnv::new();
+        let class = env.find_class("java/lang/Object").unwrap();
+        for _ in 0..MAX_LOCAL_FRAME_CAPACITY {
+            assert_ne!(env.new_object(class), 0);
+        }
+        let count = env.objects.len();
+        assert_eq!(env.ensure_local_capacity(1), JNI_ERR);
+        assert_eq!(env.new_object(class), 0);
+        assert_eq!(env.new_string_utf("overflow"), 0);
+        assert_eq!(env.new_object_array(1, class, 0), 0);
+        assert_eq!(env.objects.len(), count);
     }
 
     #[test]
