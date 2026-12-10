@@ -1118,7 +1118,7 @@ impl AcrManager {
     /// consumed with nothing said about the handler that threw would tell
     /// the caller the application did something it did not do.
     pub fn dispatch_touch_checked(&mut self, pid: u32, event: &MotionEvent) -> Result<bool, AcrError> {
-        let (consumed, pending) = {
+        let (consumed, cb_handles) = {
             let Some(app) = self.apps.get_mut(&pid) else {
                 return Err(AcrError::AppNotFound);
             };
@@ -1130,16 +1130,41 @@ impl AcrManager {
                 .root_view
                 .as_mut()
                 .and_then(|root| root.take_pending_click());
-            if pending.is_some() {
+            let pending_checked = app
+                .root_view
+                .as_mut()
+                .and_then(|root| root.take_pending_checked_change());
+            let pending_seek = app
+                .root_view
+                .as_mut()
+                .and_then(|root| root.take_pending_seek_change());
+            let pending_item = app
+                .root_view
+                .as_mut()
+                .and_then(|root| root.take_pending_item_click());
+            if let Some((view_id, checked, _)) = pending_checked {
+                app.vm.sync_view_checked_by_id(view_id, checked);
+            }
+            if let Some((view_id, progress, _)) = pending_seek {
+                app.vm.sync_view_progress_by_id(view_id, progress);
+            }
+            if pending.is_some() || pending_checked.is_some() || pending_seek.is_some() || pending_item.is_some() {
                 if let Some(root) = app.root_view.as_ref() {
                     sync_edit_texts_to_vm(root, &mut app.vm);
                 }
             }
-            (consumed, pending)
+            let cb_handles = [
+                pending,
+                pending_checked.map(|(_, _, h)| h),
+                pending_seek.map(|(_, _, h)| h),
+                pending_item.map(|(_, _, h)| h),
+            ];
+            (consumed, cb_handles)
         };
-        // Execute the application-defined click callback (a real DEX method),
-        // not a fabricated label, through the VM with ComponentHost active.
-        if let Some(callback_handle) = pending {
+        // Execute application-defined callbacks (real DEX methods),
+        // not fabricated labels, through the VM with ComponentHost active.
+        let mut any_executed = false;
+        for callback_handle in cb_handles.into_iter().flatten() {
             let (dex_raw, class_name, method_name) = {
                 let Some(app) = self.apps.get(&pid) else {
                     return Err(AcrError::AppNotFound);
@@ -1165,9 +1190,6 @@ impl AcrManager {
                         })
                 };
                 let Some(found) = found else {
-                    // The view named a callback the application's own DEXes do
-                    // not hold. The click was delivered to a handler that cannot
-                    // be found, which is a failure, not a no-op.
                     return Err(AcrError::CallbackExecutionFailed);
                 };
                 found
@@ -1175,6 +1197,9 @@ impl AcrManager {
             let dex = DexPackage::parse(&dex_raw).map_err(|_| AcrError::CallbackExecutionFailed)?;
             self.invoke_app_method(pid, &dex, &class_name, &method_name)
                 .map_err(|_| AcrError::CallbackExecutionFailed)?;
+            any_executed = true;
+        }
+        if any_executed {
             if let Some(app) = self.apps.get_mut(&pid) {
                 app.refresh_content_view();
             }

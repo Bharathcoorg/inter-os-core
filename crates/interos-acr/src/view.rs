@@ -202,6 +202,10 @@ pub enum ViewType {
         progress: u32,
         max: u32,
     },
+    SeekBar {
+        progress: u32,
+        max: u32,
+    },
     ViewGroup {
         kind: ViewGroupKind,
         children: Vec<View>,
@@ -216,6 +220,7 @@ pub enum ViewGroupKind {
     FrameLayout,
     RelativeLayout,
     ScrollView,
+    ListView,
 }
 
 /// Core Android View node.
@@ -244,6 +249,12 @@ pub struct View {
     /// Method handle of an application click callback fired by the last
     /// completed click, drained by the owner via `take_pending_click`.
     pub pending_click_callback: Option<u32>,
+    pub on_checked_change_callback: Option<u32>,
+    pub pending_checked_change: Option<(i32, bool, u32)>,
+    pub on_seek_change_callback: Option<u32>,
+    pub pending_seek_change: Option<(i32, u32, u32)>,
+    pub on_item_click_callback: Option<u32>,
+    pub pending_item_click: Option<(i32, usize, u32)>,
 }
 
 #[inline(always)]
@@ -263,6 +274,7 @@ impl View {
             ViewType::Button { .. }
                 | ViewType::CheckBox { .. }
                 | ViewType::Switch { .. }
+                | ViewType::SeekBar { .. }
                 | ViewType::EditText { .. }
         );
         Self {
@@ -287,6 +299,12 @@ impl View {
             on_click_callback: None,
             clicked_count: 0,
             pending_click_callback: None,
+            on_checked_change_callback: None,
+            pending_checked_change: None,
+            on_seek_change_callback: None,
+            pending_seek_change: None,
+            on_item_click_callback: None,
+            pending_item_click: None,
         }
     }
 
@@ -305,6 +323,48 @@ impl View {
             for child in children.iter_mut() {
                 if let Some(cb) = child.take_pending_click() {
                     return Some(cb);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn take_pending_checked_change(&mut self) -> Option<(i32, bool, u32)> {
+        if let Some(ev) = self.pending_checked_change.take() {
+            return Some(ev);
+        }
+        if let ViewType::ViewGroup { children, .. } = &mut self.view_type {
+            for child in children.iter_mut() {
+                if let Some(ev) = child.take_pending_checked_change() {
+                    return Some(ev);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn take_pending_seek_change(&mut self) -> Option<(i32, u32, u32)> {
+        if let Some(ev) = self.pending_seek_change.take() {
+            return Some(ev);
+        }
+        if let ViewType::ViewGroup { children, .. } = &mut self.view_type {
+            for child in children.iter_mut() {
+                if let Some(ev) = child.take_pending_seek_change() {
+                    return Some(ev);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn take_pending_item_click(&mut self) -> Option<(i32, usize, u32)> {
+        if let Some(ev) = self.pending_item_click.take() {
+            return Some(ev);
+        }
+        if let ViewType::ViewGroup { children, .. } = &mut self.view_type {
+            for child in children.iter_mut() {
+                if let Some(ev) = child.take_pending_item_click() {
+                    return Some(ev);
                 }
             }
         }
@@ -372,6 +432,16 @@ impl View {
         )
     }
 
+    pub fn seek_bar(id: i32, progress: u32, max: u32) -> Self {
+        Self::new(
+            id,
+            ViewType::SeekBar {
+                progress,
+                max: max.max(1),
+            },
+        )
+    }
+
     pub fn linear_layout(id: i32, vertical: bool) -> Self {
         let kind = if vertical {
             ViewGroupKind::LinearLayoutVertical
@@ -379,6 +449,16 @@ impl View {
             ViewGroupKind::LinearLayoutHorizontal
         };
         Self::new(id, ViewType::ViewGroup { kind, children: Vec::new() })
+    }
+
+    pub fn list_view(id: i32) -> Self {
+        Self::new(
+            id,
+            ViewType::ViewGroup {
+                kind: ViewGroupKind::ListView,
+                children: Vec::new(),
+            },
+        )
     }
 
     pub fn add_child(&mut self, child: View) {
@@ -505,6 +585,20 @@ impl View {
                     MeasureMode::Unspecified => def_h,
                 };
             }
+            ViewType::SeekBar { .. } => {
+                let def_w = 160 + self.padding.left + self.padding.right;
+                let def_h = 24 + self.padding.top + self.padding.bottom;
+                self.measured_width = match width_spec.mode {
+                    MeasureMode::Exactly => width_spec.size,
+                    MeasureMode::AtMost => width_spec.size.min(def_w),
+                    MeasureMode::Unspecified => def_w,
+                };
+                self.measured_height = match height_spec.mode {
+                    MeasureMode::Exactly => height_spec.size,
+                    MeasureMode::AtMost => height_spec.size.min(def_h),
+                    MeasureMode::Unspecified => def_h,
+                };
+            }
             ViewType::ViewGroup { kind, children } => {
                 let mut total_w = self.padding.left + self.padding.right;
                 let mut total_h = self.padding.top + self.padding.bottom;
@@ -517,7 +611,7 @@ impl View {
                     MeasureMode::Unspecified => MeasureSpec::unspecified(),
                 };
                 let child_h_spec = match kind {
-                    ViewGroupKind::ScrollView => MeasureSpec::unspecified(),
+                    ViewGroupKind::ScrollView | ViewGroupKind::ListView => MeasureSpec::unspecified(),
                     _ => match height_spec.mode {
                         MeasureMode::Exactly => MeasureSpec::at_most(height_spec.size.saturating_sub(total_h)),
                         MeasureMode::AtMost => MeasureSpec::at_most(height_spec.size.saturating_sub(total_h)),
@@ -539,7 +633,7 @@ impl View {
                     let ch = child.measured_height + child.margins.top + child.margins.bottom;
 
                     match kind {
-                        ViewGroupKind::LinearLayoutVertical => {
+                        ViewGroupKind::LinearLayoutVertical | ViewGroupKind::ListView => {
                             total_h += ch;
                             max_child_w = max_child_w.max(cw);
                         }
@@ -558,12 +652,13 @@ impl View {
                     ViewGroupKind::LinearLayoutVertical
                     | ViewGroupKind::FrameLayout
                     | ViewGroupKind::RelativeLayout
-                    | ViewGroupKind::ScrollView => max_child_w + self.padding.left + self.padding.right,
+                    | ViewGroupKind::ScrollView
+                    | ViewGroupKind::ListView => max_child_w + self.padding.left + self.padding.right,
                     ViewGroupKind::LinearLayoutHorizontal => total_w,
                 };
 
                 let desired_h = match kind {
-                    ViewGroupKind::LinearLayoutVertical => total_h,
+                    ViewGroupKind::LinearLayoutVertical | ViewGroupKind::ListView => total_h,
                     ViewGroupKind::LinearLayoutHorizontal
                     | ViewGroupKind::FrameLayout
                     | ViewGroupKind::RelativeLayout
@@ -631,6 +726,13 @@ impl View {
                         let cb = child_top + ch;
                         child.layout(cl, child_top, cr, cb);
                     }
+                    ViewGroupKind::ListView => {
+                        let child_top = ct - self.scroll_y;
+                        let cr = (cl + cw).min(inner_right);
+                        let cb = child_top + ch;
+                        child.layout(cl, child_top, cr, cb);
+                        cur_y = ct + ch + (child.margins.bottom as i32);
+                    }
                 }
             }
         }
@@ -648,8 +750,8 @@ impl View {
             return;
         }
 
-        // Clip ScrollView children to inner bounds
-        if let ViewType::ViewGroup { kind: ViewGroupKind::ScrollView, children } = &self.view_type {
+        // Clip ScrollView/ListView children to inner bounds
+        if let ViewType::ViewGroup { kind: ViewGroupKind::ScrollView | ViewGroupKind::ListView, children } = &self.view_type {
             let inner_w = w.saturating_sub(self.padding.left + self.padding.right);
             let inner_h = h.saturating_sub(self.padding.top + self.padding.bottom);
             let _ = draw_list.push(DrawOp::PushClip {
@@ -850,6 +952,37 @@ impl View {
                     });
                 }
             }
+            ViewType::SeekBar { progress, max } => {
+                let track_y = self.bounds.top + (h as i32 - 6).max(0) / 2;
+                let _ = draw_list.push(DrawOp::FillRect {
+                    x: self.bounds.left,
+                    y: track_y,
+                    width: w,
+                    height: 6,
+                    color: 0xFF333333,
+                });
+                let denom = (*max).max(1);
+                let clamped = (*progress).min(denom);
+                let fill_w = (w as u64 * clamped as u64 / denom as u64) as u32;
+                if fill_w > 0 {
+                    let _ = draw_list.push(DrawOp::FillRect {
+                        x: self.bounds.left,
+                        y: track_y,
+                        width: fill_w,
+                        height: 6,
+                        color: 0xFF4CAF50,
+                    });
+                }
+                let thumb_x = (self.bounds.left + fill_w as i32 - 6).clamp(self.bounds.left, self.bounds.right.saturating_sub(12));
+                let thumb_y = self.bounds.top + (h as i32 - 12).max(0) / 2;
+                let _ = draw_list.push(DrawOp::FillRect {
+                    x: thumb_x,
+                    y: thumb_y,
+                    width: 12,
+                    height: 12,
+                    color: 0xFFFFFFFF,
+                });
+            }
             _ => {}
         }
 
@@ -875,10 +1008,21 @@ impl View {
         }
 
         // 1. Give children first opportunity (reverse z-order)
+        let is_list_view = matches!(
+            self.view_type,
+            ViewType::ViewGroup {
+                kind: ViewGroupKind::ListView,
+                ..
+            }
+        );
         if let ViewType::ViewGroup { children, .. } = &mut self.view_type {
             let mut hit_idx = None;
             for (idx, child) in children.iter_mut().enumerate().rev() {
-                if child.dispatch_touch_event(event) {
+                if is_list_view && child.bounds.contains(event.x, event.y) {
+                    child.dispatch_touch_event(event);
+                    hit_idx = Some(idx);
+                    break;
+                } else if child.dispatch_touch_event(event) {
                     hit_idx = Some(idx);
                     break;
                 }
@@ -891,6 +1035,11 @@ impl View {
                             child.clear_focus();
                         }
                     }
+                    if is_list_view {
+                        if let Some(cb) = self.on_item_click_callback {
+                            self.pending_item_click = Some((self.id, winner, cb));
+                        }
+                    }
                 }
                 return true;
             }
@@ -900,12 +1049,26 @@ impl View {
         if self.is_clickable {
             match event.action {
                 MotionAction::Down => {
-                    if let ViewType::Button { is_pressed, .. } = &mut self.view_type {
-                        *is_pressed = true;
+                    match &mut self.view_type {
+                        ViewType::Button { is_pressed, .. } => *is_pressed = true,
+                        ViewType::SeekBar { progress, max } => {
+                            let w = self.bounds.width().max(1);
+                            let rel = (event.x - self.bounds.left).clamp(0, w as i32) as u64;
+                            *progress = (rel * (*max).max(1) as u64 / w as u64) as u32;
+                        }
+                        _ => {}
                     }
                     return true;
                 }
                 MotionAction::Move => {
+                    if let ViewType::SeekBar { progress, max } = &mut self.view_type {
+                        let w = self.bounds.width().max(1);
+                        let rel = (event.x - self.bounds.left).clamp(0, w as i32) as u64;
+                        *progress = (rel * (*max).max(1) as u64 / w as u64) as u32;
+                        if let Some(cb) = self.on_seek_change_callback {
+                            self.pending_seek_change = Some((self.id, *progress, cb));
+                        }
+                    }
                     return true;
                 }
                 MotionAction::Up => {
@@ -913,6 +1076,17 @@ impl View {
                         ViewType::Button { is_pressed, .. } => *is_pressed = false,
                         ViewType::CheckBox { checked, .. } | ViewType::Switch { checked, .. } => {
                             *checked = !*checked;
+                            if let Some(cb) = self.on_checked_change_callback {
+                                self.pending_checked_change = Some((self.id, *checked, cb));
+                            }
+                        }
+                        ViewType::SeekBar { progress, max } => {
+                            let w = self.bounds.width().max(1);
+                            let rel = (event.x - self.bounds.left).clamp(0, w as i32) as u64;
+                            *progress = (rel * (*max).max(1) as u64 / w as u64) as u32;
+                            if let Some(cb) = self.on_seek_change_callback {
+                                self.pending_seek_change = Some((self.id, *progress, cb));
+                            }
                         }
                         _ => {}
                     }
@@ -966,7 +1140,7 @@ impl View {
 
     /// Maximum vertical scroll offset for `ScrollView` containers.
     pub fn max_scroll_y(&self) -> i32 {
-        let ViewType::ViewGroup { kind: ViewGroupKind::ScrollView, children } = &self.view_type else {
+        let ViewType::ViewGroup { kind: ViewGroupKind::ScrollView | ViewGroupKind::ListView, children } = &self.view_type else {
             return 0;
         };
         let viewport_h = self.bounds.height()
@@ -991,7 +1165,7 @@ impl View {
                 }
             }
         }
-        if matches!(self.view_type, ViewType::ViewGroup { kind: ViewGroupKind::ScrollView, .. }) {
+        if matches!(self.view_type, ViewType::ViewGroup { kind: ViewGroupKind::ScrollView | ViewGroupKind::ListView, .. }) {
             let max_y = self.max_scroll_y();
             self.scroll_y = (self.scroll_y.saturating_add(dy)).clamp(0, max_y);
             self.layout(self.bounds.left, self.bounds.top, self.bounds.right, self.bounds.bottom);
@@ -1257,6 +1431,33 @@ mod tests {
         let mut draw_list = DrawList::new();
         root.draw(&mut draw_list);
         assert!(draw_list.ops().iter().any(|op| matches!(op, DrawOp::FillRect { width: 80, .. })));
+    }
+
+    #[test]
+    fn seek_bar_drag_and_tap_updates_progress_and_emits_pending_callback() {
+        let mut sb = View::seek_bar(9, 0, 100);
+        sb.on_seek_change_callback = Some(0x1234);
+        sb.measure(MeasureSpec::make(200, MeasureMode::Exactly), MeasureSpec::make(24, MeasureMode::Exactly));
+        sb.layout(0, 0, 200, 24);
+
+        assert!(sb.dispatch_touch_event(&MotionEvent { action: MotionAction::Move, x: 100, y: 12, timestamp_ms: 1 }));
+        assert_eq!(sb.take_pending_seek_change(), Some((9, 50, 0x1234)));
+        assert!(sb.dispatch_touch_event(&MotionEvent { action: MotionAction::Up, x: 150, y: 12, timestamp_ms: 2 }));
+        assert_eq!(sb.take_pending_seek_change(), Some((9, 75, 0x1234)));
+    }
+
+    #[test]
+    fn list_view_tapping_item_emits_pending_item_click_with_position() {
+        let mut lv = View::list_view(5);
+        lv.on_item_click_callback = Some(0x5678);
+        lv.add_child(View::text_view(10, "Row 0", 16, 0xFFFFFFFF));
+        lv.add_child(View::text_view(11, "Row 1", 16, 0xFFFFFFFF));
+
+        lv.measure(MeasureSpec::make(200, MeasureMode::Exactly), MeasureSpec::make(200, MeasureMode::Exactly));
+        lv.layout(0, 0, 200, 200);
+
+        assert!(lv.dispatch_touch_event(&MotionEvent { action: MotionAction::Up, x: 20, y: 20, timestamp_ms: 1 }));
+        assert_eq!(lv.take_pending_item_click(), Some((5, 1, 0x5678)));
     }
 }
 

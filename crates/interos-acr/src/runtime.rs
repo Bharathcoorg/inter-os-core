@@ -723,12 +723,14 @@ pub enum ViewKind {
     CheckBox,
     Switch,
     ProgressBar,
+    SeekBar,
     ImageView,
     LinearLayoutVertical,
     LinearLayoutHorizontal,
     FrameLayout,
     RelativeLayout,
     ScrollView,
+    ListView,
 }
 
 /// VM-managed payload for stateful Java and Android objects.
@@ -804,6 +806,10 @@ pub enum ObjectPayload {
     Throwable {
         message: Option<String>,
         cause_id: Option<u32>,
+    },
+    ArrayAdapter {
+        items: Vec<String>,
+        list_view_id: Option<u32>,
     },
     ContentValues(BTreeMap<String, SqlValue>),
     SqliteDatabase(SqliteDatabaseState),
@@ -1121,6 +1127,10 @@ impl DalvikObject {
                 rows: Vec::new(),
             },
             "Landroid/os/Bundle;" => ObjectPayload::Bundle(BTreeMap::new()),
+            "Landroid/widget/ArrayAdapter;" | "Landroid/widget/BaseAdapter;" => ObjectPayload::ArrayAdapter {
+                items: Vec::new(),
+                list_view_id: None,
+            },
             "Lorg/json/JSONObject;" => ObjectPayload::JsonObject(BTreeMap::new()),
             "Lorg/json/JSONArray;" => ObjectPayload::JsonArray(Vec::new()),
             "Landroid/content/ContentValues;" => ObjectPayload::ContentValues(BTreeMap::new()),
@@ -1246,6 +1256,7 @@ impl DalvikObject {
             ObjectPayload::Uri { uri_string } => uri_string.len(),
             ObjectPayload::Cursor { authority, class_name, .. } => authority.len() + class_name.len(),
             ObjectPayload::Throwable { message, .. } => message.as_ref().map(|s| s.len()).unwrap_or(0),
+            ObjectPayload::ArrayAdapter { items, .. } => items.iter().map(|s| s.len() + 24).sum(),
             _ => 0,
         };
         size
@@ -1256,6 +1267,16 @@ pub const DEFAULT_HEAP_MAX_BYTES: usize = 16 * 1024 * 1024; // 16 MB default quo
 pub const MAX_HEAP_CEILING_BYTES: usize = 64 * 1024 * 1024; // 64 MB maximum ceiling
 pub const MAX_REGISTERS_LIMIT: usize = 2048;
 /// Reserved DalvikObject field slots for VM-managed View properties.
+const FIELD_ON_ITEM_CLICK_METHOD: u16 = 0xFFDE;
+const FIELD_LIST_ADAPTER_OBJ: u16 = 0xFFDF;
+const FIELD_ON_ITEM_CLICK_SET: u16 = 0xFFE0;
+const FIELD_ON_ITEM_CLICK_DEX: u16 = 0xFFE1;
+const FIELD_ON_SEEK_CHANGE_SET: u16 = 0xFFE2;
+const FIELD_ON_CHECKED_CHANGE_SET: u16 = 0xFFE3;
+const FIELD_ON_SEEK_CHANGE_DEX: u16 = 0xFFE4;
+const FIELD_ON_SEEK_CHANGE_METHOD: u16 = 0xFFE5;
+const FIELD_ON_CHECKED_CHANGE_DEX: u16 = 0xFFE6;
+const FIELD_ON_CHECKED_CHANGE_METHOD: u16 = 0xFFE7;
 const FIELD_VIEW_CHECKED: u16 = 0xFFE8;
 const FIELD_VIEW_PROGRESS: u16 = 0xFFE9;
 const FIELD_VIEW_MAX: u16 = 0xFFEA;
@@ -1554,8 +1575,13 @@ pub fn get_framework_superclass(class_desc: &str) -> Option<&'static str> {
         "Landroid/widget/Button;" | "Landroid/widget/EditText;" => Some("Landroid/widget/TextView;"),
         "Landroid/widget/CompoundButton;" => Some("Landroid/widget/Button;"),
         "Landroid/widget/CheckBox;" | "Landroid/widget/Switch;" => Some("Landroid/widget/CompoundButton;"),
-        "Landroid/widget/LinearLayout;" | "Landroid/widget/RelativeLayout;" | "Landroid/widget/FrameLayout;" => Some("Landroid/view/ViewGroup;"),
+        "Landroid/widget/SeekBar;" => Some("Landroid/widget/ProgressBar;"),
+        "Landroid/widget/LinearLayout;" | "Landroid/widget/RelativeLayout;" | "Landroid/widget/FrameLayout;" | "Landroid/widget/AdapterView;" => Some("Landroid/view/ViewGroup;"),
         "Landroid/widget/ScrollView;" => Some("Landroid/widget/FrameLayout;"),
+        "Landroid/widget/AbsListView;" => Some("Landroid/widget/AdapterView;"),
+        "Landroid/widget/ListView;" => Some("Landroid/widget/AbsListView;"),
+        "Landroid/widget/BaseAdapter;" => Some("Ljava/lang/Object;"),
+        "Landroid/widget/ArrayAdapter;" => Some("Landroid/widget/BaseAdapter;"),
         "Landroid/view/View;" => Some("Ljava/lang/Object;"),
         "Ljava/lang/Throwable;" => Some("Ljava/lang/Object;"),
         "Ljava/lang/Exception;" | "Ljava/lang/Error;" => Some("Ljava/lang/Throwable;"),
@@ -3277,11 +3303,15 @@ impl DalvikVmState {
             | "android/widget/CheckBox"
             | "android/widget/Switch"
             | "android/widget/ProgressBar"
+            | "android/widget/SeekBar"
             | "android/widget/ImageView"
             | "android/widget/LinearLayout"
             | "android/widget/FrameLayout"
             | "android/widget/RelativeLayout"
-            | "android/widget/ScrollView" => match method_name {
+            | "android/widget/ScrollView"
+            | "android/widget/ListView"
+            | "android/widget/AbsListView"
+            | "android/widget/AdapterView" => match method_name {
                 "<init>" => {
                     let kind = match class {
                         "android/widget/TextView" => ViewKind::TextView,
@@ -3290,10 +3320,12 @@ impl DalvikVmState {
                         "android/widget/CheckBox" => ViewKind::CheckBox,
                         "android/widget/Switch" => ViewKind::Switch,
                         "android/widget/ProgressBar" => ViewKind::ProgressBar,
+                        "android/widget/SeekBar" => ViewKind::SeekBar,
                         "android/widget/ImageView" => ViewKind::ImageView,
                         "android/widget/FrameLayout" => ViewKind::FrameLayout,
                         "android/widget/RelativeLayout" => ViewKind::RelativeLayout,
                         "android/widget/ScrollView" => ViewKind::ScrollView,
+                        "android/widget/ListView" | "android/widget/AbsListView" | "android/widget/AdapterView" => ViewKind::ListView,
                         "android/widget/LinearLayout" => ViewKind::LinearLayoutVertical,
                         "android/view/ViewGroup" => ViewKind::LinearLayoutVertical,
                         _ => ViewKind::View,
@@ -3307,7 +3339,7 @@ impl DalvikVmState {
                             text: String::new(),
                             children: Vec::new(),
                         };
-                        if kind == ViewKind::ProgressBar {
+                        if matches!(kind, ViewKind::ProgressBar | ViewKind::SeekBar) {
                             obj.set_field(FIELD_VIEW_MAX, 100);
                             obj.set_field(FIELD_VIEW_PROGRESS, 0);
                         }
@@ -3595,8 +3627,19 @@ impl DalvikVmState {
                         return Err(self.throw_npe(Some("Null receiver in CompoundButton.setChecked")));
                     }
                     let checked = if arg_values.get(1).copied().unwrap_or(0) != 0 { 1 } else { 0 };
+                    let mut changed_cb = None;
                     if let Ok(obj) = self.get_object_mut(receiver) {
+                        let prev = obj.get_field(FIELD_VIEW_CHECKED);
                         obj.set_field(FIELD_VIEW_CHECKED, checked);
+                        if prev != checked && obj.get_field(FIELD_ON_CHECKED_CHANGE_SET) != 0 {
+                            changed_cb = Some((
+                                obj.get_field(FIELD_ON_CHECKED_CHANGE_DEX),
+                                obj.get_field(FIELD_ON_CHECKED_CHANGE_METHOD),
+                            ));
+                        }
+                    }
+                    if let Some((dex_idx, handle)) = changed_cb {
+                        self.invoke_listener_callback(dex, dex_idx, handle)?;
                     }
                     self.last_return_value = 0;
                     self.last_return_string = None;
@@ -3618,9 +3661,87 @@ impl DalvikVmState {
                     if receiver == 0 {
                         return Err(self.throw_npe(Some("Null receiver in CompoundButton.toggle")));
                     }
+                    let mut changed_cb = None;
                     if let Ok(obj) = self.get_object_mut(receiver) {
                         let next = if obj.get_field(FIELD_VIEW_CHECKED) != 0 { 0 } else { 1 };
                         obj.set_field(FIELD_VIEW_CHECKED, next);
+                        if obj.get_field(FIELD_ON_CHECKED_CHANGE_SET) != 0 {
+                            changed_cb = Some((
+                                obj.get_field(FIELD_ON_CHECKED_CHANGE_DEX),
+                                obj.get_field(FIELD_ON_CHECKED_CHANGE_METHOD),
+                            ));
+                        }
+                    }
+                    if let Some((dex_idx, handle)) = changed_cb {
+                        self.invoke_listener_callback(dex, dex_idx, handle)?;
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(Some(0))
+                }
+                "setOnCheckedChangeListener" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in CompoundButton.setOnCheckedChangeListener")));
+                    }
+                    let listener = arg_values.get(1).copied().unwrap_or(0);
+                    let resolved = if listener != 0 {
+                        if let Ok(lobj) = self.get_object(listener) {
+                            let desc = lobj.class_descriptor.clone();
+                            self.resolve_listener_method_opt(dex, &desc, "onCheckedChanged")
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Ok(obj) = self.get_object_mut(receiver) {
+                        if let Some((dex_idx, handle)) = resolved {
+                            obj.set_field(FIELD_ON_CHECKED_CHANGE_SET, 1);
+                            obj.set_field(FIELD_ON_CHECKED_CHANGE_DEX, dex_idx);
+                            obj.set_field(FIELD_ON_CHECKED_CHANGE_METHOD, handle);
+                        } else {
+                            obj.set_field(FIELD_ON_CHECKED_CHANGE_SET, 0);
+                            obj.set_field(FIELD_ON_CHECKED_CHANGE_DEX, 0);
+                            obj.set_field(FIELD_ON_CHECKED_CHANGE_METHOD, 0);
+                        }
+                        if listener != 0 {
+                            obj.set_field(FIELD_VIEW_CLICKABLE_OVERRIDE, 1);
+                            obj.set_field(FIELD_VIEW_CLICKABLE, 1);
+                        }
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(Some(0))
+                }
+                "setOnSeekBarChangeListener" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in SeekBar.setOnSeekBarChangeListener")));
+                    }
+                    let listener = arg_values.get(1).copied().unwrap_or(0);
+                    let resolved = if listener != 0 {
+                        if let Ok(lobj) = self.get_object(listener) {
+                            let desc = lobj.class_descriptor.clone();
+                            self.resolve_listener_method_opt(dex, &desc, "onProgressChanged")
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Ok(obj) = self.get_object_mut(receiver) {
+                        if let Some((dex_idx, handle)) = resolved {
+                            obj.set_field(FIELD_ON_SEEK_CHANGE_SET, 1);
+                            obj.set_field(FIELD_ON_SEEK_CHANGE_DEX, dex_idx);
+                            obj.set_field(FIELD_ON_SEEK_CHANGE_METHOD, handle);
+                        } else {
+                            obj.set_field(FIELD_ON_SEEK_CHANGE_SET, 0);
+                            obj.set_field(FIELD_ON_SEEK_CHANGE_DEX, 0);
+                            obj.set_field(FIELD_ON_SEEK_CHANGE_METHOD, 0);
+                        }
+                        if listener != 0 {
+                            obj.set_field(FIELD_VIEW_CLICKABLE_OVERRIDE, 1);
+                            obj.set_field(FIELD_VIEW_CLICKABLE, 1);
+                        }
                     }
                     self.last_return_value = 0;
                     self.last_return_string = None;
@@ -3660,12 +3781,22 @@ impl DalvikVmState {
                         return Err(self.throw_npe(Some("Null receiver in ProgressBar.setProgress")));
                     }
                     let raw_prog = (arg_values.get(1).copied().unwrap_or(0) as i32).max(0) as u32;
+                    let mut seek_cb = None;
                     if let Ok(obj) = self.get_object_mut(receiver) {
                         let max_val = match obj.get_field(FIELD_VIEW_MAX) {
                             0 => 100,
                             m => m,
                         };
                         obj.set_field(FIELD_VIEW_PROGRESS, raw_prog.min(max_val));
+                        if obj.get_field(FIELD_ON_SEEK_CHANGE_SET) != 0 {
+                            seek_cb = Some((
+                                obj.get_field(FIELD_ON_SEEK_CHANGE_DEX),
+                                obj.get_field(FIELD_ON_SEEK_CHANGE_METHOD),
+                            ));
+                        }
+                    }
+                    if let Some((dex_idx, handle)) = seek_cb {
+                        self.invoke_listener_callback(dex, dex_idx, handle)?;
                     }
                     self.last_return_value = 0;
                     self.last_return_string = None;
@@ -3793,6 +3924,86 @@ impl DalvikVmState {
                     self.last_return_string = None;
                     Ok(Some(0))
                 }
+                "setAdapter" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in AdapterView.setAdapter")));
+                    }
+                    let adapter_id = arg_values.get(1).copied().unwrap_or(0);
+                    if let Ok(obj) = self.get_object_mut(receiver) {
+                        obj.set_field(FIELD_LIST_ADAPTER_OBJ, adapter_id);
+                    }
+                    if adapter_id != 0 {
+                        if let Ok(aobj) = self.get_object_mut(adapter_id) {
+                            if let ObjectPayload::ArrayAdapter { list_view_id, .. } = &mut aobj.payload {
+                                *list_view_id = Some(receiver);
+                            }
+                        }
+                        self.sync_list_view_children(receiver, adapter_id)?;
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(Some(0))
+                }
+                "getAdapter" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in AdapterView.getAdapter")));
+                    }
+                    let adapter_id = self.get_object(receiver).map(|o| o.get_field(FIELD_LIST_ADAPTER_OBJ)).unwrap_or(0);
+                    self.last_return_value = adapter_id;
+                    self.last_return_string = None;
+                    Ok(Some(adapter_id))
+                }
+                "setOnItemClickListener" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in AdapterView.setOnItemClickListener")));
+                    }
+                    let listener = arg_values.get(1).copied().unwrap_or(0);
+                    let resolved = if listener != 0 {
+                        if let Ok(lobj) = self.get_object(listener) {
+                            let desc = lobj.class_descriptor.clone();
+                            self.resolve_listener_method_opt(dex, &desc, "onItemClick")
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Ok(obj) = self.get_object_mut(receiver) {
+                        if let Some((dex_idx, handle)) = resolved {
+                            obj.set_field(FIELD_ON_ITEM_CLICK_SET, 1);
+                            obj.set_field(FIELD_ON_ITEM_CLICK_DEX, dex_idx);
+                            obj.set_field(FIELD_ON_ITEM_CLICK_METHOD, handle);
+                        } else {
+                            obj.set_field(FIELD_ON_ITEM_CLICK_SET, 0);
+                            obj.set_field(FIELD_ON_ITEM_CLICK_DEX, 0);
+                            obj.set_field(FIELD_ON_ITEM_CLICK_METHOD, 0);
+                        }
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(Some(0))
+                }
+                "performItemClick" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in AdapterView.performItemClick")));
+                    }
+                    let item_cb = self.get_object(receiver).ok().and_then(|obj| {
+                        if obj.get_field(FIELD_ON_ITEM_CLICK_SET) != 0 {
+                            Some((obj.get_field(FIELD_ON_ITEM_CLICK_DEX), obj.get_field(FIELD_ON_ITEM_CLICK_METHOD)))
+                        } else {
+                            None
+                        }
+                    });
+                    let fired = if let Some((dex_idx, handle)) = item_cb {
+                        self.invoke_listener_callback(dex, dex_idx, handle)?;
+                        1
+                    } else {
+                        0
+                    };
+                    self.last_return_value = fired;
+                    self.last_return_string = None;
+                    Ok(Some(fired))
+                }
                 _ => Ok(None),
             },
             "android/app/Activity"
@@ -3875,6 +4086,44 @@ impl DalvikVmState {
                 text.push_str(new_text);
                 return true;
             }
+        }
+        false
+    }
+
+    /// Synchronizes a CheckBox/Switch checked state from native `View` back into the VM `DalvikObject`.
+    pub fn sync_view_checked_by_id(&mut self, target_id: i32, checked: bool) -> bool {
+        let Some(root_id) = self.content_view_id() else {
+            return false;
+        };
+        let mut visited = alloc::collections::BTreeSet::new();
+        let obj_id = self.find_view_by_id_inner(root_id, target_id as u32, 0, &mut visited);
+        if obj_id == 0 {
+            return false;
+        }
+        if let Ok(obj) = self.get_object_mut(obj_id) {
+            obj.set_field(FIELD_VIEW_CHECKED, if checked { 1 } else { 0 });
+            return true;
+        }
+        false
+    }
+
+    /// Synchronizes a SeekBar progress value from native `View` back into the VM `DalvikObject`.
+    pub fn sync_view_progress_by_id(&mut self, target_id: i32, progress: u32) -> bool {
+        let Some(root_id) = self.content_view_id() else {
+            return false;
+        };
+        let mut visited = alloc::collections::BTreeSet::new();
+        let obj_id = self.find_view_by_id_inner(root_id, target_id as u32, 0, &mut visited);
+        if obj_id == 0 {
+            return false;
+        }
+        if let Ok(obj) = self.get_object_mut(obj_id) {
+            let max_val = match obj.get_field(FIELD_VIEW_MAX) {
+                0 => 100,
+                m => m,
+            };
+            obj.set_field(FIELD_VIEW_PROGRESS, progress.min(max_val));
+            return true;
         }
         false
     }
@@ -3965,6 +4214,17 @@ impl DalvikVmState {
                     max_val,
                 )
             }
+            ViewKind::SeekBar => {
+                let max_val = match obj.get_field(FIELD_VIEW_MAX) {
+                    0 => 100,
+                    m => m,
+                };
+                crate::view::View::seek_bar(
+                    effective_id,
+                    obj.get_field(FIELD_VIEW_PROGRESS).min(max_val),
+                    max_val,
+                )
+            }
             ViewKind::ImageView => crate::view::View::new(
                 effective_id,
                 crate::view::ViewType::ImageView {
@@ -3996,6 +4256,7 @@ impl DalvikVmState {
                     children: Vec::new(),
                 },
             ),
+            ViewKind::ListView => crate::view::View::list_view(effective_id),
         };
         view.visibility = match obj.get_field(FIELD_VIEW_VISIBILITY) {
             4 => crate::view::ViewVisibility::Invisible,
@@ -4021,6 +4282,24 @@ impl DalvikVmState {
             view.on_click_callback = Some((click_dex << 16) | (click_handle & 0xFFFF));
             view.is_clickable = true;
         }
+        if obj.get_field(FIELD_ON_CHECKED_CHANGE_SET) != 0 {
+            let checked_dex = obj.get_field(FIELD_ON_CHECKED_CHANGE_DEX);
+            let checked_handle = obj.get_field(FIELD_ON_CHECKED_CHANGE_METHOD);
+            view.on_checked_change_callback = Some((checked_dex << 16) | (checked_handle & 0xFFFF));
+            view.is_clickable = true;
+        }
+        if obj.get_field(FIELD_ON_SEEK_CHANGE_SET) != 0 {
+            let seek_dex = obj.get_field(FIELD_ON_SEEK_CHANGE_DEX);
+            let seek_handle = obj.get_field(FIELD_ON_SEEK_CHANGE_METHOD);
+            view.on_seek_change_callback = Some((seek_dex << 16) | (seek_handle & 0xFFFF));
+            view.is_clickable = true;
+        }
+        if obj.get_field(FIELD_ON_ITEM_CLICK_SET) != 0 {
+            let item_dex = obj.get_field(FIELD_ON_ITEM_CLICK_DEX);
+            let item_handle = obj.get_field(FIELD_ON_ITEM_CLICK_METHOD);
+            view.on_item_click_callback = Some((item_dex << 16) | (item_handle & 0xFFFF));
+            view.is_clickable = true;
+        }
         if obj.get_field(FIELD_VIEW_CLICKABLE_OVERRIDE) != 0 {
             view.is_clickable = obj.get_field(FIELD_VIEW_CLICKABLE) != 0;
         }
@@ -4038,11 +4317,40 @@ impl DalvikVmState {
         self.content_view_id
     }
 
+    fn sync_list_view_children(&mut self, list_view_id: u32, adapter_id: u32) -> Result<(), DalvikVmError> {
+        let items = match &self.get_object(adapter_id)?.payload {
+            ObjectPayload::ArrayAdapter { items, .. } => items.clone(),
+            _ => return Ok(()),
+        };
+        let mut child_ids = Vec::with_capacity(items.len().min(256));
+        for item_text in items.into_iter().take(256) {
+            let tv_id = self.allocate_object("Landroid/widget/TextView;")?;
+            if let Ok(tv_obj) = self.get_object_mut(tv_id) {
+                tv_obj.payload = ObjectPayload::View {
+                    kind: ViewKind::TextView,
+                    text: item_text,
+                    children: Vec::new(),
+                };
+            }
+            child_ids.push(tv_id);
+        }
+        if let Ok(lv_obj) = self.get_object_mut(list_view_id) {
+            if let ObjectPayload::View { children, .. } = &mut lv_obj.payload {
+                *children = child_ids;
+            }
+        }
+        Ok(())
+    }
+
     fn resolve_on_click_method(&self, dex: &DexPackage, desc: &str) -> (u32, u32) {
+        self.resolve_listener_method_opt(dex, desc, "onClick").unwrap_or((0, 0))
+    }
+
+    fn resolve_listener_method_opt(&self, dex: &DexPackage, desc: &str, method_name: &str) -> Option<(u32, u32)> {
         if let Some(m) = dex
             .methods
             .iter()
-            .find(|m| m.class_name == desc && m.method_name == "onClick")
+            .find(|m| m.class_name == desc && m.method_name == method_name)
         {
             let idx = self
                 .secondary_dexes
@@ -4050,27 +4358,52 @@ impl DalvikVmState {
                 .position(|sec| sec.raw == dex.raw)
                 .map(|i| (i + 1) as u32)
                 .unwrap_or(0);
-            return (idx, m.method_index as u32);
+            return Some((idx, m.method_index as u32));
         }
         if let Some(ref primary) = self.primary_dex {
             if let Some(m) = primary
                 .methods
                 .iter()
-                .find(|m| m.class_name == desc && m.method_name == "onClick")
+                .find(|m| m.class_name == desc && m.method_name == method_name)
             {
-                return (0, m.method_index as u32);
+                return Some((0, m.method_index as u32));
             }
         }
         for (i, sec) in self.secondary_dexes.iter().enumerate() {
             if let Some(m) = sec
                 .methods
                 .iter()
-                .find(|m| m.class_name == desc && m.method_name == "onClick")
+                .find(|m| m.class_name == desc && m.method_name == method_name)
             {
-                return ((i + 1) as u32, m.method_index as u32);
+                return Some(((i + 1) as u32, m.method_index as u32));
             }
         }
-        (0, 0)
+        None
+    }
+
+    fn invoke_listener_callback(
+        &mut self,
+        dex: &DexPackage,
+        dex_idx: u32,
+        handle: u32,
+    ) -> Result<(), DalvikVmError> {
+        let target = if dex_idx > 0 {
+            self.secondary_dexes.get((dex_idx - 1) as usize).cloned()
+        } else {
+            self.primary_dex.clone()
+        };
+        if let Some(target_dex) = target {
+            if let Some(m) = target_dex.methods.iter().find(|m| m.method_index as u32 == handle) {
+                let cls = m.class_name.clone();
+                let mname = m.method_name.clone();
+                self.invoke_method(&target_dex, &cls, &mname)?;
+            }
+        } else if let Some(m) = dex.methods.iter().find(|m| m.method_index as u32 == handle) {
+            let cls = m.class_name.clone();
+            let mname = m.method_name.clone();
+            self.invoke_method(dex, &cls, &mname)?;
+        }
+        Ok(())
     }
 
     fn dispatch_resources_method(
@@ -7950,6 +8283,108 @@ impl DalvikVmState {
                         self.last_return_value = id;
                         self.last_return_string = Some(s);
                         Ok(id)
+                    }
+                    _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+                }
+            }
+            "android/widget/ArrayAdapter" | "android/widget/BaseAdapter" => {
+                let receiver_id = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
+                match method_name {
+                    "<init>" => {
+                        let mut initial_items = Vec::new();
+                        if let Some(&arg3) = arg_values.get(3) {
+                            if arg3 != 0 {
+                                if let Ok(src_obj) = self.get_object(arg3) {
+                                    if let ObjectPayload::ArrayList(list) = &src_obj.payload {
+                                        for &elem_id in list {
+                                            if let Some(s) = self.get_string_payload(elem_id) {
+                                                initial_items.push(s);
+                                            }
+                                        }
+                                    } else if let Some(elems) = &src_obj.array_elements {
+                                        for &elem_id in elems {
+                                            if let Some(s) = self.get_string_payload(elem_id) {
+                                                initial_items.push(s);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Ok(obj) = self.get_object_mut(receiver_id) {
+                            obj.payload = ObjectPayload::ArrayAdapter {
+                                items: initial_items,
+                                list_view_id: None,
+                            };
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "add" => {
+                        let item = self.resolve_view_string_arg(dex, arg_registers, arg_values, 1);
+                        if let Ok(obj) = self.get_object_mut(receiver_id) {
+                            if let ObjectPayload::ArrayAdapter { items, .. } = &mut obj.payload {
+                                if items.len() < 4096 {
+                                    items.push(item);
+                                }
+                            }
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "clear" => {
+                        if let Ok(obj) = self.get_object_mut(receiver_id) {
+                            if let ObjectPayload::ArrayAdapter { items, .. } = &mut obj.payload {
+                                items.clear();
+                            }
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "getCount" => {
+                        let count = self
+                            .get_object(receiver_id)
+                            .ok()
+                            .and_then(|o| match &o.payload {
+                                ObjectPayload::ArrayAdapter { items, .. } => Some(items.len() as u32),
+                                _ => None,
+                            })
+                            .unwrap_or(0);
+                        self.last_return_value = count;
+                        self.last_return_string = None;
+                        Ok(count)
+                    }
+                    "getItem" => {
+                        let pos = arg_values.get(1).copied().unwrap_or(0) as usize;
+                        let item = self.get_object(receiver_id).ok().and_then(|o| match &o.payload {
+                            ObjectPayload::ArrayAdapter { items, .. } => items.get(pos).cloned(),
+                            _ => None,
+                        });
+                        if let Some(s) = item {
+                            let id = self.allocate_string(&s)?;
+                            self.last_return_value = id;
+                            self.last_return_string = Some(s);
+                            Ok(id)
+                        } else {
+                            self.last_return_value = 0;
+                            self.last_return_string = None;
+                            Ok(0)
+                        }
+                    }
+                    "notifyDataSetChanged" => {
+                        let lv_id = self.get_object(receiver_id).ok().and_then(|o| match &o.payload {
+                            ObjectPayload::ArrayAdapter { list_view_id, .. } => *list_view_id,
+                            _ => None,
+                        });
+                        if let Some(lv) = lv_id {
+                            self.sync_list_view_children(lv, receiver_id)?;
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
                     }
                     _ => Err(DalvikVmError::UnsupportedFrameworkApi),
                 }
@@ -14940,6 +15375,50 @@ mod tests {
         assert_eq!(vm.dispatch_framework_method(&dex, "Lkotlin/Triple;", "component3", &[0], &[triple]).unwrap(), v10);
         let ts = vm.dispatch_framework_method(&dex, "Lkotlin/Triple;", "toString", &[0], &[triple]).unwrap();
         assert_eq!(vm.get_string_payload(ts).as_deref(), Some("(mode, fast, ten)"));
+    }
+
+    #[test]
+    fn list_view_array_adapter_and_item_click_listener_sync_and_dispatch() {
+        let mut vm = DalvikVmState::new();
+        let dex_bytes = create_test_dex("Lorg/interos/ItemListener;", "onItemClick", "clicked");
+        let dex = DexPackage::parse(&dex_bytes).expect("item listener DEX");
+
+        let lv_id = vm.allocate_object("Landroid/widget/ListView;").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/ListView;", "<init>", &[0], &[lv_id]).unwrap();
+
+        let adapter_id = vm.allocate_object("Landroid/widget/ArrayAdapter;").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/ArrayAdapter;", "<init>", &[0, 1, 2], &[adapter_id, 0, 0]).unwrap();
+        let s0 = vm.allocate_string("Item A").unwrap();
+        let s1 = vm.allocate_string("Item B").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/ArrayAdapter;", "add", &[0, 1], &[adapter_id, s0]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/ArrayAdapter;", "add", &[0, 1], &[adapter_id, s1]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/widget/ArrayAdapter;", "getCount", &[0], &[adapter_id]).unwrap(), 2);
+        let got_1 = vm.dispatch_framework_method(&dex, "Landroid/widget/ArrayAdapter;", "getItem", &[0, 1], &[adapter_id, 1]).unwrap();
+        assert_eq!(vm.get_string_payload(got_1).as_deref(), Some("Item B"));
+
+        vm.dispatch_framework_method(&dex, "Landroid/widget/ListView;", "setAdapter", &[0, 1], &[lv_id, adapter_id]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/widget/ListView;", "getAdapter", &[0], &[lv_id]).unwrap(), adapter_id);
+
+        let listener = vm.allocate_object("Lorg/interos/ItemListener;").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/ListView;", "setOnItemClickListener", &[0, 1], &[lv_id, listener]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/widget/ListView;", "performItemClick", &[0, 1, 2, 3], &[lv_id, 0, 1, 0]).unwrap(), 1);
+
+        // Mutate adapter + notifyDataSetChanged -> refreshes ListView children
+        let s2 = vm.allocate_string("Item C").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/ArrayAdapter;", "add", &[0, 1], &[adapter_id, s2]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/ArrayAdapter;", "notifyDataSetChanged", &[0], &[adapter_id]).unwrap();
+
+        vm.dispatch_framework_method(&dex, "Landroid/app/Activity;", "setContentView", &[0, 1], &[0, lv_id]).unwrap();
+        let rendered = vm.content_view().expect("content view should build");
+        assert!(rendered.on_item_click_callback.is_some());
+        let crate::view::ViewType::ViewGroup { kind: crate::view::ViewGroupKind::ListView, children } = &rendered.view_type else {
+            panic!("expected ListView");
+        };
+        assert_eq!(children.len(), 3);
+        assert!(matches!(&children[2].view_type, crate::view::ViewType::TextView { text, .. } if text == "Item C"));
+
+        vm.dispatch_framework_method(&dex, "Landroid/widget/ArrayAdapter;", "clear", &[0], &[adapter_id]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/widget/ArrayAdapter;", "getCount", &[0], &[adapter_id]).unwrap(), 0);
     }
 }
 
