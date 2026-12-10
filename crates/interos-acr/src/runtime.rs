@@ -2230,6 +2230,18 @@ impl DalvikVmState {
             }
         }
 
+        // Asynchronous messages hold references outside the register file.
+        // A delayed Runnable must survive collection until its scheduled tick.
+        for id in self.main_looper.queue.object_roots() {
+            if id > 0 && id < self.next_object_id { marked.insert(id); }
+        }
+        for &id in self.monitors.keys() {
+            if id > 0 && id < self.next_object_id { marked.insert(id); }
+        }
+        if self.last_return_value > 0 && self.last_return_value < self.next_object_id {
+            marked.insert(self.last_return_value);
+        }
+
         // Roots from static fields
         for (_, val) in &self.static_fields {
             if *val > 0 && *val < self.next_object_id {
@@ -2282,6 +2294,17 @@ impl DalvikVmState {
                             if *val > 0 && *val < self.next_object_id && marked.insert(*val) {
                                 queue.push(*val);
                             }
+                        }
+                    }
+                    ObjectPayload::SqliteOpenHelper { db_id: Some(id), .. }
+                    | ObjectPayload::ByteArrayOutputStream { conn_id: Some(id), .. } => {
+                        if *id > 0 && *id < self.next_object_id && marked.insert(*id) {
+                            queue.push(*id);
+                        }
+                    }
+                    ObjectPayload::Handler { looper_id } => {
+                        if *looper_id > 0 && *looper_id < self.next_object_id && marked.insert(*looper_id) {
+                            queue.push(*looper_id);
                         }
                     }
                     ObjectPayload::Throwable { cause_id: Some(cause), .. } => {
@@ -12234,6 +12257,27 @@ mod tests {
         vm.registers[1] = 999;
         let insns = [OP_MOVE_FROM16, 0x00, 0x01, 0x00, OP_RETURN, 0x00];
         assert_eq!(vm.interpret_insns(&dex, 2, &insns).unwrap(), 999);
+    }
+
+    #[test]
+    fn delayed_handler_references_survive_collection() {
+        let mut vm = DalvikVmState::new();
+        let looper = vm.allocate_object("Landroid/os/Looper;").unwrap();
+        let handler = vm.allocate_object("Landroid/os/Handler;").unwrap();
+        vm.get_object_mut(handler).unwrap().payload = ObjectPayload::Handler { looper_id: looper };
+        let runnable = vm.allocate_object("Lorg/interos/Runnable;").unwrap();
+        vm.registers.fill(0);
+        vm.last_return_value = 0;
+        assert!(vm.main_looper.queue.enqueue_message(super::super::looper::Message {
+            what: 0, arg1: 0, arg2: 0, obj_id: runnable, target_handler_id: handler, when_ticks: 20,
+        }));
+        vm.gc_mark_and_sweep();
+        assert!(vm.get_object(looper).is_ok());
+        assert!(vm.get_object(handler).is_ok());
+        assert!(vm.get_object(runnable).is_ok());
+        vm.main_looper.queue.poll_next(20).unwrap();
+        vm.gc_mark_and_sweep();
+        assert!(vm.get_object(runnable).is_err());
     }
 
     #[test]

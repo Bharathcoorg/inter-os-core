@@ -81,6 +81,11 @@ impl MessageQueue {
         before - self.messages.len()
     }
 
+    /// Pending handler targets and Runnable objects remain live until dispatch or removal.
+    pub fn object_roots(&self) -> impl Iterator<Item = u32> + '_ {
+        self.messages.iter().flat_map(|m| [m.target_handler_id, m.obj_id])
+    }
+
     pub fn len(&self) -> usize {
         self.messages.len()
     }
