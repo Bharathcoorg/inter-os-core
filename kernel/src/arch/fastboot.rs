@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 Bharath B R <https://github.com/Bharathcoorg>
 
-//! Fastboot Android Boot Image Specification (Header v2 / v3)
+//! Android Boot Image tooling (legacy headers 0–2; limited partition layout)
 //!
 //! Provides bare-metal parsing, SHA-256 partition integrity verification, and
 //! synthesis of standard Android Boot Images (`boot.img`) for QEMU smartphone
@@ -54,6 +54,7 @@ pub enum FastbootError {
     InvalidMagic,
     UnsupportedVersion(u32),
     InvalidPageSize,
+    UnsupportedLayout,
     ChecksumMismatch,
     TruncatedPayload,
 }
@@ -101,6 +102,15 @@ impl FastbootBootImage {
         let page_size = u32::from_le(hdr.page_size) as usize;
         if page_size < 2048 || !page_size.is_power_of_two() {
             return Err(FastbootError::InvalidPageSize);
+        }
+
+        // This reader only represents kernel, ramdisk and DTB. Refuse layouts
+        // containing omitted partitions rather than misidentifying their bytes.
+        if u32::from_le(hdr.second_size) != 0
+            || (header_version >= 1 && (u32::from_le(hdr.recovery_dtbo_size) != 0
+                || u64::from_le(hdr.recovery_dtbo_offset) != 0))
+        {
+            return Err(FastbootError::UnsupportedLayout);
         }
 
         let kernel_size = u32::from_le(hdr.kernel_size) as usize;
@@ -181,28 +191,35 @@ impl FastbootBootImage {
     /// Returns byte slices for the (kernel, ramdisk, dtb) partitions within the image.
     pub fn partition_slices<'a>(&self, bytes: &'a [u8]) -> Result<(&'a [u8], &'a [u8], &'a [u8]), FastbootError> {
         let p = self.page_size;
-        let header_pages = (core::mem::size_of::<BootImgHeaderV2>() + p - 1) / p;
-        let mut offset = header_pages * p;
-
-        if bytes.len() < offset + self.kernel_size {
-            return Err(FastbootError::TruncatedPayload);
+        if p < DEFAULT_PAGE_SIZE as usize || !p.is_power_of_two() {
+            return Err(FastbootError::InvalidPageSize);
         }
-        let kernel_slice = &bytes[offset..offset + self.kernel_size];
-        let kernel_pages = (self.kernel_size + p - 1) / p;
-        offset += kernel_pages * p;
-
-        if bytes.len() < offset + self.ramdisk_size {
-            return Err(FastbootError::TruncatedPayload);
+        if self.header_version > 2 {
+            return Err(FastbootError::UnsupportedVersion(self.header_version));
         }
-        let ramdisk_slice = &bytes[offset..offset + self.ramdisk_size];
-        let ramdisk_pages = (self.ramdisk_size + p - 1) / p;
-        offset += ramdisk_pages * p;
+        let align = |end: usize| {
+            end.checked_add(p - 1)
+                .map(|value| value & !(p - 1))
+                .ok_or(FastbootError::TruncatedPayload)
+        };
+        let offset = align(core::mem::size_of::<BootImgHeaderV2>())?;
+        let kernel_end = offset.checked_add(self.kernel_size)
+            .ok_or(FastbootError::TruncatedPayload)?;
+        let kernel_slice = bytes.get(offset..kernel_end)
+            .ok_or(FastbootError::TruncatedPayload)?;
+
+        let ramdisk_offset = align(kernel_end)?;
+        let ramdisk_end = ramdisk_offset.checked_add(self.ramdisk_size)
+            .ok_or(FastbootError::TruncatedPayload)?;
+        let ramdisk_slice = bytes.get(ramdisk_offset..ramdisk_end)
+            .ok_or(FastbootError::TruncatedPayload)?;
 
         let dtb_slice = if self.header_version >= 2 && self.dtb_size > 0 {
-            if bytes.len() < offset + self.dtb_size {
-                return Err(FastbootError::TruncatedPayload);
-            }
-            &bytes[offset..offset + self.dtb_size]
+            let dtb_offset = align(ramdisk_end)?;
+            let dtb_end = dtb_offset.checked_add(self.dtb_size)
+                .ok_or(FastbootError::TruncatedPayload)?;
+            bytes.get(dtb_offset..dtb_end)
+                .ok_or(FastbootError::TruncatedPayload)?
         } else {
             &[]
         };
@@ -344,4 +361,37 @@ pub fn test_fastboot_boot_image() {
     crate::serial_println!(
         "[TEST] Fastboot Boot Image: v2 header parsed, SHA-256 partition integrity verified."
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_partitions_are_rejected() {
+        let mut image = FastbootBootImage::synthesize(b"kernel", b"ramdisk", b"dtb", "");
+        let second = core::mem::offset_of!(BootImgHeaderV2, second_size);
+        image[second..second + 4].copy_from_slice(&1u32.to_le_bytes());
+        assert!(matches!(FastbootBootImage::parse(&image), Err(FastbootError::UnsupportedLayout)));
+
+        image[second..second + 4].fill(0);
+        let recovery = core::mem::offset_of!(BootImgHeaderV2, recovery_dtbo_size);
+        image[recovery..recovery + 4].copy_from_slice(&1u32.to_le_bytes());
+        assert!(matches!(FastbootBootImage::parse(&image), Err(FastbootError::UnsupportedLayout)));
+    }
+
+    #[test]
+    fn partition_slices_reject_invalid_metadata_and_truncation() {
+        let image = FastbootBootImage::synthesize(b"kernel", b"ramdisk", b"dtb", "");
+        let mut parsed = FastbootBootImage::parse(&image).unwrap();
+        assert_eq!(parsed.partition_slices(&image).unwrap(),
+            (&b"kernel"[..], &b"ramdisk"[..], &b"dtb"[..]));
+        assert_eq!(parsed.partition_slices(&image[..DEFAULT_PAGE_SIZE as usize]),
+            Err(FastbootError::TruncatedPayload));
+        parsed.page_size = 0;
+        assert_eq!(parsed.partition_slices(&image), Err(FastbootError::InvalidPageSize));
+        parsed.page_size = DEFAULT_PAGE_SIZE as usize;
+        parsed.kernel_size = usize::MAX;
+        assert_eq!(parsed.partition_slices(&image), Err(FastbootError::TruncatedPayload));
+    }
 }
