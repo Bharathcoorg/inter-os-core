@@ -9052,6 +9052,9 @@ pub fn sys_settings_set(_cap_slot: usize, key_ptr: u64, key_len: usize, val_ptr:
     copy_from_user(&mut key[..key_len], key_ptr, key_len).map_err(|_| SyscallResult::InvalidArguments)?;
     copy_from_user(&mut val[..val_len], val_ptr, val_len).map_err(|_| SyscallResult::InvalidArguments)?;
     let key = core::str::from_utf8(&key[..key_len]).map_err(|_| SyscallResult::InvalidArguments)?;
+    if is_sensitive_settings_key(key) && require_system_control().is_err() {
+        return Err(SyscallResult::PermissionDenied);
+    }
     crate::settings::SETTINGS.lock().set(key, &val[..val_len]).map_err(|_| SyscallResult::DeviceError)
 }
 

@@ -78,6 +78,7 @@ pub fn get_hardware_status(category: &str) -> HardwareAvailability {
 pub struct SettingsStore {
     data: Vec<u8>,
     generation: u64,
+    recovered: bool,
 }
 
 impl SettingsStore {
@@ -85,6 +86,7 @@ impl SettingsStore {
         Self {
             data: Vec::new(),
             generation: 0,
+            recovered: false,
         }
     }
 
@@ -120,11 +122,7 @@ impl SettingsStore {
     }
 
     pub fn set(&mut self, key: &str, value: &[u8]) -> Result<(), ()> {
-        if key.is_empty()
-            || key.len() > 96
-            || value.len() > 512
-            || key.as_bytes().iter().any(|b| *b == b'\n' || *b == b'=')
-            || value.iter().any(|b| *b == b'\n')
+        if !self.recovered || !valid_setting(key, value)
         {
             return Err(());
         }
@@ -180,15 +178,38 @@ impl SettingsStore {
     }
 }
 
+fn valid_setting(key: &str, value: &[u8]) -> bool {
+    !key.is_empty() && key.len() <= 96 && value.len() <= 512
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && !value.iter().any(|&b| b == b'\n' || b == b'\r' || b == 0)
+}
+
+fn valid_snapshot(data: &[u8]) -> bool {
+    if data.len() > MAX || (!data.is_empty() && !data.ends_with(b"\n")) { return false; }
+    let mut keys = alloc::collections::BTreeSet::new();
+    if data.is_empty() { return true; }
+    for line in data[..data.len() - 1].split(|&b| b == b'\n') {
+        let Some(eq) = line.iter().position(|&b| b == b'=') else { return false; };
+        let Ok(key) = core::str::from_utf8(&line[..eq]) else { return false; };
+        if !valid_setting(key, &line[eq + 1..]) || !keys.insert(key) { return false; }
+    }
+    true
+}
+
 pub static SETTINGS: Mutex<SettingsStore> = Mutex::new(SettingsStore::new());
 
 pub fn init() {
     let mut buf = [0u8; MAX];
     let mut s = SETTINGS.lock();
-    if let Ok(Some((generation, len))) = crate::storage::persistent::load_latest_kind(&mut buf, KIND) {
-        s.data.extend_from_slice(&buf[..len]);
-        s.generation = generation;
-    } else {
+    if s.recovered { return; }
+    match crate::storage::persistent::load_latest_kind(&mut buf, KIND) {
+        Ok(Some((generation, len))) if len <= buf.len() && valid_snapshot(&buf[..len]) => {
+            s.data.clear();
+            s.data.extend_from_slice(&buf[..len]);
+            s.generation = generation;
+            s.recovered = true;
+        }
+        Ok(None) => {
         let defaults = concat!(
             "power.profile=balanced\n",
             "ui.theme=interos-default\n",
@@ -206,8 +227,35 @@ pub fn init() {
         ).as_bytes();
 
         if let Ok(g) = crate::storage::persistent::commit_kind(defaults, KIND) {
+            s.data.clear();
             s.data.extend_from_slice(defaults);
             s.generation = g;
+            s.recovered = true;
         }
+        }
+        _ => {
+            // A failed read is not a blank disk. Preserve existing durable state.
+            crate::serial_println!("[SETTINGS] Recovery failed; writes disabled");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn recovery_rejects_ambiguous_or_incomplete_records() {
+        assert!(valid_snapshot(b"ui.theme=default\n"));
+        assert!(!valid_snapshot(b"ui.theme=a\nui.theme=b\n"));
+        assert!(!valid_snapshot(b"ui.theme=partial"));
+        assert!(!valid_snapshot(b"=value\n"));
+        assert!(!valid_snapshot(b"key=value\r\n"));
+    }
+    #[test]
+    fn writes_are_refused_until_recovery() {
+        let mut s = SettingsStore::new();
+        assert!(s.set("ui.theme", b"new").is_err());
+        assert_eq!(s.generation, 0);
+        assert!(s.data.is_empty());
     }
 }
