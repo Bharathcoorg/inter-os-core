@@ -3532,7 +3532,18 @@ fn handle_agent_ipc(
                         let mut digest = [0u8; 32];
                         digest.copy_from_slice(&payload[5..37]);
                         let desc_gen = tool_registry.find_by_id(tool_id).map(|d| d.generation).unwrap_or(0);
-                        let ticks = std::get_ticks().unwrap_or(0);
+                        let ticks = match std::get_ticks() {
+                            Ok(ticks) => ticks,
+                            Err(_) => {
+                                emit_agent_ack(sender_task_id, msg_type, 2, b"CONSENT_CLOCK_UNAVAILABLE", tx_buf);
+                                return;
+                            }
+                        };
+                        let Some(expiry) = ticks.checked_add(60_000) else {
+                            emit_agent_ack(sender_task_id, msg_type, 2, b"CONSENT_CLOCK_UNAVAILABLE", tx_buf);
+                            return;
+                        };
+                        tool_registry.prune_expired_grants(ticks);
                         let grant = std::appmcp::InvocationGrant {
                             tool_id,
                             user_id: state.user_id,
@@ -3540,7 +3551,7 @@ fn handle_agent_ipc(
                             plan_gen: state.generation,
                             tool_gen: desc_gen,
                             args_digest: digest,
-                            expiry_ticks: ticks + 60_000,
+                            expiry_ticks: expiry,
                             valid: true,
                         };
                         if tool_registry.grant_exact_invocation(grant) {
@@ -3681,12 +3692,23 @@ fn handle_agent_ipc(
                         return;
                     }
 
+                    let cur_ticks = match std::get_ticks() {
+                        Ok(ticks) => ticks,
+                        Err(_) => {
+                            emit_agent_ack(sender_task_id, msg_type, 8, b"CONSENT_CLOCK_UNAVAILABLE", tx_buf);
+                            return;
+                        }
+                    };
+                    let Some(expiry) = cur_ticks.checked_add(60_000) else {
+                        emit_agent_ack(sender_task_id, msg_type, 8, b"CONSENT_CLOCK_UNAVAILABLE", tx_buf);
+                        return;
+                    };
+                    tool_registry.prune_expired_grants(cur_ticks);
+
                     // Take plan for execution (single-use consumption)
                     let mut plan = state.active_plan.take().unwrap();
                     plan.user_consent_granted = true;
                     plan.status = std::companion::PlanStatus::Running;
-                    let cur_ticks = std::get_ticks().unwrap_or(0);
-                    let expiry = cur_ticks + 60_000;
 
                     // Grant exact invocations for each step in the consented plan
                     let mut grants_ok = true;
@@ -3769,7 +3791,15 @@ fn handle_agent_ipc(
                                 break;
                             }
 
-                            let ticks = std::get_ticks().unwrap_or(0);
+                            let ticks = match std::get_ticks() {
+                                Ok(ticks) => ticks,
+                                Err(_) => {
+                                    plan.steps[step_idx].status = std::companion::StepStatus::Failed;
+                                    plan.status = std::companion::PlanStatus::Failed;
+                                    all_succeeded = false;
+                                    break;
+                                }
+                            };
                             if desc.consent_class == std::appmcp::ToolConsentClass::AlwaysAsk {
                                 if !tool_registry.consume_exact_invocation(
                                     tool_id,
@@ -3964,7 +3994,13 @@ fn handle_agent_ipc(
 
             let tool_args = if payload.len() > 4 { &payload[4..] } else { b"" };
             let args_digest = std::crypto::Sha256::digest(tool_args);
-            let ticks = std::get_ticks().unwrap_or(0);
+            let ticks = match std::get_ticks() {
+                Ok(ticks) => ticks,
+                Err(_) => {
+                    emit_agent_ack(sender_task_id, msg_type, 6, b"CONSENT_CLOCK_UNAVAILABLE", tx_buf);
+                    return;
+                }
+            };
 
             if desc.consent_class == std::appmcp::ToolConsentClass::AlwaysAsk {
                 // Cryptographic binding: only an exact match on user, tool, generations,

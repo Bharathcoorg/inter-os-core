@@ -594,7 +594,7 @@ impl DynamicToolDescriptor {
             required_cap_type,
             ..Self::default()
         };
-        let nl = name.len().min(32);
+        let nl = if name.len() <= desc.name.len() { name.len() } else { 0 };
         desc.name[..nl].copy_from_slice(&name[..nl]);
         desc.name_len = nl as u8;
 
@@ -606,7 +606,7 @@ impl DynamicToolDescriptor {
         desc.description[..dl].copy_from_slice(&description[..dl]);
         desc.description_len = dl as u8;
 
-        let pl = package_id.len().min(48);
+        let pl = if package_id.len() <= desc.package_id.len() { package_id.len() } else { 0 };
         desc.package_id[..pl].copy_from_slice(&package_id[..pl]);
         desc.package_id_len = pl as u8;
 
@@ -614,19 +614,23 @@ impl DynamicToolDescriptor {
     }
 
     pub fn name_str(&self) -> &str {
-        core::str::from_utf8(&self.name[..self.name_len as usize]).unwrap_or("")
+        self.name.get(..self.name_len as usize)
+            .and_then(|bytes| core::str::from_utf8(bytes).ok()).unwrap_or("")
     }
 
     pub fn label_str(&self) -> &str {
-        core::str::from_utf8(&self.label[..self.label_len as usize]).unwrap_or("")
+        self.label.get(..self.label_len as usize)
+            .and_then(|bytes| core::str::from_utf8(bytes).ok()).unwrap_or("")
     }
 
     pub fn description_str(&self) -> &str {
-        core::str::from_utf8(&self.description[..self.description_len as usize]).unwrap_or("")
+        self.description.get(..self.description_len as usize)
+            .and_then(|bytes| core::str::from_utf8(bytes).ok()).unwrap_or("")
     }
 
     pub fn package_id_str(&self) -> &str {
-        core::str::from_utf8(&self.package_id[..self.package_id_len as usize]).unwrap_or("")
+        self.package_id.get(..self.package_id_len as usize)
+            .and_then(|bytes| core::str::from_utf8(bytes).ok()).unwrap_or("")
     }
 }
 
@@ -764,6 +768,18 @@ impl DynamicToolRegistry {
     ///    can never be permanently autonomous. If `AlwaysAllow` is requested, it is
     ///    clamped by platform security policy to `AlwaysAsk`.
     pub fn register(&mut self, mut descriptor: DynamicToolDescriptor) -> Result<u32, ()> {
+        // Identity is never truncated: a shortened package or name could name
+        // another tool. Check lengths before slicing the wire-visible fields.
+        if descriptor.tool_id == 0
+            || descriptor.name_str().is_empty()
+            || descriptor.package_id_str().is_empty()
+            || descriptor.label_len as usize > descriptor.label.len()
+            || descriptor.description_len as usize > descriptor.description.len()
+            || core::str::from_utf8(&descriptor.label[..descriptor.label_len as usize]).is_err()
+            || core::str::from_utf8(&descriptor.description[..descriptor.description_len as usize]).is_err()
+        {
+            return Err(());
+        }
         // Enforce platform risk policy: external consequences or security-sensitive tools
         // cannot claim autonomous AlwaysAllow; security-sensitive tools cannot claim AllowSession either
         if descriptor.risk_class == ToolRiskClass::SecuritySensitive {
@@ -780,37 +796,44 @@ impl DynamicToolRegistry {
             descriptor.consent_class = ToolConsentClass::AlwaysAsk;
         }
 
-        // Check for existing tool by package_id and name (update scenario)
-        for (idx, slot) in self.tools.iter_mut().enumerate() {
+        // Check both identities before any registry mutation. A re-registration
+        // cannot change its tool ID or acquire another tool's ID.
+        let mut update_slot = None;
+        for (idx, slot) in self.tools.iter().enumerate() {
             if let Some(existing) = slot {
-                if &existing.package_id[..existing.package_id_len as usize] == &descriptor.package_id[..descriptor.package_id_len as usize]
-                    && &existing.name[..existing.name_len as usize] == &descriptor.name[..descriptor.name_len as usize]
-                {
-                    self.slot_generations[idx] = self.slot_generations[idx].wrapping_add(1);
-                    descriptor.slot = idx as u16;
-                    descriptor.generation = self.slot_generations[idx];
-                    *existing = descriptor;
-                    return Ok(descriptor.tool_id);
-                }
-            }
-        }
-
-        // Check for collision: tool_id matches an existing tool belonging to ANOTHER package/name
-        for slot in &self.tools {
-            if let Some(existing) = slot {
-                if existing.tool_id == descriptor.tool_id {
-                    // Collision detected! Fails closed: reject impersonation attempt
+                let same_identity = existing.package_id_str() == descriptor.package_id_str()
+                    && existing.name_str() == descriptor.name_str();
+                if same_identity {
+                    if existing.tool_id != descriptor.tool_id || update_slot.is_some() {
+                        return Err(());
+                    }
+                    update_slot = Some(idx);
+                } else if existing.tool_id == descriptor.tool_id {
                     return Err(());
                 }
             }
         }
 
-        // Insert into first available slot
+        if let Some(idx) = update_slot {
+            let generation = self.slot_generations[idx].checked_add(1).ok_or(())?;
+            self.clear_tool_grants(descriptor.tool_id);
+            self.slot_generations[idx] = generation;
+            descriptor.slot = idx as u16;
+            descriptor.generation = generation;
+            self.tools[idx] = Some(descriptor);
+            return Ok(descriptor.tool_id);
+        }
+
+        // A slot whose generation is exhausted is retired, not wrapped back
+        // to a value that could validate a handle from an earlier assignment.
         for (idx, slot) in self.tools.iter_mut().enumerate() {
             if slot.is_none() {
-                self.slot_generations[idx] = self.slot_generations[idx].wrapping_add(1);
+                let Some(generation) = self.slot_generations[idx].checked_add(1) else {
+                    continue;
+                };
+                self.slot_generations[idx] = generation;
                 descriptor.slot = idx as u16;
-                descriptor.generation = self.slot_generations[idx];
+                descriptor.generation = generation;
                 *slot = Some(descriptor);
                 self.count += 1;
                 return Ok(descriptor.tool_id);
@@ -841,29 +864,40 @@ impl DynamicToolRegistry {
     /// Enables unknown future applications to register tools and be invoked without
     /// recompiling the Launcher.
     pub fn match_intent<'a>(&self, request: &'a [u8]) -> Option<(u32, &'a [u8])> {
-        let mut q = request;
-        while let Some((&b' ', rest)) = q.split_first() {
-            q = rest;
+        fn trim_start(mut bytes: &[u8]) -> &[u8] {
+            while bytes.first().is_some_and(|byte| byte.is_ascii_whitespace()) {
+                bytes = &bytes[1..];
+            }
+            bytes
         }
+
+        let q = trim_start(request);
         if q.is_empty() {
             return None;
         }
 
-        for slot in &self.tools {
-            if let Some(desc) = slot {
-                let name = desc.name_str().as_bytes();
-                if q.len() >= name.len() && q[..name.len()].eq_ignore_ascii_case(name) {
-                    let rest = &q[name.len()..];
-                    let args = if let Some((&b' ', r)) = rest.split_first() { r } else { rest };
-                    return Some((desc.tool_id, args));
+        // Stable names take precedence over human-readable labels. An ambiguous
+        // name or label is not an authorization to choose one of several tools.
+        for use_label in [false, true] {
+            let mut matched = None;
+            for desc in self.tools.iter().flatten() {
+                let prefix = if use_label { desc.label_str() } else { desc.name_str() }.as_bytes();
+                if prefix.is_empty()
+                    || !q.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+                {
+                    continue;
                 }
-
-                let label = desc.label_str().as_bytes();
-                if q.len() >= label.len() && q[..label.len()].eq_ignore_ascii_case(label) {
-                    let rest = &q[label.len()..];
-                    let args = if let Some((&b' ', r)) = rest.split_first() { r } else { rest };
-                    return Some((desc.tool_id, args));
+                let rest = &q[prefix.len()..];
+                if rest.first().is_some_and(|byte| !byte.is_ascii_whitespace()) {
+                    continue;
                 }
+                if matched.is_some() {
+                    return None;
+                }
+                matched = Some((desc.tool_id, trim_start(rest)));
+            }
+            if matched.is_some() {
+                return matched;
             }
         }
         None
@@ -904,6 +938,13 @@ impl DynamicToolRegistry {
         risk_class: ToolRiskClass,
         mut consent_class: ToolConsentClass,
     ) -> Result<AuthoritativeToolHandle, ()> {
+        if package_id.is_empty() || package_id.len() > 48
+            || tool_name.is_empty() || tool_name.len() > 32
+            || core::str::from_utf8(package_id).is_err()
+            || core::str::from_utf8(tool_name).is_err()
+        {
+            return Err(());
+        }
         let tool_id = compute_dynamic_tool_id(package_id, tool_name);
         if matches!(
             risk_class,
@@ -929,7 +970,7 @@ impl DynamicToolRegistry {
     /// Revokes all tools registered by a package (e.g. upon package uninstall).
     /// Scans `self.tools`. For any tool matching `package_id`:
     /// - `self.tools[slot] = None;`
-    /// - `self.slot_generations[slot] = self.slot_generations[slot].wrapping_add(1);`
+    /// - The slot generation advances without wrapping.
     /// - Clears any invocation grants for that `tool_id`.
     /// Returns count of revoked tools.
     pub fn revoke_package_tools(&mut self, package_id: &[u8]) -> usize {
@@ -939,17 +980,11 @@ impl DynamicToolRegistry {
                 if &desc.package_id[..desc.package_id_len as usize] == package_id {
                     let tool_id = desc.tool_id;
                     self.tools[slot] = None;
-                    self.slot_generations[slot] = self.slot_generations[slot].wrapping_add(1);
+                    self.slot_generations[slot] = self.slot_generations[slot].saturating_add(1);
                     self.count = self.count.saturating_sub(1);
                     revoked_count += 1;
 
-                    // Clear any invocation grants for that tool_id
-                    for g in &mut self.invocation_grants {
-                        if g.valid && g.tool_id == tool_id {
-                            g.valid = false;
-                            self.grant_count = self.grant_count.saturating_sub(1);
-                        }
-                    }
+                    self.clear_tool_grants(tool_id);
                 }
             }
         }
@@ -965,14 +1000,9 @@ impl DynamicToolRegistry {
                 {
                     let tool_id = desc.tool_id;
                     self.tools[slot] = None;
-                    self.slot_generations[slot] = self.slot_generations[slot].wrapping_add(1);
+                    self.slot_generations[slot] = self.slot_generations[slot].saturating_add(1);
                     self.count = self.count.saturating_sub(1);
-                    for g in &mut self.invocation_grants {
-                        if g.valid && g.tool_id == tool_id {
-                            g.valid = false;
-                            self.grant_count = self.grant_count.saturating_sub(1);
-                        }
-                    }
+                    self.clear_tool_grants(tool_id);
                     return true;
                 }
             }
@@ -1014,10 +1044,38 @@ impl DynamicToolRegistry {
         self.clear_invocation_grants();
     }
 
+    fn clear_tool_grants(&mut self, tool_id: u32) {
+        for grant in &mut self.invocation_grants {
+            if grant.valid && grant.tool_id == tool_id {
+                *grant = InvocationGrant::default();
+                self.grant_count = self.grant_count.saturating_sub(1);
+            }
+        }
+    }
+
+    fn current_tool_grant_allowed(&self, tool_id: u32, generation: u32) -> bool {
+        generation != 0 && self.find_by_id(tool_id).is_some_and(|desc| {
+            desc.generation == generation && desc.consent_class != ToolConsentClass::NeverAllow
+        })
+    }
+
+    /// Removes expired grants before admission so expired consent cannot
+    /// exhaust the bounded registry.
+    pub fn prune_expired_grants(&mut self, current_ticks: u64) {
+        for grant in &mut self.invocation_grants {
+            if grant.valid && current_ticks > grant.expiry_ticks {
+                *grant = InvocationGrant::default();
+                self.grant_count = self.grant_count.saturating_sub(1);
+            }
+        }
+    }
+
     /// Grants an exact cryptographic invocation grant.
     pub fn grant_exact_invocation(&mut self, mut grant: InvocationGrant) -> bool {
         // Enforce strict security invariants: no wildcard user, no indefinite expiry, no empty digest
-        if grant.user_id == 0 || grant.expiry_ticks == 0 || grant.args_digest == [0u8; 32] {
+        if grant.user_id == 0 || grant.expiry_ticks == 0 || grant.args_digest == [0u8; 32]
+            || !self.current_tool_grant_allowed(grant.tool_id, grant.tool_gen)
+        {
             return false;
         }
         grant.valid = true;
@@ -1047,7 +1105,7 @@ impl DynamicToolRegistry {
     /// Consumes an exact cryptographic invocation grant.
     /// Must match: `tool_id`, `user_id`, `plan_id`, `plan_gen`,
     /// `tool_gen`, `args_digest`, and unexpired `current_ticks <= grant.expiry_ticks`.
-    /// Upon match, sets `grant.valid = false`, decrements `grant_count`, and returns `true`.
+    /// Upon match, erases the grant, decrements `grant_count`, and returns `true`.
     pub fn consume_exact_invocation(
         &mut self,
         tool_id: u32,
@@ -1058,7 +1116,9 @@ impl DynamicToolRegistry {
         args_digest: &[u8; 32],
         current_ticks: u64,
     ) -> bool {
-        if user_id == 0 || args_digest == &[0u8; 32] {
+        if user_id == 0 || args_digest == &[0u8; 32]
+            || !self.current_tool_grant_allowed(tool_id, tool_gen)
+        {
             return false;
         }
         for g in &mut self.invocation_grants {
@@ -1072,7 +1132,7 @@ impl DynamicToolRegistry {
                 && g.expiry_ticks > 0
                 && current_ticks <= g.expiry_ticks
             {
-                g.valid = false;
+                *g = InvocationGrant::default();
                 self.grant_count = self.grant_count.saturating_sub(1);
                 return true;
             }
@@ -1091,7 +1151,9 @@ impl DynamicToolRegistry {
         args_digest: &[u8; 32],
         current_ticks: u64,
     ) -> bool {
-        if user_id == 0 || args_digest == &[0u8; 32] {
+        if user_id == 0 || args_digest == &[0u8; 32]
+            || !self.current_tool_grant_allowed(tool_id, tool_gen)
+        {
             return false;
         }
         for g in &self.invocation_grants {
@@ -1128,9 +1190,7 @@ impl DynamicToolRegistry {
 
     /// Clears all active invocation consent grants.
     pub fn clear_invocation_grants(&mut self) {
-        for g in &mut self.invocation_grants {
-            g.valid = false;
-        }
+        self.invocation_grants.fill(InvocationGrant::default());
         self.grant_count = 0;
     }
 
@@ -1180,7 +1240,11 @@ impl DynamicToolRegistry {
                     } else {
                         consent
                     };
+                    let changed = desc.consent_class != clamped;
                     desc.consent_class = clamped;
+                    if changed {
+                        self.clear_tool_grants(tool_id);
+                    }
                     return true;
                 }
             }
@@ -1591,12 +1655,12 @@ mod tests {
     fn test_exact_cryptographic_invocation_grants_and_expiry() {
         use crate::crypto::Sha256;
 
-        let mut reg = DynamicToolRegistry::new();
-        let tool_id = 0x4D53_534E; // messages.send
+        let mut reg = DynamicToolRegistry::canonical();
+        let tool_id = TOOL_ID_MESSAGES_SEND_SMS;
         let user_id = 1001;
         let plan_id = 0xCAFE_BABE_0000_1234;
         let plan_gen = 7;
-        let tool_gen = 3;
+        let tool_gen = reg.get_handle(tool_id).unwrap().generation;
 
         let args_json = b"{\"recipient\":\"+15550199\",\"body\":\"Hello InterOS\"}";
         let args_digest = Sha256::digest(args_json);
@@ -1648,7 +1712,7 @@ mod tests {
 
         // Rejection: wildcard user_id (user_id = 0 is rejected)
         let wildcard_grant = InvocationGrant {
-            tool_id: 0x1111,
+            tool_id,
             user_id: 0,
             plan_id: 10,
             plan_gen: 1,
@@ -1661,7 +1725,7 @@ mod tests {
 
         // Rejection: indefinite expiry (expiry_ticks = 0 is rejected)
         let indefinite_grant = InvocationGrant {
-            tool_id: 0x1111,
+            tool_id,
             user_id: 1001,
             plan_id: 10,
             plan_gen: 1,
@@ -1674,7 +1738,7 @@ mod tests {
 
         // Rejection: empty digest ([0u8; 32] is rejected)
         let empty_digest_grant = InvocationGrant {
-            tool_id: 0x1111,
+            tool_id,
             user_id: 1001,
             plan_id: 10,
             plan_gen: 1,
@@ -1684,6 +1748,88 @@ mod tests {
             valid: true,
         };
         assert!(!reg.grant_exact_invocation(empty_digest_grant));
+    }
+
+    #[test]
+    fn registry_rejects_reassigned_ids_and_revokes_previous_generation_grants() {
+        let mut reg = DynamicToolRegistry::canonical();
+        let original = *reg.find_by_id(TOOL_ID_NOTES_CREATE).unwrap();
+        let other = *reg.find_by_id(TOOL_ID_NOTES_DELETE).unwrap();
+        let handle = reg.get_handle(original.tool_id).unwrap();
+        let grant = InvocationGrant {
+            tool_id: handle.tool_id,
+            user_id: 42,
+            plan_id: 9,
+            plan_gen: 1,
+            tool_gen: handle.generation,
+            args_digest: [7; 32],
+            expiry_ticks: 100,
+            valid: true,
+        };
+        assert!(reg.grant_exact_invocation(grant));
+        let mut conflicting = original;
+        conflicting.tool_id = other.tool_id;
+        assert!(reg.register(conflicting).is_err());
+        assert!(reg.validate_handle(handle).is_some());
+        assert_eq!(reg.grant_count, 1);
+
+        let mut updated = original;
+        updated.version += 1;
+        assert_eq!(reg.register(updated), Ok(original.tool_id));
+        assert_eq!(reg.grant_count, 0);
+        assert!(reg.validate_handle(handle).is_none());
+        assert!(!reg.grant_exact_invocation(grant));
+        assert!(!reg.consume_exact_invocation(
+            grant.tool_id, grant.user_id, grant.plan_id, grant.plan_gen,
+            grant.tool_gen, &grant.args_digest, 1,
+        ));
+
+        let mut current = grant;
+        current.tool_gen = reg.get_handle(current.tool_id).unwrap().generation;
+        assert!(reg.grant_exact_invocation(current));
+        reg.prune_expired_grants(101);
+        assert_eq!(reg.grant_count, 0);
+        assert!(reg.grant_exact_invocation(current));
+        assert!(reg.set_consent(current.tool_id, ToolConsentClass::NeverAllow));
+        assert_eq!(reg.grant_count, 0);
+        assert!(!reg.grant_exact_invocation(current));
+    }
+
+    #[test]
+    fn tool_matching_requires_boundaries_and_unambiguous_identity() {
+        let mut reg = DynamicToolRegistry::canonical();
+        assert_eq!(reg.match_intent(b"notes.createevil"), None);
+        assert_eq!(reg.match_intent(b"Create Notebook"), None);
+        assert_eq!(reg.match_intent(b"  NOTES.CREATE  hello"), Some((TOOL_ID_NOTES_CREATE, &b"hello"[..])));
+
+        let mut tool = DynamicToolDescriptor::new(
+            0xAABBCCDD, b"other.create", b"Create Note", b"Other action",
+            b"org.example.other", 1, ToolRiskClass::PersonalMutation,
+            ToolConsentClass::AlwaysAsk, TOOL_CAP_TYPE,
+        );
+        assert!(reg.register(tool).is_ok());
+        assert_eq!(reg.match_intent(b"Create Note hello"), None);
+        assert_eq!(reg.match_intent(b"notes.create hello"), Some((TOOL_ID_NOTES_CREATE, &b"hello"[..])));
+
+        tool.name_len = u8::MAX;
+        assert!(reg.register(tool).is_err());
+        assert!(reg.register_manifest_tool(
+            &[b'x'; 49], b"tool", b"Tool", b"Description", 1,
+            ToolRiskClass::Observe, ToolConsentClass::AlwaysAsk,
+        ).is_err());
+    }
+
+    #[test]
+    fn exhausted_tool_slot_generation_is_never_reused() {
+        let mut reg = DynamicToolRegistry::new();
+        reg.slot_generations[0] = u32::MAX;
+        let handle = reg.register_manifest_tool(
+            b"org.example.tools", b"tool", b"Tool", b"Description", 1,
+            ToolRiskClass::Observe, ToolConsentClass::AlwaysAsk,
+        ).unwrap();
+        assert_eq!(handle.slot, 1);
+        assert_eq!(handle.generation, 1);
+        assert_eq!(reg.slot_generations[0], u32::MAX);
     }
 
     #[test]
