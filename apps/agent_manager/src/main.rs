@@ -1947,7 +1947,7 @@ impl AgentManagerApp {
     pub fn step_model_command(&mut self) -> bool {
         let mut rx = [0u8; 64];
         match std::ipc::receive_any(&mut rx) {
-            Ok((_, std::ai::MSG_TYPE_MODEL_COMMAND, len)) => {
+            Ok((0, std::ai::MSG_TYPE_MODEL_COMMAND, len)) => {
                 let Some((verb, command)) = model_client::parse_command(&rx[..len]) else {
                     self.set_action(
                         b"MODEL: the platform's command could not be read.",

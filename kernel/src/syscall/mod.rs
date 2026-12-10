@@ -972,9 +972,14 @@ fn inference_ipc_allowed_with(
     search: Option<TaskId>,
 ) -> bool {
     match &msg_type.to_be_bytes() {
+        // The debug console sends MDCT directly from the supervisor, never
+        // through a userspace syscall.
+        b"MDCT" => false,
+        b"MDCK" => inference.is_some_and(|service| service == sender),
+        b"MDLS" | b"MDIN" | b"MDUN" | b"MDLD" | b"MDUL" =>
+            inference.is_some_and(|service| service == sender || service == receiver),
         b"EMBD" | b"EMCK" | b"GGUF" | b"GENR" | b"GENE" | b"GENC" | b"SRCH"
-        | b"SRCK" | b"INSL" | b"INSC" | b"CANC" | b"MDLS" | b"MDIN" | b"MDUN"
-        | b"MDLD" | b"MDUL" | b"MDCK" => {
+        | b"SRCK" | b"INSL" | b"INSC" | b"CANC" => {
             inference.is_some_and(|service| service == sender || service == receiver)
                 || search.is_some_and(|service| service == sender || service == receiver)
         }
@@ -11564,6 +11569,22 @@ fn the_search_service_is_an_endpoint_for_a_retrieval_request() {
         !inference_ipc_allowed_with(srch, shell, stranger, None, None),
         "with no AI service registered, a retrieval request has no endpoint"
     );
+}
+
+#[test]
+fn model_management_messages_cannot_be_spoofed_by_unrelated_tasks() {
+    let app = TaskId(9250);
+    let aid = TaskId(9251);
+    let search = TaskId(9252);
+    let allowed = |tag: &[u8; 4], sender, receiver| inference_ipc_allowed_with(
+        u32::from_be_bytes(*tag), sender, receiver, Some(aid), Some(search));
+    assert!(!allowed(b"MDCT", app, aid));
+    assert!(!allowed(b"MDCT", aid, app));
+    assert!(!allowed(b"MDCK", search, app));
+    assert!(!allowed(b"MDCK", app, aid));
+    assert!(allowed(b"MDCK", aid, app));
+    assert!(allowed(b"MDLD", app, aid));
+    assert!(!allowed(b"MDLD", search, app));
 }
 
 #[test]

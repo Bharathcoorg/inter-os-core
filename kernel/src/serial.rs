@@ -648,6 +648,10 @@ fn handle_model_command(parts: &mut core::str::SplitAsciiWhitespace<'_>) -> bool
         return true;
     };
     let id = parts.next().unwrap_or("");
+    if code == MODEL_VERB_LIST && !id.is_empty() {
+        serial_println!("[MODELS] ERROR reason=unexpected_model");
+        return true;
+    }
     if code != MODEL_VERB_LIST && id.is_empty() {
         serial_println!("[MODELS] ERROR reason=missing_model");
         return true;
