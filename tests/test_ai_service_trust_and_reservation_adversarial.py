@@ -163,7 +163,7 @@ def _trust_gate_faults(lib: str) -> list:
     for site in (
         "std::fs_open(path, std::FS_READ)",
         "get_resident_model_cache(path)",
-        "std::fs_stat(path, &mut stat_buf)",
+        "verified_open_model(path, fd)",
     ):
         if site not in code:
             faults.append(f"{site!r} is no longer in the route, so the gate's position cannot be read")
@@ -276,11 +276,14 @@ def _install_trust_faults(lib: str) -> list:
     if "gguf::PATH_LOCAL_MODEL_DATA" not in install:
         faults.append("the trust is not granted for the path the install writes")
     helper = function_body(lib, "fn trust_installed_model_file")
+    if "trust_measured_model_file(" not in helper:
+        faults.append("the install's trust grant no longer delegates to 'trust_measured_model_file('")
+    measured = function_body(lib, "fn trust_measured_model_file")
     for call in ("registry.provision(", "registry.mark_trusted("):
-        if call not in helper:
+        if call not in measured:
             faults.append(f"the install's trust grant no longer makes the call {call!r}")
-    if "std::fs_stat(" not in helper:
-        faults.append("the install's trust grant does not record the installed file's own bytes")
+    if "measure_model_file(" not in measured:
+        faults.append("the install's trust grant does not measure the installed file's own bytes")
     # The adoption is the same decision for a model the device already holds:
     # the file that was probed is the file that has to be trusted, and the
     # sentence has to say the bytes were not copied.
@@ -444,8 +447,8 @@ def test_the_trust_and_reservation_contract_can_fail():
 
     # 6. The install that stops granting the model's trust.
     ungranted = lib.replace(
-        "trust_installed_model_file(gguf::PATH_LOCAL_MODEL_DATA);",
-        "let _ = gguf::PATH_LOCAL_MODEL_DATA;",
+        "if trust_installed_model_file(gguf::PATH_LOCAL_MODEL_DATA).is_none()",
+        "if false",
         1,
     )
     assert ungranted != lib, "the install's trust grant the detector watches moved; this fixture is stale"

@@ -111,7 +111,6 @@ class _Studio:
         conn = http.client.HTTPConnection(self.host, self.port, timeout=15)
         try:
             conn.putrequest("POST", path)
-            conn.putheader("Host", f"{self.host}:{self.port}")
             conn.putheader("Content-Type", "application/octet-stream")
             conn.putheader("Content-Length", "not-a-number")
             conn.putheader("Connection", "close")
@@ -943,8 +942,8 @@ def test_the_proxy_serves_its_own_fixtures_without_an_outbound_fetch(studio):
     # The local branch must precede the SSRF check, or the fixture fetch
     # above could only work by weakening the outbound boundary.
     source = read("emulator/server.py")
-    proxy = source[source.index("if parsed_path.path == '/api/browser/proxy':"):]
-    branch = proxy[: proxy.index("safe, reason = is_safe_proxy_url(target_url)")]
+    proxy = source[source.index("def _handle_browser_proxy"):]
+    branch = proxy[: proxy.index("safe, reason, pinned_ip = resolve_pinned_proxy_ip(target_url)")]
     assert "fixture_name = local_fixture_target(target_url)" in branch
     assert "'X-Interos-Filename'" in branch, "a fixture download does not name its file"
 

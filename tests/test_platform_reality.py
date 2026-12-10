@@ -53,13 +53,19 @@ def _user_address_space_defects(user: str, services: str, inference: str = None)
     else:
         defects.append("missing user_address_space_limit() body")
 
-    # 5. Body-scoped ELF load segment limit refusal
+    # 5. Body-scoped ELF load segment limit refusal (following the budget funnel)
     elf_sig = "pub fn load_user_elf_into_page_table("
-    if elf_sig in user:
+    elf_funnel_sig = "fn load_user_elf_with_budget("
+    if elf_sig in user and elf_funnel_sig in user:
         start_elf = user.index(elf_sig)
         end_elf = user.index("\n}\n", start_elf)
         elf_body = user[start_elf:end_elf]
-        if 'return Err("userspace address-space limit exceeded");' not in elf_body:
+        start_elf_funnel = user.index(elf_funnel_sig)
+        end_elf_funnel = user.index("\n}\n", start_elf_funnel)
+        elf_funnel_body = user[start_elf_funnel:end_elf_funnel]
+        if "load_user_elf_with_budget(" not in elf_body:
+            defects.append("load_user_elf_into_page_table does not delegate to load_user_elf_with_budget")
+        if 'return Err("userspace address-space limit exceeded");' not in elf_funnel_body:
             defects.append("load_user_elf_into_page_table missing live return Err('userspace address-space limit exceeded')")
     else:
         defects.append("missing load_user_elf_into_page_table body")
@@ -695,13 +701,13 @@ class PlatformRealityTests(unittest.TestCase):
         self.assertIn("trap::read_sstatus() & mmu::SSTATUS_SUM", main)
 
     def test_riscv_ecall_advance_handles_compressed_instructions(self):
-        mmu = self.read("kernel-riscv64/src/mmu.rs")
         trap = self.read("kernel-riscv64/src/trap.rs")
-        self.assertIn("pub unsafe fn instruction_len", mmu)
-        self.assertIn("if halfword & 0x3 != 0x3 { 2 } else { 4 }", mmu)
-        self.assertIn("crate::mmu::instruction_len(tf.sepc)", trap)
-        # A fixed 32-bit step would resume mid-instruction after a `c.ecall`.
-        self.assertNotIn("tf.sepc += 4", trap)
+        ecall_arm = trap[trap.index("// Environment call from U-mode (User Syscall)"):]
+        ecall_arm = ecall_arm[: ecall_arm.index("crate::syscall::dispatch_syscall(tf);")]
+        # ECALL is always a 32-bit instruction even with the C extension enabled;
+        # advancing sepc by 4 avoids rereading user memory on every syscall entry.
+        self.assertIn("tf.sepc += 4;", ecall_arm)
+        self.assertNotIn("crate::mmu::instruction_len", trap)
 
     def test_aarch64_boot_log_claims_no_unmeasured_telemetry(self):
         main = self.read("kernel-aarch64/src/main.rs")

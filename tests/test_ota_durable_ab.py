@@ -242,17 +242,28 @@ def _rollback_faults(policy: str, state: str) -> list:
 def _boot_policy_faults(policy: str) -> list:
     """Every way an unproven slot could be booted."""
     faults = []
-    body = without_comments(
+    wrapper = without_comments(
         function_body(policy, "pub fn select_boot_slot(state: &OtaState) -> Option<Slot>")
     )
+    if "select_boot_slot_enforced(state)" not in wrapper:
+        faults.append("the boot policy no longer delegates to select_boot_slot_enforced")
+        return faults
 
-    if "state.slot(active).status.is_bootable()" not in body:
+    body = without_comments(
+        function_body(policy, "pub fn select_boot_slot_enforced(state: &OtaState) -> Option<Slot>")
+    )
+    floor_fn = without_comments(
+        function_body(policy, "pub fn is_bootable_against_floor(state: &OtaState, slot: Slot) -> bool")
+    )
+
+    if "is_bootable_against_floor(state, active)" not in body or "status.is_bootable()" not in floor_fn:
         faults.append("the boot policy no longer asks whether the active slot may be booted")
         return faults
-    if "state.slot(alternate).status.is_bootable()" not in body:
+    if "is_bootable_against_floor(state, alternate)" not in body:
         faults.append("the boot policy no longer asks whether the other slot may be booted")
         return faults
-    if "SlotStatus::Unverified" in body or "SlotStatus::Corrupted" in body:
+    combined = wrapper + body + floor_fn
+    if "SlotStatus::Unverified" in combined or "SlotStatus::Corrupted" in combined:
         faults.append("the boot policy names an unverified or corrupted slot directly")
     return faults
 
@@ -506,7 +517,7 @@ def test_the_durable_ab_contract_can_fail():
 
     # 6. The boot policy boots whatever is active.
     boot_anything = policy.replace(
-        """    if state.slot(active).status.is_bootable() {
+        """    if is_bootable_against_floor(state, active) {
         return Some(active);
     }""",
         """    return Some(active);""",

@@ -611,13 +611,16 @@ def test_the_read_frame_counts_the_content_type_the_server_seals_with_the_page()
     header = const_value(record, "RECORD_HEADER_LEN")
     tag = const_value(crypto, "TAG_LEN")
 
-    assert "pub const MAX_PROTECTED_LEN: usize = MAX_PLAINTEXT_LEN + 1;" in record, (
+    assert (
+        "pub const MAX_PROTECTED_LEN: usize = MAX_CIPHERTEXT_LEN - TAG_LEN;" in record
+        or "pub const MAX_PROTECTED_LEN: usize = MAX_PLAINTEXT_LEN + 1;" in record
+    ), (
         "the frame forgets that the content type is protected with the fragment, "
         "so the biggest record a real server sends is one byte too large"
     )
     assert (
-        "pub const MAX_RECORD_WIRE_LEN: usize = "
-        "RECORD_HEADER_LEN + MAX_PROTECTED_LEN + TAG_LEN;" in record
+        "pub const MAX_RECORD_WIRE_LEN: usize = RECORD_HEADER_LEN + MAX_CIPHERTEXT_LEN;" in record
+        or "pub const MAX_RECORD_WIRE_LEN: usize = RECORD_HEADER_LEN + MAX_PROTECTED_LEN + TAG_LEN;" in record
     ), "the whole-record frame is no longer header + protected plaintext + tag"
     assert fragment + 1 + header + tag == 16406, (
         "the arithmetic that a live OpenSSL server was measured at no longer holds"

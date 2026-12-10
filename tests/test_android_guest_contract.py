@@ -33,4 +33,5 @@ def test_android_binder_authorization_is_target_bound():
     binder = read("kernel/src/compat/android/binder.rs")
     assert "binder_service_object" in binder
     assert "authorize_object(CapabilityType::IpcSend" in binder
-    assert "transaction.data.len() > 64 * 1024" in binder
+    assert "pub const MAX_PARCEL_CAPACITY: usize = 64 * 1024;" in binder
+    assert "transaction.data.len() > MAX_PARCEL_CAPACITY" in binder

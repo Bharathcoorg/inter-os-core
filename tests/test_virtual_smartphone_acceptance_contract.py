@@ -49,7 +49,7 @@ def test_device_studio_stream_starts_stopped_and_reconnects_after_any_close():
     # Every termination except an explicit stop (aborted signal) must schedule
     # the reconnect and a polling fallback; a clean server-side close fell
     # through with no retry and froze the monitor until a reload.
-    reconnect = "setTimeout(startPersistentBinaryStream, 2000);"
+    reconnect = "if (epoch === scanoutEpoch && isStreamActive) startPersistentBinaryStream();"
     assert source.count(reconnect) == 1
     guard = "if (isStreamActive && !signal.aborted) {"
     assert source.index(guard) < source.index(reconnect)

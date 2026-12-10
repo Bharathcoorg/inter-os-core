@@ -224,7 +224,7 @@ def test_the_privacy_setting_lives_in_the_platform_settings_store():
     privacy = read("apps/messages/src/privacy.rs")
     assert "std::settings_get(" in privacy
     assert "std::settings_set(" in privacy
-    assert 'pub const PRIVACY_KEY_PREFIX: &str = "messages.privacy.v1.";' in privacy
+    assert 'pub const PRIVACY_KEY_PREFIX: &str = "messages.privacy.v2.";' in privacy
 
 
 def test_the_unavailable_platform_features_are_reported_not_drawn():

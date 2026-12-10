@@ -83,7 +83,7 @@ class SsrfPinningAdversarialTests(unittest.TestCase):
         self.assertIn("def _pinned_proxy_connection_class(", src)
         self.assertIn("def _browser_proxy_opener(", src)
         self.assertIn("socket.create_connection((pinned_ip, address[1])", src)
-        self.assertIn("_safe, _reason, pinned_ip = resolve_pinned_proxy_ip(target_url)", src)
+        self.assertIn("safe, reason, pinned_ip = resolve_pinned_proxy_ip(target_url)", src)
         self.assertIn("opener = _browser_proxy_opener(pinned_ip)", src)
         self.assertIn("100.64.0.0/10", src)
         self.assertIn("class _ProxyRedirectPassthrough", src)

@@ -285,7 +285,7 @@ def test_the_fixture_branch_precedes_the_ssrf_check(studio):
     source = (ROOT / "emulator" / "server.py").read_text(encoding="utf-8")
     handler = source[source.index("def _handle_browser_proxy"):]
     handler = handler[: handler.index("def ", handler.index("\n") + 1)]
-    assert handler.index("local_browser_fixture_target") < handler.index("is_safe_proxy_url")
+    assert handler.index("local_browser_fixture_target") < handler.index("resolve_pinned_proxy_ip")
 
 
 def test_a_missing_url_is_a_client_error(studio):

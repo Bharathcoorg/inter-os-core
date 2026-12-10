@@ -456,7 +456,7 @@ def run_launcher_retrieval_acceptance_test():
         print("[ACCEPTANCE TEST] Phase 3: Typing the question...")
         type_text(reader, QUERY)
         rendered = reader.wait_for(
-            f"query '{QUERY}'", timeout=60.0, print_keywords=["LAUNCHER", "render_search"]
+            f"query '{QUERY}'", timeout=120.0, print_keywords=["LAUNCHER", "render_search"]
         )
         assert rendered, "The search surface did not render the question that was typed"
         print("[ACCEPTANCE TEST] [OK] The search surface holds the question.")

@@ -25,7 +25,7 @@ SERVICE = ROOT / "userspace" / "system-service" / "src"
 KERNEL_SERVICES = ROOT / "kernel" / "src" / "services.rs"
 
 GENERATIVE_START = "// 2. Generative token stream queries"
-GENERATIVE_END = "// 3. Semantic Search / RAG document retrieval query"
+GENERATIVE_END = "// Search owns user-bound index custody and caller authorization."
 
 # What a fabricated forward pass is made of: a graph assembled in the dispatch
 # arm, weights with no file behind them, and the fixture that supplied them.
@@ -1986,7 +1986,7 @@ def embedding_arm(source: str) -> str:
     return dispatch[dispatch.index(EMBEDDING_START) :]
 
 
-SEARCH_START = "let mut target_dim = 256usize;"
+SEARCH_START = "if msg_type == MSG_TYPE_SEARCH {"
 
 
 def search_arm(source: str) -> str:
@@ -2068,13 +2068,21 @@ def test_a_file_on_the_device_earns_no_neural_claim_by_existing():
     lib = without_comments(lib_source())
     arm = embedding_arm(lib)
 
-    # Search: the flag comes off the index that scored the match.
+    # Search: `aid` refuses plaintext search fallback; `searchd` owns the index
+    # and the flag comes off the index that scored the match.
     retrieval = search_arm(lib)
+    assert "STATUS_UNAVAILABLE" in retrieval and "STATUS_SUCCESS" not in retrieval, (
+        "the inference service's search arm must refuse rather than fall back to plaintext"
+    )
+    assert "RagIndex" not in retrieval, (
+        "the inference service's search arm must not open a plaintext RagIndex"
+    )
+    searchd_init = function_body(lib, "pub fn run_search(")
     writer = search_reply_writer(without_comments(lib))
     assert "is_neural: m.is_neural as u8" in writer, (
         "the search hit no longer relays the index's own flag"
     )
-    assert "rag::RagIndex::new(false)" in retrieval, (
+    assert "rag::RagIndex::new(false)" in searchd_init, (
         "the retrieval index was built under a neural flag it does not earn; what "
         "it ingests is the lexical projection, so nothing it matches is neural"
     )
@@ -2951,18 +2959,17 @@ def test_the_embedding_contract_can_fail():
         "a projection written inside the arm goes unnoticed by the one-place rule"
     )
 
-    # 3. The retrieval flag borrowed back off the probe.
+    # 3. The retrieval flag borrowed back off the probe in searchd.
     borrowed = mutate_function(
         lib,
-        "pub fn handle_ipc_inference_query(",
+        "pub fn run_search(",
         "rag::RagIndex::new(false)",
-        "let is_neural = probed_models.embedding.is_some();\n            rag::RagIndex::new(is_neural)",
+        "rag::RagIndex::new(true)",
     )
-    retrieval = search_arm(without_comments(borrowed))
-    assert "rag::RagIndex::new(false)" not in retrieval, (
+    searchd_init = function_body(without_comments(borrowed), "pub fn run_search(")
+    assert "rag::RagIndex::new(false)" not in searchd_init, (
         "the detector for a probe-borrowed neural flag has nothing left to trip on"
     )
-    assert "is_neural = probed_models.embedding.is_some()" in retrieval
 
     # 4. The wire field computed from the install instead of the index.
     relayed = mutate_function(
@@ -3099,7 +3106,7 @@ def test_the_embedding_contract_can_fail():
     assert "STATUS_SUCCESS" not in function_body(lib, "fn file_embed_notice<'a>(")
     assert "Refuse" in function_body(lib, "fn plan_embedding_run(")
     assert "fs_open" not in function_body(lib, "fn plan_embedding_run(")
-    assert "rag::RagIndex::new(false)" in search_arm(without_comments(lib))
+    assert "rag::RagIndex::new(false)" in function_body(without_comments(lib), "pub fn run_search(")
     assert "is_neural: m.is_neural as u8" in search_reply_writer(without_comments(lib))
     assert len(set(status_codes(sdk))) == len(status_codes(sdk))
 
@@ -3866,18 +3873,21 @@ def test_the_boot_identity_contract_can_fail():
 
 def _zero_hit_faults(lib: str) -> list:
     faults = []
-    start = lib.index(GENERATIVE_END)
-    arm = lib[start : start + lib[start:].index("// 4. Embedding inference query")]
+    arm = function_body(lib, "fn handle_search_ipc(")
     flat_arm = flat(without_comments(arm))
     if (
-        "let status = if found_count == 0 { std::ai::STATUS_UNAVAILABLE } "
-        "else { std::ai::STATUS_SUCCESS };" not in flat_arm
+        "let status = if found_count == 0 { STATUS_UNAVAILABLE } "
+        "else { STATUS_SUCCESS };" not in flat_arm
     ):
         faults.append("the search frame no longer derives its status from the hit count")
     if "status: std::ai::STATUS_SUCCESS" in flat_arm:
         faults.append("the search header hardcodes success beside a hit count that can be zero")
     if "stream_answer( sender_task_id, status, MSG_TYPE_SEARCH_CHUNK," not in flat_arm:
         faults.append("the streamed search frame does not carry the hit-derived status")
+    # Inference service's own MSG_TYPE_SEARCH guard must refuse rather than succeed.
+    aid_search = flat(without_comments(search_arm(lib)))
+    if "STATUS_UNAVAILABLE" not in aid_search or "STATUS_SUCCESS" in aid_search:
+        faults.append("the inference service search guard does not refuse with STATUS_UNAVAILABLE")
     return faults
 
 
@@ -3894,7 +3904,7 @@ def test_the_zero_hit_search_contract_can_fail():
     assert not _zero_hit_faults(lib)
     always = mutate_function(
         lib,
-        "pub fn handle_ipc_inference_query(",
+        "fn handle_search_ipc(",
         "let status = if found_count == 0 {",
         "let status = if false {",
     )

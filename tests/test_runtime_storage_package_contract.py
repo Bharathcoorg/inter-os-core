@@ -488,7 +488,7 @@ def test_task_teardown_releases_network_ownership():
 def test_verified_service_launch_reuses_one_generation_transition():
     services = (ROOT / "kernel/src/services.rs").read_text(encoding="utf-8")
     launch = services[services.index("pub fn launch_verified_package"):services.index("/// Stops a service task", services.index("pub fn launch_verified_package"))]
-    assert "let generation = existing.map(|r| r.generation.saturating_add(1)).unwrap_or(1);" in launch
+    assert 'record.generation.checked_add(1).ok_or("service generation exhausted")' in launch
     assert "a successful" in launch
     assert "ServiceRecord { id, task, state: ServiceState::Running, generation }" in launch
 
