@@ -238,8 +238,8 @@ pub fn dispatch_syscall(tf: &mut TrapFrame) {
 
         // 5: IpcSend
         SYS_IPC_SEND => {
-            let recipient = a0 as u32;
-            let msg_type = a1 as u32;
+            let Ok(recipient) = u32::try_from(a0) else { return { tf.regs[10] = (-22i64) as usize; }; };
+            let Ok(msg_type) = u32::try_from(a1) else { return { tf.regs[10] = (-22i64) as usize; }; };
             let addr = a2;
             let raw_len = _a3 as usize;
             if raw_len > crate::ipc::IPC_MAX_PAYLOAD {
@@ -1424,7 +1424,7 @@ pub fn dispatch_syscall(tf: &mut TrapFrame) {
         }
         SYS_TELEPHONY_QUERY => -38,
         SYS_MEM_LEND => {
-            let borrower_pid = a0 as u32;
+            let Ok(borrower_pid) = u32::try_from(a0) else { return { tf.regs[10] = (-22i64) as usize; }; };
             let lender_vaddr = a1;
             let len = a2;
             let rights_num = a3;
@@ -1452,8 +1452,7 @@ pub fn dispatch_syscall(tf: &mut TrapFrame) {
                 {
                     -13
                 } else {
-                    let has_ipc = sched.tasks[current_pos].cap_table.authorize_object(crate::capability::CapabilityType::IpcSend, crate::capability::Rights::WRITE, borrower_pid as u64)
-                        || sched.tasks[current_pos].cap_table.authorize_capability(crate::capability::CapabilityType::IpcSend, crate::capability::Rights::WRITE);
+                    let has_ipc = sched.tasks[current_pos].cap_table.authorize_object(crate::capability::CapabilityType::IpcSend, crate::capability::Rights::WRITE, borrower_pid as u64);
                     if !has_ipc {
                         -13
                     } else {
@@ -1645,7 +1644,7 @@ pub fn dispatch_syscall(tf: &mut TrapFrame) {
             0
         }
         SYS_MEM_TRANSFER => {
-            let receiver_pid = a0 as u32;
+            let Ok(receiver_pid) = u32::try_from(a0) else { return { tf.regs[10] = (-22i64) as usize; }; };
             let sender_vaddr = a1;
             let len = a2;
             let out_receiver_vaddr_ptr = a3;
@@ -1667,8 +1666,7 @@ pub fn dispatch_syscall(tf: &mut TrapFrame) {
                 {
                     -13
                 } else {
-                    let has_ipc = sched.tasks[current_pos].cap_table.authorize_object(crate::capability::CapabilityType::IpcSend, crate::capability::Rights::WRITE, receiver_pid as u64)
-                        || sched.tasks[current_pos].cap_table.authorize_capability(crate::capability::CapabilityType::IpcSend, crate::capability::Rights::WRITE);
+                    let has_ipc = sched.tasks[current_pos].cap_table.authorize_object(crate::capability::CapabilityType::IpcSend, crate::capability::Rights::WRITE, receiver_pid as u64);
                     if !has_ipc {
                         -13
                     } else {

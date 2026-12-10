@@ -343,8 +343,8 @@ pub fn sys_dispatch(syscall_nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64
             timer.read_counter() as i64
         }
         SYS_IPC_SEND => {
-            let recipient = a0 as u32;
-            let msg_type = a1 as u32;
+            let Ok(recipient) = u32::try_from(a0) else { return -22; };
+            let Ok(msg_type) = u32::try_from(a1) else { return -22; };
             let addr = a2 as u64;
             let raw_len = a3 as usize;
             if raw_len > IPC_MAX_PAYLOAD {
@@ -1708,7 +1708,7 @@ pub fn sys_dispatch(syscall_nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64
             }
         }
         SYS_MEM_LEND => {
-            let borrower_pid = a0 as u32;
+            let Ok(borrower_pid) = u32::try_from(a0) else { return -22; };
             let lender_vaddr = a1;
             let len = a2;
             let rights_num = a3;
@@ -1748,9 +1748,7 @@ pub fn sys_dispatch(syscall_nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64
                 CapabilityType::IpcSend,
                 Rights::WRITE,
                 borrower_pid as u64,
-            ) || sched.tasks[current_pos]
-                .cap_table
-                .authorize_capability(CapabilityType::IpcSend, Rights::WRITE);
+            );
             if !has_ipc {
                 return -13;
             }
@@ -1961,7 +1959,7 @@ pub fn sys_dispatch(syscall_nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64
             0
         }
         SYS_MEM_TRANSFER => {
-            let receiver_pid = a0 as u32;
+            let Ok(receiver_pid) = u32::try_from(a0) else { return -22; };
             let sender_vaddr = a1;
             let len = a2;
             let out_receiver_vaddr_ptr = a3;
@@ -1995,9 +1993,7 @@ pub fn sys_dispatch(syscall_nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64
                 CapabilityType::IpcSend,
                 Rights::WRITE,
                 receiver_pid as u64,
-            ) || sched.tasks[current_pos]
-                .cap_table
-                .authorize_capability(CapabilityType::IpcSend, Rights::WRITE);
+            );
             if !has_ipc {
                 return -13;
             }
