@@ -707,10 +707,23 @@ impl View {
 
         // 1. Give children first opportunity (reverse z-order)
         if let ViewType::ViewGroup { children, .. } = &mut self.view_type {
-            for child in children.iter_mut().rev() {
+            let mut hit_idx = None;
+            for (idx, child) in children.iter_mut().enumerate().rev() {
                 if child.dispatch_touch_event(event) {
-                    return true;
+                    hit_idx = Some(idx);
+                    break;
                 }
+            }
+            if let Some(winner) = hit_idx {
+                if event.action == MotionAction::Up {
+                    self.is_focused = false;
+                    for (idx, child) in children.iter_mut().enumerate() {
+                        if idx != winner {
+                            child.clear_focus();
+                        }
+                    }
+                }
+                return true;
             }
         }
 
@@ -749,6 +762,33 @@ impl View {
         }
 
         false
+    }
+
+    /// Clears focus recursively across this view and all descendants.
+    pub fn clear_focus(&mut self) {
+        self.is_focused = false;
+        if let ViewType::ViewGroup { children, .. } = &mut self.view_type {
+            for child in children.iter_mut() {
+                child.clear_focus();
+            }
+        }
+    }
+
+    /// Returns `(view_id, text)` of the currently focused `EditText`, if any.
+    pub fn focused_edit_text(&self) -> Option<(i32, &str)> {
+        if let ViewType::EditText { text, .. } = &self.view_type {
+            if self.is_focused {
+                return Some((self.id, text.as_str()));
+            }
+        }
+        if let ViewType::ViewGroup { children, .. } = &self.view_type {
+            for child in children {
+                if let Some(found) = child.focused_edit_text() {
+                    return Some(found);
+                }
+            }
+        }
+        None
     }
 
     /// Maximum vertical scroll offset for `ScrollView` containers.
@@ -976,6 +1016,40 @@ mod tests {
         } else {
             panic!("expected EditText");
         }
+    }
+
+    #[test]
+    fn exclusive_focus_transfers_between_edit_texts() {
+        let mut root = View::linear_layout(1, true);
+        root.layout_width = LayoutDimension::Exact(300);
+        root.layout_height = LayoutDimension::Exact(200);
+
+        let mut ed1 = View::new(11, ViewType::EditText { hint: String::from("A"), text: String::new() });
+        ed1.is_clickable = true;
+        ed1.layout_width = LayoutDimension::Exact(200);
+        ed1.layout_height = LayoutDimension::Exact(40);
+
+        let mut ed2 = View::new(12, ViewType::EditText { hint: String::from("B"), text: String::new() });
+        ed2.is_clickable = true;
+        ed2.layout_width = LayoutDimension::Exact(200);
+        ed2.layout_height = LayoutDimension::Exact(40);
+
+        root.add_child(ed1);
+        root.add_child(ed2);
+        root.measure(MeasureSpec::make(300, MeasureMode::Exactly), MeasureSpec::make(200, MeasureMode::Exactly));
+        root.layout(0, 0, 300, 200);
+
+        // Tap first EditText -> only id 11 focused
+        assert!(root.dispatch_touch_event(&MotionEvent { action: MotionAction::Up, x: 50, y: 20, timestamp_ms: 1 }));
+        assert_eq!(root.focused_edit_text(), Some((11, "")));
+        assert!(root.dispatch_key_event('A'));
+        assert_eq!(root.focused_edit_text(), Some((11, "A")));
+
+        // Tap second EditText -> focus transfers exclusively to id 12
+        assert!(root.dispatch_touch_event(&MotionEvent { action: MotionAction::Up, x: 50, y: 60, timestamp_ms: 2 }));
+        assert_eq!(root.focused_edit_text(), Some((12, "")));
+        assert!(root.dispatch_key_event('B'));
+        assert_eq!(root.focused_edit_text(), Some((12, "B")));
     }
 }
 

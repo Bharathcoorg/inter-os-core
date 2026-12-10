@@ -2074,6 +2074,28 @@ impl DalvikVmState {
         0
     }
 
+    /// Synchronizes edited text from a native `View::EditText` back into the
+    /// VM-managed `DalvikObject` identified by `target_id` so `getText()`
+    /// observes user edits.
+    pub fn sync_view_text_by_id(&mut self, target_id: i32, new_text: &str) -> bool {
+        let Some(root_id) = self.content_view_id() else {
+            return false;
+        };
+        let mut visited = alloc::collections::BTreeSet::new();
+        let obj_id = self.find_view_by_id_inner(root_id, target_id as u32, 0, &mut visited);
+        if obj_id == 0 {
+            return false;
+        }
+        if let Ok(obj) = self.get_object_mut(obj_id) {
+            if let ObjectPayload::View { text, .. } = &mut obj.payload {
+                text.clear();
+                text.push_str(new_text);
+                return true;
+            }
+        }
+        false
+    }
+
     /// Recursively builds a renderable [`crate::view::View`] tree from a VM
     /// view-model object graph rooted at `id`.
     fn build_view(&self, id: u32) -> Option<crate::view::View> {

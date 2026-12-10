@@ -1925,22 +1925,8 @@ pub fn run_acr_app_runtime() -> ! {
             if let (Some(ref mut inst), Some(ref mut root)) = (&mut instance, &mut root_widget) {
                 let mut input_event = std::InputEvent { kind: 0, x: 0, y: 0, dx: 0, dy: 0, scale_milli: 1000 };
                 while std::input_event_poll(&mut input_event).is_ok() {
-                    if input_event.kind == 1 || input_event.kind == 2 || input_event.kind == 3 {
-                        let me_down = interos_acr::view::MotionEvent {
-                            action: interos_acr::view::MotionAction::Down,
-                            x: input_event.x as i32,
-                            y: input_event.y as i32,
-                            timestamp_ms: now,
-                        };
-                        let me_up = interos_acr::view::MotionEvent {
-                            action: interos_acr::view::MotionAction::Up,
-                            x: input_event.x as i32,
-                            y: input_event.y as i32,
-                            timestamp_ms: now + 50,
-                        };
-                        let hit_down = root.dispatch_touch_event(&me_down);
-                        let hit_up = root.dispatch_touch_event(&me_up);
-                        let _hit = hit_down || hit_up;
+                    let changed = route_acr_input_event(inst, root, &input_event, now);
+                    if changed || (1..=3).contains(&input_event.kind) {
                         if inst.surface_id > 0 {
                             let write_surface_fn = interos_std::surface_write;
                             let buf = shared_render_buf.get_or_insert_with(|| alloc::vec![0u32; 720 * 1440]);
@@ -1962,10 +1948,17 @@ pub fn run_acr_app_runtime() -> ! {
                             if write_ok {
                                 match std::surface_flip() {
                                     Ok(_) => {
-                                        let _ = std::log(&alloc::format!(
-                                            "[acr-app-runtime] MotionEvent dispatched: touch at ({}, {}) -> UI updated and frame presented",
-                                            input_event.x, input_event.y
-                                        ));
+                                        if input_event.kind <= 3 {
+                                            let _ = std::log(&alloc::format!(
+                                                "[acr-app-runtime] MotionEvent dispatched: touch at ({}, {}) -> UI updated and frame presented",
+                                                input_event.x, input_event.y
+                                            ));
+                                        } else {
+                                            let _ = std::log(&alloc::format!(
+                                                "[acr-app-runtime] MotionEvent dispatched: InputEvent(kind={}) at ({}, {}) -> UI updated and frame presented",
+                                                input_event.kind, input_event.x, input_event.y
+                                            ));
+                                        }
                                     }
                                     Err(_) => {
                                         let _ = std::log("[acr-app-runtime] touch repaint surface_flip failed; frame not presented");
@@ -1973,12 +1966,12 @@ pub fn run_acr_app_runtime() -> ! {
                                 }
                             }
                         } else {
-                            let _ = std::log("[acr-app-runtime] touch received without an active surface; frame not presented");
-                        }
+                            let _ = std::log("[acr-app-runtime] input received without an active surface; frame not presented");
                         }
                     }
                 }
             }
+        }
 
         if has_epoll {
             if std::event_poll(std::EVENT_IPC_MSG, 16).is_err() {
@@ -1987,6 +1980,83 @@ pub fn run_acr_app_runtime() -> ! {
         } else {
             std::yield_now();
         }
+    }
+}
+
+/// Routes a normalized kernel `InputEvent` into an active ACR `View` tree and
+/// `AcrAppInstance`:
+/// - `Tap` (1), `DoubleTap` (2), `LongPress` (3): dispatches `Down` + `Up`,
+///   transfers focus exclusively, and invokes any application-defined click callback.
+/// - `Pan` (4) / `Fling` (10): dispatches `MotionAction::Move` (no synthetic
+///   `Down`/`Up`) and vertical scroll to `ScrollView`.
+/// - `Cancel` (9): dispatches `MotionAction::Cancel` (no synthetic `Down`/`Up`).
+/// - `Key` (11): dispatches Unicode / backspace key events to the focused
+///   `EditText` and synchronizes edited text back into `DalvikVmState`.
+pub fn route_acr_input_event(
+    inst: &mut interos_acr::manager::AcrAppInstance,
+    root: &mut interos_acr::view::View,
+    input_event: &std::InputEvent,
+    now: u64,
+) -> bool {
+    let x = input_event.x as i32;
+    let y = input_event.y as i32;
+    match input_event.kind {
+        1 | 2 | 3 => {
+            let me_down = interos_acr::view::MotionEvent {
+                action: interos_acr::view::MotionAction::Down,
+                x,
+                y,
+                timestamp_ms: now,
+            };
+            let me_up = interos_acr::view::MotionEvent {
+                action: interos_acr::view::MotionAction::Up,
+                x,
+                y,
+                timestamp_ms: now.saturating_add(16),
+            };
+            let hit_down = root.dispatch_touch_event(&me_down);
+            let hit_up = root.dispatch_touch_event(&me_up);
+            if let Some(_cb) = root.take_pending_click() {
+                if let Some(dex) = inst.parsed_dex.as_ref() {
+                    let _ = inst.vm.step_scheduler_slice_with_dex(dex, 2, now);
+                }
+            }
+            hit_down || hit_up
+        }
+        4 | 10 => {
+            let me_move = interos_acr::view::MotionEvent {
+                action: interos_acr::view::MotionAction::Move,
+                x,
+                y,
+                timestamp_ms: now,
+            };
+            let moved = root.dispatch_touch_event(&me_move);
+            let scrolled = root.dispatch_scroll(x, y, -input_event.dy);
+            moved || scrolled
+        }
+        9 => {
+            let me_cancel = interos_acr::view::MotionEvent {
+                action: interos_acr::view::MotionAction::Cancel,
+                x,
+                y,
+                timestamp_ms: now,
+            };
+            root.dispatch_touch_event(&me_cancel)
+        }
+        std::INPUT_EVENT_KIND_KEY => {
+            let Some(ch) = char::from_u32(input_event.x) else {
+                return false;
+            };
+            if root.dispatch_key_event(ch) {
+                if let Some((view_id, updated)) = root.focused_edit_text() {
+                    let _ = inst.vm.sync_view_text_by_id(view_id, updated);
+                }
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
     }
 }
 
@@ -12379,5 +12449,70 @@ mod acr_component_ipc_tests {
             build_acr_child_component_frame(AcrComponentRouteKind::ProviderQuery, "com.victim.notes"),
             b"PROVcom.victim.notes"
         );
+    }
+
+    #[test]
+    fn acr_input_router_preserves_pan_cancel_scroll_and_key_sync() {
+        use interos_acr::view::{LayoutDimension, MeasureMode, MeasureSpec, View, ViewGroupKind, ViewType};
+
+        let mut inst = interos_acr::manager::AcrAppInstance::new_with_uid(
+            10001, 42, 0, "org.example.input", 34, 0, 64 * 1024 * 1024, alloc::vec::Vec::new(),
+        );
+        let mut sv = View::new(1, ViewType::ViewGroup { kind: ViewGroupKind::ScrollView, children: alloc::vec::Vec::new() });
+        sv.layout_width = LayoutDimension::Exact(300);
+        sv.layout_height = LayoutDimension::Exact(400);
+
+        let mut col = View::linear_layout(2, true);
+        col.layout_width = LayoutDimension::Exact(300);
+        col.layout_height = LayoutDimension::Exact(900);
+
+        let mut ed = View::new(10, ViewType::EditText { hint: alloc::string::String::from("Name"), text: alloc::string::String::new() });
+        ed.is_clickable = true;
+        ed.layout_width = LayoutDimension::Exact(240);
+        ed.layout_height = LayoutDimension::Exact(50);
+
+        let mut btn = View::button(11, "Save", 14, 0xFFFFFFFF);
+        btn.layout_width = LayoutDimension::Exact(240);
+        btn.layout_height = LayoutDimension::Exact(50);
+
+        col.add_child(ed);
+        col.add_child(btn);
+        sv.add_child(col);
+        sv.measure(MeasureSpec::make(300, MeasureMode::Exactly), MeasureSpec::make(400, MeasureMode::Exactly));
+        sv.layout(0, 0, 300, 400);
+
+        // Pan (kind=4) over button must NOT fire a synthetic click!
+        let pan_evt = std::InputEvent { kind: 4, x: 50, y: 70, dx: 0, dy: -120, scale_milli: 1000 };
+        assert!(route_acr_input_event(&mut inst, &mut sv, &pan_evt, 10));
+        assert_eq!(sv.scroll_y, 120);
+        if let ViewType::ViewGroup { children, .. } = &sv.view_type {
+            if let ViewType::ViewGroup { children: col_children, .. } = &children[0].view_type {
+                assert_eq!(col_children[1].clicked_count, 0, "Pan must not fire synthetic click");
+            }
+        }
+
+        // Scroll back to top, tap EditText (kind=1), and type Unicode + backspace (kind=11)
+        let pan_up = std::InputEvent { kind: 4, x: 50, y: 70, dx: 0, dy: 120, scale_milli: 1000 };
+        assert!(route_acr_input_event(&mut inst, &mut sv, &pan_up, 20));
+        assert_eq!(sv.scroll_y, 0);
+
+        let tap_ed = std::InputEvent { kind: 1, x: 50, y: 20, dx: 0, dy: 0, scale_milli: 1000 };
+        assert!(route_acr_input_event(&mut inst, &mut sv, &tap_ed, 30));
+        assert_eq!(sv.focused_edit_text(), Some((10, "")));
+
+        for ch in ['O', 'K', '!', '\x08'] {
+            let key_evt = std::InputEvent { kind: std::INPUT_EVENT_KIND_KEY, x: ch as u32, y: 0, dx: 0, dy: 0, scale_milli: 1000 };
+            assert!(route_acr_input_event(&mut inst, &mut sv, &key_evt, 40));
+        }
+        assert_eq!(sv.focused_edit_text(), Some((10, "OK")));
+
+        // Cancel (kind=9) on button must NOT increment clicked_count
+        let cancel_evt = std::InputEvent { kind: 9, x: 50, y: 70, dx: 0, dy: 0, scale_milli: 1000 };
+        assert!(route_acr_input_event(&mut inst, &mut sv, &cancel_evt, 50));
+        if let ViewType::ViewGroup { children, .. } = &sv.view_type {
+            if let ViewType::ViewGroup { children: col_children, .. } = &children[0].view_type {
+                assert_eq!(col_children[1].clicked_count, 0, "Cancel must not fire click");
+            }
+        }
     }
 }
