@@ -22,6 +22,7 @@ import socketserver
 import subprocess
 import threading
 import unittest
+from unittest.mock import patch
 import urllib.request
 import urllib.error
 
@@ -343,6 +344,44 @@ class StudioSecurityTests(unittest.TestCase):
         status, data, _ = self._get("/api/status")
         self.assertEqual(status, 200, f"Expected 200 for local CLI request without Origin, got {status}")
         self.assertIn("status", data)
+
+    def test_malformed_local_origins_and_cross_port_referrers(self):
+        for headers in (
+            {"Origin": f"http://localhost:{self.port}/path"},
+            {"Origin": "http://localhost:notaport"},
+            {"Host": f"user@localhost:{self.port}"},
+            {"Referer": "http://localhost:1/page"},
+            {"Referer": "file:///tmp/page"},
+            {"Sec-Fetch-Site": "same-site"},
+        ):
+            status, _, _ = self._get("/api/status", headers=headers)
+            self.assertEqual(status, 403, headers)
+
+    def test_invalid_pinning_never_opens_a_proxy_connection(self):
+        with patch.object(server, "resolve_pinned_proxy_ip", return_value=(False, "blocked", None)), \
+             patch.object(server, "_browser_proxy_opener") as opener, \
+             patch.object(server.urllib.request, "build_opener") as fallback:
+            # Use the handler directly so the patched urllib factory cannot
+            # affect the HTTP test client itself.
+            handler = object.__new__(server.StudioAPIHandler)
+            handler._send_json = lambda status, data, **kw: self.assertEqual(status, 403)
+            path = server.urllib.parse.urlparse("/api/browser/proxy?url=https%3A%2F%2Fexample.org")
+            handler._handle_browser_proxy(path, "GET", b"")
+            opener.assert_not_called()
+            fallback.assert_not_called()
+
+    def test_ambiguous_body_framing_is_refused(self):
+        for framing in (
+            b"Content-Length: 0\r\nContent-Length: 1\r\n",
+            b"Transfer-Encoding: chunked\r\nContent-Length: 0\r\n",
+            b"Content-Length: +0\r\n",
+        ):
+            with socket.create_connection(("127.0.0.1", self.port), timeout=3) as sock:
+                req = (f"POST /api/qemu/cmd HTTP/1.1\r\nHost: localhost:{self.port}\r\n"
+                       "Connection: close\r\n").encode() + framing + b"\r\n"
+                sock.sendall(req)
+                response = sock.recv(4096)
+                self.assertIn(b" 400 ", response.split(b"\r\n", 1)[0])
 
     def test_12_audio_volume_state_changing_methods(self):
         """Verify state-changing audio volume operations require POST and reject GET/invalid methods."""

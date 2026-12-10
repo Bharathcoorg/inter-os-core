@@ -60,9 +60,10 @@ class StudioServerTruthTests(unittest.TestCase):
         # that passes the same check again before any connection is opened.
         self.assertIn("class _SsrfGuardedRedirectHandler", self.server)
         self.assertIn("class _ProxyRedirectPassthrough(_SsrfGuardedRedirectHandler)", self.server)
-        self.assertIn("build_opener(_ProxyRedirectPassthrough)", self.server)
+        self.assertIn("opener = _browser_proxy_opener(pinned_ip)", self.server)
+        self.assertNotIn("build_opener(_ProxyRedirectPassthrough)", self.server)
         self.assertIn("is_safe_proxy_url(newurl)", self.server)
-        self.assertIn("is_safe_proxy_url(target_url)", self.server)
+        self.assertIn("resolve_pinned_proxy_ip(target_url)", self.server)
 
     def test_frame_cache_purge_targets_the_keys_that_are_written(self):
         # capture_qemu_screen_frame only writes portrait/portrait_jpeg; the

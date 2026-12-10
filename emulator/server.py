@@ -22,6 +22,7 @@ import subprocess
 import time
 import re
 import hashlib
+import html
 import tempfile
 import urllib.parse
 import urllib.request
@@ -3624,40 +3625,9 @@ def speedtest_payload(size):
 
 
 def is_safe_proxy_url(url_str):
-    """
-    SSRF Protection: Validates that an outbound HTTP/HTTPS request does not
-    target internal services, localhost, cloud metadata, or RFC1918 private subnets.
-    """
-    try:
-        parsed = urllib.parse.urlparse(url_str)
-        if parsed.scheme not in ('http', 'https'):
-            return False, f"Scheme '{parsed.scheme}' not allowed. Only HTTP and HTTPS protocols are permitted."
-
-        hostname = parsed.hostname
-        if not hostname:
-            return False, "Missing hostname in URL."
-
-        blocked_hostnames = {
-            'localhost', 'localhost.localdomain', 'metadata.google.internal',
-            'instance-data', '169.254.169.254'
-        }
-        if hostname.lower() in blocked_hostnames or hostname.lower().endswith('.local'):
-            return False, f"SSRF Boundary Violation: Target '{hostname}' is an internal reserved hostname."
-
-        try:
-            addr_info = socket.getaddrinfo(hostname, None)
-        except Exception as e:
-            return False, f"Could not resolve host '{hostname}': {e}"
-
-        for item in addr_info:
-            ip_str = item[4][0]
-            ip = ipaddress.ip_address(ip_str)
-            if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_reserved or ip.is_multicast:
-                return False, f"SSRF Boundary Violation: Access to private/internal IP '{ip_str}' is forbidden."
-
-        return True, "OK"
-    except Exception as e:
-        return False, f"Invalid URL: {e}"
+    """Apply the same public-unicast policy used by the pinned transport."""
+    safe, reason, _ = resolve_pinned_proxy_ip(url_str)
+    return safe, reason
 
 
 import http.client as _http_client
@@ -3697,17 +3667,25 @@ def resolve_pinned_proxy_ip(url_str):
     and the connection cannot move the fetch onto loopback/link-local metadata.
     """
     try:
+        if not isinstance(url_str, str) or any(ord(c) < 32 or ord(c) == 127 or c == '\\' for c in url_str):
+            return False, "Invalid URL characters.", None
         parsed = urllib.parse.urlparse(url_str)
         if parsed.scheme not in ('http', 'https'):
             return False, f"Scheme '{parsed.scheme}' not allowed. Only HTTP and HTTPS protocols are permitted.", None
+        if parsed.username is not None or parsed.password is not None:
+            return False, "User information is not permitted in proxy URLs.", None
         hostname = parsed.hostname
         if not hostname:
             return False, "Missing hostname in URL.", None
-        lowered = hostname.lower()
+        lowered = hostname.lower().rstrip('.')
         if lowered in _PROXY_BLOCKED_HOSTNAMES or lowered.endswith('.local') or lowered.endswith('.internal'):
             return False, f"SSRF Boundary Violation: Target '{hostname}' is an internal reserved hostname.", None
         try:
-            port = parsed.port or (443 if parsed.scheme == 'https' else 80)
+            port = parsed.port
+            if port is None:
+                port = 443 if parsed.scheme == 'https' else 80
+            if port == 0:
+                return False, "Invalid port in URL.", None
         except ValueError as e:
             return False, f"Invalid port in URL: {e}", None
         try:
@@ -4386,10 +4364,17 @@ def _parse_authority(authority):
     """
     if not authority or not isinstance(authority, str):
         return None, None
-    s = authority.strip()
+    s = authority
+    if any(c.isspace() or ord(c) < 32 or ord(c) == 127 or c in '/?#@\\\\' for c in s):
+        return None, None
     try:
         parsed = urllib.parse.urlsplit(f'//{s}')
-        return parsed.hostname, parsed.port
+        if not parsed.hostname or parsed.path or parsed.query or parsed.fragment or s.endswith(':'):
+            return None, None
+        port = parsed.port
+        if port == 0:
+            return None, None
+        return parsed.hostname, port
     except (ValueError, IndexError):
         return None, None
 
@@ -4479,7 +4464,12 @@ class StudioAPIHandler(http.server.SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=DIRECTORY, **kwargs)
 
+    def setup(self):
+        self.request.settimeout(15)
+        super().setup()
+
     def end_headers(self):
+        self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Cache-Control', 'no-cache, no-store, must-revalidate')
         self.send_header('Pragma', 'no-cache')
         self.send_header('Expires', '0')
@@ -4538,6 +4528,16 @@ class StudioAPIHandler(http.server.SimpleHTTPRequestHandler):
             'error': f'Method {self.command} not allowed'
         }, headers={'Allow': allowed})
 
+    def _validate_body_framing(self):
+        """Accept only one decimal Content-Length and no Transfer-Encoding."""
+        values = self.headers.get_all('Content-Length', [])
+        if (self.headers.get_all('Transfer-Encoding', []) or len(values) > 1
+                or (values and not re.fullmatch(r'[0-9]{1,10}', values[0]))):
+            self.close_connection = True
+            self._send_json(400, {'success': False, 'error': 'Invalid request body framing'})
+            return False
+        return True
+
     def _bounded_content_length(self):
         """Validates Content-Length before any body is buffered.
 
@@ -4553,10 +4553,11 @@ class StudioAPIHandler(http.server.SimpleHTTPRequestHandler):
         except (TypeError, ValueError):
             length = -1
         if length < 0:
+            self.close_connection = True
             self._send_json(400, {'success': False, 'error': 'Invalid Content-Length'})
             return None
         if length > self.MAX_POST_BYTES:
-            self._drain_body(min(length, 1024 * 1024))
+            self.close_connection = True
             self.send_response(413)
             self.send_header('Content-Type', 'application/json')
             self.send_header('Connection', 'close')
@@ -4658,16 +4659,15 @@ class StudioAPIHandler(http.server.SimpleHTTPRequestHandler):
             self._browser_proxy_reply(target_url, status, fixture_headers, fixture_body)
             return
 
-        safe, reason = is_safe_proxy_url(target_url)
-        if not safe:
-            self.send_response(403)
-            self.send_header('Content-Type', 'application/json')
-            self.end_headers()
-            self.wfile.write(json.dumps({'success': False, 'error': f"SSRF Blocked: {reason}"}).encode())
+        # Validation and connection use one resolution result. A failed pin
+        # must never fall back to urllib's unrestricted DNS or proxy handlers.
+        safe, reason, pinned_ip = resolve_pinned_proxy_ip(target_url)
+        if not safe or pinned_ip is None:
+            self._send_json(403, {'success': False, 'error': f"SSRF Blocked: {reason}"})
             return
 
         request_headers = {
-            'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1 InterOS/8.2',
+            'User-Agent': 'InterOS-DeviceStudio/1.0',
             'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
             'Accept-Language': 'en-US,en;q=0.9',
         }
@@ -4682,12 +4682,7 @@ class StudioAPIHandler(http.server.SimpleHTTPRequestHandler):
         # Pin the connection to the address the SSRF guard validated: the socket
         # reaches pinned_ip regardless of any second DNS answer, so a rebind
         # between the check above and this connect cannot reach loopback/metadata.
-        _safe, _reason, pinned_ip = resolve_pinned_proxy_ip(target_url)
-        if pinned_ip is not None:
-            opener = _browser_proxy_opener(pinned_ip)
-        else:
-            opener = urllib.request.build_opener(_ProxyRedirectPassthrough)
-            opener.add_handler(_ProxyTLSHandler(context=_PROXY_SSL_CONTEXT))
+        opener = _browser_proxy_opener(pinned_ip)
         try:
             response = opener.open(request, timeout=6)
         except urllib.error.HTTPError as error:
@@ -4752,7 +4747,7 @@ class StudioAPIHandler(http.server.SimpleHTTPRequestHandler):
 
         # Inject base tag and viewport so modern websites render CSS, images, and fonts correctly
         if 'html' in content_type.lower():
-            base_tag = f'<base href="{target_url}"><meta name="viewport" content="width=device-width, initial-scale=1.0">'
+            base_tag = f'<base href="{html.escape(target_url, quote=True)}"><meta name="viewport" content="width=device-width, initial-scale=1.0">'
             if '<head>' in text_content:
                 text_content = text_content.replace('<head>', f'<head>{base_tag}', 1)
             elif '<head ' in text_content:
@@ -4811,54 +4806,51 @@ class StudioAPIHandler(http.server.SimpleHTTPRequestHandler):
            request does not indicate cross-site browser navigation/document submission.
         """
         # 1. Host authority verification
-        host_hdr = self.headers.get('Host')
-        if not host_hdr:
+        host_values = self.headers.get_all('Host', [])
+        if len(host_values) != 1:
             return False
+        host_hdr = host_values[0]
         host_name, host_port = _parse_authority(host_hdr)
         if not host_name or not is_permitted_local_host(host_name):
             return False
         server_port = self._get_server_port()
-        if host_port is not None and host_port != server_port:
+        if (host_port if host_port is not None else 80) != server_port:
             return False
 
         # 2. Client address verification (must be loopback)
         client_ip = self.client_address[0] if hasattr(self, 'client_address') and self.client_address else None
-        if client_ip and not is_permitted_local_host(client_ip):
+        if not client_ip or not is_permitted_local_host(client_ip):
             return False
 
-        # 3. Origin header verification (when present)
-        origin = self.headers.get('Origin')
-        if origin is not None:
+        def matching_origin(value, allow_path=False):
+            if not value or any(ord(c) < 32 or ord(c) == 127 or c == '\\' for c in value):
+                return False
             try:
-                parsed_origin = urllib.parse.urlsplit(origin)
-            except ValueError:
-                return False
-            if parsed_origin.scheme not in ('http', 'https'):
-                return False
-            origin_host = parsed_origin.hostname
-            if not origin_host or not is_permitted_local_host(origin_host):
-                return False
-            origin_port = parsed_origin.port
-            if origin_port is None:
-                origin_port = 443 if parsed_origin.scheme == 'https' else 80
-            if origin_port != server_port:
+                parsed = urllib.parse.urlsplit(value)
+                if parsed.scheme not in ('http', 'https') or not parsed.hostname:
+                    return False
+                if parsed.username is not None or parsed.password is not None:
+                    return False
+                if not allow_path and (parsed.path or parsed.query or parsed.fragment):
+                    return False
+                port = parsed.port
+                if port is None:
+                    port = 443 if parsed.scheme == 'https' else 80
+                return (parsed.hostname == host_name and is_permitted_local_host(parsed.hostname)
+                        and port == server_port)
+            except (ValueError, IndexError):
                 return False
 
-        # 4. Referer header verification (when present)
-        referer = self.headers.get('Referer')
-        if referer:
-            try:
-                parsed_ref = urllib.parse.urlsplit(referer)
-                if parsed_ref.scheme in ('http', 'https'):
-                    ref_host = parsed_ref.hostname
-                    if ref_host and not is_permitted_local_host(ref_host):
-                        return False
-            except ValueError:
-                return False
-
-        # 5. Fetch metadata cross-site defense
+        # A different local port is a different origin, not a trusted caller.
+        origins = self.headers.get_all('Origin', [])
+        if len(origins) > 1 or (origins and not matching_origin(origins[0])):
+            return False
+        origin = origins[0] if origins else None
+        referers = self.headers.get_all('Referer', [])
+        if len(referers) > 1 or (referers and not matching_origin(referers[0], allow_path=True)):
+            return False
         sec_fetch_site = self.headers.get('Sec-Fetch-Site', '').strip().lower()
-        if sec_fetch_site == 'cross-site':
+        if sec_fetch_site in ('cross-site', 'same-site'):
             return False
 
         # 6. Deliberate missing-origin policy
@@ -5250,7 +5242,7 @@ class StudioAPIHandler(http.server.SimpleHTTPRequestHandler):
             #     fixture_name = local_fixture_target(target_url)
             #     ... 'X-Interos-Filename' travels with the bytes ...
             # Only after that local branch does the outbound check run:
-            #     safe, reason = is_safe_proxy_url(target_url)
+            #     safe, reason, pinned_ip = resolve_pinned_proxy_ip(target_url)
             self._handle_browser_proxy(parsed_path, 'GET', b'')
             return
 
@@ -5432,8 +5424,10 @@ class StudioAPIHandler(http.server.SimpleHTTPRequestHandler):
 
     def do_POST(self):
         if not self._origin_allowed():
-            self._drain_incoming_body_if_any()
+            self.close_connection = True
             self._send_json(403, {'success': False, 'error': 'Cross-origin request rejected'})
+            return
+        if not self._validate_body_framing():
             return
         parsed_path = urllib.parse.urlparse(self.path)
         if parsed_path.path in GET_ONLY_ROUTES or parsed_path.path == '/api/serial':
