@@ -35,6 +35,12 @@ pub fn load_elf(elf_data: &[u8]) -> Result<LoadedElf, &'static str> {
     if elf_data[5] != 1 {
         return Err("ELF is not little-endian");
     }
+    if elf_data[6] != 1
+        || u32::from_le_bytes(elf_data[20..24].try_into().unwrap()) != 1
+        || u16::from_le_bytes(elf_data[52..54].try_into().unwrap()) != 64
+    {
+        return Err("Unsupported ELF version or header size");
+    }
 
     let e_type = u16::from_le_bytes([elf_data[16], elf_data[17]]);
     if e_type != 2 {
@@ -85,6 +91,15 @@ pub fn load_elf(elf_data: &[u8]) -> Result<LoadedElf, &'static str> {
         .ok_or("Stack guard address underflow")?;
     let stack_guard_end = stack_top_addr + 65536 + 4096;
 
+    let budget = {
+        let allocator = crate::mmu::FRAME_ALLOCATOR.lock();
+        let total = allocator.total_frames;
+        let used = allocator.allocated_frames.saturating_sub(allocator.recycled_frames);
+        // Admission snapshot only; allocation itself still handles races and OOM.
+        total.saturating_sub(used).min(total - total / 4).saturating_mul(4096) as u64
+    };
+    preflight_load_segments(elf_data, e_phoff, e_phnum, e_entry, USER_CANONICAL_LIMIT, stack_guard_start, stack_guard_end,
+        USER_STACK_SIZE + 65536, budget)?;
     let mut aspace = UserAddressSpace::new().ok_or("Failed to create UserAddressSpace")?;
     let mut load_ranges: Vec<(u64, u64, bool, bool)> = Vec::new();
     let mut mapped_page_ranges: Vec<(u64, u64)> = Vec::new();
@@ -280,4 +295,130 @@ pub fn load_elf(elf_data: &[u8]) -> Result<LoadedElf, &'static str> {
         stack_top: stack_top_addr,
         address_space: aspace,
     })
+}
+
+// Validate all segment metadata before allocating or mapping any user frames.
+// The fixed table also bounds the work needed for page-overlap checks.
+fn preflight_load_segments(
+    data: &[u8],
+    phoff: usize,
+    phnum: usize,
+    entry: u64,
+    user_limit: u64,
+    guard_start: u64,
+    guard_end: u64,
+    stack_bytes: u64,
+    budget: u64,
+) -> Result<(), &'static str> {
+    if phnum == 0 || phnum > 128 || phoff < 64 {
+        return Err("Invalid program header count or offset");
+    }
+    let end = phoff.checked_add(phnum.checked_mul(56).ok_or("Program header size overflow")?)
+        .ok_or("Program header offset overflow")?;
+    if end > data.len() {
+        return Err("Program header table exceeds ELF file bounds");
+    }
+    let mut ranges = [(0u64, 0u64); 32];
+    let mut count = 0usize;
+    let mut bytes = stack_bytes;
+    let mut executable_entry = false;
+    for ph in data[phoff..end].chunks_exact(56) {
+        let kind = u32::from_le_bytes(ph[0..4].try_into().unwrap());
+        let flags = u32::from_le_bytes(ph[4..8].try_into().unwrap());
+        if kind == 3 || kind == 0x6474_e551 && flags & 1 != 0 {
+            return Err("Unsupported interpreter or executable stack");
+        }
+        if kind != 1 {
+            continue;
+        }
+        let offset = u64::from_le_bytes(ph[8..16].try_into().unwrap());
+        let start = u64::from_le_bytes(ph[16..24].try_into().unwrap());
+        let filesz = u64::from_le_bytes(ph[32..40].try_into().unwrap());
+        let memsz = u64::from_le_bytes(ph[40..48].try_into().unwrap());
+        let align = u64::from_le_bytes(ph[48..56].try_into().unwrap());
+        if filesz > memsz {
+            return Err("Segment file size exceeds memory size");
+        }
+        if memsz == 0 {
+            continue;
+        }
+        if offset.checked_add(filesz).map_or(true, |n| n > data.len() as u64) {
+            return Err("Segment file size exceeds ELF binary length");
+        }
+        if align > 1 && (!align.is_power_of_two() || start % align != offset % align) {
+            return Err("Invalid ELF segment alignment");
+        }
+        let finish = start.checked_add(memsz).ok_or("Segment memory range overflow")?;
+        if start < 4096 || finish > user_limit || flags & 3 == 3 {
+            return Err("Invalid segment range or W^X violation");
+        }
+        let page_start = start & !4095;
+        let page_end = finish.checked_add(4095).ok_or("Segment page alignment overflow")? & !4095;
+        if page_start < guard_end && page_end > guard_start {
+            return Err("ELF segment overlaps user stack or guard page");
+        }
+        if count == ranges.len() || ranges[..count].iter().any(|&(a, b)|
+            page_start < b && page_end > a)
+        {
+            return Err("Too many or overlapping ELF load segments");
+        }
+        ranges[count] = (page_start, page_end);
+        count += 1;
+        bytes = bytes.checked_add(page_end - page_start).ok_or("ELF memory budget overflow")?;
+        if bytes > budget {
+            return Err("userspace address-space limit exceeded");
+        }
+        if flags & 1 != 0 && entry >= start && entry < finish {
+            executable_entry = true;
+        }
+    }
+    if !executable_entry {
+        return Err("ELF entry point is not inside an executable segment");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod elf_preflight_tests {
+    use super::preflight_load_segments;
+
+    fn segment(data: &mut [u8], index: usize, start: u64, memsz: u64, flags: u32) {
+        let p = 64 + index * 56;
+        data[p..p+4].copy_from_slice(&1u32.to_le_bytes());
+        data[p+4..p+8].copy_from_slice(&flags.to_le_bytes());
+        data[p+16..p+24].copy_from_slice(&start.to_le_bytes());
+        data[p+40..p+48].copy_from_slice(&memsz.to_le_bytes());
+    }
+
+    fn validate(data: &[u8], count: usize, budget: u64) -> Result<(), &'static str> {
+        preflight_load_segments(data, 64, count, 0x1000, 0x100000,
+            0x80000, 0x90000, 4096, budget)
+    }
+
+    #[test]
+    fn validates_page_rounded_budget_and_permissions_before_loading() {
+        let mut data = [0u8; 176];
+        segment(&mut data, 0, 0x1000, 4096, 5);
+        assert_eq!(validate(&data, 1, 8192), Ok(()));
+        assert!(validate(&data, 1, 8191).is_err());
+        segment(&mut data, 1, 0x3001, 4096, 6);
+        assert!(validate(&data, 2, 16383).is_err());
+        assert_eq!(validate(&data, 2, 16384), Ok(()));
+        segment(&mut data, 1, 0x3001, 4096, 7);
+        assert!(validate(&data, 2, 65536).is_err());
+    }
+
+    #[test]
+    fn rejects_overlapping_pages_guard_and_malformed_empty_segment() {
+        let mut data = [0u8; 176];
+        segment(&mut data, 0, 0x1000, 1, 5);
+        segment(&mut data, 1, 0x1001, 1, 4);
+        assert!(validate(&data, 2, 65536).is_err());
+        segment(&mut data, 1, 0x80000, 4096, 6);
+        assert!(validate(&data, 2, 65536).is_err());
+        segment(&mut data, 1, 0x3000, 0, 4);
+        data[64+56+32..64+56+40].copy_from_slice(&1u64.to_le_bytes());
+        assert!(validate(&data, 2, 65536).is_err());
+        assert!(validate(&data, 129, u64::MAX).is_err());
+    }
 }
