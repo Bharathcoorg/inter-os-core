@@ -109,6 +109,7 @@ impl<'a> DocumentRecord<'a> {
         let provenance = parts.next()?;
         let length = parts.next()?.trim().parse::<u64>().ok()?;
         let mtime = parts.next()?.trim().parse::<u64>().ok()?;
+        if parts.next().is_some() || !path.starts_with('/') || mime.is_empty() || !matches!(provenance, "bytes" | "extension" | "unknown") { return None; }
         Some(DocumentRecord {
             id,
             path,
@@ -131,7 +132,8 @@ impl<'a> DocumentRecord<'a> {
 /// says how many records it can hold and the platform fills what it can.
 pub fn parse_index<'a>(buf: &'a [u8], out: &mut [DocumentRecord<'a>]) -> usize {
     let mut count = 0usize;
-    for line in buf.split(|byte| *byte == b'\n') {
+    for row in buf.split_inclusive(|byte| *byte == b'\n') {
+        let Some(line) = row.strip_suffix(b"\n") else { break; };
         if count >= out.len() {
             break;
         }
@@ -163,7 +165,8 @@ pub struct IntentHandler<'a> {
 /// Parses the registry's listing into a fixed array of handlers.
 pub fn parse_intents<'a>(buf: &'a [u8], out: &mut [IntentHandler<'a>]) -> usize {
     let mut count = 0usize;
-    for line in buf.split(|byte| *byte == b'\n') {
+    for row in buf.split_inclusive(|byte| *byte == b'\n') {
+        let Some(line) = row.strip_suffix(b"\n") else { break; };
         if count >= out.len() {
             break;
         }
@@ -183,6 +186,7 @@ pub fn parse_intents<'a>(buf: &'a [u8], out: &mut [IntentHandler<'a>]) -> usize 
         let Some(package_id) = parts.next() else {
             continue;
         };
+        if value.is_empty() || package_id.is_empty() || parts.next().is_some() { continue; }
         out[count] = IntentHandler {
             kind,
             value,
@@ -210,7 +214,7 @@ pub struct PendingIntent<'a> {
 /// Parses the pending intent's answer.
 pub fn parse_pending(buf: &[u8]) -> Option<PendingIntent<'_>> {
     let text = core::str::from_utf8(buf).ok()?;
-    let text = text.trim_end_matches('\n');
+    let text = text.strip_suffix('\n')?;
     if text.is_empty() {
         return None;
     }
@@ -218,7 +222,8 @@ pub fn parse_pending(buf: &[u8]) -> Option<PendingIntent<'_>> {
     let kind = IntentKind::from_str(parts.next()?)?;
     let value = parts.next()?;
     let payload = parts.next()?;
-    let token = parts.next().unwrap_or("0").trim().parse::<u64>().unwrap_or(0);
+    let token = parts.next()?.parse::<u64>().ok()?;
+    if token == 0 || value.is_empty() || parts.next().is_some() || text.contains('\n') { return None; }
     Some(PendingIntent {
         kind,
         value,
@@ -391,11 +396,12 @@ pub fn content_index_find_path<'a>(
 ) -> Option<DocumentRecord<'a>> {
     let n = content_index_query(QUERY_ALL, "", &mut *raw).ok()?;
     let text: &'a str = core::str::from_utf8(&raw[..n]).ok()?;
-    for line in text.split('\n') {
+    for row in text.split_inclusive('\n') {
+        let Some(line) = row.strip_suffix('\n') else { break; };
         if line.is_empty() {
             continue;
         }
-        let record = DocumentRecord::parse(line)?;
+        let Some(record) = DocumentRecord::parse(line) else { continue; };
         if record.path == path {
             return Some(record);
         }
@@ -486,6 +492,19 @@ mod tests {
     fn an_empty_pending_answer_is_no_intent() {
         assert!(parse_pending(b"").is_none());
         assert!(parse_pending(b"\n").is_none());
+    }
+
+    #[test]
+    fn incomplete_or_ambiguous_content_records_are_not_delivered() {
+        let mut records = [DocumentRecord {
+            id: 0, path: "", mime: "", provenance: "", length: 0, mtime: 0,
+        }; 2];
+        assert_eq!(parse_index(b"1111|/storage/a|text/plain|bytes|10|1\n2222|/storage/b|text/plain|bytes|20|2", &mut records), 1);
+        assert!(DocumentRecord::parse("1|/storage/a|text/plain|bytes|1|1|extra").is_none());
+        assert!(parse_pending(b"action|open|/storage/a|7").is_none());
+        assert!(parse_pending(b"action|open|/storage/a|invalid\n").is_none());
+        assert!(parse_pending(b"action|open|/storage/a|7|extra\n").is_none());
+        assert!(parse_pending(b"action|open|/storage/a|7\n").is_some());
     }
 
     #[test]
