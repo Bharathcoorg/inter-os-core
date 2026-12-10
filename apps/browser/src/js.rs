@@ -2300,12 +2300,16 @@ impl<'a> JsRuntime<'a> {
             ExprKind::Unary { op, expr } => {
                 let val = self.eval_expr(parser, *expr)?;
                 match op {
-                    UnOp::Neg => Ok(JsValue::Number(-val.to_number())),
+                    UnOp::Neg => val.to_number().checked_neg().map(JsValue::Number).ok_or(JsError::TypeError),
                     UnOp::Not => Ok(JsValue::Boolean(!val.to_bool())),
                 }
             }
             ExprKind::Binary { op, left, right } => {
                 let l = self.eval_expr(parser, *left)?;
+                // Logical operators return an operand and never evaluate a skipped branch.
+                if (*op == BinOp::And && !l.to_bool()) || (*op == BinOp::Or && l.to_bool()) {
+                    return Ok(l);
+                }
                 let r = self.eval_expr(parser, *right)?;
 
                 match op {
@@ -2327,7 +2331,7 @@ impl<'a> JsRuntime<'a> {
                         if rn == 0 {
                             Ok(JsValue::Number(0))
                         } else {
-                            Ok(JsValue::Number(l.to_number() / rn))
+                            l.to_number().checked_div(rn).map(JsValue::Number).ok_or(JsError::TypeError)
                         }
                     }
                     BinOp::Mod => {
@@ -2335,7 +2339,7 @@ impl<'a> JsRuntime<'a> {
                         if rn == 0 {
                             Ok(JsValue::Number(0))
                         } else {
-                            Ok(JsValue::Number(l.to_number() % rn))
+                            l.to_number().checked_rem(rn).map(JsValue::Number).ok_or(JsError::TypeError)
                         }
                     }
                     BinOp::EqEq => match (l, r) {
@@ -2356,8 +2360,7 @@ impl<'a> JsRuntime<'a> {
                     BinOp::LtEq => Ok(JsValue::Boolean(l.to_number() <= r.to_number())),
                     BinOp::Gt => Ok(JsValue::Boolean(l.to_number() > r.to_number())),
                     BinOp::GtEq => Ok(JsValue::Boolean(l.to_number() >= r.to_number())),
-                    BinOp::And => Ok(JsValue::Boolean(l.to_bool() && r.to_bool())),
-                    BinOp::Or => Ok(JsValue::Boolean(l.to_bool() || r.to_bool())),
+                    BinOp::And | BinOp::Or => Ok(r),
                 }
             }
             ExprKind::Member {
@@ -3706,6 +3709,24 @@ mod tests {
         let src = b"let a = 10; let b = 20; let c = a * b + 5;";
         let res = execute_script(src, &mut dom, 1000).expect("script succeeds");
         assert_eq!(res, JsValue::Number(205));
+    }
+
+    #[test]
+    fn logical_operators_short_circuit_and_return_operands() {
+        let mut dom = Dom::new();
+        assert_eq!(execute_script(b"0 && missingVariable;", &mut dom, 1000), Ok(JsValue::Number(0)));
+        assert_eq!(execute_script(b"'ready' || missingVariable;", &mut dom, 1000), Ok(JsValue::string_from_slice(b"ready")));
+        assert_eq!(execute_script(b"true && 42;", &mut dom, 1000), Ok(JsValue::Number(42)));
+        assert_eq!(execute_script(b"false || 17;", &mut dom, 1000), Ok(JsValue::Number(17)));
+        assert_eq!(execute_script(b"true && missingVariable;", &mut dom, 1000), Err(JsError::ReferenceError));
+    }
+
+    #[test]
+    fn integer_overflow_does_not_panic_the_script_runtime() {
+        let mut dom = Dom::new();
+        assert_eq!(execute_script(b"let n = -9223372036854775807 - 1; -n;", &mut dom, 1000), Err(JsError::TypeError));
+        assert_eq!(execute_script(b"let n = -9223372036854775807 - 1; n / -1;", &mut dom, 1000), Err(JsError::TypeError));
+        assert_eq!(execute_script(b"let n = -9223372036854775807 - 1; n % -1;", &mut dom, 1000), Err(JsError::TypeError));
     }
 
     #[test]
