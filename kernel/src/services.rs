@@ -802,36 +802,58 @@ fn start_locked(id: ServiceId, parent_id: TaskId) -> Result<TaskId, &'static str
             bail!("service dependency is not running");
         }
     }
-    let generation = SERVICE_RECORDS.try_lock().ok_or("service registry busy")?[id as usize].map(|r| r.generation.saturating_add(1)).unwrap_or(1);
+    let generation = match SERVICE_RECORDS.try_lock().ok_or("service registry busy")?[id as usize] {
+        Some(record) => record.generation.checked_add(1).ok_or("service generation exhausted")?,
+        None => 1,
+    };
     SERVICE_RECORDS.try_lock().ok_or("service registry busy")?[id as usize] = Some(ServiceRecord { id, task: TaskId(0), state: ServiceState::Starting, generation });
+    SERVICE_STARTED_AT[id as usize].store(crate::interrupts::get_system_ticks(), Ordering::Release);
     let task = match crate::task::user::spawn_userspace_service(id as u8, parent_id) {
         Ok(task) if task != TaskId(0) => task,
-        Ok(_) => bail!("service spawn returned no task"),
-        Err(reason) => bail!(reason),
+        Ok(_) => {
+            publish_failed_start(id, TaskId(0), generation);
+            bail!("service spawn returned no task");
+        }
+        Err(reason) => {
+            publish_failed_start(id, TaskId(0), generation);
+            bail!(reason);
+        }
     };
-    crate::ipc::IPC_ROUTER.try_lock().ok_or("ipc router busy")?.register_task(task);
+    // The scheduler registered the endpoint before publishing this task.
+    // Track the real identity before any further fallible setup.
+    SERVICE_RECORDS.lock()[id as usize] = Some(ServiceRecord { id, task, state: ServiceState::Starting, generation });
     let process = match crate::task::process::process_for_task(task) {
         Some(process) => process,
         None => {
-            let mut scheduler = SCHEDULER.try_lock().ok_or("scheduler busy")?;
-            let _ = scheduler.terminate_task(task, -1);
-            let _ = scheduler.reap_child(parent_id, task);
-            SERVICE_RECORDS.try_lock().ok_or("service registry busy")?[id as usize] = Some(ServiceRecord { id, task: TaskId(0), state: ServiceState::Failed, generation });
+            fail_spawned_service(id, parent_id, task, generation);
             bail!("service process identity missing");
         }
     };
     if crate::task::process::set_limits(process, resource_limits(id)).is_err() {
-        let mut scheduler = SCHEDULER.try_lock().ok_or("scheduler busy")?;
-        let _ = scheduler.terminate_task(task, -1);
-        let _ = scheduler.reap_child(parent_id, task);
-        SERVICE_RECORDS.try_lock().ok_or("service registry busy")?[id as usize] = Some(ServiceRecord { id, task: TaskId(0), state: ServiceState::Failed, generation });
+        fail_spawned_service(id, parent_id, task, generation);
         bail!("service resource limits rejected");
     }
     let now = crate::interrupts::get_system_ticks();
     SERVICE_HEARTBEATS[id as usize].store(now, Ordering::Release);
     SERVICE_STARTED_AT[id as usize].store(now, Ordering::Release);
-    SERVICE_RECORDS.try_lock().ok_or("service registry busy")?[id as usize] = Some(ServiceRecord { id, task, state: ServiceState::Running, generation });
+    SERVICE_RECORDS.lock()[id as usize] = Some(ServiceRecord { id, task, state: ServiceState::Running, generation });
     Ok(task)
+}
+
+// Called with lifecycle authority held, never with the scheduler guard held.
+fn publish_failed_start(id: ServiceId, task: TaskId, generation: u32) {
+    SERVICE_RECORDS.lock()[id as usize] = Some(ServiceRecord { id, task, state: ServiceState::Failed, generation });
+    SERVICE_FAILURES[id as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+// Keep the real task identity if termination or reaping cannot complete.
+fn fail_spawned_service(id: ServiceId, parent: TaskId, task: TaskId, generation: u32) {
+    let reaped = if let Some(mut scheduler) = SCHEDULER.try_lock() {
+        scheduler.terminate_task(task, -1).is_ok() && scheduler.reap_child(parent, task).is_ok()
+    } else {
+        false
+    };
+    publish_failed_start(id, if reaped { TaskId(0) } else { task }, generation);
 }
 
 /// Launches a previously verified signed service package through the authoritative
@@ -872,39 +894,39 @@ pub fn launch_verified_package(
         return Err("service not declared");
     }
 
-    let generation = existing.map(|r| r.generation.saturating_add(1)).unwrap_or(1);
+    let generation = match existing {
+        Some(record) => record.generation.checked_add(1).ok_or("service generation exhausted")?,
+        None => 1,
+    };
     SERVICE_RECORDS.try_lock().ok_or("service registry busy")?[id as usize] = Some(ServiceRecord { id, task: TaskId(0), state: ServiceState::Starting, generation });
+    SERVICE_STARTED_AT[id as usize].store(crate::interrupts::get_system_ticks(), Ordering::Release);
 
     let task = match crate::task::user::spawn_verified_rapp_process(manifest, payload, parent_id) {
         Ok(task) if task != TaskId(0) => task,
         _ => {
-            SERVICE_RECORDS.try_lock().ok_or("service registry busy")?[id as usize] = Some(ServiceRecord { id, task: TaskId(0), state: ServiceState::Failed, generation });
+            publish_failed_start(id, TaskId(0), generation);
             return Err("verified service package spawn failed");
         }
     };
 
-    crate::ipc::IPC_ROUTER.try_lock().ok_or("ipc router busy")?.register_task(task);
+    // The scheduler registered the endpoint before publishing this task.
+    // Track the real identity before any further fallible setup.
+    SERVICE_RECORDS.lock()[id as usize] = Some(ServiceRecord { id, task, state: ServiceState::Starting, generation });
     let process = match crate::task::process::process_for_task(task) {
         Some(process) => process,
         None => {
-            let mut scheduler = SCHEDULER.try_lock().ok_or("scheduler busy")?;
-            let _ = scheduler.terminate_task(task, -1);
-            let _ = scheduler.reap_child(parent_id, task);
-            SERVICE_RECORDS.try_lock().ok_or("service registry busy")?[id as usize] = Some(ServiceRecord { id, task: TaskId(0), state: ServiceState::Failed, generation });
+            fail_spawned_service(id, parent_id, task, generation);
             return Err("service process identity missing");
         }
     };
     if crate::task::process::set_limits(process, resource_limits(id)).is_err() {
-        let mut scheduler = SCHEDULER.try_lock().ok_or("scheduler busy")?;
-        let _ = scheduler.terminate_task(task, -1);
-        let _ = scheduler.reap_child(parent_id, task);
-        SERVICE_RECORDS.try_lock().ok_or("service registry busy")?[id as usize] = Some(ServiceRecord { id, task: TaskId(0), state: ServiceState::Failed, generation });
+        fail_spawned_service(id, parent_id, task, generation);
         return Err("service resource limits rejected");
     }
     SERVICE_HEARTBEATS[id as usize].store(crate::interrupts::get_system_ticks(), Ordering::Release);
     // Reuse the generation computed for the Starting transition; a successful
     // launch is one lifecycle transition, not a second generation bump.
-    SERVICE_RECORDS.try_lock().ok_or("service registry busy")?[id as usize] = Some(ServiceRecord { id, task, state: ServiceState::Running, generation });
+    SERVICE_RECORDS.lock()[id as usize] = Some(ServiceRecord { id, task, state: ServiceState::Running, generation });
     Ok(task)
 }
 
@@ -934,13 +956,15 @@ pub fn stop(id: ServiceId, parent_id: TaskId) -> Result<(), &'static str> {
     }
     let termination_result = {
         let mut scheduler = SCHEDULER.try_lock().ok_or("scheduler busy")?;
-        let result = scheduler.terminate_task(service_task, 0);
-        if result.is_ok() { let _ = scheduler.reap_child(parent_id, record.task); }
-        result
+        scheduler.terminate_task(service_task, 0)
+            .and_then(|_| scheduler.reap_child(parent_id, record.task).map(|_| ()))
     };
-    termination_result.map_err(|_| "service termination failed")?;
-    let generation = record.generation.saturating_add(1);
-    SERVICE_RECORDS.try_lock().ok_or("service registry busy")?[id as usize] = Some(ServiceRecord { id, task: TaskId(0), state: ServiceState::Stopped, generation });
+    if termination_result.is_err() {
+        publish_failed_start(id, service_task, record.generation);
+        return Err("service termination or reaping failed");
+    }
+    // A generation identifies an incarnation, and increments only on start.
+    SERVICE_RECORDS.lock()[id as usize] = Some(ServiceRecord { id, task: TaskId(0), state: ServiceState::Stopped, generation: record.generation });
     Ok(())
 }
 
@@ -1038,7 +1062,9 @@ pub fn heartbeat_for_task(id: ServiceId, task_id: TaskId) -> Result<(), &'static
         };
         record
     };
-    if record.task != task_id {
+    if record.task != task_id || task_id == TaskId(0)
+        || !matches!(record.state, ServiceState::Running | ServiceState::Failed)
+    {
         note_heartbeat_refusal(
             id,
             REFUSAL_TASK_MISMATCH,
@@ -1064,25 +1090,19 @@ pub fn heartbeat_for_task(id: ServiceId, task_id: TaskId) -> Result<(), &'static
         );
         return Err("service task is not live");
     }
+    let Some(mut records) = SERVICE_RECORDS.try_lock() else {
+        note_heartbeat_refusal(id, REFUSAL_REGISTRY_BUSY, "registry busy during heartbeat publication");
+        return Err("service registry busy");
+    };
+    let current = records[id as usize].ok_or("service not declared")?;
+    if current.task != task_id || current.generation != record.generation
+        || !matches!(current.state, ServiceState::Running | ServiceState::Failed)
+    {
+        return Err("service incarnation changed");
+    }
     SERVICE_HEARTBEATS[id as usize].store(crate::interrupts::get_system_ticks(), Ordering::Release);
-    if record.state == ServiceState::Failed {
-        // WHY the revival is best-effort and not an error: the report itself has
-        // landed, and the record catches up on the next report. Reporting a
-        // failure here would tell the worker its report was lost when the only
-        // thing lost was the state transition.
-        match SERVICE_RECORDS.try_lock() {
-            Some(mut records) => {
-                records[id as usize] =
-                    Some(ServiceRecord { id, task: task_id, state: ServiceState::Running, generation: record.generation });
-            }
-            None => {
-                note_heartbeat_refusal(
-                    id,
-                    REFUSAL_REGISTRY_BUSY,
-                    "the registry was busy when the record was to be revived",
-                );
-            }
-        }
+    if current.state == ServiceState::Failed {
+        records[id as usize] = Some(ServiceRecord { state: ServiceState::Running, ..current });
     }
     Ok(())
 }
@@ -1126,7 +1146,7 @@ pub fn heartbeat_as_supervisor(id: ServiceId) -> Result<(), &'static str> {
         };
         record
     };
-    if record.state == ServiceState::Failed {
+    if record.state != ServiceState::Running || record.task == TaskId(0) {
         note_heartbeat_refusal(
             id,
             REFUSAL_NOT_RUNNING,
@@ -1441,13 +1461,13 @@ pub fn recover_failed(id: ServiceId, parent_id: TaskId) -> Result<(), &'static s
         }
         drop(scheduler);
         let mut scheduler = SCHEDULER.try_lock().ok_or("scheduler busy")?;
-        let _ = scheduler.reap_child(parent_id, record.task);
+        scheduler.reap_child(parent_id, record.task).map_err(|_| "failed service reaping failed")?;
     }
     // Consume one bounded recovery attempt only after ownership and terminal-state
     // checks succeed. A rejected cross-parent recovery must not penalize PID1's
     // retry budget.
     SERVICE_RETRY_AFTER[idx].store(now.saturating_add(SERVICE_RESTART_BACKOFF_TICKS), Ordering::Release);
-    SERVICE_RECORDS.try_lock().ok_or("service registry busy")?[idx] = Some(ServiceRecord { id, task: TaskId(0), state: ServiceState::Declared, generation: record.generation });
+    SERVICE_RECORDS.lock()[idx] = Some(ServiceRecord { id, task: TaskId(0), state: ServiceState::Declared, generation: record.generation });
     start_locked(id, parent_id).map(|_| ())
 }
 

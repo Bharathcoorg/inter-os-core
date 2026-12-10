@@ -246,6 +246,7 @@ fn start_internal(id: u8) -> Result<u32, ()> {
                 return Err(());
             }
 
+            let next_gen = svc.generation.load(Ordering::Acquire).checked_add(1).ok_or(())?;
             let transitioned = svc.state.compare_exchange(
                 cur,
                 ServiceState::Starting as u8,
@@ -327,7 +328,6 @@ fn start_internal(id: u8) -> Result<u32, ()> {
             if id == 10 || id == 3 { // launcher and storaged
                 let _ = caps.mint(crate::capability::CapabilityType::TimerTickRead, crate::capability::Rights::READ, None);
             }
-            let next_gen = svc.generation.load(Ordering::Acquire).wrapping_add(1).max(1);
             let tid = sched.spawn_service_process(svc.id as u8, next_gen, img.name, loaded.entry_point, loaded.stack_top, Some(loaded.address_space), caps);
             if tid == 0 {
                 drop(sched);
@@ -401,6 +401,9 @@ pub fn stop(id: u8) -> Result<(), ()> {
 /// Publishes a heartbeat for a registered service, validating both caller PID and incarnation generation.
 /// Rejects unvalidated calls (generation == 0) or incarnation mismatches to prevent zombie heartbeats.
 pub fn heartbeat(caller_pid: u32, generation: u32) -> Result<(), ()> {
+    // Lifecycle operations publish PID, generation and state together under
+    // this lock. A late heartbeat must never overwrite a replacement worker.
+    let _lifecycle = SERVICE_LIFECYCLE_LOCK.try_lock().ok_or(())?;
     if caller_pid == 0 || caller_pid == crate::task::INVALID_PID || generation == 0 {
         return Err(());
     }
@@ -411,7 +414,7 @@ pub fn heartbeat(caller_pid: u32, generation: u32) -> Result<(), ()> {
     for svc in &SERVICES {
         if svc.pid.load(Ordering::Acquire) == caller_pid {
             let cur_state = svc.state.load(Ordering::Acquire);
-            if cur_state == ServiceState::Stopped as u8 || cur_state == ServiceState::Crashed as u8 {
+            if cur_state != ServiceState::Running as u8 && cur_state != ServiceState::Degraded as u8 {
                 return Err(());
             }
             let actual_gen = svc.generation.load(Ordering::Acquire);
