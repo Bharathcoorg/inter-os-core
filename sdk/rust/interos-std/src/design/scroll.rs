@@ -40,6 +40,11 @@ impl ScrollState {
 
     #[inline]
     pub fn apply_drag(&mut self, dy: i32) {
+        self.stop_fling();
+        self.move_by(dy);
+    }
+
+    fn move_by(&mut self, dy: i32) {
         if dy < 0 {
             self.offset = self.offset.saturating_add(dy.unsigned_abs() as usize);
         } else {
@@ -85,7 +90,7 @@ impl ScrollState {
         self.subpixel_y = (accum % 1000) as i32;
         if step_px != 0 {
             let prev_offset = self.offset;
-            self.apply_drag(step_px);
+            self.move_by(step_px);
             if self.offset == prev_offset {
                 // Reached boundary, halt fling
                 self.velocity_y = 0;
@@ -153,6 +158,17 @@ mod tests {
     fn test_thumb_none_when_content_fits() {
         let scroll = ScrollState::new(300, 500, 0);
         assert_eq!(scroll.thumb_rect(0, 400, 20), None);
+    }
+
+    #[test]
+    fn direct_drag_cancels_prior_inertia_without_cancelling_fling_ticks() {
+        let mut scroll = ScrollState::new(2000, 500, 100);
+        scroll.start_fling(-30);
+        assert!(scroll.step_fling());
+        assert!(scroll.is_flinging());
+        scroll.apply_drag(20);
+        assert!(!scroll.is_flinging());
+        assert!(!scroll.step_fling());
     }
 
     #[test]

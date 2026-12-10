@@ -419,6 +419,7 @@ impl InterWebView {
                 self.line_count = 0;
                 self.title_len = 0;
                 self.scroll.offset = 0;
+                self.scroll.stop_fling();
                 let text_str = core::str::from_utf8(body).unwrap_or("");
                 for line in text_str.lines() {
                     if self.line_count >= MAX_TEXT_LINES {
@@ -442,6 +443,7 @@ impl InterWebView {
         self.line_count = 0;
         self.title_len = 0;
         self.scroll.offset = 0;
+        self.scroll.stop_fling();
 
         // Extract title tag
         if let Some(t_start) = html.find("<title>") {
