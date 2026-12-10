@@ -14,6 +14,63 @@ use crate::capability::{CapabilityTable, CapabilityType, Rights};
 
 pub const MAX_FD_PER_TASK: usize = 16;
 pub const FILE_STAT_BYTES: usize = 96;
+const MAX_PATH_BYTES: usize = 255;
+const SNAPSHOT_BYTES: usize = 64 * 1024;
+const MAX_SNAPSHOT_NODES: usize = 1024;
+
+fn valid_path(path: &str) -> bool {
+    path == "/" || (path.starts_with('/') && path.len() <= MAX_PATH_BYTES
+        && !path.bytes().any(|b| b.is_ascii_control() || b == b'\\')
+        && path[1..].split('/').all(|part| !part.is_empty() && part != "." && part != ".."))
+}
+
+fn protected_path(path: &str) -> bool {
+    path == "/" || path == "/system" || path.starts_with("/system/")
+        || path == "/dev" || path.starts_with("/dev/")
+        || path.starts_with("/data/.vfs.")
+}
+
+/// Validate the entire journal record before changing the namespace.
+fn decode_snapshot(buf: &[u8]) -> Result<Vec<(&str, bool, &[u8])>, i64> {
+    if buf.len() < 6 || buf.len() > SNAPSHOT_BYTES || &buf[..4] != b"DTA1" {
+        return Err(-5);
+    }
+    let count = u16::from_le_bytes([buf[4], buf[5]]) as usize;
+    if count > MAX_SNAPSHOT_NODES { return Err(-5); }
+    let mut records: Vec<(&str, bool, &[u8])> = Vec::new();
+    let mut pos = 6usize;
+    for _ in 0..count {
+        let header = buf.get(pos..pos + 2).ok_or(-5i64)?;
+        let plen = u16::from_le_bytes([header[0], header[1]]) as usize;
+        pos += 2;
+        let path = core::str::from_utf8(buf.get(pos..pos + plen).ok_or(-5i64)?)
+            .map_err(|_| -5i64)?;
+        if !valid_path(path) || !Vfs::is_persistent_path(path) || protected_path(path) {
+            return Err(-5);
+        }
+        pos += plen;
+        let raw = u32::from_le_bytes(buf.get(pos..pos + 4).ok_or(-5i64)?
+            .try_into().map_err(|_| -5i64)?);
+        pos += 4;
+        let is_dir = raw & 0x2000_0000 != 0;
+        let dlen = (raw & 0x1fff_ffff) as usize;
+        if raw & 0xc000_0000 != 0 || (is_dir && dlen != 0) {
+            return Err(-5);
+        }
+        let bytes = buf.get(pos..pos + dlen).ok_or(-5i64)?;
+        pos += dlen;
+        for &(old, old_dir, _) in &records {
+            let child_of_old = path.strip_prefix(old).is_some_and(|tail| tail.starts_with('/'));
+            let old_child_of_new = old.strip_prefix(path).is_some_and(|tail| tail.starts_with('/'));
+            if old == path || (child_of_old && !old_dir) || (old_child_of_new && !is_dir) {
+                return Err(-5);
+            }
+        }
+        records.push((path, is_dir, bytes));
+    }
+    if pos != buf.len() { return Err(-5); }
+    Ok(records)
+}
 
 #[derive(Clone)]
 pub struct VfsNode {
@@ -102,7 +159,7 @@ impl Vfs {
             uid: 0,
             gid: 0,
             mode: 0o755,
-            mtime: 1700000000,
+            mtime: 0,
             file_type: 3, // Directory
             read_only: false,
         });
@@ -119,7 +176,7 @@ impl Vfs {
             uid: 0,
             gid: 0,
             mode: 0o644,
-            mtime: 1700000000,
+            mtime: 0,
             file_type: 2, // ReadOnlySystem
             read_only: true,
         });
@@ -136,7 +193,7 @@ impl Vfs {
             uid: 0,
             gid: 0,
             mode: 0o644,
-            mtime: 1700000000,
+            mtime: 0,
             file_type: 1, // RegularFile
             read_only: true,
         });
@@ -144,7 +201,17 @@ impl Vfs {
 
     pub fn open(&mut self, task_id: u32, path: &str, rights: u32, caps: &CapabilityTable) -> Result<u32, i64> {
         self.ensure_initialized();
+        if !valid_path(path) || rights == 0 || rights & !3 != 0 { return Err(-22); }
         let is_write = (rights & 2) != 0;
+        if is_write && protected_path(path) { return Err(-30); }
+        if self.descriptors.get(&task_id).is_some_and(|fds| fds.len() >= MAX_FD_PER_TASK) {
+            return Err(-24);
+        }
+        let fd = self.next_fd.get(&task_id).copied().unwrap_or(3);
+        let next_fd = fd.checked_add(1).ok_or(-24i64)?;
+        if self.descriptors.get(&task_id).is_some_and(|fds| fds.contains_key(&fd)) {
+            return Err(-24);
+        }
         if is_write {
             if caps.check(CapabilityType::FileSystemWrite, Rights::WRITE).is_err() {
                 return Err(-13); // -EACCES
@@ -157,18 +224,20 @@ impl Vfs {
             }
         }
 
-        let node = if let Some(n) = self.nodes.get(path) {
+        let inode = if let Some(n) = self.nodes.get(path) {
             if n.is_dir {
                 return Err(-21); // -EISDIR
             }
             if is_write && n.read_only {
                 return Err(-30); // -EROFS
             }
-            n.clone()
+            n.inode
         } else {
             if is_write {
+                self.validate_parent_dirs(path)?;
+                self.ensure_parents(path);
                 let inode = self.next_inode;
-                self.next_inode += 1;
+                self.next_inode = inode.checked_add(1).ok_or(-28i64)?;
                 let new_node = VfsNode {
                     inode,
                     path: path.to_string(),
@@ -177,32 +246,20 @@ impl Vfs {
                     uid: task_id,
                     gid: 0,
                     mode: 0o644,
-                    mtime: 1700000000,
+                    mtime: 0,
                     file_type: 1,
                     read_only: false,
                 };
-                self.nodes.insert(path.to_string(), new_node.clone());
-                new_node
+                self.nodes.insert(path.to_string(), new_node);
+                inode
             } else {
                 return Err(-2); // -ENOENT
             }
         };
 
-        let task_fds = self.descriptors.entry(task_id).or_insert_with(BTreeMap::new);
-        if task_fds.len() >= MAX_FD_PER_TASK {
-            return Err(-24); // -EMFILE
-        }
-        let fd_counter = self.next_fd.entry(task_id).or_insert(3);
-        let fd = *fd_counter;
-        *fd_counter = fd_counter.wrapping_add(1);
-        if *fd_counter < 3 {
-            *fd_counter = 3;
-        }
-
-        task_fds.insert(fd, OpenFile {
-            inode: node.inode,
-            offset: 0,
-            is_write,
+        self.next_fd.insert(task_id, next_fd);
+        self.descriptors.entry(task_id).or_insert_with(BTreeMap::new).insert(fd, OpenFile {
+            inode, offset: 0, is_write,
         });
         Ok(fd)
     }
@@ -265,19 +322,38 @@ impl Vfs {
         if node.read_only {
             return Err(-30); // -EROFS
         }
-        if offset + buf.len() > node.data.len() {
-            node.data.resize(offset + buf.len(), 0);
+        let end = offset.checked_add(buf.len()).ok_or(-27i64)?;
+        if end > SNAPSHOT_BYTES { return Err(-27); }
+        if end > node.data.len() {
+            node.data.try_reserve(end - node.data.len()).map_err(|_| -12i64)?;
+            node.data.resize(end, 0);
         }
-        node.data[offset..offset + buf.len()].copy_from_slice(buf);
-        open_file.offset += buf.len();
+        node.data[offset..end].copy_from_slice(buf);
+        open_file.offset = end;
         Ok(buf.len())
     }
 
     pub fn close(&mut self, task_id: u32, fd: u32) -> Result<(), i64> {
         let task_fds = self.descriptors.get_mut(&task_id).ok_or(-9i64)?;
         let open_file = task_fds.remove(&fd).ok_or(-9i64)?;
+        if task_fds.is_empty() { self.descriptors.remove(&task_id); }
         if open_file.is_write {
-            let _ = self.sync();
+            self.sync()?;
+        }
+        Ok(())
+    }
+
+    /// Drop file handles and descriptor state after the task has stopped.
+    pub fn cleanup_task(&mut self, task_id: u32) {
+        self.descriptors.remove(&task_id);
+        self.next_fd.remove(&task_id);
+    }
+
+    fn validate_parent_dirs(&self, path: &str) -> Result<(), i64> {
+        for (idx, _) in path.match_indices('/').skip(1) {
+            if self.nodes.get(&path[..idx]).is_some_and(|node| !node.is_dir) {
+                return Err(-20);
+            }
         }
         Ok(())
     }
@@ -303,6 +379,12 @@ impl Vfs {
 
     pub fn create_file(&mut self, path: &str, content: &[u8], read_only: bool) -> Result<u64, i64> {
         self.ensure_initialized();
+        if !valid_path(path) || path == "/" { return Err(-22); }
+        if content.len() > SNAPSHOT_BYTES && !read_only { return Err(-27); }
+        if self.nodes.get(path).is_some_and(|node| node.read_only || node.is_dir) {
+            return Err(-30);
+        }
+        self.validate_parent_dirs(path)?;
         self.ensure_parents(path);
         let inode = self.next_inode;
         self.next_inode += 1;
@@ -316,19 +398,22 @@ impl Vfs {
                 uid: 0,
                 gid: 0,
                 mode: if read_only { 0o444 } else { 0o644 },
-                mtime: 1700000000,
+                mtime: 0,
                 file_type: 1,
                 read_only,
             },
         );
         if Self::is_persistent_path(path) {
-            let _ = self.sync();
+            self.sync()?;
         }
         Ok(inode)
     }
 
     pub fn mkdir(&mut self, path: &str, caps: &CapabilityTable) -> Result<u64, i64> {
         self.ensure_initialized();
+        if !valid_path(path) { return Err(-22); }
+        if protected_path(path) { return Err(-30); }
+        self.validate_parent_dirs(path)?;
         if caps.check(CapabilityType::FileSystemWrite, Rights::WRITE).is_err() {
             return Err(-13); // -EACCES
         }
@@ -348,19 +433,21 @@ impl Vfs {
                 uid: 0,
                 gid: 0,
                 mode: 0o755,
-                mtime: 1700000000,
+                mtime: 0,
                 file_type: 3,
                 read_only: false,
             },
         );
         if Self::is_persistent_path(path) {
-            let _ = self.sync();
+            self.sync()?;
         }
         Ok(inode)
     }
 
     pub fn unlink(&mut self, path: &str, caps: &CapabilityTable) -> Result<(), i64> {
         self.ensure_initialized();
+        if !valid_path(path) { return Err(-22); }
+        if protected_path(path) { return Err(-30); }
         if caps.check(CapabilityType::FileSystemWrite, Rights::WRITE).is_err() {
             return Err(-13); // -EACCES
         }
@@ -373,13 +460,15 @@ impl Vfs {
         }
         self.nodes.remove(path);
         if Self::is_persistent_path(path) {
-            let _ = self.sync();
+            self.sync()?;
         }
         Ok(())
     }
 
     pub fn stat(&mut self, path: &str, out: &mut [u8], caps: &CapabilityTable) -> Result<usize, i64> {
         self.ensure_initialized();
+        let path = if path == "/" { path } else { path.trim_end_matches('/') };
+        if !valid_path(path) { return Err(-22); }
         if caps.check(CapabilityType::FileSystemRead, Rights::READ).is_err()
             && caps.check(CapabilityType::FileSystemWrite, Rights::READ).is_err()
         {
@@ -407,11 +496,14 @@ impl Vfs {
 
     pub fn list(&mut self, path: &str, out: &mut [u8], caps: &CapabilityTable) -> Result<usize, i64> {
         self.ensure_initialized();
+        let path = if path == "/" { path } else { path.trim_end_matches('/') };
+        if !valid_path(path) { return Err(-22); }
         if caps.check(CapabilityType::FileSystemRead, Rights::READ).is_err()
             && caps.check(CapabilityType::FileSystemWrite, Rights::READ).is_err()
         {
             return Err(-13); // -EACCES
         }
+        if !self.nodes.get(path).ok_or(-2i64)?.is_dir { return Err(-20); }
         let mut prefix = path.to_string();
         if !prefix.ends_with('/') {
             prefix.push('/');
@@ -449,14 +541,15 @@ impl Vfs {
                 continue;
             }
             let p_bytes = path.as_bytes();
-            if p_bytes.len() > 255 {
-                continue;
+            if !valid_path(path) || count as usize >= MAX_SNAPSHOT_NODES {
+                return Err(-28);
             }
             let is_dir = node.is_dir;
             let d_len = if is_dir { 0 } else { node.data.len() };
             let marked_len = (d_len as u32) | if is_dir { 0x2000_0000 } else { 0 };
-            if pos + 2 + p_bytes.len() + 4 + d_len > buf.len() {
-                break;
+            if d_len > SNAPSHOT_BYTES || pos + 2 + p_bytes.len() + 4 + d_len > buf.len() {
+                // Keep the previous complete generation; never commit a prefix.
+                return Err(-28);
             }
             buf[pos..pos + 2].copy_from_slice(&(p_bytes.len() as u16).to_le_bytes());
             pos += 2;
@@ -503,66 +596,34 @@ impl Vfs {
                     return;
                 }
             };
-        if len < 6 || &buf[..4] != b"DTA1" {
-            crate::println!(
-                "[VFS RESTORE] Invalid data snapshot header magic in journal generation {}.",
-                gen
-            );
+        let records = match buf.get(..len).ok_or(-5i64).and_then(decode_snapshot) {
+            Ok(records) => records,
+            Err(_) => {
+                crate::println!("[VFS RESTORE] Refused malformed snapshot generation {}.", gen);
+                return;
+            }
+        };
+        // Preflight conflicts with existing platform nodes, including parents.
+        if records.iter().any(|(path, is_dir, _)| {
+            self.validate_parent_dirs(path).is_err()
+                || self.nodes.get(*path).is_some_and(|n| n.read_only || n.is_dir != *is_dir)
+        }) {
+            crate::println!("[VFS RESTORE] Refused conflicting snapshot generation {}.", gen);
             return;
         }
-        let count = u16::from_le_bytes([buf[4], buf[5]]) as usize;
-        let mut pos = 6usize;
         let mut restored = 0usize;
-        for _ in 0..count {
-            if pos + 2 > len {
-                break;
-            }
-            let plen = u16::from_le_bytes([buf[pos], buf[pos + 1]]) as usize;
-            pos += 2;
-            if plen == 0 || plen > 255 || pos + plen + 4 > len {
-                break;
-            }
-            let path = match core::str::from_utf8(&buf[pos..pos + plen]).ok() {
-                Some(v) => v,
-                None => break,
-            };
-            pos += plen;
-            let raw = u32::from_le_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]);
-            pos += 4;
-            let is_dir = (raw & 0x2000_0000) != 0 || path.ends_with('/');
-            let dlen = (raw & 0x1fff_ffff) as usize;
-            if !is_dir && (dlen > 64 * 1024 || pos + dlen > len) {
-                break;
-            }
-            if !Self::is_persistent_path(path) {
-                if !is_dir {
-                    pos += dlen;
-                }
-                continue;
-            }
+        for (path, is_dir, file_bytes) in records {
+            self.ensure_parents(path);
             if is_dir {
-                self.mkdir_internal(path);
+                if !self.nodes.contains_key(path) { self.mkdir_internal(path); }
             } else {
-                let file_bytes = &buf[pos..pos + dlen];
-                self.ensure_parents(path);
                 let inode = self.next_inode;
                 self.next_inode += 1;
-                self.nodes.insert(
-                    path.to_string(),
-                    VfsNode {
-                        inode,
-                        path: path.to_string(),
-                        data: file_bytes.to_vec(),
-                        is_dir: false,
-                        uid: 0,
-                        gid: 0,
-                        mode: 0o644,
-                        mtime: 1700000000,
-                        file_type: 1,
-                        read_only: false,
-                    },
-                );
-                pos += dlen;
+                self.nodes.insert(path.to_string(), VfsNode {
+                    inode, path: path.to_string(), data: file_bytes.to_vec(),
+                    is_dir: false, uid: 0, gid: 0, mode: 0o644,
+                    mtime: 0, file_type: 1, read_only: false,
+                });
             }
             restored += 1;
         }
@@ -585,3 +646,48 @@ impl Vfs {
 }
 
 pub static GLOBAL_VFS: Mutex<Vfs> = Mutex::new(Vfs::empty());
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(buf: &mut Vec<u8>, path: &str, data: &[u8]) {
+        buf.extend_from_slice(&(path.len() as u16).to_le_bytes());
+        buf.extend_from_slice(path.as_bytes());
+        buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        buf.extend_from_slice(data);
+    }
+
+    #[test]
+    fn rejects_incomplete_duplicate_and_conflicting_snapshots() {
+        let mut bytes = b"DTA1\x02\x00".to_vec();
+        record(&mut bytes, "/data/a", b"one");
+        assert!(decode_snapshot(&bytes).is_err());
+        record(&mut bytes, "/data/a/b", b"two");
+        assert!(decode_snapshot(&bytes).is_err());
+        let mut bytes = b"DTA1\x02\x00".to_vec();
+        record(&mut bytes, "/data/a", b"one");
+        record(&mut bytes, "/data/a", b"two");
+        assert!(decode_snapshot(&bytes).is_err());
+        let mut bytes = b"DTA1\x01\x00".to_vec();
+        record(&mut bytes, "/data/a", b"one");
+        assert_eq!(decode_snapshot(&bytes).unwrap(), alloc::vec![("/data/a", false, &b"one"[..])]);
+        bytes.push(0);
+        assert!(decode_snapshot(&bytes).is_err());
+    }
+
+    #[test]
+    fn validates_canonical_paths_and_cleans_task_descriptors() {
+        for path in ["relative", "/data/../system", "/data//a", "/data/./a", "/data/a\n"] {
+            assert!(!valid_path(path));
+        }
+        assert!(valid_path("/data/a"));
+        assert!(protected_path("/system/etc/new"));
+        let mut vfs = Vfs::empty();
+        vfs.next_fd.insert(7, 42);
+        vfs.descriptors.entry(7).or_default().insert(41, OpenFile { inode: 1, offset: 0, is_write: false });
+        vfs.cleanup_task(7);
+        assert!(!vfs.next_fd.contains_key(&7));
+        assert!(!vfs.descriptors.contains_key(&7));
+    }
+}

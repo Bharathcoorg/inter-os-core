@@ -480,9 +480,10 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
                 kprintln!("[OK] Cross-Boot VFS Persistence: restored marker file intact from storage media.");
             }
         } else {
-            let _ = vfs.create_file(test_path, expected, false);
-            let _ = vfs.sync();
-            kprintln!("[OK] Cross-Boot VFS Persistence: committed initial marker file to storage media.");
+            match vfs.create_file(test_path, expected, false).and_then(|_| vfs.sync()) {
+                Ok(()) => kprintln!("[OK] Cross-Boot VFS Persistence: committed initial marker file to storage media."),
+                Err(err) => kprintln!("[WARN] Cross-Boot VFS Persistence: marker commit failed: {}.", err),
+            }
         }
     }
 

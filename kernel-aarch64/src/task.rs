@@ -918,6 +918,7 @@ impl Scheduler {
             removed.id
         );
         crate::ipc::IPC_ROUTER.lock().unregister_task(removed.id);
+        crate::vfs::GLOBAL_VFS.lock().cleanup_task(removed.id);
         crate::display::SURFACE_MANAGER
             .lock()
             .destroy_surfaces_owned_by(removed.id);

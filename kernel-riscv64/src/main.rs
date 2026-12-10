@@ -132,9 +132,10 @@ pub extern "C" fn kmain(hart_id: usize, dtb_addr: usize) -> ! {
                 println!("[OK] Cross-Boot VFS Persistence: restored marker file intact from storage media.");
             }
         } else {
-            let _ = vfs.create_file(test_path, expected, false);
-            let _ = vfs.sync();
-            println!("[OK] Cross-Boot VFS Persistence: committed initial marker file to storage media.");
+            match vfs.create_file(test_path, expected, false).and_then(|_| vfs.sync()) {
+                Ok(()) => println!("[OK] Cross-Boot VFS Persistence: committed initial marker file to storage media."),
+                Err(err) => println!("[WARN] Cross-Boot VFS Persistence: marker commit failed: {}.", err),
+            }
         }
     }
     pcie::probe_and_init_display();

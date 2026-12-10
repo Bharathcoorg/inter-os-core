@@ -464,6 +464,7 @@ impl Scheduler {
         let removed = self.remove_task_at(pos);
         crate::println!("[REAP] Reclaimed user address space and frames for PID {}", removed.id);
         crate::ipc::IPC_ROUTER.lock().unregister_task(removed.id);
+        crate::vfs::GLOBAL_VFS.lock().cleanup_task(removed.id);
         crate::display::SURFACE_MANAGER.lock().destroy_surfaces_owned_by(removed.id);
         crate::input_queue::INPUT_QUEUE.lock().clear_for_task(removed.id);
         Ok(handle.exit_code)
