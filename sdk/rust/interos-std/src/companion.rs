@@ -2405,14 +2405,12 @@ impl CompanionState {
         // Encrypt scratch plaintext into out_buf[64..64+pt_len] via keystored
         let (header_part, rest) = out_buf.split_at_mut(hdr_len);
         let (ct_part, _tag_part) = rest.split_at_mut(pt_len);
-        let tag = crate::keystore::keystore_encrypt(
-            keystored_task,
-            handle,
-            nonce,
-            &header_part[..44],
-            &scratch[..pt_len],
-            ct_part,
-        ).map_err(|_| ())?;
+        let result = crate::keystore::keystore_encrypt(
+            keystored_task, handle, nonce, &header_part[..44],
+            &scratch[..pt_len], ct_part,
+        );
+        secure_zero(&mut scratch);
+        let tag = result.map_err(|_| ())?;
         header_part[44..60].copy_from_slice(&tag);
 
         let crc = crc32(&header_part[..60]);
@@ -2461,7 +2459,9 @@ impl CompanionState {
         let magic = [in_buf[0], in_buf[1], in_buf[2], in_buf[3]];
         if magic != COMPANION_FORMAT_MAGIC {
             // Check legacy COMP magic for backwards compatibility
-            if u32::from_le_bytes(magic) == COMPANION_MAGIC {
+            if u32::from_le_bytes(magic) == COMPANION_MAGIC
+                && expected_uid == 0 && min_expected_generation == 0
+            {
                 return self.deserialize_legacy(key, in_buf);
             }
             return Err(());
@@ -2608,19 +2608,14 @@ impl CompanionState {
             return Err(());
         }
 
-        if record_length > 0 {
-            let n = crate::keystore::keystore_decrypt(
-                keystored_task,
-                handle,
-                &nonce,
-                &in_buf[..44],
-                ct,
-                &tag,
-                &mut scratch[..record_length],
-            ).map_err(|_| ())?;
-            if n != record_length {
-                return Err(());
-            }
+        // Empty records still authenticate the user and generation header.
+        let result = crate::keystore::keystore_decrypt(
+            keystored_task, handle, &nonce, &in_buf[..44], ct, &tag,
+            &mut scratch[..record_length],
+        );
+        if result != Ok(record_length) {
+            secure_zero(&mut scratch);
+            return Err(());
         }
 
         self.clear_memory();

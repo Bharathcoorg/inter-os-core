@@ -18,6 +18,140 @@ use crate::crypto::hmac::HmacSha256;
 /// Keystore service IPC message type identifier: b"KEYS".
 pub const SERVICE_KEYSTORE_MSG: u32 = 0x4B45_5953;
 
+/// Framing for cryptographic requests exceeding the scalar mailbox.
+pub const SERVICE_KEYSTORE_FRAME_MSG: u32 = 0x4B46_524D;
+pub const KEYSTORE_FRAME_LIMIT: usize = 2048;
+const FRAME_HEADER: usize = 8;
+const FRAME_DATA: usize = crate::IPC_MAX_PAYLOAD - FRAME_HEADER;
+const FRAME_RETRIES: usize = 256;
+const FRAME_TIMEOUT: u64 = 30_000;
+const MAX_AAD_BYTES: usize = 256;
+
+#[derive(Clone, Copy)]
+pub struct KeystoreFrame<'a> {
+    pub transaction: u32,
+    total: usize,
+    offset: usize,
+    data: &'a [u8],
+}
+
+impl<'a> KeystoreFrame<'a> {
+    pub fn parse(raw: &'a [u8]) -> Option<Self> {
+        if raw.len() <= FRAME_HEADER || raw.len() > crate::IPC_MAX_PAYLOAD {
+            return None;
+        }
+        let transaction = u32::from_le_bytes(raw[..4].try_into().ok()?);
+        let total = u16::from_le_bytes(raw[4..6].try_into().ok()?) as usize;
+        let offset = u16::from_le_bytes(raw[6..8].try_into().ok()?) as usize;
+        let data = &raw[FRAME_HEADER..];
+        if transaction == 0 || total == 0 || total > KEYSTORE_FRAME_LIMIT
+            || offset >= total || offset % FRAME_DATA != 0
+            || data.len() != (total - offset).min(FRAME_DATA)
+        {
+            return None;
+        }
+        Some(Self { transaction, total, offset, data })
+    }
+}
+
+/// Bounded assembly belonging to one kernel-authenticated sender.
+pub struct KeystoreAssembly {
+    sender: u64,
+    transaction: u32,
+    total: usize,
+    received: usize,
+    deadline: u64,
+    bytes: [u8; KEYSTORE_FRAME_LIMIT],
+}
+
+impl KeystoreAssembly {
+    pub const fn new() -> Self {
+        Self { sender: 0, transaction: 0, total: 0, received: 0,
+            deadline: 0, bytes: [0; KEYSTORE_FRAME_LIMIT] }
+    }
+
+    pub fn is_empty(&self) -> bool { self.sender == 0 }
+
+    pub fn owns(&self, sender: u64) -> bool {
+        sender != 0 && self.sender == sender
+    }
+
+    pub fn clear(&mut self) {
+        crate::companion::secure_zero(&mut self.bytes);
+        self.sender = 0;
+        self.transaction = 0;
+        self.total = 0;
+        self.received = 0;
+        self.deadline = 0;
+    }
+
+    pub fn expire(&mut self, now: u64) {
+        if !self.is_empty() && now >= self.deadline { self.clear(); }
+    }
+
+    pub fn push(&mut self, sender: u64, frame: KeystoreFrame<'_>, now: u64)
+        -> Result<bool, KeystoreError>
+    {
+        self.expire(now);
+        if sender == 0 { return Err(KeystoreError::PermissionDenied); }
+        if self.is_empty() {
+            if frame.offset != 0 { return Err(KeystoreError::InvalidArguments); }
+            self.deadline = now.checked_add(FRAME_TIMEOUT)
+                .ok_or(KeystoreError::Unavailable)?;
+            self.sender = sender;
+            self.transaction = frame.transaction;
+            self.total = frame.total;
+        }
+        if !self.owns(sender) || self.transaction != frame.transaction
+            || self.total != frame.total || self.received != frame.offset
+        {
+            return Err(KeystoreError::InvalidArguments);
+        }
+        let end = self.received.checked_add(frame.data.len())
+            .filter(|end| *end <= self.total && *end <= self.bytes.len())
+            .ok_or(KeystoreError::InvalidArguments)?;
+        self.bytes[self.received..end].copy_from_slice(frame.data);
+        self.received = end;
+        Ok(self.received == self.total)
+    }
+
+    pub fn completed(&self) -> Option<(u32, &[u8])> {
+        if self.is_empty() || self.received != self.total { return None; }
+        Some((self.transaction, &self.bytes[..self.total]))
+    }
+}
+
+impl Drop for KeystoreAssembly {
+    fn drop(&mut self) { self.clear(); }
+}
+
+pub fn send_keystore_frames(target: u64, transaction: u32, bytes: &[u8])
+    -> Result<(), KeystoreError>
+{
+    if target == 0 || transaction == 0 || bytes.is_empty() || bytes.len() > KEYSTORE_FRAME_LIMIT {
+        return Err(KeystoreError::InvalidArguments);
+    }
+    for (index, data) in bytes.chunks(FRAME_DATA).enumerate() {
+        let mut raw = [0u8; crate::IPC_MAX_PAYLOAD];
+        raw[..4].copy_from_slice(&transaction.to_le_bytes());
+        raw[4..6].copy_from_slice(&(bytes.len() as u16).to_le_bytes());
+        raw[6..8].copy_from_slice(&((index * FRAME_DATA) as u16).to_le_bytes());
+        raw[8..8 + data.len()].copy_from_slice(data);
+        let mut sent = false;
+        for _ in 0..FRAME_RETRIES {
+            match crate::ipc_send(target, SERVICE_KEYSTORE_FRAME_MSG, &raw[..8 + data.len()]) {
+                Ok(()) => { sent = true; break; }
+                Err(-5) => crate::yield_now(),
+                Err(_) => break,
+            }
+        }
+        crate::companion::secure_zero(&mut raw);
+        if !sent { return Err(KeystoreError::CryptoFailure); }
+    }
+    Ok(())
+}
+
+
 /// Keystore service IPC command opcodes.
 pub const KEYSTORE_OP_DERIVE: u8 = 1;
 pub const KEYSTORE_OP_ENCRYPT: u8 = 2;
@@ -436,28 +570,40 @@ fn reply_is_from_keystore(sender: u64, keystored_task: u64) -> bool {
     sender == keystored_task || crate::service_peer_matches(crate::ai::SERVICE_KEYSTORE, sender)
 }
 
-/// The kernel's "the mailbox is empty" status.
-const ERR_MAILBOX_EMPTY: i64 = -4;
+// IDs are never reused within a client process.
+static NEXT_KEYSTORE_TRANSACTION: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(1);
 
-/// How many scheduler turns a keystore client waits for its answer.
-const KEYSTORE_REPLY_ATTEMPTS: usize = 64;
-
-/// Waits for the keystore's answer to a request that was just sent.
-///
-/// WHY a wait and not a single receive: the request is handed to another
-/// task, and that task runs when the scheduler next gives it the CPU. A
-/// single non-blocking receive read an empty mailbox and reported the
-/// exchange as failed even though the keystore was running and about to
-/// answer, so a service that asked for a key at startup lost it.
-fn receive_keystore_reply(
-    out_buf: &mut [u8],
-) -> Result<(u64, u32, usize), KeystoreError> {
-    for _ in 0..KEYSTORE_REPLY_ATTEMPTS {
-        match crate::ipc::receive_any(out_buf) {
-            Ok(reply) => return Ok(reply),
-            Err(code) if code == ERR_MAILBOX_EMPTY => crate::yield_now(),
-            Err(_) => return Err(KeystoreError::CryptoFailure),
+fn exchange_keystore(target: u64, request: &[u8], output: &mut [u8])
+    -> Result<usize, KeystoreError>
+{
+    use core::sync::atomic::Ordering;
+    let transaction = NEXT_KEYSTORE_TRANSACTION.fetch_update(
+        Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1),
+    ).map_err(|_| KeystoreError::Unavailable)?;
+    send_keystore_frames(target, transaction, request)?;
+    let mut assembly = KeystoreAssembly::new();
+    let mut raw = [0u8; crate::IPC_MAX_PAYLOAD];
+    for _ in 0..(FRAME_RETRIES + KEYSTORE_FRAME_LIMIT / FRAME_DATA + 1) {
+        let result = match crate::ipc::receive_any(&mut raw) {
+            Ok((sender, kind, len)) if kind == SERVICE_KEYSTORE_FRAME_MSG
+                && reply_is_from_keystore(sender, target) => {
+                match KeystoreFrame::parse(&raw[..len]) {
+                    Some(part) if part.transaction == transaction => assembly.push(sender, part, 0),
+                    _ => Ok(false),
+                }
+            }
+            Ok(_) | Err(-4) => Ok(false),
+            Err(_) => Err(KeystoreError::CryptoFailure),
+        };
+        crate::companion::secure_zero(&mut raw);
+        if result? {
+            let (_, bytes) = assembly.completed().ok_or(KeystoreError::CryptoFailure)?;
+            if bytes.len() > output.len() { return Err(KeystoreError::CryptoFailure); }
+            output[..bytes.len()].copy_from_slice(bytes);
+            return Ok(bytes.len());
         }
+        crate::yield_now();
     }
     Err(KeystoreError::CryptoFailure)
 }
@@ -473,23 +619,18 @@ pub fn keystore_derive_key(
     req[0] = KEYSTORE_OP_DERIVE;
     req[1..5].copy_from_slice(&domain.to_le_bytes());
     req[5..9].copy_from_slice(&rights.to_le_bytes());
-    let label_len = label.len().min(54);
+    if label.len() > 54 { return Err(KeystoreError::InvalidArguments); }
+    let label_len = label.len();
     req[9] = label_len as u8;
     req[10..10 + label_len].copy_from_slice(&label[..label_len]);
 
-    crate::ipc_send(keystored_task, SERVICE_KEYSTORE_MSG, &req[..10 + label_len])
-        .map_err(|_| KeystoreError::CryptoFailure)?;
-
     let mut resp = [0u8; 32];
-    let (sender, msg_type, len) = receive_keystore_reply(&mut resp)?;
-
-    if !reply_is_from_keystore(sender, keystored_task) || msg_type != SERVICE_KEYSTORE_MSG {
-        return Err(KeystoreError::CryptoFailure);
-    }
+    let len = exchange_keystore(keystored_task, &req[..10 + label_len], &mut resp)?;
+    if len == 0 { return Err(KeystoreError::CryptoFailure); }
     if resp[0] != 0 {
         return Err(derive_error_from_code(if len >= 2 { resp[1] } else { 0x22 }));
     }
-    if len < 13 {
+    if len != 13 {
         return Err(KeystoreError::CryptoFailure);
     }
     KeyHandle::from_bytes(&resp[1..13]).ok_or(KeystoreError::CryptoFailure)
@@ -520,36 +661,32 @@ pub fn keystore_encrypt(
     plaintext: &[u8],
     out_ciphertext: &mut [u8],
 ) -> Result<[u8; 16], KeystoreError> {
-    if plaintext.len() > 1024 || out_ciphertext.len() < plaintext.len() {
+    if plaintext.len() > 1024 || aad.len() > MAX_AAD_BYTES || out_ciphertext.len() < plaintext.len() {
         return Err(KeystoreError::InvalidArguments);
     }
     let mut req = [0u8; 2048];
     req[0] = KEYSTORE_OP_ENCRYPT;
     req[1..13].copy_from_slice(&handle.to_bytes());
     req[13..25].copy_from_slice(nonce);
-    let aad_len = aad.len().min(64);
+    let aad_len = aad.len();
     req[25..27].copy_from_slice(&(aad_len as u16).to_le_bytes());
     req[27..29].copy_from_slice(&(plaintext.len() as u16).to_le_bytes());
     req[29..29 + aad_len].copy_from_slice(&aad[..aad_len]);
     let pt_offset = 29 + aad_len;
     req[pt_offset..pt_offset + plaintext.len()].copy_from_slice(plaintext);
 
-    crate::ipc_send(keystored_task, SERVICE_KEYSTORE_MSG, &req[..pt_offset + plaintext.len()])
-        .map_err(|_| KeystoreError::CryptoFailure)?;
-
-    let mut resp = [0u8; 2048];
-    let (sender, msg_type, len) = receive_keystore_reply(&mut resp)?;
-
-    if !reply_is_from_keystore(sender, keystored_task) || msg_type != SERVICE_KEYSTORE_MSG || len < 17 {
-        return Err(KeystoreError::CryptoFailure);
-    }
-    if resp[0] != 0 {
+    let mut resp = [0u8; KEYSTORE_FRAME_LIMIT];
+    let exchange = exchange_keystore(keystored_task, &req[..pt_offset + plaintext.len()], &mut resp);
+    crate::companion::secure_zero(&mut req);
+    let len = exchange?;
+    if len != 17 + plaintext.len() || resp[0] != 0 {
+        crate::companion::secure_zero(&mut resp);
         return Err(KeystoreError::CryptoFailure);
     }
     let mut tag = [0u8; 16];
     tag.copy_from_slice(&resp[1..17]);
-    let ct_len = len - 17;
-    out_ciphertext[..ct_len].copy_from_slice(&resp[17..len]);
+    out_ciphertext[..plaintext.len()].copy_from_slice(&resp[17..len]);
+    crate::companion::secure_zero(&mut resp);
     Ok(tag)
 }
 
@@ -563,7 +700,7 @@ pub fn keystore_decrypt(
     tag: &[u8; 16],
     out_plaintext: &mut [u8],
 ) -> Result<usize, KeystoreError> {
-    if ciphertext.len() > 1024 || out_plaintext.len() < ciphertext.len() {
+    if ciphertext.len() > 1024 || aad.len() > MAX_AAD_BYTES || out_plaintext.len() < ciphertext.len() {
         return Err(KeystoreError::InvalidArguments);
     }
     let mut req = [0u8; 2048];
@@ -571,28 +708,24 @@ pub fn keystore_decrypt(
     req[1..13].copy_from_slice(&handle.to_bytes());
     req[13..25].copy_from_slice(nonce);
     req[25..41].copy_from_slice(tag);
-    let aad_len = aad.len().min(64);
+    let aad_len = aad.len();
     req[41..43].copy_from_slice(&(aad_len as u16).to_le_bytes());
     req[43..45].copy_from_slice(&(ciphertext.len() as u16).to_le_bytes());
     req[45..45 + aad_len].copy_from_slice(&aad[..aad_len]);
     let ct_offset = 45 + aad_len;
     req[ct_offset..ct_offset + ciphertext.len()].copy_from_slice(ciphertext);
 
-    crate::ipc_send(keystored_task, SERVICE_KEYSTORE_MSG, &req[..ct_offset + ciphertext.len()])
-        .map_err(|_| KeystoreError::CryptoFailure)?;
-
-    let mut resp = [0u8; 2048];
-    let (sender, msg_type, len) = receive_keystore_reply(&mut resp)?;
-
-    if !reply_is_from_keystore(sender, keystored_task) || msg_type != SERVICE_KEYSTORE_MSG || len < 1 {
+    let mut resp = [0u8; KEYSTORE_FRAME_LIMIT];
+    let exchange = exchange_keystore(keystored_task, &req[..ct_offset + ciphertext.len()], &mut resp);
+    crate::companion::secure_zero(&mut req);
+    let len = exchange?;
+    if len != 1 + ciphertext.len() || resp[0] != 0 {
+        crate::companion::secure_zero(&mut resp);
         return Err(KeystoreError::CryptoFailure);
     }
-    if resp[0] != 0 {
-        return Err(KeystoreError::CryptoFailure);
-    }
-    let pt_len = len - 1;
-    out_plaintext[..pt_len].copy_from_slice(&resp[1..len]);
-    Ok(pt_len)
+    out_plaintext[..ciphertext.len()].copy_from_slice(&resp[1..len]);
+    crate::companion::secure_zero(&mut resp);
+    Ok(ciphertext.len())
 }
 
 /// Derives a raw 32-byte domain service key from `keystored` via IPC.
@@ -611,13 +744,9 @@ pub fn keystore_derive_service_key(
     req[1..5].copy_from_slice(&domain.to_le_bytes());
     req[5..9].copy_from_slice(&uid.to_le_bytes());
 
-    crate::ipc_send(keystored_task, SERVICE_KEYSTORE_MSG, &req)
-        .map_err(|_| KeystoreError::CryptoFailure)?;
-
     let mut resp = [0u8; 64];
-    let (sender, msg_type, len) = receive_keystore_reply(&mut resp)?;
-
-    if !reply_is_from_keystore(sender, keystored_task) || msg_type != SERVICE_KEYSTORE_MSG || len < 33 {
+    let len = exchange_keystore(keystored_task, &req, &mut resp)?;
+    if len != 33 {
         return Err(KeystoreError::CryptoFailure);
     }
     if resp[0] != 0 {
@@ -631,6 +760,47 @@ pub fn keystore_derive_service_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn framed_keystore_transport_reassembles_exact_messages() {
+        let message = [0x5au8; 1024];
+        let mut assembly = KeystoreAssembly::new();
+        for (index, data) in message.chunks(FRAME_DATA).enumerate() {
+            let mut raw = [0u8; crate::IPC_MAX_PAYLOAD];
+            raw[..4].copy_from_slice(&7u32.to_le_bytes());
+            raw[4..6].copy_from_slice(&(message.len() as u16).to_le_bytes());
+            raw[6..8].copy_from_slice(&((index * FRAME_DATA) as u16).to_le_bytes());
+            raw[8..8 + data.len()].copy_from_slice(data);
+            let part = KeystoreFrame::parse(&raw[..8 + data.len()]).unwrap();
+            if index == 1 {
+                assert!(assembly.push(99, part, 1).is_err());
+                let mut altered = raw;
+                altered[..4].copy_from_slice(&8u32.to_le_bytes());
+                assert!(assembly.push(42, KeystoreFrame::parse(&altered).unwrap(), 1).is_err());
+            }
+            assert_eq!(assembly.push(42, part, 1).unwrap(),
+                (index + 1) * FRAME_DATA >= message.len());
+            assert!(assembly.push(42, part, 1).is_err());
+        }
+        assert_eq!(assembly.completed(), Some((7, &message[..])));
+        assembly.expire(FRAME_TIMEOUT + 1);
+        assert!(assembly.is_empty());
+        assert!(assembly.bytes.iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn framed_keystore_transport_refuses_noncanonical_fragments() {
+        let mut raw = [0u8; crate::IPC_MAX_PAYLOAD];
+        raw[..4].copy_from_slice(&1u32.to_le_bytes());
+        raw[4..6].copy_from_slice(&100u16.to_le_bytes());
+        assert!(KeystoreFrame::parse(&raw).is_some());
+        assert!(KeystoreFrame::parse(&raw[..63]).is_none());
+        raw[6..8].copy_from_slice(&1u16.to_le_bytes());
+        assert!(KeystoreFrame::parse(&raw).is_none());
+        raw[6..8].copy_from_slice(&0u16.to_le_bytes());
+        raw[4..6].copy_from_slice(&2049u16.to_le_bytes());
+        assert!(KeystoreFrame::parse(&raw).is_none());
+    }
 
     #[test]
     fn test_key_handle_serialization() {

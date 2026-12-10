@@ -4186,24 +4186,57 @@ pub fn run_keystore() -> ! {
         let _ = std::log("[keystored] device secret root unavailable; key derivation disabled.");
     }
     let mut table = std::keystore::KeystoreTable::<64>::new();
-    let mut rx_buf = [0u8; 2048];
-    let mut tx_buf = [0u8; 2048];
+    let mut rx_buf = [0u8; std::IPC_MAX_PAYLOAD];
+    let mut tx_buf = [0u8; std::keystore::KEYSTORE_FRAME_LIMIT];
+    let mut assemblies: [std::keystore::KeystoreAssembly; 4] =
+        core::array::from_fn(|_| std::keystore::KeystoreAssembly::new());
 
     loop {
         let _ = std::service_heartbeat(std::ai::SERVICE_KEYSTORE);
 
         if ipc_slot.is_some() {
             while let Ok((sender, msg_type, len)) = std::ipc::receive_any(&mut rx_buf) {
-                if msg_type == std::keystore::SERVICE_KEYSTORE_MSG && len > 0 {
-                    handle_keystore_ipc(
-                        &mut table,
-                        &secret_root,
-                        sender,
-                        &rx_buf[..len],
-                        &mut tx_buf,
-                    );
+                if sender != 0 && len > 0 {
+                    if msg_type == std::keystore::SERVICE_KEYSTORE_FRAME_MSG {
+                        if let (Some(frame), Ok(now)) = (
+                            std::keystore::KeystoreFrame::parse(&rx_buf[..len]),
+                            std::get_ticks(),
+                        ) {
+                            for slot in assemblies.iter_mut() { slot.expire(now); }
+                            let index = assemblies.iter().position(|slot| slot.owns(sender))
+                                .or_else(|| assemblies.iter().position(|slot| slot.is_empty()));
+                            if let Some(index) = index {
+                                let slot = &mut assemblies[index];
+                                match slot.push(sender, frame, now) {
+                                    Ok(true) => {
+                                        if let Some((transaction, request)) = slot.completed() {
+                                            handle_keystore_ipc(
+                                                &mut table, &secret_root, sender, request,
+                                                &mut tx_buf, Some(transaction),
+                                            );
+                                        }
+                                        slot.clear();
+                                    }
+                                    Ok(false) => {}
+                                    Err(_) => {
+                                        if slot.owns(sender) { slot.clear(); }
+                                    }
+                                }
+                            }
+                        }
+                    } else if msg_type == std::keystore::SERVICE_KEYSTORE_MSG {
+                        handle_keystore_ipc(
+                            &mut table, &secret_root, sender, &rx_buf[..len],
+                            &mut tx_buf, None,
+                        );
+                    }
                 }
+                std::companion::secure_zero(&mut rx_buf);
+                std::companion::secure_zero(&mut tx_buf);
             }
+        }
+        if let Ok(now) = std::get_ticks() {
+            for slot in assemblies.iter_mut() { slot.expire(now); }
         }
 
         let now = timer_slot.and_then(|_| std::get_ticks().ok()).unwrap_or(last_tick);
@@ -4305,7 +4338,17 @@ fn handle_keystore_ipc<const N: usize>(
     sender: u64,
     req: &[u8],
     tx_buf: &mut [u8; 2048],
+    transaction: Option<u32>,
 ) {
+    let reply = |payload: &[u8]| {
+        if let Some(transaction) = transaction {
+            if std::keystore::send_keystore_frames(sender, transaction, payload).is_err() {
+                let _ = std::log("[keystored] framed response delivery failed");
+            }
+        } else {
+            keystore_reply(sender, payload);
+        }
+    };
     if req.is_empty() {
         return;
     }
@@ -4316,7 +4359,7 @@ fn handle_keystore_ipc<const N: usize>(
     let caller_identity = match std::task_identity_query(sender) {
         Ok(id) => id,
         Err(_) => {
-            keystore_reply(sender, &[0xFF, 0x10]);
+            reply(&[0xFF, 0x10]);
             return;
         }
     };
@@ -4329,21 +4372,21 @@ fn handle_keystore_ipc<const N: usize>(
     };
 
     if caller_uid == 0 && caller_identity.is_system == 0 {
-        keystore_reply(sender, &[0xFF, 0x11]);
+        reply(&[0xFF, 0x11]);
         return;
     }
 
     match opcode {
         std::keystore::KEYSTORE_OP_DERIVE => {
             if req.len() < 10 {
-                keystore_reply(sender, &[0xFF, 1]);
+                reply(&[0xFF, 1]);
                 return;
             }
             let domain = u32::from_le_bytes([req[1], req[2], req[3], req[4]]);
             let rights = u32::from_le_bytes([req[5], req[6], req[7], req[8]]);
             let label_len = req[9] as usize;
-            if req.len() < 10 + label_len {
-                keystore_reply(sender, &[0xFF, 2]);
+            if label_len > 54 || req.len() != 10 + label_len {
+                reply(&[0xFF, 2]);
                 return;
             }
             let label = &req[10..10 + label_len];
@@ -4355,14 +4398,14 @@ fn handle_keystore_ipc<const N: usize>(
                     std::keystore::KeystoreError::InvalidRights => 0x21,
                     _ => 0x22,
                 };
-                keystore_reply(sender, &[0xFF, err_code]);
+                reply(&[0xFF, err_code]);
                 return;
             }
 
             let root = match secret_root {
                 Some(r) => r,
                 None => {
-                    keystore_reply(sender, &[0xFF, 3]);
+                    reply(&[0xFF, 3]);
                     return;
                 }
             };
@@ -4373,22 +4416,22 @@ fn handle_keystore_ipc<const N: usize>(
                     let mut resp = [0u8; 13];
                     resp[0] = 0x00;
                     resp[1..13].copy_from_slice(&handle.to_bytes());
-                    keystore_reply(sender, &resp);
+                    reply(&resp);
                 }
                 Err(_) => {
-                    keystore_reply(sender, &[0xFF, 4]);
+                    reply(&[0xFF, 4]);
                 }
             }
         }
         std::keystore::KEYSTORE_OP_ENCRYPT => {
             if req.len() < 29 {
-                keystore_reply(sender, &[0xFF, 1]);
+                reply(&[0xFF, 1]);
                 return;
             }
             let handle = match std::keystore::KeyHandle::from_bytes(&req[1..13]) {
                 Some(h) => h,
                 None => {
-                    keystore_reply(sender, &[0xFF, 2]);
+                    reply(&[0xFF, 2]);
                     return;
                 }
             };
@@ -4396,15 +4439,15 @@ fn handle_keystore_ipc<const N: usize>(
             nonce.copy_from_slice(&req[13..25]);
             let aad_len = u16::from_le_bytes([req[25], req[26]]) as usize;
             let plain_len = u16::from_le_bytes([req[27], req[28]]) as usize;
-            if req.len() < 29 + aad_len + plain_len {
-                keystore_reply(sender, &[0xFF, 3]);
+            if aad_len > 256 || plain_len > 1024 || req.len() != 29 + aad_len + plain_len {
+                reply(&[0xFF, 3]);
                 return;
             }
             let aad = &req[29..29 + aad_len];
             let plain = &req[29 + aad_len..29 + aad_len + plain_len];
 
             if 17 + plain_len > tx_buf.len() {
-                keystore_reply(sender, &[0xFF, 4]);
+                reply(&[0xFF, 4]);
                 return;
             }
 
@@ -4420,25 +4463,23 @@ fn handle_keystore_ipc<const N: usize>(
                 Ok(tag) => {
                     tx_buf[0] = 0x00;
                     tx_buf[1..17].copy_from_slice(&tag);
-                    keystore_reply(
-                        sender,
-                        &tx_buf[..17 + plain_len],
+                    reply(&tx_buf[..17 + plain_len],
                     );
                 }
                 Err(_) => {
-                    keystore_reply(sender, &[0xFF, 5]);
+                    reply(&[0xFF, 5]);
                 }
             }
         }
         std::keystore::KEYSTORE_OP_DECRYPT => {
             if req.len() < 45 {
-                keystore_reply(sender, &[0xFF, 1]);
+                reply(&[0xFF, 1]);
                 return;
             }
             let handle = match std::keystore::KeyHandle::from_bytes(&req[1..13]) {
                 Some(h) => h,
                 None => {
-                    keystore_reply(sender, &[0xFF, 2]);
+                    reply(&[0xFF, 2]);
                     return;
                 }
             };
@@ -4448,15 +4489,15 @@ fn handle_keystore_ipc<const N: usize>(
             tag.copy_from_slice(&req[25..41]);
             let aad_len = u16::from_le_bytes([req[41], req[42]]) as usize;
             let ct_len = u16::from_le_bytes([req[43], req[44]]) as usize;
-            if req.len() < 45 + aad_len + ct_len {
-                keystore_reply(sender, &[0xFF, 3]);
+            if aad_len > 256 || ct_len > 1024 || req.len() != 45 + aad_len + ct_len {
+                reply(&[0xFF, 3]);
                 return;
             }
             let aad = &req[45..45 + aad_len];
             let ct = &req[45 + aad_len..45 + aad_len + ct_len];
 
             if 1 + ct_len > tx_buf.len() {
-                keystore_reply(sender, &[0xFF, 4]);
+                reply(&[0xFF, 4]);
                 return;
             }
 
@@ -4472,25 +4513,23 @@ fn handle_keystore_ipc<const N: usize>(
             ) {
                 Ok(()) => {
                     tx_buf[0] = 0x00;
-                    keystore_reply(
-                        sender,
-                        &tx_buf[..1 + ct_len],
+                    reply(&tx_buf[..1 + ct_len],
                     );
                 }
                 Err(_) => {
-                    keystore_reply(sender, &[0xFF, 5]);
+                    reply(&[0xFF, 5]);
                 }
             }
         }
         std::keystore::KEYSTORE_OP_SIGN => {
             if req.len() < 13 {
-                keystore_reply(sender, &[0xFF, 1]);
+                reply(&[0xFF, 1]);
                 return;
             }
             let handle = match std::keystore::KeyHandle::from_bytes(&req[1..13]) {
                 Some(h) => h,
                 None => {
-                    keystore_reply(sender, &[0xFF, 2]);
+                    reply(&[0xFF, 2]);
                     return;
                 }
             };
@@ -4500,22 +4539,22 @@ fn handle_keystore_ipc<const N: usize>(
                     let mut resp = [0u8; 33];
                     resp[0] = 0x00;
                     resp[1..33].copy_from_slice(&sig);
-                    keystore_reply(sender, &resp);
+                    reply(&resp);
                 }
                 Err(_) => {
-                    keystore_reply(sender, &[0xFF, 3]);
+                    reply(&[0xFF, 3]);
                 }
             }
         }
         std::keystore::KEYSTORE_OP_VERIFY => {
             if req.len() < 45 {
-                keystore_reply(sender, &[0xFF, 1]);
+                reply(&[0xFF, 1]);
                 return;
             }
             let handle = match std::keystore::KeyHandle::from_bytes(&req[1..13]) {
                 Some(h) => h,
                 None => {
-                    keystore_reply(sender, &[0xFF, 2]);
+                    reply(&[0xFF, 2]);
                     return;
                 }
             };
@@ -4525,31 +4564,31 @@ fn handle_keystore_ipc<const N: usize>(
             match table.verify(handle, caller_uid, sender, msg, &tag) {
                 Ok(valid) => {
                     let resp = [0x00, if valid { 1 } else { 0 }];
-                    keystore_reply(sender, &resp);
+                    reply(&resp);
                 }
                 Err(_) => {
-                    keystore_reply(sender, &[0xFF, 3]);
+                    reply(&[0xFF, 3]);
                 }
             }
         }
         std::keystore::KEYSTORE_OP_DESTROY => {
             if req.len() < 13 {
-                keystore_reply(sender, &[0xFF, 1]);
+                reply(&[0xFF, 1]);
                 return;
             }
             let handle = match std::keystore::KeyHandle::from_bytes(&req[1..13]) {
                 Some(h) => h,
                 None => {
-                    keystore_reply(sender, &[0xFF, 2]);
+                    reply(&[0xFF, 2]);
                     return;
                 }
             };
             match table.destroy_key(handle, caller_uid, sender) {
                 Ok(()) => {
-                    keystore_reply(sender, &[0x00]);
+                    reply(&[0x00]);
                 }
                 Err(_) => {
-                    keystore_reply(sender, &[0xFF, 3]);
+                    reply(&[0xFF, 3]);
                 }
             }
         }
@@ -4557,10 +4596,10 @@ fn handle_keystore_ipc<const N: usize>(
             // Opaque Key Custody Policy: Raw master or derived cryptographic keys
             // must NEVER leave keystored into any userspace process. All callers
             // (including system services) must interact exclusively via opaque KeyHandles.
-            keystore_reply(sender, &[0xFF, 0x12]);
+            reply(&[0xFF, 0x12]);
         }
         _ => {
-            keystore_reply(sender, &[0xFF, 0xEE]);
+            reply(&[0xFF, 0xEE]);
         }
     }
 }
