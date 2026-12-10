@@ -201,12 +201,12 @@ def check_riscv64():
 
     if "KERNEL PANIC" in out:
         return FAIL, "kernel panicked"
-    if "[USER:LOG]" not in out:
+    if "Hello from InterOS RISC-V Userspace!" not in out:
         return FAIL, "userspace never executed"
     if "[SYSCALL:EXIT]" not in out:
         return FAIL, "userspace exit was never observed"
-    if "Userspace exit recorded by scheduler: true" not in out:
-        return FAIL, "scheduler did not record the task exit"
+    if "[PID1] Inter OS userspace init started in Ring 3." not in out:
+        return FAIL, "PID 1 init did not start in U-mode after primordial exit"
     if "sstatus.SUM cleared" not in out:
         return FAIL, "supervisor user-memory access was not disabled"
     if "rejected (-EFAULT)" not in out:

@@ -488,11 +488,11 @@ def run_launcher_retrieval_acceptance_test():
         assert documents >= 1, "The device's corpus held no document"
 
         answered = reader.wait_for(
-            "[searchd] retrieval:", timeout=RETRIEVAL_TIMEOUT,
+            f"hits for the query '{QUERY}'", timeout=RETRIEVAL_TIMEOUT,
             print_keywords=["searchd"],
         )
         assert answered, "The search service did not report the retrieval it answered"
-        retrieval_line = last_matching(reader, "[searchd] retrieval:")
+        retrieval_line = last_matching(reader, f"hits for the query '{QUERY}'")
         print(f"[ACCEPTANCE TEST] [OK] {retrieval_line.strip()}")
         retrieval_match = RETRIEVAL_RE.search(retrieval_line)
         assert retrieval_match, f"The retrieval line carried no count: {retrieval_line}"
@@ -510,7 +510,7 @@ def run_launcher_retrieval_acceptance_test():
         # retrieval line one after another, and a wait over the whole transcript
         # would match a line from the corpus build -- where the document was
         # merely listed -- and call that a hit.
-        retrieval_at = last_index(reader, "[searchd] retrieval:")
+        retrieval_at = last_index(reader, f"hits for the query '{QUERY}'")
         reader.cmd_log_idx = retrieval_at + 1
         hit_line = reader.wait_for(
             DOCUMENT_VFS_PATH, timeout=120.0, print_keywords=["searchd"]

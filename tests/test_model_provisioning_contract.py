@@ -157,14 +157,14 @@ class TestInterFsGeometry(_ProvisioningCase):
         filesystem the mount refuses, so the prose is checked as data."""
         summary = mp.geometry_summary(6 * 1024 * 1024 * 2)
         self.assertEqual(summary["base_lba"], 4096, "filesystem.rs:14")
-        self.assertEqual(summary["journal_tail_sectors"], 2560,
-                         "filesystem.rs:23 -- 128 slot sectors x 20 slots")
-        self.assertEqual(summary["region_sectors"], 12_568_064)
+        self.assertEqual(summary["journal_tail_sectors"], 3328,
+                         "filesystem.rs:23 -- 128 slot sectors x 26 slots")
+        self.assertEqual(summary["region_sectors"], 12_567_296)
         self.assertEqual(summary["bitmap_sectors"], 3069)
         self.assertEqual(summary["inode_lba"], 3070)
         self.assertEqual(summary["data_start"], 3102)
-        self.assertEqual(summary["data_sectors"], 12_564_962)
-        self.assertEqual(summary["one_extent_max_bytes"], 6_433_260_544,
+        self.assertEqual(summary["data_sectors"], 12_564_194)
+        self.assertEqual(summary["one_extent_max_bytes"], 6_432_867_328,
                          "the same figure kernel/src/fs/vfs.rs asserts for the staging disk")
 
     def test_the_bitmap_grows_with_the_region_and_never_stays_at_eight_sectors(self):

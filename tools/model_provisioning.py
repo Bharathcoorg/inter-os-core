@@ -14,9 +14,9 @@ not launch QEMU and it does not claim anything was verified on a device.
 THE FORMAT, AS READ OUT OF THE KERNEL (this is the contract this file implements):
 
     region placement   `storage/filesystem.rs:14,23,50` -- the InterFS region starts
-                       at LBA 4096 (`BLOCK_FS_BASE_LBA`) and stops 2,560 sectors
-                       (640 KiB of journal, `BLOCK_FS_TAIL_RESERVED` = `SLOT_SECTORS`
-                       128 x `TOTAL_SLOT_COUNT` 20) short of the end of the device.
+                       at LBA 4096 (`BLOCK_FS_BASE_LBA`) and stops 3,328 sectors
+                       (`BLOCK_FS_TAIL_RESERVED` = `SLOT_SECTORS`
+                       128 x `TOTAL_SLOT_COUNT` 26) short of the end of the device.
     geometry (v2)      `storage/interfs.rs:282` `FsLayout::for_region` -- sector 0 of
                        the region is the superblock, then a bitmap of
                        `ceil(region_sectors / 4096)` sectors (one bit per data
@@ -144,10 +144,10 @@ TXN_VERSION = 2                                      # storage/interfs.rs:108
 BLOCK_FS_BASE_LBA = 4096                             # storage/filesystem.rs:14
 JOURNAL_SLOT_SECTORS = 128                           # storage/persistent.rs:32
 JOURNAL_PRIMARY_SLOTS = 16                           # storage/persistent.rs:36
-JOURNAL_EXTENSION_SLOTS = 4                          # storage/persistent.rs:38
+JOURNAL_EXTENSION_SLOTS = 10                         # storage/persistent.rs:46
 BLOCK_FS_TAIL_RESERVED = JOURNAL_SLOT_SECTORS * (
     JOURNAL_PRIMARY_SLOTS + JOURNAL_EXTENSION_SLOTS
-)                                                     # storage/filesystem.rs:23 -> 2560
+)                                                     # storage/filesystem.rs:23 -> 3328
 # The vault sits after the filesystem and below the journal (vault.rs
 # vault_base_lba); the filesystem region ends where the vault begins, so the
 # two never share a sector.

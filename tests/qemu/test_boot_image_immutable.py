@@ -67,6 +67,7 @@ def main():
     proc = subprocess.Popen(
         [
             "qemu-system-x86_64",
+            "-cpu", "qemu64,+rdrand",
             "-drive", f"format=raw,file={IMAGE},index=0",
             "-drive", f"format=raw,file={DATA},index=1",
             "-m", "1024M",
