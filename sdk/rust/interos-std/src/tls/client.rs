@@ -48,6 +48,7 @@ const MAX_SKIPPED_RECORDS: usize = 8;
 /// into a buffer of this size. Growing it would spend the same stack on a write
 /// path that never needs the room.
 const MAX_RECORD_BYTES: usize = 2048;
+const MAX_WRITE_FRAGMENT: usize = MAX_RECORD_BYTES - RECORD_HEADER_LEN - 1 - crate::crypto::chacha20_poly1305::TAG_LEN;
 
 /// The largest record the read path can hold, header and tag included.
 ///
@@ -530,8 +531,15 @@ impl<'a, S: TlsStream> TlsClient<'a, S> {
             return Err(TlsError::UnexpectedMessage);
         }
         let mut record_buf = [0u8; MAX_RECORD_BYTES];
-        let record_len = self.session.encrypt_application_data(plaintext, &mut record_buf)?;
-        self.stream.write_all(&record_buf[..record_len])?;
+        for fragment in plaintext.chunks(MAX_WRITE_FRAGMENT) {
+            let record_len = self.session.encrypt_application_data(fragment, &mut record_buf)?;
+            if let Err(error) = self.stream.write_all(&record_buf[..record_len]) {
+                // The peer may have received part of the record. Never resume
+                // sending with a sequence number the peer may not share.
+                self.session.app_send_cipher = None;
+                return Err(error);
+            }
+        }
         Ok(plaintext.len())
     }
 
@@ -549,8 +557,9 @@ impl<'a, S: TlsStream> TlsClient<'a, S> {
                 .stream
                 .read(&mut self.record[read_bytes..RECORD_HEADER_LEN])?;
             if n == 0 {
-                return Ok(0);
+                return if read_bytes == 0 { Ok(0) } else { Err(TlsError::BadRecordLength) };
             }
+            if n > RECORD_HEADER_LEN - read_bytes { return Err(TlsError::BadRecordLength); }
             read_bytes += n;
         }
 
@@ -563,7 +572,7 @@ impl<'a, S: TlsStream> TlsClient<'a, S> {
         while read_bytes < total_len {
             let want = (total_len - read_bytes).min(TRANSPORT_READ_BYTES);
             let n = self.stream.read(&mut self.record[read_bytes..read_bytes + want])?;
-            if n == 0 {
+            if n == 0 || n > want {
                 return Err(TlsError::BadRecordLength);
             }
             read_bytes += n;
@@ -826,6 +835,47 @@ mod closure_tests {
 
     /// Positive control: a peer that closes properly still ends the stream with
     /// a zero-length read, and the document ahead of the alert is delivered whole.
+    #[test]
+    fn application_write_fragments_large_payloads_without_growing_the_stack_window() {
+        let input = [0x42; MAX_WRITE_FRAGMENT * 2 + 7];
+        let mut sink = [0u8; MAX_RECORD_BYTES * 3];
+        let mut client = awaiting(&[], &mut sink);
+        client.session.app_send_cipher = Some(RecordCipher::new(PEER_KEY, PEER_IV));
+        assert_eq!(client.write(&input), Ok(input.len()));
+        let wire = client.stream().written_data();
+        let mut cipher = RecordCipher::new(PEER_KEY, PEER_IV);
+        let mut pos = 0;
+        let mut offset = 0;
+        let mut out = [0u8; MAX_RECORD_BYTES];
+        while pos < wire.len() {
+            let len = RECORD_HEADER_LEN + u16::from_be_bytes([wire[pos + 3], wire[pos + 4]]) as usize;
+            let (kind, read) = cipher.decrypt_record(&wire[pos..pos + len], &mut out).unwrap();
+            assert_eq!(kind, ContentType::ApplicationData);
+            assert_eq!(&out[..read], &input[offset..offset + read]);
+            pos += len;
+            offset += read;
+        }
+        assert_eq!(offset, input.len());
+        assert_eq!(cipher.sequence_number(), 3);
+    }
+
+    #[test]
+    fn a_failed_transport_write_disables_further_encryption() {
+        let mut sink = [0u8; 1];
+        let mut client = awaiting(&[], &mut sink);
+        client.session.app_send_cipher = Some(RecordCipher::new(PEER_KEY, PEER_IV));
+        assert_eq!(client.write(b"test"), Err(TlsError::BufferTooSmall));
+        assert!(client.session.app_send_cipher.is_none());
+        assert_eq!(client.write(b"retry"), Err(TlsError::UnexpectedMessage));
+    }
+
+    #[test]
+    fn a_partial_record_header_is_not_clean_eof() {
+        let mut sink = [0u8; 1];
+        let mut client = awaiting(&[23, 3], &mut sink);
+        assert_eq!(client.read_record_into(), Err(TlsError::BadRecordLength));
+    }
+
     #[test]
     fn a_close_notify_ends_the_stream_and_keeps_ending_it() {
         let document = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
