@@ -598,6 +598,8 @@ pub enum TokenKind {
     Eq,
     EqEq,
     NotEq,
+    StrictEq,
+    StrictNotEq,
     Lt,
     LtEq,
     Gt,
@@ -773,8 +775,12 @@ impl<'a> Lexer<'a> {
             b'!' => {
                 if self.pos + 1 < self.src.len() && self.src[self.pos + 1] == b'=' {
                     self.pos += 2;
+                    let kind = if self.src.get(self.pos) == Some(&b'=') {
+                        self.pos += 1;
+                        TokenKind::StrictNotEq
+                    } else { TokenKind::NotEq };
                     return Ok(Token {
-                        kind: TokenKind::NotEq,
+                        kind,
                         slice: &self.src[start..self.pos],
                     });
                 }
@@ -787,8 +793,12 @@ impl<'a> Lexer<'a> {
             b'=' => {
                 if self.pos + 1 < self.src.len() && self.src[self.pos + 1] == b'=' {
                     self.pos += 2;
+                    let kind = if self.src.get(self.pos) == Some(&b'=') {
+                        self.pos += 1;
+                        TokenKind::StrictEq
+                    } else { TokenKind::EqEq };
                     return Ok(Token {
-                        kind: TokenKind::EqEq,
+                        kind,
                         slice: &self.src[start..self.pos],
                     });
                 }
@@ -1026,6 +1036,8 @@ pub enum BinOp {
     Mod,
     EqEq,
     NotEq,
+    StrictEq,
+    StrictNotEq,
     Lt,
     LtEq,
     Gt,
@@ -1521,11 +1533,12 @@ impl<'a> Parser<'a> {
 
     fn parse_equality(&mut self) -> Result<usize, JsError> {
         let mut left = self.parse_relational()?;
-        while self.curr.kind == TokenKind::EqEq || self.curr.kind == TokenKind::NotEq {
-            let op = if self.curr.kind == TokenKind::EqEq {
-                BinOp::EqEq
-            } else {
-                BinOp::NotEq
+        while matches!(self.curr.kind, TokenKind::EqEq | TokenKind::NotEq | TokenKind::StrictEq | TokenKind::StrictNotEq) {
+            let op = match self.curr.kind {
+                TokenKind::EqEq => BinOp::EqEq,
+                TokenKind::NotEq => BinOp::NotEq,
+                TokenKind::StrictEq => BinOp::StrictEq,
+                _ => BinOp::StrictNotEq,
             };
             self.advance()?;
             let right = self.parse_relational()?;
@@ -2432,20 +2445,10 @@ impl<'a> JsRuntime<'a> {
                             l.to_number().checked_rem(rn).map(JsValue::Number).ok_or(JsError::TypeError)
                         }
                     }
-                    BinOp::EqEq => match (l, r) {
-                        (JsValue::Number(a), JsValue::Number(b)) => Ok(JsValue::Boolean(a == b)),
-                        (JsValue::Boolean(a), JsValue::Boolean(b)) => Ok(JsValue::Boolean(a == b)),
-                        (JsValue::String(a, la), JsValue::String(b, lb)) => Ok(JsValue::Boolean(
-                            la == lb && a[..la as usize] == b[..lb as usize],
-                        )),
-                        (JsValue::Null, JsValue::Null)
-                        | (JsValue::Undefined, JsValue::Undefined) => Ok(JsValue::Boolean(true)),
-                        _ => Ok(JsValue::Boolean(false)),
-                    },
-                    BinOp::NotEq => {
-                        let eq = self.eval_expr_bin_eq(l, r);
-                        Ok(JsValue::Boolean(!eq))
-                    }
+                    BinOp::EqEq => Ok(JsValue::Boolean(self.eval_expr_bin_eq(l, r))),
+                    BinOp::NotEq => Ok(JsValue::Boolean(!self.eval_expr_bin_eq(l, r))),
+                    BinOp::StrictEq => Ok(JsValue::Boolean(self.strict_eq(l, r))),
+                    BinOp::StrictNotEq => Ok(JsValue::Boolean(!self.strict_eq(l, r))),
                     BinOp::Lt => Ok(JsValue::Boolean(l.to_number() < r.to_number())),
                     BinOp::LtEq => Ok(JsValue::Boolean(l.to_number() <= r.to_number())),
                     BinOp::Gt => Ok(JsValue::Boolean(l.to_number() > r.to_number())),
@@ -3259,6 +3262,31 @@ impl<'a> JsRuntime<'a> {
     }
 
     fn eval_expr_bin_eq(&self, l: JsValue, r: JsValue) -> bool {
+        if self.strict_eq(l, r) { return true; }
+        // The interpreter supports integers, not the full IEEE-754 Number
+        // domain. Only perform coercions represented without approximation.
+        let number = |value: JsValue| -> Option<i64> {
+            match value {
+                JsValue::Number(n) => Some(n),
+                JsValue::Boolean(b) => Some(i64::from(b)),
+                JsValue::String(bytes, len) => {
+                    let text = core::str::from_utf8(&bytes[..len as usize]).ok()?.trim();
+                    if text.is_empty() { Some(0) } else { text.parse::<i64>().ok() }
+                }
+                _ => None,
+            }
+        };
+        match (l, r) {
+            (JsValue::Null, JsValue::Undefined) | (JsValue::Undefined, JsValue::Null) => true,
+            (JsValue::Number(_) | JsValue::Boolean(_), JsValue::Number(_) | JsValue::Boolean(_) | JsValue::String(..))
+            | (JsValue::String(..), JsValue::Number(_) | JsValue::Boolean(_)) => {
+                match (number(l), number(r)) { (Some(a), Some(b)) => a == b, _ => false }
+            }
+            _ => false,
+        }
+    }
+
+    fn strict_eq(&self, l: JsValue, r: JsValue) -> bool {
         match (l, r) {
             (JsValue::Number(a), JsValue::Number(b)) => a == b,
             (JsValue::Boolean(a), JsValue::Boolean(b)) => a == b,
@@ -3266,6 +3294,9 @@ impl<'a> JsRuntime<'a> {
                 la == lb && a[..la as usize] == b[..lb as usize]
             }
             (JsValue::Null, JsValue::Null) | (JsValue::Undefined, JsValue::Undefined) => true,
+            (JsValue::Element(a), JsValue::Element(b)) => a == b,
+            (JsValue::Array(a), JsValue::Array(b)) | (JsValue::Function(a), JsValue::Function(b))
+            | (JsValue::Event(a), JsValue::Event(b)) | (JsValue::Storage(a), JsValue::Storage(b)) => a == b,
             _ => false,
         }
     }
@@ -3808,6 +3839,20 @@ mod tests {
         let src = b"let a = 10; let b = 20; let c = a * b + 5;";
         let res = execute_script(src, &mut dom, 1000).expect("script succeeds");
         assert_eq!(res, JsValue::Number(205));
+    }
+
+    #[test]
+    fn strict_and_coercive_equality_are_distinct() {
+        let mut dom = Dom::new();
+        for (script, expected) in [
+            (&b"1 === 1;"[..], true), (&b"1 !== '1';"[..], true),
+            (&b"1 == '1';"[..], true), (&b"0 == '';"[..], true),
+            (&b"null == undefined;"[..], true), (&b"null === undefined;"[..], false),
+            (&b"0 == 'no';"[..], false), (&b"true == 1;"[..], true),
+            (&b"let a = []; a === a;"[..], true),
+        ] {
+            assert_eq!(execute_script(script, &mut dom, 1000), Ok(JsValue::Boolean(expected)));
+        }
     }
 
     #[test]
