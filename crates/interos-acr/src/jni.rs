@@ -655,8 +655,42 @@ impl JniEnv {
     /// JNI `GetStringUTFLength(jstring str)`
     pub fn get_string_utf_length(&self, str_obj_id: u32) -> usize {
         self.get_string_utf_chars(str_obj_id)
-            .map(|s| s.len())
+            .map(|s| s.encode_utf16().map(|unit| match unit {
+                1..=0x7f => 1usize,
+                0..=0x7ff => 2,
+                _ => 3,
+            }).sum())
             .unwrap_or(0)
+    }
+
+    /// Copy the JNI byte representation into a caller-owned buffer, including
+    /// its terminating NUL. Managed Rust strings remain ordinary UTF-8.
+    pub fn copy_modified_utf8(&self, str_obj_id: u32, out: &mut [u8]) -> Option<usize> {
+        let source = self.get_string_utf_chars(str_obj_id)?;
+        let length = self.get_string_utf_length(str_obj_id);
+        if out.len() <= length { return None; }
+        let mut offset = 0;
+        for unit in source.encode_utf16() {
+            match unit {
+                1..=0x7f => {
+                    out[offset] = unit as u8;
+                    offset += 1;
+                }
+                0..=0x7ff => {
+                    out[offset] = 0xc0 | (unit >> 6) as u8;
+                    out[offset + 1] = 0x80 | (unit & 0x3f) as u8;
+                    offset += 2;
+                }
+                _ => {
+                    out[offset] = 0xe0 | (unit >> 12) as u8;
+                    out[offset + 1] = 0x80 | ((unit >> 6) & 0x3f) as u8;
+                    out[offset + 2] = 0x80 | (unit & 0x3f) as u8;
+                    offset += 3;
+                }
+            }
+        }
+        out[offset] = 0;
+        Some(offset)
     }
 
     /// JNI `ReleaseStringUTFChars(jstring str, const char* chars)`
@@ -1117,6 +1151,19 @@ mod tests {
         assert!(!env.is_reachable(obj_str));
         let swept2 = env.collect_garbage();
         assert_eq!(swept2, 1);
+    }
+
+    #[test]
+    fn modified_utf8_counts_nul_and_utf16_surrogate_pairs() {
+        let mut env = JniEnv::new();
+        let id = env.new_string_utf("A\0é😀");
+        assert_eq!(env.get_string_length(id), 5);
+        assert_eq!(env.get_string_utf_length(id), 11);
+        let mut out = [0xa5; 12];
+        assert_eq!(env.copy_modified_utf8(id, &mut out[..11]), None);
+        assert_eq!(out, [0xa5; 12]);
+        assert_eq!(env.copy_modified_utf8(id, &mut out), Some(11));
+        assert_eq!(out, [0x41, 0xc0, 0x80, 0xc3, 0xa9, 0xed, 0xa0, 0xbd, 0xed, 0xb8, 0x80, 0]);
     }
 
     #[test]
