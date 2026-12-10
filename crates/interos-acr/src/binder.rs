@@ -220,10 +220,13 @@ impl BinderMediator {
     pub fn handle_microg_transaction(
         &mut self,
         target_handle: u32,
-        _code: u32,
-        _data: &[u8],
+        code: u32,
+        data: &[u8],
         reply: &mut [u8],
     ) -> Result<usize, BinderReturn> {
+        if code != 1 || !data.is_empty() {
+            return Err(BinderReturn::BrFailedReply);
+        }
         match target_handle {
             HANDLE_MICROG_LOCATION => {
                 let mut writer = ParcelWriter::new(reply);
@@ -247,8 +250,7 @@ impl BinderMediator {
             }
             HANDLE_MICROG_GCM_PUSH => {
                 let mut writer = ParcelWriter::new(reply);
-                writer.write_no_exception().map_err(|_| BinderReturn::BrFailedReply)?;
-                writer.write_string16_utf8("sovereign-interos-local-token")
+                writer.write_exception(EX_UNSUPPORTED_OPERATION, "Push registration backend unavailable")
                     .map_err(|_| BinderReturn::BrFailedReply)?;
                 Ok(writer.len())
             }
@@ -875,6 +877,9 @@ impl AidlServiceManager {
         reply: &mut [u8],
         caller_caps: &CapabilityTable,
     ) -> Result<usize, BinderReturn> {
+        if data.len() > MAX_PARCEL_CAPACITY {
+            return Err(BinderReturn::BrFailedReply);
+        }
         // Enforce capability gating:
         // Must have IpcSend for binder_service_object(target_handle)
         if !caller_caps.authorize_object(CapabilityType::IpcSend, Rights::WRITE, binder_service_object(target_handle)) {
@@ -896,32 +901,46 @@ impl AidlServiceManager {
                         Ok(writer.len())
                     }
                     2 => { // setStreamVolume
-                        let vol = reader.read_i32().unwrap_or(50);
-                        self.audio_volume = vol.max(0).min(100) as u32;
+                        let vol = reader.read_i32().ok_or(BinderReturn::BrFailedReply)?;
+                        if !(0..=100).contains(&vol) || reader.remaining() != 0 {
+                            return Err(BinderReturn::BrFailedReply);
+                        }
                         writer.write_no_exception().map_err(|_| BinderReturn::BrFailedReply)?;
+                        self.audio_volume = vol as u32;
                         Ok(writer.len())
                     }
                     3 => { // openAudioTrack
-                        let sample_rate = reader.read_i32().unwrap_or(44100) as u32;
-                        let channel_count = reader.read_i32().unwrap_or(2) as u32;
-                        let format = reader.read_i32().unwrap_or(1) as u32;
+                        const MAX_AUDIO_TRACKS: usize = 32;
+                        let sample_rate = reader.read_i32().ok_or(BinderReturn::BrFailedReply)?;
+                        let channel_count = reader.read_i32().ok_or(BinderReturn::BrFailedReply)?;
+                        let format = reader.read_i32().ok_or(BinderReturn::BrFailedReply)?;
+                        if !(8000..=192000).contains(&sample_rate)
+                            || !(1..=8).contains(&channel_count)
+                            || format <= 0
+                            || reader.remaining() != 0
+                            || self.audio_tracks.len() >= MAX_AUDIO_TRACKS
+                        {
+                            return Err(BinderReturn::BrFailedReply);
+                        }
                         let track_handle = HANDLE_AUDIO_PLAYER_BASE
                             .checked_add(self.next_track_id)
                             .ok_or(BinderReturn::BrFailedReply)?;
-                        self.next_track_id = self
-                            .next_track_id
-                            .checked_add(1)
+                        let next_id = self.next_track_id.checked_add(1)
                             .ok_or(BinderReturn::BrFailedReply)?;
+                        if self.audio_tracks.contains_key(&track_handle) || writer.buffer.len().saturating_sub(writer.offset) < 8 {
+                            return Err(BinderReturn::BrFailedReply);
+                        }
+                        writer.write_no_exception().map_err(|_| BinderReturn::BrFailedReply)?;
+                        writer.write_u32(track_handle).map_err(|_| BinderReturn::BrFailedReply)?;
+                        self.next_track_id = next_id;
                         self.audio_tracks.insert(track_handle, AudioTrackState {
-                            sample_rate,
-                            channel_count,
-                            format,
+                            sample_rate: sample_rate as u32,
+                            channel_count: channel_count as u32,
+                            format: format as u32,
                             state: AudioTrackPlayState::Stopped,
                             bytes_written: 0,
                             volume: 1.0,
                         });
-                        writer.write_no_exception().map_err(|_| BinderReturn::BrFailedReply)?;
-                        writer.write_u32(track_handle).map_err(|_| BinderReturn::BrFailedReply)?;
                         Ok(writer.len())
                     }
                     _ => {
@@ -935,34 +954,49 @@ impl AidlServiceManager {
                 let track = self.audio_tracks.get_mut(&h).ok_or(BinderReturn::BrFailedReply)?;
                 match code {
                     1 => { // play
-                        track.state = AudioTrackPlayState::Playing;
+                        if reader.remaining() != 0 {
+                            return Err(BinderReturn::BrFailedReply);
+                        }
                         writer.write_no_exception().map_err(|_| BinderReturn::BrFailedReply)?;
+                        track.state = AudioTrackPlayState::Playing;
                         Ok(writer.len())
                     }
                     2 => { // pause
-                        track.state = AudioTrackPlayState::Paused;
+                        if reader.remaining() != 0 {
+                            return Err(BinderReturn::BrFailedReply);
+                        }
                         writer.write_no_exception().map_err(|_| BinderReturn::BrFailedReply)?;
+                        track.state = AudioTrackPlayState::Paused;
                         Ok(writer.len())
                     }
                     3 => { // stop
-                        track.state = AudioTrackPlayState::Stopped;
+                        if reader.remaining() != 0 {
+                            return Err(BinderReturn::BrFailedReply);
+                        }
                         writer.write_no_exception().map_err(|_| BinderReturn::BrFailedReply)?;
+                        track.state = AudioTrackPlayState::Stopped;
                         Ok(writer.len())
                     }
                     4 => { // write
-                        if let Ok(Some(bytes)) = reader.read_byte_array() {
-                            track.bytes_written = track.bytes_written.saturating_add(bytes.len());
-                            writer.write_no_exception().map_err(|_| BinderReturn::BrFailedReply)?;
-                            writer.write_i32(bytes.len() as i32).map_err(|_| BinderReturn::BrFailedReply)?;
-                        } else {
-                            writer.write_exception(EX_ILLEGAL_ARGUMENT, "Invalid PCM buffer").map_err(|_| BinderReturn::BrFailedReply)?;
+                        match reader.read_byte_array() {
+                            Ok(Some(_)) if reader.remaining() == 0 => {
+                                // Track metadata is local; no PCM sink is attached.
+                                writer.write_exception(EX_UNSUPPORTED_OPERATION, "Audio output backend unavailable")
+                                    .map_err(|_| BinderReturn::BrFailedReply)?;
+                            }
+                            _ => {
+                                writer.write_exception(EX_ILLEGAL_ARGUMENT, "Invalid PCM buffer")
+                                    .map_err(|_| BinderReturn::BrFailedReply)?;
+                            }
                         }
                         Ok(writer.len())
                     }
                     5 => { // setVolume
-                        if let Some(vol) = reader.read_float() {
-                            track.volume = vol;
+                        if let Some(vol) = reader.read_float().filter(|v|
+                            v.is_finite() && (0.0..=1.0).contains(v) && reader.remaining() == 0)
+                        {
                             writer.write_no_exception().map_err(|_| BinderReturn::BrFailedReply)?;
+                            track.volume = vol;
                         } else {
                             writer.write_exception(EX_ILLEGAL_ARGUMENT, "Invalid volume").map_err(|_| BinderReturn::BrFailedReply)?;
                         }
@@ -1034,19 +1068,19 @@ impl AidlServiceManager {
                     return Err(BinderReturn::BrSecurityDenied);
                 }
                 match code {
-                    1 => { // getCallState -> CALL_STATE_IDLE (0)
+                    1 => { // getCallState: no attached modem
+                        writer.write_exception(EX_UNSUPPORTED_OPERATION, "Telephony backend unavailable")
+                            .map_err(|_| BinderReturn::BrFailedReply)?;
+                        Ok(writer.len())
+                    }
+                    2 => { // getSimState -> SIM_STATE_UNKNOWN (0)
                         writer.write_no_exception().map_err(|_| BinderReturn::BrFailedReply)?;
                         writer.write_i32(0).map_err(|_| BinderReturn::BrFailedReply)?;
                         Ok(writer.len())
                     }
-                    2 => { // getSimState -> SIM_STATE_READY (5)
+                    3 => { // getNetworkOperator: no operator reported
                         writer.write_no_exception().map_err(|_| BinderReturn::BrFailedReply)?;
-                        writer.write_i32(5).map_err(|_| BinderReturn::BrFailedReply)?;
-                        Ok(writer.len())
-                    }
-                    3 => { // getNetworkOperator
-                        writer.write_no_exception().map_err(|_| BinderReturn::BrFailedReply)?;
-                        writer.write_string16_utf8("InterOS Sovereign").map_err(|_| BinderReturn::BrFailedReply)?;
+                        writer.write_string16_utf8("").map_err(|_| BinderReturn::BrFailedReply)?;
                         Ok(writer.len())
                     }
                     4 | 5 => { // getDeviceId / getImei -> Unconditionally denied!
@@ -1066,8 +1100,9 @@ impl AidlServiceManager {
                     return Err(BinderReturn::BrSecurityDenied);
                 }
                 match code {
-                    1 => { // listen
-                        writer.write_no_exception().map_err(|_| BinderReturn::BrFailedReply)?;
+                    1 => { // listen: no subscription backend
+                        writer.write_exception(EX_UNSUPPORTED_OPERATION, "Telephony events unavailable")
+                            .map_err(|_| BinderReturn::BrFailedReply)?;
                         Ok(writer.len())
                     }
                     2 => { // notifyCallState -> Caller container is guest, system API forbidden
@@ -1300,6 +1335,12 @@ mod tests {
         let mut reader = ParcelReader::new(&reply[..len]);
         assert_eq!(reader.read_i32(), Some(0)); // no exception
         assert_eq!(reader.read_i32(), Some(0)); // has_location = false
+
+        let len = mediator.handle_microg_transaction(HANDLE_MICROG_GCM_PUSH, 1, &[], &mut reply).unwrap();
+        let mut reader = ParcelReader::new(&reply[..len]);
+        assert_eq!(reader.read_i32(), Some(EX_UNSUPPORTED_OPERATION));
+        assert_eq!(mediator.handle_microg_transaction(HANDLE_MICROG_LOCATION, 99, &[], &mut reply),
+            Err(BinderReturn::BrFailedReply));
     }
 
     #[test]
@@ -1452,6 +1493,14 @@ mod tests {
         assert_eq!(reader.read_i32(), Some(EX_NONE));
         assert_eq!(sm.audio_volume, 80);
 
+        // Truncated requests and replies cannot mutate the volume.
+        assert_eq!(sm.handle_aidl_transaction(HANDLE_AUDIO, 2, &in_buf[..in_len], &mut reply, &caps),
+            Err(BinderReturn::BrFailedReply));
+        let mut short_reply = [0u8; 2];
+        assert_eq!(sm.handle_aidl_transaction(HANDLE_AUDIO, 2, &set_buf[..set_len], &mut short_reply, &caps),
+            Err(BinderReturn::BrFailedReply));
+        assert_eq!(sm.audio_volume, 80);
+
         // 3. Open AudioTrack
         let mut open_buf = [0u8; 128];
         let mut writer = ParcelWriter::new(&mut open_buf);
@@ -1461,6 +1510,11 @@ mod tests {
         writer.write_i32(1).unwrap();     // format
         let open_len = writer.len();
 
+        let mut short_reply = [0u8; 4];
+        assert_eq!(sm.handle_aidl_transaction(HANDLE_AUDIO, 3, &open_buf[..open_len], &mut short_reply, &caps),
+            Err(BinderReturn::BrFailedReply));
+        assert!(sm.audio_tracks.is_empty());
+        assert_eq!(sm.next_track_id, 1);
         let len = sm.handle_aidl_transaction(HANDLE_AUDIO, 3, &open_buf[..open_len], &mut reply, &caps).unwrap();
         let mut reader = ParcelReader::new(&reply[..len]);
         assert_eq!(reader.read_i32(), Some(EX_NONE));
@@ -1481,9 +1535,8 @@ mod tests {
 
         let len = sm.handle_aidl_transaction(track_handle, 4, &write_buf[..write_len], &mut reply, &caps).unwrap();
         let mut reader = ParcelReader::new(&reply[..len]);
-        assert_eq!(reader.read_i32(), Some(EX_NONE));
-        assert_eq!(reader.read_i32(), Some(4));
-        assert_eq!(sm.audio_tracks.get(&track_handle).unwrap().bytes_written, 4);
+        assert_eq!(reader.read_i32(), Some(EX_UNSUPPORTED_OPERATION));
+        assert_eq!(sm.audio_tracks.get(&track_handle).unwrap().bytes_written, 0);
 
         // 6. Stop track
         let len = sm.handle_aidl_transaction(track_handle, 3, &[], &mut reply, &caps).unwrap();
@@ -1558,20 +1611,24 @@ mod tests {
 
         let len = sm.handle_aidl_transaction(HANDLE_TELEPHONY, 1, &tel_buf[..tel_len], &mut reply, &caps).unwrap();
         let mut reader = ParcelReader::new(&reply[..len]);
-        assert_eq!(reader.read_i32(), Some(EX_NONE));
-        assert_eq!(reader.read_i32(), Some(0)); // CALL_STATE_IDLE
+        assert_eq!(reader.read_i32(), Some(EX_UNSUPPORTED_OPERATION));
 
         let len = sm.handle_aidl_transaction(HANDLE_TELEPHONY, 2, &tel_buf[..tel_len], &mut reply, &caps).unwrap();
         let mut reader = ParcelReader::new(&reply[..len]);
         assert_eq!(reader.read_i32(), Some(EX_NONE));
-        assert_eq!(reader.read_i32(), Some(5)); // SIM_STATE_READY
+        assert_eq!(reader.read_i32(), Some(0)); // SIM_STATE_UNKNOWN
+
+        let len = sm.handle_aidl_transaction(HANDLE_TELEPHONY, 3, &tel_buf[..tel_len], &mut reply, &caps).unwrap();
+        let mut reader = ParcelReader::new(&reply[..len]);
+        assert_eq!(reader.read_i32(), Some(EX_NONE));
+        assert_eq!(reader.read_string16(), Ok(Some(String::new())));
 
         // Telephony: getDeviceId is unconditionally denied!
         let len = sm.handle_aidl_transaction(HANDLE_TELEPHONY, 4, &tel_buf[..tel_len], &mut reply, &caps).unwrap();
         let mut reader = ParcelReader::new(&reply[..len]);
         assert_eq!(reader.read_i32(), Some(EX_SECURITY));
 
-        // 4. Telephony Registry: listen succeeds, notifyCallState denied
+        // 4. Telephony Registry: no backend for listen, notifyCallState denied
         let mut reg_buf = [0u8; 128];
         let mut writer = ParcelWriter::new(&mut reg_buf);
         writer.write_interface_token("com.android.internal.telephony.ITelephonyRegistry").unwrap();
@@ -1579,7 +1636,7 @@ mod tests {
 
         let len = sm.handle_aidl_transaction(HANDLE_TELEPHONY_REGISTRY, 1, &reg_buf[..reg_len], &mut reply, &caps).unwrap();
         let mut reader = ParcelReader::new(&reply[..len]);
-        assert_eq!(reader.read_i32(), Some(EX_NONE));
+        assert_eq!(reader.read_i32(), Some(EX_UNSUPPORTED_OPERATION));
 
         let len = sm.handle_aidl_transaction(HANDLE_TELEPHONY_REGISTRY, 2, &reg_buf[..reg_len], &mut reply, &caps).unwrap();
         let mut reader = ParcelReader::new(&reply[..len]);

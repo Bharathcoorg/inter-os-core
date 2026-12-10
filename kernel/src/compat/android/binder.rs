@@ -199,10 +199,13 @@ impl BinderMediator {
     pub fn handle_microg_transaction(
         &mut self,
         target_handle: u32,
-        _code: u32,
-        _data: &[u8],
+        code: u32,
+        data: &[u8],
         reply: &mut [u8],
     ) -> Result<usize, BinderReturn> {
+        if code != 1 || !data.is_empty() {
+            return Err(BinderReturn::BrFailedReply);
+        }
         match target_handle {
             HANDLE_MICROG_LOCATION => {
                 let mut writer = ParcelWriter::new(reply);
@@ -226,8 +229,7 @@ impl BinderMediator {
             }
             HANDLE_MICROG_GCM_PUSH => {
                 let mut writer = ParcelWriter::new(reply);
-                writer.write_no_exception().map_err(|_| BinderReturn::BrFailedReply)?;
-                writer.write_string16_utf8("sovereign-interos-local-token")
+                writer.write_exception(EX_UNSUPPORTED_OPERATION, "Push registration backend unavailable")
                     .map_err(|_| BinderReturn::BrFailedReply)?;
                 Ok(writer.len())
             }
@@ -998,6 +1000,12 @@ mod tests {
         let mut reader = ParcelReader::new(&reply[..len]);
         assert_eq!(reader.read_i32(), Some(0)); // no exception
         assert_eq!(reader.read_i32(), Some(0)); // has_location = false
+
+        let len = mediator.handle_microg_transaction(HANDLE_MICROG_GCM_PUSH, 1, &[], &mut reply).unwrap();
+        let mut reader = ParcelReader::new(&reply[..len]);
+        assert_eq!(reader.read_i32(), Some(EX_UNSUPPORTED_OPERATION));
+        assert_eq!(mediator.handle_microg_transaction(HANDLE_MICROG_LOCATION, 99, &[], &mut reply),
+            Err(BinderReturn::BrFailedReply));
     }
 
     #[test]
