@@ -274,7 +274,7 @@ fn decode_index_header(
     let space_tag = u32::from_le_bytes([header[16], header[17], header[18], header[19]]);
     let neural_flag = u32::from_le_bytes([header[20], header[21], header[22], header[23]]);
 
-    if magic != expected_magic || version != RAG_INDEX_VERSION || dim != RAG_VECTOR_DIM {
+    if magic != expected_magic || version != RAG_INDEX_VERSION || dim != RAG_VECTOR_DIM || count > MAX_RAG_CHUNKS {
         return Err(());
     }
     let Some(space) = VectorSpace::from_u32(space_tag) else {
@@ -1640,9 +1640,7 @@ impl RagIndex {
 
         let mut hdr = [0u8; RAG_INDEX_HEADER_BYTES];
         let n = std::fs_read(fd, &mut hdr).map_err(|_| {
-            let _ = std::fs_close(fd);
-            ()
-        })?;
+            self.clear(); let _ = std::fs_close(fd); () })?;
         if n < RAG_INDEX_HEADER_BYTES {
             let _ = std::fs_close(fd);
             return Err(());
@@ -1660,16 +1658,16 @@ impl RagIndex {
         self.vector_space = space;
         self.is_neural = space.is_neural();
         self.identity = identity;
-        let load_count = count.min(MAX_RAG_CHUNKS);
+        let load_count = count;
 
         let mut chunk_buf = [0u8; core::mem::size_of::<RagChunk>()];
         for _ in 0..load_count {
             let read_bytes = std::fs_read(fd, &mut chunk_buf).map_err(|_| {
-                let _ = std::fs_close(fd);
-                ()
-            })?;
+                self.clear(); let _ = std::fs_close(fd); () })?;
             if read_bytes != core::mem::size_of::<RagChunk>() {
-                break;
+                self.clear();
+                let _ = std::fs_close(fd);
+                return Err(());
             }
             let chunk = match decode_chunk(&chunk_buf, space) {
                 Ok(chunk) => chunk,
@@ -1690,7 +1688,13 @@ impl RagIndex {
             }
         }
 
-        let _ = std::fs_close(fd);
+        let mut trailing = [0u8; 1];
+        let complete = std::fs_read(fd, &mut trailing) == Ok(0);
+        let closed = std::fs_close(fd).is_ok();
+        if !complete || !closed || self.count != count {
+            self.clear();
+            return Err(());
+        }
         Ok(self.count)
     }
 
@@ -1758,7 +1762,7 @@ impl RagIndex {
         }
         let payload_len = count.checked_mul(rec_size).ok_or(())?;
         let expected_len = RAG_INDEX_HEADER_BYTES.checked_add(payload_len).ok_or(())?;
-        if in_buf.len() < expected_len {
+        if in_buf.len() != expected_len {
             return Err(());
         }
 
@@ -1904,9 +1908,7 @@ impl RagIndex {
 
         let mut hdr = [0u8; RAG_INDEX_HEADER_BYTES];
         let n = std::fs_read(fd, &mut hdr).map_err(|_| {
-            let _ = std::fs_close(fd);
-            ()
-        })?;
+            self.clear(); let _ = std::fs_close(fd); () })?;
         if n < RAG_INDEX_HEADER_BYTES {
             let _ = std::fs_close(fd);
             return Err(());
@@ -1924,7 +1926,7 @@ impl RagIndex {
         self.vector_space = space;
         self.is_neural = space.is_neural();
         self.identity = identity;
-        let load_count = count.min(MAX_RAG_CHUNKS);
+        let load_count = count;
         let chunk_size = core::mem::size_of::<RagChunk>();
 
         let mut nonce = [0u8; 12];
@@ -1932,14 +1934,20 @@ impl RagIndex {
         let mut chunk_buf = [0u8; core::mem::size_of::<RagChunk>()];
 
         for _ in 0..load_count {
-            if std::fs_read(fd, &mut nonce).map_err(|_| { let _ = std::fs_close(fd); () })? != 12 {
-                break;
+            if std::fs_read(fd, &mut nonce).map_err(|_| { self.clear(); let _ = std::fs_close(fd); () })? != 12 {
+                self.clear();
+                let _ = std::fs_close(fd);
+                return Err(());
             }
-            if std::fs_read(fd, &mut tag).map_err(|_| { let _ = std::fs_close(fd); () })? != 16 {
-                break;
+            if std::fs_read(fd, &mut tag).map_err(|_| { self.clear(); let _ = std::fs_close(fd); () })? != 16 {
+                self.clear();
+                let _ = std::fs_close(fd);
+                return Err(());
             }
-            if std::fs_read(fd, &mut chunk_buf).map_err(|_| { let _ = std::fs_close(fd); () })? != chunk_size {
-                break;
+            if std::fs_read(fd, &mut chunk_buf).map_err(|_| { self.clear(); let _ = std::fs_close(fd); () })? != chunk_size {
+                self.clear();
+                let _ = std::fs_close(fd);
+                return Err(());
             }
 
             if std::crypto::chacha20_poly1305::ChaCha20Poly1305::open_in_place(
@@ -1969,7 +1977,13 @@ impl RagIndex {
             }
         }
 
-        let _ = std::fs_close(fd);
+        let mut trailing = [0u8; 1];
+        let complete = std::fs_read(fd, &mut trailing) == Ok(0);
+        let closed = std::fs_close(fd).is_ok();
+        if !complete || !closed || self.count != count {
+            self.clear();
+            return Err(());
+        }
         Ok(self.count)
     }
 
@@ -2082,9 +2096,7 @@ impl RagIndex {
 
         let mut hdr = [0u8; RAG_INDEX_HEADER_BYTES];
         let n = std::fs_read(fd, &mut hdr).map_err(|_| {
-            let _ = std::fs_close(fd);
-            ()
-        })?;
+            self.clear(); let _ = std::fs_close(fd); () })?;
         if n < RAG_INDEX_HEADER_BYTES {
             let _ = std::fs_close(fd);
             return Err(());
@@ -2102,7 +2114,7 @@ impl RagIndex {
         self.vector_space = space;
         self.is_neural = space.is_neural();
         self.identity = identity;
-        let load_count = count.min(MAX_RAG_CHUNKS);
+        let load_count = count;
         let chunk_size = core::mem::size_of::<RagChunk>();
 
         let mut nonce = [0u8; 12];
@@ -2111,14 +2123,20 @@ impl RagIndex {
         let mut chunk_buf = [0u8; core::mem::size_of::<RagChunk>()];
 
         for _ in 0..load_count {
-            if std::fs_read(fd, &mut nonce).map_err(|_| { let _ = std::fs_close(fd); () })? != 12 {
-                break;
+            if std::fs_read(fd, &mut nonce).map_err(|_| { self.clear(); let _ = std::fs_close(fd); () })? != 12 {
+                self.clear();
+                let _ = std::fs_close(fd);
+                return Err(());
             }
-            if std::fs_read(fd, &mut tag).map_err(|_| { let _ = std::fs_close(fd); () })? != 16 {
-                break;
+            if std::fs_read(fd, &mut tag).map_err(|_| { self.clear(); let _ = std::fs_close(fd); () })? != 16 {
+                self.clear();
+                let _ = std::fs_close(fd);
+                return Err(());
             }
-            if std::fs_read(fd, &mut ct_buf).map_err(|_| { let _ = std::fs_close(fd); () })? != chunk_size {
-                break;
+            if std::fs_read(fd, &mut ct_buf).map_err(|_| { self.clear(); let _ = std::fs_close(fd); () })? != chunk_size {
+                self.clear();
+                let _ = std::fs_close(fd);
+                return Err(());
             }
 
             let pt_len = std::keystore::keystore_decrypt(
@@ -2131,9 +2149,7 @@ impl RagIndex {
                 &mut chunk_buf,
             ).map_err(|_| {
                 self.clear();
-                let _ = std::fs_close(fd);
-                ()
-            })?;
+                self.clear(); let _ = std::fs_close(fd); () })?;
 
             if pt_len != chunk_size {
                 self.clear();
@@ -2156,7 +2172,13 @@ impl RagIndex {
             }
         }
 
-        let _ = std::fs_close(fd);
+        let mut trailing = [0u8; 1];
+        let complete = std::fs_read(fd, &mut trailing) == Ok(0);
+        let closed = std::fs_close(fd).is_ok();
+        if !complete || !closed || self.count != count {
+            self.clear();
+            return Err(());
+        }
         Ok(self.count)
     }
 }
