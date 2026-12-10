@@ -3683,7 +3683,7 @@ pub extern "C" fn sys_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
             // separate from UserLockState: `Unlocked` is what a credential-less
             // account reports too, so lock state alone cannot answer whether a
             // PIN exists.
-            let target_uid = a1 as u32;
+            let Ok(target_uid) = u32::try_from(a1) else { return SyscallResult::InvalidArguments as i64; };
             if let Err(e) = require_user_control_object(target_uid) { return e as i64; }
             let mgr = crate::user::USER_MANAGER.lock();
             match mgr.has_credential(crate::user::UserId(target_uid)) {
@@ -3696,7 +3696,7 @@ pub extern "C" fn sys_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
             // WHY the secret is mandatory here: removing a credential lowers what
             // the device demands, so it must prove the current one rather than
             // trusting a caller that only knows the uid.
-            let target_uid = a1 as u32;
+            let Ok(target_uid) = u32::try_from(a1) else { return SyscallResult::InvalidArguments as i64; };
             if let Err(e) = require_user_control_object(target_uid) { return e as i64; }
             let len = a3 as usize;
             if len == 0 || len > 64 { return SyscallResult::InvalidArguments as i64; }
@@ -3714,7 +3714,7 @@ pub extern "C" fn sys_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
         },
         126 => {
             // UserSetCredential: a1 = uid, a2 = secret_ptr, a3 = secret_len, a4 = old_secret_ptr, a5 = old_secret_len
-            let target_uid = a1 as u32;
+            let Ok(target_uid) = u32::try_from(a1) else { return SyscallResult::InvalidArguments as i64; };
             if let Err(e) = require_user_control_object(target_uid) { return e as i64; }
             let len = a3 as usize;
             if len == 0 || len > 64 { return SyscallResult::InvalidArguments as i64; }
@@ -3853,7 +3853,7 @@ pub extern "C" fn sys_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
             // Object-scoped to the TARGET account: switching the global active
             // user is an identity takeover, so authority must name the account
             // being switched to rather than merely proving SystemControl.
-            let target_uid = a1 as u32;
+            let Ok(target_uid) = u32::try_from(a1) else { return SyscallResult::InvalidArguments as i64; };
             if let Err(e) = require_user_control_object(target_uid) { return e as i64; }
             let mut mgr = crate::user::USER_MANAGER.lock();
             match mgr.switch_user(crate::user::UserId(target_uid)) {
@@ -3864,8 +3864,10 @@ pub extern "C" fn sys_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
         },
         107 => {
             // UserLockState: a1 = uid
+            let Ok(target_uid) = u32::try_from(a1) else { return SyscallResult::InvalidArguments as i64; };
+            if let Err(e) = require_own_or_delegated_user(target_uid) { return e as i64; }
             let mgr = crate::user::USER_MANAGER.lock();
-            match mgr.get_lock_state(crate::user::UserId(a1 as u32)) {
+            match mgr.get_lock_state(crate::user::UserId(target_uid)) {
                 Ok(crate::user::UserLockState::Unlocked) => 0,
                 Ok(crate::user::UserLockState::Locked) => 1,
                 Ok(crate::user::UserLockState::Uninitialized) => 2,
@@ -3878,7 +3880,7 @@ pub extern "C" fn sys_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
             // Object-scoped to the account being unlocked. Without this, any
             // ring3 task can brute-force another account's secret and, via the
             // 5-attempt lockout, deny the device owner access to their account.
-            let target_uid = a1 as u32;
+            let Ok(target_uid) = u32::try_from(a1) else { return SyscallResult::InvalidArguments as i64; };
             if let Err(e) = require_user_control_object(target_uid) { return e as i64; }
             let len = a3 as usize;
             if len > 64 { return SyscallResult::InvalidArguments as i64; }
@@ -3900,7 +3902,7 @@ pub extern "C" fn sys_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
             // Object-scoped to the account being locked. a1 is caller-controlled,
             // so an unscoped check let any ring3 task lock ANY uid, including the
             // device owner, which is a denial of service on the owner.
-            let target_uid = a1 as u32;
+            let Ok(target_uid) = u32::try_from(a1) else { return SyscallResult::InvalidArguments as i64; };
             if let Err(e) = require_user_control_object(target_uid) { return e as i64; }
             let mut mgr = crate::user::USER_MANAGER.lock();
             match mgr.lock(crate::user::UserId(target_uid)) {
@@ -4002,7 +4004,7 @@ pub extern "C" fn sys_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
             // NotificationQuery: a1 = user_id, a2 = IGNORED (legacy is_locked),
             // a3 = out_buf_ptr, a4 = out_buf_cap.
             // Scoped to the caller's own account (or a delegated grant for that account).
-            let target_uid = a1 as u32;
+            let Ok(target_uid) = u32::try_from(a1) else { return SyscallResult::InvalidArguments as i64; };
             if let Err(e) = require_own_or_delegated_user(target_uid) { return e as i64; }
             // The lock state is read from the user manager, not from a2: an
             // application must not be able to declare the device unlocked.
@@ -4035,7 +4037,8 @@ pub extern "C" fn sys_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
                     return SyscallResult::PermissionDenied as i64;
                 }
             }
-            let perm = match crate::capability::permission::SensitivePermission::from_u32(a2 as u32) {
+            let Ok(perm_id) = u32::try_from(a2) else { return SyscallResult::InvalidArguments as i64; };
+            let perm = match crate::capability::permission::SensitivePermission::from_u32(perm_id) {
                 Some(p) => p,
                 None => return SyscallResult::InvalidArguments as i64,
             };
@@ -11671,6 +11674,13 @@ fn raw_task_ids_do_not_inherit_service_ambient_authority() {
     assert_ne!(crate::services::task_id(crate::services::ServiceId::Inference), Some(dest_task));
     assert!(table.verify_object(0, CapabilityType::IpcSend, Rights::WRITE, dest_task.0).is_err());
     assert!(table.find_capability_for_object(CapabilityType::IpcSend, Rights::WRITE, dest_task.0).is_none());
+}
+
+#[test]
+fn account_ids_must_be_representable_without_truncation() {
+    assert_eq!(u32::try_from(1000u64), Ok(1000));
+    assert!(u32::try_from((1u64 << 32) | 1000).is_err());
+    assert!(u32::try_from(u64::MAX).is_err());
 }
 
 #[test]
