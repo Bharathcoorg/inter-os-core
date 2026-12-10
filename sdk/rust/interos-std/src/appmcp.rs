@@ -151,6 +151,9 @@ pub fn authorize_tool_sender(sender: u64, cap_handle: u64) -> bool {
     .is_ok()
 }
 
+/// Maximum exact argument length for a scalar AppMCP request.
+pub const APPMCP_INLINE_ARGUMENT_BYTES: usize = 36;
+
 /// Exactly 64-byte AppMCP Request structure.
 ///
 /// Layout (Natural 8-byte alignment, 0 padding bytes):
@@ -200,6 +203,18 @@ impl AppMcpRequest {
         }
         self.payload_len = copy_len as u32;
         self
+    }
+
+    /// Builds an inline request without shortening the authorized arguments.
+    pub fn try_with_inline_payload(mut self, data: &[u8]) -> Result<Self, ()> {
+        if data.len() > APPMCP_INLINE_ARGUMENT_BYTES {
+            return Err(());
+        }
+        self.inline_payload.fill(0);
+        self.inline_payload[..data.len()].copy_from_slice(data);
+        self.payload_len = data.len() as u32;
+        self.pipe_id = u32::MAX;
+        Ok(self)
     }
 
     /// Sets shared memory pipe reference for payloads exceeding 36 bytes.
@@ -1309,6 +1324,18 @@ mod tests {
         assert_eq!(parsed.status, APPMCP_STATUS_PERMISSION_DENIED);
         assert_eq!(parsed.tool_id, TOOL_ID_MESSAGES_SEND_SMS);
         assert_eq!(parsed.token, 77);
+    }
+
+    #[test]
+    fn exact_inline_requests_never_truncate_authorized_arguments() {
+        let request = AppMcpRequest::new(100, TOOL_ID_NOTES_CREATE, 99);
+        let args = [0x61; APPMCP_INLINE_ARGUMENT_BYTES];
+        let exact = request.try_with_inline_payload(&args).unwrap();
+        assert_eq!(exact.payload(), &args);
+        assert!(request.try_with_inline_payload(&[0x61; APPMCP_INLINE_ARGUMENT_BYTES + 1]).is_err());
+        let empty = exact.try_with_inline_payload(b"").unwrap();
+        assert!(empty.payload().is_empty());
+        assert_eq!(empty.inline_payload, [0; APPMCP_INLINE_ARGUMENT_BYTES]);
     }
 
     #[test]

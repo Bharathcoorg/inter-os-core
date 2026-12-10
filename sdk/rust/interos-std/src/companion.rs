@@ -1666,7 +1666,7 @@ impl ExecutionPlan {
         consent: ToolConsentClass,
         args: &[u8],
     ) -> bool {
-        if self.step_count >= MAX_PLAN_STEPS {
+        if self.step_count >= MAX_PLAN_STEPS || args.len() > 64 {
             return false;
         }
         let mut step = PlanStep {
@@ -1675,7 +1675,7 @@ impl ExecutionPlan {
             consent_class: consent,
             status: StepStatus::Pending,
             args: [0u8; 64],
-            args_len: args.len().min(64) as u8,
+            args_len: args.len() as u8,
         };
         step.args[..step.args_len as usize].copy_from_slice(&args[..step.args_len as usize]);
         self.steps[self.step_count] = step;
@@ -3694,6 +3694,15 @@ mod tests {
 
         // 5. Zero key fails closed
         assert!(loaded.deserialize_encrypted_for_user(&[0u8; 32], &buf[..len], 1000, 0).is_err(), "zero key must fail closed");
+    }
+
+    #[test]
+    fn plan_refuses_arguments_it_cannot_preserve() {
+        let mut plan = ExecutionPlan::new(101);
+        assert!(!plan.add_step(1, ToolRiskClass::Observe, ToolConsentClass::AlwaysAsk, &[0x61; 65]));
+        assert_eq!(plan.step_count, 0);
+        assert!(plan.add_step(1, ToolRiskClass::Observe, ToolConsentClass::AlwaysAsk, &[0x61; 64]));
+        assert_eq!(plan.steps[0].args_bytes(), &[0x61; 64]);
     }
 
     #[test]

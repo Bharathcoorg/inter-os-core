@@ -3155,6 +3155,14 @@ fn is_authorized_agent_admin(sender_task_id: u64) -> bool {
         return true;
     }
     if let Ok(info) = std::task_identity_query(sender_task_id) {
+        if info.task_id != sender_task_id || info.code_digest == [0u8; 32] {
+            return false;
+        }
+        // Built-in app shells run under an account, unlike the registered
+        // launcher service. A previous user's shell must not approve tools.
+        if info.is_application != 0 && info.user_id != std::user_get_current() {
+            return false;
+        }
         let pkg = info.package_name();
         if pkg == "org.interos.launcher"
             || pkg == "org.interos.settings"
@@ -3380,6 +3388,11 @@ pub fn run_agent() -> ! {
 
     loop {
         let _ = std::service_heartbeat(std::ai::SERVICE_AGENT);
+        if !bound_user_unlocked(uid) {
+            invalidate_agent_session(&mut state, &mut tool_registry);
+            std::companion::secure_zero(&mut rx_buf);
+            std::companion::secure_zero(&mut tx_buf);
+        }
 
         if let Some(_) = ipc_slot {
             if let Ok((sender_task_id, msg_type, len)) = std::ipc::receive_any(&mut rx_buf) {
@@ -3412,7 +3425,7 @@ pub fn run_agent() -> ! {
                 if ticks.saturating_sub(last_save_tick) >= 30_000 {
                     last_save_tick = ticks;
                     if let (Some(handle), true) = (enc_handle.as_ref(), uid > 0) {
-                        if !state.is_locked
+                        if bound_user_unlocked(uid) && !state.is_locked
                             && !state.is_private_session
                             && state.learning_mode != std::companion::LearningMode::Disabled
                             && state.learning_mode != std::companion::LearningMode::Off
@@ -3476,6 +3489,26 @@ pub fn run_agent() -> ! {
     }
 }
 
+fn invalidate_agent_session(
+    state: &mut std::companion::CompanionState,
+    registry: &mut std::appmcp::DynamicToolRegistry,
+) {
+    if !state.is_locked {
+        state.generation = state.generation.saturating_add(1);
+    }
+    state.set_locked(true);
+    registry.expire_session_grants();
+    registry.clear_invocation_grants();
+}
+
+// Distinct correlation identifiers for every dispatch; do not reuse a clock
+// sample for two requests or continue after the counter is exhausted.
+fn next_tool_token() -> Option<u32> {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).ok()
+}
+
 fn handle_agent_ipc(
     sender_task_id: u64,
     msg_type: u32,
@@ -3484,6 +3517,19 @@ fn handle_agent_ipc(
     tool_registry: &mut std::appmcp::DynamicToolRegistry,
     tx_buf: &mut [u8; 1024],
 ) {
+    if !bound_user_unlocked(state.user_id) {
+        invalidate_agent_session(state, tool_registry);
+        // Accept an authenticated lock notification idempotently; all other
+        // requests must wait for this account to be active and unlocked.
+        if msg_type == std::ai::MSG_TYPE_COMPANION_QUERY
+            && payload == [1, 1] && is_authorized_agent_admin(sender_task_id)
+        {
+            emit_agent_ack(sender_task_id, msg_type, 0, b"LOCK_ACK", tx_buf);
+        } else {
+            emit_agent_ack(sender_task_id, msg_type, 4, b"DEVICE_LOCKED", tx_buf);
+        }
+        return;
+    }
     match msg_type {
         std::ai::MSG_TYPE_COMPANION_QUERY => {
             if payload.is_empty() {
@@ -3620,8 +3666,25 @@ fn handle_agent_ipc(
             }
             match payload[0] {
                 1 => {
-                    let plan_id = std::get_ticks().unwrap_or(1);
-                    let mut plan = std::companion::ExecutionPlan::new_with_gen(plan_id, state.generation);
+                    if state.is_locked {
+                        emit_agent_ack(sender_task_id, msg_type, 4, b"DEVICE_LOCKED", tx_buf);
+                        return;
+                    }
+                    let Some(generation) = state.generation.checked_add(1) else {
+                        emit_agent_ack(sender_task_id, msg_type, 8, b"PLAN_GENERATION_EXHAUSTED", tx_buf);
+                        return;
+                    };
+                    if let Some(mut old) = state.active_plan.take() {
+                        old.cancel();
+                        for step in &mut old.steps {
+                            std::companion::secure_zero(&mut step.args);
+                            step.args_len = 0;
+                        }
+                    }
+                    tool_registry.clear_invocation_grants();
+                    state.generation = generation;
+                    let plan_id = generation;
+                    let mut plan = std::companion::ExecutionPlan::new_with_gen(plan_id, generation);
                     if payload.len() >= 5 {
                         let tool_id_raw = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
                         let (tool_id, args) = if tool_id_raw == 0 && payload.len() > 5 {
@@ -3635,13 +3698,12 @@ fn handle_agent_ipc(
                             (tool_id_raw, if payload.len() > 5 { &payload[5..] } else { b"" })
                         };
 
-                        if tool_id > 0 {
-                            let (risk, consent) = if let Some(desc) = tool_registry.find_by_id(tool_id) {
-                                (desc.risk_class, desc.consent_class)
-                            } else {
-                                (std::appmcp::ToolRiskClass::Observe, std::appmcp::ToolConsentClass::AlwaysAsk)
-                            };
-                            plan.add_step(tool_id, risk, consent, args);
+                        if let Some(desc) = tool_registry.find_by_id(tool_id) {
+                            if desc.consent_class != std::appmcp::ToolConsentClass::NeverAllow
+                                && args.len() <= std::appmcp::APPMCP_INLINE_ARGUMENT_BYTES
+                            {
+                                let _ = plan.add_step(tool_id, desc.risk_class, desc.consent_class, args);
+                            }
                         }
                     }
                     if plan.step_count == 0 {
@@ -3776,6 +3838,9 @@ fn handle_agent_ipc(
 
                         let mut all_succeeded = true;
                         while plan.current_step < plan.step_count {
+                            if !bound_user_unlocked(state.user_id) {
+                                invalidate_agent_session(state, tool_registry);
+                            }
                             if state.is_locked {
                                 plan.cancel();
                                 all_succeeded = false;
@@ -3805,7 +3870,7 @@ fn handle_agent_ipc(
 
                             let step_idx = plan.current_step;
                             let tool_id = plan.steps[step_idx].tool_id;
-                            let args_str = plan.steps[step_idx].args_str();
+                            let args = plan.steps[step_idx].args_bytes();
                             let args_digest = plan.steps[step_idx].args_digest();
 
                             let desc = match tool_registry.find_by_id(tool_id) {
@@ -3879,9 +3944,24 @@ fn handle_agent_ipc(
                                 }
                             };
 
-                            let token = (std::get_ticks().unwrap_or(1) & 0xFFFF_FFFF) as u32;
-                            let req = std::appmcp::AppMcpRequest::new(cap_handle, tool_id, token)
-                                .with_inline_payload(args_str.as_bytes());
+                            if !bound_user_unlocked(state.user_id) {
+                                invalidate_agent_session(state, tool_registry);
+                                plan.cancel();
+                                all_succeeded = false;
+                                break;
+                            }
+                            let Some(token) = next_tool_token() else {
+                                plan.steps[step_idx].status = std::companion::StepStatus::Failed;
+                                all_succeeded = false;
+                                break;
+                            };
+                            let Ok(req) = std::appmcp::AppMcpRequest::new(cap_handle, tool_id, token)
+                                .try_with_inline_payload(args)
+                            else {
+                                plan.steps[step_idx].status = std::companion::StepStatus::Failed;
+                                all_succeeded = false;
+                                break;
+                            };
 
                             plan.steps[step_idx].status = std::companion::StepStatus::Executing;
                             if std::ipc_send(target_tid, std::appmcp::APPMCP_MSG_INVOKE, &req.to_bytes()).is_err() {
@@ -3894,6 +3974,12 @@ fn handle_agent_ipc(
                             let mut wait_rx = [0u8; 128];
                             let mut step_ok = false;
                             for _ in 0..20 {
+                                if !bound_user_unlocked(state.user_id) {
+                                    invalidate_agent_session(state, tool_registry);
+                                    plan.cancel();
+                                    all_succeeded = false;
+                                    break;
+                                }
                                 if let Ok((sender, msg_type, rlen)) = std::ipc::receive_any(&mut wait_rx) {
                                     if sender == target_tid && msg_type == std::appmcp::APPMCP_MSG_RESPONSE && rlen >= 8 {
                                         if let Some(resp) = std::appmcp::AppMcpResponse::from_bytes(&wait_rx[..rlen]) {
@@ -3920,6 +4006,9 @@ fn handle_agent_ipc(
                                 std::yield_now();
                             }
 
+                            if plan.status == std::companion::PlanStatus::Cancelled {
+                                break;
+                            }
                             if step_ok {
                                 plan.steps[step_idx].status = std::companion::StepStatus::Succeeded;
                                 state.record_tool_result(tool_id, true, 0);
@@ -3942,8 +4031,17 @@ fn handle_agent_ipc(
                         state.generation = state.generation.saturating_add(1);
                         tool_registry.clear_invocation_grants();
                         let status_byte = plan.status as u8;
-                        state.active_plan = Some(plan);
-                        emit_agent_ack(sender_task_id, msg_type, 0, &[status_byte], tx_buf);
+                        if state.is_locked || !bound_user_unlocked(state.user_id) {
+                            for step in &mut plan.steps {
+                                std::companion::secure_zero(&mut step.args);
+                                step.args_len = 0;
+                            }
+                            invalidate_agent_session(state, tool_registry);
+                            emit_agent_ack(sender_task_id, msg_type, 4, b"DEVICE_LOCKED", tx_buf);
+                        } else {
+                            state.active_plan = Some(plan);
+                            emit_agent_ack(sender_task_id, msg_type, 0, &[status_byte], tx_buf);
+                        }
                 }
                 3 => {
                     if payload.len() < 9 {
@@ -4027,6 +4125,10 @@ fn handle_agent_ipc(
             }
 
             let tool_args = if payload.len() > 4 { &payload[4..] } else { b"" };
+            if tool_args.len() > std::appmcp::APPMCP_INLINE_ARGUMENT_BYTES {
+                emit_agent_ack(sender_task_id, msg_type, 1, b"ARGUMENTS_TOO_LARGE", tx_buf);
+                return;
+            }
             let args_digest = std::crypto::Sha256::digest(tool_args);
             let ticks = match std::get_ticks() {
                 Ok(ticks) => ticks,
@@ -4088,9 +4190,21 @@ fn handle_agent_ipc(
                 }
             };
 
-            let token = (std::get_ticks().unwrap_or(1) & 0xFFFF_FFFF) as u32;
-            let req = std::appmcp::AppMcpRequest::new(cap_handle, tool_id, token)
-                .with_inline_payload(tool_args);
+            if !bound_user_unlocked(state.user_id) {
+                invalidate_agent_session(state, tool_registry);
+                emit_agent_ack(sender_task_id, msg_type, 4, b"DEVICE_LOCKED", tx_buf);
+                return;
+            }
+            let Some(token) = next_tool_token() else {
+                emit_agent_ack(sender_task_id, msg_type, 8, b"TOOL_TOKEN_EXHAUSTED", tx_buf);
+                return;
+            };
+            let Ok(req) = std::appmcp::AppMcpRequest::new(cap_handle, tool_id, token)
+                .try_with_inline_payload(tool_args)
+            else {
+                emit_agent_ack(sender_task_id, msg_type, 1, b"ARGUMENTS_TOO_LARGE", tx_buf);
+                return;
+            };
             let req_bytes = req.to_bytes();
 
             if std::ipc_send(target_task_id, std::appmcp::APPMCP_MSG_INVOKE, &req_bytes).is_err() {
@@ -4106,6 +4220,10 @@ fn handle_agent_ipc(
 
             let start_tick = std::get_ticks().unwrap_or(0);
             for _ in 0..20 {
+                if !bound_user_unlocked(state.user_id) {
+                    invalidate_agent_session(state, tool_registry);
+                    break;
+                }
                 if let Ok((sender, resp_msg, len)) = std::ipc::receive_any(&mut app_rx_buf) {
                     if sender == target_task_id && resp_msg == std::appmcp::APPMCP_MSG_RESPONSE {
                         if let Some(resp) = std::appmcp::AppMcpResponse::from_bytes(&app_rx_buf[..len]) {
@@ -4127,6 +4245,13 @@ fn handle_agent_ipc(
             let end_tick = std::get_ticks().unwrap_or(start_tick);
             let latency_ticks = end_tick.saturating_sub(start_tick) as i32;
 
+            if state.is_locked || !bound_user_unlocked(state.user_id) {
+                invalidate_agent_session(state, tool_registry);
+                std::companion::secure_zero(&mut app_rx_buf);
+                std::companion::secure_zero(&mut resp_payload);
+                emit_agent_ack(sender_task_id, msg_type, 4, b"DEVICE_LOCKED", tx_buf);
+                return;
+            }
             state.record_tool_result(tool_id, success, latency_ticks);
             if success {
                 let out_data = if resp_payload_len > 0 { &resp_payload[..resp_payload_len] } else { b"TOOL_SUCCESS" };
