@@ -210,11 +210,35 @@ fn elf64_file_range(bytes: &[u8], addr: u64, size: usize) -> Result<&[u8], Reloc
     Err(RelocationError::InvalidDynamicTable)
 }
 
+fn apply_relative_word(
+    image: &mut LoadedElf, targets: &mut Vec<u64>, target: u64, bias: u64,
+    addend: Option<i64>,
+) -> Result<(), RelocationError> {
+    if target % 8 != 0 { return Err(RelocationError::InvalidTarget); }
+    if targets.len() >= MAX_RELATIVE_RELOCATIONS { return Err(RelocationError::InvalidDynamicTable); }
+    targets.try_reserve(1).map_err(|_| ElfError::MemoryExhaustion)?;
+    let segment = image.segments.iter_mut().find(|segment| {
+        segment.protection == MemoryProtection::ReadWrite &&
+        target.checked_sub(segment.vaddr).and_then(|o| o.checked_add(8))
+            .is_some_and(|end| end <= segment.memsz as u64)
+    }).ok_or(RelocationError::InvalidTarget)?;
+    let offset = (target - segment.vaddr) as usize;
+    let data = &mut segment.data[offset..offset + 8];
+    let addend = match addend {
+        Some(value) => value,
+        None => i64::from_le_bytes(data.try_into().map_err(|_| RelocationError::InvalidTarget)?),
+    };
+    let value = bias.checked_add_signed(addend).ok_or(RelocationError::AddressOverflow)?;
+    data.copy_from_slice(&value.to_le_bytes());
+    targets.push(target);
+    Ok(())
+}
+
 impl LoadedElf {
     /// Prepare a dependency-free ELF64 shared object at a page-aligned load
     /// bias. Supports ordinary x86-64/AArch64 RELA relative relocations.
-    /// Dynamic symbol binding, PLT, RELR, Android packed relocations and
-    /// text relocations are refused until their corresponding loaders exist.
+    /// Supports standard ELF64 RELR compressed relative relocations as well.
+    /// Dynamic symbol binding, PLT, Android APS2 and text relocations are refused.
     pub fn parse_and_relocate_relative(bytes: &[u8], bias: u64) -> Result<Self, RelocationError> {
         let mut image = Self::parse_and_load(bytes)?;
         if !image.is_64bit || !matches!(image.machine, EM_X86_64 | EM_AARCH64)
@@ -244,6 +268,7 @@ impl LoadedElf {
 
         if let Some(table) = dynamic {
             let (mut rela, mut relasz, mut relaent) = (None, None, None);
+            let (mut relr, mut relrsz, mut relrent) = (None, None, None);
             let mut terminated = false;
             for entry in table.chunks_exact(16) {
                 let tag = read_u64_le(entry, 0)?;
@@ -253,10 +278,13 @@ impl LoadedElf {
                     7 if rela.replace(value).is_none() => {}
                     8 if relasz.replace(value).is_none() => {}
                     9 if relaent.replace(value).is_none() => {}
-                    7 | 8 | 9 => return Err(RelocationError::InvalidDynamicTable),
-                    // NEEDED, REL, TEXTREL, JMPREL, RELR and Android packed
+                    35 if relrsz.replace(value).is_none() => {}
+                    36 if relr.replace(value).is_none() => {}
+                    37 if relrent.replace(value).is_none() => {}
+                    7 | 8 | 9 | 35 | 36 | 37 => return Err(RelocationError::InvalidDynamicTable),
+                    // NEEDED, REL, TEXTREL, JMPREL and Android packed
                     // relocations all require a different relocation engine.
-                    1 | 17 | 18 | 19 | 22 | 23 | 35 | 36 | 37
+                    1 | 17 | 18 | 19 | 22 | 23
                     | 0x6000_000f | 0x6000_0010 | 0x6000_0011 | 0x6000_0012
                     | 0x6fff_e000 | 0x6fff_e001 | 0x6fff_e003 =>
                         return Err(RelocationError::UnsupportedDynamicLink),
@@ -266,6 +294,7 @@ impl LoadedElf {
                 }
             }
             if !terminated { return Err(RelocationError::InvalidDynamicTable); }
+            let mut targets = Vec::new();
             match (rela, relasz, relaent) {
                 (None, None, None) => {}
                 (Some(addr), Some(size), Some(24)) => {
@@ -277,7 +306,6 @@ impl LoadedElf {
                     let expected = if image.machine == EM_X86_64 { R_X86_64_RELATIVE } else { R_AARCH64_RELATIVE };
                     // Reject duplicate targets rather than allowing one relocation
                     // to silently replace the result of another.
-                    let mut targets = Vec::new();
                     targets.try_reserve_exact(size / 24).map_err(|_| ElfError::MemoryExhaustion)?;
                     for entry in entries.chunks_exact(24) {
                         let target = read_u64_le(entry, 0)?;
@@ -286,24 +314,43 @@ impl LoadedElf {
                         if info >> 32 != 0 || info as u32 != expected {
                             return Err(RelocationError::UnsupportedDynamicLink);
                         }
-                        if target % 8 != 0 { return Err(RelocationError::InvalidTarget); }
-                        targets.push(target);
                         let addend = read_u64_le(entry, 16)? as i64;
-                        let value = bias.checked_add_signed(addend).ok_or(RelocationError::AddressOverflow)?;
-                        let segment = image.segments.iter_mut().find(|segment| {
-                            segment.protection == MemoryProtection::ReadWrite &&
-                            target.checked_sub(segment.vaddr).and_then(|o| o.checked_add(8))
-                                .is_some_and(|end| end <= segment.memsz as u64)
-                        }).ok_or(RelocationError::InvalidTarget)?;
-                        let offset = (target - segment.vaddr) as usize;
-                        segment.data[offset..offset+8].copy_from_slice(&value.to_le_bytes());
-                    }
-                    targets.sort_unstable();
-                    if targets.windows(2).any(|pair| pair[0] == pair[1]) {
-                        return Err(RelocationError::InvalidTarget);
+                        apply_relative_word(&mut image, &mut targets, target, bias, Some(addend))?;
                     }
                 }
                 _ => return Err(RelocationError::InvalidDynamicTable),
+            }
+            match (relr, relrsz, relrent) {
+                (None, None, None) => {}
+                (Some(addr), Some(size), Some(8)) => {
+                    let size = usize::try_from(size).map_err(|_| RelocationError::AddressOverflow)?;
+                    if size % 8 != 0 || size / 8 > MAX_RELATIVE_RELOCATIONS {
+                        return Err(RelocationError::InvalidDynamicTable);
+                    }
+                    let entries = elf64_file_range(bytes, addr, size)?;
+                    let mut cursor = None;
+                    for entry in entries.chunks_exact(8) {
+                        let word = read_u64_le(entry, 0)?;
+                        if word & 1 == 0 {
+                            apply_relative_word(&mut image, &mut targets, word, bias, None)?;
+                            cursor = Some(word.checked_add(8).ok_or(RelocationError::AddressOverflow)?);
+                        } else {
+                            let first = cursor.ok_or(RelocationError::InvalidDynamicTable)?;
+                            for bit in 1..64 {
+                                if word & (1u64 << bit) != 0 {
+                                    let addr = first.checked_add((bit - 1) * 8).ok_or(RelocationError::AddressOverflow)?;
+                                    apply_relative_word(&mut image, &mut targets, addr, bias, None)?;
+                                }
+                            }
+                            cursor = Some(first.checked_add(63 * 8).ok_or(RelocationError::AddressOverflow)?);
+                        }
+                    }
+                }
+                _ => return Err(RelocationError::InvalidDynamicTable),
+            }
+            targets.sort_unstable();
+            if targets.windows(2).any(|pair| pair[0] == pair[1]) {
+                return Err(RelocationError::InvalidTarget);
             }
         }
         for segment in &mut image.segments {
@@ -574,6 +621,25 @@ mod tests {
             assert_eq!(&image.segments[0].data[0x80..0x88], &0x102090u64.to_le_bytes());
             assert_eq!(image.segments[0].protection, MemoryProtection::ReadWrite);
         }
+    }
+
+    #[test]
+    fn relr_address_and_bitmap_relocate_implicit_addends() {
+        let mut elf = relative_elf(EM_AARCH64, PF_R | PF_W, R_AARCH64_RELATIVE);
+        for (i, (tag, value)) in [(36u64, 0x2040u64), (35, 16), (37, 8), (0, 0)].into_iter().enumerate() {
+            let at = 0x100 + i * 16;
+            elf[at..at+8].copy_from_slice(&tag.to_le_bytes());
+            elf[at+8..at+16].copy_from_slice(&value.to_le_bytes());
+        }
+        elf[0x140..0x148].copy_from_slice(&0x2080u64.to_le_bytes());
+        elf[0x148..0x150].copy_from_slice(&3u64.to_le_bytes());
+        elf[0x180..0x188].copy_from_slice(&0x2090u64.to_le_bytes());
+        elf[0x188..0x190].copy_from_slice(&0x20a0u64.to_le_bytes());
+        let image = LoadedElf::parse_and_relocate_relative(&elf, 0x100000).unwrap();
+        assert_eq!(&image.segments[0].data[0x80..0x88], &0x102090u64.to_le_bytes());
+        assert_eq!(&image.segments[0].data[0x88..0x90], &0x1020a0u64.to_le_bytes());
+        elf[0x140..0x148].copy_from_slice(&3u64.to_le_bytes());
+        assert_eq!(LoadedElf::parse_and_relocate_relative(&elf, 0x100000).unwrap_err(), RelocationError::InvalidDynamicTable);
     }
 
     #[test]
