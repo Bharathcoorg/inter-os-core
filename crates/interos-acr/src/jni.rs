@@ -347,8 +347,17 @@ impl JniEnv {
             return JNI_ERR;
         };
 
+        if methods.iter().any(|m| m.name.is_empty() || m.signature.is_empty() || m.fn_ptr == 0) {
+            return JNI_ERR;
+        }
         for m in methods {
-            cls.registered_natives.push(m.clone());
+            if let Some(existing) = cls.registered_natives.iter_mut()
+                .find(|entry| entry.name == m.name && entry.signature == m.signature)
+            {
+                *existing = m.clone();
+            } else {
+                cls.registered_natives.push(m.clone());
+            }
         }
 
         JNI_OK
@@ -790,13 +799,21 @@ impl JniEnv {
     /// Invokes a registered native function for a method ID.
     pub fn invoke_native_method(&mut self, class_id: u32, method_name: &str) -> Option<u64> {
         let cls = self.classes.get(&class_id)?;
-        let native_entry = cls
-            .registered_natives
-            .iter()
-            .find(|m| m.name == method_name)?;
+        let mut matches = cls.registered_natives.iter().filter(|m| m.name == method_name);
+        let address = matches.next()?.fn_ptr;
+        if matches.next().is_some() {
+            return None;
+        }
+        self.native_calls_executed = self.native_calls_executed.saturating_add(1);
+        Some(address)
+    }
 
-        self.native_calls_executed += 1;
-        Some(native_entry.fn_ptr)
+    /// Resolve a registered entry without invoking its address. Overloads are
+    /// distinguished by the full JNI method descriptor.
+    pub fn resolve_native_method(&self, class_id: u32, name: &str, signature: &str) -> Option<u64> {
+        self.classes.get(&class_id)?.registered_natives.iter()
+            .find(|m| m.name == name && m.signature == signature)
+            .map(|m| m.fn_ptr)
     }
 }
 
@@ -821,6 +838,23 @@ impl JavaVM {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overloaded_native_entries_resolve_exactly_and_replace_existing_bindings() {
+        let mut env = JniEnv::new();
+        let id = env.register_class("test/Native");
+        let method = |sig: &str, addr| JNINativeMethod {
+            name: String::from("call"), signature: String::from(sig), fn_ptr: addr,
+        };
+        assert_eq!(env.register_natives(id, &[method("()V", 1), method("(I)V", 2)]), JNI_OK);
+        assert_eq!(env.invoke_native_method(id, "call"), None);
+        assert_eq!(env.resolve_native_method(id, "call", "()V"), Some(1));
+        assert_eq!(env.resolve_native_method(id, "call", "(I)V"), Some(2));
+        assert_eq!(env.register_natives(id, &[method("()V", 3)]), JNI_OK);
+        assert_eq!(env.resolve_native_method(id, "call", "()V"), Some(3));
+        assert_eq!(env.register_natives(id, &[method("()V", 4), method("(J)V", 0)]), JNI_ERR);
+        assert_eq!(env.resolve_native_method(id, "call", "()V"), Some(3));
+    }
 
     #[test]
     fn test_jni_env_and_javavm() {
