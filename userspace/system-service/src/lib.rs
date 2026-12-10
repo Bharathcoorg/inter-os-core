@@ -8846,163 +8846,17 @@ pub fn handle_ipc_inference_query(
         return;
     }
 
-    // 3. Semantic Search / RAG document retrieval query
+    // Search owns user-bound index custody and caller authorization. The
+    // inference service must never open a plaintext index as a fallback.
     if msg_type == MSG_TYPE_SEARCH {
-        let mut target_dim = 256usize;
-        let mut top_k = 4usize;
-        let mut min_confidence = 10u8;
-        let mut query_text = payload;
-
-        if payload.len() >= core::mem::size_of::<std::ai::AiSearchRequest>() {
-            let req = unsafe {
-                core::ptr::read_unaligned(payload.as_ptr() as *const std::ai::AiSearchRequest)
-            };
-            if req.top_k > 0 && req.top_k <= 10 && req.target_dim <= 768 {
-                if let Some(m_dim) = std::ai::MatryoshkaDim::from_u32(req.target_dim) {
-                    target_dim = m_dim.as_usize();
-                }
-                top_k = req.top_k as usize;
-                min_confidence = req.min_confidence as u8;
-                let hdr_len = core::mem::size_of::<std::ai::AiSearchRequest>();
-                if req.query_len > 0 {
-                    let end = hdr_len + (req.query_len as usize).min(payload.len().saturating_sub(hdr_len));
-                    query_text = &payload[hdr_len..end];
-                } else if payload.len() > hdr_len {
-                    query_text = &payload[hdr_len..];
-                }
-            }
-        } else if payload.len() >= 4 && (&payload[..4] == b"SRCH" || &payload[..4] == b"RAGQ") {
-            query_text = &payload[4..];
-        }
-
-        let start_tick = std::cap_lookup(std::cap_type::TIMER_TICK_READ, 0)
-            .ok()
-            .and_then(|_| std::get_ticks().ok())
-            .unwrap_or(0);
-
-        // Platform Truth Contract: `is_neural` answers "did a model file's tensors
-        // produce this match", and for every match this arm can produce the honest
-        // answer is no. `rag::RagIndex::ingest` embeds each chunk through
-        // `embedding::compute_embedding_768` and `RagIndex::search` embeds the
-        // query the same way, so both sides of every cosine scored here are the
-        // lexical hash projection. Deriving the flag from
-        // `probed_models.embedding.is_some()` labelled a lexical match neural the
-        // moment anyone installed a file -- a file's presence is not a file's
-        // arithmetic. The flag now comes off the index that ran, so a neural
-        // retrieval has to change what the index was built from before a hit can
-        // claim to be one; until it does, the arm refuses the claim rather than
-        // inheriting it from a directory listing.
-        let mut index = rag::RagIndex::new(false);
-        let _ = index.load_from_disk(rag::PATH_SEARCH_INDEX_DATA)
-            .or_else(|_| index.load_from_disk(rag::PATH_SEARCH_INDEX_STORAGE));
-
-        let mut matches = [rag::RagMatch::default(); 8];
-        let found_count = {
-            let mut litert_backend = NATIVE_LITERTLM_BACKEND.lock();
-            let active_sess = litert_backend
-                .sessions
-                .iter()
-                .find(|s| s.active && s.owner == sender_task_id)
-                .map(|s| s.id);
-            if let Some(sess) = active_sess {
-                index.search_with_backend(
-                    query_text,
-                    target_dim,
-                    top_k,
-                    min_confidence,
-                    &mut matches,
-                    &mut *litert_backend,
-                    sess,
-                )
-            } else if index.vector_space == rag::VectorSpace::NeuralGemmaQ7 {
-                // WHY the query is embedded by the model here: the index holds
-                // that model's vectors, and the lexical projection this arm
-                // would otherwise use is a different space. A query in the
-                // wrong space is not scored at all.
-                //
-                // WHY the file has to be the one the index names: the index's
-                // vectors came from the file it was built with, and a query
-                // embedded by a file that has replaced it would be compared
-                // against vectors from a different space. This arm does not
-                // rebuild the corpus -- the search daemon owns that -- so it
-                // refuses rather than answering across two spaces.
-                let model_path = installed_embedding_model_path();
-                let model_matches_the_index = match (
-                    model_path,
-                    model_path.and_then(installed_embedding_model_observation),
-                ) {
-                    (Some(_), Some(observed)) => {
-                        index.identity.artifact_inode == observed.inode
-                            && index.identity.artifact_size == observed.size
-                            && index.identity.artifact_mtime == observed.mtime
-                    }
-                    _ => false,
-                };
-                if !model_matches_the_index {
-                    0
-                } else {
-                    match model_path {
-                        Some(model_path) => match embed_text_for_search(model_path, query_text) {
-                            Some(query_vector) => rank_search_index_with_vector(
-                                &index,
-                                query_text,
-                                &query_vector,
-                                target_dim,
-                                top_k,
-                                min_confidence,
-                                &mut matches,
-                            ),
-                            None => 0,
-                        },
-                        None => 0,
-                    }
-                }
-            } else {
-                index.search_hybrid(query_text, target_dim, 70, top_k, min_confidence, &mut matches)
-            }
-        };
-
-        let end_tick = std::cap_lookup(std::cap_type::TIMER_TICK_READ, 0)
-            .ok()
-            .and_then(|_| std::get_ticks().ok())
-            .unwrap_or(start_tick);
-        // The platform timer exposes millisecond-resolution ticks (PIT);
-        // multiplying by 1000 converts elapsed milliseconds to nominal microseconds
-        // for the wire descriptor `AiInferenceResponse.latency_micros` (1ms granularity).
-        let latency_micros = end_tick.saturating_sub(start_tick).saturating_mul(1000);
-
-        // WHY zero hits is not a success: `output_dim` counts the matches this
-        // frame carries, and a retrieval that matched nothing must not read as
-        // one that found what the caller asked for.
-        let status = if found_count == 0 {
-            std::ai::STATUS_UNAVAILABLE
-        } else {
-            std::ai::STATUS_SUCCESS
-        };
-        // The frame is written by the writer every service that answers a query
-        // uses, so the inference service and the search service cannot drift
-        // into two layouts for the same reader.
-        let cursor = write_search_reply(&matches, found_count, status, latency_micros, tx_buf);
-
-        // WHY the frame goes over the channel whole and framed: the mailbox cuts
-        // a message at sixty-four bytes, and a ranked result is 24 bytes of
-        // record followed by a path and a snippet, so every reply that carried
-        // text arrived cut -- the reader then walked the hits the header counted
-        // and read whatever lay past the bytes that had arrived. The frame keeps
-        // its header so the reader parses one layout whether it came by channel
-        // or, when no channel was free, by mailbox.
-        if !stream_answer(
-            sender_task_id,
-            status,
-            MSG_TYPE_SEARCH_CHUNK,
-            &tx_buf[..cursor],
-        ) && sender_task_id != 0
-        {
+        let cursor = write_search_reply(&[], 0, STATUS_UNAVAILABLE, 0, tx_buf);
+        if sender_task_id != 0 && !stream_answer(
+            sender_task_id, STATUS_UNAVAILABLE, MSG_TYPE_SEARCH_CHUNK, &tx_buf[..cursor],
+        ) {
             let _ = std::ipc_send(sender_task_id, MSG_TYPE_SEARCH, &tx_buf[..cursor]);
         }
         return;
     }
-
     // Only the authenticated message type selects an operation. Payload bytes
     // cannot elevate an embedding request into a search or installation.
     if msg_type != MSG_TYPE_EMBED {
@@ -9772,13 +9626,9 @@ mod tests {
         let resp = unsafe {
             core::ptr::read_unaligned(tx_buf.as_ptr() as *const std::ai::AiInferenceResponse)
         };
-        // The frame's status has to agree with the hits it carries: the old
-        // unconditional STATUS_SUCCESS let a zero-hit retrieval read as a find.
-        if resp.output_dim == 0 {
-            assert_eq!(resp.status, std::ai::STATUS_UNAVAILABLE);
-        } else {
-            assert_eq!(resp.status, std::ai::STATUS_SUCCESS);
-        }
+        // Only the user-bound search daemon may read a private index.
+        assert_eq!(resp.output_dim, 0);
+        assert_eq!(resp.status, std::ai::STATUS_UNAVAILABLE);
     }
 
     #[test]
