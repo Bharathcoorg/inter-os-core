@@ -14,17 +14,12 @@ pub const TLS_LEGACY_VERSION: u16 = 0x0303;
 pub const MAX_PLAINTEXT_LEN: usize = 16384;
 pub const MAX_CIPHERTEXT_LEN: usize = MAX_PLAINTEXT_LEN + 256;
 
-/// The largest plaintext a peer seals into one record.
-///
-/// WHY it is one byte above the fragment limit: the inner content type travels
-/// inside the protected plaintext, so a server that fills a fragment to
-/// `MAX_PLAINTEXT_LEN` seals that many bytes plus the type. Measured against a
-/// live OpenSSL server, the biggest record it answers a page-sized write with
-/// carries a length field of 16401 — fragment, type, and tag.
-pub const MAX_PROTECTED_LEN: usize = MAX_PLAINTEXT_LEN + 1;
+/// Maximum protected plaintext including the inner content type and padding.
+/// RFC 8446 permits up to 256 bytes of ciphertext expansion.
+pub const MAX_PROTECTED_LEN: usize = MAX_CIPHERTEXT_LEN - TAG_LEN;
 
-/// The largest whole record a reader has to be able to hold.
-pub const MAX_RECORD_WIRE_LEN: usize = RECORD_HEADER_LEN + MAX_PROTECTED_LEN + TAG_LEN;
+/// Maximum whole encrypted record including the five-byte header.
+pub const MAX_RECORD_WIRE_LEN: usize = RECORD_HEADER_LEN + MAX_CIPHERTEXT_LEN;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -146,11 +141,11 @@ impl RecordCipher {
         }
 
         let ciphertext_len = record_len - TAG_LEN;
-        if ciphertext_len > out.len() {
-            return Err(TlsError::BufferTooSmall);
-        }
         if ciphertext_len > MAX_PROTECTED_LEN {
             return Err(TlsError::RecordTooLarge);
+        }
+        if ciphertext_len > out.len() {
+            return Err(TlsError::BufferTooSmall);
         }
 
         let aad = &record[..RECORD_HEADER_LEN];
@@ -191,6 +186,8 @@ impl RecordCipher {
 
         let inner_type_byte = out[idx - 1];
         let inner_type = ContentType::try_from(inner_type_byte)?;
+        if idx - 1 > MAX_PLAINTEXT_LEN { return Err(TlsError::RecordTooLarge); }
+        if inner_type == ContentType::ChangeCipherSpec { return Err(TlsError::InvalidContentType); }
         Ok((inner_type, idx - 1))
     }
 
@@ -262,6 +259,8 @@ impl RecordCipher {
         }
 
         let inner_type = ContentType::try_from(body[idx - 1])?;
+        if idx - 1 > MAX_PLAINTEXT_LEN { return Err(TlsError::RecordTooLarge); }
+        if inner_type == ContentType::ChangeCipherSpec { return Err(TlsError::InvalidContentType); }
         Ok((inner_type, idx - 1))
     }
 }
@@ -285,10 +284,32 @@ mod transmit_tests {
         let mut wire = [0; MAX_RECORD_WIRE_LEN];
         let mut out = [0; MAX_PROTECTED_LEN];
         let len = tx.encrypt_record(ContentType::ApplicationData, &input, &mut wire).unwrap();
-        assert_eq!(len, MAX_RECORD_WIRE_LEN);
+        assert_eq!(len, RECORD_HEADER_LEN + MAX_PLAINTEXT_LEN + 1 + TAG_LEN);
         assert_eq!(rx.decrypt_record(&wire[..len], &mut out).unwrap(), (ContentType::ApplicationData, input.len()));
         assert_eq!(&out[..input.len()], &input);
         assert_eq!(tx.sequence_number(), 1);
+    }
+
+    #[test]
+    fn padded_records_at_protocol_limit_are_authenticated_and_unpadded() {
+        let key = [7; KEY_LEN];
+        let iv = [3; NONCE_LEN];
+        let mut wire = [0; MAX_RECORD_WIRE_LEN];
+        wire[0] = ContentType::ApplicationData as u8;
+        wire[1..3].copy_from_slice(&TLS_LEGACY_VERSION.to_be_bytes());
+        wire[3..5].copy_from_slice(&(MAX_CIPHERTEXT_LEN as u16).to_be_bytes());
+        let (aad, body) = wire.split_at_mut(RECORD_HEADER_LEN);
+        let (inner, tag_out) = body.split_at_mut(MAX_PROTECTED_LEN);
+        inner[..MAX_PLAINTEXT_LEN].fill(0x42);
+        inner[MAX_PLAINTEXT_LEN] = ContentType::ApplicationData as u8;
+        let tag = ChaCha20Poly1305::seal_in_place(&key, &iv, aad, inner);
+        tag_out.copy_from_slice(&tag);
+        let mut rx = RecordCipher::new(key, iv);
+        let mut out = [0; MAX_PROTECTED_LEN];
+        assert_eq!(rx.decrypt_record(&wire, &mut out).unwrap(), (ContentType::ApplicationData, MAX_PLAINTEXT_LEN));
+        assert!(out[..MAX_PLAINTEXT_LEN].iter().all(|&b| b == 0x42));
+        let mut rx = RecordCipher::new(key, iv);
+        assert_eq!(rx.open_record_in_place(&mut wire).unwrap(), (ContentType::ApplicationData, MAX_PLAINTEXT_LEN));
     }
 
     #[test]
