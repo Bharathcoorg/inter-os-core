@@ -25,6 +25,7 @@ pub const WASM_MAX_MEMORY_BYTES: usize = WASM_MAX_PAGES_LIMIT * WASM_PAGE_SIZE;
 pub struct WasmMemory {
     data: Vec<u8>,
     max_pages: usize,
+    max_bytes: usize,
 }
 
 impl WasmMemory {
@@ -37,21 +38,19 @@ impl WasmMemory {
         Self {
             data: vec![0u8; size],
             max_pages,
+            max_bytes: max_pages * WASM_PAGE_SIZE,
         }
     }
 
     /// Creates linear memory bounded to an explicit maximum byte capacity,
     /// enforcing the strict platform ceiling of 64 pages / 4 MiB.
     pub fn with_byte_limit(initial_bytes: usize, max_bytes: usize) -> Self {
-        let max_pages = max_bytes
-            .saturating_add(WASM_PAGE_SIZE - 1)
-            .checked_div(WASM_PAGE_SIZE)
-            .unwrap_or(0);
-        let max_pages = core::cmp::max(1, max_pages).min(WASM_MAX_PAGES_LIMIT);
-        let initial_bytes = initial_bytes.min(max_pages.saturating_mul(WASM_PAGE_SIZE));
+        let max_bytes = max_bytes.min(WASM_MAX_MEMORY_BYTES);
+        let max_pages = max_bytes / WASM_PAGE_SIZE;
         Self {
-            data: vec![0u8; initial_bytes],
+            data: vec![0u8; initial_bytes.min(max_bytes)],
             max_pages,
+            max_bytes,
         }
     }
 
@@ -67,7 +66,7 @@ impl WasmMemory {
 
     /// Returns the maximum allowable capacity in bytes.
     pub fn max_capacity_bytes(&self) -> usize {
-        self.max_pages.saturating_mul(WASM_PAGE_SIZE)
+        self.max_bytes
     }
 
     /// Reads a single byte at the specified linear address.
@@ -144,15 +143,17 @@ impl WasmMemory {
 
     /// Grows memory by `delta_pages`, strictly enforcing the configured quota and the 64-page / 4 MiB limit.
     pub fn grow(&mut self, delta_pages: usize) -> Result<usize, WasmError> {
-        let current_pages = self.data.len() / WASM_PAGE_SIZE;
+        let current_pages = self.data.len().div_ceil(WASM_PAGE_SIZE);
+        if delta_pages == 0 { return Ok(current_pages); }
         let new_pages = current_pages.checked_add(delta_pages).ok_or(WasmError::OutOfBoundsMemory)?;
         if new_pages > self.max_pages || new_pages > WASM_MAX_PAGES_LIMIT {
             return Err(WasmError::OutOfBoundsMemory);
         }
         let new_bytes = new_pages.checked_mul(WASM_PAGE_SIZE).ok_or(WasmError::OutOfBoundsMemory)?;
-        if new_bytes > WASM_MAX_MEMORY_BYTES {
+        if new_bytes > self.max_bytes {
             return Err(WasmError::OutOfBoundsMemory);
         }
+        self.data.try_reserve(new_bytes - self.data.len()).map_err(|_| WasmError::OutOfBoundsMemory)?;
         self.data.resize(new_bytes, 0);
         Ok(current_pages)
     }
@@ -267,3 +268,18 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod exact_quota_tests {
+    use super::*;
+    #[test]
+    fn byte_limit_is_not_rounded_up_or_shrunk_by_grow_zero() {
+        let mut m = WasmMemory::with_byte_limit(17, 20);
+        assert_eq!(m.size(), 17);
+        assert_eq!(m.max_capacity_bytes(), 20);
+        assert_eq!(m.grow(0), Ok(1));
+        assert_eq!(m.size(), 17);
+        assert_eq!(m.grow(1), Err(WasmError::OutOfBoundsMemory));
+        assert_eq!(WasmMemory::with_byte_limit(1, 0).size(), 0);
+    }
+}

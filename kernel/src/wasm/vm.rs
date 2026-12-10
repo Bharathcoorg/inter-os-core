@@ -244,6 +244,7 @@ pub struct WasmVm {
     /// Current native CALL recursion depth. Private accounting: incremented
     /// and restored by `execute_function` on every path, including errors.
     call_depth: usize,
+    frame_base: usize,
 }
 
 impl WasmVm {
@@ -256,6 +257,7 @@ impl WasmVm {
             fuel,
             instructions_executed: 0,
             call_depth: 0,
+            frame_base: 0,
         }
     }
 
@@ -276,6 +278,7 @@ impl WasmVm {
 
     /// Pops a value from the evaluation stack.
     pub fn pop(&mut self) -> Result<Value, WasmError> {
+        if self.stack.len() <= self.frame_base { return Err(WasmError::StackUnderflow); }
         self.stack.pop().ok_or(WasmError::StackUnderflow)
     }
 
@@ -312,9 +315,15 @@ impl WasmVm {
         if self.call_depth >= WASM_MAX_CALL_DEPTH {
             return Err(WasmError::CallDepthExceeded);
         }
+        let caller_base = self.frame_base;
+        let base = self.stack.len();
+        self.frame_base = base;
         self.call_depth += 1;
         let result = self.execute_function_inner(func_idx, args);
         self.call_depth -= 1;
+        // No callee operands may survive a return or a trap.
+        self.stack.truncate(base);
+        self.frame_base = caller_base;
         result
     }
 
@@ -325,7 +334,9 @@ impl WasmVm {
     ) -> Result<Option<Value>, WasmError> {
         // 1. Check if it's a host import
         if func_idx < self.module.host_imports.len() {
-            let host_fn = self.module.host_imports[func_idx].handler;
+            let import = &self.module.host_imports[func_idx];
+            if args.len() != import.num_params { return Err(WasmError::TypeMismatch); }
+            let host_fn = import.handler;
             return host_fn(self, args);
         }
 
@@ -361,6 +372,7 @@ impl WasmVm {
         if total_locals > WASM_MAX_LOCALS || args.len() > WASM_MAX_LOCALS {
             return Err(WasmError::TooManyLocals);
         }
+        if args.len() != num_params { return Err(WasmError::TypeMismatch); }
         let mut locals = Vec::new();
         locals
             .try_reserve(total_locals.max(args.len()))
@@ -423,6 +435,7 @@ impl WasmVm {
                 opcodes::LOCAL_TEE => {
                     let (idx, len) = read_leb128_u32(&bytecode[pc..])?;
                     pc += len;
+                    if self.stack.len() <= self.frame_base { return Err(WasmError::StackUnderflow); }
                     let val = self.stack.last().copied().ok_or(WasmError::StackUnderflow)?;
                     if (idx as usize) >= locals.len() {
                         return Err(WasmError::StackUnderflow);
@@ -538,7 +551,7 @@ impl WasmVm {
                     if pc >= bytecode.len() {
                         return Err(WasmError::Trap("Truncated memory.size instruction".to_string()));
                     }
-                    let _reserved = bytecode[pc];
+                    if bytecode[pc] != 0 { return Err(WasmError::Trap("unsupported memory index".to_string())); }
                     pc += 1;
                     let pages = (self.memory.size() / WASM_PAGE_SIZE) as i32;
                     self.push(Value::I32(pages))?;
@@ -547,7 +560,7 @@ impl WasmVm {
                     if pc >= bytecode.len() {
                         return Err(WasmError::Trap("Truncated memory.grow instruction".to_string()));
                     }
-                    let _reserved = bytecode[pc];
+                    if bytecode[pc] != 0 { return Err(WasmError::Trap("unsupported memory index".to_string())); }
                     pc += 1;
                     let delta = self.pop_i32()?;
                     if delta < 0 {
@@ -560,7 +573,7 @@ impl WasmVm {
                     }
                 }
                 opcodes::RETURN => {
-                    return Ok(self.stack.pop());
+                    return Ok(if self.stack.len() > self.frame_base { self.stack.pop() } else { None });
                 }
                 opcodes::END => {
                     break;
@@ -574,7 +587,7 @@ impl WasmVm {
             }
         }
 
-        Ok(self.stack.pop())
+        Ok(if self.stack.len() > self.frame_base { self.stack.pop() } else { None })
     }
 
     /// Returns the current active memory sandbox size in bytes.
@@ -973,7 +986,7 @@ mod tests {
         module.add_export("fill", idx);
         let mut vm = WasmVm::new(module, WasmMemory::new(1, 1), 4096);
         assert_eq!(vm.invoke_export("fill", &[]), Err(WasmError::StackOverflow));
-        assert_eq!(vm.stack.len(), WASM_MAX_STACK_VALUES);
+        assert!(vm.stack.is_empty(), "a trapped frame must be discarded");
     }
 
     /// An attacker-controlled huge `num_params`/`num_locals` must be refused
@@ -1034,3 +1047,29 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod call_frame_regressions {
+    use super::*;
+    #[test]
+    fn callee_cannot_pop_the_callers_operands() {
+        let mut m = WasmModule::new();
+        let callee = m.add_function("bad", 0, 0, alloc::vec![opcodes::DROP, opcodes::END]);
+        let caller = m.add_function("caller", 0, 0, alloc::vec![opcodes::I32_CONST, 9,
+            opcodes::CALL, callee as u8, opcodes::END]);
+        let mut vm = WasmVm::new(m, WasmMemory::new(1, 1), 100);
+        assert_eq!(vm.execute_function(caller, &[]), Err(WasmError::StackUnderflow));
+        assert!(vm.stack.is_empty());
+        assert_eq!(vm.call_depth, 0);
+    }
+    #[test]
+    fn void_callee_does_not_consume_callers_return_value() {
+        let mut m = WasmModule::new();
+        let callee = m.add_function("void", 0, 0, alloc::vec![opcodes::END]);
+        let caller = m.add_function("caller", 0, 0, alloc::vec![opcodes::I32_CONST, 9,
+            opcodes::CALL, callee as u8, opcodes::END]);
+        let mut vm = WasmVm::new(m, WasmMemory::new(1, 1), 100);
+        assert_eq!(vm.execute_function(caller, &[]), Ok(Some(Value::I32(9))));
+        assert!(vm.stack.is_empty());
+    }
+}
