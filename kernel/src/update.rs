@@ -367,8 +367,9 @@ impl VerifiedBootPolicy {
 }
 
 pub struct UpdateTransaction {
-    pub manifest: UpdateManifest,
-    pub state: UpdateState,
+    manifest: UpdateManifest,
+    state: UpdateState,
+    protection: Option<interos_pqc::ProtectionLevel>,
 }
 
 impl UpdateTransaction {
@@ -377,21 +378,46 @@ impl UpdateTransaction {
     {
         if manifest.version <= current_version { return Err(UpdateError::Downgrade); }
         manifest.validate_payload(payload)?;
-        Ok(Self { manifest, state: UpdateState::Staged })
+        Ok(Self {
+            manifest,
+            state: UpdateState::Staged,
+            protection: None,
+        })
     }
 
-    pub fn verify_signature(
-        &mut self,
-        publisher_id: &str,
-        signature: &[u8; UPDATE_SIGNATURE_LEN],
-    ) -> Result<(), UpdateError> {
-        let data = self.manifest.canonical_bytes();
-        if !ed25519::verify_detached_signature(&data, publisher_id, signature) {
-            self.state = UpdateState::Rejected;
+    pub fn manifest(&self) -> &UpdateManifest {
+        &self.manifest
+    }
+
+    pub fn state(&self) -> UpdateState {
+        self.state
+    }
+
+    pub fn protection(&self) -> Option<interos_pqc::ProtectionLevel> {
+        self.protection
+    }
+
+    fn require_hybrid_verification(&self) -> Result<(), UpdateError> {
+        if self.state != UpdateState::Verified {
+            return Err(UpdateError::InvalidFormat);
+        }
+        if self.protection != Some(interos_pqc::ProtectionLevel::Hybrid) {
             return Err(UpdateError::InvalidSignature);
         }
-        self.state = UpdateState::Verified;
         Ok(())
+    }
+
+    /// A detached classical signature cannot satisfy the device's hybrid update policy.
+    pub fn verify_signature(
+        &mut self,
+        _publisher_id: &str,
+        _signature: &[u8; UPDATE_SIGNATURE_LEN],
+    ) -> Result<(), UpdateError> {
+        if self.state != UpdateState::Staged {
+            return Err(UpdateError::InvalidFormat);
+        }
+        self.state = UpdateState::Rejected;
+        Err(UpdateError::InvalidSignature)
     }
 
     /// Verifies an `IOSQ` hybrid signature envelope (`Ed25519` + `ML-DSA-65`)
@@ -406,6 +432,9 @@ impl UpdateTransaction {
         use crate::crypto::signature_envelope::{
             policy_for, verify_envelope_with_policy, ArtifactClass,
         };
+        if self.state != UpdateState::Staged {
+            return Err(UpdateError::InvalidFormat);
+        }
         let envelope = match interos_pqc::SignatureEnvelope::parse(envelope_bytes) {
             Ok(env) => env,
             Err(_) => {
@@ -419,11 +448,12 @@ impl UpdateTransaction {
         let digest = hasher.finalize();
         let policy = policy_for(ArtifactClass::Update);
         match verify_envelope_with_policy(ArtifactClass::Update, &policy, &envelope, &digest) {
-            Ok(report) => {
+            Ok(report) if report.level == interos_pqc::ProtectionLevel::Hybrid => {
+                self.protection = Some(report.level);
                 self.state = UpdateState::Verified;
                 Ok(report)
             }
-            Err(_) => {
+            Ok(_) | Err(_) => {
                 self.state = UpdateState::Rejected;
                 Err(UpdateError::InvalidSignature)
             }
@@ -431,7 +461,7 @@ impl UpdateTransaction {
     }
 
     pub fn commit(&mut self) -> Result<(), UpdateError> {
-        if self.state != UpdateState::Verified { return Err(UpdateError::InvalidFormat); }
+        self.require_hybrid_verification()?;
         self.state = UpdateState::Committed;
         Ok(())
     }
@@ -705,7 +735,15 @@ mod tests {
             tx_classical.verify_hybrid_envelope(&classical_bytes),
             Err(UpdateError::InvalidSignature)
         );
-        assert_eq!(tx_classical.state, UpdateState::Rejected);
+        assert_eq!(tx_classical.state(), UpdateState::Rejected);
+        assert_eq!(tx_classical.protection(), None);
+        let mut tx_detached = UpdateTransaction::stage(manifest, payload, 1).unwrap();
+        let detached = signing_key.sign(&canonical).to_bytes();
+        assert_eq!(
+            tx_detached.verify_signature("interos-ota-test", &detached),
+            Err(UpdateError::InvalidSignature)
+        );
+        assert_eq!(tx_detached.commit(), Err(UpdateError::InvalidFormat));
 
         // 2. Hybrid (Ed25519 + ML-DSA-65) envelope must verify and advance to Verified.
         let mut hybrid_env = SignatureEnvelope {
@@ -736,7 +774,24 @@ mod tests {
             .verify_hybrid_envelope(&hybrid_bytes)
             .expect("hybrid Ed25519 + ML-DSA-65 update envelope must verify");
         assert_eq!(report.level, ProtectionLevel::Hybrid);
-        assert_eq!(tx_hybrid.state, UpdateState::Verified);
+        assert_eq!(tx_hybrid.state(), UpdateState::Verified);
+        assert_eq!(tx_hybrid.protection(), Some(ProtectionLevel::Hybrid));
+        let before = *UPDATE_ACTIVATION.lock();
+        let mut backend = NoBackend;
+        let mut changed_payload = payload.to_vec();
+        changed_payload[0] ^= 1;
+        assert_eq!(
+            VerifiedUpdate::install(&mut backend, before.active.other(), &mut tx_hybrid, &changed_payload),
+            Err(UpdateError::DigestMismatch)
+        );
+        assert_eq!(*UPDATE_ACTIVATION.lock(), before);
+        assert_eq!(tx_hybrid.state(), UpdateState::Verified);
+        assert_eq!(tx_hybrid.commit(), Ok(()));
+        assert_eq!(tx_hybrid.commit(), Err(UpdateError::InvalidFormat));
+        assert_eq!(
+            tx_hybrid.verify_hybrid_envelope(&hybrid_bytes),
+            Err(UpdateError::InvalidFormat)
+        );
 
         let mut reg = REVOCATION_REGISTRY.lock();
         reg.trusted_update_keys.remove(&ed_pub);
@@ -1008,11 +1063,36 @@ mod tests {
     }
 
     #[test]
+    fn verified_state_without_hybrid_evidence_cannot_install_or_commit() {
+        let payload = b"interos-update";
+        let m = UpdateManifest::new(2, payload.len() as u64, Sha256::digest(payload));
+        let mut tx = UpdateTransaction::stage(m, payload, 1).unwrap();
+        tx.state = UpdateState::Verified;
+        for protection in [
+            None,
+            Some(interos_pqc::ProtectionLevel::ClassicalOnly),
+            Some(interos_pqc::ProtectionLevel::PostQuantumOnly),
+        ] {
+            tx.protection = protection;
+            let before = *UPDATE_ACTIVATION.lock();
+            let mut backend = NoBackend;
+            assert_eq!(tx.commit(), Err(UpdateError::InvalidSignature));
+            assert_eq!(
+                VerifiedUpdate::install(&mut backend, before.active.other(), &mut tx, payload),
+                Err(UpdateError::InvalidSignature)
+            );
+            assert_eq!(*UPDATE_ACTIVATION.lock(), before);
+        }
+    }
+
+    #[test]
     fn install_refuses_to_activate_the_slot_that_is_already_running() {
         let payload = b"interos-update";
         let m = UpdateManifest::new(2, payload.len() as u64, Sha256::digest(payload));
         let mut tx = UpdateTransaction::stage(m, payload, 0).ok().expect("valid bundle stages");
         tx.state = UpdateState::Verified;
+        // This fixture isolates media preflight from signature verification.
+        tx.protection = Some(interos_pqc::ProtectionLevel::Hybrid);
         let before = *UPDATE_ACTIVATION.lock();
         let mut backend = NoBackend;
         assert!(matches!(VerifiedUpdate::install(&mut backend, before.active, &mut tx, payload),
@@ -1033,6 +1113,8 @@ mod tests {
         let m = UpdateManifest::new(2, payload.len() as u64, Sha256::digest(payload));
         let mut tx = UpdateTransaction::stage(m, payload, 0).ok().expect("valid bundle stages");
         tx.state = UpdateState::Verified;
+        // This fixture isolates media preflight from signature verification.
+        tx.protection = Some(interos_pqc::ProtectionLevel::Hybrid);
         let before = *UPDATE_ACTIVATION.lock();
         let mut backend = NoBackend;
         assert!(matches!(VerifiedUpdate::install(&mut backend, UpdateSlot::B, &mut tx, payload),
@@ -1085,7 +1167,8 @@ impl<'a, B: UpdateBackend> VerifiedUpdate<'a, B> {
     }
 
     pub fn install(backend:&'a mut B, slot:UpdateSlot, tx:&mut UpdateTransaction, payload:&[u8])->Result<(),UpdateError>{
-        if tx.state != UpdateState::Verified { return Err(UpdateError::InvalidFormat); }
+        tx.require_hybrid_verification()?;
+        tx.manifest.validate_payload(payload)?;
         // Enforce the rollback floor here, not only in install_with_boot_policy.
         // install() is public, so without this a signed but older bundle could be
         // written and activated by a caller that never consulted the policy.
