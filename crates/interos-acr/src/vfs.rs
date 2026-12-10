@@ -472,6 +472,24 @@ impl AndroidSandboxFs {
         }
     }
 
+    /// Creates a directory with caller capability gating and symlink resolution.
+    pub fn create_directory_as(
+        &mut self,
+        caller: &AndroidCaller,
+        target_path: &str,
+    ) -> Result<bool, AndroidFsError> {
+        let canonical = self.resolve_symlinks(target_path)?;
+        self.check_caller_access(caller, &canonical, true)?;
+        if let Some(existing) = self.inodes.get(&canonical) {
+            if existing.is_directory {
+                return Ok(false);
+            }
+            return Err(AndroidFsError::PermissionDenied);
+        }
+        self.create_directory(&canonical);
+        Ok(true)
+    }
+
     /// Creates a directory in the virtual Android sandbox.
     pub fn create_directory(&mut self, path: &str) {
         self.inodes.insert(

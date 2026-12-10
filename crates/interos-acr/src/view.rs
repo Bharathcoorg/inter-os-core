@@ -186,6 +186,22 @@ pub enum ViewType {
         hint: String,
         text: String,
     },
+    CheckBox {
+        text: String,
+        checked: bool,
+        text_size: u32,
+        text_color: u32,
+    },
+    Switch {
+        text: String,
+        checked: bool,
+        text_size: u32,
+        text_color: u32,
+    },
+    ProgressBar {
+        progress: u32,
+        max: u32,
+    },
     ViewGroup {
         kind: ViewGroupKind,
         children: Vec<View>,
@@ -242,7 +258,13 @@ fn apply_view_alpha(color: u32, view_alpha: u8) -> u32 {
 
 impl View {
     pub fn new(id: i32, view_type: ViewType) -> Self {
-        let is_clickable = matches!(view_type, ViewType::Button { .. });
+        let is_clickable = matches!(
+            view_type,
+            ViewType::Button { .. }
+                | ViewType::CheckBox { .. }
+                | ViewType::Switch { .. }
+                | ViewType::EditText { .. }
+        );
         Self {
             id,
             visibility: ViewVisibility::Visible,
@@ -314,6 +336,40 @@ impl View {
         btn.padding = EdgeOffsets::all(8);
         btn.background_color = Some(0xFF333333);
         btn
+    }
+
+    pub fn check_box(id: i32, text: &str, checked: bool, text_size: u32, text_color: u32) -> Self {
+        Self::new(
+            id,
+            ViewType::CheckBox {
+                text: String::from(text),
+                checked,
+                text_size,
+                text_color,
+            },
+        )
+    }
+
+    pub fn switch(id: i32, text: &str, checked: bool, text_size: u32, text_color: u32) -> Self {
+        Self::new(
+            id,
+            ViewType::Switch {
+                text: String::from(text),
+                checked,
+                text_size,
+                text_color,
+            },
+        )
+    }
+
+    pub fn progress_bar(id: i32, progress: u32, max: u32) -> Self {
+        Self::new(
+            id,
+            ViewType::ProgressBar {
+                progress,
+                max: max.max(1),
+            },
+        )
     }
 
     pub fn linear_layout(id: i32, vertical: bool) -> Self {
@@ -403,6 +459,50 @@ impl View {
                     MeasureMode::Exactly => height_spec.size,
                     MeasureMode::AtMost => height_spec.size.min(h),
                     MeasureMode::Unspecified => h,
+                };
+            }
+            ViewType::CheckBox { text, text_size, .. } => {
+                let char_width = (*text_size).max(8) * 6 / 10;
+                let w = 20 + 8 + (text.len() as u32) * char_width + self.padding.left + self.padding.right;
+                let h = (*text_size).max(24) + self.padding.top + self.padding.bottom;
+                self.measured_width = match width_spec.mode {
+                    MeasureMode::Exactly => width_spec.size,
+                    MeasureMode::AtMost => width_spec.size.min(w),
+                    MeasureMode::Unspecified => w,
+                };
+                self.measured_height = match height_spec.mode {
+                    MeasureMode::Exactly => height_spec.size,
+                    MeasureMode::AtMost => height_spec.size.min(h),
+                    MeasureMode::Unspecified => h,
+                };
+            }
+            ViewType::Switch { text, text_size, .. } => {
+                let char_width = (*text_size).max(8) * 6 / 10;
+                let w = 36 + 8 + (text.len() as u32) * char_width + self.padding.left + self.padding.right;
+                let h = (*text_size).max(24) + self.padding.top + self.padding.bottom;
+                self.measured_width = match width_spec.mode {
+                    MeasureMode::Exactly => width_spec.size,
+                    MeasureMode::AtMost => width_spec.size.min(w),
+                    MeasureMode::Unspecified => w,
+                };
+                self.measured_height = match height_spec.mode {
+                    MeasureMode::Exactly => height_spec.size,
+                    MeasureMode::AtMost => height_spec.size.min(h),
+                    MeasureMode::Unspecified => h,
+                };
+            }
+            ViewType::ProgressBar { .. } => {
+                let def_w = 160 + self.padding.left + self.padding.right;
+                let def_h = 12 + self.padding.top + self.padding.bottom;
+                self.measured_width = match width_spec.mode {
+                    MeasureMode::Exactly => width_spec.size,
+                    MeasureMode::AtMost => width_spec.size.min(def_w),
+                    MeasureMode::Unspecified => def_w,
+                };
+                self.measured_height = match height_spec.mode {
+                    MeasureMode::Exactly => height_spec.size,
+                    MeasureMode::AtMost => height_spec.size.min(def_h),
+                    MeasureMode::Unspecified => def_h,
                 };
             }
             ViewType::ViewGroup { kind, children } => {
@@ -681,6 +781,75 @@ impl View {
                     size: 12,
                 });
             }
+            ViewType::CheckBox { text, checked, text_color, text_size } => {
+                let box_x = self.bounds.left + 2;
+                let box_y = self.bounds.top + (h as i32 - 16).max(0) / 2;
+                let _ = draw_list.push(DrawOp::FillRect {
+                    x: box_x,
+                    y: box_y,
+                    width: 16,
+                    height: 16,
+                    color: if *checked { 0xFF2E7D32 } else { 0xFF444444 },
+                });
+                if !text.is_empty() {
+                    let _ = draw_list.push(DrawOp::DrawText {
+                        x: box_x + 22,
+                        y: self.bounds.top + 4,
+                        text: text.clone(),
+                        color: *text_color,
+                        size: *text_size,
+                    });
+                }
+            }
+            ViewType::Switch { text, checked, text_color, text_size } => {
+                let track_x = self.bounds.left + 2;
+                let track_y = self.bounds.top + (h as i32 - 16).max(0) / 2;
+                let _ = draw_list.push(DrawOp::FillRect {
+                    x: track_x,
+                    y: track_y,
+                    width: 32,
+                    height: 16,
+                    color: if *checked { 0xFF2E7D32 } else { 0xFF555555 },
+                });
+                let thumb_x = if *checked { track_x + 18 } else { track_x + 2 };
+                let _ = draw_list.push(DrawOp::FillRect {
+                    x: thumb_x,
+                    y: track_y + 2,
+                    width: 12,
+                    height: 12,
+                    color: 0xFFFFFFFF,
+                });
+                if !text.is_empty() {
+                    let _ = draw_list.push(DrawOp::DrawText {
+                        x: track_x + 38,
+                        y: self.bounds.top + 4,
+                        text: text.clone(),
+                        color: *text_color,
+                        size: *text_size,
+                    });
+                }
+            }
+            ViewType::ProgressBar { progress, max } => {
+                let _ = draw_list.push(DrawOp::FillRect {
+                    x: self.bounds.left,
+                    y: self.bounds.top,
+                    width: w,
+                    height: h,
+                    color: 0xFF333333,
+                });
+                let denom = (*max).max(1);
+                let clamped = (*progress).min(denom);
+                let fill_w = (w as u64 * clamped as u64 / denom as u64) as u32;
+                if fill_w > 0 {
+                    let _ = draw_list.push(DrawOp::FillRect {
+                        x: self.bounds.left,
+                        y: self.bounds.top,
+                        width: fill_w,
+                        height: h,
+                        color: 0xFF4CAF50,
+                    });
+                }
+            }
             _ => {}
         }
 
@@ -740,8 +909,12 @@ impl View {
                     return true;
                 }
                 MotionAction::Up => {
-                    if let ViewType::Button { is_pressed, .. } = &mut self.view_type {
-                        *is_pressed = false;
+                    match &mut self.view_type {
+                        ViewType::Button { is_pressed, .. } => *is_pressed = false,
+                        ViewType::CheckBox { checked, .. } | ViewType::Switch { checked, .. } => {
+                            *checked = !*checked;
+                        }
+                        _ => {}
                     }
                     self.is_focused = true;
                     self.clicked_count += 1;
@@ -1050,6 +1223,40 @@ mod tests {
         assert_eq!(root.focused_edit_text(), Some((12, "")));
         assert!(root.dispatch_key_event('B'));
         assert_eq!(root.focused_edit_text(), Some((12, "B")));
+    }
+
+    #[test]
+    fn checkbox_switch_toggle_and_progressbar_render() {
+        let mut root = View::linear_layout(1, true);
+        let cb = View::check_box(2, "Agree", false, 14, 0xFFFFFFFF);
+        let sw = View::switch(3, "Wi-Fi", true, 14, 0xFFFFFFFF);
+        let pb = View::progress_bar(4, 50, 100);
+        root.add_child(cb);
+        root.add_child(sw);
+        root.add_child(pb);
+
+        root.measure(
+            MeasureSpec::make(300, MeasureMode::Exactly),
+            MeasureSpec::make(200, MeasureMode::Exactly),
+        );
+        root.layout(0, 0, 300, 200);
+
+        // Tap CheckBox -> toggles false -> true
+        assert!(root.dispatch_touch_event(&MotionEvent { action: MotionAction::Up, x: 10, y: 10, timestamp_ms: 1 }));
+        // Tap Switch -> toggles true -> false
+        assert!(root.dispatch_touch_event(&MotionEvent { action: MotionAction::Up, x: 10, y: 30, timestamp_ms: 2 }));
+
+        if let ViewType::ViewGroup { children, .. } = &root.view_type {
+            assert!(matches!(children[0].view_type, ViewType::CheckBox { checked: true, .. }));
+            assert!(matches!(children[1].view_type, ViewType::Switch { checked: false, .. }));
+            assert!(matches!(children[2].view_type, ViewType::ProgressBar { progress: 50, max: 100 }));
+        } else {
+            panic!("expected ViewGroup");
+        }
+
+        let mut draw_list = DrawList::new();
+        root.draw(&mut draw_list);
+        assert!(draw_list.ops().iter().any(|op| matches!(op, DrawOp::FillRect { width: 80, .. })));
     }
 }
 

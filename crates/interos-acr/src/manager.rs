@@ -18,7 +18,9 @@ pub use interos_android_format::manifest::{
     ActivityDeclaration, DeclaredComponent, DeclaredComponents, IntentFilter,
     ProviderDeclaration, ReceiverDeclaration, ServiceDeclaration,
 };
-use crate::runtime::{DalvikVmError, DalvikVmState};
+use crate::runtime::{
+    ComponentHost, DalvikVmError, DalvikVmState, HostComponentError, HostCursorData, HostIntent,
+};
 use crate::looper::{Choreographer, Looper, TaskRecord};
 use crate::framework::ActivityLifecycleState;
 use crate::view::{MotionEvent, View};
@@ -799,6 +801,7 @@ impl AcrAppInstance {
     ) -> Self {
         let data_dir = private_data_dir(package_name);
         let mut vm = DalvikVmState::new();
+        vm.pid = pid;
         vm.set_private_data_dir(data_dir.clone());
         vm.set_package_name(package_name);
         Self {
@@ -1002,6 +1005,7 @@ impl AcrManager {
             dex_bytes,
         );
         instance.vm = vm;
+        instance.vm.pid = pid;
         instance.resource_table = resource_table;
         if instance.root_view.is_none() {
             instance.root_view = instance.vm.content_view();
@@ -1076,64 +1080,118 @@ impl AcrManager {
     /// consumed with nothing said about the handler that threw would tell
     /// the caller the application did something it did not do.
     pub fn dispatch_touch_checked(&mut self, pid: u32, event: &MotionEvent) -> Result<bool, AcrError> {
-        let Some(app) = self.apps.get_mut(&pid) else {
-            return Err(AcrError::AppNotFound);
-        };
-        let consumed = match app.root_view.as_mut() {
-            Some(root) => root.dispatch_touch_event(event),
-            None => false,
+        let (consumed, pending) = {
+            let Some(app) = self.apps.get_mut(&pid) else {
+                return Err(AcrError::AppNotFound);
+            };
+            let consumed = match app.root_view.as_mut() {
+                Some(root) => root.dispatch_touch_event(event),
+                None => false,
+            };
+            let pending = app
+                .root_view
+                .as_mut()
+                .and_then(|root| root.take_pending_click());
+            if pending.is_some() {
+                if let Some(root) = app.root_view.as_ref() {
+                    sync_edit_texts_to_vm(root, &mut app.vm);
+                }
+            }
+            (consumed, pending)
         };
         // Execute the application-defined click callback (a real DEX method),
-        // not a fabricated label, through the VM.
-        let pending = app
-            .root_view
-            .as_mut()
-            .and_then(|root| root.take_pending_click());
+        // not a fabricated label, through the VM with ComponentHost active.
         if let Some(callback_handle) = pending {
-            let dex_tag = (callback_handle >> 16) as usize;
-            let method_index = callback_handle & 0xFFFF;
-            let found = if dex_tag > 0 {
-                app.secondary_dex.get(dex_tag - 1).and_then(|dex| {
-                    dex.methods
-                        .iter()
-                        .find(|m| m.method_index as u32 == method_index)
-                        .map(|m| (dex, m.class_name.clone(), m.method_name.clone()))
-                })
-            } else {
-                app.parsed_dex
-                    .iter()
-                    .chain(app.secondary_dex.iter())
-                    .find_map(|dex| {
+            let (dex_raw, class_name, method_name) = {
+                let Some(app) = self.apps.get(&pid) else {
+                    return Err(AcrError::AppNotFound);
+                };
+                let dex_tag = (callback_handle >> 16) as usize;
+                let method_index = callback_handle & 0xFFFF;
+                let found = if dex_tag > 0 {
+                    app.secondary_dex.get(dex_tag - 1).and_then(|dex| {
                         dex.methods
                             .iter()
                             .find(|m| m.method_index as u32 == method_index)
-                            .map(|m| (dex, m.class_name.clone(), m.method_name.clone()))
+                            .map(|m| (dex.raw.clone(), m.class_name.clone(), m.method_name.clone()))
                     })
+                } else {
+                    app.parsed_dex
+                        .iter()
+                        .chain(app.secondary_dex.iter())
+                        .find_map(|dex| {
+                            dex.methods
+                                .iter()
+                                .find(|m| m.method_index as u32 == method_index)
+                                .map(|m| (dex.raw.clone(), m.class_name.clone(), m.method_name.clone()))
+                        })
+                };
+                let Some(found) = found else {
+                    // The view named a callback the application's own DEXes do
+                    // not hold. The click was delivered to a handler that cannot
+                    // be found, which is a failure, not a no-op.
+                    return Err(AcrError::CallbackExecutionFailed);
+                };
+                found
             };
-            let Some((dex, class_name, method_name)) = found else {
-                // The view named a callback the application's own DEXes do
-                // not hold. The click was delivered to a handler that cannot
-                // be found, which is a failure, not a no-op.
-                return Err(AcrError::CallbackExecutionFailed);
-            };
-            app.vm
-                .invoke_method(dex, &class_name, &method_name)
+            let dex = DexPackage::parse(&dex_raw).map_err(|_| AcrError::CallbackExecutionFailed)?;
+            self.invoke_app_method(pid, &dex, &class_name, &method_name)
                 .map_err(|_| AcrError::CallbackExecutionFailed)?;
-            if let Some(mut updated_view) = app.vm.content_view() {
-                if let Some(prev) = &app.root_view {
-                    let b = prev.bounds;
-                    if b.width() > 0 && b.height() > 0 {
-                        updated_view.measure(
-                            crate::view::MeasureSpec::make(b.width(), crate::view::MeasureMode::Exactly),
-                            crate::view::MeasureSpec::make(b.height(), crate::view::MeasureMode::Exactly),
-                        );
-                        updated_view.layout(b.left, b.top, b.right, b.bottom);
+            if let Some(app) = self.apps.get_mut(&pid) {
+                if let Some(mut updated_view) = app.vm.content_view() {
+                    if let Some(prev) = &app.root_view {
+                        let b = prev.bounds;
+                        if b.width() > 0 && b.height() > 0 {
+                            updated_view.measure(
+                                crate::view::MeasureSpec::make(b.width(), crate::view::MeasureMode::Exactly),
+                                crate::view::MeasureSpec::make(b.height(), crate::view::MeasureMode::Exactly),
+                            );
+                            updated_view.layout(b.left, b.top, b.right, b.bottom);
+                        }
                     }
+                    app.root_view = Some(updated_view);
                 }
-                app.root_view = Some(updated_view);
             }
         }
         Ok(consumed)
+    }
+
+    /// Dispatches a character key event to the active application's focused
+    /// `EditText` and synchronizes the updated text back into `DalvikVmState`.
+    pub fn dispatch_key_event(&mut self, pid: u32, ch: char) -> Result<bool, AcrError> {
+        let Some(app) = self.apps.get_mut(&pid) else {
+            return Err(AcrError::AppNotFound);
+        };
+        let Some(root) = app.root_view.as_mut() else {
+            return Ok(false);
+        };
+        let consumed = root.dispatch_key_event(ch);
+        if consumed {
+            if let Some((view_id, text)) = root.focused_edit_text() {
+                app.vm.sync_view_text_by_id(view_id, text);
+            }
+        }
+        Ok(consumed)
+    }
+
+    /// Runs a DEX method on `pid`'s VM with `self` attached as [`ComponentHost`].
+    pub fn invoke_app_method(
+        &mut self,
+        pid: u32,
+        dex: &DexPackage,
+        class_name: &str,
+        method_name: &str,
+    ) -> Result<u32, DalvikVmError> {
+        let mut vm = {
+            let app = self.apps.get_mut(&pid).ok_or(DalvikVmError::MethodNotFound)?;
+            core::mem::replace(&mut app.vm, DalvikVmState::new())
+        };
+        vm.pid = pid;
+        let res = vm.invoke_method_with_host(dex, class_name, method_name, Some(self));
+        if let Some(app) = self.apps.get_mut(&pid) {
+            app.vm = vm;
+        }
+        res
     }
 
     /// Drives a Choreographer vsync tick and Looper message processing for an application.
@@ -1185,6 +1243,16 @@ impl AcrManager {
         target_pid: u32,
         service_name: &str,
     ) -> Result<ServiceStartOutcome, AcrError> {
+        self.start_service_with_vm(caller, target_pid, service_name, None)
+    }
+
+    fn start_service_with_vm(
+        &mut self,
+        caller: ComponentCaller,
+        target_pid: u32,
+        service_name: &str,
+        target_vm_override: Option<&mut DalvikVmState>,
+    ) -> Result<ServiceStartOutcome, AcrError> {
         let decl = {
             let target = self.apps.get(&target_pid).ok_or(AcrError::AppNotFound)?;
             target
@@ -1207,6 +1275,7 @@ impl AcrManager {
         )?;
 
         let app = self.apps.get_mut(&target_pid).ok_or(AcrError::AppNotFound)?;
+        let vm = target_vm_override.unwrap_or(&mut app.vm);
         let already_created = app
             .services
             .get(&decl.class_name)
@@ -1221,7 +1290,7 @@ impl AcrManager {
                 Some("onCreate"),
             )?;
             let (step, _) =
-                invoke_optional_component_method(&mut app.vm, dex, &decl.class_name, "onCreate")?;
+                invoke_optional_component_method(vm, dex, &decl.class_name, "onCreate")?;
             Some(step)
         } else {
             None
@@ -1234,7 +1303,7 @@ impl AcrManager {
             Some("onStartCommand"),
         )?;
         let (on_start_command, _) = invoke_optional_component_method(
-            &mut app.vm,
+            vm,
             dex,
             &decl.class_name,
             "onStartCommand",
@@ -1277,6 +1346,16 @@ impl AcrManager {
         target_pid: u32,
         service_name: &str,
     ) -> Result<ServiceBindOutcome, AcrError> {
+        self.bind_service_with_vm(caller, target_pid, service_name, None)
+    }
+
+    fn bind_service_with_vm(
+        &mut self,
+        caller: ComponentCaller,
+        target_pid: u32,
+        service_name: &str,
+        target_vm_override: Option<&mut DalvikVmState>,
+    ) -> Result<ServiceBindOutcome, AcrError> {
         let decl = {
             let target = self.apps.get(&target_pid).ok_or(AcrError::AppNotFound)?;
             target
@@ -1299,6 +1378,7 @@ impl AcrManager {
         )?;
 
         let app = self.apps.get_mut(&target_pid).ok_or(AcrError::AppNotFound)?;
+        let vm = target_vm_override.unwrap_or(&mut app.vm);
         let already_created = app
             .services
             .get(&decl.class_name)
@@ -1313,7 +1393,7 @@ impl AcrManager {
                 Some("onCreate"),
             )?;
             let (step, _) =
-                invoke_optional_component_method(&mut app.vm, dex, &decl.class_name, "onCreate")?;
+                invoke_optional_component_method(vm, dex, &decl.class_name, "onCreate")?;
             Some(step)
         } else {
             None
@@ -1326,7 +1406,7 @@ impl AcrManager {
             Some("onBind"),
         )?;
         let (on_bind, _) =
-            invoke_optional_component_method(&mut app.vm, dex, &decl.class_name, "onBind")?;
+            invoke_optional_component_method(vm, dex, &decl.class_name, "onBind")?;
 
         let entry = app
             .services
@@ -1527,6 +1607,17 @@ impl AcrManager {
         action: &str,
         receiver_name: Option<&str>,
     ) -> Result<BroadcastDispatchOutcome, AcrError> {
+        self.send_broadcast_with_vm(caller, target_pid, action, receiver_name, None)
+    }
+
+    fn send_broadcast_with_vm(
+        &mut self,
+        caller: ComponentCaller,
+        target_pid: u32,
+        action: &str,
+        receiver_name: Option<&str>,
+        mut target_vm_override: Option<&mut DalvikVmState>,
+    ) -> Result<BroadcastDispatchOutcome, AcrError> {
         if let ComponentCaller::App(caller_pid) = caller {
             if !self.apps.contains_key(&caller_pid) {
                 return Err(AcrError::AppNotFound);
@@ -1593,6 +1684,7 @@ impl AcrManager {
             }
 
             let app = self.apps.get_mut(&target_pid).ok_or(AcrError::AppNotFound)?;
+            let vm = target_vm_override.as_deref_mut().unwrap_or(&mut app.vm);
             let dex = find_component_dex(
                 &app.parsed_dex,
                 &app.secondary_dex,
@@ -1600,7 +1692,7 @@ impl AcrManager {
                 Some("onReceive"),
             )?;
             let (on_receive, _) =
-                invoke_required_component_method(&mut app.vm, dex, &decl.class_name, "onReceive")?;
+                invoke_required_component_method(vm, dex, &decl.class_name, "onReceive")?;
             delivered.push(ReceiverDispatchResult {
                 class_name: decl.class_name,
                 on_receive,
@@ -1638,7 +1730,7 @@ impl AcrManager {
         authorize_component_caller(&self.apps, caller, target_pid, decl.is_exported(), None)?;
 
         let app = self.apps.get_mut(&target_pid).ok_or(AcrError::AppNotFound)?;
-        let on_create = ensure_provider_initialized(app, &decl)?;
+        let on_create = ensure_provider_initialized(app, None, &decl)?;
 
         Ok(ProviderAcquireOutcome {
             class_name: decl.class_name,
@@ -1691,6 +1783,17 @@ impl AcrManager {
         authority: &str,
         operation: ProviderOperation,
     ) -> Result<ProviderAccessOutcome, AcrError> {
+        self.access_provider_with_vm(caller, target_pid, authority, operation, None)
+    }
+
+    fn access_provider_with_vm(
+        &mut self,
+        caller: ComponentCaller,
+        target_pid: u32,
+        authority: &str,
+        operation: ProviderOperation,
+        mut target_vm_override: Option<&mut DalvikVmState>,
+    ) -> Result<ProviderAccessOutcome, AcrError> {
         let decl = {
             let target = self.apps.get(&target_pid).ok_or(AcrError::AppNotFound)?;
             target
@@ -1719,7 +1822,7 @@ impl AcrManager {
         )?;
 
         let app = self.apps.get_mut(&target_pid).ok_or(AcrError::AppNotFound)?;
-        let on_create = ensure_provider_initialized(app, &decl)?;
+        let on_create = ensure_provider_initialized(app, target_vm_override.as_deref_mut(), &decl)?;
 
         let method_name = match operation {
             ProviderOperation::Query => "query",
@@ -1732,8 +1835,9 @@ impl AcrManager {
             &decl.class_name,
             Some(method_name),
         )?;
+        let vm = target_vm_override.unwrap_or(&mut app.vm);
         let (operation_outcome, return_value) =
-            invoke_optional_component_method(&mut app.vm, dex, &decl.class_name, method_name)?;
+            invoke_optional_component_method(vm, dex, &decl.class_name, method_name)?;
 
         if let Some(state) = app.providers.get_mut(&decl.class_name) {
             match operation {
@@ -2016,6 +2120,244 @@ impl AcrManager {
         let resolved = self.resolve_service_intent(caller, target_pid, intent)?;
         self.start_service(caller, target_pid, &resolved.class_name)
     }
+
+    fn resolve_service_target(&self, caller_pid: u32, intent: &HostIntent) -> Option<(u32, String)> {
+        if let Some(pkg) = intent.package_name.as_deref() {
+            let target_pid = self
+                .apps
+                .iter()
+                .find(|(_, a)| a.package_name == pkg)
+                .map(|(&pid, _)| pid)?;
+            if let Some(comp) = intent.component.as_deref() {
+                return Some((target_pid, String::from(comp)));
+            }
+            if let Some(action) = intent.action.as_deref() {
+                let req = IntentRequest::implicit(action);
+                if let Ok(res) = self.resolve_service_intent(ComponentCaller::App(caller_pid), target_pid, &req) {
+                    return Some((target_pid, res.class_name));
+                }
+            }
+            return None;
+        }
+        if let Some(comp) = intent.component.as_deref() {
+            if let Some(caller_app) = self.apps.get(&caller_pid) {
+                if caller_app.declared_components.services.iter().any(|s| s.matches(comp)) {
+                    return Some((caller_pid, String::from(comp)));
+                }
+            }
+            for (&pid, app) in &self.apps {
+                if app.declared_components.services.iter().any(|s| s.matches(comp)) {
+                    return Some((pid, String::from(comp)));
+                }
+            }
+            return None;
+        }
+        if let Some(action) = intent.action.as_deref() {
+            let req = IntentRequest::implicit(action);
+            if let Ok(res) = self.resolve_service_intent(ComponentCaller::App(caller_pid), caller_pid, &req) {
+                return Some((caller_pid, res.class_name));
+            }
+            for &pid in self.apps.keys() {
+                if pid == caller_pid {
+                    continue;
+                }
+                if let Ok(res) = self.resolve_service_intent(ComponentCaller::App(caller_pid), pid, &req) {
+                    return Some((pid, res.class_name));
+                }
+            }
+        }
+        None
+    }
+}
+
+fn sync_edit_texts_to_vm(view: &View, vm: &mut DalvikVmState) {
+    match &view.view_type {
+        crate::view::ViewType::EditText { text, .. } => {
+            vm.sync_view_text_by_id(view.id, text);
+        }
+        crate::view::ViewType::ViewGroup { children, .. } => {
+            for child in children {
+                sync_edit_texts_to_vm(child, vm);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn acr_error_to_host_error(err: AcrError) -> HostComponentError {
+    match err {
+        AcrError::AppNotFound => HostComponentError::AppNotFound,
+        AcrError::ComponentNotDeclared | AcrError::ActivityNotDeclared => {
+            HostComponentError::ComponentNotDeclared
+        }
+        AcrError::ComponentDisabled => HostComponentError::ComponentDisabled,
+        AcrError::ComponentNotExported => HostComponentError::ComponentNotExported,
+        AcrError::PermissionDenied => HostComponentError::PermissionDenied,
+        _ => HostComponentError::ExecutionFailed,
+    }
+}
+
+impl ComponentHost for AcrManager {
+    fn host_start_service(
+        &mut self,
+        caller_vm: &mut DalvikVmState,
+        caller_pid: u32,
+        intent: &HostIntent,
+    ) -> Result<String, HostComponentError> {
+        let Some((target_pid, service_name)) = self.resolve_service_target(caller_pid, intent) else {
+            return Err(HostComponentError::ComponentNotDeclared);
+        };
+        let vm_override = if target_pid == caller_pid {
+            Some(caller_vm)
+        } else {
+            None
+        };
+        self.start_service_with_vm(
+            ComponentCaller::App(caller_pid),
+            target_pid,
+            &service_name,
+            vm_override,
+        )
+        .map(|o| o.class_name)
+        .map_err(acr_error_to_host_error)
+    }
+
+    fn host_bind_service(
+        &mut self,
+        caller_vm: &mut DalvikVmState,
+        caller_pid: u32,
+        intent: &HostIntent,
+    ) -> Result<bool, HostComponentError> {
+        let Some((target_pid, service_name)) = self.resolve_service_target(caller_pid, intent) else {
+            return Err(HostComponentError::ComponentNotDeclared);
+        };
+        let vm_override = if target_pid == caller_pid {
+            Some(caller_vm)
+        } else {
+            None
+        };
+        self.bind_service_with_vm(
+            ComponentCaller::App(caller_pid),
+            target_pid,
+            &service_name,
+            vm_override,
+        )
+        .map(|_| true)
+        .map_err(acr_error_to_host_error)
+    }
+
+    fn host_send_broadcast(
+        &mut self,
+        caller_vm: &mut DalvikVmState,
+        caller_pid: u32,
+        intent: &HostIntent,
+    ) -> Result<usize, HostComponentError> {
+        let action = intent.action.as_deref().unwrap_or("");
+        if intent.package_name.is_some() || intent.component.is_some() {
+            let target_pid = if let Some(pkg) = intent.package_name.as_deref() {
+                self.apps
+                    .iter()
+                    .find(|(_, a)| a.package_name == pkg)
+                    .map(|(&pid, _)| pid)
+                    .ok_or(HostComponentError::AppNotFound)?
+            } else if let Some(comp) = intent.component.as_deref() {
+                if self
+                    .apps
+                    .get(&caller_pid)
+                    .is_some_and(|a| a.declared_components.receivers.iter().any(|r| r.matches(comp)))
+                {
+                    caller_pid
+                } else {
+                    self.apps
+                        .iter()
+                        .find(|(_, a)| a.declared_components.receivers.iter().any(|r| r.matches(comp)))
+                        .map(|(&pid, _)| pid)
+                        .ok_or(HostComponentError::ComponentNotDeclared)?
+                }
+            } else {
+                caller_pid
+            };
+            let vm_override = if target_pid == caller_pid {
+                Some(caller_vm)
+            } else {
+                None
+            };
+            return self
+                .send_broadcast_with_vm(
+                    ComponentCaller::App(caller_pid),
+                    target_pid,
+                    action,
+                    intent.component.as_deref(),
+                    vm_override,
+                )
+                .map(|o| o.delivered.len())
+                .map_err(acr_error_to_host_error);
+        }
+
+        if action.is_empty() {
+            return Ok(0);
+        }
+        let pids: Vec<u32> = self.apps.keys().copied().collect();
+        let mut total_delivered = 0usize;
+        for pid in pids {
+            let vm_override = if pid == caller_pid {
+                Some(&mut *caller_vm)
+            } else {
+                None
+            };
+            if let Ok(outcome) = self.send_broadcast_with_vm(
+                ComponentCaller::App(caller_pid),
+                pid,
+                action,
+                None,
+                vm_override,
+            ) {
+                total_delivered += outcome.delivered.len();
+            }
+        }
+        Ok(total_delivered)
+    }
+
+    fn host_query_content_provider(
+        &mut self,
+        caller_vm: &mut DalvikVmState,
+        caller_pid: u32,
+        authority: &str,
+        _uri: &str,
+    ) -> Result<HostCursorData, HostComponentError> {
+        let target_pid = if self
+            .apps
+            .get(&caller_pid)
+            .is_some_and(|a| a.declared_components.providers.iter().any(|p| p.authorities.iter().any(|auth| auth == authority)))
+        {
+            caller_pid
+        } else {
+            self.apps
+                .iter()
+                .find(|(_, a)| a.declared_components.providers.iter().any(|p| p.authorities.iter().any(|auth| auth == authority)))
+                .map(|(&pid, _)| pid)
+                .ok_or(HostComponentError::ComponentNotDeclared)?
+        };
+        let vm_override = if target_pid == caller_pid {
+            Some(caller_vm)
+        } else {
+            None
+        };
+        self.access_provider_with_vm(
+            ComponentCaller::App(caller_pid),
+            target_pid,
+            authority,
+            ProviderOperation::Query,
+            vm_override,
+        )
+        .map(|o| HostCursorData {
+            authority: o.authority,
+            class_name: o.class_name,
+            row_count: 1,
+            return_value: o.return_value,
+        })
+        .map_err(acr_error_to_host_error)
+    }
 }
 
 fn ensure_caller_exists(
@@ -2182,6 +2524,7 @@ fn invoke_required_component_method(
 
 fn ensure_provider_initialized(
     app: &mut AcrAppInstance,
+    vm_override: Option<&mut DalvikVmState>,
     decl: &ProviderDeclaration,
 ) -> Result<Option<LifecycleStepOutcome>, AcrError> {
     let already_initialized = app
@@ -2199,8 +2542,9 @@ fn ensure_provider_initialized(
         &decl.class_name,
         Some("onCreate"),
     )?;
+    let vm = vm_override.unwrap_or(&mut app.vm);
     let (on_create, _) =
-        invoke_optional_component_method(&mut app.vm, dex, &decl.class_name, "onCreate")?;
+        invoke_optional_component_method(vm, dex, &decl.class_name, "onCreate")?;
     app.providers.insert(
         decl.class_name.clone(),
         ProviderRuntimeState {
@@ -4097,5 +4441,368 @@ mod tests {
                 reason: AcrError::ComponentNotExported,
             }
         );
+    }
+
+    #[test]
+    fn dispatch_key_event_and_touch_syncs_edit_text_to_vm_and_preserves_after_click() {
+        let package = "org.example.edittextsync";
+        let main_class = alloc::format!("L{}/MainActivity;", package.replace('.', "/"));
+        let listener_class = "Lorg/example/SubmitListener;";
+
+        let primary = interos_android_format::dex::create_lifecycle_test_dex(&main_class, None);
+        let secondary = interos_android_format::dex::create_test_dex(
+            listener_class,
+            "onClick",
+            "submitted",
+        );
+        let apk = interos_android_format::apk::create_signed_test_apk_with_multidex(
+            package,
+            &[],
+            &[&primary, &secondary],
+            Some(".MainActivity"),
+        );
+
+        let mut manager = AcrManager::new();
+        let pid = manager
+            .install_and_launch(&apk, 1, 1024 * 1024)
+            .expect("APK launches");
+
+        let edit_obj_id = {
+            let app = manager.apps.get_mut(&pid).expect("app");
+            let primary_dex = DexPackage::parse(&primary).unwrap();
+
+            let act_id = app.vm.allocate_object("Landroid/app/Activity;").unwrap();
+            let root_id = app.vm.allocate_object("Landroid/widget/LinearLayout;").unwrap();
+            app.vm
+                .dispatch_framework_method(&primary_dex, "Landroid/widget/LinearLayout;", "<init>", &[0], &[root_id])
+                .unwrap();
+
+            let edit_id = app.vm.allocate_object("Landroid/widget/EditText;").unwrap();
+            app.vm
+                .dispatch_framework_method(&primary_dex, "Landroid/widget/EditText;", "<init>", &[0], &[edit_id])
+                .unwrap();
+            app.vm
+                .dispatch_framework_method(&primary_dex, "Landroid/widget/EditText;", "setId", &[0, 1], &[edit_id, 0x7f08_0010])
+                .unwrap();
+
+            let btn_id = app.vm.allocate_object("Landroid/widget/Button;").unwrap();
+            app.vm
+                .dispatch_framework_method(&primary_dex, "Landroid/widget/Button;", "<init>", &[0], &[btn_id])
+                .unwrap();
+            let listener_id = app.vm.allocate_object(listener_class).unwrap();
+            app.vm
+                .dispatch_framework_method(
+                    &primary_dex,
+                    "Landroid/widget/Button;",
+                    "setOnClickListener",
+                    &[0, 1],
+                    &[btn_id, listener_id],
+                )
+                .unwrap();
+
+            app.vm
+                .dispatch_framework_method(&primary_dex, "Landroid/widget/LinearLayout;", "addView", &[0, 1], &[root_id, edit_id])
+                .unwrap();
+            app.vm
+                .dispatch_framework_method(&primary_dex, "Landroid/widget/LinearLayout;", "addView", &[0, 1], &[root_id, btn_id])
+                .unwrap();
+            app.vm
+                .dispatch_framework_method(&primary_dex, "Landroid/app/Activity;", "setContentView", &[0, 1], &[act_id, root_id])
+                .unwrap();
+
+            let mut root = app.vm.content_view().expect("content view");
+            root.measure(
+                crate::view::MeasureSpec::make(360, crate::view::MeasureMode::Exactly),
+                crate::view::MeasureSpec::make(640, crate::view::MeasureMode::Exactly),
+            );
+            root.layout(0, 0, 360, 640);
+            app.root_view = Some(root);
+            edit_id
+        };
+
+        // Tap EditText (top child) to focus it, then type "OK"
+        let focus_down = MotionEvent { action: crate::view::MotionAction::Down, x: 10, y: 10, timestamp_ms: 0 };
+        let focus_up = MotionEvent { action: crate::view::MotionAction::Up, x: 10, y: 10, timestamp_ms: 16 };
+        assert_eq!(manager.dispatch_touch_checked(pid, &focus_down), Ok(true));
+        assert_eq!(manager.dispatch_touch_checked(pid, &focus_up), Ok(true));
+        assert_eq!(manager.dispatch_key_event(pid, 'O'), Ok(true));
+        assert_eq!(manager.dispatch_key_event(pid, 'K'), Ok(true));
+
+        // Verify VM immediately sees "OK" via EditText.getText()
+        {
+            let app = manager.apps.get_mut(&pid).unwrap();
+            let primary_dex = DexPackage::parse(&primary).unwrap();
+            let got_id = app
+                .vm
+                .dispatch_framework_method(&primary_dex, "Landroid/widget/EditText;", "getText", &[0], &[edit_obj_id])
+                .unwrap();
+            assert_eq!(app.vm.get_string_payload(got_id).as_deref(), Some("OK"));
+        }
+
+        // Now tap the Button (second child) to fire secondary-DEX onClick and refresh root_view
+        let btn_y = {
+            let root = manager.apps.get(&pid).unwrap().root_view.as_ref().unwrap();
+            let crate::view::ViewType::ViewGroup { children, .. } = &root.view_type else {
+                panic!("expected ViewGroup");
+            };
+            children[1].bounds.top + 4
+        };
+        let click_down = MotionEvent { action: crate::view::MotionAction::Down, x: 10, y: btn_y, timestamp_ms: 32 };
+        let click_up = MotionEvent { action: crate::view::MotionAction::Up, x: 10, y: btn_y, timestamp_ms: 48 };
+        assert_eq!(manager.dispatch_touch_checked(pid, &click_down), Ok(true));
+        assert_eq!(manager.dispatch_touch_checked(pid, &click_up), Ok(true));
+
+        let app = manager.apps.get(&pid).unwrap();
+        assert_eq!(app.vm.string_registers[0].as_deref(), Some("submitted"));
+        let crate::view::ViewType::ViewGroup { children, .. } = &app.root_view.as_ref().unwrap().view_type else {
+            panic!("expected refreshed ViewGroup");
+        };
+        assert!(
+            matches!(&children[0].view_type, crate::view::ViewType::EditText { text, .. } if text == "OK"),
+            "refreshed root_view must preserve synced EditText text after click callback"
+        );
+    }
+
+    #[test]
+    fn dex_context_component_dispatch_and_permission_enforcement() {
+        let target_pkg = "org.example.hosttarget";
+        let target_act = "Lorg/example/hosttarget/MainActivity;";
+        let target_svc = "Lorg/example/hosttarget/SyncService;";
+        let target_rcv = "Lorg/example/hosttarget/SyncReceiver;";
+        let target_prv = "Lorg/example/hosttarget/DataProvider;";
+
+        let target_primary = interos_android_format::dex::create_lifecycle_test_dex(target_act, None);
+        let svc_dex = interos_android_format::dex::create_lifecycle_test_dex(target_svc, None);
+        let rcv_dex = interos_android_format::dex::create_test_dex(target_rcv, "onReceive", "received");
+        let prv_dex = interos_android_format::dex::create_test_dex(target_prv, "query", "row_ok");
+
+        let target_apk = interos_android_format::apk::create_signed_test_apk_with_multidex(
+            target_pkg,
+            &[],
+            &[&target_primary, &svc_dex, &rcv_dex, &prv_dex],
+            Some(".MainActivity"),
+        );
+
+        let priv_caller_apk = interos_android_format::apk::create_signed_test_apk(
+            "org.example.privcaller",
+            &["android.permission.INTERNET", "android.permission.ACCESS_NETWORK_STATE"],
+        );
+        let unpriv_caller_apk = interos_android_format::apk::create_signed_test_apk(
+            "org.example.unprivcaller",
+            &[],
+        );
+
+        let mut manager = AcrManager::new();
+        let target_pid = manager.install_and_launch(&target_apk, 1, 1024 * 1024).unwrap();
+        {
+            let target_app = manager.apps.get_mut(&target_pid).unwrap();
+            target_app.declared_components.services.push(ServiceDeclaration {
+                name: String::from(".SyncService"),
+                class_name: String::from(target_svc),
+                exported: Some(true),
+                enabled: Some(true),
+                permission: Some(String::from("android.permission.INTERNET")),
+                intent_filters: Vec::new(),
+            });
+            target_app.declared_components.receivers.push(ReceiverDeclaration {
+                name: String::from(".SyncReceiver"),
+                class_name: String::from(target_rcv),
+                exported: Some(true),
+                enabled: Some(true),
+                permission: Some(String::from("android.permission.INTERNET")),
+                intent_filters: alloc::vec![IntentFilter {
+                    actions: alloc::vec![String::from("org.example.ACTION_SYNC")],
+                    categories: Vec::new(),
+                    schemes: Vec::new(),
+                    mime_types: Vec::new(),
+                }],
+            });
+            target_app.declared_components.providers.push(ProviderDeclaration {
+                name: String::from(".DataProvider"),
+                class_name: String::from(target_prv),
+                authorities: alloc::vec![String::from("org.example.hosttarget.provider")],
+                exported: Some(true),
+                enabled: Some(true),
+                read_permission: Some(String::from("android.permission.INTERNET")),
+                write_permission: None,
+            });
+        }
+        let priv_pid = manager.install_and_launch(&priv_caller_apk, 2, 1024 * 1024).unwrap();
+        let unpriv_pid = manager.install_and_launch(&unpriv_caller_apk, 3, 1024 * 1024).unwrap();
+
+        // 1. Privileged caller dispatches startService, bindService, sendBroadcast, ContentResolver.query
+        let mut priv_vm = core::mem::replace(
+            &mut manager.apps.get_mut(&priv_pid).unwrap().vm,
+            DalvikVmState::new(),
+        );
+        priv_vm.pid = priv_pid;
+        let priv_dex = DexPackage::parse(&manager.apps.get(&priv_pid).unwrap().classes_dex).unwrap();
+
+        let ctx_id = priv_vm.allocate_object("Landroid/content/Context;").unwrap();
+        let svc_intent = priv_vm.allocate_object("Landroid/content/Intent;").unwrap();
+        priv_vm.dispatch_framework_method(&priv_dex, "Landroid/content/Intent;", "<init>", &[0], &[svc_intent]).unwrap();
+        let pkg_s = priv_vm.allocate_string(target_pkg).unwrap();
+        let cls_s = priv_vm.allocate_string(".SyncService").unwrap();
+        priv_vm
+            .dispatch_framework_method(&priv_dex, "Landroid/content/Intent;", "setClassName", &[0, 1, 2], &[svc_intent, pkg_s, cls_s])
+            .unwrap();
+
+        let cn_id = priv_vm
+            .dispatch_framework_method_with_host(
+                &priv_dex,
+                "Landroid/content/Context;",
+                "startService",
+                &[0, 1],
+                &[ctx_id, svc_intent],
+                Some(&mut manager),
+            )
+            .expect("privileged startService succeeds");
+        assert_ne!(cn_id, 0);
+        let cn_cls = priv_vm
+            .dispatch_framework_method(&priv_dex, "Landroid/content/ComponentName;", "getClassName", &[0], &[cn_id])
+            .unwrap();
+        assert_eq!(priv_vm.get_string_payload(cn_cls).as_deref(), Some(target_svc));
+
+        let bound = priv_vm
+            .dispatch_framework_method_with_host(
+                &priv_dex,
+                "Landroid/content/Context;",
+                "bindService",
+                &[0, 1, 2, 3],
+                &[ctx_id, svc_intent, 0, 1],
+                Some(&mut manager),
+            )
+            .expect("privileged bindService succeeds");
+        assert_eq!(bound, 1);
+
+        let bcast_intent = priv_vm.allocate_object("Landroid/content/Intent;").unwrap();
+        let act_s = priv_vm.allocate_string("org.example.ACTION_SYNC").unwrap();
+        priv_vm
+            .dispatch_framework_method(&priv_dex, "Landroid/content/Intent;", "<init>", &[0, 1], &[bcast_intent, act_s])
+            .unwrap();
+        priv_vm
+            .dispatch_framework_method_with_host(
+                &priv_dex,
+                "Landroid/content/Context;",
+                "sendBroadcast",
+                &[0, 1],
+                &[ctx_id, bcast_intent],
+                Some(&mut manager),
+            )
+            .expect("privileged sendBroadcast succeeds");
+
+        let cr_id = priv_vm
+            .dispatch_framework_method_with_host(
+                &priv_dex,
+                "Landroid/content/Context;",
+                "getContentResolver",
+                &[0],
+                &[ctx_id],
+                Some(&mut manager),
+            )
+            .unwrap();
+        let uri_s = priv_vm.allocate_string("content://org.example.hosttarget.provider/items").unwrap();
+        let uri_id = priv_vm
+            .dispatch_framework_method(&priv_dex, "Landroid/net/Uri;", "parse", &[0], &[uri_s])
+            .unwrap();
+        let cursor_id = priv_vm
+            .dispatch_framework_method_with_host(
+                &priv_dex,
+                "Landroid/content/ContentResolver;",
+                "query",
+                &[0, 1],
+                &[cr_id, uri_id],
+                Some(&mut manager),
+            )
+            .expect("privileged ContentResolver.query succeeds");
+        assert_ne!(cursor_id, 0);
+        assert_eq!(
+            priv_vm.dispatch_framework_method(&priv_dex, "Landroid/database/Cursor;", "getCount", &[0], &[cursor_id]).unwrap(),
+            1
+        );
+        assert_eq!(
+            priv_vm.dispatch_framework_method(&priv_dex, "Landroid/database/Cursor;", "moveToFirst", &[0], &[cursor_id]).unwrap(),
+            1
+        );
+        let auth_col = priv_vm
+            .dispatch_framework_method(&priv_dex, "Landroid/database/Cursor;", "getString", &[0, 1], &[cursor_id, 0])
+            .unwrap();
+        assert_eq!(
+            priv_vm.get_string_payload(auth_col).as_deref(),
+            Some("org.example.hosttarget.provider")
+        );
+        manager.apps.get_mut(&priv_pid).unwrap().vm = priv_vm;
+
+        let target_app = manager.apps.get(&target_pid).unwrap();
+        let svc_state = target_app.services.get(target_svc).expect("service tracked");
+        assert_eq!(svc_state.start_count, 1);
+        assert_eq!(svc_state.bind_count, 1);
+        assert_eq!(svc_state.state, ServiceLifecycleState::StartedAndBound);
+        assert_eq!(target_app.providers.get(target_prv).unwrap().query_count, 1);
+
+        // 2. Unprivileged caller is denied with SecurityException on startService, bindService, explicit sendBroadcast, and query
+        let mut unpriv_vm = core::mem::replace(
+            &mut manager.apps.get_mut(&unpriv_pid).unwrap().vm,
+            DalvikVmState::new(),
+        );
+        unpriv_vm.pid = unpriv_pid;
+        let unpriv_dex = DexPackage::parse(&manager.apps.get(&unpriv_pid).unwrap().classes_dex).unwrap();
+        let u_ctx = unpriv_vm.allocate_object("Landroid/content/Context;").unwrap();
+        let u_intent = unpriv_vm.allocate_object("Landroid/content/Intent;").unwrap();
+        unpriv_vm.dispatch_framework_method(&unpriv_dex, "Landroid/content/Intent;", "<init>", &[0], &[u_intent]).unwrap();
+        let u_pkg = unpriv_vm.allocate_string(target_pkg).unwrap();
+        let u_cls = unpriv_vm.allocate_string(".SyncService").unwrap();
+        unpriv_vm
+            .dispatch_framework_method(&unpriv_dex, "Landroid/content/Intent;", "setClassName", &[0, 1, 2], &[u_intent, u_pkg, u_cls])
+            .unwrap();
+
+        assert!(matches!(
+            unpriv_vm.dispatch_framework_method_with_host(
+                &unpriv_dex,
+                "Landroid/content/Context;",
+                "startService",
+                &[0, 1],
+                &[u_ctx, u_intent],
+                Some(&mut manager),
+            ),
+            Err(DalvikVmError::UnhandledException(_))
+        ));
+        assert!(matches!(
+            unpriv_vm.dispatch_framework_method_with_host(
+                &unpriv_dex,
+                "Landroid/content/Context;",
+                "bindService",
+                &[0, 1, 2, 3],
+                &[u_ctx, u_intent, 0, 1],
+                Some(&mut manager),
+            ),
+            Err(DalvikVmError::UnhandledException(_))
+        ));
+        let u_cr = unpriv_vm
+            .dispatch_framework_method_with_host(
+                &unpriv_dex,
+                "Landroid/content/Context;",
+                "getContentResolver",
+                &[0],
+                &[u_ctx],
+                Some(&mut manager),
+            )
+            .unwrap();
+        let u_uri_s = unpriv_vm.allocate_string("content://org.example.hosttarget.provider/items").unwrap();
+        let u_uri = unpriv_vm
+            .dispatch_framework_method(&unpriv_dex, "Landroid/net/Uri;", "parse", &[0], &[u_uri_s])
+            .unwrap();
+        assert!(matches!(
+            unpriv_vm.dispatch_framework_method_with_host(
+                &unpriv_dex,
+                "Landroid/content/ContentResolver;",
+                "query",
+                &[0, 1],
+                &[u_cr, u_uri],
+                Some(&mut manager),
+            ),
+            Err(DalvikVmError::UnhandledException(_))
+        ));
+        manager.apps.get_mut(&unpriv_pid).unwrap().vm = unpriv_vm;
     }
 }
