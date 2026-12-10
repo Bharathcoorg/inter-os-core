@@ -438,9 +438,10 @@ impl SemanticRanker {
 
     pub fn with_cached_frame(status: AiEmbeddingStatus, cached: &[u8]) -> Self {
         let mut r = Self::new(status);
-        let take = cached.len().min(SEARCH_FRAME_MAX);
-        r.frame[..take].copy_from_slice(&cached[..take]);
-        r.frame_len = take;
+        if cached.len() <= SEARCH_FRAME_MAX && validate_search_frame(cached, None).is_some() {
+            r.frame[..cached.len()].copy_from_slice(cached);
+            r.frame_len = cached.len();
+        }
         r
     }
 }
@@ -503,63 +504,48 @@ pub fn frame_search_request(query: &[u8], out: &mut [u8]) -> usize {
 /// service's own answer, and a shell that kept its own copy of it would be
 /// reporting a number it made up rather than one the service sent.
 pub fn frame_hit_count(frame: &[u8]) -> usize {
-    if frame.len() < SEARCH_REPLY_HDR {
-        return 0;
-    }
-    let resp = unsafe {
-        core::ptr::read_unaligned(frame.as_ptr() as *const interos_std::ai::AiInferenceResponse)
-    };
-    if resp.status != interos_std::ai::STATUS_SUCCESS {
-        return 0;
-    }
-    (resp.output_dim as usize).min(SEARCH_MAX_HITS)
+    validate_search_frame(frame, None).map(|(count, _)| count).unwrap_or(0)
 }
 
-/// The real per-entry similarity the service reported for `entry`, or `None`.
-///
-/// Walks the framed reply -- an `AiInferenceResponse` header counting the hits,
-/// then each `AiSearchHit` followed by its path and snippet -- and returns the
-/// `score_q15` of the hit whose source path is exactly the entry's target. That
-/// join is the honest one: the service scored a document, and only the row that
-/// opens that document may claim its score. A reply that is unavailable, empty,
-/// malformed, truncated, or simply names no hit for this entry yields `None`, so
-/// the caller falls back to the labelled lexical path rather than inventing a
-/// number. Every read is bounds-checked against the bytes that actually arrived.
-pub fn service_hit_score(frame: &[u8], entry: &Entry) -> Option<i16> {
-    if frame.len() < SEARCH_REPLY_HDR {
-        return None;
-    }
+/// Validate the complete frame before exposing any hit. A partial pipe
+/// delivery must never lend a plausible similarity to a different query.
+fn validate_search_frame(frame: &[u8], target: Option<&[u8]>) -> Option<(usize, Option<i16>)> {
+    if frame.len() < SEARCH_REPLY_HDR || frame.len() > SEARCH_FRAME_MAX { return None; }
     let resp = unsafe {
         core::ptr::read_unaligned(frame.as_ptr() as *const interos_std::ai::AiInferenceResponse)
     };
-    if resp.status != interos_std::ai::STATUS_SUCCESS {
-        return None;
-    }
-    let target = entry.target();
-    let count = (resp.output_dim as usize).min(SEARCH_MAX_HITS);
+    if resp.status != interos_std::ai::STATUS_SUCCESS { return None; }
+    let count = resp.output_dim as usize;
+    if count > SEARCH_MAX_HITS { return None; }
     let mut cursor = SEARCH_REPLY_HDR;
+    let mut best: Option<i16> = None;
     for _ in 0..count {
-        if cursor + SEARCH_HIT_LEN > frame.len() {
-            return None;
-        }
+        let end = cursor.checked_add(SEARCH_HIT_LEN)?;
+        let header = frame.get(cursor..end)?;
         let hit = unsafe {
-            core::ptr::read_unaligned(
-                frame[cursor..].as_ptr() as *const interos_std::ai::AiSearchHit,
-            )
+            core::ptr::read_unaligned(header.as_ptr() as *const interos_std::ai::AiSearchHit)
         };
-        cursor += SEARCH_HIT_LEN;
+        cursor = end;
         let path_len = hit.path_len as usize;
         let snippet_len = hit.snippet_len as usize;
-        if cursor + path_len + snippet_len > frame.len() {
-            return None;
-        }
-        let path = &frame[cursor..cursor + path_len];
-        cursor += path_len + snippet_len;
-        if path == target {
-            return Some(hit.score_q15);
+        if path_len == 0 || path_len > SEARCH_PATH_MAX || snippet_len > SEARCH_SNIPPET_MAX
+            || hit.confidence_percent > 100 || hit.is_neural > 1
+            || hit.start_offset > hit.end_offset { return None; }
+        let path_end = cursor.checked_add(path_len)?;
+        let end = path_end.checked_add(snippet_len)?;
+        let path = frame.get(cursor..path_end)?;
+        frame.get(path_end..end)?;
+        cursor = end;
+        if target == Some(path) {
+            best = Some(best.map_or(hit.score_q15, |score| score.max(hit.score_q15)));
         }
     }
-    None
+    if cursor != frame.len() { return None; }
+    Some((count, best))
+}
+
+pub fn service_hit_score(frame: &[u8], entry: &Entry) -> Option<i16> {
+    validate_search_frame(frame, Some(entry.target()))?.1
 }
 
 /// The ranking arithmetic: a positive similarity adds a bounded boost to the
@@ -714,9 +700,9 @@ pub fn collect_service_search_frame(out_frame: &mut [u8; SEARCH_FRAME_MAX]) -> O
         if notice.status != interos_std::ai::STATUS_SUCCESS {
             return None;
         }
-        let want = (notice.streamed_len as usize)
-            .min(notice.total_len as usize)
-            .min(out_frame.len());
+        let want = notice.streamed_len as usize;
+        if notice.streamed_len != notice.total_len || want > out_frame.len()
+            || notice.pipe_id == interos_std::ai::NO_ANSWER_PIPE { return None; }
         let mut collected = 0usize;
         while collected < want {
             let cap = (want - collected).min(interos_std::ai::ANSWER_SLOT_BYTES);
@@ -728,6 +714,7 @@ pub fn collect_service_search_frame(out_frame: &mut [u8; SEARCH_FRAME_MAX]) -> O
                 _ => break,
             }
         }
+        if collected != want { return None; }
         collected
     } else if msg_type == interos_std::ai::MSG_TYPE_SEARCH {
         let take = rx_len.min(out_frame.len());
@@ -737,6 +724,7 @@ pub fn collect_service_search_frame(out_frame: &mut [u8; SEARCH_FRAME_MAX]) -> O
         return None;
     };
 
+    validate_search_frame(&out_frame[..frame_len], None)?;
     Some(frame_len)
 }
 
@@ -1446,4 +1434,20 @@ pub const fn field_hint(needle_len: usize) -> Option<&'static [u8]> {
 /// while nobody has typed, "No results" when a needle brought nothing back.
 pub const fn foot_line_applies(needle_len: usize, rows: usize) -> bool {
     needle_len > 0 && rows > 0
+}
+
+#[cfg(test)]
+mod complete_frame_tests {
+    use super::*;
+    #[test]
+    fn incomplete_or_overclaimed_search_frames_are_not_results() {
+        let mut frame = [0u8; SEARCH_REPLY_HDR];
+        frame[0..4].copy_from_slice(&interos_std::ai::STATUS_SUCCESS.to_le_bytes());
+        assert_eq!(validate_search_frame(&frame, None), Some((0, None)));
+        frame[4..8].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(validate_search_frame(&frame, None), None);
+        assert_eq!(frame_hit_count(&frame), 0);
+        frame[4..8].copy_from_slice(&((SEARCH_MAX_HITS + 1) as u32).to_le_bytes());
+        assert_eq!(validate_search_frame(&frame, None), None);
+    }
 }
