@@ -355,6 +355,29 @@ impl<const CAP: usize> DisplayList<CAP> {
 
     /// Serializes display list commands into binary format for streaming over zero-copy SHM DMA pipe.
     pub fn encode_to_slice(&self, out: &mut [u8]) -> Result<usize, &'static str> {
+        fn rect_fits(rect: &Rect) -> bool {
+            [rect.x, rect.y, rect.w, rect.h].iter().all(|&v| v <= u16::MAX as usize)
+        }
+        if self.dirty_rect.as_ref().is_some_and(|r| !rect_fits(r)) {
+            return Err("display damage outside wire range");
+        }
+        for command in self.commands[..self.len].iter().flatten() {
+            let fits = match command {
+                DrawCmd::FillRect { rect, .. } => rect_fits(rect),
+                DrawCmd::Border { rect, width, radius, .. } =>
+                    rect_fits(rect) && *width <= u8::MAX as usize && *radius <= u16::MAX as usize,
+                DrawCmd::Rect { rect, radius, .. } | DrawCmd::DrawRoundedRect { rect, radius, .. }
+                | DrawCmd::Squircle { rect, radius, .. } => rect_fits(rect) && *radius <= u16::MAX as usize,
+                DrawCmd::Text { x, y, scale, len, .. } | DrawCmd::DrawGlyphRun { x, y, scale, len, .. } =>
+                    *x <= u16::MAX as usize && *y <= u16::MAX as usize && *scale <= u8::MAX as usize && *len <= MAX_TEXT_BYTES,
+                DrawCmd::DrawShadow { rect, radius, offset_x, offset_y, .. } =>
+                    rect_fits(rect) && *radius <= u16::MAX as usize
+                    && i16::try_from(*offset_x).is_ok() && i16::try_from(*offset_y).is_ok(),
+                DrawCmd::DrawSurface { src_rect, dst_rect, .. } | DrawCmd::Blit { src_rect, dst_rect, .. } =>
+                    rect_fits(src_rect) && rect_fits(dst_rect),
+            };
+            if !fits { return Err("display command outside wire range"); }
+        }
         if out.len() < 12 {
             return Err("buffer too small for header");
         }
@@ -1015,6 +1038,18 @@ mod tests {
         let mut pixels = [9u32; 16];
         assert_eq!(decoded.rasterize_damaged(&mut pixels, 4, 4), (0, 0));
         assert_eq!(pixels, [9; 16]);
+    }
+
+    #[test]
+    fn wire_encoder_refuses_truncated_geometry_and_preserves_output() {
+        let mut list = DisplayList::<2>::new(0);
+        assert!(list.push_border(Rect::new(0, 0, 10, 10), 1, 256, 1));
+        let mut wire = [0xa5; 128];
+        assert!(list.encode_to_slice(&mut wire).is_err());
+        assert_eq!(wire, [0xa5; 128]);
+        list.clear();
+        assert!(list.push_fill_rect(Rect::new(65536, 0, 1, 1), 1));
+        assert!(list.encode_to_slice(&mut wire).is_err());
     }
 
     #[test]
