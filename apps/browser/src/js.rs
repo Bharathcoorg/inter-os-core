@@ -1250,6 +1250,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_stmt(&mut self) -> Result<usize, JsError> {
+        self.enter_nested()?;
+        let result = self.parse_stmt_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_stmt_inner(&mut self) -> Result<usize, JsError> {
         match self.curr.kind {
             TokenKind::Let | TokenKind::Var | TokenKind::Const => {
                 self.advance()?;
@@ -1398,7 +1405,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr(&mut self) -> Result<usize, JsError> {
-        self.parse_logical_or()
+        self.enter_nested()?;
+        let result = self.parse_logical_or();
+        self.depth -= 1;
+        result
     }
 
     fn parse_logical_or(&mut self) -> Result<usize, JsError> {
@@ -1698,10 +1708,10 @@ impl<'a> Parser<'a> {
     }
 
     fn enter_nested(&mut self) -> Result<(), JsError> {
-        self.depth += 1;
-        if self.depth > MAX_PARSE_DEPTH {
+        if self.depth >= MAX_PARSE_DEPTH {
             return Err(JsError::CapacityExceeded);
         }
+        self.depth += 1;
         Ok(())
     }
 }
@@ -3762,6 +3772,24 @@ mod tests {
         let mut dom = Dom::new();
         let err = execute_script(&src, &mut dom, usize::MAX).expect_err("deep nesting refused");
         assert_eq!(err, JsError::CapacityExceeded);
+    }
+
+    #[test]
+    fn nested_statement_and_postfix_arguments_share_the_parse_budget() {
+        let mut dom = Dom::new();
+        let n = MAX_PARSE_DEPTH + 5;
+        let mut blocks = [b'{'; (MAX_PARSE_DEPTH + 5) * 2 + 2];
+        blocks[n] = b'1';
+        blocks[n + 1] = b';';
+        blocks[n + 2..].fill(b'}');
+        assert_eq!(execute_script(&blocks, &mut dom, usize::MAX), Err(JsError::CapacityExceeded));
+
+        let mut calls = [0; (MAX_PARSE_DEPTH + 5) * 3 + 2];
+        for i in 0..n { calls[2*i..2*i+2].copy_from_slice(b"f("); }
+        calls[2*n] = b'1';
+        calls[2*n+1..3*n+1].fill(b')');
+        calls[3*n+1] = b';';
+        assert_eq!(execute_script(&calls, &mut dom, usize::MAX), Err(JsError::CapacityExceeded));
     }
 
     #[test]
