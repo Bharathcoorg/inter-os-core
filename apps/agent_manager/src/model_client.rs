@@ -177,7 +177,9 @@ impl Answer {
 
 /// Reads the notice that names a model answer waiting on a channel.
 pub fn parse_notice(bytes: &[u8]) -> Option<Answer> {
+    if bytes.len() != std::ai::ModelAnswerNotice::WIRE_LEN { return None; }
     let notice = std::ai::ModelAnswerNotice::from_bytes(bytes)?;
+    if !Verb::ALL.iter().any(|verb| verb.msg_type() == notice.verb) { return None; }
     Some(Answer {
         verb: notice.verb,
         status: notice.notice.status,

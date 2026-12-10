@@ -609,7 +609,7 @@ impl ModelRequest {
     /// have, and the service would answer about a model nobody published.
     pub fn for_id(id: &str) -> Option<Self> {
         let bytes = id.as_bytes();
-        if bytes.len() > MODEL_REQUEST_ID_BYTES {
+        if bytes.is_empty() || bytes.len() > MODEL_REQUEST_ID_BYTES {
             return None;
         }
         let mut request = Self::for_list();
@@ -620,7 +620,7 @@ impl ModelRequest {
 
     /// The identifier as text.
     pub fn id_str(&self) -> &str {
-        core::str::from_utf8(&self.id[..self.id_len as usize]).unwrap_or("")
+        self.id.get(..self.id_len as usize).and_then(|id| core::str::from_utf8(id).ok()).unwrap_or("")
     }
 
     /// Writes the request's payload and reports how many bytes it took.
@@ -629,7 +629,7 @@ impl ModelRequest {
     /// request would name a model the service cannot resolve.
     pub fn to_bytes(&self, out: &mut [u8]) -> usize {
         let len = self.id_len as usize;
-        if out.len() < len {
+        if len > self.id.len() || out.len() < len || core::str::from_utf8(&self.id[..len]).is_err() {
             return 0;
         }
         out[..len].copy_from_slice(&self.id[..len]);
@@ -730,12 +730,21 @@ impl AiStreamNotice {
             return None;
         }
         let read = |offset: usize| u32::from_le_bytes([bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]]);
-        Some(Self {
+        let notice = Self {
             status: read(0),
             pipe_id: read(4),
             streamed_len: read(8),
             total_len: read(12),
-        })
+        };
+        if notice.streamed_len > notice.total_len {
+            return None;
+        }
+        if notice.pipe_id == NO_ANSWER_PIPE {
+            if notice.streamed_len != 0 { return None; }
+        } else if !(ANSWER_PIPE_FIRST..ANSWER_PIPE_FIRST + ANSWER_PIPE_COUNT).contains(&notice.pipe_id) {
+            return None;
+        }
+        Some(notice)
     }
 }
 
@@ -820,7 +829,7 @@ impl ModelCommand {
     /// have.
     pub fn for_id(verb: u8, id: &str) -> Option<Self> {
         let bytes = id.as_bytes();
-        if bytes.len() > MODEL_REQUEST_ID_BYTES {
+        if bytes.is_empty() || bytes.len() > MODEL_REQUEST_ID_BYTES {
             return None;
         }
         let mut command = Self::for_list(verb);
@@ -831,7 +840,7 @@ impl ModelCommand {
 
     /// The identifier as text.
     pub fn id_str(&self) -> &str {
-        core::str::from_utf8(&self.id[..self.id_len as usize]).unwrap_or("")
+        self.id.get(..self.id_len as usize).and_then(|id| core::str::from_utf8(id).ok()).unwrap_or("")
     }
 
     /// Writes the command into `out` and reports how many bytes it took.
@@ -840,7 +849,7 @@ impl ModelCommand {
     /// command would name a model the reader could only guess at.
     pub fn to_bytes(&self, out: &mut [u8]) -> usize {
         let id_len = self.id_len as usize;
-        if out.len() < 2 + id_len {
+        if id_len > self.id.len() || out.len() < 2 + id_len || core::str::from_utf8(&self.id[..id_len]).is_err() {
             return 0;
         }
         out[0] = self.verb;
@@ -855,7 +864,8 @@ impl ModelCommand {
             return None;
         }
         let id_len = bytes[1] as usize;
-        if id_len > MODEL_REQUEST_ID_BYTES || bytes.len() < 2 + id_len {
+        if id_len > MODEL_REQUEST_ID_BYTES || bytes.len() != 2 + id_len
+            || core::str::from_utf8(&bytes[2..]).is_err() {
             return None;
         }
         let mut command = ModelCommand {
@@ -939,6 +949,34 @@ mod tests {
         // would then claim an answer arrived when it cannot know that one did.
         assert_eq!(AiStreamNotice::from_bytes(&short), None);
         assert_eq!(AiStreamNotice::from_bytes(&[0u8; 8]), None);
+    }
+
+    #[test]
+    fn model_wire_rejects_corrupt_lengths_utf8_and_unrelated_pipes() {
+        let mut request = ModelRequest::for_list();
+        request.id_len = u16::MAX;
+        assert_eq!(request.id_str(), "");
+        assert_eq!(request.to_bytes(&mut [0u8; 64]), 0);
+        let mut command = ModelCommand::for_list(1);
+        command.id_len = u8::MAX;
+        assert_eq!(command.id_str(), "");
+        assert_eq!(command.to_bytes(&mut [0u8; 64]), 0);
+        assert!(ModelCommand::from_bytes(&[2, 1, 0xff]).is_none());
+        assert!(ModelCommand::from_bytes(&[2, 1, b'a', b'b']).is_none());
+        assert!(ModelRequest::for_id("").is_none());
+        let mut notice = AiStreamNotice {
+            status: STATUS_SUCCESS, pipe_id: ANSWER_PIPE_FIRST, streamed_len: 8, total_len: 7,
+        };
+        let mut wire = [0u8; AiStreamNotice::WIRE_LEN];
+        notice.to_bytes(&mut wire);
+        assert!(AiStreamNotice::from_bytes(&wire).is_none());
+        notice.total_len = 8;
+        notice.pipe_id = ANSWER_PIPE_FIRST - 1;
+        notice.to_bytes(&mut wire);
+        assert!(AiStreamNotice::from_bytes(&wire).is_none());
+        notice.pipe_id = NO_ANSWER_PIPE;
+        notice.to_bytes(&mut wire);
+        assert!(AiStreamNotice::from_bytes(&wire).is_none());
     }
 
     #[test]
