@@ -47,6 +47,10 @@ impl CoordinateTransform {
     pub fn map(&self, point: Point) -> Option<Point> {
         if self.source_width == 0
             || self.source_height == 0
+            || self.target_width == 0
+            || self.target_height == 0
+            || self.target_width > i32::MAX as u32
+            || self.target_height > i32::MAX as u32
             || point.x < 0
             || point.y < 0
             || point.x as u32 >= self.source_width
@@ -103,5 +107,18 @@ mod tests {
         let t = guest_to_logical_portrait();
         assert_eq!(t.map(Point { x: 0, y: 0 }), Some(Point { x: 0, y: 0 }));
         assert_eq!(t.map(Point { x: 359, y: 719 }), Some(Point { x: 718, y: 1438 }));
+    }
+}
+
+#[cfg(test)]
+mod invalid_geometry_tests {
+    use super::*;
+    #[test]
+    fn rejects_empty_and_unrepresentable_targets() {
+        for width in [0, u32::MAX] {
+            let t = CoordinateTransform::new(CoordinateSpace::DevicePhysical,
+                CoordinateSpace::LogicalPortrait, 720, 1440, width, 1440);
+            assert_eq!(t.map(Point { x: 10, y: 10 }), None);
+        }
     }
 }

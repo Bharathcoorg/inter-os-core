@@ -34,15 +34,26 @@ impl InputQueue {
     /// Pushes an event into the queue. Returns true if queued, false if dropped (overflow).
     ///
     /// Non-Negotiable Contract: Critical release events (Touch Up/Cancel, Pointer Up/Cancel,
-    /// Key Up) must never be dropped on queue overflow. When capacity is saturated, an older
-    /// intermediate event is evicted to guarantee delivery of the release phase, preventing
-    /// stuck pointers or desynchronized gesture states.
+    /// Key Up) take priority over non-release events. If the entire bounded queue
+    /// already consists of releases, reject the new event rather than silently
+    /// evicting another release.
     pub fn push(&mut self, event: InputEvent) -> bool {
         if self.count >= INPUT_QUEUE_CAPACITY {
             self.dropped = self.dropped.saturating_add(1);
             if event.is_critical_release() {
-                // Evict the oldest queued event to make room for the critical release
-                let _ = self.pop();
+                // Keep queued releases in order, even across ring wrap.
+                let Some(offset) = (0..self.count).find(|&i| {
+                    self.buffer[(self.head + i) % INPUT_QUEUE_CAPACITY]
+                        .is_some_and(|ev| !ev.is_critical_release())
+                }) else { return false; };
+                for i in offset..self.count - 1 {
+                    let dst = (self.head + i) % INPUT_QUEUE_CAPACITY;
+                    let src = (self.head + i + 1) % INPUT_QUEUE_CAPACITY;
+                    self.buffer[dst] = self.buffer[src].take();
+                }
+                self.tail = (self.tail + INPUT_QUEUE_CAPACITY - 1) % INPUT_QUEUE_CAPACITY;
+                self.buffer[self.tail] = None;
+                self.count -= 1;
             } else {
                 return false;
             }
@@ -204,5 +215,22 @@ mod tests {
             assert_eq!(q.pop(), Some(InputEvent::Key { char_code: ((i as u8) % 100) as char, pressed: true }));
         }
         assert!(q.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod release_priority_tests {
+    use super::*;
+    #[test]
+    fn queued_releases_survive_overflow() {
+        let mut q = InputQueue::new();
+        let release = InputEvent::Key { char_code: 'A', pressed: false };
+        assert!(q.push(release));
+        for _ in 1..INPUT_QUEUE_CAPACITY {
+            assert!(q.push(InputEvent::Key { char_code: 'B', pressed: true }));
+        }
+        assert!(q.push(InputEvent::Key { char_code: 'C', pressed: false }));
+        assert_eq!(q.pop(), Some(release));
+        assert_eq!(q.len(), INPUT_QUEUE_CAPACITY - 1);
     }
 }

@@ -6423,7 +6423,7 @@ class StudioAPIHandler(http.server.SimpleHTTPRequestHandler):
                     raise ValueError('unknown coordinate space')
 
                 slot = data.get('slot', 0)
-                if type(slot) is not int or not 0 <= slot < 5:
+                if type(slot) is not int or not 0 <= slot < 10:
                     raise ValueError('touch slot out of bounds')
 
                 def _deliver(command: str) -> None:

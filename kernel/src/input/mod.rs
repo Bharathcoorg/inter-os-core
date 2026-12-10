@@ -33,7 +33,7 @@ pub static INPUT_ROUTER: Mutex<InputRouter> = Mutex::new(InputRouter::new());
 
 /// Initializes the mobile touch and input subsystem, executing gesture self-tests.
 pub fn init() {
-    let mut q = INPUT_QUEUE.lock();
+    let mut q = InputQueue::new();
 
     assert!(q.is_empty());
     assert!(q.push(InputEvent::Key { char_code: 'A', pressed: true }));
@@ -54,7 +54,7 @@ pub fn init() {
     assert!(q.is_empty());
     serial_println!("[TEST] Input Event Queue: Non-allocating ring buffer push/pop PASSED.");
 
-    let mut digitizer = TOUCH_DIGITIZER.lock();
+    let mut digitizer = TouchDigitizer::new();
     let initial_taps = digitizer.total_taps_detected;
     let tap_x = (PHONE_X + 120) as u32;
     let tap_y = (PHONE_Y + 180) as u32;
@@ -128,7 +128,7 @@ pub fn init() {
         assert_eq!(points[1].phase, TouchPhase::Down);
     }
 
-    serial_println!("--- [Capacitive Touch Subsystem 100% Attested & Enforced] ---");
+    serial_println!("[INPUT] Local queue, digitizer and I2C parser self-tests passed.");
 }
 
 pub fn post_char_event(c: char) {
@@ -193,6 +193,7 @@ pub fn post_mouse_event(x: u32, y: u32, phase: TouchPhase) {
 }
 
 fn post_pointer_contact(source: InputSource, slot: u8, x: u32, y: u32, pressure: u16, phase: TouchPhase) {
+    if slot as usize >= MAX_TOUCH_SLOTS || x >= 720 || y >= 1440 { return; }
     if phase == TouchPhase::Down {
         if let Some(mut comp) = crate::gui::GRAVITY_COMPOSITOR.try_lock() {
             let _ = comp.trigger_force_takeover();

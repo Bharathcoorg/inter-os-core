@@ -84,6 +84,7 @@ struct SlotTracker {
     current_x: u32,
     current_y: u32,
     is_active: bool,
+    moved: bool,
 }
 
 /// Multi-touch capacitive screen digitizer.
@@ -104,6 +105,7 @@ impl TouchDigitizer {
                 current_x: 0,
                 current_y: 0,
                 is_active: false,
+                moved: false,
             }; MAX_TOUCH_SLOTS],
             total_taps_detected: 0,
         }
@@ -142,6 +144,7 @@ impl TouchDigitizer {
                     current_x: x,
                     current_y: y,
                     is_active: true,
+                    moved: false,
                 };
                 None
             }
@@ -155,9 +158,10 @@ impl TouchDigitizer {
                 if self.trackers[slot_idx].is_active {
                     self.trackers[slot_idx].current_x = x;
                     self.trackers[slot_idx].current_y = y;
-                    let dx = (x as i32 - self.trackers[slot_idx].start_x as i32).abs();
-                    let dy = (y as i32 - self.trackers[slot_idx].start_y as i32).abs();
+                    let dx = x.abs_diff(self.trackers[slot_idx].start_x);
+                    let dy = y.abs_diff(self.trackers[slot_idx].start_y);
                     if dx > 10 || dy > 10 {
+                        self.trackers[slot_idx].moved = true;
                         return Some(TouchGesture::Drag {
                             start_x: self.trackers[slot_idx].start_x,
                             start_y: self.trackers[slot_idx].start_y,
@@ -172,19 +176,12 @@ impl TouchDigitizer {
                 self.active_contacts[slot_idx] = None;
                 if self.trackers[slot_idx].is_active {
                     self.trackers[slot_idx].is_active = false;
-                    let final_x = if x == 0 && self.trackers[slot_idx].current_x > 0 {
-                        self.trackers[slot_idx].current_x
-                    } else {
-                        x
-                    };
-                    let final_y = if y == 0 && self.trackers[slot_idx].current_y > 0 {
-                        self.trackers[slot_idx].current_y
-                    } else {
-                        y
-                    };
-                    let dx = (final_x as i32 - self.trackers[slot_idx].start_x as i32).abs();
-                    let dy = (final_y as i32 - self.trackers[slot_idx].start_y as i32).abs();
-                    if dx <= 12 && dy <= 12 {
+                    // Zero is a real edge coordinate, not a missing sample.
+                    let final_x = x;
+                    let final_y = y;
+                    let dx = final_x.abs_diff(self.trackers[slot_idx].start_x);
+                    let dy = final_y.abs_diff(self.trackers[slot_idx].start_y);
+                    if !self.trackers[slot_idx].moved && dx <= 12 && dy <= 12 {
                         self.total_taps_detected = self.total_taps_detected.saturating_add(1);
                         return Some(TouchGesture::Tap { x: final_x, y: final_y });
                     } else {
@@ -211,5 +208,26 @@ impl TouchDigitizer {
     /// Returns the number of fingers currently in contact with the screen.
     pub fn active_touch_count(&self) -> usize {
         self.active_contacts.iter().filter(|c| c.is_some()).count()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn drag_returning_to_start_is_not_a_tap() {
+        let mut d = TouchDigitizer::new();
+        d.update_touch(0, 50, 50, 512, TouchPhase::Down);
+        d.update_touch(0, 100, 50, 512, TouchPhase::Move);
+        assert_eq!(d.update_touch(0, 50, 50, 0, TouchPhase::Up),
+            Some(TouchGesture::Release { x: 50, y: 50 }));
+        assert_eq!(d.total_taps_detected, 0);
+    }
+    #[test]
+    fn edge_release_and_extreme_coordinates_do_not_alias_or_overflow() {
+        let mut d = TouchDigitizer::new();
+        d.update_touch(0, u32::MAX, 100, 512, TouchPhase::Down);
+        assert_eq!(d.update_touch(0, 0, 0, 0, TouchPhase::Up),
+            Some(TouchGesture::Release { x: 0, y: 0 }));
     }
 }
