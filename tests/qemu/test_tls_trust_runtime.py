@@ -143,7 +143,9 @@ SERIAL_PORT = int(os.environ.get("TLS_SUITE_SERIAL_PORT", "5641"))
 MONITOR_PORT = int(os.environ.get("TLS_SUITE_MONITOR_PORT", "5642"))
 PEER_PORT = int(os.environ.get("TLS_SUITE_PEER_PORT", "8461"))
 
-BOOT_IMAGE = os.path.join(ROOT, "target", "inter-os-bios.img")
+BOOT_IMAGE = os.path.abspath(
+    os.environ.get("INTEROS_BOOT_IMAGE") or os.path.join(ROOT, "target", "inter-os-bios.img")
+)
 MASTER_DISK = os.path.abspath(os.path.join(ROOT, "target", "inter-os-data-master.img"))
 WORK_DIR = os.environ.get(
     "TLS_SUITE_WORK_DIR", os.path.join(ROOT, "target", "verify", "tls_suite"))
