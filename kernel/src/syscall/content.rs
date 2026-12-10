@@ -104,33 +104,38 @@ fn caller_may_see(task_id: crate::task::TaskId, path: &str) -> bool {
     crate::fs::VFS.lock().app_path_visible(task_id, path)
 }
 
-/// Writes one document record into the answer buffer.
-fn write_record(out: &mut [u8], pos: &mut usize, record: &DocumentRecord) {
+/// Text records are delimited by pipes and newlines. Never serialize a field
+/// that could be interpreted as another field or record by userspace.
+fn wire_field(value: &str) -> bool {
+    !value.bytes().any(|b| b == b'|' || b.is_ascii_control())
+}
+
+/// Serialize a complete record or leave the committed output length unchanged.
+fn write_wire(out: &mut [u8], pos: &mut usize, args: core::fmt::Arguments<'_>) -> bool {
     use core::fmt::Write;
-    struct W<'a> {
-        b: &'a mut [u8],
-        n: usize,
-    }
-    impl<'a> Write for W<'a> {
+    struct W<'a> { b: &'a mut [u8], n: usize }
+    impl Write for W<'_> {
         fn write_str(&mut self, s: &str) -> core::fmt::Result {
-            let k = s.len().min(self.b.len().saturating_sub(self.n));
-            self.b[self.n..self.n + k].copy_from_slice(&s.as_bytes()[..k]);
-            self.n += k;
+            let end = self.n.checked_add(s.len()).ok_or(core::fmt::Error)?;
+            let dest = self.b.get_mut(self.n..end).ok_or(core::fmt::Error)?;
+            dest.copy_from_slice(s.as_bytes());
+            self.n = end;
             Ok(())
         }
     }
-    let mut w = W { b: out, n: *pos };
-    let _ = write!(
-        w,
+    let mut writer = W { b: out, n: *pos };
+    if writer.write_fmt(args).is_err() { return false; }
+    *pos = writer.n;
+    true
+}
+
+/// Writes one complete document record into the answer buffer.
+fn write_record(out: &mut [u8], pos: &mut usize, record: &DocumentRecord) -> bool {
+    write_wire(out, pos, format_args!(
         "{:016x}|{}|{}|{}|{}|{}\n",
-        record.id,
-        record.path,
-        record.mime,
-        record.provenance.as_str(),
-        record.length,
-        record.mtime
-    );
-    *pos = w.n;
+        record.id, record.path, record.mime, record.provenance.as_str(),
+        record.length, record.mtime
+    ))
 }
 
 /// Answers a query against the shared document index.
@@ -165,8 +170,8 @@ pub fn sys_content_index_query(
         if !caller_may_see(task_id, &record.path) {
             continue;
         }
-        write_record(out, &mut pos, record);
-        if pos >= out.len() {
+        if !wire_field(&record.path) || !wire_field(&record.mime) { continue; }
+        if !write_record(out, &mut pos, record) || pos >= out.len() {
             break;
         }
     }
@@ -214,8 +219,9 @@ pub fn sys_intent_resolve(
         );
         return Err(SyscallResult::TargetNotFound);
     };
-    let n = handler.len().min(out.len());
-    out[..n].copy_from_slice(&handler.as_bytes()[..n]);
+    if handler.len() > out.len() { return Err(SyscallResult::InvalidArguments); }
+    let n = handler.len();
+    out[..n].copy_from_slice(handler.as_bytes());
     Ok(n)
 }
 
@@ -225,29 +231,13 @@ pub fn sys_intent_list(out: &mut [u8]) -> Result<usize, SyscallResult> {
         return Err(SyscallResult::InvalidArguments);
     }
     require_content_index()?;
-    use core::fmt::Write;
-    struct W<'a> {
-        b: &'a mut [u8],
-        n: usize,
-    }
-    impl<'a> Write for W<'a> {
-        fn write_str(&mut self, s: &str) -> core::fmt::Result {
-            let k = s.len().min(self.b.len().saturating_sub(self.n));
-            self.b[self.n..self.n + k].copy_from_slice(&s.as_bytes()[..k]);
-            self.n += k;
-            Ok(())
-        }
-    }
     let registry = INTENT_REGISTRY.lock();
-    let capacity = out.len();
-    let mut w = W { b: out, n: 0 };
+    let mut pos = 0usize;
     for handler in registry.handlers() {
-        let _ = write!(w, "{}|{}|{}\n", handler.kind.as_str(), handler.value, handler.package_id);
-        if w.n >= capacity {
-            break;
-        }
+        if !wire_field(&handler.value) || !wire_field(&handler.package_id) { continue; }
+        if !write_wire(out, &mut pos, format_args!("{}|{}|{}\n", handler.kind.as_str(), handler.value, handler.package_id)) { break; }
     }
-    Ok(w.n)
+    Ok(pos)
 }
 
 /// Dispatches an intent to the package that declared a handler for it.
@@ -256,7 +246,8 @@ pub fn sys_intent_dispatch(
     value: &str,
     payload: &str,
 ) -> Result<u64, SyscallResult> {
-    if value.is_empty() || value.len() > MAX_PARAM_LEN || payload.len() > MAX_PARAM_LEN {
+    if value.is_empty() || value.len() > MAX_PARAM_LEN || payload.len() > MAX_PARAM_LEN
+        || !wire_field(value) || !wire_field(payload) {
         return Err(SyscallResult::InvalidArguments);
     }
     let task_id = require_content_dispatch()?;
@@ -304,32 +295,38 @@ pub fn sys_intent_pending(out: &mut [u8]) -> Result<usize, SyscallResult> {
     let Some(pending) = pending else {
         return Ok(0);
     };
-    use core::fmt::Write;
-    struct W<'a> {
-        b: &'a mut [u8],
-        n: usize,
+    if !wire_field(&pending.value) || !wire_field(&pending.payload) {
+        return Err(SyscallResult::InvalidArguments);
     }
-    impl<'a> Write for W<'a> {
-        fn write_str(&mut self, s: &str) -> core::fmt::Result {
-            let k = s.len().min(self.b.len().saturating_sub(self.n));
-            self.b[self.n..self.n + k].copy_from_slice(&s.as_bytes()[..k]);
-            self.n += k;
-            Ok(())
-        }
+    let mut pos = 0usize;
+    if !write_wire(out, &mut pos, format_args!(
+        "{}|{}|{}|{}\n", pending.kind.as_str(), pending.value, pending.payload, pending.token
+    )) {
+        return Err(SyscallResult::InvalidArguments);
     }
-    let mut w = W { b: out, n: 0 };
-    let _ = write!(
-        w,
-        "{}|{}|{}|{}\n",
-        pending.kind.as_str(),
-        pending.value,
-        pending.payload,
-        pending.token
-    );
-    Ok(w.n)
+    Ok(pos)
 }
 
 /// The provenance of a media type, for the kernel's own tests.
 pub fn provenance_label(provenance: MimeProvenance) -> &'static str {
     provenance.as_str()
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+
+    #[test]
+    fn record_length_commits_only_after_complete_serialization() {
+        let mut out = [0u8; 16];
+        let mut pos = 0;
+        assert!(write_wire(&mut out, &mut pos, format_args!("first|1\n")));
+        assert_eq!(pos, 8);
+        assert!(!write_wire(&mut out, &mut pos, format_args!("second|{}\n", 12345)));
+        assert_eq!(pos, 8);
+        assert_eq!(&out[..pos], b"first|1\n");
+        assert!(wire_field("/storage/hello world.txt"));
+        assert!(!wire_field("/storage/a|b"));
+        assert!(!wire_field("a\nb"));
+    }
 }
