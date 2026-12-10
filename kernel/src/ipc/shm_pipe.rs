@@ -232,15 +232,18 @@ impl ShmRingBuffer {
             return Err(ShmError::RingFull);
         }
 
+        let sequence = self.total_packets.checked_add(1)
+            .ok_or(ShmError::InvalidArguments)?;
         let slot = &mut self.slots[self.tail];
+        *slot = ShmSlot::empty();
         slot.len = data.len();
         slot.data[..data.len()].copy_from_slice(data);
         slot.timestamp_ticks = ticks;
         slot.flags = flags;
         slot.crc32 = compute_crc32(data);
-        self.total_packets += 1;
-        slot.sequence = self.total_packets;
-        self.total_bytes += data.len();
+        self.total_packets = sequence;
+        slot.sequence = sequence;
+        self.total_bytes = self.total_bytes.saturating_add(data.len());
 
         let seq = slot.sequence;
         self.tail = (self.tail + 1) % SHM_RING_SLOTS;
@@ -261,7 +264,7 @@ impl ShmRingBuffer {
         }
 
         let slot = &self.slots[self.head];
-        if out_buf.len() < slot.len {
+        if slot.len > SHM_SLOT_CAPACITY || out_buf.len() < slot.len {
             return Err(ShmError::InvalidArguments);
         }
 
@@ -275,6 +278,7 @@ impl ShmRingBuffer {
         let read_len = slot.len;
         let seq = slot.sequence;
 
+        self.slots[self.head] = ShmSlot::empty();
         self.head = (self.head + 1) % SHM_RING_SLOTS;
         Ok((read_len, seq))
     }
@@ -425,7 +429,8 @@ impl ShmPipeManager {
 
     /// Executes thorough self-tests on the Zero-Copy DMA ring buffer implementation.
     pub fn self_test(&mut self) {
-        let pipe = self.pipes[0].as_mut().expect("Pipe 0 must exist");
+        let mut fixture = ShmRingBuffer::new(0, TaskId(9), TaskId(10), "test");
+        let pipe = &mut fixture;
         let producer = pipe.producer;
         let consumer = pipe.consumer;
 
@@ -509,6 +514,28 @@ pub fn init() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn consumed_slots_are_cleared_and_sequence_exhaustion_is_atomic() {
+        let mut pipe = ShmRingBuffer::new(5, TaskId(1), TaskId(2), "test");
+        pipe.write(TaskId(1), b"private", 0, 1).unwrap();
+        let mut out = [0u8; 16];
+        assert_eq!(pipe.read(TaskId(2), &mut out), Ok((7, 1)));
+        assert_eq!(pipe.slots[0].data, [0; SHM_SLOT_CAPACITY]);
+        assert_eq!(pipe.slots[0].len, 0);
+        pipe.total_packets = u64::MAX;
+        assert_eq!(pipe.write(TaskId(1), b"new", 0, 2), Err(ShmError::InvalidArguments));
+        assert!(pipe.is_empty());
+    }
+
+    #[test]
+    fn invalid_slot_length_does_not_slice_out_of_bounds() {
+        let mut pipe = ShmRingBuffer::new(5, TaskId(1), TaskId(2), "test");
+        pipe.write(TaskId(1), b"ok", 0, 1).unwrap();
+        pipe.slots[0].len = SHM_SLOT_CAPACITY + 1;
+        let mut out = [0u8; SHM_SLOT_CAPACITY + 1];
+        assert_eq!(pipe.read(TaskId(2), &mut out), Err(ShmError::InvalidArguments));
+    }
 
     #[test]
     fn crc32_standard_vectors_match_ieee8023() {

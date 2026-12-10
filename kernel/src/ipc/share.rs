@@ -183,16 +183,15 @@ pub fn init() {
     assert!(photo_targets.iter().any(|t| t.app_id == "interos.messages"));
     assert!(photo_targets.iter().any(|t| t.app_id == "interos.vault"));
 
-    let tx_id = ssm.dispatch_share(
-        TaskId(21), // Camera
-        TaskId(24), // Messages
-        MIME_VAULT_SECTOR,
-        "/vault/sector/201",
-        Some(101),
-        500,
+    // Exercise transaction bookkeeping on a private fixture, never insert
+    // a fabricated user share or lease into live history.
+    let mut fixture = ShareSheetManager::new();
+    let tx_id = fixture.dispatch_share(
+        TaskId(21), TaskId(24), MIME_VAULT_SECTOR,
+        "/vault/sector/201", Some(101), 500,
     );
     assert_eq!(tx_id, 1);
-    assert_eq!(ssm.history.len(), 1);
+    assert_eq!(fixture.history.len(), 1);
 
     serial_println!("[TEST] Sovereign Share Sheet: Cross-app capability-attested intent exchange PASSED.");
 }

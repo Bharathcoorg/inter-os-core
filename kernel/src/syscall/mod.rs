@@ -7396,8 +7396,16 @@ pub fn sys_share_sheet_dispatch(
     let current_ticks = crate::interrupts::get_system_ticks();
 
     if let Some(target_id_str) = target_app {
-        let mut ssm = SHARE_SHEET_MANAGER.lock();
-        let target = ssm.find_target(target_id_str).copied().ok_or(SyscallResult::TargetNotFound)?;
+        let target = {
+            let ssm = SHARE_SHEET_MANAGER.lock();
+            ssm.find_target(target_id_str).copied().ok_or(SyscallResult::TargetNotFound)?
+        };
+        if mime_type.is_empty() || mime_type.len() > 128
+            || !(target.accepted_mime_prefix == "*/*" || mime_type.starts_with(target.accepted_mime_prefix))
+            || uri.is_empty() || uri.len() > crate::ipc::IPC_MAX_PAYLOAD - b"SHARE:".len()
+        {
+            return Err(SyscallResult::InvalidArguments);
+        }
         // The IpcSend must be bound to the RESOLVED TARGET task, not merely held.
         // WHY: `target_id_str` is caller-supplied and resolves to any registered
         // target. The previous object-blind `authorize_capability(IpcSend, WRITE)`
@@ -7423,10 +7431,8 @@ pub fn sys_share_sheet_dispatch(
                 .ok_or(SyscallResult::PermissionDenied)?;
             (cap_slot, task.cap_table.clone())
         };
-        let tx_id = ssm.dispatch_share(current_id, target.target_task, mime_type, uri, None, current_ticks);
-        drop(ssm);
-
-        // Construct SHARE payload: "SHARE:<mime>:<uri>"
+        // Preserve the existing receiver wire format: "SHARE:<uri>".
+        // Reject oversized payloads above instead of delivering a different URI.
         let mut msg_payload = [0u8; crate::ipc::IPC_MAX_PAYLOAD];
         let prefix = b"SHARE:";
         let mut pos = 0;
@@ -7434,8 +7440,8 @@ pub fn sys_share_sheet_dispatch(
         pos += prefix.len();
 
         let uri_bytes = uri.as_bytes();
-        let to_copy = uri_bytes.len().min(crate::ipc::IPC_MAX_PAYLOAD - pos);
-        msg_payload[pos..pos + to_copy].copy_from_slice(&uri_bytes[..to_copy]);
+        let to_copy = uri_bytes.len();
+        msg_payload[pos..pos + to_copy].copy_from_slice(uri_bytes);
         pos += to_copy;
 
         let ipc_msg = IpcMessage::new(current_id, IPC_MSG_SHARE, &msg_payload[..pos]);
@@ -7445,15 +7451,23 @@ pub fn sys_share_sheet_dispatch(
         // by any future caller of this bus. The capability table was cloned out of
         // the scheduler lock above because the router takes its own lock here and
         // the two must not be held in a cycle.
-        let mut router = IPC_ROUTER.lock();
-        let _ = router.deliver_system_message(current_id, &caller_caps, cap_slot, target.target_task, ipc_msg);
-        drop(router);
+        {
+            let mut router = IPC_ROUTER.lock();
+            router.deliver_system_message(current_id, &caller_caps, cap_slot, target.target_task, ipc_msg)
+                .map_err(|e| match e {
+                    crate::ipc::IpcError::CapabilityDenied(_) | crate::ipc::IpcError::EndpointRevoked => SyscallResult::PermissionDenied,
+                    crate::ipc::IpcError::TargetNotFound => SyscallResult::TargetNotFound,
+                    crate::ipc::IpcError::MailboxFull => SyscallResult::MailboxFull,
+                    crate::ipc::IpcError::MailboxEmpty => SyscallResult::MailboxEmpty,
+                    crate::ipc::IpcError::MessageTooLarge => SyscallResult::InvalidArguments,
+                })?;
+        }
+        let tx_id = SHARE_SHEET_MANAGER.lock().dispatch_share(
+            current_id, target.target_task, mime_type, uri, None, current_ticks);
 
         serial_println!(
-            "[SHARE] Task {} shared '{}' with '{}' (Task {}) via Share Sheet Pipeline (Tx: {}).",
+            "[SHARE] Task {} delivered to Task {} (Tx: {}).",
             current_id.0,
-            uri,
-            target.display_name,
             target.target_task.0,
             tx_id,
         );

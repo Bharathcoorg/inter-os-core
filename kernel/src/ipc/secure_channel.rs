@@ -51,6 +51,9 @@ impl SignedIpcFrame {
 
     /// Verifies the cryptographic HMAC-SHA256 signature against the shared session key.
     pub fn verify(&self, key: &[u8; 32]) -> bool {
+        if self.payload_len as usize > MAX_IPC_PAYLOAD {
+            return false;
+        }
         let expected = self.compute_hmac(key);
         crate::crypto::constant_time_eq_32(&expected, &self.hmac_signature)
     }
@@ -80,7 +83,8 @@ impl SecureSession {
         if payload.len() > 64 {
             return Err(SecureIpcError::PayloadTooLarge);
         }
-        self.seq_out += 1;
+        self.seq_out = self.seq_out.checked_add(1)
+            .ok_or(SecureIpcError::SequenceReplayDetected)?;
         let mut frame_buf = [0u8; 64];
         frame_buf[..payload.len()].copy_from_slice(payload);
 
@@ -138,8 +142,9 @@ impl SecureChannelManager {
         if self.sessions.len() >= 32 {
             return Err(SecureIpcError::SessionLimitReached);
         }
-        self.next_session_id += 1;
-        let sid = self.next_session_id;
+        let sid = self.next_session_id.checked_add(1)
+            .ok_or(SecureIpcError::SessionLimitReached)?;
+        self.next_session_id = sid;
 
         self.sessions.push(SecureSession {
             session_id: sid,
@@ -187,7 +192,8 @@ pub static SECURE_IPC: Mutex<SecureChannelManager> = Mutex::new(SecureChannelMan
 
 /// Initializes the Secure IPC Subsystem and executes automated cryptographic self-tests.
 pub fn init() {
-    let mut mgr = SECURE_IPC.lock();
+    // The fixture key must never occupy a live service session.
+    let mut mgr = SecureChannelManager::new();
 
     // 1. Establish session with pre-shared key
     let mut test_key: [u8; 32] = [0x42; 32];
@@ -248,6 +254,26 @@ pub fn init() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secure_sequence_and_session_identifiers_never_wrap() {
+        let mut mgr = SecureChannelManager::new();
+        let sid = mgr.create_session(TaskId(1), TaskId(2), [7; 32]).unwrap();
+        let session = mgr.get_session_mut(sid).unwrap();
+        session.seq_out = u64::MAX;
+        assert_eq!(session.sign_message(b"no wrap"),
+            Err(SecureIpcError::SequenceReplayDetected));
+        assert_eq!(session.seq_out, u64::MAX);
+        let mut frame = SignedIpcFrame {
+            session_id: sid, sequence: 1, payload_len: 65,
+            payload: [0; 64], hmac_signature: [0; SHA256_DIGEST_LENGTH],
+        };
+        frame.hmac_signature = frame.compute_hmac(&[7; 32]);
+        assert!(!frame.verify(&[7; 32]));
+        mgr.next_session_id = u64::MAX;
+        assert_eq!(mgr.create_session(TaskId(3), TaskId(4), [9; 32]),
+            Err(SecureIpcError::SessionLimitReached));
+    }
 
     #[test]
     fn init_revokes_self_test_session() {
