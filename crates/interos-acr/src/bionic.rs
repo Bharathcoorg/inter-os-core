@@ -24,7 +24,7 @@ use alloc::vec::Vec;
 pub use interos_android_format::elf::{
     ELF_MAGIC, ELFCLASS32, ELFCLASS64, ELFDATA2LSB, ET_EXEC, ET_DYN,
     EM_ARM, EM_X86_64, EM_AARCH64, PT_LOAD, PT_DYNAMIC, PF_X, PF_W, PF_R,
-    MAX_SEGMENT_MEM_BYTES, MemoryProtection, ElfError, LoadedSegment, LoadedElf,
+    MAX_SEGMENT_MEM_BYTES, MemoryProtection, ElfError, RelocationError, LoadedSegment, LoadedElf,
 };
 
 /// Bionic ABI System Call & Property Mediator.
