@@ -256,6 +256,13 @@ fn reclaim_uninstalled_model(path: &str) {
     crate::note_model_namespace_changed();
 }
 
+fn model_file_absent(error: i64) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    { error == -8 }
+    #[cfg(not(target_arch = "x86_64"))]
+    { error == -2 }
+}
+
 /// Removes one named model from this device.
 ///
 /// WHY the storage service does the removal: it holds filesystem write
@@ -283,13 +290,19 @@ fn uninstall(sender_task_id: u64, verb: u32, payload: &[u8]) {
     // The answer is a measurement: nothing comes back from the storage
     // service, so the only fact available is whether the file is still there.
     let mut stat_buf = [0u8; std::FILE_STAT_BYTES];
+    // x86 uses the sovereign syscall error vocabulary; ARM/RISC-V return
+    // errno values. Permission and I/O errors are not evidence of deletion.
     let mut removed = false;
     for _ in 0..REMOVAL_WAIT_PASSES {
-        if std::fs_stat(path, &mut stat_buf).is_err() {
-            removed = true;
-            break;
+        match std::fs_stat(path, &mut stat_buf) {
+            Err(error) if model_file_absent(error) => { removed = true; break; }
+            Err(_) => {
+                reply(sender_task_id, verb, std::ai::STATUS_ERROR,
+                    b"Removal could not be verified: the model namespace could not be read.");
+                return;
+            }
+            Ok(_) => std::yield_now(),
         }
-        std::yield_now();
     }
     if removed {
         reclaim_uninstalled_model(path);
@@ -452,6 +465,17 @@ fn unload(sender_task_id: u64, verb: u32, payload: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removal_requires_the_architectures_not_found_error() {
+        #[cfg(target_arch = "x86_64")]
+        assert!(model_file_absent(-8));
+        #[cfg(not(target_arch = "x86_64"))]
+        assert!(model_file_absent(-2));
+        assert!(!model_file_absent(-13));
+        assert!(!model_file_absent(-1));
+        assert!(!model_file_absent(-12));
+    }
 
     #[test]
     fn the_model_verbs_are_the_ones_the_sdk_names() {
