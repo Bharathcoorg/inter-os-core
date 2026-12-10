@@ -5619,6 +5619,122 @@ pub mod speech {
             &mut pcm16_out[..total_samples],
         ))
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn whisper_vad_distinguishes_silence_from_speech_and_handles_edge_inputs() {
+            let silence = [0.0f32; 640];
+            assert_eq!(detect_voice_activity(&silence, 160, 80, 0.05, 2), None);
+            assert_eq!(detect_voice_activity(&silence, 0, 80, 0.05, 1), None);
+            assert_eq!(detect_voice_activity(&silence, 160, 0, 0.05, 1), None);
+            assert_eq!(detect_voice_activity(&silence[..80], 160, 80, 0.05, 1), None);
+
+            // Single-frame transient spike ignored when min_active_frames = 2.
+            let mut transient = [0.0f32; 640];
+            transient[160..320].fill(0.5);
+            assert_eq!(detect_voice_activity(&transient, 160, 160, 0.05, 2), None);
+
+            // Sustained voiced segment detected.
+            let mut voiced = [0.0f32; 800];
+            for (i, slot) in voiced[160..560].iter_mut().enumerate() {
+                *slot = 0.35 * f32_sin(2.0 * PI_F32 * 500.0 * (i as f32) / 16_000.0);
+            }
+            let (start, end) =
+                detect_voice_activity(&voiced, 160, 80, 0.05, 2).expect("voiced span");
+            assert!(start <= 240);
+            assert!(end >= 480);
+        }
+
+        #[test]
+        fn slaney_mel_spectrogram_bounds_monotonicity_and_finiteness() {
+            for &hz in &[100.0f32, 500.0, 1000.0, 2500.0, 7500.0] {
+                let mel = hz_to_mel_slaney(hz);
+                let back = mel_to_hz_slaney(mel);
+                assert!((back - hz).abs() < 2.0, "hz={} back={}", hz, back);
+            }
+
+            let silence = [0.0f32; 720];
+            let mut mels = [[0.0f32; WHISPER_N_MELS]; 4];
+            let n = extract_whisper_mel_spectrogram(&silence, &mut mels).expect("silence mel");
+            assert_eq!(n, 3);
+            for frame in &mels[..n] {
+                for &v in frame {
+                    assert!(v.is_finite());
+                }
+            }
+
+            let mut audio = [0.0f32; 720];
+            for (i, slot) in audio.iter_mut().enumerate() {
+                let t = (i as f32) / 16_000.0;
+                *slot = 0.4 * f32_sin(2.0 * PI_F32 * 400.0 * t)
+                    + 0.3 * f32_sin(2.0 * PI_F32 * 2200.0 * t);
+            }
+            let n2 = extract_whisper_mel_spectrogram(&audio, &mut mels).expect("tone mel");
+            assert_eq!(n2, 3);
+            let mut min_v = f32::INFINITY;
+            let mut max_v = f32::NEG_INFINITY;
+            for frame in &mels[..n2] {
+                for &v in frame {
+                    assert!(v.is_finite());
+                    min_v = min_v.min(v);
+                    max_v = max_v.max(v);
+                }
+            }
+            assert!(max_v - min_v <= 2.0 + 1e-5);
+        }
+
+        #[test]
+        fn kokoro_istft_overlap_add_and_pcm16_saturation_bounds() {
+            let raw = [-3.0f32, -1.0, 0.0, 1.0, 2.5];
+            let mut clipped = [0i16; 5];
+            assert_eq!(f32_to_pcm16(&raw, &mut clipped), 5);
+            assert_eq!(clipped, [-32767, -32767, 0, 32767, 32767]);
+
+            let mut mags = [[0.0f32; KOKORO_ISTFT_FREQS]; 6];
+            let mut phases = [[0.0f32; KOKORO_ISTFT_FREQS]; 6];
+            for frame_idx in 0..6 {
+                mags[frame_idx][2] = 50.0;
+                phases[frame_idx][2] = (frame_idx as f32) * PI_F32;
+            }
+            let mut float_scratch = [0.0f32; 64];
+            let mut norm_scratch = [0.0f32; 64];
+            let mut pcm16 = [0i16; 64];
+            let written = synthesize_kokoro_pcm16(
+                &mags,
+                &phases,
+                &mut float_scratch,
+                &mut norm_scratch,
+                &mut pcm16,
+            )
+            .expect("saturated synthesis");
+            assert_eq!(written, 45);
+            assert!(pcm16[..written].iter().any(|&s| s == 32767 || s == -32767));
+
+            assert_eq!(
+                synthesize_kokoro_pcm16(
+                    &mags,
+                    &phases[..5],
+                    &mut float_scratch,
+                    &mut norm_scratch,
+                    &mut pcm16,
+                ),
+                Err(InferenceError::BufferTooSmall)
+            );
+            assert_eq!(
+                synthesize_kokoro_pcm16(
+                    &mags,
+                    &phases,
+                    &mut float_scratch[..8],
+                    &mut norm_scratch,
+                    &mut pcm16,
+                ),
+                Err(InferenceError::BufferTooSmall)
+            );
+        }
+    }
 }
 
 #[cfg(test)]

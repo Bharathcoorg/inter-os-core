@@ -775,6 +775,63 @@ impl RagIndex {
         invalidated
     }
 
+    /// Ensures the index matches `(target_space, target_identity)`, migrating and
+    /// invalidating any stale chunks if the model space or artifact identity
+    /// changed. Returns `Err(())` if `target_space` is neural with an unbound
+    /// (all-zero) identity.
+    pub fn ensure_space_identity(
+        &mut self,
+        target_space: VectorSpace,
+        target_identity: VectorSpaceIdentity,
+    ) -> Result<usize, ()> {
+        if target_space.is_neural() && !target_identity.is_bound() {
+            return Err(());
+        }
+        if self.vector_space == target_space
+            && self.is_neural == target_space.is_neural()
+            && self.identity == target_identity
+        {
+            return Ok(0);
+        }
+        let invalidated = self.count;
+        self.clear();
+        self.vector_space = target_space;
+        self.is_neural = target_space.is_neural();
+        self.identity = target_identity;
+        Ok(invalidated)
+    }
+
+    /// Removes all indexed chunks whose `source_path` starts with `prefix`,
+    /// compacting remaining chunks in order and zeroing vacated slots.
+    pub fn remove_documents_under_prefix(&mut self, prefix: &[u8]) -> usize {
+        if prefix.is_empty() || self.count == 0 {
+            return 0;
+        }
+        let prefix_len = prefix.len().min(MAX_DOC_PATH_LEN);
+        let prefix = &prefix[..prefix_len];
+        let old_count = self.count.min(MAX_RAG_CHUNKS);
+        let mut write_idx = 0usize;
+        let mut removed = 0usize;
+
+        for read_idx in 0..old_count {
+            let len = self.chunks[read_idx].source_path_len as usize;
+            if len >= prefix_len && &self.chunks[read_idx].source_path[..prefix_len] == prefix {
+                removed += 1;
+            } else {
+                if write_idx != read_idx {
+                    self.chunks[write_idx] = self.chunks[read_idx];
+                }
+                write_idx += 1;
+            }
+        }
+
+        for i in write_idx..old_count {
+            self.chunks[i] = RagChunk::default();
+        }
+        self.count = write_idx;
+        removed
+    }
+
     /// Removes all indexed chunks belonging to `path`, compacting remaining
     /// chunks in order and zeroing vacated slots.
     ///
@@ -3196,6 +3253,63 @@ memory.runtime_overhead=1000000\n";
                 &mut hits,
             ),
             0
+        );
+    }
+
+    #[test]
+    fn test_remove_documents_under_prefix_and_incremental_reingest() {
+        let mut index = RagIndex::new(false);
+        assert_eq!(
+            index.ingest_document(b"/storage/notes/a.txt", b"alpha note content"),
+            1
+        );
+        assert_eq!(
+            index.ingest_document(b"/storage/notes/b.txt", b"beta note content"),
+            1
+        );
+        assert_eq!(
+            index.ingest_document(b"/storage/downloads/c.txt", b"download file content"),
+            1
+        );
+        assert_eq!(index.count, 3);
+
+        assert_eq!(
+            index.reingest_document(b"/storage/notes/a.txt", b"updated alpha content"),
+            1
+        );
+        assert_eq!(index.count, 3);
+
+        assert_eq!(index.remove_documents_under_prefix(b"/storage/notes/"), 2);
+        assert_eq!(index.count, 1);
+        assert_eq!(index.chunks[0].source_path_str(), "/storage/downloads/c.txt");
+    }
+
+    #[test]
+    fn test_ensure_space_identity_migrates_on_model_mismatch_and_rejects_unbound() {
+        let mut index = RagIndex::new(false);
+        assert_eq!(
+            index.ingest_document(b"/storage/notes/doc.txt", b"lexical chunk"),
+            1
+        );
+
+        let unbound = VectorSpaceIdentity::neural_gemma_q7([0u8; 32], 0, 0, 0);
+        assert!(index
+            .ensure_space_identity(VectorSpace::NeuralGemmaQ7, unbound)
+            .is_err());
+        assert_eq!(index.count, 1);
+
+        let model_a = VectorSpaceIdentity::neural_gemma_q7([0x11u8; 32], 10, 4096, 100);
+        assert_eq!(
+            index.ensure_space_identity(VectorSpace::NeuralGemmaQ7, model_a),
+            Ok(1)
+        );
+        assert_eq!(index.count, 0);
+        assert!(index.is_neural);
+        assert_eq!(index.identity, model_a);
+
+        assert_eq!(
+            index.ensure_space_identity(VectorSpace::NeuralGemmaQ7, model_a),
+            Ok(0)
         );
     }
 }

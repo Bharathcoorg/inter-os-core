@@ -9463,13 +9463,35 @@ mod tests {
         let resp = unsafe {
             core::ptr::read_unaligned(tx_buf.as_ptr() as *const std::ai::AiInferenceResponse)
         };
-        // When physical file does not exist on disk, reports truthful unavailable
+        // When physical file is trusted in registry but unreadable on disk, reports truthful refusal.
         assert_eq!(resp.status, 1);
         let reason = &tx_buf[resp_hdr_len..resp_hdr_len + resp.output_dim as usize];
-        assert_eq!(reason, generative_unavailable_notice());
+        assert_eq!(
+            reason,
+            b"Generation refused: the opened artifact does not match its trusted bytes."
+        );
         // The trust this test granted is this test's own: it does not stand for
         // the tests that run after it.
         reset_provisioned_models();
+
+        // When no model weights are installed/trusted, reports truthful unavailable.
+        let mut tx_untrusted = [0u8; 1024];
+        handle_ipc_inference_query(
+            0,
+            MSG_TYPE_GENERATE,
+            b"Summarize notifications",
+            &models,
+            &mut tx_untrusted,
+        );
+        let resp2 = unsafe {
+            core::ptr::read_unaligned(tx_untrusted.as_ptr() as *const std::ai::AiInferenceResponse)
+        };
+        assert_eq!(resp2.status, 1);
+        let reason2 = &tx_untrusted[resp_hdr_len..resp_hdr_len + resp2.output_dim as usize];
+        assert_eq!(
+            reason2,
+            b"Generation refused: the model at /data/models/gemma4-2b.gguf is not a provisioned model, so no trust decision covers it; install it through the service to provision its bytes."
+        );
     }
 
     #[test]
