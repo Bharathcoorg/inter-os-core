@@ -94,6 +94,81 @@ fn read_u64_le(bytes: &[u8], off: usize) -> Result<u64, ElfError> {
     ]))
 }
 
+/// Read defined, externally visible dynamic symbols from bounded ELF section
+/// tables. Sectionless images have no exports through this reader; PT_DYNAMIC
+/// symbol discovery is a separate loader capability.
+fn read_dynamic_exports(bytes: &[u8], is_64: bool, segments: &[LoadedSegment]) -> Result<BTreeMap<String, u64>, ElfError> {
+    let mut exports = BTreeMap::new();
+    let (off, entry_size, count) = if is_64 {
+        (usize::try_from(read_u64_le(bytes, 40)?).map_err(|_| ElfError::InvalidProgramHeaders)?,
+         read_u16_le(bytes, 58)? as usize, read_u16_le(bytes, 60)? as usize)
+    } else {
+        (read_u32_le(bytes, 32)? as usize, read_u16_le(bytes, 46)? as usize,
+         read_u16_le(bytes, 48)? as usize)
+    };
+    if off == 0 && count == 0 { return Ok(exports); }
+    if count == 0 || count > 4096 || entry_size < if is_64 { 64 } else { 40 } {
+        return Err(ElfError::InvalidProgramHeaders);
+    }
+    let end = count.checked_mul(entry_size).and_then(|n| off.checked_add(n))
+        .ok_or(ElfError::InvalidProgramHeaders)?;
+    if end > bytes.len() { return Err(ElfError::InvalidProgramHeaders); }
+    let range = |section: usize| -> Result<(usize, usize), ElfError> {
+        let (start, size) = if is_64 {
+            (read_u64_le(bytes, section + 24)?, read_u64_le(bytes, section + 32)?)
+        } else {
+            (read_u32_le(bytes, section + 16)? as u64, read_u32_le(bytes, section + 20)? as u64)
+        };
+        let start = usize::try_from(start).map_err(|_| ElfError::InvalidProgramHeaders)?;
+        let size = usize::try_from(size).map_err(|_| ElfError::InvalidProgramHeaders)?;
+        let end = start.checked_add(size).ok_or(ElfError::InvalidProgramHeaders)?;
+        if end > bytes.len() { return Err(ElfError::InvalidProgramHeaders); }
+        Ok((start, end))
+    };
+    let mut scanned = 0usize;
+    for index in 0..count {
+        let section = off + index * entry_size;
+        if read_u32_le(bytes, section + 4)? != 11 { continue; } // SHT_DYNSYM
+        let link = read_u32_le(bytes, section + if is_64 { 40 } else { 24 })? as usize;
+        if link >= count { return Err(ElfError::InvalidProgramHeaders); }
+        let strings_section = off + link * entry_size;
+        if read_u32_le(bytes, strings_section + 4)? != 3 { return Err(ElfError::InvalidProgramHeaders); }
+        let (str_start, str_end) = range(strings_section)?;
+        let strings = &bytes[str_start..str_end];
+        let (start, end) = range(section)?;
+        let sym_size = if is_64 { 24 } else { 16 };
+        let declared = if is_64 { read_u64_le(bytes, section + 56)? } else { read_u32_le(bytes, section + 36)? as u64 };
+        if declared != sym_size as u64 || (end - start) % sym_size != 0 {
+            return Err(ElfError::InvalidProgramHeaders);
+        }
+        scanned = scanned.checked_add((end - start) / sym_size).ok_or(ElfError::MemoryExhaustion)?;
+        if scanned > 8192 { return Err(ElfError::MemoryExhaustion); }
+        for symbol in (start..end).step_by(sym_size) {
+            let name = read_u32_le(bytes, symbol)? as usize;
+            let (info, other, shndx, value) = if is_64 {
+                (bytes[symbol + 4], bytes[symbol + 5], read_u16_le(bytes, symbol + 6)?, read_u64_le(bytes, symbol + 8)?)
+            } else {
+                (bytes[symbol + 12], bytes[symbol + 13], read_u16_le(bytes, symbol + 14)?, read_u32_le(bytes, symbol + 4)? as u64)
+            };
+            if name == 0 || shndx == 0 || shndx as usize >= count
+                || !matches!(info >> 4, 1 | 2) || !matches!(info & 15, 0 | 1 | 2)
+                || !matches!(other & 3, 0 | 3) { continue; }
+            let tail = strings.get(name..).ok_or(ElfError::InvalidProgramHeaders)?;
+            let limit = tail.len().min(257);
+            let len = tail[..limit].iter().position(|&b| b == 0)
+                .ok_or(ElfError::InvalidProgramHeaders)?;
+            let name = core::str::from_utf8(&tail[..len]).map_err(|_| ElfError::InvalidProgramHeaders)?;
+            if name.is_empty() || !segments.iter().any(|segment| value >= segment.vaddr
+                && value - segment.vaddr < segment.memsz as u64
+                && (info & 15 != 2 || segment.protection == MemoryProtection::ReadExecute)) { continue; }
+            if let Some(previous) = exports.insert(String::from(name), value) {
+                if previous != value { return Err(ElfError::InvalidProgramHeaders); }
+            }
+        }
+    }
+    Ok(exports)
+}
+
 impl LoadedElf {
     pub fn parse_and_load(elf_bytes: &[u8]) -> Result<Self, ElfError> {
         if elf_bytes.len() < 52 {
@@ -155,7 +230,7 @@ impl LoadedElf {
             return Err(ElfError::InvalidProgramHeaders);
         }
 
-        let mut segments = Vec::new();
+        let mut segments: Vec<LoadedSegment> = Vec::new();
         let mut total_mem_bytes = 0usize;
 
         for i in 0..phnum {
@@ -216,7 +291,26 @@ impl LoadedElf {
                     return Err(ElfError::MemoryExhaustion);
                 }
 
-                let mut data = alloc::vec![0u8; p_memsz];
+                let seg_end = p_vaddr.checked_add(p_memsz as u64)
+                    .ok_or(ElfError::InvalidProgramHeaders)?;
+                for existing in &segments {
+                    let existing_end = existing.vaddr.checked_add(existing.memsz as u64)
+                        .ok_or(ElfError::InvalidProgramHeaders)?;
+                    if p_vaddr < existing_end && existing.vaddr < seg_end {
+                        return Err(ElfError::InvalidProgramHeaders);
+                    }
+                    // Distinct byte ranges can still share a hardware page.
+                    let page_overlap = p_vaddr / 4096 <= (existing_end - 1) / 4096
+                        && existing.vaddr / 4096 <= (seg_end - 1) / 4096;
+                    if page_overlap && ((is_writable && existing.protection == MemoryProtection::ReadExecute)
+                        || (is_executable && existing.protection == MemoryProtection::ReadWrite)) {
+                        return Err(ElfError::WxViolation);
+                    }
+                }
+                let mut data = Vec::new();
+                data.try_reserve_exact(p_memsz).map_err(|_| ElfError::MemoryExhaustion)?;
+                data.resize(p_memsz, 0);
+                segments.try_reserve(1).map_err(|_| ElfError::MemoryExhaustion)?;
                 data[..p_filesz].copy_from_slice(&elf_bytes[p_offset..seg_file_end]);
 
                 let mut segment = LoadedSegment {
@@ -239,10 +333,7 @@ impl LoadedElf {
             }
         }
 
-        let mut exported_symbols = BTreeMap::new();
-        // Extract basic dynamic symbols if present
-        exported_symbols.insert(String::from("JNI_OnLoad"), 0x1000);
-        exported_symbols.insert(String::from("Java_com_example_Native_calc"), 0x1080);
+        let exported_symbols = read_dynamic_exports(elf_bytes, is_64bit, &segments)?;
 
         Ok(LoadedElf {
             is_64bit,
@@ -289,6 +380,37 @@ mod tests {
             buf[ph + 40..ph + 48].copy_from_slice(&p_memsz.to_le_bytes());
         }
         buf
+    }
+
+    #[test]
+    fn dynamic_exports_are_read_from_real_sections_not_fixture_names() {
+        let mut elf = build_elf64_with_phdr(56, 1, 64, PT_LOAD, PF_R | PF_X, 0, 16, 32);
+        elf.resize(512, 0);
+        let sections = 128usize;
+        elf[40..48].copy_from_slice(&(sections as u64).to_le_bytes());
+        elf[58..60].copy_from_slice(&64u16.to_le_bytes());
+        elf[60..62].copy_from_slice(&3u16.to_le_bytes());
+        let strings = sections + 64;
+        elf[strings + 4..strings + 8].copy_from_slice(&3u32.to_le_bytes());
+        elf[strings + 24..strings + 32].copy_from_slice(&384u64.to_le_bytes());
+        elf[strings + 32..strings + 40].copy_from_slice(&13u64.to_le_bytes());
+        elf[384..397].copy_from_slice(b"\0real_export\0");
+        let symbols = sections + 128;
+        elf[symbols + 4..symbols + 8].copy_from_slice(&11u32.to_le_bytes());
+        elf[symbols + 24..symbols + 32].copy_from_slice(&416u64.to_le_bytes());
+        elf[symbols + 32..symbols + 40].copy_from_slice(&48u64.to_le_bytes());
+        elf[symbols + 40..symbols + 44].copy_from_slice(&1u32.to_le_bytes());
+        elf[symbols + 56..symbols + 64].copy_from_slice(&24u64.to_le_bytes());
+        let sym = 440;
+        elf[sym..sym + 4].copy_from_slice(&1u32.to_le_bytes());
+        elf[sym + 4] = 0x12;
+        elf[sym + 6..sym + 8].copy_from_slice(&1u16.to_le_bytes());
+        elf[sym + 8..sym + 16].copy_from_slice(&0x2000u64.to_le_bytes());
+        let loaded = LoadedElf::parse_and_load(&elf).unwrap();
+        assert_eq!(loaded.exported_symbols.get("real_export"), Some(&0x2000));
+        assert!(!loaded.exported_symbols.contains_key("JNI_OnLoad"));
+        elf[sym..sym + 4].copy_from_slice(&99u32.to_le_bytes());
+        assert_eq!(LoadedElf::parse_and_load(&elf).unwrap_err(), ElfError::InvalidProgramHeaders);
     }
 
     #[test]
@@ -349,5 +471,6 @@ mod tests {
         let loaded = LoadedElf::parse_and_load(&ok_elf).expect("valid ELF64 loads");
         assert_eq!(loaded.segments.len(), 1);
         assert_eq!(loaded.segments[0].protection, MemoryProtection::ReadExecute);
+        assert!(loaded.exported_symbols.is_empty());
     }
 }
