@@ -508,13 +508,15 @@ impl<const CAP: usize> DisplayList<CAP> {
         let bg_color = u32::from_le_bytes(data[8..12].try_into().unwrap());
         let mut dl = Self::new(bg_color);
         let mut offset = 12;
+        let mut saw_damage = false;
+        if data[5] & !1 != 0 || data[6] != 0 || data[7] != 0 { return Err("invalid display list flags"); }
 
         while offset < data.len() {
             let opcode = data[offset];
             offset += 1;
             match opcode {
                 OPCODE_RECT => {
-                    if offset + 19 > data.len() { break; }
+                    if offset + 19 > data.len() { return Err("truncated display list command"); }
                     let rx = u16::from_le_bytes(data[offset..offset + 2].try_into().unwrap()) as usize;
                     let ry = u16::from_le_bytes(data[offset + 2..offset + 4].try_into().unwrap()) as usize;
                     let rw = u16::from_le_bytes(data[offset + 4..offset + 6].try_into().unwrap()) as usize;
@@ -528,24 +530,25 @@ impl<const CAP: usize> DisplayList<CAP> {
                         None
                     };
                     offset += 19;
-                    dl.push_rounded_rect(Rect::new(rx, ry, rw, rh), fill, radius, border);
+                    if !dl.push_rounded_rect(Rect::new(rx, ry, rw, rh), fill, radius, border) { return Err("display list capacity exceeded"); }
                 }
                 OPCODE_TEXT => {
-                    if offset + 11 > data.len() { break; }
+                    if offset + 11 > data.len() { return Err("truncated display list command"); }
                     let x = u16::from_le_bytes(data[offset..offset + 2].try_into().unwrap()) as usize;
                     let y = u16::from_le_bytes(data[offset + 2..offset + 4].try_into().unwrap()) as usize;
                     let scale = data[offset + 4] as usize;
                     let bold = data[offset + 5] != 0;
-                    let text_len = (data[offset + 6] as usize).min(MAX_TEXT_BYTES);
+                    let text_len = data[offset + 6] as usize;
+                    if text_len > MAX_TEXT_BYTES { return Err("invalid display list text length"); }
                     let color = u32::from_le_bytes(data[offset + 7..offset + 11].try_into().unwrap());
                     offset += 11;
-                    if offset + text_len > data.len() { break; }
+                    if offset + text_len > data.len() { return Err("truncated display list command"); }
                     let text_bytes = &data[offset..offset + text_len];
                     offset += text_len;
-                    dl.push_glyph_run(x, y, scale, text_bytes, color, bold);
+                    if !dl.push_glyph_run(x, y, scale, text_bytes, color, bold) { return Err("display list capacity exceeded"); }
                 }
                 OPCODE_SHADOW => {
-                    if offset + 18 > data.len() { break; }
+                    if offset + 18 > data.len() { return Err("truncated display list command"); }
                     let rx = u16::from_le_bytes(data[offset..offset + 2].try_into().unwrap()) as usize;
                     let ry = u16::from_le_bytes(data[offset + 2..offset + 4].try_into().unwrap()) as usize;
                     let rw = u16::from_le_bytes(data[offset + 4..offset + 6].try_into().unwrap()) as usize;
@@ -555,10 +558,10 @@ impl<const CAP: usize> DisplayList<CAP> {
                     let offset_x = i16::from_le_bytes(data[offset + 14..offset + 16].try_into().unwrap()) as i32;
                     let offset_y = i16::from_le_bytes(data[offset + 16..offset + 18].try_into().unwrap()) as i32;
                     offset += 18;
-                    dl.push_shadow(Rect::new(rx, ry, rw, rh), radius, shadow_color, offset_x, offset_y);
+                    if !dl.push_shadow(Rect::new(rx, ry, rw, rh), radius, shadow_color, offset_x, offset_y) { return Err("display list capacity exceeded"); }
                 }
                 OPCODE_SURFACE => {
-                    if offset + 21 > data.len() { break; }
+                    if offset + 21 > data.len() { return Err("truncated display list command"); }
                     let surface_id = u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
                     let sx = u16::from_le_bytes(data[offset + 4..offset + 6].try_into().unwrap()) as usize;
                     let sy = u16::from_le_bytes(data[offset + 6..offset + 8].try_into().unwrap()) as usize;
@@ -570,20 +573,20 @@ impl<const CAP: usize> DisplayList<CAP> {
                     let dh = u16::from_le_bytes(data[offset + 18..offset + 20].try_into().unwrap()) as usize;
                     let alpha = data[offset + 20];
                     offset += 21;
-                    dl.push_surface(surface_id, Rect::new(sx, sy, sw, sh), Rect::new(dx, dy, dw, dh), alpha);
+                    if !dl.push_surface(surface_id, Rect::new(sx, sy, sw, sh), Rect::new(dx, dy, dw, dh), alpha) { return Err("display list capacity exceeded"); }
                 }
                 OPCODE_FILL_RECT => {
-                    if offset + 12 > data.len() { break; }
+                    if offset + 12 > data.len() { return Err("truncated display list command"); }
                     let rx = u16::from_le_bytes(data[offset..offset + 2].try_into().unwrap()) as usize;
                     let ry = u16::from_le_bytes(data[offset + 2..offset + 4].try_into().unwrap()) as usize;
                     let rw = u16::from_le_bytes(data[offset + 4..offset + 6].try_into().unwrap()) as usize;
                     let rh = u16::from_le_bytes(data[offset + 6..offset + 8].try_into().unwrap()) as usize;
                     let fill = u32::from_le_bytes(data[offset + 8..offset + 12].try_into().unwrap());
                     offset += 12;
-                    dl.push_fill_rect(Rect::new(rx, ry, rw, rh), fill);
+                    if !dl.push_fill_rect(Rect::new(rx, ry, rw, rh), fill) { return Err("display list capacity exceeded"); }
                 }
                 OPCODE_BORDER => {
-                    if offset + 15 > data.len() { break; }
+                    if offset + 15 > data.len() { return Err("truncated display list command"); }
                     let rx = u16::from_le_bytes(data[offset..offset + 2].try_into().unwrap()) as usize;
                     let ry = u16::from_le_bytes(data[offset + 2..offset + 4].try_into().unwrap()) as usize;
                     let rw = u16::from_le_bytes(data[offset + 4..offset + 6].try_into().unwrap()) as usize;
@@ -592,10 +595,10 @@ impl<const CAP: usize> DisplayList<CAP> {
                     let width = data[offset + 12] as usize;
                     let radius = u16::from_le_bytes(data[offset + 13..offset + 15].try_into().unwrap()) as usize;
                     offset += 15;
-                    dl.push_border(Rect::new(rx, ry, rw, rh), color, width, radius);
+                    if !dl.push_border(Rect::new(rx, ry, rw, rh), color, width, radius) { return Err("display list capacity exceeded"); }
                 }
                 OPCODE_SQUIRCLE => {
-                    if offset + 19 > data.len() { break; }
+                    if offset + 19 > data.len() { return Err("truncated display list command"); }
                     let rx = u16::from_le_bytes(data[offset..offset + 2].try_into().unwrap()) as usize;
                     let ry = u16::from_le_bytes(data[offset + 2..offset + 4].try_into().unwrap()) as usize;
                     let rw = u16::from_le_bytes(data[offset + 4..offset + 6].try_into().unwrap()) as usize;
@@ -609,20 +612,23 @@ impl<const CAP: usize> DisplayList<CAP> {
                         None
                     };
                     offset += 19;
-                    dl.push_squircle(Rect::new(rx, ry, rw, rh), fill, radius, border);
+                    if !dl.push_squircle(Rect::new(rx, ry, rw, rh), fill, radius, border) { return Err("display list capacity exceeded"); }
                 }
                 OPCODE_DAMAGE_RECT => {
-                    if offset + 8 > data.len() { break; }
+                    if offset + 8 > data.len() { return Err("truncated display list command"); }
                     let rx = u16::from_le_bytes(data[offset..offset + 2].try_into().unwrap()) as usize;
                     let ry = u16::from_le_bytes(data[offset + 2..offset + 4].try_into().unwrap()) as usize;
                     let rw = u16::from_le_bytes(data[offset + 4..offset + 6].try_into().unwrap()) as usize;
                     let rh = u16::from_le_bytes(data[offset + 6..offset + 8].try_into().unwrap()) as usize;
                     offset += 8;
+                    if saw_damage || offset != 21 || data[5] & 1 == 0 { return Err("unexpected display list damage rectangle"); }
+                    saw_damage = true;
                     dl.set_dirty_rect(Rect::new(rx, ry, rw, rh));
                 }
-                _ => break,
+                _ => return Err("unknown display list opcode"),
             }
         }
+        if saw_damage != (data[5] & 1 != 0) { return Err("missing display list damage rectangle"); }
         Ok(dl)
     }
 
@@ -967,6 +973,23 @@ mod tests {
         let decoded = DisplayList::<16>::decode_from_slice(&buf[..bytes_written]).expect("decode display list");
         assert_eq!(decoded.bg_color, 0xFF101010);
         assert_eq!(decoded.len(), 4);
+    }
+
+    #[test]
+    fn malformed_display_lists_are_not_accepted_as_partial_frames() {
+        let mut dl = DisplayList::<2>::new(0);
+        assert!(dl.push_fill_rect(Rect::new(0, 0, 10, 10), 1));
+        assert!(dl.push_fill_rect(Rect::new(10, 0, 10, 10), 2));
+        let mut buf = [0u8; 128];
+        let n = dl.encode_to_slice(&mut buf).unwrap();
+        assert!(DisplayList::<2>::decode_from_slice(&buf[..n]).is_ok());
+        assert!(DisplayList::<1>::decode_from_slice(&buf[..n]).is_err());
+        assert!(DisplayList::<2>::decode_from_slice(&buf[..n - 1]).is_err());
+        buf[n] = 255;
+        assert!(DisplayList::<2>::decode_from_slice(&buf[..n + 1]).is_err());
+        assert!(DisplayList::<2>::decode_from_slice(&buf[..12]).is_err());
+        buf[6] = 1;
+        assert!(DisplayList::<2>::decode_from_slice(&buf[..n]).is_err());
     }
 
     #[test]
