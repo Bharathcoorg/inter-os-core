@@ -421,17 +421,34 @@ impl<S: OtaStore> OtaEngine<S> {
     /// part of the same commit as the spent attempt, so the device can never
     /// hold "this slot is abandoned" while its pointer still names it.
     pub fn handle_boot_failure(&mut self) -> Result<Slot, OtaError> {
-        let candidate = account_boot_failure(&self.state);
-        match self.store.save(&candidate) {
-            Ok(()) => {
-                self.state = candidate;
-                Ok(candidate.active_slot)
-            }
-            Err(err) => {
-                let _ = self.resync();
-                Err(err)
+        let active = self.state.active_slot;
+        let mut candidate = account_boot_failure(&self.state);
+        if candidate.active_slot != active {
+            let alternate = candidate.active_slot;
+            // Automatic rollback must verify the fallback just as explicit
+            // rollback does. Persist both corrupted states together if no
+            // verified fallback remains.
+            match self.verify_slot(alternate) {
+                Ok(true) => {}
+                Ok(false) => {
+                    candidate = mark_corrupted(&candidate, alternate);
+                    self.commit(candidate)?;
+                    return Err(OtaError::NoBootableSlot);
+                }
+                Err(error) => {
+                    // Record the failed boot without selecting an unverified
+                    // fallback. A later reconciliation may retry the read.
+                    candidate.active_slot = active;
+                    self.commit(candidate)?;
+                    return Err(error);
+                }
             }
         }
+        self.commit(candidate)?;
+        if select_boot_slot(&self.state).is_none() {
+            return Err(OtaError::NoBootableSlot);
+        }
+        Ok(self.state.active_slot)
     }
 
     /// Immediately rolls back from the active slot to the alternate bootable

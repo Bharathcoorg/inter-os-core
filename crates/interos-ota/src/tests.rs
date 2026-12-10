@@ -682,6 +682,28 @@ fn the_rollback_is_durable() {
 /// A rollback commit that never lands leaves the previous generation selected,
 /// so the device still knows which slot it was on.
 #[test]
+fn automatic_rollback_refuses_a_damaged_fallback_image() {
+    let mut engine = engine(fresh_device());
+    // Use a genuine stored fallback, rather than the factory image which
+    // lives outside the OTA payload region.
+    let (old, old_digest) = payload(550);
+    let old_slot = engine.stage_image(550, &old, &old_digest).unwrap();
+    // Build a metadata state permitting rollback to this verified image.
+    // The floor is retained; the newer image is still only a trial.
+    engine.commit_successful_boot().unwrap();
+    let (new, new_digest) = payload(551);
+    let new_slot = engine.stage_image(551, &new, &new_digest).unwrap();
+    assert_ne!(old_slot, new_slot);
+    engine.store_mut().device_mut().corrupt(layout().slot_payload_base(old_slot), 4, 0x7e);
+    engine.handle_boot_failure().unwrap();
+    engine.handle_boot_failure().unwrap();
+    assert_eq!(engine.handle_boot_failure(), Err(OtaError::NoBootableSlot));
+    assert_eq!(engine.boot_slot(), None);
+    assert_eq!(engine.state().slot(old_slot).status, SlotStatus::Corrupted);
+    assert_eq!(engine.state().slot(new_slot).status, SlotStatus::Corrupted);
+}
+
+#[test]
 fn an_interrupted_rollback_leaves_the_previous_generation_selected() {
     let mut engine = engine(fresh_device());
     stage(&mut engine, 550);
