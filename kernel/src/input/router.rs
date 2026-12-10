@@ -51,6 +51,7 @@ pub struct PointerState {
     pub owner: PointerOwner,
     pub edge: u8,
     pub down_tick: u64,
+    pub moved: bool,
 }
 
 impl PointerState {
@@ -64,6 +65,7 @@ impl PointerState {
             owner: PointerOwner::None,
             edge: 0,
             down_tick: 0,
+            moved: false,
         }
     }
 }
@@ -97,7 +99,7 @@ const EDGE_SWIPE_MIN: i32 = 40;
 pub const GESTURE_EDGE: u32 = 48;
 
 pub struct InputRouter {
-    pointers: [PointerState; 5],
+    pointers: [PointerState; super::touch::MAX_TOUCH_SLOTS],
     last_tap_tick: u64,
     last_tap_position: Point,
     pinch_initial_distance: Option<u32>,
@@ -117,7 +119,7 @@ fn isqrt_u32(n: u32) -> u32 {
 impl InputRouter {
     pub const fn new() -> Self {
         Self {
-            pointers: [PointerState::empty(); 5],
+            pointers: [PointerState::empty(); super::touch::MAX_TOUCH_SLOTS],
             last_tap_tick: 0,
             last_tap_position: Point { x: 0, y: 0 },
             pinch_initial_distance: None,
@@ -207,9 +209,20 @@ impl InputRouter {
         if index >= self.pointers.len() {
             return None;
         }
+        let screen_height = if screen_width == 1080 { 2400 } else { 1440 };
+        if screen_width == 0 || screen_width > 4096
+            || event.position.x < 0 || event.position.y < 0
+            || event.position.x as u32 >= screen_width || event.position.y as u32 >= screen_height {
+            return None;
+        }
+        let captured = self.pointers[index];
+        if captured.active && (captured.source != event.source || captured.space != event.space
+            || event.phase == PointerPhase::Down) {
+            return None;
+        }
         match event.phase {
             PointerPhase::Down => {
-                let screen_height = if screen_width == 1080 || event.position.y > 1440 { 2400 } else { 1440 };
+                self.pinch_initial_distance = None;
                 let owner = self.classify_owner(event.position, screen_width, screen_height, edge);
                 let edge_code = Self::classify_edge(event.position, screen_width, screen_height, edge);
                 #[cfg(not(test))]
@@ -223,6 +236,7 @@ impl InputRouter {
                     owner,
                     edge: edge_code,
                     down_tick: now_tick,
+                    moved: false,
                 };
                 None
             }
@@ -234,6 +248,8 @@ impl InputRouter {
                     let state = &mut self.pointers[index];
                     if !state.active { return None; }
                     state.current = event.position;
+                    state.moved |= (state.current.x - state.start.x).abs().max(
+                        (state.current.y - state.start.y).abs()) > TAP_SLOP;
                 }
 
                 let mut active = [0usize; 2];
@@ -247,6 +263,11 @@ impl InputRouter {
                 if count == 2 {
                     let a = self.pointers[active[0]];
                     let b = self.pointers[active[1]];
+                    if a.owner != PointerOwner::App || b.owner != PointerOwner::App
+                        || a.source != b.source || a.space != b.space {
+                        self.pinch_initial_distance = None;
+                        return None;
+                    }
                     let dx0 = a.start.x - b.start.x;
                     let dy0 = a.start.y - b.start.y;
                     let dx1 = a.current.x - b.current.x;
@@ -256,6 +277,8 @@ impl InputRouter {
                     );
                     let current = isqrt_u32((dx1 * dx1 + dy1 * dy1) as u32);
                     if *initial > 12 && current > 12 {
+                        self.pointers[active[0]].moved = true;
+                        self.pointers[active[1]].moved = true;
                         let scale_milli = current.saturating_mul(1000) / *initial;
                         let center = Point {
                             x: (a.current.x + b.current.x) / 2,
@@ -303,11 +326,11 @@ impl InputRouter {
                 // movement gesture the user actually performed.
                 state.current = event.position;
                 self.pointers[index] = PointerState::empty();
-                if self.pointers.iter().all(|p| !p.active) { self.pinch_initial_distance = None; }
+                self.pinch_initial_distance = None;
                 let dx = state.current.x - state.start.x;
                 let dy = state.current.y - state.start.y;
                 let distance = dx.abs().max(dy.abs());
-                if distance <= TAP_SLOP {
+                if distance <= TAP_SLOP && !state.moved {
                     let held = now_tick.saturating_sub(state.down_tick);
                     let kind = if held >= LONG_PRESS_TICKS {
                         GestureKind::LongPress
@@ -332,6 +355,10 @@ impl InputRouter {
                         pointer_id: event.pointer_id,
                         scale_milli: 1000,
                     });
+                }
+                if distance <= TAP_SLOP && state.moved {
+                    return Some(GestureEvent { kind: GestureKind::Cancel, position: state.current,
+                        delta_x: dx, delta_y: dy, pointer_id: event.pointer_id, scale_milli: 1000 });
                 }
                 if state.owner == PointerOwner::System {
                     // WHY: `owner` and `edge` are latched at Down and are
@@ -375,6 +402,7 @@ impl InputRouter {
             PointerPhase::Cancel => {
                 if self.pointers[index].active {
                     self.pointers[index] = PointerState::empty();
+                    self.pinch_initial_distance = None;
                     Some(GestureEvent {
                         kind: GestureKind::Cancel,
                         position: event.position,
@@ -399,9 +427,20 @@ impl InputRouter {
             return None;
         }
 
+        let screen_height = if screen_width == 1080 { 2400 } else { 1440 };
+        if screen_width == 0 || screen_width > 4096
+            || event.position.x < 0 || event.position.y < 0
+            || event.position.x as u32 >= screen_width || event.position.y as u32 >= screen_height {
+            return None;
+        }
+        let captured = self.pointers[index];
+        if captured.active && (captured.source != event.source || captured.space != event.space
+            || event.phase == PointerPhase::Down) {
+            return None;
+        }
         match event.phase {
             PointerPhase::Down => {
-                let screen_height = if screen_width == 1080 || event.position.y > 1440 { 2400 } else { 1440 };
+                self.pinch_initial_distance = None;
                 let owner = self.classify_owner(event.position, screen_width, screen_height, edge);
                 self.pointers[index] = PointerState {
                     active: true,
@@ -412,6 +451,7 @@ impl InputRouter {
                     owner,
                     edge: Self::classify_edge(event.position, screen_width, screen_height, edge),
                     down_tick: 0,
+                    moved: false,
                 };
                 None
             }
@@ -421,6 +461,8 @@ impl InputRouter {
                     return None;
                 }
                 state.current = event.position;
+                state.moved |= (state.current.x - state.start.x).abs().max(
+                    (state.current.y - state.start.y).abs()) > TAP_SLOP;
                 None
             }
             PointerPhase::Up => {
@@ -440,7 +482,7 @@ impl InputRouter {
 
                 if distance <= TAP_SLOP {
                     return Some(GestureEvent {
-                        kind: GestureKind::Tap,
+                        kind: if state.moved { GestureKind::Cancel } else { GestureKind::Tap },
                         position: state.current,
                         delta_x: dx,
                         delta_y: dy,
@@ -478,6 +520,7 @@ impl InputRouter {
             PointerPhase::Cancel => {
                 if self.pointers[index].active {
                     self.pointers[index] = PointerState::empty();
+                    self.pinch_initial_distance = None;
                     Some(GestureEvent {
                         kind: GestureKind::Cancel,
                         position: event.position,
@@ -930,5 +973,28 @@ mod canonical_integration_tests {
         let g2 = router.dispatch_pointer_at(drag2, 720, 24, 160).expect("subsequent move should emit incremental delta");
         assert_eq!(g2.kind, GestureKind::Scroll);
         assert_eq!(g2.delta_y, -30);
+    }
+}
+
+#[cfg(test)]
+mod pointer_capture_regressions {
+    use super::*;
+    #[test]
+    fn a_drag_returning_to_its_start_is_not_a_tap() {
+        let mut r = InputRouter::new();
+        let ev = |phase, x| PointerEvent::new(InputSource::Touch, CoordinateSpace::LogicalPortrait, 9, phase, x, 400);
+        r.dispatch_pointer_at(ev(PointerPhase::Down, 300), 720, 24, 1);
+        r.dispatch_pointer_at(ev(PointerPhase::Move, 500), 720, 24, 10);
+        assert_eq!(r.dispatch_pointer_at(ev(PointerPhase::Up, 300), 720, 24, 20).unwrap().kind, GestureKind::Cancel);
+    }
+
+    #[test]
+    fn another_input_source_cannot_release_a_captured_pointer() {
+        let mut r = InputRouter::new();
+        let ev = |source, phase| PointerEvent::new(source, CoordinateSpace::LogicalPortrait, 0, phase, 300, 400);
+        r.dispatch_pointer_at(ev(InputSource::Touch, PointerPhase::Down), 720, 24, 1);
+        assert!(r.dispatch_pointer_at(ev(InputSource::Mouse, PointerPhase::Up), 720, 24, 2).is_none());
+        assert!(r.pointer(0).unwrap().active);
+        assert_eq!(r.dispatch_pointer_at(ev(InputSource::Touch, PointerPhase::Up), 720, 24, 3).unwrap().kind, GestureKind::Tap);
     }
 }
