@@ -633,7 +633,7 @@ impl<'a> Lexer<'a> {
         Self { src, pos: 0 }
     }
 
-    fn skip_whitespace(&mut self) {
+    fn skip_whitespace(&mut self) -> Result<(), JsError> {
         while self.pos < self.src.len() {
             let b = self.src[self.pos];
             if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
@@ -644,14 +644,22 @@ impl<'a> Lexer<'a> {
                 while self.pos < self.src.len() && self.src[self.pos] != b'\n' {
                     self.pos += 1;
                 }
+            } else if self.src[self.pos..].starts_with(b"/*") {
+                self.pos += 2;
+                while self.pos + 1 < self.src.len() && !self.src[self.pos..].starts_with(b"*/") {
+                    self.pos += 1;
+                }
+                if !self.src[self.pos..].starts_with(b"*/") { return Err(JsError::UnexpectedToken); }
+                self.pos += 2;
             } else {
                 break;
             }
         }
+        Ok(())
     }
 
     pub fn next_token(&mut self) -> Result<Token<'a>, JsError> {
-        self.skip_whitespace();
+        self.skip_whitespace()?;
         if self.pos >= self.src.len() {
             return Ok(Token {
                 kind: TokenKind::Eof,
@@ -843,6 +851,17 @@ impl<'a> Lexer<'a> {
                 self.pos += 1;
                 let str_start = self.pos;
                 while self.pos < self.src.len() && self.src[self.pos] != quote {
+                    match self.src[self.pos] {
+                        b'\\' => {
+                            self.pos += 1;
+                            if self.pos >= self.src.len() { return Err(JsError::UnexpectedToken); }
+                            if self.src[self.pos] == b'\r' && self.src.get(self.pos + 1) == Some(&b'\n') {
+                                self.pos += 1;
+                            }
+                        }
+                        b'\r' | b'\n' => return Err(JsError::UnexpectedToken),
+                        _ => {}
+                    }
                     self.pos += 1;
                 }
                 if self.pos >= self.src.len() {
@@ -883,6 +902,7 @@ impl<'a> Lexer<'a> {
                 }
             }
             let slice = &self.src[start..self.pos];
+            if slice.len() > 32 { return Err(JsError::CapacityExceeded); }
             let kind = match slice {
                 b"let" => TokenKind::Let,
                 b"var" => TokenKind::Var,
@@ -907,6 +927,66 @@ impl<'a> Lexer<'a> {
 
         Err(JsError::UnexpectedToken)
     }
+}
+
+fn decode_js_string(src: &[u8]) -> Result<JsValue, JsError> {
+    fn hex(src: &[u8], at: &mut usize, count: usize) -> Result<u32, JsError> {
+        let mut value = 0u32;
+        for _ in 0..count {
+            let b = *src.get(*at).ok_or(JsError::UnexpectedToken)?;
+            *at += 1;
+            let digit = match b {
+                b'0'..=b'9' => b - b'0',
+                b'a'..=b'f' => b - b'a' + 10,
+                b'A'..=b'F' => b - b'A' + 10,
+                _ => return Err(JsError::UnexpectedToken),
+            };
+            value = value * 16 + digit as u32;
+        }
+        Ok(value)
+    }
+    let mut out = [0u8; MAX_STR_LEN];
+    let (mut at, mut len) = (0usize, 0usize);
+    while at < src.len() {
+        let b = src[at];
+        at += 1;
+        let mut encoded = [0u8; 4];
+        let bytes: &[u8] = if b != b'\\' {
+            encoded[0] = b;
+            &encoded[..1]
+        } else {
+            let escape = *src.get(at).ok_or(JsError::UnexpectedToken)?;
+            at += 1;
+            let scalar = match escape {
+                b'n' => 10, b'r' => 13, b't' => 9, b'b' => 8, b'f' => 12, b'v' => 11,
+                b'0' if !src.get(at).is_some_and(u8::is_ascii_digit) => 0,
+                b'x' => hex(src, &mut at, 2)?,
+                b'u' => {
+                    let first = hex(src, &mut at, 4)?;
+                    if (0xd800..=0xdbff).contains(&first) {
+                        if !src[at..].starts_with(b"\\u") { return Err(JsError::UnsupportedSyntax("unpaired surrogate")); }
+                        at += 2;
+                        let second = hex(src, &mut at, 4)?;
+                        if !(0xdc00..=0xdfff).contains(&second) { return Err(JsError::UnexpectedToken); }
+                        0x10000 + ((first - 0xd800) << 10) + second - 0xdc00
+                    } else { first }
+                }
+                b'\r' => { if src.get(at) == Some(&b'\n') { at += 1; } continue; }
+                b'\n' => continue,
+                b'0'..=b'9' => return Err(JsError::UnsupportedSyntax("legacy numeric escape")),
+                b if b.is_ascii() => b as u32,
+                _ => return Err(JsError::UnsupportedSyntax("non-ASCII identity escape")),
+            };
+            let ch = char::from_u32(scalar).ok_or(JsError::UnsupportedSyntax("unpaired surrogate"))?;
+            ch.encode_utf8(&mut encoded).as_bytes()
+        };
+        let end = len.checked_add(bytes.len()).ok_or(JsError::CapacityExceeded)?;
+        if end > out.len() { return Err(JsError::CapacityExceeded); }
+        out[len..end].copy_from_slice(bytes);
+        len = end;
+    }
+    core::str::from_utf8(&out[..len]).map_err(|_| JsError::UnexpectedToken)?;
+    Ok(JsValue::String(out, len as u8))
 }
 
 fn parse_i64(s: &str) -> Option<i64> {
@@ -1605,7 +1685,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::String => {
                 let tok = self.advance()?;
-                self.alloc_expr(ExprKind::Literal(JsValue::string_from_slice(tok.slice)))
+                self.alloc_expr(ExprKind::Literal(decode_js_string(tok.slice)?))
             }
             TokenKind::True => {
                 self.advance()?;
@@ -3711,6 +3791,15 @@ mod tests {
         assert_eq!(tokens[3], TokenKind::Number(42));
         assert_eq!(tokens[4], TokenKind::Semi);
         assert_eq!(tokens[5], TokenKind::If);
+    }
+
+    #[test]
+    fn script_strings_decode_escapes_and_block_comments() {
+        let mut dom = Dom::new();
+        let result = execute_script(br#"/* heading */ "a\"b\n\u00e9\uD83D\uDE00";"#, &mut dom, 1000).unwrap();
+        assert_eq!(result.as_str(), "a\"b\né😀");
+        assert_eq!(execute_script(b"/* unterminated", &mut dom, 1000), Err(JsError::UnexpectedToken));
+        assert_eq!(execute_script(br#""\xZZ";"#, &mut dom, 1000), Err(JsError::UnexpectedToken));
     }
 
     #[test]
