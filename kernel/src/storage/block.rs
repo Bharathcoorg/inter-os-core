@@ -76,7 +76,8 @@ pub trait BlockDevice: Send + Sync {
         if buffer.is_empty() || buffer.len() % SECTOR_SIZE != 0 {
             return Err(BlockDeviceError::InvalidBuffer);
         }
-        let sectors = (buffer.len() / SECTOR_SIZE) as u32;
+        let sectors = u32::try_from(buffer.len() / SECTOR_SIZE)
+            .map_err(|_| BlockDeviceError::LbaOutOfRange)?;
         let end_block = block.checked_add(sectors).ok_or(BlockDeviceError::LbaOutOfRange)?;
         let total = self.sector_count();
         if total > 0 && end_block > total {
@@ -116,7 +117,8 @@ pub trait BlockDevice: Send + Sync {
         if buffer.is_empty() || buffer.len() % SECTOR_SIZE != 0 {
             return Err(BlockDeviceError::InvalidBuffer);
         }
-        let sectors = (buffer.len() / SECTOR_SIZE) as u32;
+        let sectors = u32::try_from(buffer.len() / SECTOR_SIZE)
+            .map_err(|_| BlockDeviceError::LbaOutOfRange)?;
         let end_block = block.checked_add(sectors).ok_or(BlockDeviceError::LbaOutOfRange)?;
         let total = self.sector_count();
         if total > 0 && end_block > total {
@@ -311,6 +313,17 @@ mod tests {
         assert_eq!(device.read(0, &mut empty), Err(BlockDeviceError::InvalidBuffer));
         assert!(device.multi_reads.is_empty());
         assert!(device.single_reads.is_empty());
+    }
+
+    #[test]
+    fn overflowing_sector_ranges_are_rejected_before_transport_dispatch() {
+        let mut device = RecordingDevice::new(u32::MAX, true);
+        let mut buffer = [0u8; SECTOR_SIZE * 2];
+        assert_eq!(device.read(u32::MAX - 1, &mut buffer), Err(BlockDeviceError::LbaOutOfRange));
+        assert_eq!(device.write(u32::MAX - 1, &buffer), Err(BlockDeviceError::LbaOutOfRange));
+        assert!(device.multi_reads.is_empty());
+        assert!(device.single_reads.is_empty());
+        assert!(device.writes.is_empty());
     }
 
     #[test]

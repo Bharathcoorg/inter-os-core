@@ -25,7 +25,7 @@ impl VolumeDescriptor {
     pub fn end_lba(&self) -> Option<u32> { self.start_lba.checked_add(self.sector_count) }
 
     pub fn contains(&self, lba: u32) -> bool {
-        lba >= self.start_lba && lba < self.end_lba().unwrap_or(u32::MAX)
+        self.end_lba().is_some_and(|end| lba >= self.start_lba && lba < end)
     }
 
     pub fn validate_against(&self, device: &dyn BlockDevice) -> bool {
@@ -86,5 +86,28 @@ impl VolumeTable {
             count += 1;
         }
         count
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_and_empty_ranges_never_contain_sectors() {
+        let overflow = VolumeDescriptor::new(1, VolumeKind::Data, u32::MAX - 2, 4, false);
+        assert_eq!(overflow.end_lba(), None);
+        assert!(!overflow.contains(u32::MAX - 2));
+        let empty = VolumeDescriptor::new(2, VolumeKind::Data, 10, 0, false);
+        assert!(!empty.contains(10));
+    }
+
+    #[test]
+    fn valid_ranges_are_half_open_at_the_device_boundary() {
+        let volume = VolumeDescriptor::new(1, VolumeKind::Data, u32::MAX - 2, 2, false);
+        assert!(!volume.contains(u32::MAX - 3));
+        assert!(volume.contains(u32::MAX - 2));
+        assert!(volume.contains(u32::MAX - 1));
+        assert!(!volume.contains(u32::MAX));
     }
 }
