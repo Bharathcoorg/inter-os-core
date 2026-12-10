@@ -161,7 +161,7 @@ impl SocialRecoveryEnclave {
             .check(CapabilityType::SocialRecoveryEnclave, Rights::INVOKE)
             .map_err(|_| RecoveryError::CapabilityDenied)?;
 
-        if self.policy.active_guardian_count() < self.policy.threshold {
+        if self.policy.threshold == 0 || self.policy.active_guardian_count() < self.policy.threshold {
             return Err(RecoveryError::InvalidThreshold);
         }
 
@@ -179,6 +179,18 @@ impl SocialRecoveryEnclave {
         });
 
         Ok(claim_id)
+    }
+
+    /// Count distinct attestations still authorized by the current guardian policy.
+    fn active_quorum(policy: &RecoveryPolicy, claim: &RecoveryClaim) -> usize {
+        let payload = Self::compute_attestation_payload(claim.claim_id, &claim.target_did,
+            &claim.new_owner_key, claim.nonce);
+        policy.guardians.iter().filter(|guardian| {
+            guardian.status == GuardianStatus::Active && claim.attestations.iter().any(|attestation| {
+                attestation.guardian_did == guardian.did && constant_time_eq_32(
+                    &attestation.signature, &HmacSha256::mac(&guardian.guardian_key, &payload))
+            })
+        }).count()
     }
 
     /// Constructs the deterministic attestation payload for signature verification.
@@ -266,7 +278,7 @@ impl SocialRecoveryEnclave {
         });
 
         // Check if M-of-N quorum is reached
-        if claim.attestations.len() >= self.policy.threshold {
+        if self.policy.threshold != 0 && Self::active_quorum(&self.policy, claim) >= self.policy.threshold {
             if self.policy.delay_seconds > 0 {
                 claim.state = ClaimState::Timelocked;
             } else {
@@ -336,7 +348,10 @@ impl SocialRecoveryEnclave {
             return Err(RecoveryError::ClaimCancelled);
         }
 
-        if claim.attestations.len() < self.policy.threshold {
+        if claim.state == ClaimState::Finalized {
+            return Err(RecoveryError::ClaimAlreadyFinalized);
+        }
+        if self.policy.threshold == 0 || Self::active_quorum(&self.policy, claim) < self.policy.threshold {
             return Err(RecoveryError::QuorumNotReached);
         }
 
@@ -350,5 +365,45 @@ impl SocialRecoveryEnclave {
 
         claim.state = ClaimState::Finalized;
         Ok(claim.new_owner_key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn authority() -> CapabilityTable {
+        let mut caps = CapabilityTable::new();
+        caps.mint(CapabilityType::SocialRecoveryEnclave, Rights::INVOKE | Rights::WRITE, None);
+        caps
+    }
+
+    fn attest(enclave: &mut SocialRecoveryEnclave, id: u64, did: &str, key: [u8; 32], caps: &CapabilityTable) {
+        let payload = SocialRecoveryEnclave::compute_attestation_payload(id, "owner", &[3; 32], 17);
+        enclave.submit_guardian_attestation(id, did, HmacSha256::mac(&key, &payload), 1, caps).unwrap();
+    }
+
+    #[test]
+    fn empty_quorum_cannot_start_recovery() {
+        let mut enclave = SocialRecoveryEnclave::new(RecoveryPolicy::new(0, 0));
+        assert_eq!(enclave.initiate_claim("owner", [3; 32], 0, 17, &authority()), Err(RecoveryError::InvalidThreshold));
+    }
+
+    #[test]
+    fn revoked_guardians_do_not_count_and_finalization_is_single_use() {
+        let caps = authority();
+        let mut policy = RecoveryPolicy::new(2, 0);
+        policy.add_guardian("a", [1; 32]).unwrap();
+        policy.add_guardian("b", [2; 32]).unwrap();
+        policy.add_guardian("c", [4; 32]).unwrap();
+        let mut enclave = SocialRecoveryEnclave::new(policy);
+        let id = enclave.initiate_claim("owner", [3; 32], 0, 17, &caps).unwrap();
+        attest(&mut enclave, id, "a", [1; 32], &caps);
+        attest(&mut enclave, id, "b", [2; 32], &caps);
+        enclave.policy.revoke_guardian("a").unwrap();
+        assert_eq!(enclave.finalize_recovery(id, 1, &caps), Err(RecoveryError::QuorumNotReached));
+        attest(&mut enclave, id, "c", [4; 32], &caps);
+        assert_eq!(enclave.finalize_recovery(id, 1, &caps), Ok([3; 32]));
+        assert_eq!(enclave.finalize_recovery(id, 1, &caps), Err(RecoveryError::ClaimAlreadyFinalized));
     }
 }
