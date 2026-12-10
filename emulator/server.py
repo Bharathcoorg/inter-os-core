@@ -6375,6 +6375,8 @@ class StudioAPIHandler(http.server.SimpleHTTPRequestHandler):
             body = self.rfile.read(content_length) if content_length > 0 else b'{}'
             try:
                 data = json.loads(body.decode('utf-8'))
+                if not isinstance(data, dict):
+                    raise ValueError('touch request must be an object')
                 action = str(data.get('action', '')).strip().lower()
                 space = str(data.get('coords', 'portrait')).strip().lower()
                 # The guest accepts logical portrait coordinates, the same space
@@ -6420,7 +6422,9 @@ class StudioAPIHandler(http.server.SimpleHTTPRequestHandler):
                 else:
                     raise ValueError('unknown coordinate space')
 
-                slot = int(data.get('slot', 0))
+                slot = data.get('slot', 0)
+                if type(slot) is not int or not 0 <= slot < 5:
+                    raise ValueError('touch slot out of bounds')
 
                 def _deliver(command: str) -> None:
                     """Sends one input command through the guest's live COM1 transport."""
@@ -6452,6 +6456,8 @@ class StudioAPIHandler(http.server.SimpleHTTPRequestHandler):
                     if not ok: raise RuntimeError(msg)
                 elif action == 'nav':
                     target = str(data.get('target', 'HOME')).upper()
+                    if target not in ('HOME', 'BACK', 'RECENTS', 'OVERVIEW'):
+                        raise ValueError('unsupported navigation target')
                     _deliver(f'NAV {target}')
                 else:
                     raise ValueError('unsupported touch action')
@@ -6524,7 +6530,9 @@ class StudioAPIHandler(http.server.SimpleHTTPRequestHandler):
             body = self.rfile.read(content_length) if content_length > 0 else b'{}'
             try:
                 data = json.loads(body.decode('utf-8'))
-                key = str(data.get('key', ''))
+                if not isinstance(data, dict) or not isinstance(data.get('key'), str):
+                    raise ValueError('key request must contain a string key')
+                key = data['key']
                 navigation = {
                     'Enter', 'Escape', 'Backspace', 'Tab',
                     'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
@@ -6537,7 +6545,7 @@ class StudioAPIHandler(http.server.SimpleHTTPRequestHandler):
                 elif key in ('VolumeUp', 'VolumeDown'):
                     command = f"VOLUME {'UP' if key == 'VolumeUp' else 'DOWN'}"
                     response_key = {'key': key, 'action': 'volume_up' if key == 'VolumeUp' else 'volume_down'}
-                elif len(key) == 1:
+                elif len(key) == 1 and not (ord(key) < 32 or 127 <= ord(key) <= 159 or 0xD800 <= ord(key) <= 0xDFFF):
                     command = f"INPUT_KEY {ord(key)}"
                     response_key = {'key': key, 'codepoint': ord(key)}
                 elif key in navigation:
@@ -6568,7 +6576,7 @@ class StudioAPIHandler(http.server.SimpleHTTPRequestHandler):
                 self.wfile.write(json.dumps({'success': False, 'status': 'UNAVAILABLE', 'source': 'UART_COM1'}).encode())
                 return
 
-            serial_lines.append(f"[STUDIO_INPUT] KEY {key!r}")
+            # Keyboard input may contain passwords or PINs; do not log it.
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')
             self.end_headers()

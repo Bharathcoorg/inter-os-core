@@ -328,5 +328,23 @@ class StudioMarkupTruthTests(unittest.TestCase):
         self.assertNotIn("btn-modal-launch-app", self.html)
 
 
+class ScanoutAndInputTruthTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.js = (Path(__file__).resolve().parents[1] / 'emulator' / 'app.js').read_text(encoding='utf-8')
+
+    def test_landscape_and_frame_epoch_contract(self):
+        self.assertIn("width === 1440 && height === 720", self.js)
+        self.assertIn("pixels.byteLength !== width * height * 4", self.js)
+        self.assertIn("epoch !== scanoutEpoch", self.js)
+        self.assertIn("binaryStreamAbort !== controller", self.js)
+        self.assertNotIn("transportFps || label", self.js)
+
+    def test_touch_dispatch_is_not_guest_acknowledgement(self):
+        self.assertIn("result.success === true", self.js)
+        self.assertNotIn("Contact released by guest.", self.js)
+        self.assertNotIn("Contact cancelled by guest.", self.js)
+
+
 if __name__ == "__main__":
     unittest.main()

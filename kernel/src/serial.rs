@@ -1250,7 +1250,7 @@ fn handle_rapp_command(s: &str) -> bool {
         if code > 0x10FFFF { serial_println!("[COM1 INPUT] REJECT key code"); return true; }
         if let Some(c) = core::char::from_u32(code) {
             crate::input::post_char_event(c);
-            serial_println!("[COM1 INPUT] KEY code={} char={:?}", code, c);
+            // Never echo typed characters: they may contain credentials.
         }
         return true;
     }

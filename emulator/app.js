@@ -783,7 +783,8 @@ document.addEventListener('DOMContentLoaded', () => {
     refreshScanoutFrame(true);
   }
 
-  let transportFps = 0;
+  let transportFps = null;
+  let scanoutEpoch = 0;
   let guestFps = 'Unknown';
   let streamRafId = null;
   // The stream is off until a live status starts it. Starting in the active
@@ -798,7 +799,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const r = await fetch('/api/screen/metrics');
       if (r.ok) {
         const d = await r.json();
-        if (d.transport_fps !== undefined) transportFps = d.transport_fps;
+        transportFps = Number.isFinite(d.transport_fps) && d.transport_fps >= 0 ? d.transport_fps : null;
       }
     } catch (_) {}
   }
@@ -816,9 +817,9 @@ document.addEventListener('DOMContentLoaded', () => {
     let first = drawStamps.length;
     while (first > 0 && drawStamps[first - 1] >= cutoff) first--;
     const recent = drawStamps.slice(first);
-    if (recent.length < 2) return 1;
+    if (recent.length < 2) return null;
     const spanSeconds = (recent[recent.length - 1] - recent[0]) / 1000;
-    return spanSeconds > 0 ? (recent.length - 1) / spanSeconds : 1;
+    return spanSeconds > 0 ? (recent.length - 1) / spanSeconds : null;
   }
 
   function fpsBadgeText() {
@@ -830,8 +831,9 @@ document.addEventListener('DOMContentLoaded', () => {
     const now = performance.now();
     if (now - drawStamps[drawStamps.length - 1] < 2500) {
       const fps = trailingFps(now);
-      const label = fps >= 10 ? String(Math.round(fps)) : fps.toFixed(1);
-      return `${label} Browser FPS • ${transportFps || label} Transport FPS`;
+      const label = fps === null ? 'Measuring browser FPS' : `${fps >= 10 ? Math.round(fps) : fps.toFixed(1)} Browser FPS`;
+      const transportLabel = transportFps === null ? 'Transport FPS unavailable' : `${transportFps.toFixed(1)} Transport FPS`;
+      return `${label} • ${transportLabel}`;
     }
     if (hasLiveFrame) return '0 FPS • guest frame unchanged';
     if (isStreamActive) return 'Measuring FPS...';
@@ -863,6 +865,12 @@ document.addEventListener('DOMContentLoaded', () => {
 
   let scanoutImageData = null;
 
+  function supportedScanoutGeometry(width, height) {
+    return (width === 720 && height === 1440) || (width === 1440 && height === 720)
+      || (width === 1080 && height === 2160) || (width === 360 && height === 720)
+      || (width === 1280 && height === 720);
+  }
+
   function renderScanoutPixels(pixels, width, height) {
     // Never resize the phone surface to a wrong geometry: only guest-derived
     // frames are displayed. Native portrait is the 720x1440 authoring scanout;
@@ -870,8 +878,8 @@ document.addEventListener('DOMContentLoaded', () => {
     // guest-derived geometries still accepted so a stale server publication
     // cannot black the monitor. 1080x2160 remains decodable only for guests
     // that still present the retired FHD scanout; it is never advertised.
-    if (!((width === 720 && height === 1440) || (width === 1080 && height === 2160) || (width === 360 && height === 720) || (width === 1280 && height === 720))) return false;
-    if (!pixels || pixels.byteLength < width * height * 4) return false;
+    if (!supportedScanoutGeometry(width, height)) return false;
+    if (!pixels || pixels.byteLength !== width * height * 4) return false;
     if (scanoutCtx && liveScanoutCanvas) {
       if (liveScanoutCanvas.width !== width || liveScanoutCanvas.height !== height) {
         liveScanoutCanvas.width = width;
@@ -911,13 +919,16 @@ document.addEventListener('DOMContentLoaded', () => {
     binaryStreamActive = true;
     if (binaryStreamAbort) binaryStreamAbort.abort();
     binaryStreamAbort = new AbortController();
-    const signal = binaryStreamAbort.signal;
+    const controller = binaryStreamAbort;
+    const epoch = scanoutEpoch;
+    const signal = controller.signal;
 
     try {
       const resp = await fetch('/api/screen/binary_stream', { signal });
       if (!resp.ok || !resp.body) {
         throw new Error(`Binary stream HTTP ${resp.status}`);
       }
+      if (signal.aborted || binaryStreamAbort !== controller) return;
       const reader = resp.body.getReader();
       streamWriteOffset = 0;
       let currentFrameBytes = 0;
@@ -927,7 +938,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
       while (isStreamActive && !signal.aborted) {
         const { done, value } = await reader.read();
-        if (done) break;
+        if (done || signal.aborted || binaryStreamAbort !== controller || epoch !== scanoutEpoch) break;
 
         let valOffset = 0;
         while (valOffset < value.length) {
@@ -1003,11 +1014,9 @@ document.addEventListener('DOMContentLoaded', () => {
           // When complete frame is received, present it and reset write offset
           if (streamWriteOffset >= currentFrameBytes) {
             const pixelBytes = streamFrameBuffer.subarray(16, currentFrameBytes);
-            if (!hasLiveFrame || currentSeq !== lastFrameSeq) {
+            if ((!hasLiveFrame || currentSeq !== lastFrameSeq) && renderScanoutPixels(pixelBytes, currentWidth, currentHeight)) {
               lastFrameSeq = currentSeq;
-              if (renderScanoutPixels(pixelBytes, currentWidth, currentHeight)) {
-                updateFpsCounter();
-              }
+              updateFpsCounter();
             }
             streamWriteOffset = 0;
             currentFrameBytes = 0;
@@ -1017,13 +1026,17 @@ document.addEventListener('DOMContentLoaded', () => {
     } catch (err) {
       console.warn('[SCANOUT_STREAM] Binary stream read notice:', err);
     } finally {
+      if (binaryStreamAbort !== controller) return;
+      binaryStreamAbort = null;
       binaryStreamActive = false;
       // Every termination other than an explicit stopScanoutStream() (which
       // aborts the signal) must reconnect: a clean server-side close used to
       // fall through with no retry and froze the monitor until a reload.
       if (isStreamActive && !signal.aborted) {
-        streamRafId = requestAnimationFrame(runHighRefreshLoop);
-        setTimeout(startPersistentBinaryStream, 2000);
+        if (streamRafId === null) streamRafId = requestAnimationFrame(runHighRefreshLoop);
+        setTimeout(() => {
+          if (epoch === scanoutEpoch && isStreamActive) startPersistentBinaryStream();
+        }, 2000);
       }
     }
   }
@@ -1031,14 +1044,16 @@ document.addEventListener('DOMContentLoaded', () => {
   const startBinaryFrameStream = startPersistentBinaryStream;
 
   async function refreshScanoutFrame(forceImmediate = false) {
-    if (binaryStreamActive && !forceImmediate) return;
-    if (scanoutInFlight && !forceImmediate) return;
+    if (binaryStreamActive || scanoutInFlight) return;
+    const epoch = scanoutEpoch;
     scanoutInFlight = true;
 
     try {
       const resp = await fetch(`/api/screen/raw?seq=${lastFrameSeq}`);
+      if (epoch !== scanoutEpoch || binaryStreamActive) return;
       if (resp.status === 200) {
         const buffer = await resp.arrayBuffer();
+        if (epoch !== scanoutEpoch || binaryStreamActive) return;
         if (buffer.byteLength >= 16) {
           const view = new DataView(buffer, 0, 16);
           const m0 = view.getUint8(0);
@@ -1050,10 +1065,11 @@ document.addEventListener('DOMContentLoaded', () => {
             const width = view.getUint16(4);
             const height = view.getUint16(6);
             const seq = view.getUint32(8);
-            if (!hasLiveFrame || seq !== lastFrameSeq) {
-              lastFrameSeq = seq;
+            if (supportedScanoutGeometry(width, height) && buffer.byteLength === 16 + width * height * 4
+                && (!hasLiveFrame || seq !== lastFrameSeq)) {
               const pixels = new Uint8ClampedArray(buffer, 16, width * height * 4);
               if (renderScanoutPixels(pixels, width, height)) {
+                lastFrameSeq = seq;
                 updateFpsCounter();
               }
             }
@@ -1062,10 +1078,10 @@ document.addEventListener('DOMContentLoaded', () => {
       } else if (resp.status === 304) {
         // Not modified: keep current frame
       } else if (resp.status === 503) {
-        await fallbackRefreshFrame();
+        await fallbackRefreshFrame(epoch);
       }
     } catch (_) {
-      await fallbackRefreshFrame();
+      await fallbackRefreshFrame(epoch);
     } finally {
       scanoutInFlight = false;
       if (isStreamActive && !binaryStreamActive && streamRafId === null) {
@@ -1074,18 +1090,15 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
-  function fallbackRefreshFrame() {
+  function fallbackRefreshFrame(epoch = scanoutEpoch) {
     return new Promise((resolve) => {
-      const orientParam = '';
+      if (epoch !== scanoutEpoch || binaryStreamActive) { resolve(); return; }
       const url = `/api/screen/frame?t=${Date.now()}&format=png`;
       const img = new Image();
       img.onload = () => {
         // The canvas is the single visible surface; the hidden legacy <img>
         // element is never fed so it cannot show broken-image alt text.
-        if (!((img.naturalWidth === 720 && img.naturalHeight === 1440)
-          || (img.naturalWidth === 1080 && img.naturalHeight === 2160)
-          || (img.naturalWidth === 360 && img.naturalHeight === 720)
-          || (img.naturalWidth === 1280 && img.naturalHeight === 720))) {
+        if (epoch !== scanoutEpoch || binaryStreamActive || !supportedScanoutGeometry(img.naturalWidth, img.naturalHeight)) {
           resolve();
           return;
         }
@@ -1126,6 +1139,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
   function stopScanoutStream() {
     isStreamActive = false;
+    scanoutEpoch++;
+    lastFrameSeq = 0;
+    transportFps = null;
+    drawStamps.length = 0;
     if (binaryStreamAbort) {
       binaryStreamAbort.abort();
       binaryStreamAbort = null;
@@ -1279,6 +1296,7 @@ document.addEventListener('DOMContentLoaded', () => {
     touchSurface.style.userSelect = 'none';
 
     const mapPoint = (clientX, clientY) => {
+      if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) return null;
       if (!hasLiveFrame || !liveScanoutCanvas || liveScanoutCanvas.style.display === 'none') return null;
       const rect = getGuestPointerRect();
       if (!rect) return null;
@@ -1320,6 +1338,7 @@ document.addEventListener('DOMContentLoaded', () => {
       downStartTime = performance.now();
       hasExceededSlop = false;
       lastSentX = point.x;
+      lastSentY = point.y;
       // Contract tokens: action: 'down', coords: 'portrait', action: 'move', coords: 'portrait', action: 'up', coords: 'portrait'
       sendGuestTouchEvent({ action: 'down', coords: point.coords, x: point.x, y: point.y, slot: 0 });
       updateVirtualTouch(ev.clientX, ev.clientY, true);
@@ -1404,15 +1423,22 @@ document.addEventListener('DOMContentLoaded', () => {
     touchSurface.addEventListener('pointercancel', (ev) => finishPointer(ev, 'cancel'));
     touchSurface.addEventListener('lostpointercapture', (ev) => finishPointer(ev, 'cancel'));
 
+    window.addEventListener('blur', () => {
+      if (activePointerId !== null) finishPointer({ pointerId: activePointerId, clientX: NaN, clientY: NaN }, 'cancel');
+    });
+
+    let wheelInFlight = false;
     touchSurface.addEventListener('wheel', (ev) => {
       ev.preventDefault();
+      if (!hasLiveFrame || isPointerDown || wheelInFlight || !ev.deltaY) return;
       const geometry = guestPointerGeometry();
       const x = Math.floor(geometry.width / 2);
       const startY = ev.deltaY > 0 ? Math.floor(geometry.height * 0.68) : Math.floor(geometry.height * 0.35);
       const endY = ev.deltaY > 0 ? Math.floor(geometry.height * 0.35) : Math.floor(geometry.height * 0.68);
+      wheelInFlight = true;
       sendGuestTouchEvent({
         action: 'swipe', coords: geometry.coords, x, y: startY, x2: x, y2: endY, steps: 5
-      });
+      }).finally(() => { wheelInFlight = false; });
       setTimeout(() => refreshScanoutFrame(true), 40);
     }, { passive: false });
   }
@@ -2577,8 +2603,10 @@ document.addEventListener('DOMContentLoaded', () => {
     let lastX = 0;
     let lastY = 0;
     let lastMoveTime = 0;
+    let padMoveInFlight = false;
 
     const mapPoint = (event) => {
+      if (!Number.isFinite(event.clientX) || !Number.isFinite(event.clientY)) return null;
       const rect = pad.getBoundingClientRect();
       if (!rect.width || !rect.height) return null;
       return {
@@ -2609,8 +2637,8 @@ document.addEventListener('DOMContentLoaded', () => {
       pad.style.background = 'rgba(16, 185, 129, 0.15)';
       try { pad.setPointerCapture(event.pointerId); } catch (_) {}
       sendGuestTouchEvent({ action: 'down', coords: 'portrait', x: point.x, y: point.y, slot: 1 })
-        .then(() => report('Contact down dispatched to guest.', true))
-        .catch(() => report('Guest rejected contact down.', false));
+        .then(result => report(result.success === true ? 'Contact down dispatched.' : 'Contact down dispatch failed.', result.success === true))
+        .catch(() => report('Contact down dispatch failed.', false));
     });
 
     pad.addEventListener('pointermove', (event) => {
@@ -2618,11 +2646,13 @@ document.addEventListener('DOMContentLoaded', () => {
       const point = mapPoint(event);
       if (!point) return;
       const now = performance.now();
-      if (now - lastMoveTime < 16 || (Math.abs(point.x - lastX) < 2 && Math.abs(point.y - lastY) < 2)) return;
+      if (padMoveInFlight || now - lastMoveTime < 16 || (Math.abs(point.x - lastX) < 2 && Math.abs(point.y - lastY) < 2)) return;
       lastMoveTime = now;
       lastX = point.x;
       lastY = point.y;
-      sendGuestTouchEvent({ action: 'move', coords: 'portrait', x: point.x, y: point.y, slot: 1 });
+      padMoveInFlight = true;
+      sendGuestTouchEvent({ action: 'move', coords: 'portrait', x: point.x, y: point.y, slot: 1 })
+        .finally(() => { padMoveInFlight = false; });
     });
 
     const finishContact = (event, action) => {
@@ -2632,14 +2662,17 @@ document.addEventListener('DOMContentLoaded', () => {
       pad.classList.remove('touch-active');
       pad.style.background = 'rgba(0,0,0,0.6)';
       sendGuestTouchEvent({ action, coords: 'portrait', x: point.x, y: point.y, slot: 1 })
-        .then(() => report(action === 'up' ? 'Contact released by guest.' : 'Contact cancelled by guest.', true))
-        .catch(() => report('Guest rejected contact ' + action + '.', false));
+        .then(result => report(`Contact ${action} ${result.success === true ? 'dispatched' : 'dispatch failed'}.`, result.success === true))
+        .catch(() => report('Contact ' + action + ' dispatch failed.', false));
     };
 
     pad.addEventListener('pointerup', (event) => finishContact(event, 'up'));
     pad.addEventListener('pointercancel', (event) => finishContact(event, 'cancel'));
     pad.addEventListener('lostpointercapture', (event) => {
       if (activePointer === event.pointerId) finishContact(event, 'cancel');
+    });
+    window.addEventListener('blur', () => {
+      if (activePointer !== null) finishContact({ pointerId: activePointer, clientX: NaN, clientY: NaN }, 'cancel');
     });
   }
   wireTouch();
