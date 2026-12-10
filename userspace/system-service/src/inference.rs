@@ -503,6 +503,36 @@ pub fn f32_cos(x: f32) -> f32 {
     }
 }
 
+/// Natural logarithm ln(x) for positive finite inputs.
+/// Returns NaN for x < 0 or non-finite inputs, and -inf for x == 0.0.
+pub fn f32_ln(x: f32) -> f32 {
+    if x.is_nan() || x < 0.0 {
+        return f32::NAN;
+    }
+    if x == 0.0 {
+        return f32::NEG_INFINITY;
+    }
+    if x.is_infinite() {
+        return f32::INFINITY;
+    }
+    let bits = x.to_bits();
+    let mut e = ((bits >> 23) & 0xff) as i32 - 127;
+    let mut y = f32::from_bits((bits & 0x007fffff) | 0x3f800000);
+    if y > 1.41421356 {
+        y *= 0.5;
+        e += 1;
+    }
+    let s = (y - 1.0) / (y + 1.0);
+    let s2 = s * s;
+    let poly = s * (2.0 + s2 * (2.0 / 3.0 + s2 * (2.0 / 5.0 + s2 * (2.0 / 7.0))));
+    (e as f32) * 0.69314718f32 + poly
+}
+
+/// Base-10 logarithm log10(x) for positive finite inputs.
+pub fn f32_log10(x: f32) -> f32 {
+    f32_ln(x) * 0.43429448f32
+}
+
 /// Approximate base^exp for RoPE frequencies.
 /// Returns NaN for non-finite inputs, base <= 0.0, or negative bases.
 pub fn f32_pow_approx(base: f32, exp: f32) -> f32 {
@@ -522,17 +552,7 @@ pub fn f32_pow_approx(base: f32, exp: f32) -> f32 {
     } else if (base - 1000000.0).abs() < 1.0 {
         13.81551056f32
     } else {
-        let bits = base.to_bits();
-        let mut e = ((bits >> 23) & 0xff) as i32 - 127;
-        let mut y = f32::from_bits((bits & 0x007fffff) | 0x3f800000);
-        if y > 1.41421356 {
-            y *= 0.5;
-            e += 1;
-        }
-        let s = (y - 1.0) / (y + 1.0);
-        let s2 = s * s;
-        let poly = s * (2.0 + s2 * (2.0 / 3.0 + s2 * (2.0 / 5.0 + s2 * (2.0 / 7.0))));
-        (e as f32) * 0.69314718f32 + poly
+        f32_ln(base)
     };
     f32_exp(exp * ln_base)
 }
@@ -3779,6 +3799,8 @@ pub struct KvCache {
     pub head_dim: usize,
     /// Positions written so far.
     pub len: usize,
+    /// Token IDs cached at positions `0..len` for multi-turn prefix reuse.
+    tokens: Vec<u32>,
     /// The declaration the rows were cut from, kept whole so every row address
     /// is answered by the file's own per-layer geometry and not by a uniform
     /// shape the file never stated.
@@ -3813,6 +3835,10 @@ impl KvCache {
             layer += 1;
         }
         layer_base[crate::gguf::MAX_PER_LAYER_GEOMETRY] = acc;
+        let mut tokens = Vec::new();
+        tokens
+            .try_reserve_exact(config.seq_len)
+            .map_err(|_| InferenceError::ScratchUnavailable)?;
         Ok(Self {
             k: zeros(floats)?,
             v: zeros(floats)?,
@@ -3823,6 +3849,7 @@ impl KvCache {
             num_kv_heads: config.num_kv_heads,
             head_dim: config.head_dim,
             len: 0,
+            tokens,
             geom: *config,
             layer_base,
             uniform_layer_floats: config
@@ -3925,6 +3952,51 @@ impl KvCache {
 
     pub fn reset(&mut self) {
         self.len = 0;
+        self.tokens.clear();
+    }
+
+    /// Returns whether this cache was cut for the exact model geometry in `config`.
+    pub fn matches_config(&self, config: &ModelConfig) -> bool {
+        self.geom == *config
+    }
+
+    /// Returns the contiguous cached token IDs currently valid in the KV cache.
+    pub fn cached_tokens(&self) -> &[u32] {
+        let valid = self.len.min(self.tokens.len());
+        &self.tokens[..valid]
+    }
+
+    /// Returns the number of leading tokens in `prompt_tokens` that match the
+    /// already-cached prefix in this KV cache.
+    pub fn common_prefix_len(&self, prompt_tokens: &[u32]) -> usize {
+        self.cached_tokens()
+            .iter()
+            .zip(prompt_tokens.iter())
+            .take_while(|(a, b)| a == b)
+            .count()
+    }
+
+    /// Truncates the valid KV-cache length to `new_len` positions.
+    pub fn truncate(&mut self, new_len: usize) {
+        let clamped = new_len.min(self.seq_len);
+        self.len = clamped;
+        if self.tokens.len() > clamped {
+            self.tokens.truncate(clamped);
+        }
+    }
+
+    /// Records that `token_id` was evaluated and cached at `pos`.
+    pub fn record_token(&mut self, pos: usize, token_id: u32) {
+        if pos < self.tokens.len() {
+            self.tokens[pos] = token_id;
+            self.tokens.truncate(pos + 1);
+        } else if pos == self.tokens.len() && self.tokens.len() < self.tokens.capacity() {
+            self.tokens.push(token_id);
+        } else if pos > self.tokens.len() {
+            // Non-contiguous write invalidates prefix tracking.
+            self.tokens.clear();
+        }
+        self.len = pos + 1;
     }
 }
 
@@ -4898,7 +4970,7 @@ pub fn forward_step(
         }
     }
 
-    kv_cache.len = pos + 1;
+    kv_cache.record_token(pos, token_id);
 
     // 5. The cap the file declares on its own logits.
     //
@@ -4920,6 +4992,49 @@ pub fn generate(
     prompt_tokens: &[u32],
     model: &ModelWeights,
     config: &ModelConfig,
+    max_new_tokens: usize,
+    temperature: f32,
+    is_cancelled: &impl Fn() -> bool,
+    on_token_generated: impl FnMut(u32) -> bool,
+) -> Result<usize, InferenceError> {
+    if prompt_tokens.is_empty() {
+        return Ok(0);
+    }
+    if model.output_weight.is_none()
+        && !(config.tied_output_head && matches!(model.token_embd, TokenEmbedding::Table { .. }))
+    {
+        return Err(InferenceError::ModelDeclaration("output.weight", None, 0));
+    }
+    // The budget is the first thing the run pays for: a model that does not fit
+    // is refused before a single byte is asked for, and the refusal names both
+    // numbers so the caller knows which one to change.
+    config.check_scratch_budget()?;
+    let mut scratch = Scratch::new(config)?;
+    let mut kv_cache = KvCache::new(config)?;
+    generate_with_kv_cache(
+        prompt_tokens,
+        model,
+        config,
+        &mut kv_cache,
+        &mut scratch,
+        max_new_tokens,
+        temperature,
+        is_cancelled,
+        on_token_generated,
+    )
+}
+
+/// Autoregressive token generation reusing an existing [`KvCache`] and [`Scratch`].
+///
+/// Reuses the longest matching token prefix already present in `kv_cache` (always
+/// evaluating at least the final prompt token so `scratch.logits` holds fresh
+/// next-token logits), then generates up to `max_new_tokens` tokens.
+pub fn generate_with_kv_cache(
+    prompt_tokens: &[u32],
+    model: &ModelWeights,
+    config: &ModelConfig,
+    kv_cache: &mut KvCache,
+    scratch: &mut Scratch,
     max_new_tokens: usize,
     temperature: f32,
     is_cancelled: &impl Fn() -> bool,
@@ -4945,14 +5060,12 @@ pub fn generate(
     {
         return Err(InferenceError::ModelDeclaration("output.weight", None, 0));
     }
-    // The budget is the first thing the run pays for: a model that does not fit
-    // is refused before a single byte is asked for, and the refusal names both
-    // numbers so the caller knows which one to change.
-    config.check_scratch_budget()?;
-    let mut scratch = Scratch::new(config)?;
-    let mut kv_cache = KvCache::new(config)?;
+    if !kv_cache.matches_config(config) {
+        return Err(InferenceError::BufferTooSmall);
+    }
+    scratch.fits(config)?;
 
-    // 1. Pre-fill prompt tokens.
+    // 1. Pre-fill prompt tokens, reusing any matching cached prefix.
     //
     // WHY an over-length prompt is refused rather than cut: dropping the tail
     // silently would report an answer to the whole prompt while the model only
@@ -4964,7 +5077,14 @@ pub fn generate(
         return Err(InferenceError::ContextLengthExceeded);
     }
     let prefill_len = prompt_tokens.len();
-    for pos in 0..prefill_len {
+    let mut reuse_len = kv_cache.common_prefix_len(prompt_tokens);
+    // Always run at least the final prompt token so `scratch.logits` is populated.
+    if reuse_len == prefill_len && reuse_len > 0 {
+        reuse_len -= 1;
+    }
+    kv_cache.truncate(reuse_len);
+
+    for pos in reuse_len..prefill_len {
         if is_cancelled() {
             return Err(InferenceError::Cancelled);
         }
@@ -4973,8 +5093,8 @@ pub fn generate(
             pos,
             model,
             config,
-            &mut kv_cache,
-            &mut scratch,
+            kv_cache,
+            scratch,
         )?;
     }
 
@@ -5003,8 +5123,8 @@ pub fn generate(
             cur_pos,
             model,
             config,
-            &mut kv_cache,
-            &mut scratch,
+            kv_cache,
+            scratch,
         )?;
 
         cur_pos += 1;
@@ -5086,6 +5206,386 @@ pub fn extract_embedding(
     pooled_normalised(&scratch.pooled[..dim], count, &mut out_embedding[..dim]);
 
     Ok(dim)
+}
+
+// -----------------------------------------------------------------------------
+// Speech Audio Front-End (Whisper ASR) & Vocoder Back-End (Kokoro TTS)
+// -----------------------------------------------------------------------------
+
+/// Strictly `#![no_std]`, zero-heap-allocation DSP primitives for Whisper ASR
+/// log-mel feature extraction and Kokoro TTS ISTFT overlap-add synthesis.
+pub mod speech {
+    use super::{f32_cos, f32_exp, f32_ln, f32_log10, f32_sin, f32_sqrt, InferenceError};
+
+    const TWO_PI_F32: f32 = 6.283185307179586f32;
+    const PI_F32: f32 = 3.141592653589793f32;
+
+    /// Whisper canonical input sample rate (16 kHz).
+    pub const WHISPER_SAMPLE_RATE: usize = 16_000;
+    /// Whisper STFT window length (25 ms at 16 kHz).
+    pub const WHISPER_N_FFT: usize = 400;
+    /// Whisper STFT hop length (10 ms at 16 kHz).
+    pub const WHISPER_HOP_LENGTH: usize = 160;
+    /// Whisper mel filterbank bin count.
+    pub const WHISPER_N_MELS: usize = 80;
+    /// Whisper positive-frequency DFT bins (`WHISPER_N_FFT / 2 + 1`).
+    pub const WHISPER_N_FREQS: usize = WHISPER_N_FFT / 2 + 1;
+
+    /// Kokoro 82M canonical output sample rate (24 kHz).
+    pub const KOKORO_SAMPLE_RATE: usize = 24_000;
+    /// Kokoro iSTFTNet FFT size.
+    pub const KOKORO_ISTFT_N_FFT: usize = 20;
+    /// Kokoro iSTFTNet hop length.
+    pub const KOKORO_ISTFT_HOP: usize = 5;
+    /// Kokoro iSTFTNet positive-frequency bins (`KOKORO_ISTFT_N_FFT / 2 + 1`).
+    pub const KOKORO_ISTFT_FREQS: usize = KOKORO_ISTFT_N_FFT / 2 + 1;
+
+    /// Converts signed 16-bit PCM samples into normalized `[-1.0, 1.0)` floats.
+    pub fn pcm16_to_f32_normalized(pcm: &[i16], out: &mut [f32]) -> usize {
+        let count = pcm.len().min(out.len());
+        for i in 0..count {
+            out[i] = (pcm[i] as f32) / 32768.0f32;
+        }
+        count
+    }
+
+    /// Converts normalized `[-1.0, 1.0]` float samples into clamped signed 16-bit PCM.
+    pub fn f32_to_pcm16(samples: &[f32], out_pcm: &mut [i16]) -> usize {
+        let count = samples.len().min(out_pcm.len());
+        for i in 0..count {
+            let clamped = samples[i].clamp(-1.0f32, 1.0f32);
+            let scaled = (clamped * 32767.0f32).clamp(-32768.0f32, 32767.0f32);
+            out_pcm[i] = scaled as i16;
+        }
+        count
+    }
+
+    /// Fills `out` with a periodic Hann window of length `N`.
+    pub fn hann_window_periodic<const N: usize>(out: &mut [f32; N]) {
+        if N == 0 {
+            return;
+        }
+        let inv_n = TWO_PI_F32 / (N as f32);
+        for (n, slot) in out.iter_mut().enumerate() {
+            *slot = 0.5f32 * (1.0f32 - f32_cos(inv_n * (n as f32)));
+        }
+    }
+
+    /// Computes the Whisper 400-point periodic Hann window.
+    pub fn hann_window_400(out: &mut [f32; WHISPER_N_FFT]) {
+        hann_window_periodic(out);
+    }
+
+    /// Computes the Kokoro 20-point periodic Hann window.
+    pub fn hann_window_20(out: &mut [f32; KOKORO_ISTFT_N_FFT]) {
+        hann_window_periodic(out);
+    }
+
+    /// Computes the real-input DFT power spectrum `|X[k]|^2` for one windowed
+    /// Whisper frame without heap allocation.
+    pub fn stft_power_frame(
+        frame: &[f32; WHISPER_N_FFT],
+        window: &[f32; WHISPER_N_FFT],
+        power_out: &mut [f32; WHISPER_N_FREQS],
+    ) {
+        let mut windowed = [0.0f32; WHISPER_N_FFT];
+        for i in 0..WHISPER_N_FFT {
+            windowed[i] = frame[i] * window[i];
+        }
+        let base_angle = TWO_PI_F32 / (WHISPER_N_FFT as f32);
+        for k in 0..WHISPER_N_FREQS {
+            let k_angle = base_angle * (k as f32);
+            let mut re = 0.0f32;
+            let mut im = 0.0f32;
+            for n in 0..WHISPER_N_FFT {
+                let angle = k_angle * (n as f32);
+                let w = windowed[n];
+                re += w * f32_cos(angle);
+                im -= w * f32_sin(angle);
+            }
+            power_out[k] = re * re + im * im;
+        }
+    }
+
+    /// Converts frequency in Hz to the Slaney mel scale (matching Whisper/librosa).
+    pub fn hz_to_mel_slaney(hz: f32) -> f32 {
+        const F_SP: f32 = 200.0f32 / 3.0f32;
+        const MIN_LOG_HZ: f32 = 1000.0f32;
+        const MIN_LOG_MEL: f32 = MIN_LOG_HZ / F_SP;
+        const LOG_STEP: f32 = 0.068751775f32; // ln(6.4) / 27.0
+        if hz >= MIN_LOG_HZ {
+            MIN_LOG_MEL + f32_ln(hz / MIN_LOG_HZ) / LOG_STEP
+        } else {
+            hz / F_SP
+        }
+    }
+
+    /// Converts Slaney mel value back to frequency in Hz.
+    pub fn mel_to_hz_slaney(mel: f32) -> f32 {
+        const F_SP: f32 = 200.0f32 / 3.0f32;
+        const MIN_LOG_HZ: f32 = 1000.0f32;
+        const MIN_LOG_MEL: f32 = MIN_LOG_HZ / F_SP;
+        const LOG_STEP: f32 = 0.068751775f32; // ln(6.4) / 27.0
+        if mel >= MIN_LOG_MEL {
+            MIN_LOG_HZ * f32_exp(LOG_STEP * (mel - MIN_LOG_MEL))
+        } else {
+            mel * F_SP
+        }
+    }
+
+    /// Computes one 80-bin Slaney log10-mel frame for Whisper ASR.
+    pub fn compute_whisper_log_mel_frame(
+        frame: &[f32; WHISPER_N_FFT],
+        window: &[f32; WHISPER_N_FFT],
+        mel_out: &mut [f32; WHISPER_N_MELS],
+    ) {
+        let mut power = [0.0f32; WHISPER_N_FREQS];
+        stft_power_frame(frame, window, &mut power);
+
+        let mel_min = hz_to_mel_slaney(0.0f32);
+        let mel_max = hz_to_mel_slaney((WHISPER_SAMPLE_RATE as f32) * 0.5f32);
+        let mel_span = mel_max - mel_min;
+        let denom_mels = (WHISPER_N_MELS + 1) as f32;
+        let hz_per_bin = (WHISPER_SAMPLE_RATE as f32) / (WHISPER_N_FFT as f32);
+
+        for m in 0..WHISPER_N_MELS {
+            let f_low = mel_to_hz_slaney(mel_min + mel_span * (m as f32) / denom_mels);
+            let f_center = mel_to_hz_slaney(mel_min + mel_span * ((m + 1) as f32) / denom_mels);
+            let f_high = mel_to_hz_slaney(mel_min + mel_span * ((m + 2) as f32) / denom_mels);
+            let enorm = 2.0f32 / (f_high - f_low).max(1e-6f32);
+            let rising_span = (f_center - f_low).max(1e-6f32);
+            let falling_span = (f_high - f_center).max(1e-6f32);
+
+            let mut energy = 0.0f32;
+            for (k, &p) in power.iter().enumerate() {
+                let freq = (k as f32) * hz_per_bin;
+                if freq > f_low && freq < f_high {
+                    let up = (freq - f_low) / rising_span;
+                    let down = (f_high - freq) / falling_span;
+                    let w = up.min(down).max(0.0f32) * enorm;
+                    energy += w * p;
+                }
+            }
+            mel_out[m] = f32_log10(energy.max(1e-10f32));
+        }
+    }
+
+    /// Applies Whisper's dynamic-range clamping (`max - 8.0`) and `(x + 4.0) / 4.0`
+    /// normalization across a log-mel spectrogram buffer.
+    pub fn whisper_normalize_log_mel(mels: &mut [f32]) {
+        if mels.is_empty() {
+            return;
+        }
+        let mut max_val = mels[0];
+        for &v in mels.iter().skip(1) {
+            if v > max_val {
+                max_val = v;
+            }
+        }
+        let floor = max_val - 8.0f32;
+        for v in mels.iter_mut() {
+            *v = (v.max(floor) + 4.0f32) * 0.25f32;
+        }
+    }
+
+    /// Reconstructs one Kokoro iSTFTNet time-domain frame (`N = 20, hop = 5`)
+    /// from magnitude and phase spectra and overlap-adds it into `out_pcm` and
+    /// squared-window `norm_buf`.
+    pub fn istft_frame_overlap_add(
+        mag: &[f32; KOKORO_ISTFT_FREQS],
+        phase: &[f32; KOKORO_ISTFT_FREQS],
+        window: &[f32; KOKORO_ISTFT_N_FFT],
+        frame_idx: usize,
+        out_pcm: &mut [f32],
+        norm_buf: &mut [f32],
+    ) -> Result<(), InferenceError> {
+        let start = frame_idx
+            .checked_mul(KOKORO_ISTFT_HOP)
+            .ok_or(InferenceError::BufferTooSmall)?;
+        let end = start
+            .checked_add(KOKORO_ISTFT_N_FFT)
+            .ok_or(InferenceError::BufferTooSmall)?;
+        if out_pcm.len() < end || norm_buf.len() < end {
+            return Err(InferenceError::BufferTooSmall);
+        }
+
+        let inv_n = 1.0f32 / (KOKORO_ISTFT_N_FFT as f32);
+        let base_angle = TWO_PI_F32 * inv_n;
+        let nyq_idx = KOKORO_ISTFT_FREQS - 1;
+
+        for n in 0..KOKORO_ISTFT_N_FFT {
+            let mut sum = mag[0] * f32_cos(phase[0]);
+            for k in 1..nyq_idx {
+                let angle = phase[k] + base_angle * ((k * n) as f32);
+                sum += 2.0f32 * mag[k] * f32_cos(angle);
+            }
+            sum += mag[nyq_idx] * f32_cos(phase[nyq_idx] + PI_F32 * (n as f32));
+
+            let w = window[n];
+            out_pcm[start + n] += sum * inv_n * w;
+            norm_buf[start + n] += w * w;
+        }
+        Ok(())
+    }
+
+    /// Normalizes overlap-added ISTFT audio by the accumulated squared window and
+    /// clamps samples to `[-1.0, 1.0]`.
+    pub fn finalize_istft_audio(out_pcm: &mut [f32], norm_buf: &[f32]) {
+        let count = out_pcm.len().min(norm_buf.len());
+        for i in 0..count {
+            let denom = norm_buf[i];
+            if denom > 1e-8f32 {
+                out_pcm[i] = (out_pcm[i] / denom).clamp(-1.0f32, 1.0f32);
+            } else {
+                out_pcm[i] = 0.0f32;
+            }
+        }
+    }
+
+    /// Detects the active speech span `(start_sample, end_sample)` in normalized
+    /// audio using sliding-window RMS energy and a minimum consecutive active
+    /// frame count. Returns `None` for silence or undersized inputs.
+    pub fn detect_voice_activity(
+        samples: &[f32],
+        frame_len: usize,
+        hop_len: usize,
+        rms_threshold: f32,
+        min_active_frames: usize,
+    ) -> Option<(usize, usize)> {
+        if frame_len == 0 || hop_len == 0 || samples.len() < frame_len {
+            return None;
+        }
+        let required = min_active_frames.max(1);
+        let inv_len = 1.0f32 / (frame_len as f32);
+        let mut consecutive = 0usize;
+        let mut run_start = 0usize;
+        let mut detected_start: Option<usize> = None;
+        let mut detected_end = 0usize;
+
+        let mut start = 0usize;
+        while start + frame_len <= samples.len() {
+            let mut sum_sq = 0.0f32;
+            for &s in &samples[start..start + frame_len] {
+                sum_sq += s * s;
+            }
+            let rms = f32_sqrt(sum_sq * inv_len);
+            if rms >= rms_threshold {
+                if consecutive == 0 {
+                    run_start = start;
+                }
+                consecutive += 1;
+                if consecutive >= required {
+                    if detected_start.is_none() {
+                        detected_start = Some(run_start);
+                    }
+                    detected_end = start + frame_len;
+                }
+            } else {
+                consecutive = 0;
+            }
+            start += hop_len;
+        }
+
+        detected_start.map(|s| (s, detected_end))
+    }
+
+    /// Extracts a multi-frame Whisper 80-bin log-mel spectrogram from normalized
+    /// 16 kHz audio into `mel_frames_out`, applying utterance-wide dynamic-range
+    /// clamping and normalization. Returns the number of frames written.
+    pub fn extract_whisper_mel_spectrogram(
+        samples: &[f32],
+        mel_frames_out: &mut [[f32; WHISPER_N_MELS]],
+    ) -> Result<usize, InferenceError> {
+        if samples.len() < WHISPER_N_FFT || mel_frames_out.is_empty() {
+            return Ok(0);
+        }
+        let mut window = [0.0f32; WHISPER_N_FFT];
+        hann_window_400(&mut window);
+
+        let mut frame = [0.0f32; WHISPER_N_FFT];
+        let mut num_frames = 0usize;
+        let mut start = 0usize;
+        while start + WHISPER_N_FFT <= samples.len() && num_frames < mel_frames_out.len() {
+            frame.copy_from_slice(&samples[start..start + WHISPER_N_FFT]);
+            compute_whisper_log_mel_frame(&frame, &window, &mut mel_frames_out[num_frames]);
+            num_frames += 1;
+            start += WHISPER_HOP_LENGTH;
+        }
+
+        if num_frames == 0 {
+            return Ok(0);
+        }
+
+        let mut max_val = mel_frames_out[0][0];
+        for mels in &mel_frames_out[..num_frames] {
+            for &v in mels {
+                if v > max_val {
+                    max_val = v;
+                }
+            }
+        }
+        let floor = max_val - 8.0f32;
+        for mels in &mut mel_frames_out[..num_frames] {
+            for v in mels.iter_mut() {
+                *v = (v.max(floor) + 4.0f32) * 0.25f32;
+            }
+        }
+
+        Ok(num_frames)
+    }
+
+    /// Synthesizes Kokoro 24 kHz PCM16 audio from per-frame STFT magnitude and
+    /// phase spectra using overlap-add ISTFT (`N = 20, hop = 5`) without heap
+    /// allocation. Returns the number of PCM16 samples written.
+    pub fn synthesize_kokoro_pcm16(
+        magnitudes: &[[f32; KOKORO_ISTFT_FREQS]],
+        phases: &[[f32; KOKORO_ISTFT_FREQS]],
+        float_scratch: &mut [f32],
+        norm_scratch: &mut [f32],
+        pcm16_out: &mut [i16],
+    ) -> Result<usize, InferenceError> {
+        if magnitudes.len() != phases.len() {
+            return Err(InferenceError::BufferTooSmall);
+        }
+        if magnitudes.is_empty() {
+            return Ok(0);
+        }
+        let total_samples = (magnitudes.len() - 1)
+            .checked_mul(KOKORO_ISTFT_HOP)
+            .and_then(|v| v.checked_add(KOKORO_ISTFT_N_FFT))
+            .ok_or(InferenceError::BufferTooSmall)?;
+        if float_scratch.len() < total_samples
+            || norm_scratch.len() < total_samples
+            || pcm16_out.len() < total_samples
+        {
+            return Err(InferenceError::BufferTooSmall);
+        }
+
+        float_scratch[..total_samples].fill(0.0f32);
+        norm_scratch[..total_samples].fill(0.0f32);
+
+        let mut window = [0.0f32; KOKORO_ISTFT_N_FFT];
+        hann_window_20(&mut window);
+
+        for (frame_idx, (mag, phase)) in magnitudes.iter().zip(phases.iter()).enumerate() {
+            istft_frame_overlap_add(
+                mag,
+                phase,
+                &window,
+                frame_idx,
+                &mut float_scratch[..total_samples],
+                &mut norm_scratch[..total_samples],
+            )?;
+        }
+        finalize_istft_audio(
+            &mut float_scratch[..total_samples],
+            &norm_scratch[..total_samples],
+        );
+        Ok(f32_to_pcm16(
+            &float_scratch[..total_samples],
+            &mut pcm16_out[..total_samples],
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -9062,6 +9562,409 @@ pub mod tests {
             out_again, out,
             "the same prompt answered differently the second time it was asked"
         );
+    }
+
+    #[test]
+    fn test_kv_cache_prefix_reuse_matches_cold_generation() {
+        let fixture = LittleModel::new();
+        let config = LittleModel::config();
+        let blocks = [Some(fixture.layer())];
+        let model = fixture.weights(&blocks);
+        let (mut scratch, mut kv_cache) = fit(&config);
+
+        let prompt_turn1 = [crate::tokenizer::TOKEN_BOS, 261];
+        let mut turn1_out = Vec::new();
+        let gen1 = generate_with_kv_cache(
+            &prompt_turn1,
+            &model,
+            &config,
+            &mut kv_cache,
+            &mut scratch,
+            2,
+            0.0,
+            &|| false,
+            |tok| {
+                turn1_out.push(tok);
+                true
+            },
+        )
+        .expect("turn 1 generation succeeds");
+        assert!(gen1 > 0);
+        assert!(kv_cache.cached_tokens().starts_with(&prompt_turn1));
+        assert_eq!(kv_cache.cached_tokens().len(), kv_cache.len);
+
+        // Extend the cached prefix with a new user turn token.
+        let mut prompt_turn2 = Vec::from(kv_cache.cached_tokens());
+        prompt_turn2.push(10);
+        assert_eq!(
+            kv_cache.common_prefix_len(&prompt_turn2),
+            kv_cache.cached_tokens().len()
+        );
+
+        let mut warm_out = Vec::new();
+        generate_with_kv_cache(
+            &prompt_turn2,
+            &model,
+            &config,
+            &mut kv_cache,
+            &mut scratch,
+            3,
+            0.0,
+            &|| false,
+            |tok| {
+                warm_out.push(tok);
+                true
+            },
+        )
+        .expect("turn 2 warm generation succeeds");
+
+        let mut cold_out = Vec::new();
+        generate(
+            &prompt_turn2,
+            &model,
+            &config,
+            3,
+            0.0,
+            &|| false,
+            |tok| {
+                cold_out.push(tok);
+                true
+            },
+        )
+        .expect("turn 2 cold generation succeeds");
+        assert_eq!(warm_out, cold_out);
+
+        // Re-running the exact same prompt reuses all but the last prompt token.
+        let mut repeat_out = Vec::new();
+        generate_with_kv_cache(
+            &prompt_turn2,
+            &model,
+            &config,
+            &mut kv_cache,
+            &mut scratch,
+            3,
+            0.0,
+            &|| false,
+            |tok| {
+                repeat_out.push(tok);
+                true
+            },
+        )
+        .expect("repeat prompt warm generation succeeds");
+        assert_eq!(repeat_out, cold_out);
+    }
+
+    #[test]
+    fn test_kv_cache_divergence_truncates_and_matches_cold_generation() {
+        let fixture = LittleModel::new();
+        let config = LittleModel::config();
+        let blocks = [Some(fixture.layer())];
+        let model = fixture.weights(&blocks);
+        let (mut scratch, mut kv_cache) = fit(&config);
+
+        let initial = [crate::tokenizer::TOKEN_BOS, 261, 10];
+        generate_with_kv_cache(
+            &initial,
+            &model,
+            &config,
+            &mut kv_cache,
+            &mut scratch,
+            1,
+            0.0,
+            &|| false,
+            |_| true,
+        )
+        .expect("initial generation succeeds");
+
+        let divergent = [crate::tokenizer::TOKEN_BOS, 261, 42];
+        assert_eq!(kv_cache.common_prefix_len(&divergent), 2);
+
+        let mut warm_out = Vec::new();
+        generate_with_kv_cache(
+            &divergent,
+            &model,
+            &config,
+            &mut kv_cache,
+            &mut scratch,
+            2,
+            0.0,
+            &|| false,
+            |tok| {
+                warm_out.push(tok);
+                true
+            },
+        )
+        .expect("divergent warm generation succeeds");
+        assert_eq!(&kv_cache.cached_tokens()[..3], &divergent);
+
+        let mut cold_out = Vec::new();
+        generate(
+            &divergent,
+            &model,
+            &config,
+            2,
+            0.0,
+            &|| false,
+            |tok| {
+                cold_out.push(tok);
+                true
+            },
+        )
+        .expect("divergent cold generation succeeds");
+        assert_eq!(warm_out, cold_out);
+
+        kv_cache.reset();
+        assert_eq!(kv_cache.len, 0);
+        assert!(kv_cache.cached_tokens().is_empty());
+    }
+
+    #[test]
+    fn test_generate_with_kv_cache_refuses_mismatched_config() {
+        let fixture = LittleModel::new();
+        let config = LittleModel::config();
+        let blocks = [Some(fixture.layer())];
+        let model = fixture.weights(&blocks);
+        let (mut scratch, mut kv_cache) = fit(&config);
+
+        let mut mismatched = config;
+        mismatched.sliding_window = Some(8);
+        let err = generate_with_kv_cache(
+            &[crate::tokenizer::TOKEN_BOS],
+            &model,
+            &mismatched,
+            &mut kv_cache,
+            &mut scratch,
+            1,
+            0.0,
+            &|| false,
+            |_| true,
+        )
+        .unwrap_err();
+        assert_eq!(err, InferenceError::BufferTooSmall);
+    }
+
+    #[test]
+    fn test_f32_ln_and_log10_accuracy() {
+        assert!((f32_ln(1.0) - 0.0).abs() < 1e-6);
+        assert!((f32_ln(2.7182818) - 1.0).abs() < 1e-4);
+        assert!((f32_log10(1.0) - 0.0).abs() < 1e-6);
+        assert!((f32_log10(10.0) - 1.0).abs() < 1e-4);
+        assert!((f32_log10(1000.0) - 3.0).abs() < 1e-3);
+        assert!(f32_ln(-1.0).is_nan());
+        assert_eq!(f32_ln(0.0), f32::NEG_INFINITY);
+    }
+
+    #[test]
+    fn test_whisper_hann_and_stft_power_detects_tone_bin() {
+        let mut window = [0.0f32; speech::WHISPER_N_FFT];
+        speech::hann_window_400(&mut window);
+        assert!(window[0].abs() < 1e-6);
+        assert!((window[speech::WHISPER_N_FFT / 2] - 1.0).abs() < 1e-5);
+
+        // Pure tone at bin k = 10 (400 Hz at 16 kHz / 400-pt FFT).
+        let mut frame = [0.0f32; speech::WHISPER_N_FFT];
+        let angle_step = 2.0 * core::f32::consts::PI * 10.0 / (speech::WHISPER_N_FFT as f32);
+        for (n, slot) in frame.iter_mut().enumerate() {
+            *slot = f32_cos(angle_step * (n as f32));
+        }
+
+        let mut power = [0.0f32; speech::WHISPER_N_FREQS];
+        speech::stft_power_frame(&frame, &window, &mut power);
+
+        let (peak_bin, &peak_power) = power
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .unwrap();
+        assert_eq!(peak_bin, 10);
+        assert!(peak_power > 1000.0);
+        assert!(power[50] < 1.0);
+    }
+
+    #[test]
+    fn test_whisper_log_mel_frame_and_normalization_deterministic() {
+        let mut window = [0.0f32; speech::WHISPER_N_FFT];
+        speech::hann_window_400(&mut window);
+
+        let mut pcm = [0i16; speech::WHISPER_N_FFT];
+        for (n, slot) in pcm.iter_mut().enumerate() {
+            let s = f32_sin(2.0 * core::f32::consts::PI * 1000.0 * (n as f32) / 16_000.0);
+            *slot = (s * 16384.0) as i16;
+        }
+        let mut frame = [0.0f32; speech::WHISPER_N_FFT];
+        assert_eq!(
+            speech::pcm16_to_f32_normalized(&pcm, &mut frame),
+            speech::WHISPER_N_FFT
+        );
+
+        let mut mel_a = [0.0f32; speech::WHISPER_N_MELS];
+        let mut mel_b = [0.0f32; speech::WHISPER_N_MELS];
+        speech::compute_whisper_log_mel_frame(&frame, &window, &mut mel_a);
+        speech::compute_whisper_log_mel_frame(&frame, &window, &mut mel_b);
+        assert_eq!(mel_a, mel_b);
+
+        speech::whisper_normalize_log_mel(&mut mel_a);
+        for &v in &mel_a {
+            assert!(v.is_finite());
+        }
+        let max_norm = mel_a.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let min_norm = mel_a.iter().copied().fold(f32::INFINITY, f32::min);
+        assert!(max_norm - min_norm <= 2.0 + 1e-5);
+    }
+
+    #[test]
+    fn test_kokoro_istft_overlap_add_reconstructs_dc_and_pcm16_roundtrip() {
+        let mut window = [0.0f32; speech::KOKORO_ISTFT_N_FFT];
+        speech::hann_window_20(&mut window);
+
+        let mut mag = [0.0f32; speech::KOKORO_ISTFT_FREQS];
+        let phase = [0.0f32; speech::KOKORO_ISTFT_FREQS];
+        // Constant DC signal of amplitude 0.5 has X[0] = 0.5 * N = 10.0.
+        mag[0] = 0.5 * (speech::KOKORO_ISTFT_N_FFT as f32);
+
+        let frames = 8usize;
+        let total_samples = (frames - 1) * speech::KOKORO_ISTFT_HOP + speech::KOKORO_ISTFT_N_FFT;
+        let mut out_pcm = [0.0f32; 64];
+        let mut norm_buf = [0.0f32; 64];
+
+        for frame_idx in 0..frames {
+            speech::istft_frame_overlap_add(
+                &mag,
+                &phase,
+                &window,
+                frame_idx,
+                &mut out_pcm[..total_samples],
+                &mut norm_buf[..total_samples],
+            )
+            .expect("overlap-add fits");
+        }
+        speech::finalize_istft_audio(&mut out_pcm[..total_samples], &norm_buf[..total_samples]);
+
+        // For an unwindowed DC spectrum of amplitude 0.5 and 75%-overlap Hann
+        // windows (sum(w) = 2.0, sum(w^2) = 1.5), standard squared-window
+        // overlap-add yields 0.5 * (2.0 / 1.5) = 2/3 in the interior.
+        let expected = 2.0f32 / 3.0f32;
+        for sample in &out_pcm[15..35] {
+            assert!((*sample - expected).abs() < 1e-4, "sample was {}", sample);
+        }
+
+        let mut pcm16 = [0i16; 64];
+        let written = speech::f32_to_pcm16(&out_pcm[..total_samples], &mut pcm16);
+        assert_eq!(written, total_samples);
+        assert!((pcm16[20] - 21844).abs() <= 1);
+
+        // Undersized output buffer is refused cleanly.
+        let mut tiny = [0.0f32; 4];
+        let mut tiny_norm = [0.0f32; 4];
+        assert_eq!(
+            speech::istft_frame_overlap_add(&mag, &phase, &window, 0, &mut tiny, &mut tiny_norm),
+            Err(InferenceError::BufferTooSmall)
+        );
+    }
+
+    #[test]
+    fn test_speech_detect_voice_activity_distinguishes_speech_from_silence() {
+        let silence = [0.0f32; 800];
+        assert_eq!(
+            speech::detect_voice_activity(&silence, 160, 80, 0.05, 2),
+            None
+        );
+
+        // Single-frame transient spike must not trigger when min_active_frames = 2.
+        let mut spike = [0.0f32; 800];
+        for s in &mut spike[160..320] {
+            *s = 0.5;
+        }
+        assert_eq!(
+            speech::detect_voice_activity(&spike, 160, 160, 0.05, 2),
+            None
+        );
+
+        // Sustained tone burst in [160..640) triggers VAD within that active region.
+        let mut utterance = [0.0f32; 960];
+        for (i, slot) in utterance[160..640].iter_mut().enumerate() {
+            *slot = 0.4 * f32_sin(2.0 * core::f32::consts::PI * 440.0 * (i as f32) / 16_000.0);
+        }
+        let span = speech::detect_voice_activity(&utterance, 160, 80, 0.05, 2)
+            .expect("speech burst detected");
+        assert!(span.0 >= 80 && span.0 <= 240, "start was {}", span.0);
+        assert!(span.1 >= 560 && span.1 <= 720, "end was {}", span.1);
+    }
+
+    #[test]
+    fn test_speech_extract_whisper_mel_spectrogram_multi_frame_and_normalized() {
+        // 720 samples at 16 kHz -> (720 - 400) / 160 + 1 = 3 frames.
+        let mut audio = [0.0f32; 720];
+        for (i, slot) in audio.iter_mut().enumerate() {
+            *slot = 0.5 * f32_sin(2.0 * core::f32::consts::PI * 1000.0 * (i as f32) / 16_000.0);
+        }
+        let mut mels = [[0.0f32; speech::WHISPER_N_MELS]; 4];
+        let frames = speech::extract_whisper_mel_spectrogram(&audio, &mut mels)
+            .expect("mel spectrogram extraction succeeds");
+        assert_eq!(frames, 3);
+
+        // Normalized Whisper range: global max maps to (max + 4) / 4, and
+        // clamped floor (max - 8) keeps spread <= 2.0 across all frames.
+        let mut global_max = f32::NEG_INFINITY;
+        let mut global_min = f32::INFINITY;
+        for frame in &mels[..frames] {
+            for &v in frame {
+                assert!(v.is_finite());
+                if v > global_max {
+                    global_max = v;
+                }
+                if v < global_min {
+                    global_min = v;
+                }
+            }
+        }
+        assert!(global_max - global_min <= 2.0 + 1e-5);
+        // 1 kHz sits at Slaney mel 15.0 (~bin 26 of 80 at 8 kHz Nyquist).
+        assert!(mels[1][26] > mels[1][79]);
+    }
+
+    #[test]
+    fn test_speech_synthesize_kokoro_pcm16_synthesizes_real_tone_energy() {
+        // Synthesize a harmonic tone at bin k = 2 (2400 Hz at 24 kHz / 20-pt FFT).
+        let frames = 10usize;
+        let mut mags = [[0.0f32; speech::KOKORO_ISTFT_FREQS]; 10];
+        let mut phases = [[0.0f32; speech::KOKORO_ISTFT_FREQS]; 10];
+        for frame_idx in 0..frames {
+            // Mag = 0.25 * N / 2 = 2.5 on k = 2 produces real cosine amplitude ~0.25.
+            mags[frame_idx][2] = 2.5f32;
+            // Advance phase per hop (5 samples * 2*pi*2 / 20 = pi) so frames stay coherent.
+            phases[frame_idx][2] = (frame_idx as f32) * core::f32::consts::PI;
+        }
+        let total = (frames - 1) * speech::KOKORO_ISTFT_HOP + speech::KOKORO_ISTFT_N_FFT;
+        let mut float_scratch = [0.0f32; 128];
+        let mut norm_scratch = [0.0f32; 128];
+        let mut pcm16 = [0i16; 128];
+
+        let written = speech::synthesize_kokoro_pcm16(
+            &mags,
+            &phases,
+            &mut float_scratch,
+            &mut norm_scratch,
+            &mut pcm16,
+        )
+        .expect("kokoro synthesis succeeds");
+        assert_eq!(written, total);
+
+        // Verify real non-zero audio energy and sign-alternating waveform.
+        let mut energy: i64 = 0;
+        let mut min_s = i16::MAX;
+        let mut max_s = i16::MIN;
+        for &s in &pcm16[..written] {
+            energy += (s as i64) * (s as i64);
+            if s < min_s {
+                min_s = s;
+            }
+            if s > max_s {
+                max_s = s;
+            }
+        }
+        assert!(energy > 1_000_000, "energy was {}", energy);
+        assert!(max_s > 4000 && min_s < -4000, "range was {}..{}", min_s, max_s);
     }
 }
 

@@ -736,7 +736,7 @@ pub const NATIVE_GGUF_INFO: BackendInfo = BackendInfo {
     // declares that architecture is one this backend can run rather than one
     // it must refuse. The name is the file's own `general.architecture`
     // string, not a label this platform invented for it.
-    architectures: &["gemma2", "gemma4", "gemma-embedding"],
+    architectures: &["gemma2", "gemma4", "gemma-embedding", "gemma-embedding2"],
     quantizations: &[
         Quantization::F32,
         Quantization::F16,
@@ -1562,22 +1562,14 @@ impl InferenceBackend for NativeGgufBackend {
         let source_path = core::str::from_utf8(&model.source[..model.source_len])
             .map_err(|_| BackendError::InvalidModel)?;
 
-        let token_ids: alloc::vec::Vec<u32>;
-        let tokens_slice: &[u32] = if input.len() >= 4 && input.len() % 4 == 0 {
-            unsafe {
-                core::slice::from_raw_parts(input.as_ptr() as *const u32, input.len() / 4)
-            }
-        } else {
-            let text = core::str::from_utf8(input).map_err(|_| BackendError::InvalidModel)?;
-            let tokenizer = crate::get_or_build_resident_tokenizer(source_path)
-                .map_err(|_| BackendError::InvalidModel)?;
-            let mut ids = alloc::vec::Vec::new();
-            ids.resize(512, 0u32);
-            let n = tokenizer.encode(text.as_bytes(), &mut ids).map_err(|_| BackendError::InvalidModel)?;
-            ids.truncate(n);
-            token_ids = ids;
-            &token_ids[..]
-        };
+        let text = core::str::from_utf8(input).map_err(|_| BackendError::InvalidModel)?;
+        let tokenizer = crate::get_or_build_resident_tokenizer(source_path)
+            .map_err(|_| BackendError::InvalidModel)?;
+        let mut token_ids = alloc::vec::Vec::new();
+        token_ids.resize(512, 0u32);
+        let n = tokenizer.encode(text.as_bytes(), &mut token_ids).map_err(|_| BackendError::InvalidModel)?;
+        token_ids.truncate(n);
+        let tokens_slice = &token_ids[..];
 
         match crate::run_installed_embedding(source_path, tokens_slice, output) {
             Ok(report) => Ok(report.hidden_dim),
@@ -1614,6 +1606,11 @@ impl InferenceBackend for NativeGgufBackend {
     fn unload_model(&mut self, model_handle: u64) -> Result<(), BackendError> {
         let rec = self.models.iter_mut().find(|m| m.active && m.handle == model_handle)
             .ok_or(BackendError::InvalidModel)?;
+        if let Ok(source_path) = core::str::from_utf8(&rec.source[..rec.source_len]) {
+            if crate::get_resident_model_cache(source_path).is_some() {
+                crate::invalidate_resident_model_cache();
+            }
+        }
         *rec = LoadedModelRecord::default();
         for s in &mut self.sessions {
             if s.active && s.model_handle == model_handle {
@@ -2102,6 +2099,11 @@ impl InferenceBackend for NativeLiteRtLmBackend {
     fn unload_model(&mut self, model_handle: u64) -> Result<(), BackendError> {
         let rec = self.models.iter_mut().find(|m| m.active && m.handle == model_handle)
             .ok_or(BackendError::InvalidModel)?;
+        if let Ok(source_path) = core::str::from_utf8(&rec.source[..rec.source_len]) {
+            if crate::get_resident_model_cache(source_path).is_some() {
+                crate::invalidate_resident_model_cache();
+            }
+        }
         *rec = LoadedModelRecord::default();
         for s in &mut self.sessions {
             if s.active && s.model_handle == model_handle {
@@ -2633,6 +2635,29 @@ memory.runtime_overhead=12000000\n";
             .result,
             Err(ProbeFailure::Tokenizer)
         );
+        assert_eq!(
+            probe_backend(
+                NATIVE_GGUF_INFO,
+                &ModelManifest {
+                    architecture: "gemma4",
+                    ..native
+                }
+            )
+            .result,
+            Ok(())
+        );
+        assert_eq!(
+            probe_backend(
+                NATIVE_GGUF_INFO,
+                &ModelManifest {
+                    architecture: "gemma-embedding2",
+                    capabilities: CapabilitySet::TEXT_EMBEDDING,
+                    ..native
+                }
+            )
+            .result,
+            Ok(())
+        );
     }
 
     #[test]
@@ -3071,5 +3096,48 @@ memory.runtime_overhead=12000000\n";
         };
         let probe = backend.probe_model(&manifest_valid);
         assert_eq!(probe.result, Ok(()));
+    }
+
+    #[test]
+    fn native_gguf_embed_rejects_invalid_utf8_and_handles_four_byte_aligned_text() {
+        let mut backend = NativeGgufBackend::new();
+        let manifest = ModelManifest {
+            id: "org.interos.embed-test",
+            display_name: "Embed Test",
+            source: "",
+            revision: "1",
+            sha256: [0x11u8; 32],
+            artifact_bytes: 1024,
+            format: ModelFormat::Gguf,
+            architecture: "gemma-embedding2",
+            quantization: Quantization::F16,
+            tokenizer: "embedded",
+            required_hardware: HardwareBackend::Cpu,
+            capabilities: CapabilitySet::TEXT_EMBEDDING,
+            resources: ResourceEstimate {
+                model_weights: 100,
+                kv_cache: 0,
+                activations: 50,
+                scratch: 0,
+                tokenizer: 10,
+                embedding_indexes: 0,
+                audio_buffers: 0,
+                runtime_overhead: 40,
+            },
+        };
+        let handle = backend.load_model(&manifest).expect("load model");
+        let session = backend.create_session(handle, 7).expect("create session");
+        let mut out = [0.0f32; 8];
+
+        // Non-UTF-8 bytes (even when 4-byte aligned) must be rejected as InvalidModel.
+        assert_eq!(
+            backend.embed(session, &[0xff, 0xfe, 0xfd, 0xfc], &mut out),
+            Err(BackendError::InvalidModel)
+        );
+        // Valid 4-byte UTF-8 text reaches the tokenizer/file path (not raw u32 cast).
+        assert_eq!(
+            backend.embed(session, b"test", &mut out),
+            Err(BackendError::InvalidModel)
+        );
     }
 }

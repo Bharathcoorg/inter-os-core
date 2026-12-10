@@ -889,6 +889,169 @@ impl RagIndex {
         found_count
     }
 
+    /// Computes a deterministic, case-insensitive ASCII lexical match score in
+    /// `[0, 32767]` between `query_text` and a chunk's text and source path.
+    ///
+    /// Strictly `#![no_std]`, zero heap allocation: extracts up to 16 ASCII
+    /// alphanumeric query terms and scores term coverage plus exact-phrase /
+    /// filename hits.
+    pub fn lexical_match_score_q15(query_text: &[u8], chunk: &RagChunk) -> i16 {
+        fn ascii_contains_ci(haystack: &[u8], needle: &[u8]) -> bool {
+            if needle.is_empty() || needle.len() > haystack.len() {
+                return false;
+            }
+            haystack.windows(needle.len()).any(|w| {
+                w.iter()
+                    .zip(needle.iter())
+                    .all(|(a, b)| a.to_ascii_lowercase() == b.to_ascii_lowercase())
+            })
+        }
+
+        let text = &chunk.text[..(chunk.text_len as usize).min(MAX_CHUNK_TEXT_LEN)];
+        let path = &chunk.source_path[..(chunk.source_path_len as usize).min(MAX_DOC_PATH_LEN)];
+
+        let mut terms: [(usize, usize); 16] = [(0, 0); 16];
+        let mut term_count = 0usize;
+        let mut i = 0usize;
+        while i < query_text.len() && term_count < terms.len() {
+            while i < query_text.len() && !query_text[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            let start = i;
+            while i < query_text.len() && query_text[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            if i > start {
+                terms[term_count] = (start, i);
+                term_count += 1;
+            }
+        }
+        if term_count == 0 {
+            return 0;
+        }
+
+        let mut matched_terms = 0i32;
+        for &(s, e) in &terms[..term_count] {
+            let term = &query_text[s..e];
+            if ascii_contains_ci(text, term) || ascii_contains_ci(path, term) {
+                matched_terms += 1;
+            }
+        }
+
+        let mut score = (matched_terms * 24_576) / (term_count as i32);
+        let trimmed = query_text.trim_ascii();
+        if !trimmed.is_empty() && (ascii_contains_ci(text, trimmed) || ascii_contains_ci(path, trimmed)) {
+            score += 8_191;
+        }
+        score.clamp(0, 32_767) as i16
+    }
+
+    /// Hybrid lexical + semantic search over a caller-supplied vector in `space`.
+    ///
+    /// Blends cosine similarity (`semantic_weight_pct`%, clamped `0..=100`) with
+    /// case-insensitive lexical term/path matching (`100 - semantic_weight_pct`%).
+    /// Enforces strict vector-space isolation (`space == self.vector_space`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_hybrid_with_vector(
+        &self,
+        query_text: &[u8],
+        query_vec: &[i8],
+        space: VectorSpace,
+        dim: usize,
+        semantic_weight_pct: u8,
+        top_k: usize,
+        min_confidence: u8,
+        out_matches: &mut [RagMatch],
+    ) -> usize {
+        if query_vec.is_empty() || self.count == 0 || out_matches.is_empty() || top_k == 0 {
+            return 0;
+        }
+        if space != self.vector_space {
+            return 0;
+        }
+
+        let dim = dim.clamp(128, RAG_VECTOR_DIM).min(query_vec.len());
+        let max_results = top_k.min(out_matches.len());
+        let w_sem = semantic_weight_pct.min(100) as i32;
+        let w_lex = 100 - w_sem;
+        let mut found_count = 0usize;
+
+        for i in 0..self.count {
+            let chunk = &self.chunks[i];
+            if chunk.vector_space != space {
+                continue;
+            }
+
+            let sem_q15 = std::ai::cosine_similarity_q7(&query_vec[..dim], &chunk.embedding[..dim])
+                .max(0) as i32;
+            let lex_q15 = Self::lexical_match_score_q15(query_text, chunk) as i32;
+            let score_q15 = ((sem_q15 * w_sem + lex_q15 * w_lex) / 100).clamp(0, 32_767) as i16;
+
+            let confidence = ((score_q15 as u32 * 100) / 32_767).min(100) as u8;
+            if confidence < min_confidence {
+                continue;
+            }
+
+            let item = RagMatch {
+                chunk_id: chunk.id,
+                source_path: chunk.source_path,
+                source_path_len: chunk.source_path_len,
+                start_offset: chunk.start_offset,
+                end_offset: chunk.end_offset,
+                score_q15,
+                confidence_percent: confidence,
+                is_neural: self.is_neural,
+                snippet: chunk.text,
+                snippet_len: chunk.text_len,
+            };
+
+            let mut insert_pos = found_count;
+            while insert_pos > 0 && out_matches[insert_pos - 1].score_q15 < score_q15 {
+                if insert_pos < max_results {
+                    out_matches[insert_pos] = out_matches[insert_pos - 1];
+                }
+                insert_pos -= 1;
+            }
+
+            if insert_pos < max_results {
+                out_matches[insert_pos] = item;
+                if found_count < max_results {
+                    found_count += 1;
+                }
+            }
+        }
+
+        found_count
+    }
+
+    /// Hybrid lexical + semantic search using the lexical baseline embedding.
+    pub fn search_hybrid(
+        &self,
+        query: &[u8],
+        dim: usize,
+        semantic_weight_pct: u8,
+        top_k: usize,
+        min_confidence: u8,
+        out_matches: &mut [RagMatch],
+    ) -> usize {
+        if query.is_empty() || self.count == 0 || out_matches.is_empty() || top_k == 0 {
+            return 0;
+        }
+        let clamped_dim = dim.clamp(128, RAG_VECTOR_DIM);
+        let mut full_vec = [0i8; RAG_VECTOR_DIM];
+        compute_embedding_768(query, clamped_dim, None, Some(&mut full_vec[..clamped_dim]));
+        self.search_hybrid_with_vector(
+            query,
+            &full_vec[..clamped_dim],
+            VectorSpace::LexicalQ7,
+            clamped_dim,
+            semantic_weight_pct,
+            top_k,
+            min_confidence,
+            out_matches,
+        )
+    }
+
     /// Parses and ingests a document by splitting into bounded chunks, generating
     /// Matryoshka vector embeddings, and indexing them with stable IDs and offsets.
     ///
@@ -1526,20 +1689,23 @@ impl RagIndex {
 
         let chunk_size = core::mem::size_of::<RagChunk>();
         let rec_size = 12 + 16 + chunk_size;
-        let expected_len = RAG_INDEX_HEADER_BYTES + count * rec_size;
+        if count > MAX_RAG_CHUNKS {
+            return Err(());
+        }
+        let payload_len = count.checked_mul(rec_size).ok_or(())?;
+        let expected_len = RAG_INDEX_HEADER_BYTES.checked_add(payload_len).ok_or(())?;
         if in_buf.len() < expected_len {
             return Err(());
         }
 
-        self.clear();
-        self.vector_space = space;
-        self.is_neural = space.is_neural();
-        self.identity = identity;
-        let load_count = count.min(MAX_RAG_CHUNKS);
+        // Decrypt and validate all chunks before mutating `self`, so a wrong
+        // key or corrupted record never wipes an intact in-memory index.
+        let mut staged = [RagChunk::default(); MAX_RAG_CHUNKS];
         let mut pos = RAG_INDEX_HEADER_BYTES;
         let mut scratch = [0u8; core::mem::size_of::<RagChunk>()];
+        let vs_offset = core::mem::offset_of!(RagChunk, vector_space);
 
-        for _ in 0..load_count {
+        for slot in &mut staged[..count] {
             let mut nonce = [0u8; 12];
             nonce.copy_from_slice(&in_buf[pos..pos + 12]);
             pos += 12;
@@ -1558,13 +1724,29 @@ impl RagIndex {
                 &mut scratch,
                 &tag,
             ).is_err() {
-                self.clear();
                 return Err(());
             }
 
+            // Validate enum discriminant and field bounds before reading as RagChunk.
+            if VectorSpace::from_u32(scratch[vs_offset] as u32) != Some(space) {
+                return Err(());
+            }
             let chunk = unsafe {
                 core::ptr::read_unaligned(scratch.as_ptr() as *const RagChunk)
             };
+            if chunk.source_path_len as usize > MAX_DOC_PATH_LEN
+                || chunk.text_len as usize > MAX_CHUNK_TEXT_LEN
+            {
+                return Err(());
+            }
+            *slot = chunk;
+        }
+
+        self.clear();
+        self.vector_space = space;
+        self.is_neural = space.is_neural();
+        self.identity = identity;
+        for chunk in staged[..count].iter().copied() {
             if !self.add_chunk(chunk) {
                 self.clear();
                 return Err(());
@@ -3091,5 +3273,86 @@ memory.runtime_overhead=1000000\n";
         assert_eq!(index.identity, VectorSpaceIdentity::lexical_baseline());
         // Calling switch_to_lexical again is a no-op.
         assert_eq!(index.switch_to_lexical(), 0);
+    }
+
+    #[test]
+    fn test_deserialize_encrypted_preserves_live_index_on_corruption_and_wrong_key() {
+        let mut src = RagIndex::new(false);
+        assert_eq!(
+            src.ingest_document(b"/storage/notes/live.txt", b"encrypted recovery test"),
+            1
+        );
+        let good_key = [0x42u8; 32];
+        let mut buf = [0u8; 16384];
+        let written = src
+            .serialize_encrypted(&good_key, &mut buf)
+            .expect("serialize_encrypted succeeds");
+
+        let mut live = RagIndex::new(false);
+        assert_eq!(
+            live.ingest_document(b"/storage/notes/keep.txt", b"existing live chunk"),
+            1
+        );
+
+        // Wrong key must fail and leave `live` intact.
+        let wrong_key = [0x99u8; 32];
+        assert!(live.deserialize_encrypted(&wrong_key, &buf[..written]).is_err());
+        assert_eq!(live.count, 1);
+        assert_eq!(live.chunks[0].source_path_str(), "/storage/notes/keep.txt");
+
+        // Tampered ciphertext/tag must fail and leave `live` intact.
+        let mut tampered = buf;
+        tampered[RAG_INDEX_HEADER_BYTES + 12] ^= 0xFF;
+        assert!(live.deserialize_encrypted(&good_key, &tampered[..written]).is_err());
+        assert_eq!(live.count, 1);
+
+        // Truncated buffer must fail and leave `live` intact.
+        assert!(live.deserialize_encrypted(&good_key, &buf[..written - 4]).is_err());
+        assert_eq!(live.count, 1);
+
+        // Oversized count > MAX_RAG_CHUNKS in header must be refused.
+        let mut bad_count = buf;
+        bad_count[8..12].copy_from_slice(&((MAX_RAG_CHUNKS as u32) + 1).to_le_bytes());
+        assert!(live.deserialize_encrypted(&good_key, &bad_count[..written]).is_err());
+        assert_eq!(live.count, 1);
+
+        // Valid buffer restores `src` into `live`.
+        assert_eq!(live.deserialize_encrypted(&good_key, &buf[..written]), Ok(1));
+        assert_eq!(live.chunks[0].source_path_str(), "/storage/notes/live.txt");
+    }
+
+    #[test]
+    fn test_hybrid_lexical_semantic_ranking_boosts_exact_keyword_and_path_matches() {
+        let mut index = RagIndex::new(false);
+        index.ingest_document(
+            b"/storage/notes/groceries.txt",
+            b"milk bread eggs butter",
+        );
+        index.ingest_document(
+            b"/storage/notes/q4k_kernel.txt",
+            b"Q4_K quantization dequantizes superblocks in kernel",
+        );
+
+        let mut hits = [RagMatch::default(); 2];
+        let count = index.search_hybrid(b"Q4_K kernel", RAG_VECTOR_DIM, 50, 2, 10, &mut hits);
+        assert!(count >= 1);
+        assert_eq!(hits[0].source_path_str(), "/storage/notes/q4k_kernel.txt");
+        assert!(hits[0].score_q15 > 0);
+
+        // Vector-space isolation: querying a lexical index with NeuralGemmaQ7 returns 0.
+        let qvec = [0i8; RAG_VECTOR_DIM];
+        assert_eq!(
+            index.search_hybrid_with_vector(
+                b"Q4_K",
+                &qvec,
+                VectorSpace::NeuralGemmaQ7,
+                RAG_VECTOR_DIM,
+                50,
+                2,
+                0,
+                &mut hits,
+            ),
+            0
+        );
     }
 }

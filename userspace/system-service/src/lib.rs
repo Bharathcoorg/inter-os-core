@@ -2016,9 +2016,35 @@ pub fn route_acr_input_event(
             };
             let hit_down = root.dispatch_touch_event(&me_down);
             let hit_up = root.dispatch_touch_event(&me_up);
-            if let Some(_cb) = root.take_pending_click() {
-                if let Some(dex) = inst.parsed_dex.as_ref() {
-                    let _ = inst.vm.step_scheduler_slice_with_dex(dex, 2, now);
+            if let Some(callback_handle) = root.take_pending_click() {
+                if let Some((view_id, updated)) = root.focused_edit_text() {
+                    let _ = inst.vm.sync_view_text_by_id(view_id, updated);
+                }
+                let dex_tag = (callback_handle >> 16) as usize;
+                let method_index = callback_handle & 0xFFFF;
+                let target_dex = if dex_tag == 0 {
+                    inst.parsed_dex.as_ref()
+                } else {
+                    inst.secondary_dex.get(dex_tag - 1)
+                };
+                if let Some(dex) = target_dex {
+                    let target_method = dex
+                        .methods
+                        .iter()
+                        .find(|m| m.method_index as u32 == method_index)
+                        .map(|m| (m.class_name.clone(), m.method_name.clone()));
+                    if let Some((class_name, method_name)) = target_method {
+                        let _ = inst.vm.invoke_method(dex, &class_name, &method_name);
+                        let bounds = root.bounds;
+                        if let Some(mut refreshed) = inst.vm.content_view() {
+                            refreshed.measure(
+                                interos_acr::view::MeasureSpec::make(bounds.width(), interos_acr::view::MeasureMode::Exactly),
+                                interos_acr::view::MeasureSpec::make(bounds.height(), interos_acr::view::MeasureMode::Exactly),
+                            );
+                            refreshed.layout(bounds.left, bounds.top, bounds.right, bounds.bottom);
+                            *root = refreshed;
+                        }
+                    }
                 }
             }
             hit_down || hit_up
@@ -2788,6 +2814,73 @@ fn send_search_refusal(sender_task_id: u64, tx_buf: &mut [u8; 1024], reason: &st
     }
 }
 
+/// Ranks `index` against `query_text` and its neural `query_vector` using
+/// hybrid semantic + lexical fusion (70% neural cosine, 30% lexical term/path).
+fn rank_search_index_with_vector(
+    index: &rag::RagIndex,
+    query_text: &[u8],
+    query_vector: &[i8],
+    target_dim: usize,
+    top_k: usize,
+    min_confidence: u8,
+    out_matches: &mut [rag::RagMatch],
+) -> usize {
+    index.search_hybrid_with_vector(
+        query_text,
+        query_vector,
+        rag::VectorSpace::NeuralGemmaQ7,
+        target_dim.min(rag::RAG_VECTOR_DIM),
+        70,
+        top_k,
+        min_confidence,
+        out_matches,
+    )
+}
+
+/// Runs Ring-3 voice activity detection and Whisper 80-bin log-mel feature
+/// extraction on 16 kHz PCM16 audio without heap allocation.
+///
+/// Returns `Some((vad_start, vad_end, mel_frames))` when speech is detected, or
+/// `None` for silence.
+pub fn extract_voice_asr_features(
+    pcm16: &[i16],
+    norm_buf: &mut [f32],
+    mel_frames_out: &mut [[f32; inference::speech::WHISPER_N_MELS]],
+) -> Option<(usize, usize, usize)> {
+    let n = inference::speech::pcm16_to_f32_normalized(pcm16, norm_buf);
+    let (vad_start, vad_end) = inference::speech::detect_voice_activity(
+        &norm_buf[..n],
+        inference::speech::WHISPER_HOP_LENGTH,
+        inference::speech::WHISPER_HOP_LENGTH / 2,
+        0.03,
+        2,
+    )?;
+    let frames = inference::speech::extract_whisper_mel_spectrogram(
+        &norm_buf[vad_start..vad_end],
+        mel_frames_out,
+    )
+    .ok()?;
+    Some((vad_start, vad_end, frames))
+}
+
+/// Synthesizes Kokoro 24 kHz PCM16 audio from STFT magnitude/phase spectra
+/// using zero-allocation overlap-add ISTFT.
+pub fn synthesize_kokoro_tts_audio(
+    magnitudes: &[[f32; inference::speech::KOKORO_ISTFT_FREQS]],
+    phases: &[[f32; inference::speech::KOKORO_ISTFT_FREQS]],
+    float_scratch: &mut [f32],
+    norm_scratch: &mut [f32],
+    pcm16_out: &mut [i16],
+) -> Result<usize, inference::InferenceError> {
+    inference::speech::synthesize_kokoro_pcm16(
+        magnitudes,
+        phases,
+        float_scratch,
+        norm_scratch,
+        pcm16_out,
+    )
+}
+
 fn handle_search_ipc(
     sender_task_id: u64,
     msg_type: u32,
@@ -2926,10 +3019,11 @@ fn handle_search_ipc(
     let mut matches = [rag::RagMatch::default(); 8];
     let found_count = match model_path {
         Some(model_path) => match embed_text_for_search(model_path, query_text) {
-            Some(query_vector) => index.search_with_vector(
+            Some(query_vector) => rank_search_index_with_vector(
+                index,
+                query_text,
                 &query_vector,
-                rag::VectorSpace::NeuralGemmaQ7,
-                target_dim.min(rag::RAG_VECTOR_DIM),
+                target_dim,
                 top_k,
                 min_confidence,
                 &mut matches,
@@ -8544,10 +8638,11 @@ pub fn handle_ipc_inference_query(
                 } else {
                     match model_path {
                         Some(model_path) => match embed_text_for_search(model_path, query_text) {
-                            Some(query_vector) => index.search_with_vector(
+                            Some(query_vector) => rank_search_index_with_vector(
+                                &index,
+                                query_text,
                                 &query_vector,
-                                rag::VectorSpace::NeuralGemmaQ7,
-                                target_dim.min(rag::RAG_VECTOR_DIM),
+                                target_dim,
                                 top_k,
                                 min_confidence,
                                 &mut matches,
@@ -8558,7 +8653,7 @@ pub fn handle_ipc_inference_query(
                     }
                 }
             } else {
-                index.search(query_text, target_dim, top_k, min_confidence, &mut matches)
+                index.search_hybrid(query_text, target_dim, 70, top_k, min_confidence, &mut matches)
             }
         };
 
@@ -12514,5 +12609,90 @@ mod acr_component_ipc_tests {
                 assert_eq!(col_children[1].clicked_count, 0, "Cancel must not fire click");
             }
         }
+    }
+
+    #[test]
+    fn test_rank_search_index_with_vector_uses_hybrid_lexical_and_neural_fusion() {
+        let mut index = rag::RagIndex::new(true);
+        assert!(index.bind_neural_artifact([0x55u8; 32], 1, 1024, 100));
+
+        let mut vec_match = [0i8; rag::RAG_VECTOR_DIM];
+        vec_match[0] = 100;
+        let mut chunk_a = rag::RagChunk::default();
+        chunk_a.id = 1;
+        chunk_a.vector_space = rag::VectorSpace::NeuralGemmaQ7;
+        chunk_a.source_path[..16].copy_from_slice(b"/notes/alpha.txt");
+        chunk_a.source_path_len = 16;
+        chunk_a.text[..16].copy_from_slice(b"budget rent note");
+        chunk_a.text_len = 16;
+        chunk_a.embedding = vec_match;
+        assert!(index.add_chunk(chunk_a));
+
+        let mut chunk_b = rag::RagChunk::default();
+        chunk_b.id = 2;
+        chunk_b.vector_space = rag::VectorSpace::NeuralGemmaQ7;
+        chunk_b.source_path[..15].copy_from_slice(b"/notes/beta.txt");
+        chunk_b.source_path_len = 15;
+        chunk_b.text[..15].copy_from_slice(b"unrelated topic");
+        chunk_b.text_len = 15;
+        chunk_b.embedding = vec_match;
+        assert!(index.add_chunk(chunk_b));
+
+        let mut out = [rag::RagMatch::default(); 2];
+        let count = rank_search_index_with_vector(
+            &index,
+            b"rent",
+            &vec_match,
+            rag::RAG_VECTOR_DIM,
+            2,
+            10,
+            &mut out,
+        );
+        assert_eq!(count, 2);
+        assert_eq!(out[0].chunk_id, 1);
+        assert!(out[0].score_q15 > out[1].score_q15);
+    }
+
+    #[test]
+    fn test_voice_asr_vad_and_mel_pipeline_and_tts_pcm16_synthesis() {
+        // Silence returns None from VAD.
+        let silence = [0i16; 800];
+        let mut norm_buf = [0.0f32; 1024];
+        let mut mel_frames = [[0.0f32; inference::speech::WHISPER_N_MELS]; 8];
+        assert!(extract_voice_asr_features(&silence, &mut norm_buf, &mut mel_frames).is_none());
+
+        // Active 16 kHz speech tone returns VAD span and Whisper mel frames.
+        let mut speech_pcm = [0i16; 960];
+        for (i, slot) in speech_pcm[160..800].iter_mut().enumerate() {
+            let s = inference::f32_sin(2.0 * core::f32::consts::PI * 1000.0 * (i as f32) / 16_000.0);
+            *slot = (s * 16384.0) as i16;
+        }
+        let (vad_start, vad_end, frames) =
+            extract_voice_asr_features(&speech_pcm, &mut norm_buf, &mut mel_frames)
+                .expect("voice activity detected");
+        assert!(vad_start <= 240);
+        assert!(vad_end >= 640);
+        assert!(frames >= 2);
+
+        // Kokoro TTS synthesis produces real non-zero PCM16 energy.
+        let mut mags = [[0.0f32; inference::speech::KOKORO_ISTFT_FREQS]; 6];
+        let mut phases = [[0.0f32; inference::speech::KOKORO_ISTFT_FREQS]; 6];
+        for frame_idx in 0..6 {
+            mags[frame_idx][2] = 2.5;
+            phases[frame_idx][2] = (frame_idx as f32) * core::f32::consts::PI;
+        }
+        let mut float_scratch = [0.0f32; 64];
+        let mut norm_scratch = [0.0f32; 64];
+        let mut pcm16 = [0i16; 64];
+        let written = synthesize_kokoro_tts_audio(
+            &mags,
+            &phases,
+            &mut float_scratch,
+            &mut norm_scratch,
+            &mut pcm16,
+        )
+        .expect("tts synthesis succeeds");
+        assert_eq!(written, 45);
+        assert!(pcm16[..written].iter().any(|&s| s.abs() > 1000));
     }
 }

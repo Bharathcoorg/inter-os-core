@@ -246,6 +246,16 @@ fn install(sender_task_id: u64, verb: u32, payload: &[u8]) {
     }
 }
 
+/// Reclaims resident model cache, trust state, and namespace state after an
+/// installed model file is removed from the device.
+fn reclaim_uninstalled_model(path: &str) {
+    if crate::get_resident_model_cache(path).is_some() {
+        crate::invalidate_resident_model_cache();
+    }
+    let _ = crate::revoke_model_trust(path);
+    crate::note_model_namespace_changed();
+}
+
 /// Removes one named model from this device.
 ///
 /// WHY the storage service does the removal: it holds filesystem write
@@ -282,6 +292,7 @@ fn uninstall(sender_task_id: u64, verb: u32, payload: &[u8]) {
         std::yield_now();
     }
     if removed {
+        reclaim_uninstalled_model(path);
         let mut notice = crate::Notice::new(&mut text);
         notice.word(b"Model removed: ");
         notice.word(entry.id_str().as_bytes());

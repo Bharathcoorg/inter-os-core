@@ -147,6 +147,237 @@ impl RegistryStatus {
     }
 }
 
+/// Runtime residency observed from `LOAD` / `UNLOAD` platform answers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ModelResidency {
+    /// No `LOAD` or `UNLOAD` outcome has been observed in this session.
+    Unknown,
+    /// The platform confirmed this model is currently resident (`LOAD` succeeded).
+    Ready,
+    /// The platform confirmed this model was released (`UNLOAD` succeeded or displaced).
+    Unloaded,
+}
+
+/// Truthful end-to-end lifecycle stage of a model on the device.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ModelLifecycleStage {
+    /// Catalogue lists the model, but no artifact is on the device.
+    Absent,
+    /// Artifact bytes are present at the expected length, not yet verified/installed.
+    Downloaded,
+    /// Artifact is verified/installed on device, but admission is artifact-only.
+    Verified,
+    /// Artifact is installed and admitted, not yet loaded into resident memory.
+    Installed,
+    /// Model is resident in the inference service and ready to serve.
+    Ready,
+    /// Model was previously resident and has been explicitly unloaded.
+    Unloaded,
+    /// On-disk bytes do not match the catalogue's length or digest.
+    Mismatched,
+    /// Platform refused admission for this model.
+    Refused,
+}
+
+impl ModelLifecycleStage {
+    /// Derives the lifecycle stage from observed registry state, admission, and residency.
+    pub const fn from_observed(
+        state: RegistryState,
+        admission: Admission,
+        residency: ModelResidency,
+    ) -> Self {
+        match state {
+            RegistryState::Absent => Self::Absent,
+            RegistryState::Mismatched => Self::Mismatched,
+            RegistryState::Refused => Self::Refused,
+            RegistryState::Present => Self::Downloaded,
+            RegistryState::Installed => match admission {
+                Admission::Refused => Self::Refused,
+                Admission::ArtifactOnly => Self::Verified,
+                Admission::Admitted => match residency {
+                    ModelResidency::Ready => Self::Ready,
+                    ModelResidency::Unloaded => Self::Unloaded,
+                    ModelResidency::Unknown => Self::Installed,
+                },
+            },
+        }
+    }
+
+    /// Short uppercase label shown on the Models surface.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Absent => "ABSENT",
+            Self::Downloaded => "DOWNLOADED",
+            Self::Verified => "VERIFIED",
+            Self::Installed => "INSTALLED",
+            Self::Ready => "READY",
+            Self::Unloaded => "UNLOADED",
+            Self::Mismatched => "MISMATCHED",
+            Self::Refused => "REFUSED",
+        }
+    }
+
+    /// Action-row badge for a model management verb given the current stage.
+    pub const fn verb_badge(self, verb: crate::model_client::Verb) -> &'static str {
+        use crate::model_client::Verb;
+        match (self, verb) {
+            (_, Verb::List) => "ASK",
+            (Self::Ready, Verb::Load) => "READY",
+            (Self::Unloaded, Verb::Unload) => "UNLOADED",
+            (Self::Installed | Self::Ready | Self::Unloaded | Self::Verified, Verb::Install) => "DONE",
+            (Self::Absent | Self::Refused | Self::Mismatched, Verb::Load | Verb::Unload) => "N/A",
+            _ => "ASK",
+        }
+    }
+}
+
+/// Speech modality supported by on-device voice models.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SpeechModality {
+    Asr,
+    Tts,
+}
+
+/// Truthful readiness of an on-device speech pipeline (Whisper ASR / Kokoro TTS).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SpeechPipelineStatus {
+    Ready,
+    InstalledNotLoaded,
+    DownloadedNotVerified,
+    NotInstalled,
+    Refused,
+    Mismatched,
+}
+
+impl SpeechPipelineStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ready => "READY",
+            Self::InstalledNotLoaded => "INSTALLED",
+            Self::DownloadedNotVerified => "DOWNLOADED",
+            Self::NotInstalled => "NOT INSTALLED",
+            Self::Refused => "REFUSED",
+            Self::Mismatched => "MISMATCHED",
+        }
+    }
+
+    pub const fn from_stage(stage: ModelLifecycleStage) -> Self {
+        match stage {
+            ModelLifecycleStage::Ready => Self::Ready,
+            ModelLifecycleStage::Installed
+            | ModelLifecycleStage::Verified
+            | ModelLifecycleStage::Unloaded => Self::InstalledNotLoaded,
+            ModelLifecycleStage::Downloaded => Self::DownloadedNotVerified,
+            ModelLifecycleStage::Absent => Self::NotInstalled,
+            ModelLifecycleStage::Refused => Self::Refused,
+            ModelLifecycleStage::Mismatched => Self::Mismatched,
+        }
+    }
+}
+
+/// Combined ASR (Whisper) and TTS (Kokoro) readiness derived from the registry.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SpeechReadiness {
+    pub asr: SpeechPipelineStatus,
+    pub tts: SpeechPipelineStatus,
+}
+
+/// Distinguishes on-device native execution from Bring-Your-Own-Key remote providers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ProviderExecutionKind {
+    LocalNative,
+    ByokRemote,
+}
+
+/// Credential state for a BYOK remote provider.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ByokCredentialState {
+    Unconfigured,
+    KeyPresentUnverified,
+    Ready,
+}
+
+/// Truthful readiness summary for a local native or BYOK provider.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ProviderReadinessReport {
+    pub kind: ProviderExecutionKind,
+    pub ready: bool,
+    pub label: &'static str,
+}
+
+/// Evaluates provider readiness without conflating local native weights with
+/// BYOK remote credentials.
+pub const fn evaluate_provider_readiness(
+    kind: ProviderExecutionKind,
+    local_stage: Option<ModelLifecycleStage>,
+    byok_state: ByokCredentialState,
+    byok_endpoint_valid: bool,
+) -> ProviderReadinessReport {
+    match kind {
+        ProviderExecutionKind::LocalNative => match local_stage {
+            Some(ModelLifecycleStage::Ready) => ProviderReadinessReport {
+                kind,
+                ready: true,
+                label: "LOCAL READY",
+            },
+            Some(ModelLifecycleStage::Installed | ModelLifecycleStage::Verified | ModelLifecycleStage::Unloaded) => {
+                ProviderReadinessReport {
+                    kind,
+                    ready: false,
+                    label: "LOCAL NOT LOADED",
+                }
+            }
+            Some(ModelLifecycleStage::Downloaded) => ProviderReadinessReport {
+                kind,
+                ready: false,
+                label: "LOCAL UNVERIFIED",
+            },
+            Some(ModelLifecycleStage::Refused) => ProviderReadinessReport {
+                kind,
+                ready: false,
+                label: "LOCAL REFUSED",
+            },
+            Some(ModelLifecycleStage::Mismatched) => ProviderReadinessReport {
+                kind,
+                ready: false,
+                label: "LOCAL MISMATCHED",
+            },
+            Some(ModelLifecycleStage::Absent) | None => ProviderReadinessReport {
+                kind,
+                ready: false,
+                label: "LOCAL ABSENT",
+            },
+        },
+        ProviderExecutionKind::ByokRemote => match byok_state {
+            ByokCredentialState::Unconfigured => ProviderReadinessReport {
+                kind,
+                ready: false,
+                label: "BYOK UNCONFIGURED",
+            },
+            ByokCredentialState::KeyPresentUnverified => ProviderReadinessReport {
+                kind,
+                ready: false,
+                label: "BYOK UNVERIFIED",
+            },
+            ByokCredentialState::Ready => {
+                if byok_endpoint_valid {
+                    ProviderReadinessReport {
+                        kind,
+                        ready: true,
+                        label: "BYOK READY",
+                    }
+                } else {
+                    ProviderReadinessReport {
+                        kind,
+                        ready: false,
+                        label: "BYOK NO ENDPOINT",
+                    }
+                }
+            }
+        },
+    }
+}
+
 /// The device's model registry as this app read it.
 #[derive(Clone, Copy)]
 pub struct ModelRegistry {
@@ -154,6 +385,8 @@ pub struct ModelRegistry {
     pub status: RegistryStatus,
     /// The models the record names.
     pub models: [RegistryModel; MAX_MODELS],
+    /// Observed runtime residency per model slot.
+    pub residency: [ModelResidency; MAX_MODELS],
     /// How many of `models` are filled.
     pub count: usize,
 }
@@ -173,7 +406,102 @@ impl ModelRegistry {
                 reason_len: 0,
             }; MAX_MODELS],
             count: 0,
+            residency: [ModelResidency::Unknown; MAX_MODELS],
         }
+    }
+
+    /// Returns the derived lifecycle stage for the model at `index`.
+    pub fn stage_at(&self, index: usize) -> ModelLifecycleStage {
+        if index >= self.count {
+            return ModelLifecycleStage::Absent;
+        }
+        let model = &self.models[index];
+        ModelLifecycleStage::from_observed(model.state, model.admission, self.residency[index])
+    }
+
+    /// Updates residency/state from a completed platform verb answer.
+    ///
+    /// Only one model is resident at a time, so a successful `Load` marks all
+    /// other previously `Ready` models as `Unloaded`.
+    pub fn apply_verb_outcome(
+        &mut self,
+        verb: crate::model_client::Verb,
+        model_id: Option<&str>,
+        success: bool,
+    ) {
+        if !success {
+            return;
+        }
+        let Some(target_id) = model_id else {
+            return;
+        };
+        let Some(idx) = (0..self.count).find(|&i| self.models[i].id_str() == target_id) else {
+            return;
+        };
+        match verb {
+            crate::model_client::Verb::Install => {
+                self.models[idx].state = RegistryState::Installed;
+            }
+            crate::model_client::Verb::Uninstall => {
+                self.models[idx].state = RegistryState::Absent;
+                self.residency[idx] = ModelResidency::Unknown;
+            }
+            crate::model_client::Verb::Load => {
+                for i in 0..self.count {
+                    if i == idx {
+                        self.residency[i] = ModelResidency::Ready;
+                    } else if self.residency[i] == ModelResidency::Ready {
+                        self.residency[i] = ModelResidency::Unloaded;
+                    }
+                }
+            }
+            crate::model_client::Verb::Unload => {
+                self.residency[idx] = ModelResidency::Unloaded;
+            }
+            crate::model_client::Verb::List => {}
+        }
+    }
+
+    /// Replaces `self` with `fresh` while preserving observed residency for any
+    /// model whose identifier remains `RegistryState::Installed`.
+    pub fn refresh_preserving_residency(&mut self, mut fresh: ModelRegistry) {
+        for i in 0..fresh.count {
+            let id = fresh.models[i].id_str();
+            if fresh.models[i].state == RegistryState::Installed {
+                if let Some(prev_idx) = (0..self.count).find(|&j| self.models[j].id_str() == id) {
+                    fresh.residency[i] = self.residency[prev_idx];
+                }
+            }
+        }
+        *self = fresh;
+    }
+
+    /// Derives Whisper ASR and Kokoro TTS readiness from observed registry entries.
+    pub fn speech_readiness(&self) -> SpeechReadiness {
+        fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+            if needle.is_empty() || needle.len() > haystack.len() {
+                return false;
+            }
+            haystack.windows(needle.len()).any(|w| {
+                w.iter()
+                    .zip(needle.iter())
+                    .all(|(a, b)| a.to_ascii_lowercase() == b.to_ascii_lowercase())
+            })
+        }
+
+        let mut asr = SpeechPipelineStatus::NotInstalled;
+        let mut tts = SpeechPipelineStatus::NotInstalled;
+        for i in 0..self.count {
+            let id = self.models[i].id_str().as_bytes();
+            let status = SpeechPipelineStatus::from_stage(self.stage_at(i));
+            if contains_ascii_ci(id, b"whisper") || contains_ascii_ci(id, b"asr") {
+                asr = status;
+            }
+            if contains_ascii_ci(id, b"kokoro") || contains_ascii_ci(id, b"tts") {
+                tts = status;
+            }
+        }
+        SpeechReadiness { asr, tts }
     }
 
     /// Reads the device's registry record.
@@ -364,5 +692,137 @@ mod tests {
             b"interos-model-registry\t1\none\tinstalled\tadmitted\t1\td\t/p\t\ntwo\tinvented\tadmitted\t2\td\t/p\t\n");
         assert_eq!(registry.count, 1);
         assert_eq!(registry.models[0].id_str(), "one");
+    }
+
+    #[test]
+    fn lifecycle_stages_map_observed_state_admission_and_residency() {
+        assert_eq!(
+            ModelLifecycleStage::from_observed(
+                RegistryState::Absent,
+                Admission::Admitted,
+                ModelResidency::Unknown
+            ),
+            ModelLifecycleStage::Absent
+        );
+        assert_eq!(
+            ModelLifecycleStage::from_observed(
+                RegistryState::Present,
+                Admission::Admitted,
+                ModelResidency::Unknown
+            ),
+            ModelLifecycleStage::Downloaded
+        );
+        assert_eq!(
+            ModelLifecycleStage::from_observed(
+                RegistryState::Installed,
+                Admission::ArtifactOnly,
+                ModelResidency::Unknown
+            ),
+            ModelLifecycleStage::Verified
+        );
+        assert_eq!(
+            ModelLifecycleStage::from_observed(
+                RegistryState::Installed,
+                Admission::Admitted,
+                ModelResidency::Ready
+            ),
+            ModelLifecycleStage::Ready
+        );
+        assert_eq!(
+            ModelLifecycleStage::from_observed(
+                RegistryState::Installed,
+                Admission::Admitted,
+                ModelResidency::Unloaded
+            ),
+            ModelLifecycleStage::Unloaded
+        );
+    }
+
+    #[test]
+    fn apply_verb_outcome_tracks_single_resident_model_and_preserves_across_refresh() {
+        let raw = b"interos-model-registry\t1\n\
+            alpha\tinstalled\tadmitted\t1024\t1111\t/data/models/alpha.gguf\t\n\
+            beta\tpresent\tadmitted\t2048\t2222\t/data/models/beta.gguf\t\n";
+        let mut reg = ModelRegistry::parse(raw);
+        assert_eq!(reg.stage_at(0), ModelLifecycleStage::Installed);
+        assert_eq!(reg.stage_at(1), ModelLifecycleStage::Downloaded);
+
+        reg.apply_verb_outcome(crate::model_client::Verb::Load, Some("alpha"), true);
+        assert_eq!(reg.stage_at(0), ModelLifecycleStage::Ready);
+        assert_eq!(
+            reg.stage_at(0).verb_badge(crate::model_client::Verb::Load),
+            "READY"
+        );
+
+        // Refreshing from disk preserves `Ready` residency for installed `alpha`.
+        let fresh = ModelRegistry::parse(raw);
+        reg.refresh_preserving_residency(fresh);
+        assert_eq!(reg.stage_at(0), ModelLifecycleStage::Ready);
+
+        // Installing and loading `beta` marks `alpha` as `Unloaded` and `beta` as `Ready`.
+        reg.apply_verb_outcome(crate::model_client::Verb::Install, Some("beta"), true);
+        assert_eq!(reg.stage_at(1), ModelLifecycleStage::Installed);
+        reg.apply_verb_outcome(crate::model_client::Verb::Load, Some("beta"), true);
+        assert_eq!(reg.stage_at(0), ModelLifecycleStage::Unloaded);
+        assert_eq!(reg.stage_at(1), ModelLifecycleStage::Ready);
+
+        // Unloading `beta` transitions it to `Unloaded`.
+        reg.apply_verb_outcome(crate::model_client::Verb::Unload, Some("beta"), true);
+        assert_eq!(reg.stage_at(1), ModelLifecycleStage::Unloaded);
+    }
+
+    #[test]
+    fn speech_readiness_distinguishes_whisper_asr_and_kokoro_tts_stages() {
+        let raw = b"interos-model-registry\t1\n\
+            whisper-tiny\tinstalled\tadmitted\t4096\t1111\t/data/models/whisper-tiny.gguf\t\n\
+            kokoro-82m\tpresent\tadmitted\t8192\t2222\t/data/models/kokoro-82m.gguf\t\n";
+        let mut reg = ModelRegistry::parse(raw);
+        let initial = reg.speech_readiness();
+        assert_eq!(initial.asr, SpeechPipelineStatus::InstalledNotLoaded);
+        assert_eq!(initial.tts, SpeechPipelineStatus::DownloadedNotVerified);
+
+        reg.apply_verb_outcome(crate::model_client::Verb::Load, Some("whisper-tiny"), true);
+        let loaded = reg.speech_readiness();
+        assert_eq!(loaded.asr, SpeechPipelineStatus::Ready);
+        assert_eq!(loaded.tts, SpeechPipelineStatus::DownloadedNotVerified);
+    }
+
+    #[test]
+    fn provider_readiness_separates_local_native_from_byok_credentials() {
+        let local_ready = evaluate_provider_readiness(
+            ProviderExecutionKind::LocalNative,
+            Some(ModelLifecycleStage::Ready),
+            ByokCredentialState::Unconfigured,
+            false,
+        );
+        assert!(local_ready.ready);
+        assert_eq!(local_ready.label, "LOCAL READY");
+
+        let local_unloaded = evaluate_provider_readiness(
+            ProviderExecutionKind::LocalNative,
+            Some(ModelLifecycleStage::Installed),
+            ByokCredentialState::Ready,
+            true,
+        );
+        assert!(!local_unloaded.ready);
+        assert_eq!(local_unloaded.label, "LOCAL NOT LOADED");
+
+        let byok_no_endpoint = evaluate_provider_readiness(
+            ProviderExecutionKind::ByokRemote,
+            Some(ModelLifecycleStage::Ready),
+            ByokCredentialState::Ready,
+            false,
+        );
+        assert!(!byok_no_endpoint.ready);
+        assert_eq!(byok_no_endpoint.label, "BYOK NO ENDPOINT");
+
+        let byok_ready = evaluate_provider_readiness(
+            ProviderExecutionKind::ByokRemote,
+            None,
+            ByokCredentialState::Ready,
+            true,
+        );
+        assert!(byok_ready.ready);
+        assert_eq!(byok_ready.label, "BYOK READY");
     }
 }
