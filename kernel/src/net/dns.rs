@@ -24,7 +24,14 @@ pub struct DnsAnswer {
     pub addr: Ipv4Address,
 }
 
+fn valid_query_name(name: &[u8]) -> bool {
+    !name.is_empty() && name.len() <= DNS_MAX_NAME
+        && name.split(|&b| b == b'.').all(|label| !label.is_empty() && label.len() <= 63
+            && label.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_'))
+}
+
 pub fn encode_query(id: u16, name: &[u8], out: &mut [u8]) -> Result<usize, &'static str> {
+    if !valid_query_name(name) { return Err("invalid DNS name"); }
     if name.is_empty() || name.len() > DNS_MAX_NAME || out.len() < DNS_HEADER_LEN + name.len() + 6 {
         return Err("DNS query buffer too small");
     }
@@ -106,7 +113,11 @@ pub fn decode_wire_name(
                 out_len += 1;
             }
             if out_len + len > DNS_MAX_NAME { return Err("DNS name too long"); }
-            out[out_len..out_len + len].copy_from_slice(&packet[pos..pos + len]);
+            let label = &packet[pos..pos + len];
+            if label.iter().any(|b| !b.is_ascii_alphanumeric() && *b != b'-' && *b != b'_') {
+                return Err("invalid DNS label");
+            }
+            out[out_len..out_len + len].copy_from_slice(label);
             out_len += len;
             pos += len;
         }
@@ -194,9 +205,9 @@ pub fn parse_a_answer(buf: &[u8], expected_id: u16) -> Result<DnsAnswer, &'stati
     }
     let flags = u16::from_be_bytes([buf[2], buf[3]]);
     let answers = u16::from_be_bytes([buf[6], buf[7]]);
-    if flags & 0x8000 == 0 || flags & 0x000F != 0 || answers == 0 {
-        return Err("DNS response rejected");
-    }
+    if flags & 0x8000 == 0 { return Err("DNS response rejected"); }
+    if flags & 0x000F != 0 { return Err("DNS response returned error rcode"); }
+    if answers == 0 { return Err("no A record"); }
     if (flags & 0x7800) != 0 {
         return Err("DNS non-standard opcode");
     }
@@ -218,9 +229,13 @@ pub fn parse_a_answer(buf: &[u8], expected_id: u16) -> Result<DnsAnswer, &'stati
     if p + 4 > buf.len() {
         return Err("truncated DNS question");
     }
-    p += 4; // Skip QTYPE and QCLASS
+    if buf[p..p+4] != [0, 1, 0, 1] || target_len == 0 {
+        return Err("DNS question is not A / IN");
+    }
+    p += 4;
 
     let mut cname_hops = 0usize;
+    let mut chain_ttl = u32::MAX;
     for _ in 0..answers {
         if p >= buf.len() { return Err("truncated DNS answer"); }
         let mut ans_name = [0u8; DNS_MAX_NAME];
@@ -245,9 +260,10 @@ pub fn parse_a_answer(buf: &[u8], expected_id: u16) -> Result<DnsAnswer, &'stati
             }
             let mut next_target = [0u8; DNS_MAX_NAME];
             let (consumed, next_len) = decode_wire_name(buf, p, &mut next_target)?;
-            if consumed > rdlen {
+            if consumed != rdlen || next_len == 0 {
                 return Err("malformed CNAME rdata overread");
             }
+            chain_ttl = chain_ttl.min(ttl);
             current_target = next_target;
             target_len = next_len;
             cname_hops += 1;
@@ -256,7 +272,7 @@ pub fn parse_a_answer(buf: &[u8], expected_id: u16) -> Result<DnsAnswer, &'stati
         }
 
         if qtype == 1 && class == 1 && rdlen == 4 {
-            return Ok(DnsAnswer { qtype, ttl, addr: Ipv4Address([buf[p], buf[p+1], buf[p+2], buf[p+3]]) });
+            return Ok(DnsAnswer { qtype, ttl: ttl.min(chain_ttl), addr: Ipv4Address([buf[p], buf[p+1], buf[p+2], buf[p+3]]) });
         }
         p += rdlen;
     }
@@ -315,7 +331,7 @@ impl DnsResolver {
     pub fn has_inflight(&self) -> bool { self.queries.iter().any(|q| q.valid) }
 
     pub fn begin(&mut self,name:&[u8],now:u64)->Result<u16,&'static str>{
-        if name.is_empty()||name.len()>DNS_MAX_NAME{return Err("invalid DNS name")}
+        if !valid_query_name(name) { return Err("invalid DNS name"); }
         if self.cached(name,now).is_some(){return Err("DNS cache hit")}
         // WHY the id is drawn from the kernel TRNG (M1): it used to be
         // `next_id + ((now as u16) ^ 0xA5C3) * 31`, and `now` is the public tick
@@ -384,6 +400,30 @@ impl DnsResolver {
             return Err("DNS response sender mismatch");
         }
         self.accept_response(packet, now)
+    }
+
+    /// Associate responses with the query owning the receive socket.
+    pub fn accept_response_for(&mut self, id: u16, packet: &[u8], sender_ip: Ipv4Address,
+        sender_port: u16, now: u64) -> Result<Ipv4Address, &'static str>
+    {
+        if packet.get(..2) != Some(&id.to_be_bytes()[..]) {
+            return Err("DNS response id mismatch");
+        }
+        self.accept_response_from(packet, sender_ip, sender_port, now)
+    }
+
+    /// Advance only the query whose caller will retransmit it.
+    pub fn retry_query(&mut self, id: u16, now: u64) -> Result<bool, &'static str> {
+        let q = self.queries.iter_mut().find(|q| q.valid && q.id == id)
+            .ok_or("unknown DNS query")?;
+        if now < q.deadline { return Ok(false); }
+        if q.retries >= DNS_MAX_RETRIES {
+            *q = DnsQueryState::empty();
+            return Err("DNS retries exhausted");
+        }
+        q.retries += 1;
+        q.deadline = now.saturating_add(DNS_RETRY_TICKS);
+        Ok(true)
     }
 
     pub fn poll_timeouts(&mut self,now:u64)->usize{let mut expired=0;for q in self.queries.iter_mut(){if q.valid&&now>=q.deadline{if q.retries>=DNS_MAX_RETRIES{q.valid=false;expired+=1}else{q.retries+=1;q.deadline=now.saturating_add(DNS_RETRY_TICKS)}}}expired}
@@ -763,5 +803,29 @@ mod lifecycle_tests {
         poisoned[ans2_idx] = 0xC0;
         poisoned[ans2_idx + 1] = 0x0C;
         assert_eq!(parse_a_answer(&poisoned, query_id), Err("DNS answer name mismatch"));
+    }
+}
+
+#[cfg(test)]
+mod isolation_regressions {
+    use super::*;
+    #[test]
+    fn invalid_names_do_not_allocate_queries() {
+        let mut r = DnsResolver::new();
+        for name in [&b"a..b"[..], &b"a/b"[..], &b"a\0b"[..], &b"example."[..]] {
+            assert!(r.begin(name, 0).is_err());
+        }
+        assert!(!r.has_inflight());
+    }
+    #[test]
+    fn cross_query_packet_and_retry_are_isolated() {
+        let mut r = DnsResolver::new();
+        r.queries[0] = DnsQueryState { id: 1, valid: true, deadline: 10, ..DnsQueryState::empty() };
+        r.queries[1] = DnsQueryState { id: 2, valid: true, deadline: 10, ..DnsQueryState::empty() };
+        assert!(r.accept_response_for(1, &[0, 2], DNS_SERVER, 53, 10).is_err());
+        assert_eq!(r.retry_query(1, 10), Ok(true));
+        assert_eq!(r.query(1).unwrap().retries, 1);
+        assert_eq!(r.query(2).unwrap().retries, 0);
+        assert_eq!(r.query(2).unwrap().deadline, 10);
     }
 }

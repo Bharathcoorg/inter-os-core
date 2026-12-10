@@ -91,13 +91,11 @@ impl UdpSocket {
         if self.rx_count >= SOCKET_RX_SLOTS {
             return Err(NetError::QueueFull);
         }
-        let copy_len = if payload.len() > SOCKET_RX_BUF_SIZE {
-            SOCKET_RX_BUF_SIZE
-        } else {
-            payload.len()
-        };
+        if payload.len() > SOCKET_RX_BUF_SIZE { return Err(NetError::BufferTooSmall); }
+        let copy_len = payload.len();
 
         let slot = &mut self.rx_slots[self.rx_write];
+        slot.data.fill(0);
         slot.data[0..copy_len].copy_from_slice(&payload[0..copy_len]);
         slot.len = copy_len;
         slot.src_ip = src_ip;
@@ -129,15 +127,18 @@ impl UdpSocket {
             return Err(NetError::NoPacketAvailable);
         }
 
+        if out.len() < slot.len { return Err(NetError::BufferTooSmall); }
         if !caps.authorize_capability(CapabilityType::NetworkReceive, Rights::READ) {
             return Err(NetError::CapabilityDenied);
         }
 
-        let copy_len = if out.len() < slot.len { out.len() } else { slot.len };
+        let copy_len = slot.len;
         out[0..copy_len].copy_from_slice(&slot.data[0..copy_len]);
         let src_ip = slot.src_ip;
         let src_port = slot.src_port;
 
+        slot.data.fill(0);
+        slot.len = 0;
         slot.valid = false;
         self.rx_read = (self.rx_read + 1) % SOCKET_RX_SLOTS;
         self.rx_count -= 1;
@@ -167,6 +168,20 @@ impl SocketTable {
         port: u16,
         caps: &CapabilityTable,
     ) -> Result<SocketId, NetError> {
+        self.create_socket_inner(owner_task_id, port, caps, false)
+    }
+
+    /// Only the kernel resolver may enter the reserved-port allocation path.
+    pub(crate) fn create_resolver_socket(&mut self, owner_task_id: u32, caps: &CapabilityTable)
+        -> Result<SocketId, NetError>
+    {
+        self.create_socket_inner(owner_task_id, DNS_RESOLVER_PORT_MIN, caps, true)
+    }
+
+    fn create_socket_inner(&mut self, owner_task_id: u32, port: u16,
+        caps: &CapabilityTable, resolver: bool) -> Result<SocketId, NetError>
+    {
+        let next_id = self.next_id.checked_add(1).ok_or(NetError::QueueFull)?;
         // Enforce NetworkSocket creation capability
         if !caps.has_capability(CapabilityType::NetworkSocket, Rights::WRITE) {
             return Err(NetError::CapabilityDenied);
@@ -188,7 +203,7 @@ impl SocketTable {
         // system-wide DNS outage caused by one application. The capability gate
         // and the per-process quota above stay exactly as they were; this adds
         // the object dimension they never had.
-        let port = match self.authorize_bind_port(owner_task_id, port) {
+        let port = match self.authorize_bind_port(owner_task_id, port, resolver) {
             Ok(port) => port,
             Err(err) => {
                 if let Some(process) = process { crate::task::process::release_network_socket(process); }
@@ -206,7 +221,7 @@ impl SocketTable {
                     return Err(NetError::CapabilityDenied);
                 }
                 let id = SocketId(self.next_id);
-                self.next_id += 1;
+                self.next_id = next_id;
                 let mut sock = UdpSocket::new(id, owner_task_id);
                 sock.local_port = port;
                 sock.is_bound = true;
@@ -237,14 +252,13 @@ impl SocketTable {
     /// WHY `try_lock` on the resolver: this runs under the socket table guard on
     /// a path the receive poll also reaches, and the mutex is not reentrant.
     /// Contention refuses the bind instead of waiting.
-    fn authorize_bind_port(&self, owner_task_id: u32, port: u16) -> Result<u16, NetError> {
+    fn authorize_bind_port(&self, owner_task_id: u32, port: u16, resolver: bool) -> Result<u16, NetError> {
         if port < PRIVILEGED_PORT_LIMIT {
             return Err(NetError::CapabilityDenied);
         }
         let reserved = |p: u16| (DNS_RESOLVER_PORT_MIN..=DNS_RESOLVER_PORT_MAX).contains(&p);
-        if !reserved(port) {
-            return Ok(port);
-        }
+        if !reserved(port) { return Ok(port); }
+        if !resolver { return Err(NetError::CapabilityDenied); }
         if self.sockets.iter().flatten().any(|s| s.is_bound && s.owner_task_id == owner_task_id && reserved(s.local_port)) {
             return Err(NetError::PortInUse);
         }
@@ -418,6 +432,7 @@ impl TcpConnectionTable {
         remote_port: u16,
         _initial_seq: u32,
     ) -> Result<u32, NetError> {
+        let next_id = self.next_id.checked_add(1).ok_or(NetError::QueueFull)?;
         if local_port == 0 || remote_port == 0 {
             return Err(NetError::InvalidPort);
         }
@@ -461,7 +476,7 @@ impl TcpConnectionTable {
             for slot in self.entries.iter_mut() {
                 if slot.is_none() {
                     let id = self.next_id;
-                    self.next_id = self.next_id.wrapping_add(1).max(1);
+                    self.next_id = next_id;
                     *slot = Some(TcpConnection {
                         id,
                         owner_task_id,
@@ -1827,35 +1842,16 @@ mod socket_port_policy_tests {
             .expect("a resolution is in flight");
 
         let mut table = SocketTable::new();
-        let first = table
-            .create_socket(squatter.0 as u32, DNS_RESOLVER_PORT_MIN, &caps_a)
-            .expect("the first reserved bind is legitimate");
-        let held = table.get(first).expect("socket exists").local_port;
-        assert!((DNS_RESOLVER_PORT_MIN..=DNS_RESOLVER_PORT_MAX).contains(&held));
-
-        // Walking the range is what used to work. Every attempt now refuses,
-        // including the port the owner already holds.
         for port in DNS_RESOLVER_PORT_MIN..=DNS_RESOLVER_PORT_MAX {
-            assert_eq!(
-                table.create_socket(squatter.0 as u32, port, &caps_a),
-                Err(NetError::PortInUse),
-                "one owner must not be able to hold a second reserved port (attempted {port})"
-            );
+            assert_eq!(table.create_socket(squatter.0 as u32, port, &caps_a),
+                Err(NetError::CapabilityDenied));
         }
-        assert_eq!(
-            table.sockets.iter().flatten().filter(|s| s.is_bound).count(),
-            1,
-            "the refused binds must not have allocated a slot"
-        );
-
-        // Positive control: another owner still gets a reserved port, so the
-        // policy stops the squat without stopping resolution.
-        let second = table
-            .create_socket(resolver.0 as u32, DNS_RESOLVER_PORT_MIN, &caps_b)
-            .expect("a different owner can still bind inside the range");
-        let other = table.get(second).expect("socket exists").local_port;
-        assert_ne!(other, held, "two owners must not share one port");
-        assert!((DNS_RESOLVER_PORT_MIN..=DNS_RESOLVER_PORT_MAX).contains(&other));
+        assert!(table.sockets.iter().all(Option::is_none));
+        let first = table.create_resolver_socket(squatter.0 as u32, &caps_a).unwrap();
+        assert_eq!(table.create_resolver_socket(squatter.0 as u32, &caps_a),
+            Err(NetError::PortInUse));
+        let second = table.create_resolver_socket(resolver.0 as u32, &caps_b).unwrap();
+        assert_ne!(table.get(first).unwrap().local_port, table.get(second).unwrap().local_port);
     }
 
     /// M5: a system service port is not an application's to claim, and an
@@ -1910,7 +1906,7 @@ mod socket_port_policy_tests {
             .begin(b"needed.example", 0)
             .expect("query starts");
         let id = table
-            .create_socket(task.0 as u32, DNS_RESOLVER_PORT_MIN, &caps)
+            .create_resolver_socket(task.0 as u32, &caps)
             .expect("with a query in flight the resolver may bind");
         assert!(table.get(id).expect("socket exists").is_bound);
         assert!(crate::net::DNS_RESOLVER.lock().abort(query_id));
@@ -1934,7 +1930,7 @@ mod socket_port_policy_tests {
             // Always asking for the same port, exactly as `sys_dns_resolve` does
             // on the first iteration of its loop.
             let id = table
-                .create_socket(task.0 as u32, DNS_RESOLVER_PORT_MIN, &caps)
+                .create_resolver_socket(task.0 as u32, &caps)
                 .expect("resolver bind");
             *slot = table.get(id).expect("socket exists").local_port;
             assert!((DNS_RESOLVER_PORT_MIN..=DNS_RESOLVER_PORT_MAX).contains(slot));
@@ -2017,5 +2013,17 @@ mod socket_port_policy_tests {
             .open(task.0 as u32, 41000, Ipv4Address::LOCALHOST, 443, 100)
             .expect("the refusal must not have consumed the allowance");
         assert_ne!(table.get(id).expect("connection exists").send_seq, 100);
+    }
+}
+
+#[cfg(test)]
+mod datagram_bounds {
+    use super::*;
+    #[test]
+    fn oversized_datagrams_are_never_queued_as_prefixes() {
+        let mut s = UdpSocket::new(SocketId(1), 1);
+        assert_eq!(s.enqueue_rx(Ipv4Address::LOCALHOST, 1234, &[0; SOCKET_RX_BUF_SIZE + 1]),
+            Err(NetError::BufferTooSmall));
+        assert_eq!(s.rx_count, 0);
     }
 }

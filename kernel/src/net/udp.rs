@@ -33,7 +33,7 @@ impl<'a> UdpDatagram<'a> {
             return Err("Invalid UDP destination port (zero)");
         }
 
-        if buf.len() < length || length < UDP_HEADER_LEN {
+        if buf.len() != length || length < UDP_HEADER_LEN {
             return Err("Invalid UDP datagram length field");
         }
 
@@ -53,6 +53,9 @@ impl<'a> UdpDatagram<'a> {
         payload: &[u8],
         out: &mut [u8],
     ) -> Result<usize, &'static str> {
+        if dst_port == 0 || payload.len() > u16::MAX as usize - UDP_HEADER_LEN {
+            return Err("Invalid UDP port or payload length");
+        }
         let total_len = UDP_HEADER_LEN + payload.len();
         if out.len() < total_len {
             return Err("Output buffer too small for UDP serialization");
@@ -72,6 +75,10 @@ impl<'a> UdpDatagram<'a> {
 /// If transmitted checksum is 0x0000, checksum verification is skipped (optional in IPv4).
 pub fn verify_udp_checksum(src_ip: [u8; 4], dst_ip: [u8; 4], udp_raw: &[u8]) -> bool {
     if udp_raw.len() < UDP_HEADER_LEN {
+        return false;
+    }
+    if udp_raw.len() > u16::MAX as usize
+        || u16::from_be_bytes([udp_raw[4], udp_raw[5]]) as usize != udp_raw.len() {
         return false;
     }
     let transmitted_csum = u16::from_be_bytes([udp_raw[6], udp_raw[7]]);
@@ -102,4 +109,18 @@ pub fn verify_udp_checksum(src_ip: [u8; 4], dst_ip: [u8; 4], udp_raw: &[u8]) -> 
     }
     let computed = !sum as u16;
     computed == 0
+}
+
+#[cfg(test)]
+mod length_tests {
+    use super::*;
+    #[test]
+    fn zero_checksum_does_not_bypass_datagram_length() {
+        let mut buf = [0u8; 12];
+        let n = UdpDatagram::serialize(1, 2, b"abc", &mut buf).unwrap();
+        assert!(UdpDatagram::parse(&buf[..n]).is_ok());
+        assert!(UdpDatagram::parse(&buf).is_err());
+        assert!(!verify_udp_checksum([1; 4], [2; 4], &buf));
+        assert!(UdpDatagram::serialize(1, 0, b"", &mut buf).is_err());
+    }
 }

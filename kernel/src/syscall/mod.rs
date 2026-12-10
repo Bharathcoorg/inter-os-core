@@ -4409,23 +4409,32 @@ pub fn sys_dns_resolve(name: &str) -> Result<crate::net::Ipv4Address, SyscallRes
     let (query_id, packet_len) = {
         let mut resolver = crate::net::DNS_RESOLVER.lock();
         let query_id = resolver.begin(name.as_bytes(), now).map_err(|_| SyscallResult::NetworkError)?;
-        let packet_len = resolver.build_query(query_id, &mut packet)
-            .map_err(|_| SyscallResult::NetworkError)?;
+        let packet_len = match resolver.build_query(query_id, &mut packet) {
+            Ok(len) => len,
+            Err(_) => {
+                resolver.abort(query_id);
+                return Err(SyscallResult::NetworkError);
+            }
+        };
         (query_id, packet_len)
     };
 
-    let mut socket = None;
-    for port in 53000u16..53008u16 {
-        if let Ok(id) = crate::net::SOCKET_TABLE.lock().create_socket(owner, port, &caps) {
-            socket = Some(id);
-            break;
+    let opened = crate::net::SOCKET_TABLE.lock().create_resolver_socket(owner, &caps);
+    let socket = match opened {
+        Ok(id) => id,
+        Err(_) => {
+            crate::net::DNS_RESOLVER.lock().abort(query_id);
+            return Err(SyscallResult::NetworkError);
         }
-    }
-    let socket = socket.ok_or(SyscallResult::NetworkError)?;
+    };
 
     let local_port = {
         let table = crate::net::SOCKET_TABLE.lock();
-        table.get(socket).map(|s| s.local_port).unwrap_or(53000)
+        table.get(socket).map(|s| s.local_port)
+    };
+    let Some(local_port) = local_port else {
+        crate::net::DNS_RESOLVER.lock().abort(query_id);
+        return Err(SyscallResult::NetworkError);
     };
     let first_send_deadline = now.saturating_add(crate::net::dns::DNS_RETRY_TICKS);
     if send_dns_datagram_with_arp_retry(
@@ -4465,7 +4474,7 @@ pub fn sys_dns_resolve(name: &str) -> Result<crate::net::Ipv4Address, SyscallRes
         };
         if let Ok((bytes, from_ip, from_port)) = received {
             let mut resolver = crate::net::DNS_RESOLVER.lock();
-            match resolver.accept_response_from(&rx[..bytes], from_ip, from_port, current_tick) {
+            match resolver.accept_response_for(query_id, &rx[..bytes], from_ip, from_port, current_tick) {
                 Ok(addr) => {
                     drop(resolver);
                     let _ = crate::net::SOCKET_TABLE.lock().close_owned(socket, owner);
@@ -4495,20 +4504,10 @@ pub fn sys_dns_resolve(name: &str) -> Result<crate::net::Ipv4Address, SyscallRes
         // resolver owns retry state; this syscall owns the actual UDP send.
         let retry = {
             let mut resolver = crate::net::DNS_RESOLVER.lock();
-            let timed_out = resolver.query(query_id)
-                .map(|q| current_tick >= q.deadline)
-                .unwrap_or(false);
-            if !timed_out {
-                None
-            } else {
-                let expired = resolver.poll_timeouts(current_tick);
-                if resolver.query(query_id).is_some() {
-                    let retry_len = resolver.build_query(query_id, &mut packet)
-                        .map_err(|_| SyscallResult::NetworkError)?;
-                    Some((retry_len, false))
-                } else {
-                    Some((0, expired > 0))
-                }
+            match resolver.retry_query(query_id, current_tick) {
+                Ok(false) => None,
+                Ok(true) => Some((packet_len, false)),
+                Err(_) => Some((0, true)),
             }
         };
 
