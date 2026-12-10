@@ -179,20 +179,16 @@ impl CapabilityTable {
     }
 
     pub fn check_targeted(&self, cap_type: CapabilityType, required_rights: Rights, target: u32) -> Result<&Capability, CapError> {
-        for slot in self.entries.iter() {
-            if let Some(cap) = slot {
-                if cap.cap_type == cap_type {
-                    if cap.target_id == Some(target) || cap.target_id.is_none() {
-                        if cap.rights.contains(required_rights) {
-                            return Ok(cap);
-                        } else {
-                            return Err(CapError::PermissionDenied);
-                        }
-                    }
+        let mut matching_target = false;
+        for cap in self.entries.iter().flatten() {
+            if cap.cap_type == cap_type && (cap.target_id == Some(target) || cap.target_id.is_none()) {
+                matching_target = true;
+                if cap.rights.contains(required_rights) {
+                    return Ok(cap);
                 }
             }
         }
-        Err(CapError::TargetMismatch)
+        Err(if matching_target { CapError::PermissionDenied } else { CapError::TargetMismatch })
     }
 
     pub fn authorize_capability(&self, expected_type: CapabilityType, required_rights: Rights) -> bool {
@@ -207,6 +203,16 @@ impl CapabilityTable {
 #[cfg(test)]
 mod object_identity_tests {
     use super::*;
+
+    #[test]
+    fn targeted_lookup_considers_all_matching_grants_without_widening_scope() {
+        let mut caps = CapabilityTable::new();
+        let _ = caps.mint(CapabilityType::IpcSend, Rights::READ, Some(7));
+        let _ = caps.mint(CapabilityType::IpcSend, Rights::WRITE, Some(7));
+        assert!(caps.authorize_object(CapabilityType::IpcSend, Rights::WRITE, 7));
+        assert!(!caps.authorize_object(CapabilityType::IpcSend, Rights::WRITE, 8));
+        assert!(!caps.authorize_object(CapabilityType::IpcSend, Rights::INVOKE, 7));
+    }
 
     #[test]
     fn wide_object_ids_cannot_alias_an_authorized_target() {
