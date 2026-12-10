@@ -218,8 +218,15 @@ impl IpcRouter {
     /// becomes indistinguishable from a permitted one.
     pub fn register_task(&mut self, task_id: TaskId) -> bool {
         if self.mailboxes.iter().any(|m| m.task_id == task_id) {
-            return true;
+            return self.endpoints.iter().any(|e| e.owner == task_id && !e.is_revoked);
         }
+        // Do not wrap and reuse endpoint identities.
+        let id = match NEXT_ENDPOINT_ID.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
+            |next| next.checked_add(1))
+        {
+            Ok(id) => EndpointId(id),
+            Err(_) => return false,
+        };
         if task_id != TaskId(0) {
             if let Some(process) = crate::task::process::process_for_task(task_id) {
                 if crate::task::process::reserve_ipc_endpoint(process).is_err() {
@@ -234,7 +241,6 @@ impl IpcRouter {
             });
         }
         if !self.endpoints.iter().any(|e| e.owner == task_id) {
-            let id = EndpointId(NEXT_ENDPOINT_ID.fetch_add(1, Ordering::Relaxed));
             self.endpoints.push(IpcEndpoint { id, owner: task_id, is_revoked: false });
         }
         true
@@ -260,8 +266,10 @@ impl IpcRouter {
     /// delivery path funnels through this lookup, so centralizing it makes
     /// "revoked" mean the same thing for send, direct send, and system delivery.
     fn writable_mailbox(&mut self, dest_task: TaskId) -> Result<&mut TaskMailbox, IpcError> {
-        if self.endpoints.iter().any(|e| e.owner == dest_task && e.is_revoked) {
-            return Err(IpcError::EndpointRevoked);
+        match self.endpoints.iter().find(|e| e.owner == dest_task) {
+            Some(e) if !e.is_revoked => {}
+            Some(_) => return Err(IpcError::EndpointRevoked),
+            None => return Err(IpcError::TargetNotFound),
         }
         self.mailboxes
             .iter_mut()
@@ -274,6 +282,7 @@ impl IpcRouter {
         // Revoke first, then drop the mailbox. Revocation is recorded before the
         // mailbox disappears so the state transition is real rather than a
         // no-op marker that is deleted in the same breath.
+        let had_endpoint = self.endpoints.iter().any(|ep| ep.owner == task_id);
         self.revoke_endpoint(task_id);
 
         // 1. Remove task's mailbox and discard pending messages
@@ -282,7 +291,7 @@ impl IpcRouter {
         // 2. Drop the endpoint record; the mailbox no longer exists, so a
         //    recreated task id gets a fresh, unrevoked endpoint.
         self.endpoints.retain(|ep| ep.owner != task_id);
-        if task_id != TaskId(0) {
+        if had_endpoint && task_id != TaskId(0) {
             if let Some(process) = crate::task::process::process_for_task(task_id) {
                 crate::task::process::release_ipc_endpoint(process);
             }
@@ -376,8 +385,10 @@ impl IpcRouter {
 
         // A revoked endpoint blocks reads too: a peer whose channel was revoked
         // must not be able to drain whatever the endpoint already buffered.
-        if self.endpoints.iter().any(|e| e.owner == receiver && e.is_revoked) {
-            return Err(IpcError::EndpointRevoked);
+        match self.endpoints.iter().find(|e| e.owner == receiver) {
+            Some(e) if !e.is_revoked => {}
+            Some(_) => return Err(IpcError::EndpointRevoked),
+            None => return Err(IpcError::TargetNotFound),
         }
 
         let mailbox = self
@@ -429,8 +440,10 @@ impl IpcRouter {
     /// buffered, which is the half of the revocation the sender-side check
     /// cannot enforce.
     pub fn receive_direct(&mut self, receiver: TaskId) -> Result<Option<IpcMessage>, IpcError> {
-        if self.endpoints.iter().any(|e| e.owner == receiver && e.is_revoked) {
-            return Err(IpcError::EndpointRevoked);
+        match self.endpoints.iter().find(|e| e.owner == receiver) {
+            Some(e) if !e.is_revoked => {}
+            Some(_) => return Err(IpcError::EndpointRevoked),
+            None => return Err(IpcError::TargetNotFound),
         }
         let mailbox = self
             .mailboxes
@@ -639,6 +652,22 @@ mod tests {
             router.receive(peer, &caps, recv_slot).unwrap_err(),
             IpcError::EndpointRevoked
         );
+    }
+
+    #[test]
+    fn orphaned_mailboxes_and_revoked_registrations_fail_closed() {
+        let mut router = IpcRouter::new();
+        let peer = TaskId(9901);
+        assert!(router.register_task(peer));
+        router.revoke_endpoint(peer);
+        assert!(!router.register_task(peer));
+        router.endpoints.clear();
+        assert_eq!(router.send_direct(TaskId(0), peer, 1, b"data"),
+            Err(IpcError::TargetNotFound));
+        assert_eq!(router.receive_direct(peer).unwrap_err(), IpcError::TargetNotFound);
+        router.cleanup_task(peer);
+        router.cleanup_task(peer);
+        assert!(router.register_task(peer));
     }
 
     #[test]

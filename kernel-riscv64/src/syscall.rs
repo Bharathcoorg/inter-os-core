@@ -263,6 +263,7 @@ pub fn dispatch_syscall(tf: &mut TrapFrame) {
                                 Err(crate::ipc::IpcError::TargetNotFound) => -3,
                                 Err(crate::ipc::IpcError::MailboxFull) => -11, // -EAGAIN
                                 Err(crate::ipc::IpcError::MailboxEmpty) => -11,
+                                Err(crate::ipc::IpcError::MessageTooLarge) => -22,
                             }
                         }
                     }

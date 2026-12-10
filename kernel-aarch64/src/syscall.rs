@@ -373,6 +373,7 @@ pub fn sys_dispatch(syscall_nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64
                 Err(crate::ipc::IpcError::TargetNotFound) => -3,
                 Err(crate::ipc::IpcError::MailboxFull) => -11, // -EAGAIN
                 Err(crate::ipc::IpcError::MailboxEmpty) => -11,
+                Err(crate::ipc::IpcError::MessageTooLarge) => -22,
             }
         }
         SYS_IPC_RECV => {

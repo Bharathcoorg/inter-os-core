@@ -3,7 +3,7 @@
 
 //! AArch64 Capability-Guarded Inter-Process Communication (IPC)
 //!
-//! Provides zero-copy mailbox queues per task.
+//! Provides bounded inline-copy mailbox queues per task.
 //! Transmission is strictly enforced: tasks must possess `CapabilityType::IpcSend`
 //! targeted at the recipient's `TaskId`. Reception requires `CapabilityType::IpcReceive`.
 
@@ -25,15 +25,22 @@ pub struct IpcMessage {
 
 impl IpcMessage {
     pub fn new(sender: u32, msg_type: u32, data: &[u8]) -> Self {
-        let len = data.len().min(IPC_MAX_PAYLOAD);
+        Self::try_new(sender, msg_type, data).expect("IPC payload exceeds IPC_MAX_PAYLOAD")
+    }
+
+    pub fn try_new(sender: u32, msg_type: u32, data: &[u8]) -> Result<Self, IpcError> {
+        if data.len() > IPC_MAX_PAYLOAD {
+            return Err(IpcError::MessageTooLarge);
+        }
+        let len = data.len();
         let mut payload = [0u8; IPC_MAX_PAYLOAD];
         payload[..len].copy_from_slice(&data[..len]);
-        Self {
+        Ok(Self {
             sender,
             msg_type,
             payload,
             len,
-        }
+        })
     }
 }
 
@@ -43,6 +50,7 @@ pub enum IpcError {
     TargetNotFound,
     MailboxFull,
     MailboxEmpty,
+    MessageTooLarge,
 }
 
 #[derive(Clone, Copy)]
@@ -68,6 +76,9 @@ impl TaskMailbox {
     }
 
     pub fn push(&mut self, msg: IpcMessage) -> Result<(), IpcError> {
+        if msg.len > IPC_MAX_PAYLOAD {
+            return Err(IpcError::MessageTooLarge);
+        }
         if self.count >= MAILBOX_CAPACITY {
             return Err(IpcError::MailboxFull);
         }
@@ -144,7 +155,7 @@ impl IpcRouter {
             .find(|m| m.active && m.task_id == recipient)
             .ok_or(IpcError::TargetNotFound)?;
 
-        mailbox.push(IpcMessage::new(sender, msg_type, data))
+        mailbox.push(IpcMessage::try_new(sender, msg_type, data)?)
     }
 
     pub fn receive(
@@ -167,3 +178,36 @@ impl IpcRouter {
 }
 
 pub static IPC_ROUTER: Mutex<IpcRouter> = Mutex::new(IpcRouter::new());
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_oversized_inline_messages_without_truncation() {
+        let oversized = [0xAA; IPC_MAX_PAYLOAD + 1];
+        assert!(matches!(IpcMessage::try_new(1, 2, &oversized),
+            Err(IpcError::MessageTooLarge)));
+        let mut mailbox = TaskMailbox::empty();
+        let mut msg = IpcMessage::new(1, 2, b"ok");
+        msg.len = IPC_MAX_PAYLOAD + 1;
+        assert_eq!(mailbox.push(msg), Err(IpcError::MessageTooLarge));
+        assert_eq!(mailbox.count, 0);
+        let exact = [0x55; IPC_MAX_PAYLOAD];
+        mailbox.push(IpcMessage::try_new(1, 2, &exact).unwrap()).unwrap();
+        assert_eq!(mailbox.pop().unwrap().payload, exact);
+    }
+
+    #[test]
+    fn reused_mailboxes_do_not_keep_pending_messages() {
+        let mut router = IpcRouter::new();
+        router.register_task(7);
+        let slot = router.mailboxes.iter_mut().find(|m| m.active && m.task_id == 7).unwrap();
+        slot.push(IpcMessage::new(1, 2, b"private")).unwrap();
+        router.unregister_task(7);
+        router.register_task(8);
+        let slot = router.mailboxes.iter().find(|m| m.active && m.task_id == 8).unwrap();
+        assert_eq!(slot.count, 0);
+        assert!(slot.messages.iter().all(Option::is_none));
+    }
+}
