@@ -436,10 +436,10 @@ impl<S: OtaStore> OtaEngine<S> {
                     return Err(OtaError::NoBootableSlot);
                 }
                 Err(error) => {
-                    // Record the failed boot without selecting an unverified
-                    // fallback. A later reconciliation may retry the read.
-                    candidate.active_slot = active;
-                    self.commit(candidate)?;
+                    // Do not publish a corrupted active slot with an
+                    // apparently bootable alternate: boot_slot would then
+                    // select an image whose read failed. Leave the previous
+                    // durable trial state intact and retry verification.
                     return Err(error);
                 }
             }
