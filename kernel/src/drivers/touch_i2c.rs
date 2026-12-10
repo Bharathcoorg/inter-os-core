@@ -9,6 +9,7 @@
 
 use crate::input::touch::{TouchPhase, TouchPoint, MAX_TOUCH_SLOTS};
 use alloc::vec::Vec;
+use crate::input::{CoordinateSpace, CoordinateTransform, Point};
 
 /// Standard Goodix GT911 I2C slave addresses (7-bit).
 pub const GT911_I2C_ADDR_PRIMARY: u8 = 0x5D;
@@ -23,6 +24,7 @@ pub const GT911_REG_POINT1: u16 = 0x814F; // 8 bytes per touch point
 
 /// Size in bytes of a single hardware touch point record in the I2C frame.
 pub const BYTES_PER_POINT: usize = 8;
+const GT911_MAX_CONTACTS: usize = 5;
 
 /// Trait representing an I2C bus adapter for mobile peripheral communication.
 pub trait I2cBusAdapter {
@@ -78,23 +80,28 @@ impl GoodixGt911Driver {
         }
 
         let touch_count = (status & 0x0F) as usize;
+        if self.touch_width == 0 || self.touch_height == 0 {
+            return Err("GT911: Invalid device geometry");
+        }
+        if touch_count > GT911_MAX_CONTACTS || frame_data.len() < 1 + touch_count * BYTES_PER_POINT {
+            return Err("GT911: Invalid or truncated contact frame");
+        }
+        // Validate every record before changing any persistent contact state.
+        let mut seen = [false; MAX_TOUCH_SLOTS];
+        for i in 0..touch_count {
+            let slot = frame_data[1 + i * BYTES_PER_POINT] as usize;
+            if slot >= MAX_TOUCH_SLOTS || seen[slot] {
+                return Err("GT911: Invalid or duplicate tracking ID");
+            }
+            seen[slot] = true;
+        }
         let mut points = Vec::new();
         let mut current_frame_slots = [false; MAX_TOUCH_SLOTS];
 
         if touch_count > 0 {
-            let max_points = touch_count.min(MAX_TOUCH_SLOTS);
-            for i in 0..max_points {
+            for i in 0..touch_count {
                 let offset = 1 + (i * BYTES_PER_POINT);
-                if offset + BYTES_PER_POINT > frame_data.len() {
-                    break;
-                }
-
-                let track_id = frame_data[offset];
-                let slot = track_id as usize;
-                if slot >= MAX_TOUCH_SLOTS {
-                    // Reject unsupported touch contacts safely
-                    continue;
-                }
+                let slot = frame_data[offset] as usize;
 
                 let raw_x = u16::from_le_bytes([frame_data[offset + 1], frame_data[offset + 2]]) as u32;
                 let raw_y = u16::from_le_bytes([frame_data[offset + 3], frame_data[offset + 4]]) as u32;
@@ -144,10 +151,21 @@ impl GoodixGt911Driver {
         Ok(points)
     }
 
-    /// Emits decoded touch points into the kernel's global InputEventQueue.
+    fn logical_point(&self, pt: &TouchPoint) -> Option<TouchPoint> {
+        let transform = CoordinateTransform::new(
+            CoordinateSpace::DevicePhysical, CoordinateSpace::LogicalPortrait,
+            self.touch_width, self.touch_height, 720, 1440,
+        );
+        let point = transform.map(Point { x: pt.x as i32, y: pt.y as i32 })?;
+        Some(TouchPoint { x: point.x as u32, y: point.y as u32, ..*pt })
+    }
+
+    /// Convert physical coordinates once at the hardware boundary.
     pub fn dispatch_to_input_queue(&self, points: &[TouchPoint]) {
         for pt in points {
-            crate::input::post_touch_event(pt.slot, pt.x, pt.y, pt.pressure, pt.phase);
+            if let Some(pt) = self.logical_point(pt) {
+                crate::input::post_hardware_touch_event(pt.slot, pt.x, pt.y, pt.pressure, pt.phase);
+            }
         }
     }
 
@@ -155,6 +173,13 @@ impl GoodixGt911Driver {
     /// hardware buffer ready flag, decodes multi-touch contacts, and dispatches them
     /// into the kernel's sovereign input subsystem.
     pub fn poll_and_dispatch<B: I2cBusAdapter>(&mut self, bus: &mut B) -> Result<usize, &'static str> {
+        let points = self.read_contacts(bus)?;
+        let count = points.len();
+        self.dispatch_to_input_queue(&points);
+        Ok(count)
+    }
+
+    fn read_contacts<B: I2cBusAdapter>(&mut self, bus: &mut B) -> Result<Vec<TouchPoint>, &'static str> {
         // 1. Read the touch status register (0x814E)
         let mut status_buf = [0u8; 1];
         bus.read_reg16(self.i2c_addr, GT911_REG_TOUCH_STATUS, &mut status_buf)?;
@@ -162,29 +187,30 @@ impl GoodixGt911Driver {
         let status = status_buf[0];
         let is_ready = (status & 0x80) != 0;
         if !is_ready {
-            return Ok(0); // Hardware frame not ready yet
+            return Ok(Vec::new()); // Hardware frame not ready yet
         }
 
         let touch_count = (status & 0x0F) as usize;
-        let points_to_read = touch_count.min(MAX_TOUCH_SLOTS);
-        let frame_len = 1 + (points_to_read * BYTES_PER_POINT);
+        if touch_count > GT911_MAX_CONTACTS {
+            bus.write_reg16(self.i2c_addr, GT911_REG_TOUCH_STATUS, &[0])?;
+            return Err("GT911: Unsupported contact count");
+        }
+        let frame_len = 1 + touch_count * BYTES_PER_POINT;
 
         // 2. Read full touch status and coordinate frame from hardware
         let mut frame_buf = [0u8; 1 + (MAX_TOUCH_SLOTS * BYTES_PER_POINT)];
         bus.read_reg16(self.i2c_addr, GT911_REG_TOUCH_STATUS, &mut frame_buf[..frame_len])?;
+
+        if frame_buf[0] & 0x8F != status & 0x8F {
+            return Err("GT911: Contact frame changed during read");
+        }
 
         // 3. Clear hardware ready flag (Write 0 to 0x814E as required by GT911 spec)
         let zero_flag = [0u8; 1];
         bus.write_reg16(self.i2c_addr, GT911_REG_TOUCH_STATUS, &zero_flag)?;
 
         // 4. Parse frame coordinates and track slots
-        let points = self.parse_frame(&frame_buf[..frame_len])?;
-        let count = points.len();
-
-        // 5. Dispatch decoded contacts directly into kernel input subsystem
-        self.dispatch_to_input_queue(&points);
-
-        Ok(count)
+        self.parse_frame(&frame_buf[..frame_len])
     }
 }
 
@@ -216,8 +242,11 @@ impl I2cBusAdapter for MemoryI2cAdapter {
                 Ok(())
             }
             GT911_REG_TOUCH_STATUS => {
-                let len = buf.len().min(self.touch_status_buffer.len());
-                buf[..len].copy_from_slice(&self.touch_status_buffer[..len]);
+                if buf.len() > self.touch_status_buffer.len() {
+                    return Err("MemoryI2c: Truncated touch frame");
+                }
+                let len = buf.len();
+                buf.copy_from_slice(&self.touch_status_buffer[..len]);
                 Ok(())
             }
             _ => Err("MemoryI2c: Unmapped register"),
@@ -237,69 +266,44 @@ impl I2cBusAdapter for MemoryI2cAdapter {
     }
 }
 
-/// End-to-end verification of Goodix GT911 I2C driver pipeline, hardware status handshake,
-/// and touch gesture routing to Desktop Shell.
+/// Exercise the mock I2C handshake and parser without injecting live UI input.
 pub fn test_gt911_pipeline() {
-    use crate::framebuffer::{PHONE_X, PHONE_Y};
-    use crate::input::{InputEvent, TouchGesture};
-
-    crate::serial_println!("--- [Testing Goodix GT911 Touch Digitizer Hardware Pipeline] ---");
-
+    use crate::input::{TouchDigitizer, TouchGesture};
     let mut adapter = MemoryI2cAdapter::new();
-    let mut gt911 = GoodixGt911Driver::new(GT911_I2C_ADDR_PRIMARY, 1080, 2400);
+    let mut driver = GoodixGt911Driver::new(GT911_I2C_ADDR_PRIMARY, 1080, 2400);
+    assert_eq!(&driver.probe(&mut adapter).expect("Mock probe failed"), b"911\0");
+    let mut down = [0u8; 1 + BYTES_PER_POINT];
+    down[0] = 0x81;
+    down[2..4].copy_from_slice(&540u16.to_le_bytes());
+    down[4..6].copy_from_slice(&1200u16.to_le_bytes());
+    adapter.set_touch_buffer(&down);
+    let points = driver.read_contacts(&mut adapter).expect("Mock read failed");
+    assert_eq!(points.len(), 1);
+    assert_eq!(adapter.touch_status_buffer[0], 0);
+    let pt = driver.logical_point(&points[0]).unwrap();
+    assert_eq!((pt.x, pt.y, pt.phase), (360, 720, TouchPhase::Down));
+    let mut digitizer = TouchDigitizer::new();
+    assert_eq!(digitizer.update_touch(pt.slot, pt.x, pt.y, pt.pressure, pt.phase), None);
 
-    // 1. Probe hardware
-    let id = gt911.probe(&mut adapter).expect("GT911 probe failed");
-    assert_eq!(&id, b"911\0");
-
-    // 2. Synthesize contact down at Card 4 (Settings App: PHONE_X + 50, PHONE_Y + 430)
-    let card4_x = (PHONE_X + 50) as u16;
-    let card4_y = (PHONE_Y + 430) as u16;
-
-    let mut down_frame = [0u8; 1 + BYTES_PER_POINT];
-    down_frame[0] = 0x81; // Ready bit (0x80) | 1 touch point (0x01)
-    down_frame[1] = 0;    // Track ID 0 (slot 0)
-    down_frame[2] = (card4_x & 0xFF) as u8;
-    down_frame[3] = ((card4_x >> 8) & 0xFF) as u8;
-    down_frame[4] = (card4_y & 0xFF) as u8;
-    down_frame[5] = ((card4_y >> 8) & 0xFF) as u8;
-    down_frame[6] = 50;   // Pressure / contact size
-    down_frame[7] = 0;
-
-    adapter.set_touch_buffer(&down_frame);
-
-    // 3. Poll hardware and verify status register cleared
-    let count = gt911.poll_and_dispatch(&mut adapter).expect("Poll failed");
-    assert_eq!(count, 1);
-    assert_eq!(adapter.touch_status_buffer[0], 0x00, "GT911 status register not cleared after frame read");
-
-    // 4. Synthesize finger release frame (Ready bit set, 0 active touches)
-    let up_frame = [0x80u8];
-    adapter.set_touch_buffer(&up_frame);
-
-    let count_up = gt911.poll_and_dispatch(&mut adapter).expect("Release poll failed");
-    assert_eq!(count_up, 1); // 1 point released (Phase::Up)
-
-    // 5. Verify that the gesture engine recognized Tap and pushed to INPUT_QUEUE
-    let mut found_tap = false;
-    let mut q = crate::input::INPUT_QUEUE.lock();
-    while let Some(event) = q.pop() {
-        if let InputEvent::Gesture(TouchGesture::Tap { x, y }) = event {
-            assert_eq!(x, card4_x as u32);
-            assert_eq!(y, card4_y as u32);
-            found_tap = true;
-
-            // Route gesture directly to mobile shell
-            let intent = crate::gui::MOBILE_SHELL.lock().handle_event(event);
-            assert_eq!(intent, Some("APP_LAUNCH_SETTINGS"));
-            break;
-        }
-    }
-    drop(q);
-
-    assert!(found_tap, "Expected Tap gesture in input queue from GT911 hardware dispatch");
-    crate::serial_println!(
-        "[TEST] Goodix GT911 Hardware Pipeline: I2C status handshake, Down/Up cycle, and Mobile Shell dispatch ('APP_LAUNCH_SETTINGS') VERIFIED."
-    );
+    // A malformed frame must not release an existing contact.
+    assert!(driver.parse_frame(&[0x81]).is_err());
+    let mut duplicate = [0u8; 1 + 2 * BYTES_PER_POINT];
+    duplicate[0] = 0x82;
+    assert!(driver.parse_frame(&duplicate).is_err());
+    adapter.set_touch_buffer(&[0x80]);
+    let released = driver.read_contacts(&mut adapter).expect("Mock release failed");
+    assert_eq!(released.len(), 1);
+    let pt = driver.logical_point(&released[0]).unwrap();
+    assert_eq!(pt.phase, TouchPhase::Up);
+    assert_eq!(digitizer.update_touch(pt.slot, pt.x, pt.y, pt.pressure, pt.phase),
+        Some(TouchGesture::Tap { x: 360, y: 720 }));
+    crate::serial_println!("[TEST] GT911 mock I2C handshake, contact validation and coordinate mapping passed.");
 }
 
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn mock_contact_pipeline() {
+        super::test_gt911_pipeline();
+    }
+}
