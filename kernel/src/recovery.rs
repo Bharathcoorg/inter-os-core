@@ -33,11 +33,40 @@ fn decode(bytes:&[u8])->Option<BootRecord>{if bytes.len()!=RECOVERY_RECORD_LEN||
 pub struct BootRecovery{pub record:BootRecord,pub durable: bool}
 impl BootRecovery{
  pub const fn new()->Self{Self{record:BootRecord::new(BootSlot::A),durable:false}}
- pub fn restore(&mut self)->Result<(),RecoveryError>{let mut buf=[0u8;RECOVERY_RECORD_LEN];match persistent::load_latest_kind(&mut buf,RECOVERY_RECORD_KIND){Ok(None)=>{self.durable=true;Ok(())}Ok(Some((_,len)))=>{self.record=decode(&buf[..len]).ok_or(RecoveryError::CorruptRecord)?;self.durable=true;Ok(())}Err(_)=>{self.durable=false;Err(RecoveryError::Storage)}}}
+ pub fn restore(&mut self) -> Result<(), RecoveryError> {
+     self.durable = false;
+     let mut buf = [0u8; RECOVERY_RECORD_LEN];
+     match persistent::load_latest_kind(&mut buf, RECOVERY_RECORD_KIND) {
+         Ok(None) => self.record = BootRecord::new(BootSlot::A),
+         Ok(Some((_, len))) => {
+             self.record = decode(buf.get(..len).ok_or(RecoveryError::CorruptRecord)?)
+                 .ok_or(RecoveryError::CorruptRecord)?;
+         }
+         Err(_) => return Err(RecoveryError::Storage),
+     }
+     self.durable = true;
+     Ok(())
+ }
  fn persist_record(record:&BootRecord)->Result<(),RecoveryError>{persistent::commit_kind(&encode(record),RECOVERY_RECORD_KIND).map(|_|()).map_err(|_|RecoveryError::Storage)}
- fn commit_transition(&mut self,next:BootRecord)->Result<(),RecoveryError>{if !self.durable{return Err(RecoveryError::NotDurable);}Self::persist_record(&next)?;self.record=next;Ok(())}
+ fn commit_transition(&mut self, next: BootRecord) -> Result<(), RecoveryError> {
+     if !self.durable { return Err(RecoveryError::NotDurable); }
+     if let Err(error) = Self::persist_record(&next) {
+         // The journal may have reached storage before a failed flush.
+         // Do not publish another transition until durable state is re-read.
+         self.durable = false;
+         return Err(error);
+     }
+     self.record = next;
+     Ok(())
+ }
  pub fn begin_boot(&mut self)->Result<(),RecoveryError>{let mut next=self.record;next.begin();self.commit_transition(next)}
- pub fn confirm_boot(&mut self)->Result<(),RecoveryError>{if self.record.outcome==BootOutcome::Success{return Ok(());}let mut next=self.record;next.success();self.commit_transition(next)}
+ pub fn confirm_boot(&mut self) -> Result<(), RecoveryError> {
+     if !self.durable { return Err(RecoveryError::NotDurable); }
+     if self.record.outcome == BootOutcome::Success { return Ok(()); }
+     let mut next = self.record;
+     next.success();
+     self.commit_transition(next)
+ }
  pub fn mark_failed(&mut self)->Result<(),RecoveryError>{let mut next=self.record;next.fail();self.commit_transition(next)}
  pub fn recover_last_good(&mut self)->Result<(),RecoveryError>{let mut next=self.record;next.active=next.last_good;next.outcome=BootOutcome::Unknown;next.attempts=0;self.commit_transition(next)}
 }
@@ -45,3 +74,15 @@ impl BootRecovery{
 mod tests{use super::*;#[test]fn failed_slot_recovers_to_last_good_after_bounded_attempts(){let mut r=BootRecord::new(BootSlot::A);r.switch_to_other();r.begin();r.fail();r.begin();r.fail();r.begin();r.fail();assert!(r.should_recover());assert_eq!(r.recovery_slot(),BootSlot::A);}#[test]fn recovery_slot_is_last_good_only_at_retry_limit(){let mut r=BootRecord::new(BootSlot::A);r.switch_to_other();r.begin();r.fail();assert_eq!(r.recovery_slot(),BootSlot::B);r.begin();r.fail();r.begin();r.fail();assert_eq!(r.recovery_slot(),BootSlot::A);}}
 pub static BOOT_RECOVERY:Mutex<BootRecovery>=Mutex::new(BootRecovery::new());
 pub fn init(){let mut recovery=BOOT_RECOVERY.lock();if let Err(error)=recovery.restore(){crate::serial_println!("[RECOVERY] durable boot state unavailable ({:?}); boot health confirmation is disabled.",error);return;}if recovery.record.should_recover(){if let Err(error)=recovery.recover_last_good(){crate::serial_println!("[RECOVERY] could not persist last-good recovery ({:?}); boot health confirmation is disabled.",error);return;}crate::serial_println!("[RECOVERY] recovered pending boot to last-good slot.");}if let Err(error)=recovery.begin_boot(){crate::serial_println!("[RECOVERY] could not persist boot attempt ({:?}); boot health confirmation is disabled.",error);}}
+
+#[cfg(test)]
+mod durable_state_tests {
+    use super::*;
+    #[test]
+    fn stale_success_does_not_confirm_without_durable_state() {
+        let mut r = BootRecovery::new();
+        r.record.success();
+        assert_eq!(r.confirm_boot(), Err(RecoveryError::NotDurable));
+        assert_eq!(r.begin_boot(), Err(RecoveryError::NotDurable));
+    }
+}
