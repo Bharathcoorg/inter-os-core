@@ -41,7 +41,7 @@ impl ScrollState {
     #[inline]
     pub fn apply_drag(&mut self, dy: i32) {
         if dy < 0 {
-            self.offset = self.offset.saturating_add((-dy) as usize);
+            self.offset = self.offset.saturating_add(dy.unsigned_abs() as usize);
         } else {
             self.offset = self.offset.saturating_sub(dy as usize);
         }
@@ -74,15 +74,15 @@ impl ScrollState {
         }
         // Decays velocity with subpixel friction at 240Hz (4.167ms tick intervals).
         // 980 / 1000 retains ~92% per 16ms frame (0.98^4 ~= 0.922).
-        self.velocity_y = (self.velocity_y * 980) / 1000;
-        if self.velocity_y.abs() < 20 {
+        self.velocity_y = ((self.velocity_y as i64 * 980) / 1000) as i32;
+        if self.velocity_y.unsigned_abs() < 20 {
             self.velocity_y = 0;
             self.subpixel_y = 0;
             return false;
         }
-        self.subpixel_y += self.velocity_y;
-        let step_px = self.subpixel_y / 1000;
-        self.subpixel_y %= 1000;
+        let accum = self.subpixel_y as i64 + self.velocity_y as i64;
+        let step_px = (accum / 1000) as i32;
+        self.subpixel_y = (accum % 1000) as i32;
         if step_px != 0 {
             let prev_offset = self.offset;
             self.apply_drag(step_px);
@@ -103,11 +103,13 @@ impl ScrollState {
         if self.content_h <= self.viewport_h || self.content_h == 0 || track_h == 0 {
             return None;
         }
-        let thumb_h = ((self.viewport_h * track_h) / self.content_h).max(min_thumb_h).min(track_h);
+        track_y.checked_add(track_h)?;
+        let thumb_h = ((self.viewport_h as u128 * track_h as u128 / self.content_h as u128) as usize)
+            .max(min_thumb_h.min(track_h)).min(track_h);
         let avail_track = track_h.saturating_sub(thumb_h);
         let max_off = self.max_offset();
         let thumb_y_rel = if max_off > 0 {
-            (self.offset * avail_track) / max_off
+            (self.offset.min(max_off) as u128 * avail_track as u128 / max_off as u128) as usize
         } else {
             0
         };
@@ -171,5 +173,21 @@ mod tests {
         assert!(stepped > 0, "Fling must step offset across ticks");
         assert!(scroll.offset > 0, "Fling must advance scroll offset");
         assert!(!scroll.is_flinging(), "Fling must eventually halt due to friction");
+    }
+}
+
+#[cfg(test)]
+mod extreme_geometry_tests {
+    use super::*;
+    #[test]
+    fn extreme_drag_and_velocity_are_bounded() {
+        let mut s = ScrollState::new(usize::MAX, 500, 0);
+        s.apply_drag(i32::MIN);
+        assert_eq!(s.offset, 2147483648usize);
+        s.start_fling(i32::MIN);
+        s.step_fling();
+        assert!(s.offset <= s.max_offset());
+        assert!(s.thumb_rect(0, usize::MAX, 1).is_some());
+        assert!(s.thumb_rect(1, usize::MAX, 1).is_none());
     }
 }
