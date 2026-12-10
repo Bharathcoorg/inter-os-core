@@ -659,6 +659,15 @@ impl<'a, S: TlsStream> TlsClient<'a, S> {
     /// whole before any of it leaves this function, and then fills the caller's
     /// window as many times as that window is smaller than the record.
     pub fn read(&mut self, out: &mut [u8]) -> Result<usize, TlsError> {
+        if out.is_empty() { return Ok(0); }
+        if self.peer_closed { return Ok(0); }
+        if self.session.app_recv_cipher.is_none() { return Err(TlsError::UnexpectedMessage); }
+        let result = self.read_application(out);
+        if result.is_err() { self.session.app_recv_cipher = None; }
+        result
+    }
+
+    fn read_application(&mut self, out: &mut [u8]) -> Result<usize, TlsError> {
         if !self.session.is_connected() {
             return Err(TlsError::UnexpectedMessage);
         }
@@ -716,7 +725,7 @@ impl<'a, S: TlsStream> TlsClient<'a, S> {
                     // is a refusal, so a peer that failed is never reported as a
                     // peer that finished.
                     let alert = &self.record[RECORD_HEADER_LEN..RECORD_HEADER_LEN + len];
-                    if alert.len() < 2 {
+                    if alert.len() != 2 {
                         return Err(TlsError::BadRecordLength);
                     }
                     if alert[0] != ALERT_LEVEL_WARNING
@@ -874,6 +883,21 @@ mod closure_tests {
         let mut sink = [0u8; 1];
         let mut client = awaiting(&[23, 3], &mut sink);
         assert_eq!(client.read_record_into(), Err(TlsError::BadRecordLength));
+    }
+
+    #[test]
+    fn empty_read_does_not_consume_transport_and_bad_record_is_terminal() {
+        let mut wire = [0u8; WIRE_CAP];
+        let n = peer_wire(&[(ContentType::ApplicationData, b"data")], &mut wire);
+        let mut sink = [0u8; 64];
+        let mut client = awaiting(&wire[..n], &mut sink);
+        assert_eq!(client.read(&mut []), Ok(0));
+        assert_eq!(client.stream().read_pos, 0);
+        let mut out = [0u8; 16];
+        assert_eq!(client.read(&mut out), Ok(4));
+        assert_eq!(&out[..4], b"data");
+        assert_eq!(client.read(&mut out), Err(TlsError::IoError));
+        assert_eq!(client.read(&mut out), Err(TlsError::UnexpectedMessage));
     }
 
     #[test]
