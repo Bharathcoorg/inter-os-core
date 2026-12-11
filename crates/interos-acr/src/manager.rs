@@ -5618,4 +5618,159 @@ mod tests {
         ));
         manager.apps.get_mut(&unpriv_pid).unwrap().vm = unpriv_vm;
     }
+
+    #[test]
+    fn integration_real_apk_apis_through_component_host_and_vm() {
+        let mut manager = AcrManager::new();
+        let host_pkg = "org.interos.integration.host";
+        let host_act = "Lorg/interos/integration/host/MainActivity;";
+        let picker_pkg = "org.interos.integration.picker";
+        let picker_act = "Lorg/interos/integration/picker/PickerActivity;";
+
+        let host_primary = interos_android_format::dex::create_lifecycle_test_dex(host_act, None);
+        let host_res_cb = interos_android_format::dex::create_test_dex(host_act, "onActivityResult", "result-delivered");
+        let host_apk = interos_android_format::apk::create_signed_test_apk_with_multidex(
+            host_pkg,
+            &[],
+            &[&host_primary, &host_res_cb],
+            Some(".MainActivity"),
+        );
+        let picker_primary = interos_android_format::dex::create_lifecycle_test_dex(picker_act, None);
+        let picker_apk = interos_android_format::apk::create_signed_test_apk_with_multidex(
+            picker_pkg,
+            &[],
+            &[&picker_primary],
+            Some(".PickerActivity"),
+        );
+        let host_pid = manager.install_and_launch(&host_apk, 41, 2 * 1024 * 1024).unwrap();
+        let picker_pid = manager.install_and_launch(&picker_apk, 42, 1024 * 1024).unwrap();
+        {
+            let picker_app = manager.apps.get_mut(&picker_pid).unwrap();
+            picker_app.declared_activities.push(ActivityDeclaration {
+                name: String::from(".PickerActivity"),
+                class_name: String::from(picker_act),
+                exported: Some(true),
+                enabled: Some(true),
+                launch_mode: interos_android_format::manifest::ActivityLaunchMode::Standard,
+                intent_filters: Vec::new(),
+            });
+            let mut fs = crate::vfs::ANDROID_SANDBOX_FS.lock();
+            fs.provision_app_sandbox(host_pkg);
+        }
+
+        let mut vm = core::mem::replace(&mut manager.apps.get_mut(&host_pid).unwrap().vm, DalvikVmState::new());
+        vm.pid = host_pid;
+        vm.package_name = String::from(host_pkg);
+        vm.private_data_dir = alloc::format!("/data/data/{}", host_pkg);
+        vm.set_caller_context(crate::vfs::AndroidCaller::app(41, host_pkg, Vec::new()));
+        vm.string_registers.clear();
+        let dex = DexPackage::parse(&manager.apps.get(&host_pid).unwrap().classes_dex).unwrap();
+
+        let ctx_id = vm.allocate_object(host_act).unwrap();
+
+        // 1. Color.parseColor + channel extraction
+        let hex_s = vm.allocate_string("#FF2A4B6C").unwrap();
+        let theme_color = vm.dispatch_framework_method(&dex, "Landroid/graphics/Color;", "parseColor", &[0], &[hex_s]).unwrap();
+        assert_eq!(theme_color, 0xFF2A_4B6C);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/graphics/Color;", "red", &[0], &[theme_color]).unwrap(), 0x2A);
+
+        // 2. SharedPreferences persists theme_color across VM session
+        let prefs_name = vm.allocate_string("ui_prefs").unwrap();
+        let prefs_id = vm.dispatch_framework_method(&dex, "Landroid/app/Activity;", "getSharedPreferences", &[0, 1, 2], &[ctx_id, prefs_name, 0]).unwrap();
+        let ed_id = vm.dispatch_framework_method(&dex, "Landroid/content/SharedPreferences;", "edit", &[0], &[prefs_id]).unwrap();
+        let k_color = vm.allocate_string("accent").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/content/SharedPreferences$Editor;", "putInt", &[0, 1, 2], &[ed_id, k_color, theme_color]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/content/SharedPreferences$Editor;", "commit", &[0], &[ed_id]).unwrap(), 1);
+
+        // 3. SQLiteDatabase ORDER BY + LIMIT query
+        let db_name = vm.allocate_string("scores.db").unwrap();
+        let db_id = vm.dispatch_framework_method(&dex, "Landroid/app/Activity;", "openOrCreateDatabase", &[0, 1, 2, 3], &[ctx_id, db_name, 0, 0]).unwrap();
+        let ddl = vm.allocate_string("CREATE TABLE items (id INTEGER, score INTEGER, name TEXT)").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/database/sqlite/SQLiteDatabase;", "execSQL", &[0, 1], &[db_id, ddl]).unwrap();
+        for (idx, (score, name)) in [(10u32, "low"), (95u32, "top"), (55u32, "mid")].iter().enumerate() {
+            let cv = vm.allocate_object("Landroid/content/ContentValues;").unwrap();
+            vm.dispatch_framework_method(&dex, "Landroid/content/ContentValues;", "<init>", &[0], &[cv]).unwrap();
+            let c_id = vm.allocate_string("id").unwrap();
+            let c_sc = vm.allocate_string("score").unwrap();
+            let c_nm = vm.allocate_string("name").unwrap();
+            let v_nm = vm.allocate_string(name).unwrap();
+            vm.dispatch_framework_method(&dex, "Landroid/content/ContentValues;", "put", &[0, 1, 2], &[cv, c_id, idx as u32]).unwrap();
+            vm.dispatch_framework_method(&dex, "Landroid/content/ContentValues;", "put", &[0, 1, 2], &[cv, c_sc, *score]).unwrap();
+            vm.dispatch_framework_method(&dex, "Landroid/content/ContentValues;", "put", &[0, 1, 2], &[cv, c_nm, v_nm]).unwrap();
+            let tbl = vm.allocate_string("items").unwrap();
+            vm.dispatch_framework_method(&dex, "Landroid/database/sqlite/SQLiteDatabase;", "insert", &[0, 1, 2, 3], &[db_id, tbl, 0, cv]).unwrap();
+        }
+        let sql_q = vm.allocate_string("SELECT name, score FROM items ORDER BY score DESC LIMIT 2").unwrap();
+        let cur_id = vm.dispatch_framework_method(&dex, "Landroid/database/sqlite/SQLiteDatabase;", "rawQuery", &[0, 1, 2], &[db_id, sql_q, 0]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/database/Cursor;", "getCount", &[0], &[cur_id]).unwrap(), 2);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/database/Cursor;", "moveToFirst", &[0], &[cur_id]).unwrap(), 1);
+        let first_name = vm.dispatch_framework_method(&dex, "Landroid/database/Cursor;", "getString", &[0, 1], &[cur_id, 0]).unwrap();
+        assert_eq!(vm.get_string_payload(first_name).as_deref(), Some("top"));
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/database/Cursor;", "moveToNext", &[0], &[cur_id]).unwrap(), 1);
+        let second_name = vm.dispatch_framework_method(&dex, "Landroid/database/Cursor;", "getString", &[0, 1], &[cur_id, 0]).unwrap();
+        assert_eq!(vm.get_string_payload(second_name).as_deref(), Some("mid"));
+
+        // 4. CompoundButton (CheckBox), SeekBar, ListView + ArrayAdapter -> setContentView -> layout
+        let root_id = vm.allocate_object("Landroid/widget/LinearLayout;").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/LinearLayout;", "<init>", &[0, 1], &[root_id, ctx_id]).unwrap();
+        let cb_id = vm.allocate_object("Landroid/widget/CheckBox;").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/CheckBox;", "<init>", &[0, 1], &[cb_id, ctx_id]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/CheckBox;", "setChecked", &[0, 1], &[cb_id, 1]).unwrap();
+        let sb_id = vm.allocate_object("Landroid/widget/SeekBar;").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/SeekBar;", "<init>", &[0, 1], &[sb_id, ctx_id]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/SeekBar;", "setMax", &[0, 1], &[sb_id, 100]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/SeekBar;", "setProgress", &[0, 1], &[sb_id, 75]).unwrap();
+        let lv_id = vm.allocate_object("Landroid/widget/ListView;").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/ListView;", "<init>", &[0, 1], &[lv_id, ctx_id]).unwrap();
+        let adp_id = vm.allocate_object("Landroid/widget/ArrayAdapter;").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/ArrayAdapter;", "<init>", &[0, 1, 2], &[adp_id, ctx_id, 0]).unwrap();
+        let lv_item = vm.allocate_string("Alpha").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/ArrayAdapter;", "add", &[0, 1], &[adp_id, lv_item]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/ListView;", "setAdapter", &[0, 1], &[lv_id, adp_id]).unwrap();
+
+        vm.dispatch_framework_method(&dex, "Landroid/widget/LinearLayout;", "addView", &[0, 1], &[root_id, cb_id]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/LinearLayout;", "addView", &[0, 1], &[root_id, sb_id]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/LinearLayout;", "addView", &[0, 1], &[root_id, lv_id]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/app/Activity;", "setContentView", &[0, 1], &[ctx_id, root_id]).unwrap();
+        let mut view_tree = vm.content_view().expect("content_view built");
+        view_tree.measure(
+            crate::view::MeasureSpec::exactly(360),
+            crate::view::MeasureSpec::exactly(640),
+        );
+        view_tree.layout(0, 0, 360, 640);
+
+        // 5. Bundle/Intent typed extras + startActivityForResult through ComponentHost
+        let intent_id = vm.allocate_object("Landroid/content/Intent;").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/content/Intent;", "<init>", &[0], &[intent_id]).unwrap();
+        let p_pkg = vm.allocate_string(picker_pkg).unwrap();
+        let p_cls = vm.allocate_string(".PickerActivity").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/content/Intent;", "setClassName", &[0, 1, 2], &[intent_id, p_pkg, p_cls]).unwrap();
+        let bundle_id = vm.allocate_object("Landroid/os/Bundle;").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/os/Bundle;", "<init>", &[0], &[bundle_id]).unwrap();
+        let k_bool = vm.allocate_string("dark_mode").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/os/Bundle;", "putBoolean", &[0, 1, 2], &[bundle_id, k_bool, 1]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/content/Intent;", "putExtras", &[0, 1], &[intent_id, bundle_id]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/content/Intent;", "getBooleanExtra", &[0, 1, 2], &[intent_id, k_bool, 0]).unwrap(), 1);
+
+        vm.dispatch_framework_method_with_host(
+            &dex,
+            "Landroid/app/Activity;",
+            "startActivityForResult",
+            &[0, 1, 2],
+            &[ctx_id, intent_id, 42],
+            Some(&mut manager),
+        ).expect("startActivityForResult through ComponentHost");
+        assert_eq!(vm.string_registers.first().and_then(|s| s.as_deref()), Some("result-delivered"));
+
+        // 6. Toast.makeText -> show -> cancel
+        let toast_msg = vm.allocate_string("Done").unwrap();
+        let toast_id = vm.dispatch_framework_method(&dex, "Landroid/widget/Toast;", "makeText", &[0, 1, 2], &[ctx_id, toast_msg, 0]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/Toast;", "show", &[0], &[toast_id]).unwrap();
+        assert_eq!(vm.shown_toasts.len(), 1);
+        assert_eq!(vm.shown_toasts[0].text, "Done");
+        vm.dispatch_framework_method(&dex, "Landroid/widget/Toast;", "cancel", &[0], &[toast_id]).unwrap();
+        assert!(vm.shown_toasts.is_empty());
+
+        manager.apps.get_mut(&host_pid).unwrap().vm = vm;
+    }
 }
