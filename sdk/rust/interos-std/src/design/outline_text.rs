@@ -1403,6 +1403,17 @@ fn codepoint_at(text: &[u8], i: usize) -> (u32, usize) {
 }
 
 #[cfg(test)]
+static OUTLINE_POOL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Acquires the process-global outline slot pool lock for `#[cfg(test)]`
+/// callers outside `outline_text::tests` that render text via `OutlineRun` or
+/// `monochrome::text_px`.
+#[cfg(test)]
+pub(crate) fn lock_slot_pool() -> std::sync::MutexGuard<'static, ()> {
+    OUTLINE_POOL_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1413,7 +1424,7 @@ mod tests {
     /// carefully each resets it. That shows up as a failure that appears on one
     /// run and not the next, which is the definition of untrustworthy. `std` is
     /// available under `cfg(test)`, so the lock costs nothing in the guest.
-    static POOL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // (`OUTLINE_POOL_LOCK` at module scope is shared with cross-module render tests.)
 
     /// Empties the slot pool and holds the pool lock for the rest of the test.
     ///
@@ -1424,7 +1435,7 @@ mod tests {
     /// itself emptied is deterministic; reasoning about one another test left
     /// behind is not.
     fn reset_slots() -> std::sync::MutexGuard<'static, ()> {
-        let guard = POOL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = super::lock_slot_pool();
         reset_slot_pool();
         // WHY the placement memo is forgotten as well: the fast path answers a
         // repeat placement from the memo table, and every entry there names the

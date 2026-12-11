@@ -3121,6 +3121,7 @@ mod tests {
 
     #[test]
     fn test_text_aa_clipped_budget() {
+        let _pool = crate::design::outline_text::lock_slot_pool();
         let text = b"Long test string exceeding budget";
         let x0 = 10usize;
         let max_w = 40usize;
@@ -3150,6 +3151,7 @@ mod tests {
 
     #[test]
     fn test_measure_and_render_mixed_runs() {
+        let _pool = crate::design::outline_text::lock_slot_pool();
         let runs: &[(&[u8], bool)] = &[
             (b"Hello ", false),
             (b"World", true),
@@ -3166,6 +3168,7 @@ mod tests {
 
     #[test]
     fn test_user_text_scale_dynamic_scaling() {
+        let _pool = crate::design::outline_text::lock_slot_pool();
         // Test all scale rungs across user text scales
         for rung in 1..=6 {
             let base = cap_for_scale(rung);

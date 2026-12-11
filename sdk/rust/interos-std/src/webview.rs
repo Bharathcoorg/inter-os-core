@@ -1049,6 +1049,7 @@ mod tests {
 
     #[test]
     fn webview_renders_real_font_glyphs() {
+        let _pool = crate::design::outline_text::lock_slot_pool();
         let config = WebViewConfig::default_portrait();
         let mut webview = InterWebView::create_webview(config).expect("create webview");
 
@@ -1089,6 +1090,7 @@ mod tests {
     /// lower half of its own line box, so that is where ink has to appear.
     #[test]
     fn webview_body_lines_ink_the_whole_box_they_reserve() {
+        let _pool = crate::design::outline_text::lock_slot_pool();
         let config = WebViewConfig::default_portrait();
         let mut webview = InterWebView::create_webview(config).expect("create webview");
         webview
@@ -1124,6 +1126,7 @@ mod tests {
     /// its content height. A cap of zero is a page the reader can never finish.
     #[test]
     fn webview_drag_reaches_a_page_taller_than_its_container() {
+        let _pool = crate::design::outline_text::lock_slot_pool();
         let mut config = WebViewConfig::default_portrait();
         config.h = 400;
         let mut webview = InterWebView::create_webview(config).expect("create webview");

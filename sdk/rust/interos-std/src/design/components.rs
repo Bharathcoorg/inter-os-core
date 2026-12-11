@@ -716,6 +716,7 @@ mod tests {
 
     #[test]
     fn a_pill_inks_its_label() {
+        let _pool = crate::design::outline_text::lock_slot_pool();
         let theme = Theme::LIGHT;
         let pixels = paint(64, 24, |surface| {
             pill(
@@ -736,6 +737,7 @@ mod tests {
 
     #[test]
     fn a_segmented_control_draws_one_pill_per_label() {
+        let _pool = crate::design::outline_text::lock_slot_pool();
         let theme = Theme::LIGHT;
         let pixels = paint(120, 24, |surface| {
             segmented_control(
@@ -754,6 +756,7 @@ mod tests {
 
     #[test]
     fn an_icon_tile_paints_the_glyph_and_the_label() {
+        let _pool = crate::design::outline_text::lock_slot_pool();
         let theme = Theme::LIGHT;
         let pixels = paint(48, 72, |surface| {
             app_icon_tile(
@@ -779,6 +782,7 @@ mod tests {
 
     #[test]
     fn a_list_row_draws_its_title_and_its_divider() {
+        let _pool = crate::design::outline_text::lock_slot_pool();
         let theme = Theme::LIGHT;
         let pixels = paint(80, 40, |surface| {
             let row = ListRow::new(b"Storage").with_trailing(b"42 GB");
@@ -796,6 +800,7 @@ mod tests {
 
     #[test]
     fn a_rows_two_labels_never_share_a_column() {
+        let _pool = crate::design::outline_text::lock_slot_pool();
         let theme = Theme::LIGHT;
         // WHY this measures the columns the ink lands in: `draw_label` clips
         // nothing to the row, so before the columns were settled a title longer
