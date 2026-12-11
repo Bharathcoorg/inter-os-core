@@ -487,6 +487,7 @@ pub enum JsValue {
     Null,
     Boolean(bool),
     Number(i64),
+    NaN,
     String([u8; MAX_STR_LEN], u8),
     Element(NodeId),
     ClassList(NodeId),
@@ -500,6 +501,8 @@ pub enum JsValue {
     /// The page's own storage: zero for the origin's lasting storage, one
     /// for the tab's session storage.
     Storage(u8),
+    Math,
+    Json,
 }
 
 impl JsValue {
@@ -524,13 +527,16 @@ impl JsValue {
             JsValue::ClassList(_) => "[DOMTokenList]",
             JsValue::Function(_) => "[function]",
             JsValue::Event(_) => "[event]",
+            JsValue::NaN => "NaN",
+            JsValue::Math => "[object Math]",
+            JsValue::Json => "[object JSON]",
             _ => "",
         }
     }
 
     pub fn to_bool(&self) -> bool {
         match self {
-            JsValue::Undefined | JsValue::Null => false,
+            JsValue::Undefined | JsValue::Null | JsValue::NaN => false,
             JsValue::Boolean(b) => *b,
             JsValue::Number(n) => *n != 0,
             JsValue::String(_, len) => *len > 0,
@@ -539,13 +545,15 @@ impl JsValue {
             | JsValue::Array(_)
             | JsValue::Function(_)
             | JsValue::Event(_)
-            | JsValue::Storage(_) => true,
+            | JsValue::Storage(_)
+            | JsValue::Math
+            | JsValue::Json => true,
         }
     }
 
     pub fn to_number(&self) -> i64 {
         match self {
-            JsValue::Undefined | JsValue::Null => 0,
+            JsValue::Undefined | JsValue::Null | JsValue::NaN => 0,
             JsValue::Boolean(b) => {
                 if *b {
                     1
@@ -563,7 +571,9 @@ impl JsValue {
             | JsValue::Array(_)
             | JsValue::Function(_)
             | JsValue::Event(_)
-            | JsValue::Storage(_) => 0,
+            | JsValue::Storage(_)
+            | JsValue::Math
+            | JsValue::Json => 0,
         }
     }
 }
@@ -2416,6 +2426,15 @@ impl<'a> JsRuntime<'a> {
                     // Document root sentinel
                     return Ok(JsValue::Element(self.dom.root()));
                 }
+                if slice == b"Math" {
+                    return Ok(JsValue::Math);
+                }
+                if slice == b"JSON" {
+                    return Ok(JsValue::Json);
+                }
+                if slice == b"NaN" {
+                    return Ok(JsValue::NaN);
+                }
                 // WHY the storage globals are only there when a store is
                 // attached: a page that asks for storage the browser did not
                 // give it is told the store is missing, rather than being
@@ -2609,6 +2628,23 @@ impl<'a> JsRuntime<'a> {
                             }
                             self.cancel_timer(id as u16);
                             return Ok(JsValue::Undefined);
+                        }
+                        if global == b"parseInt" {
+                            return self.eval_parse_int(parser, *args_start, *args_count as usize);
+                        }
+                        if global == b"parseFloat" {
+                            return self.eval_parse_float(
+                                parser,
+                                *args_start,
+                                *args_count as usize,
+                            );
+                        }
+                        if global == b"isNaN" {
+                            if *args_count < 1 {
+                                return Ok(JsValue::Boolean(true));
+                            }
+                            let val = self.eval_expr(parser, parser.args_pool[*args_start])?;
+                            return Ok(JsValue::Boolean(is_js_nan(&val)));
                         }
                         if global == b"fetch" {
                             if *args_count < 1 {
@@ -3098,6 +3134,26 @@ impl<'a> JsRuntime<'a> {
                             );
                         }
 
+                        // Math methods: abs, min, max, floor, ceil
+                        if matches!(obj, JsValue::Math) {
+                            return self.eval_math_method(
+                                parser,
+                                method,
+                                *args_start,
+                                *args_count as usize,
+                            );
+                        }
+
+                        // JSON methods: stringify
+                        if matches!(obj, JsValue::Json) {
+                            return self.eval_json_method(
+                                parser,
+                                method,
+                                *args_start,
+                                *args_count as usize,
+                            );
+                        }
+
                         // WHY a method on nothing is a type error: a page that
                         // asks for a store the browser did not give it holds
                         // `undefined`, and calling a method on it is a type
@@ -3159,6 +3215,7 @@ impl<'a> JsRuntime<'a> {
                     return Err(JsError::CapacityExceeded);
                 }
                 let aid = self.array_count;
+                self.array_count += 1;
                 let count = (*elements_count as usize).min(MAX_ARRAY_ELEMS);
                 for i in 0..count {
                     let elem_id = parser.args_pool[*elements_start + i];
@@ -3166,7 +3223,6 @@ impl<'a> JsRuntime<'a> {
                     self.arrays[aid][i] = val;
                 }
                 self.array_lens[aid] = count as u8;
-                self.array_count += 1;
                 Ok(JsValue::Array(aid as u8))
             }
             ExprKind::FunctionExpr {
@@ -3452,6 +3508,7 @@ impl<'a> JsRuntime<'a> {
             | (JsValue::ClassList(a), JsValue::ClassList(b)) => a == b,
             (JsValue::Array(a), JsValue::Array(b)) | (JsValue::Function(a), JsValue::Function(b))
             | (JsValue::Event(a), JsValue::Event(b)) | (JsValue::Storage(a), JsValue::Storage(b)) => a == b,
+            (JsValue::Math, JsValue::Math) | (JsValue::Json, JsValue::Json) => true,
             _ => false,
         }
     }
@@ -4100,6 +4157,375 @@ impl<'a> JsRuntime<'a> {
             }
             _ => Err(JsError::UnsupportedSyntax("unsupported array method")),
         }
+    }
+
+    fn eval_parse_int(
+        &mut self,
+        parser: &Parser,
+        args_start: usize,
+        args_count: usize,
+    ) -> Result<JsValue, JsError> {
+        if args_count < 1 {
+            return Ok(JsValue::NaN);
+        }
+        let first = self.eval_expr(parser, parser.args_pool[args_start])?;
+        let radix: i64 = if args_count >= 2 {
+            let rval = self.eval_expr(parser, parser.args_pool[args_start + 1])?;
+            if matches!(rval, JsValue::NaN) {
+                0
+            } else {
+                rval.to_number()
+            }
+        } else {
+            0
+        };
+        if radix != 0 && !(2..=36).contains(&radix) {
+            return Ok(JsValue::NaN);
+        }
+        let mut num_buf = [0u8; 24];
+        let raw: &[u8] = match first {
+            JsValue::Number(n) => {
+                let nlen = format_i64_bytes(n, &mut num_buf);
+                &num_buf[..nlen]
+            }
+            JsValue::NaN | JsValue::Undefined | JsValue::Null | JsValue::Boolean(_) => {
+                return Ok(JsValue::NaN);
+            }
+            _ => first.as_str().as_bytes(),
+        };
+        Ok(parse_int_bytes(raw, radix as u32)
+            .map(JsValue::Number)
+            .unwrap_or(JsValue::NaN))
+    }
+
+    fn eval_parse_float(
+        &mut self,
+        parser: &Parser,
+        args_start: usize,
+        args_count: usize,
+    ) -> Result<JsValue, JsError> {
+        if args_count < 1 {
+            return Ok(JsValue::NaN);
+        }
+        let first = self.eval_expr(parser, parser.args_pool[args_start])?;
+        match first {
+            JsValue::Number(n) => Ok(JsValue::Number(n)),
+            JsValue::NaN | JsValue::Undefined | JsValue::Null | JsValue::Boolean(_) => {
+                Ok(JsValue::NaN)
+            }
+            _ => Ok(parse_float_trunc_bytes(first.as_str().as_bytes())
+                .map(JsValue::Number)
+                .unwrap_or(JsValue::NaN)),
+        }
+    }
+
+    fn eval_math_method(
+        &mut self,
+        parser: &Parser,
+        method: &[u8],
+        args_start: usize,
+        args_count: usize,
+    ) -> Result<JsValue, JsError> {
+        match method {
+            b"abs" => {
+                if args_count < 1 {
+                    return Ok(JsValue::NaN);
+                }
+                let val = self.eval_expr(parser, parser.args_pool[args_start])?;
+                let Some(n) = to_finite_i64(&val) else {
+                    return Ok(JsValue::NaN);
+                };
+                Ok(n.checked_abs()
+                    .map(JsValue::Number)
+                    .unwrap_or(JsValue::NaN))
+            }
+            b"floor" | b"ceil" => {
+                if args_count < 1 {
+                    return Ok(JsValue::NaN);
+                }
+                let val = self.eval_expr(parser, parser.args_pool[args_start])?;
+                Ok(to_finite_i64(&val)
+                    .map(JsValue::Number)
+                    .unwrap_or(JsValue::NaN))
+            }
+            b"min" | b"max" => {
+                if args_count == 0 {
+                    return Ok(JsValue::NaN);
+                }
+                let is_min = method == b"min";
+                let mut acc: Option<i64> = None;
+                let mut saw_nan = false;
+                for i in 0..args_count {
+                    let val = self.eval_expr(parser, parser.args_pool[args_start + i])?;
+                    if saw_nan {
+                        continue;
+                    }
+                    let Some(n) = to_finite_i64(&val) else {
+                        saw_nan = true;
+                        continue;
+                    };
+                    acc = Some(match acc {
+                        None => n,
+                        Some(cur) => {
+                            if is_min {
+                                cur.min(n)
+                            } else {
+                                cur.max(n)
+                            }
+                        }
+                    });
+                }
+                if saw_nan {
+                    Ok(JsValue::NaN)
+                } else {
+                    Ok(acc.map(JsValue::Number).unwrap_or(JsValue::NaN))
+                }
+            }
+            _ => Err(JsError::UnsupportedSyntax("unsupported Math method")),
+        }
+    }
+
+    fn eval_json_method(
+        &mut self,
+        parser: &Parser,
+        method: &[u8],
+        args_start: usize,
+        args_count: usize,
+    ) -> Result<JsValue, JsError> {
+        if method != b"stringify" {
+            return Err(JsError::UnsupportedSyntax("unsupported JSON method"));
+        }
+        if args_count < 1 {
+            return Ok(JsValue::Undefined);
+        }
+        let val = self.eval_expr(parser, parser.args_pool[args_start])?;
+        if matches!(val, JsValue::Undefined | JsValue::Function(_)) {
+            return Ok(JsValue::Undefined);
+        }
+        let mut out = [0u8; MAX_STR_LEN];
+        let mut len = 0usize;
+        self.json_stringify_into(val, &mut out, &mut len, 0)?;
+        Ok(JsValue::string_from_slice(&out[..len]))
+    }
+
+    fn json_stringify_into(
+        &self,
+        val: JsValue,
+        out: &mut [u8; MAX_STR_LEN],
+        len: &mut usize,
+        depth: usize,
+    ) -> Result<(), JsError> {
+        if depth > 8 {
+            return Err(JsError::CapacityExceeded);
+        }
+        match val {
+            JsValue::Null | JsValue::NaN | JsValue::Undefined | JsValue::Function(_) => {
+                json_push_bytes(out, len, b"null")
+            }
+            JsValue::Boolean(true) => json_push_bytes(out, len, b"true"),
+            JsValue::Boolean(false) => json_push_bytes(out, len, b"false"),
+            JsValue::Number(n) => {
+                let mut num_buf = [0u8; 24];
+                let nlen = format_i64_bytes(n, &mut num_buf);
+                json_push_bytes(out, len, &num_buf[..nlen])
+            }
+            JsValue::String(buf, slen) => {
+                json_push_bytes(out, len, b"\"")?;
+                for &b in &buf[..slen as usize] {
+                    match b {
+                        b'"' => json_push_bytes(out, len, b"\\\"")?,
+                        b'\\' => json_push_bytes(out, len, b"\\\\")?,
+                        b'\n' => json_push_bytes(out, len, b"\\n")?,
+                        b'\r' => json_push_bytes(out, len, b"\\r")?,
+                        b'\t' => json_push_bytes(out, len, b"\\t")?,
+                        0x00..=0x1f => {
+                            const HEX: &[u8; 16] = b"0123456789abcdef";
+                            let esc = [
+                                b'\\',
+                                b'u',
+                                b'0',
+                                b'0',
+                                HEX[(b >> 4) as usize],
+                                HEX[(b & 0x0f) as usize],
+                            ];
+                            json_push_bytes(out, len, &esc)?;
+                        }
+                        _ => json_push_bytes(out, len, &[b])?,
+                    }
+                }
+                json_push_bytes(out, len, b"\"")
+            }
+            JsValue::Array(aid) => {
+                let aid_usize = aid as usize;
+                if aid_usize >= self.array_count {
+                    return Err(JsError::TypeError);
+                }
+                let count = self.array_lens[aid_usize] as usize;
+                json_push_bytes(out, len, b"[")?;
+                for i in 0..count {
+                    if i > 0 {
+                        json_push_bytes(out, len, b",")?;
+                    }
+                    self.json_stringify_into(self.arrays[aid_usize][i], out, len, depth + 1)?;
+                }
+                json_push_bytes(out, len, b"]")
+            }
+            JsValue::Element(_)
+            | JsValue::ClassList(_)
+            | JsValue::Event(_)
+            | JsValue::Storage(_)
+            | JsValue::Math
+            | JsValue::Json => json_push_bytes(out, len, b"{}"),
+        }
+    }
+}
+
+fn json_push_bytes(
+    out: &mut [u8; MAX_STR_LEN],
+    len: &mut usize,
+    bytes: &[u8],
+) -> Result<(), JsError> {
+    if *len + bytes.len() > MAX_STR_LEN {
+        return Err(JsError::CapacityExceeded);
+    }
+    out[*len..*len + bytes.len()].copy_from_slice(bytes);
+    *len += bytes.len();
+    Ok(())
+}
+
+fn to_finite_i64(val: &JsValue) -> Option<i64> {
+    match val {
+        JsValue::Number(n) => Some(*n),
+        JsValue::Boolean(b) => Some(i64::from(*b)),
+        JsValue::Null => Some(0),
+        JsValue::String(buf, len) => {
+            let trimmed = trim_ascii_bytes(&buf[..*len as usize]);
+            if trimmed.is_empty() {
+                Some(0)
+            } else {
+                let s = core::str::from_utf8(trimmed).ok()?;
+                parse_i64(s)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn is_js_nan(val: &JsValue) -> bool {
+    match val {
+        JsValue::NaN | JsValue::Undefined => true,
+        JsValue::Number(_) | JsValue::Boolean(_) | JsValue::Null => false,
+        JsValue::String(buf, len) => {
+            let trimmed = trim_ascii_bytes(&buf[..*len as usize]);
+            if trimmed.is_empty() {
+                return false;
+            }
+            core::str::from_utf8(trimmed)
+                .ok()
+                .and_then(parse_i64)
+                .is_none()
+        }
+        _ => true,
+    }
+}
+
+fn parse_int_bytes(raw: &[u8], mut radix: u32) -> Option<i64> {
+    let s = trim_ascii_bytes(raw);
+    if s.is_empty() {
+        return None;
+    }
+    let mut i = 0usize;
+    let mut neg = false;
+    if s[i] == b'-' {
+        neg = true;
+        i += 1;
+    } else if s[i] == b'+' {
+        i += 1;
+    }
+    if radix == 0 {
+        if i + 1 < s.len() && s[i] == b'0' && (s[i + 1] == b'x' || s[i + 1] == b'X') {
+            radix = 16;
+            i += 2;
+        } else {
+            radix = 10;
+        }
+    } else if radix == 16
+        && i + 1 < s.len()
+        && s[i] == b'0'
+        && (s[i + 1] == b'x' || s[i + 1] == b'X')
+    {
+        i += 2;
+    }
+    if !(2..=36).contains(&radix) {
+        return None;
+    }
+    let mut acc: i64 = 0;
+    let mut any_digit = false;
+    while i < s.len() {
+        let b = s[i];
+        let d = match b {
+            b'0'..=b'9' => (b - b'0') as u32,
+            b'a'..=b'z' => (b - b'a' + 10) as u32,
+            b'A'..=b'Z' => (b - b'A' + 10) as u32,
+            _ => break,
+        };
+        if d >= radix {
+            break;
+        }
+        any_digit = true;
+        acc = acc.checked_mul(radix as i64)?;
+        acc = if neg {
+            acc.checked_sub(d as i64)?
+        } else {
+            acc.checked_add(d as i64)?
+        };
+        i += 1;
+    }
+    if any_digit {
+        Some(acc)
+    } else {
+        None
+    }
+}
+
+fn parse_float_trunc_bytes(raw: &[u8]) -> Option<i64> {
+    let s = trim_ascii_bytes(raw);
+    if s.is_empty() {
+        return None;
+    }
+    let mut i = 0usize;
+    let mut neg = false;
+    if s[i] == b'-' {
+        neg = true;
+        i += 1;
+    } else if s[i] == b'+' {
+        i += 1;
+    }
+    let mut acc: i64 = 0;
+    let mut int_digits = false;
+    while i < s.len() && s[i].is_ascii_digit() {
+        int_digits = true;
+        acc = acc.checked_mul(10)?;
+        let d = (s[i] - b'0') as i64;
+        acc = if neg {
+            acc.checked_sub(d)?
+        } else {
+            acc.checked_add(d)?
+        };
+        i += 1;
+    }
+    let mut frac_digits = false;
+    if i < s.len() && s[i] == b'.' {
+        i += 1;
+        while i < s.len() && s[i].is_ascii_digit() {
+            frac_digits = true;
+            i += 1;
+        }
+    }
+    if int_digits || frac_digits {
+        Some(acc)
+    } else {
+        None
     }
 }
 
@@ -5859,5 +6285,89 @@ mod tests {
             execute_script(b"[1, 2].indexOf();", &mut dom, 500),
             Err(JsError::TypeError)
         );
+    }
+
+    #[test]
+    fn test_math_and_numeric_globals_positive_and_negative() {
+        let mut dom = Dom::new();
+        let script = b"
+            var mOk = Math.abs(-7) === 7
+                && Math.abs(5) === 5
+                && Math.min(9, -3, 4) === -3
+                && Math.max(9, -3, 4) === 9
+                && Math.floor(-4) === -4
+                && Math.ceil(12) === 12;
+            var pOk = parseInt('  -42px') === -42
+                && parseInt('ff', 16) === 255
+                && parseInt('0x1a') === 26
+                && parseInt('101', 2) === 5
+                && parseFloat(' 19.75em ') === 19
+                && parseFloat('-3.5') === -3;
+            var nOk = !isNaN(42)
+                && !isNaN('42')
+                && isNaN(NaN)
+                && isNaN(undefined)
+                && isNaN('abc')
+                && isNaN(parseInt('10', 1))
+                && isNaN(parseInt('10', 37))
+                && isNaN(parseInt('xyz'))
+                && isNaN(parseFloat('xyz'))
+                && isNaN(Math.abs(NaN))
+                && isNaN(Math.min(1, NaN, 2))
+                && isNaN(Math.max(1, 'bad'))
+                && !(NaN === NaN);
+            mOk && pOk && nOk;
+        ";
+        let val = execute_script(script, &mut dom, 2000).expect("math and numeric globals succeed");
+        assert_eq!(val, JsValue::Boolean(true));
+
+        assert!(matches!(
+            execute_script(b"Math.sqrt(9);", &mut dom, 500),
+            Err(JsError::UnsupportedSyntax(_))
+        ));
+    }
+
+    #[test]
+    fn test_json_stringify_positive_and_capacity() {
+        let mut dom = Dom::new();
+        let prim_script = b"
+            JSON.stringify(42) === '42'
+                && JSON.stringify(true) === 'true'
+                && JSON.stringify(null) === 'null'
+                && JSON.stringify(NaN) === 'null'
+                && JSON.stringify(undefined) === undefined;
+        ";
+        assert_eq!(
+            execute_script(prim_script, &mut dom, 1000),
+            Ok(JsValue::Boolean(true))
+        );
+
+        let esc_script = br#"JSON.stringify('a"b\\c\nd') === '"a\\"b\\\\c\\nd"';"#;
+        assert_eq!(
+            execute_script(esc_script, &mut dom, 1000),
+            Ok(JsValue::Boolean(true))
+        );
+
+        let arr_script =
+            br#"JSON.stringify([1, 'x', true, [2, undefined]]) === '[1,"x",true,[2,null]]';"#;
+        assert_eq!(
+            execute_script(arr_script, &mut dom, 1000),
+            Ok(JsValue::Boolean(true))
+        );
+
+        // Negative case: output exceeding MAX_STR_LEN (64) -> CapacityExceeded.
+        let overflow = b"
+            JSON.stringify(['aaaaaaaaaa', 'bbbbbbbbbb', 'cccccccccc', 'dddddddddd', 'eeeeeeeeee', 'ffffffffff']);
+        ";
+        assert_eq!(
+            execute_script(overflow, &mut dom, 1000),
+            Err(JsError::CapacityExceeded)
+        );
+
+        // Negative case: unsupported JSON method -> UnsupportedSyntax.
+        assert!(matches!(
+            execute_script(b"JSON.parse('{}');", &mut dom, 500),
+            Err(JsError::UnsupportedSyntax(_))
+        ));
     }
 }
