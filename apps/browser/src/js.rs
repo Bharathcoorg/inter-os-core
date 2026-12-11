@@ -489,6 +489,7 @@ pub enum JsValue {
     Number(i64),
     String([u8; MAX_STR_LEN], u8),
     Element(NodeId),
+    ClassList(NodeId),
     Array(u8),
     Function(u8),
     /// The event object handed to a listener.
@@ -520,6 +521,7 @@ impl JsValue {
             JsValue::Null => "null",
             JsValue::Undefined => "undefined",
             JsValue::Array(_) => "[array]",
+            JsValue::ClassList(_) => "[DOMTokenList]",
             JsValue::Function(_) => "[function]",
             JsValue::Event(_) => "[event]",
             _ => "",
@@ -532,7 +534,12 @@ impl JsValue {
             JsValue::Boolean(b) => *b,
             JsValue::Number(n) => *n != 0,
             JsValue::String(_, len) => *len > 0,
-            JsValue::Element(_) | JsValue::Array(_) | JsValue::Function(_) | JsValue::Event(_) | JsValue::Storage(_) => true,
+            JsValue::Element(_)
+            | JsValue::ClassList(_)
+            | JsValue::Array(_)
+            | JsValue::Function(_)
+            | JsValue::Event(_)
+            | JsValue::Storage(_) => true,
         }
     }
 
@@ -551,7 +558,12 @@ impl JsValue {
                 let s = core::str::from_utf8(&buf[..*len as usize]).unwrap_or("");
                 parse_i64(s.trim()).unwrap_or(0)
             }
-            JsValue::Element(_) | JsValue::Array(_) | JsValue::Function(_) | JsValue::Event(_) | JsValue::Storage(_) => 0,
+            JsValue::Element(_)
+            | JsValue::ClassList(_)
+            | JsValue::Array(_)
+            | JsValue::Function(_)
+            | JsValue::Event(_)
+            | JsValue::Storage(_) => 0,
         }
     }
 }
@@ -571,6 +583,8 @@ pub enum JsError {
     TypeError,
     /// Static AST or environment capacity exceeded.
     CapacityExceeded,
+    /// Network or origin security policy (CORS / CSP / same-origin) refused the call.
+    SecurityError,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1907,6 +1921,8 @@ pub struct JsRuntime<'a> {
     /// The origin the page's storage belongs to.
     origin: [u8; crate::MAX_STORAGE_ORIGIN_LEN],
     origin_len: u8,
+    fetch_policy: Option<JsFetchPolicy>,
+    last_fetch_decision: Option<JsFetchDecision>,
     call_depth: usize,
     dom: &'a mut Dom,
     remaining_steps: usize,
@@ -1957,6 +1973,8 @@ impl<'a> JsRuntime<'a> {
             storage: None,
             origin: [0; crate::MAX_STORAGE_ORIGIN_LEN],
             origin_len: 0,
+            fetch_policy: None,
+            last_fetch_decision: None,
             call_depth: 0,
             dom,
             remaining_steps: step_budget,
@@ -1991,9 +2009,21 @@ impl<'a> JsRuntime<'a> {
             if let Some(nlen) = parsed.format(&mut runtime.origin) {
                 runtime.origin_len = nlen as u8;
                 runtime.storage = Some(storage);
+                runtime.fetch_policy = Some(JsFetchPolicy::new(&runtime.origin[..nlen], None));
             }
         }
         runtime
+    }
+
+    /// Attaches an origin + CSP fetch policy to this runtime for `fetch()` enforcement.
+    pub fn with_fetch_policy(mut self, policy: JsFetchPolicy) -> Self {
+        self.fetch_policy = Some(policy);
+        self
+    }
+
+    /// Returns the policy verdict recorded by the most recent `fetch()` call, if any.
+    pub fn last_fetch_decision(&self) -> Option<JsFetchDecision> {
+        self.last_fetch_decision
     }
 
     /// The origin the page's storage belongs to.
@@ -2465,6 +2495,14 @@ impl<'a> JsRuntime<'a> {
                 let prop_slice = &prop[..*prop_len as usize];
                 match obj {
                     JsValue::Element(node_id) => self.get_element_prop(node_id, prop_slice),
+                    JsValue::ClassList(node_id) => {
+                        if prop_slice == b"length" {
+                            let classes = self.dom.attr(node_id, b"class").unwrap_or(b"");
+                            Ok(JsValue::Number(count_class_tokens(classes) as i64))
+                        } else {
+                            Err(JsError::UnsupportedSyntax("unsupported classList property"))
+                        }
+                    }
                     JsValue::Event(index) => {
                         let Some(state) = self.events.get(index as usize) else {
                             return Err(JsError::ReferenceError);
@@ -2571,6 +2609,25 @@ impl<'a> JsRuntime<'a> {
                             }
                             self.cancel_timer(id as u16);
                             return Ok(JsValue::Undefined);
+                        }
+                        if global == b"fetch" {
+                            if *args_count < 1 {
+                                return Err(JsError::TypeError);
+                            }
+                            let url_id = parser.args_pool[*args_start];
+                            let url_val = self.eval_expr(parser, url_id)?;
+                            let url_bytes = url_val.as_str().as_bytes();
+                            let Some(ref policy) = self.fetch_policy else {
+                                self.last_fetch_decision = Some(JsFetchDecision::DenyInvalidOrigin);
+                                return Err(JsError::SecurityError);
+                            };
+                            let decision = policy.check_request(url_bytes);
+                            self.last_fetch_decision = Some(decision);
+                            if decision.is_allowed() {
+                                // Policy permits same-origin fetch; no network transport is attached to JsRuntime.
+                                return Ok(JsValue::Undefined);
+                            }
+                            return Err(JsError::SecurityError);
                         }
                     }
                     _ => {}
@@ -2944,6 +3001,103 @@ impl<'a> JsRuntime<'a> {
                             return Ok(JsValue::Undefined);
                         }
 
+                        // Method: document.querySelector(selector) / element.querySelector(selector)
+                        if method == b"querySelector" {
+                            let scope = match obj {
+                                JsValue::Element(n) => n,
+                                _ => return Err(JsError::TypeError),
+                            };
+                            if *args_count < 1 {
+                                return Err(JsError::TypeError);
+                            }
+                            let arg_id = parser.args_pool[*args_start];
+                            let arg_val = self.eval_expr(parser, arg_id)?;
+                            return self.query_selector(scope, arg_val.as_str().as_bytes());
+                        }
+
+                        // Element attribute methods: hasAttribute, getAttribute, setAttribute, removeAttribute
+                        if matches!(
+                            method,
+                            b"hasAttribute" | b"getAttribute" | b"setAttribute" | b"removeAttribute"
+                        ) {
+                            let node = match obj {
+                                JsValue::Element(n) => n,
+                                _ => return Err(JsError::TypeError),
+                            };
+                            if *args_count < 1 {
+                                return Err(JsError::TypeError);
+                            }
+                            let name_id = parser.args_pool[*args_start];
+                            let name_val = self.eval_expr(parser, name_id)?;
+                            let attr_name = name_val.as_str().as_bytes();
+                            if attr_name.is_empty() {
+                                return Err(JsError::TypeError);
+                            }
+                            return match method {
+                                b"hasAttribute" => {
+                                    Ok(JsValue::Boolean(self.dom.has_attr(node, attr_name)))
+                                }
+                                b"getAttribute" => Ok(self
+                                    .dom
+                                    .attr(node, attr_name)
+                                    .map(JsValue::string_from_slice)
+                                    .unwrap_or(JsValue::Null)),
+                                b"removeAttribute" => {
+                                    if self.dom.remove_attr(node, attr_name) {
+                                        self.mutated = true;
+                                    }
+                                    Ok(JsValue::Undefined)
+                                }
+                                b"setAttribute" => {
+                                    if *args_count < 2 {
+                                        return Err(JsError::TypeError);
+                                    }
+                                    let val_id = parser.args_pool[*args_start + 1];
+                                    let val = self.eval_expr(parser, val_id)?;
+                                    if self.dom.set_attr(node, attr_name, val.as_str().as_bytes()) {
+                                        self.mutated = true;
+                                        Ok(JsValue::Undefined)
+                                    } else {
+                                        Err(JsError::CapacityExceeded)
+                                    }
+                                }
+                                _ => unreachable!(),
+                            };
+                        }
+
+                        // classList methods: contains, add, remove, toggle
+                        if let JsValue::ClassList(node) = obj {
+                            return self.eval_class_list_method(
+                                parser,
+                                node,
+                                method,
+                                *args_start,
+                                *args_count as usize,
+                            );
+                        }
+
+                        // String methods: trim, includes, startsWith, endsWith, indexOf
+                        if let JsValue::String(buf, len) = obj {
+                            return self.eval_string_method(
+                                parser,
+                                &buf[..len as usize],
+                                method,
+                                *args_start,
+                                *args_count as usize,
+                            );
+                        }
+
+                        // Array methods: push, pop, join, indexOf
+                        if let JsValue::Array(aid) = obj {
+                            return self.eval_array_method(
+                                parser,
+                                aid,
+                                method,
+                                *args_start,
+                                *args_count as usize,
+                            );
+                        }
+
                         // WHY a method on nothing is a type error: a page that
                         // asks for a store the browser did not give it holds
                         // `undefined`, and calling a method on it is a type
@@ -3294,7 +3448,8 @@ impl<'a> JsRuntime<'a> {
                 la == lb && a[..la as usize] == b[..lb as usize]
             }
             (JsValue::Null, JsValue::Null) | (JsValue::Undefined, JsValue::Undefined) => true,
-            (JsValue::Element(a), JsValue::Element(b)) => a == b,
+            (JsValue::Element(a), JsValue::Element(b))
+            | (JsValue::ClassList(a), JsValue::ClassList(b)) => a == b,
             (JsValue::Array(a), JsValue::Array(b)) | (JsValue::Function(a), JsValue::Function(b))
             | (JsValue::Event(a), JsValue::Event(b)) | (JsValue::Storage(a), JsValue::Storage(b)) => a == b,
             _ => false,
@@ -3413,6 +3568,11 @@ impl<'a> JsRuntime<'a> {
             b"textContent" | b"innerText" => Ok(self.collect_text_content(node_id)),
             b"checked" => Ok(JsValue::Boolean(self.dom.has_attr(node_id, b"checked"))),
             b"disabled" => Ok(JsValue::Boolean(self.dom.has_attr(node_id, b"disabled"))),
+            b"className" => {
+                let cls = self.dom.attr(node_id, b"class").unwrap_or(b"");
+                Ok(JsValue::string_from_slice(cls))
+            }
+            b"classList" => Ok(JsValue::ClassList(node_id)),
             b"body" => {
                 // The first <body> element, or the document root's first
                 // element child when the page never named one, or Null when
@@ -3497,11 +3657,571 @@ impl<'a> JsRuntime<'a> {
                 self.mutated = true;
                 Ok(())
             }
+            b"className" => {
+                if !self.dom.node(node_id).is_element() {
+                    return Err(JsError::TypeError);
+                }
+                let bytes = val.as_str().as_bytes();
+                if !self.dom.set_attr(node_id, b"class", bytes) {
+                    return Err(JsError::CapacityExceeded);
+                }
+                self.mutated = true;
+                Ok(())
+            }
             _ => Err(JsError::UnsupportedSyntax(
                 "unsupported DOM property setter",
             )),
         }
     }
+
+    fn query_selector(&self, scope: NodeId, raw_selector: &[u8]) -> Result<JsValue, JsError> {
+        let sel = trim_ascii_bytes(raw_selector);
+        if sel.is_empty() {
+            return Err(JsError::TypeError);
+        }
+        if sel.iter().any(|b| {
+            b.is_ascii_whitespace()
+                || matches!(b, b'>' | b'+' | b'~' | b'[' | b']' | b':' | b',' | b'*')
+        }) {
+            return Err(JsError::UnsupportedSyntax("unsupported querySelector syntax"));
+        }
+        let Some((tag, id, class)) = parse_simple_selector(sel) else {
+            return Err(JsError::TypeError);
+        };
+        let n = self.dom.node_count();
+        for idx in 0..n {
+            let nid = idx as NodeId;
+            if !self.dom.node(nid).is_element() || !self.is_descendant_of(nid, scope) {
+                continue;
+            }
+            if let Some(t) = tag {
+                if !self.dom.tag(nid).eq_ignore_ascii_case(t) {
+                    continue;
+                }
+            }
+            if let Some(expected_id) = id {
+                if self.dom.attr(nid, b"id") != Some(expected_id) {
+                    continue;
+                }
+            }
+            if let Some(expected_class) = class {
+                let classes = self.dom.attr(nid, b"class").unwrap_or(b"");
+                if !class_list_contains(classes, expected_class) {
+                    continue;
+                }
+            }
+            return Ok(JsValue::Element(nid));
+        }
+        Ok(JsValue::Null)
+    }
+
+    fn eval_class_list_method(
+        &mut self,
+        parser: &Parser,
+        node: NodeId,
+        method: &[u8],
+        args_start: usize,
+        args_count: usize,
+    ) -> Result<JsValue, JsError> {
+        if (node as usize) >= self.dom.node_count() || !self.dom.node(node).is_element() {
+            return Err(JsError::TypeError);
+        }
+        match method {
+            b"contains" => {
+                if args_count < 1 {
+                    return Err(JsError::TypeError);
+                }
+                let val = self.eval_expr(parser, parser.args_pool[args_start])?;
+                let token = val.as_str().as_bytes();
+                if !is_valid_class_token(token) {
+                    return Err(JsError::TypeError);
+                }
+                let classes = self.dom.attr(node, b"class").unwrap_or(b"");
+                Ok(JsValue::Boolean(class_list_contains(classes, token)))
+            }
+            b"add" => {
+                if args_count < 1 {
+                    return Err(JsError::TypeError);
+                }
+                let mut tokens = [[0u8; MAX_STR_LEN]; MAX_ARGS];
+                let mut token_lens = [0usize; MAX_ARGS];
+                let take = args_count.min(MAX_ARGS);
+                for i in 0..take {
+                    let val = self.eval_expr(parser, parser.args_pool[args_start + i])?;
+                    let tok = val.as_str().as_bytes();
+                    if !is_valid_class_token(tok) {
+                        return Err(JsError::TypeError);
+                    }
+                    tokens[i][..tok.len()].copy_from_slice(tok);
+                    token_lens[i] = tok.len();
+                }
+                self.class_list_add_tokens(node, &tokens[..take], &token_lens[..take])?;
+                Ok(JsValue::Undefined)
+            }
+            b"remove" => {
+                if args_count < 1 {
+                    return Err(JsError::TypeError);
+                }
+                let mut tokens = [[0u8; MAX_STR_LEN]; MAX_ARGS];
+                let mut token_lens = [0usize; MAX_ARGS];
+                let take = args_count.min(MAX_ARGS);
+                for i in 0..take {
+                    let val = self.eval_expr(parser, parser.args_pool[args_start + i])?;
+                    let tok = val.as_str().as_bytes();
+                    if !is_valid_class_token(tok) {
+                        return Err(JsError::TypeError);
+                    }
+                    tokens[i][..tok.len()].copy_from_slice(tok);
+                    token_lens[i] = tok.len();
+                }
+                self.class_list_remove_tokens(node, &tokens[..take], &token_lens[..take])?;
+                Ok(JsValue::Undefined)
+            }
+            b"toggle" => {
+                if args_count < 1 {
+                    return Err(JsError::TypeError);
+                }
+                let val = self.eval_expr(parser, parser.args_pool[args_start])?;
+                let tok = val.as_str().as_bytes();
+                if !is_valid_class_token(tok) {
+                    return Err(JsError::TypeError);
+                }
+                let mut tok_buf = [0u8; MAX_STR_LEN];
+                tok_buf[..tok.len()].copy_from_slice(tok);
+                let tok_len = tok.len();
+                let force = if args_count >= 2 {
+                    Some(
+                        self.eval_expr(parser, parser.args_pool[args_start + 1])?
+                            .to_bool(),
+                    )
+                } else {
+                    None
+                };
+                let present = {
+                    let classes = self.dom.attr(node, b"class").unwrap_or(b"");
+                    class_list_contains(classes, &tok_buf[..tok_len])
+                };
+                let should_add = force.unwrap_or(!present);
+                if should_add {
+                    if !present {
+                        self.class_list_add_tokens(node, &[tok_buf], &[tok_len])?;
+                    }
+                    Ok(JsValue::Boolean(true))
+                } else {
+                    if present {
+                        self.class_list_remove_tokens(node, &[tok_buf], &[tok_len])?;
+                    }
+                    Ok(JsValue::Boolean(false))
+                }
+            }
+            _ => Err(JsError::UnsupportedSyntax("unsupported classList method")),
+        }
+    }
+
+    fn class_list_add_tokens(
+        &mut self,
+        node: NodeId,
+        tokens: &[[u8; MAX_STR_LEN]],
+        token_lens: &[usize],
+    ) -> Result<(), JsError> {
+        let mut buf = [0u8; 256];
+        let mut len;
+        let mut changed = false;
+        {
+            let existing = self.dom.attr(node, b"class").unwrap_or(b"");
+            if existing.len() > buf.len() {
+                return Err(JsError::CapacityExceeded);
+            }
+            buf[..existing.len()].copy_from_slice(existing);
+            len = existing.len();
+        }
+        for (i, &tlen) in token_lens.iter().enumerate() {
+            let tok = &tokens[i][..tlen];
+            if class_list_contains(&buf[..len], tok) {
+                continue;
+            }
+            let need = usize::from(len > 0) + tok.len();
+            if len + need > buf.len() {
+                return Err(JsError::CapacityExceeded);
+            }
+            if len > 0 {
+                buf[len] = b' ';
+                len += 1;
+            }
+            buf[len..len + tok.len()].copy_from_slice(tok);
+            len += tok.len();
+            changed = true;
+        }
+        if changed {
+            if !self.dom.set_attr(node, b"class", &buf[..len]) {
+                return Err(JsError::CapacityExceeded);
+            }
+            self.mutated = true;
+        }
+        Ok(())
+    }
+
+    fn class_list_remove_tokens(
+        &mut self,
+        node: NodeId,
+        tokens: &[[u8; MAX_STR_LEN]],
+        token_lens: &[usize],
+    ) -> Result<(), JsError> {
+        let mut buf = [0u8; 256];
+        let mut len = 0usize;
+        let mut removed_any = false;
+        {
+            let existing = self.dom.attr(node, b"class").unwrap_or(b"");
+            let mut idx = 0usize;
+            while idx < existing.len() {
+                while idx < existing.len() && existing[idx].is_ascii_whitespace() {
+                    idx += 1;
+                }
+                if idx >= existing.len() {
+                    break;
+                }
+                let start = idx;
+                while idx < existing.len() && !existing[idx].is_ascii_whitespace() {
+                    idx += 1;
+                }
+                let tok = &existing[start..idx];
+                let should_remove = tokens
+                    .iter()
+                    .zip(token_lens.iter())
+                    .any(|(t, &tlen)| &t[..tlen] == tok);
+                if should_remove {
+                    removed_any = true;
+                    continue;
+                }
+                let need = usize::from(len > 0) + tok.len();
+                if len + need > buf.len() {
+                    return Err(JsError::CapacityExceeded);
+                }
+                if len > 0 {
+                    buf[len] = b' ';
+                    len += 1;
+                }
+                buf[len..len + tok.len()].copy_from_slice(tok);
+                len += tok.len();
+            }
+        }
+        if removed_any {
+            if !self.dom.set_attr(node, b"class", &buf[..len]) {
+                return Err(JsError::CapacityExceeded);
+            }
+            self.mutated = true;
+        }
+        Ok(())
+    }
+
+    fn eval_string_method(
+        &mut self,
+        parser: &Parser,
+        s: &[u8],
+        method: &[u8],
+        args_start: usize,
+        args_count: usize,
+    ) -> Result<JsValue, JsError> {
+        match method {
+            b"trim" => Ok(JsValue::string_from_slice(trim_ascii_bytes(s))),
+            b"includes" => {
+                if args_count < 1 {
+                    return Err(JsError::TypeError);
+                }
+                let needle_val = self.eval_expr(parser, parser.args_pool[args_start])?;
+                let needle = needle_val.as_str().as_bytes();
+                let start = if args_count >= 2 {
+                    let pos = self
+                        .eval_expr(parser, parser.args_pool[args_start + 1])?
+                        .to_number()
+                        .max(0) as usize;
+                    pos.min(s.len())
+                } else {
+                    0
+                };
+                Ok(JsValue::Boolean(
+                    find_subslice(&s[start..], needle).is_some(),
+                ))
+            }
+            b"startsWith" => {
+                if args_count < 1 {
+                    return Err(JsError::TypeError);
+                }
+                let prefix_val = self.eval_expr(parser, parser.args_pool[args_start])?;
+                let prefix = prefix_val.as_str().as_bytes();
+                let start = if args_count >= 2 {
+                    let pos = self
+                        .eval_expr(parser, parser.args_pool[args_start + 1])?
+                        .to_number()
+                        .max(0) as usize;
+                    pos.min(s.len())
+                } else {
+                    0
+                };
+                Ok(JsValue::Boolean(s[start..].starts_with(prefix)))
+            }
+            b"endsWith" => {
+                if args_count < 1 {
+                    return Err(JsError::TypeError);
+                }
+                let suffix_val = self.eval_expr(parser, parser.args_pool[args_start])?;
+                let suffix = suffix_val.as_str().as_bytes();
+                let end = if args_count >= 2 {
+                    let len = self
+                        .eval_expr(parser, parser.args_pool[args_start + 1])?
+                        .to_number()
+                        .max(0) as usize;
+                    len.min(s.len())
+                } else {
+                    s.len()
+                };
+                Ok(JsValue::Boolean(s[..end].ends_with(suffix)))
+            }
+            b"indexOf" => {
+                if args_count < 1 {
+                    return Err(JsError::TypeError);
+                }
+                let needle_val = self.eval_expr(parser, parser.args_pool[args_start])?;
+                let needle = needle_val.as_str().as_bytes();
+                let start = if args_count >= 2 {
+                    let pos = self
+                        .eval_expr(parser, parser.args_pool[args_start + 1])?
+                        .to_number()
+                        .max(0) as usize;
+                    pos.min(s.len())
+                } else {
+                    0
+                };
+                let found = find_subslice(&s[start..], needle).map(|rel| (start + rel) as i64);
+                Ok(JsValue::Number(found.unwrap_or(-1)))
+            }
+            _ => Err(JsError::UnsupportedSyntax("unsupported string method")),
+        }
+    }
+
+    fn eval_array_method(
+        &mut self,
+        parser: &Parser,
+        aid: u8,
+        method: &[u8],
+        args_start: usize,
+        args_count: usize,
+    ) -> Result<JsValue, JsError> {
+        let aid_usize = aid as usize;
+        if aid_usize >= self.array_count {
+            return Err(JsError::TypeError);
+        }
+        match method {
+            b"push" => {
+                for i in 0..args_count {
+                    let val = self.eval_expr(parser, parser.args_pool[args_start + i])?;
+                    let len = self.array_lens[aid_usize] as usize;
+                    if len >= MAX_ARRAY_ELEMS {
+                        return Err(JsError::CapacityExceeded);
+                    }
+                    self.arrays[aid_usize][len] = val;
+                    self.array_lens[aid_usize] = (len + 1) as u8;
+                }
+                Ok(JsValue::Number(self.array_lens[aid_usize] as i64))
+            }
+            b"pop" => {
+                let len = self.array_lens[aid_usize] as usize;
+                if len == 0 {
+                    return Ok(JsValue::Undefined);
+                }
+                let val = self.arrays[aid_usize][len - 1];
+                self.arrays[aid_usize][len - 1] = JsValue::Undefined;
+                self.array_lens[aid_usize] = (len - 1) as u8;
+                Ok(val)
+            }
+            b"join" => {
+                let sep_val = if args_count >= 1 {
+                    Some(self.eval_expr(parser, parser.args_pool[args_start])?)
+                } else {
+                    None
+                };
+                let sep = match sep_val {
+                    Some(ref v) => v.as_str().as_bytes(),
+                    None => b",",
+                };
+                let len = self.array_lens[aid_usize] as usize;
+                let mut out = [0u8; MAX_STR_LEN];
+                let mut out_len = 0usize;
+                for i in 0..len {
+                    if i > 0 {
+                        if out_len + sep.len() > MAX_STR_LEN {
+                            return Err(JsError::CapacityExceeded);
+                        }
+                        out[out_len..out_len + sep.len()].copy_from_slice(sep);
+                        out_len += sep.len();
+                    }
+                    let elem = self.arrays[aid_usize][i];
+                    let mut num_buf = [0u8; 24];
+                    let elem_bytes: &[u8] = match elem {
+                        JsValue::Number(n) => {
+                            let nlen = format_i64_bytes(n, &mut num_buf);
+                            &num_buf[..nlen]
+                        }
+                        JsValue::Undefined | JsValue::Null => b"",
+                        _ => elem.as_str().as_bytes(),
+                    };
+                    if out_len + elem_bytes.len() > MAX_STR_LEN {
+                        return Err(JsError::CapacityExceeded);
+                    }
+                    out[out_len..out_len + elem_bytes.len()].copy_from_slice(elem_bytes);
+                    out_len += elem_bytes.len();
+                }
+                Ok(JsValue::string_from_slice(&out[..out_len]))
+            }
+            b"indexOf" => {
+                if args_count < 1 {
+                    return Err(JsError::TypeError);
+                }
+                let needle = self.eval_expr(parser, parser.args_pool[args_start])?;
+                let len = self.array_lens[aid_usize] as usize;
+                let start = if args_count >= 2 {
+                    let pos = self
+                        .eval_expr(parser, parser.args_pool[args_start + 1])?
+                        .to_number();
+                    if pos < 0 {
+                        (len as i64 + pos).max(0) as usize
+                    } else {
+                        (pos as usize).min(len)
+                    }
+                } else {
+                    0
+                };
+                for i in start..len {
+                    if self.strict_eq(self.arrays[aid_usize][i], needle) {
+                        return Ok(JsValue::Number(i as i64));
+                    }
+                }
+                Ok(JsValue::Number(-1))
+            }
+            _ => Err(JsError::UnsupportedSyntax("unsupported array method")),
+        }
+    }
+}
+
+fn is_valid_class_token(token: &[u8]) -> bool {
+    !token.is_empty() && !token.iter().any(|b| b.is_ascii_whitespace())
+}
+
+fn count_class_tokens(classes: &[u8]) -> usize {
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < classes.len() {
+        while i < classes.len() && classes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= classes.len() {
+            break;
+        }
+        count += 1;
+        while i < classes.len() && !classes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+    }
+    count
+}
+
+fn class_list_contains(classes: &[u8], token: &[u8]) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < classes.len() {
+        while i < classes.len() && classes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= classes.len() {
+            break;
+        }
+        let start = i;
+        while i < classes.len() && !classes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if &classes[start..i] == token {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn format_i64_bytes(n: i64, out: &mut [u8; 24]) -> usize {
+    if n == 0 {
+        out[0] = b'0';
+        return 1;
+    }
+    let neg = n < 0;
+    let mut mag: u64 = if neg {
+        n.wrapping_neg() as u64
+    } else {
+        n as u64
+    };
+    let mut tmp = [0u8; 24];
+    let mut tlen = 0usize;
+    while mag > 0 {
+        tmp[tlen] = b'0' + (mag % 10) as u8;
+        mag /= 10;
+        tlen += 1;
+    }
+    let mut pos = 0usize;
+    if neg {
+        out[pos] = b'-';
+        pos += 1;
+    }
+    while tlen > 0 {
+        tlen -= 1;
+        out[pos] = tmp[tlen];
+        pos += 1;
+    }
+    pos
+}
+
+fn parse_simple_selector(sel: &[u8]) -> Option<(Option<&[u8]>, Option<&[u8]>, Option<&[u8]>)> {
+    if sel.is_empty() {
+        return None;
+    }
+    if let Some(rest) = sel.strip_prefix(b"#") {
+        if rest.is_empty() || rest.iter().any(|&b| b == b'#' || b == b'.') {
+            return None;
+        }
+        return Some((None, Some(rest), None));
+    }
+    if let Some(rest) = sel.strip_prefix(b".") {
+        if rest.is_empty() || rest.iter().any(|&b| b == b'#' || b == b'.') {
+            return None;
+        }
+        return Some((None, None, Some(rest)));
+    }
+    if let Some(hash_pos) = sel.iter().position(|&b| b == b'#') {
+        let tag = &sel[..hash_pos];
+        let id = &sel[hash_pos + 1..];
+        if tag.is_empty() || id.is_empty() || id.iter().any(|&b| b == b'#' || b == b'.') {
+            return None;
+        }
+        return Some((Some(tag), Some(id), None));
+    }
+    if let Some(dot_pos) = sel.iter().position(|&b| b == b'.') {
+        let tag = &sel[..dot_pos];
+        let class = &sel[dot_pos + 1..];
+        if tag.is_empty() || class.is_empty() || class.iter().any(|&b| b == b'#' || b == b'.') {
+            return None;
+        }
+        return Some((Some(tag), None, Some(class)));
+    }
+    Some((Some(sel), None, None))
 }
 
 /// Executes an inline JavaScript snippet against the browser's DOM and returns whether DOM was mutated.
@@ -3533,10 +4253,26 @@ pub fn execute_script_with_storage_status(
     storage: &mut crate::WebStorage,
     origin: &[u8],
 ) -> Result<(JsValue, bool, bool), JsError> {
+    execute_script_with_storage_status_and_policy(script, dom, step_budget, storage, origin, None)
+}
+
+/// Executes a script with the page's storage and an explicit fetch policy attached,
+/// reporting whether the DOM or persistent storage was mutated.
+pub fn execute_script_with_storage_status_and_policy(
+    script: &[u8],
+    dom: &mut Dom,
+    step_budget: usize,
+    storage: &mut crate::WebStorage,
+    origin: &[u8],
+    fetch_policy: Option<JsFetchPolicy>,
+) -> Result<(JsValue, bool, bool), JsError> {
     let lexer = Lexer::new(script);
     let mut parser = Parser::new(lexer)?;
     let root = parser.parse_program()?;
     let mut runtime = JsRuntime::with_storage(dom, step_budget, storage, origin);
+    if let Some(policy) = fetch_policy {
+        runtime = runtime.with_fetch_policy(policy);
+    }
     let val = runtime.eval_program(&parser, root)?;
     Ok((val, runtime.dom_mutated(), runtime.storage_mutated()))
 }
@@ -3641,10 +4377,35 @@ pub fn execute_script_reporting_with_storage(
     storage: &mut crate::WebStorage,
     origin: &[u8],
 ) -> Result<ScriptRun, JsError> {
+    execute_script_reporting_with_storage_and_policy(
+        script,
+        dom,
+        step_budget,
+        event,
+        storage,
+        origin,
+        None,
+    )
+}
+
+/// Runs a script with the page's storage and an explicit fetch policy attached,
+/// reporting what the run left behind.
+pub fn execute_script_reporting_with_storage_and_policy(
+    script: &[u8],
+    dom: &mut Dom,
+    step_budget: usize,
+    event: &[u8],
+    storage: &mut crate::WebStorage,
+    origin: &[u8],
+    fetch_policy: Option<JsFetchPolicy>,
+) -> Result<ScriptRun, JsError> {
     let lexer = Lexer::new(script);
     let mut parser = Parser::new(lexer)?;
     let root = parser.parse_program()?;
     let mut runtime = JsRuntime::with_storage(dom, step_budget, storage, origin);
+    if let Some(policy) = fetch_policy {
+        runtime = runtime.with_fetch_policy(policy);
+    }
     let value = runtime.eval_program(&parser, root)?;
     let default_prevented = runtime.dispatch_event(&parser, event)?;
     runtime.fire_ready_timers(&parser)?;
@@ -3670,6 +4431,28 @@ pub fn execute_script_reporting_with_listeners(
     storage: Option<(&mut crate::WebStorage, &[u8])>,
     persisted: &mut PersistedListeners,
 ) -> Result<ScriptRun, JsError> {
+    execute_script_reporting_with_listeners_and_policy(
+        script,
+        dom,
+        step_budget,
+        event,
+        storage,
+        persisted,
+        None,
+    )
+}
+
+/// Runs a script with optional storage and an explicit fetch policy, dispatches
+/// `event`, and captures any `addEventListener` registrations into `persisted`.
+pub fn execute_script_reporting_with_listeners_and_policy(
+    script: &[u8],
+    dom: &mut Dom,
+    step_budget: usize,
+    event: &[u8],
+    storage: Option<(&mut crate::WebStorage, &[u8])>,
+    persisted: &mut PersistedListeners,
+    fetch_policy: Option<JsFetchPolicy>,
+) -> Result<ScriptRun, JsError> {
     let lexer = Lexer::new(script);
     let mut parser = Parser::new_with_anon_offset(lexer, persisted.anon_count)?;
     let root = parser.parse_program()?;
@@ -3677,6 +4460,9 @@ pub fn execute_script_reporting_with_listeners(
         Some((store, origin)) => JsRuntime::with_storage(dom, step_budget, store, origin),
         None => JsRuntime::new(dom, step_budget),
     };
+    if let Some(policy) = fetch_policy {
+        runtime = runtime.with_fetch_policy(policy);
+    }
     let value = runtime.eval_program(&parser, root)?;
     let default_prevented = runtime.dispatch_event(&parser, event)?;
     runtime.fire_ready_timers(&parser)?;
@@ -3702,6 +4488,28 @@ pub fn dispatch_persisted_listener(
     step_budget: usize,
     storage: Option<(&mut crate::WebStorage, &[u8])>,
 ) -> Result<PersistedDispatchResult, JsError> {
+    dispatch_persisted_listener_with_policy(
+        persisted,
+        target,
+        event,
+        dom,
+        step_budget,
+        storage,
+        None,
+    )
+}
+
+/// Dispatches `event` on `target` against previously captured [`PersistedListeners`]
+/// with an explicit fetch policy attached to the runtime.
+pub fn dispatch_persisted_listener_with_policy(
+    persisted: &mut PersistedListeners,
+    target: NodeId,
+    event: &[u8],
+    dom: &mut Dom,
+    step_budget: usize,
+    storage: Option<(&mut crate::WebStorage, &[u8])>,
+    fetch_policy: Option<JsFetchPolicy>,
+) -> Result<PersistedDispatchResult, JsError> {
     if !persisted.has_listener(dom, target, event) {
         return Ok(PersistedDispatchResult::default());
     }
@@ -3712,6 +4520,9 @@ pub fn dispatch_persisted_listener(
         Some((store, origin)) => JsRuntime::with_storage(dom, step_budget, store, origin),
         None => JsRuntime::new(dom, step_budget),
     };
+    if let Some(policy) = fetch_policy {
+        runtime = runtime.with_fetch_policy(policy);
+    }
     for i in 0..persisted.var_count {
         let v = persisted.vars[i];
         runtime.set_var(&v.name[..v.name_len as usize], v.val)?;
@@ -4848,6 +5659,205 @@ mod tests {
         assert!(
             interos_err.is_err(),
             "interos:// opaque origin must not access sessionStorage"
+        );
+    }
+
+    #[test]
+    fn js_runtime_fetch_enforces_same_origin_and_csp_connect_src() {
+        let mut dom = Dom::new();
+        let csp = crate::http::CspPolicy::parse(b"connect-src 'self'");
+
+        // Same-origin relative and absolute requests are allowed by policy.
+        let lexer = Lexer::new(b"fetch('/api/items'); fetch('https://app.test:443/v1');");
+        let mut parser = Parser::new(lexer).unwrap();
+        let root = parser.parse_program().unwrap();
+        let mut rt = JsRuntime::new(&mut dom, 500)
+            .with_fetch_policy(JsFetchPolicy::new(b"https://app.test/home", Some(csp)));
+        rt.eval_program(&parser, root).expect("same-origin fetch passes policy");
+        assert_eq!(rt.last_fetch_decision(), Some(JsFetchDecision::AllowSameOrigin));
+
+        // Cross-origin fetch blocked by CSP connect-src 'self'.
+        let lexer_bad = Lexer::new(b"fetch('https://evil.test/exfil');");
+        let mut parser_bad = Parser::new(lexer_bad).unwrap();
+        let root_bad = parser_bad.parse_program().unwrap();
+        let mut rt_bad = JsRuntime::new(&mut dom, 500)
+            .with_fetch_policy(JsFetchPolicy::new(b"https://app.test/home", Some(csp)));
+        assert_eq!(rt_bad.eval_program(&parser_bad, root_bad), Err(JsError::SecurityError));
+        assert_eq!(rt_bad.last_fetch_decision(), Some(JsFetchDecision::DenyCspConnectSrc));
+
+        // Non-network scheme is refused as invalid origin.
+        let lexer_scheme = Lexer::new(b"fetch('file:///etc/passwd');");
+        let mut parser_scheme = Parser::new(lexer_scheme).unwrap();
+        let root_scheme = parser_scheme.parse_program().unwrap();
+        let mut rt_scheme = JsRuntime::new(&mut dom, 500)
+            .with_fetch_policy(JsFetchPolicy::new(b"https://app.test/home", None));
+        assert_eq!(rt_scheme.eval_program(&parser_scheme, root_scheme), Err(JsError::SecurityError));
+        assert_eq!(rt_scheme.last_fetch_decision(), Some(JsFetchDecision::DenyInvalidOrigin));
+    }
+
+    #[test]
+    fn test_classlist_attributes_and_query_selector() {
+        let mut dom = Dom::new();
+        dom.parse(
+            b"<html><body><div id=\"card\" class=\"panel active\" title=\"nav\">Hi</div>\
+<p class=\"note\">Text</p></body></html>",
+        );
+
+        let script = b"
+            var card = document.querySelector('#card');
+            var note = document.querySelector('p.note');
+            var miss = document.querySelector('.missing');
+            var hadRole = card.hasAttribute('title');
+            var role = card.getAttribute('title');
+            card.setAttribute('data-state', 'open');
+            card.removeAttribute('title');
+            var hasRoleAfter = card.hasAttribute('title');
+            var hasActive = card.classList.contains('active');
+            card.classList.add('elevated');
+            card.classList.remove('panel');
+            var toggledOff = card.classList.toggle('active');
+            var toggledOn = card.classList.toggle('pinned', true);
+            var clsLen = card.classList.length;
+            var clsName = card.className;
+            var state = card.getAttribute('data-state');
+        ";
+        let lexer = Lexer::new(script);
+        let mut parser = Parser::new(lexer).unwrap();
+        let root = parser.parse_program().unwrap();
+        let mut rt = JsRuntime::new(&mut dom, 2000);
+        rt.eval_program(&parser, root).expect("dom helpers succeed");
+        assert!(rt.dom_mutated());
+        assert!(matches!(rt.get_var(b"note"), Some(JsValue::Element(_))));
+        assert_eq!(rt.get_var(b"miss"), Some(JsValue::Null));
+        assert_eq!(rt.get_var(b"hadRole"), Some(JsValue::Boolean(true)));
+        assert_eq!(rt.get_var(b"role"), Some(JsValue::string_from_slice(b"nav")));
+        assert_eq!(rt.get_var(b"hasRoleAfter"), Some(JsValue::Boolean(false)));
+        assert_eq!(rt.get_var(b"hasActive"), Some(JsValue::Boolean(true)));
+        assert_eq!(rt.get_var(b"toggledOff"), Some(JsValue::Boolean(false)));
+        assert_eq!(rt.get_var(b"toggledOn"), Some(JsValue::Boolean(true)));
+        assert_eq!(rt.get_var(b"clsLen"), Some(JsValue::Number(2)));
+        assert_eq!(
+            rt.get_var(b"clsName"),
+            Some(JsValue::string_from_slice(b"elevated pinned"))
+        );
+        assert_eq!(
+            rt.get_var(b"state"),
+            Some(JsValue::string_from_slice(b"open"))
+        );
+
+        // Negative cases: invalid classList token, empty attr name, unsupported/empty selector.
+        assert_eq!(
+            execute_script(
+                b"document.getElementById('card').classList.add('');",
+                &mut dom,
+                500
+            ),
+            Err(JsError::TypeError)
+        );
+        assert_eq!(
+            execute_script(
+                b"document.getElementById('card').classList.contains('a b');",
+                &mut dom,
+                500
+            ),
+            Err(JsError::TypeError)
+        );
+        assert_eq!(
+            execute_script(
+                b"document.getElementById('card').hasAttribute('');",
+                &mut dom,
+                500
+            ),
+            Err(JsError::TypeError)
+        );
+        assert_eq!(
+            execute_script(b"document.querySelector('');", &mut dom, 500),
+            Err(JsError::TypeError)
+        );
+        assert!(matches!(
+            execute_script(b"document.querySelector('div > p');", &mut dom, 500),
+            Err(JsError::UnsupportedSyntax(_))
+        ));
+    }
+
+    #[test]
+    fn test_string_methods_positive_and_negative() {
+        let mut dom = Dom::new();
+        let script = b"
+            var s = '  hello world  ';
+            var t = s.trim();
+            t === 'hello world'
+                && t.startsWith('hello')
+                && t.startsWith('world', 6)
+                && !t.startsWith('world')
+                && t.endsWith('world')
+                && t.endsWith('hello', 5)
+                && t.includes('lo wo')
+                && !t.includes('hello', 3)
+                && t.indexOf('world') === 6
+                && t.indexOf('o', 5) === 7
+                && t.indexOf('xyz') === -1;
+        ";
+        let val = execute_script(script, &mut dom, 1000).expect("string methods succeed");
+        assert_eq!(val, JsValue::Boolean(true));
+
+        // Negative cases: missing required argument -> TypeError.
+        for bad in [
+            &b"'abc'.includes();"[..],
+            &b"'abc'.startsWith();"[..],
+            &b"'abc'.endsWith();"[..],
+            &b"'abc'.indexOf();"[..],
+        ] {
+            assert_eq!(execute_script(bad, &mut dom, 500), Err(JsError::TypeError));
+        }
+    }
+
+    #[test]
+    fn test_array_methods_positive_and_capacity() {
+        let mut dom = Dom::new();
+        let script = b"
+            var a = [10, 20];
+            var n = a.push(30, 40);
+            var popped = a.pop();
+            var joined = a.join('-');
+            var idx = a.indexOf(20);
+            var miss = a.indexOf(99);
+            var empty = [];
+            var emptyPop = empty.pop();
+            n === 4 && popped === 40 && joined === '10-20-30'
+                && idx === 1 && miss === -1 && emptyPop === undefined && a.length === 3;
+        ";
+        let val = execute_script(script, &mut dom, 1000).expect("array methods succeed");
+        assert_eq!(val, JsValue::Boolean(true));
+
+        // Negative case: push past MAX_ARRAY_ELEMS -> CapacityExceeded.
+        let overflow_push = b"
+            var arr = [];
+            var i = 0;
+            while (i < 20) {
+                arr.push(i);
+                i = i + 1;
+            }
+        ";
+        assert_eq!(
+            execute_script(overflow_push, &mut dom, 1000),
+            Err(JsError::CapacityExceeded)
+        );
+
+        // Negative case: join exceeding MAX_STR_LEN (64) -> CapacityExceeded.
+        let overflow_join = b"
+            var arr = ['aaaaaaaaaa', 'bbbbbbbbbb', 'cccccccccc', 'dddddddddd', 'eeeeeeeeee', 'ffffffffff', 'gggggggggg'];
+            arr.join(',');
+        ";
+        assert_eq!(
+            execute_script(overflow_join, &mut dom, 1000),
+            Err(JsError::CapacityExceeded)
+        );
+
+        // Negative case: indexOf without argument -> TypeError.
+        assert_eq!(
+            execute_script(b"[1, 2].indexOf();", &mut dom, 500),
+            Err(JsError::TypeError)
         );
     }
 }

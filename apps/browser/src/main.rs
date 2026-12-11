@@ -5314,6 +5314,10 @@ impl BrowserApp {
             browser::js::JsError::TypeError => {
                 std::log("[BROWSER APP] JS runtime error: type error.").ok();
             }
+            browser::js::JsError::SecurityError => {
+                std::log("[BROWSER APP] JS security error: request blocked by fetch/CSP policy.")
+                    .ok();
+            }
         }
     }
 
@@ -5330,13 +5334,24 @@ impl BrowserApp {
             std::log("[BROWSER APP] Inline script blocked by Content-Security-Policy.").ok();
             return false;
         }
-        Self::run_script(code, dom, context)
+        let policy = browser::js::JsFetchPolicy::new(page_origin(), Some(*csp));
+        Self::run_script_with_policy(code, dom, Some(policy), context)
     }
 
     /// Executes an inline script or event handler with deterministic step and memory budgets,
     /// and logs clear diagnostic messages for unsupported syntax and budget overruns.
     /// Returns true if the DOM was mutated by script execution.
     pub fn run_script(code: &[u8], dom: &mut layout::Dom, context: &str) -> bool {
+        let policy = browser::js::JsFetchPolicy::new(page_origin(), None);
+        Self::run_script_with_policy(code, dom, Some(policy), context)
+    }
+
+    fn run_script_with_policy(
+        code: &[u8],
+        dom: &mut layout::Dom,
+        fetch_policy: Option<browser::js::JsFetchPolicy>,
+        context: &str,
+    ) -> bool {
         if code.is_empty() {
             return false;
         }
@@ -5345,12 +5360,13 @@ impl BrowserApp {
         // runs on the page on screen, so it may reach that page's origin's
         // storage and no other origin's.
         let storage = unsafe { &mut *core::ptr::addr_of_mut!(WEB_STORAGE) };
-        match browser::js::execute_script_with_storage_status(
+        match browser::js::execute_script_with_storage_status_and_policy(
             code,
             dom,
             browser::js::DEFAULT_STEP_BUDGET,
             storage,
             page_origin(),
+            fetch_policy,
         ) {
             Ok((_, mutated, storage_mutated)) => {
                 if storage_mutated {
@@ -5388,7 +5404,7 @@ impl BrowserApp {
         }
         let n = code.len();
         buf[..n].copy_from_slice(&code[..n]);
-        Self::run_script(&buf[..n], dom, context)
+        Self::run_script_with_csp(&buf[..n], dom, &self.csp, context)
     }
 
     /// Dispatches persisted `addEventListener` handlers (`click`, `submit`,
@@ -5407,13 +5423,15 @@ impl BrowserApp {
         }
         let dom = unsafe { &mut *core::ptr::addr_of_mut!(PAGE_DOM) };
         let storage = unsafe { &mut *core::ptr::addr_of_mut!(WEB_STORAGE) };
-        match browser::js::dispatch_persisted_listener(
+        let fetch_policy = browser::js::JsFetchPolicy::new(page_origin(), Some(self.csp));
+        match browser::js::dispatch_persisted_listener_with_policy(
             &mut self.listeners,
             target,
             event,
             dom,
             browser::js::DEFAULT_STEP_BUDGET,
             Some((storage, page_origin())),
+            Some(fetch_policy),
         ) {
             Ok(res) => {
                 if res.storage_mutated {
@@ -5523,11 +5541,12 @@ impl BrowserApp {
         }
         let dom = unsafe { &mut *core::ptr::addr_of_mut!(PAGE_DOM) };
         let storage = unsafe { &mut *core::ptr::addr_of_mut!(WEB_STORAGE) };
-        let report = browser::engine::run_page_scripts_with_storage_and_listeners(
+        let report = browser::engine::run_page_scripts_with_storage_listeners_and_csp(
             dom,
             storage,
             page_origin(),
             &mut self.listeners,
+            Some(self.csp),
         );
         if report.storage_mutated {
             persist_web_storage();

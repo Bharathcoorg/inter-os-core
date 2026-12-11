@@ -50,7 +50,7 @@ pub struct ScriptRunReport {
 /// classic scripts, and inline scripts that exceed [`SCRIPT_BUF_BYTES`] are
 /// refused whole rather than truncated mid-statement.
 pub fn run_page_scripts(dom: &mut Dom) -> ScriptRunReport {
-    run_page_scripts_inner(dom, None, &[], None)
+    run_page_scripts_inner(dom, None, &[], None, None)
 }
 
 /// Runs a page's inline scripts with the page's storage attached.
@@ -63,7 +63,7 @@ pub fn run_page_scripts_with_storage(
     storage: &mut crate::WebStorage,
     origin: &[u8],
 ) -> ScriptRunReport {
-    run_page_scripts_inner(dom, Some(storage), origin, None)
+    run_page_scripts_inner(dom, Some(storage), origin, None, None)
 }
 
 /// Runs a page's inline scripts with storage and persists `addEventListener`
@@ -74,36 +74,57 @@ pub fn run_page_scripts_with_storage_and_listeners(
     origin: &[u8],
     listeners: &mut crate::js::PersistedListeners,
 ) -> ScriptRunReport {
-    run_page_scripts_inner(dom, Some(storage), origin, Some(listeners))
+    run_page_scripts_inner(dom, Some(storage), origin, Some(listeners), None)
 }
 
-/// Runs one script buffer with the store attached, or without one.
+/// Runs a page's inline scripts with storage, persists `addEventListener`
+/// registrations into `listeners`, and enforces `csp` on script-initiated
+/// requests (`fetch`).
+pub fn run_page_scripts_with_storage_listeners_and_csp(
+    dom: &mut Dom,
+    storage: &mut crate::WebStorage,
+    origin: &[u8],
+    listeners: &mut crate::js::PersistedListeners,
+    csp: Option<crate::http::CspPolicy>,
+) -> ScriptRunReport {
+    run_page_scripts_inner(dom, Some(storage), origin, Some(listeners), csp)
+}
+
+/// Runs one script buffer with the store and optional CSP fetch policy attached.
 fn run_script_buffer(
     script: &[u8],
     dom: &mut Dom,
     storage: &mut Option<&mut crate::WebStorage>,
     origin: &[u8],
     listeners: &mut Option<&mut crate::js::PersistedListeners>,
+    csp: Option<crate::http::CspPolicy>,
 ) -> Result<crate::js::ScriptRun, crate::js::JsError> {
+    let fetch_policy = if !origin.is_empty() || csp.is_some() {
+        Some(crate::js::JsFetchPolicy::new(origin, csp))
+    } else {
+        None
+    };
     if let Some(persisted) = listeners.as_deref_mut() {
         let store_pair = storage.as_deref_mut().map(|s| (s, origin));
-        return crate::js::execute_script_reporting_with_listeners(
+        return crate::js::execute_script_reporting_with_listeners_and_policy(
             script,
             dom,
             crate::js::DEFAULT_STEP_BUDGET,
             b"DOMContentLoaded",
             store_pair,
             persisted,
+            fetch_policy,
         );
     }
     match storage.as_mut() {
-        Some(store) => crate::js::execute_script_reporting_with_storage(
+        Some(store) => crate::js::execute_script_reporting_with_storage_and_policy(
             script,
             dom,
             crate::js::DEFAULT_STEP_BUDGET,
             b"DOMContentLoaded",
             &mut *store,
             origin,
+            fetch_policy,
         ),
         None => crate::js::execute_script_reporting(
             script,
@@ -186,6 +207,7 @@ fn run_page_scripts_inner(
     mut storage: Option<&mut crate::WebStorage>,
     origin: &[u8],
     mut listeners: Option<&mut crate::js::PersistedListeners>,
+    csp: Option<crate::http::CspPolicy>,
 ) -> ScriptRunReport {
     let mut report = ScriptRunReport::default();
     let node_count = dom.node_count();
@@ -250,7 +272,7 @@ fn run_page_scripts_inner(
     if len == 0 {
         return report;
     }
-    match run_script_buffer(&buf[..len], dom, &mut storage, origin, &mut listeners) {
+    match run_script_buffer(&buf[..len], dom, &mut storage, origin, &mut listeners, csp) {
         Ok(run) => {
             report.executed_count = included_count;
             report.mutated = run.mutated;
@@ -278,7 +300,7 @@ fn run_page_scripts_inner(
                         continue;
                     }
                     buf[..n].copy_from_slice(body);
-                    match run_script_buffer(&buf[..n], dom, &mut storage, origin, &mut listeners) {
+                    match run_script_buffer(&buf[..n], dom, &mut storage, origin, &mut listeners, csp) {
                         Ok(run) => {
                             report.executed_count += 1;
                             report.mutated |= run.mutated;
@@ -465,13 +487,18 @@ impl NativeFlowEngine {
             &self.current_url[..self.current_url_len],
             &mut origin,
         );
-        match crate::js::dispatch_persisted_listener(
+        let fetch_policy = Some(crate::js::JsFetchPolicy::new(
+            &origin[..origin_len],
+            Some(self.csp),
+        ));
+        match crate::js::dispatch_persisted_listener_with_policy(
             &mut self.listeners,
             node,
             b"click",
             &mut self.dom,
             crate::js::DEFAULT_STEP_BUDGET,
             Some((&mut self.storage, &origin[..origin_len])),
+            fetch_policy,
         ) {
             Ok(res) => {
                 self.script_report.mutated |= res.mutated;
@@ -533,11 +560,12 @@ impl NativeFlowEngine {
             &mut origin,
         );
         if self.csp.allows_inline_script() {
-            self.script_report = run_page_scripts_with_storage_and_listeners(
+            self.script_report = run_page_scripts_with_storage_listeners_and_csp(
                 &mut self.dom,
                 &mut self.storage,
                 &origin[..origin_len],
                 &mut self.listeners,
+                Some(self.csp),
             );
         } else {
             self.script_report = ScriptRunReport::default();
@@ -1402,6 +1430,73 @@ btn.addEventListener('click', handleTap);\
             .iter()
             .any(|r| r.bytes(engine.dom()).windows(6).any(|w| w == b"HACKED"));
         assert!(!has_hacked, "CSP without unsafe-inline must block onclick handler");
+    }
+
+    #[test]
+    fn csp_connect_src_enforced_by_page_script_runner_and_engine() {
+        // 1. Script runner with connect-src 'none' blocks same-origin fetch() with SecurityError.
+        let mut dom_blocked = Dom::new();
+        dom_blocked.parse(
+            b"<html><body><p id=\"out\">INIT</p>\
+<script>fetch('https://app.test/api'); document.getElementById('out').textContent = 'REACHED';</script>\
+</body></html>",
+        );
+        let mut storage = crate::WebStorage::new();
+        let mut listeners = crate::js::PersistedListeners::new();
+        let csp_block = crate::http::CspPolicy::parse(
+            b"default-src 'self'; script-src 'unsafe-inline'; connect-src 'none'",
+        );
+        let blocked_report = run_page_scripts_with_storage_listeners_and_csp(
+            &mut dom_blocked,
+            &mut storage,
+            b"https://app.test/home",
+            &mut listeners,
+            Some(csp_block),
+        );
+        assert_eq!(
+            blocked_report.last_error,
+            Some(crate::js::JsError::SecurityError)
+        );
+        assert_eq!(blocked_report.executed_count, 0);
+
+        // 2. Script runner with connect-src 'self' permits same-origin fetch() and continues execution.
+        let mut dom_allowed = Dom::new();
+        dom_allowed.parse(
+            b"<html><body><p id=\"out\">INIT</p>\
+<script>fetch('https://app.test/api'); document.getElementById('out').textContent = 'ALLOWED';</script>\
+</body></html>",
+        );
+        let mut listeners_ok = crate::js::PersistedListeners::new();
+        let csp_allow = crate::http::CspPolicy::parse(
+            b"default-src 'self'; script-src 'unsafe-inline'; connect-src 'self'",
+        );
+        let allowed_report = run_page_scripts_with_storage_listeners_and_csp(
+            &mut dom_allowed,
+            &mut storage,
+            b"https://app.test/home",
+            &mut listeners_ok,
+            Some(csp_allow),
+        );
+        assert_eq!(allowed_report.last_error, None);
+        assert_eq!(allowed_report.executed_count, 1);
+        assert!(allowed_report.mutated);
+
+        // 3. End-to-end through NativeFlowEngine::load_html with <meta> CSP connect-src.
+        let html = "<html><head>\
+<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self'; script-src 'unsafe-inline'; connect-src https://api.test\">\
+</head><body><p id=\"out\">SAFE</p>\
+<script>fetch('https://app.test/api'); document.getElementById('out').textContent = 'REACHED';</script>\
+</body></html>";
+        let mut engine = NativeFlowEngine::new(720, 1234);
+        assert!(engine.load_html(html, Some("https://app.test/page")).is_ok());
+        assert_eq!(
+            engine.script_report().last_error,
+            Some(crate::js::JsError::SecurityError)
+        );
+        let has_reached = engine.layout().runs[..engine.layout().run_count]
+            .iter()
+            .any(|r| r.bytes(engine.dom()).windows(7).any(|w| w == b"REACHED"));
+        assert!(!has_reached, "fetch() blocked by CSP connect-src must halt script before DOM mutation");
     }
 
     #[test]
