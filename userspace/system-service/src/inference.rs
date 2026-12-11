@@ -1640,6 +1640,101 @@ pub fn sample_token(logits: &[f32], temperature: f32) -> u32 {
     sample_token_calibrated(logits, temperature, DEFAULT_TOP_K, DEFAULT_TOP_P, 0)
 }
 
+/// Applies standard multiplicative repetition penalty (`penalty > 1.0`) once per
+/// unique token in `recent_tokens` without heap allocation.
+///
+/// Positive finite logits are divided by `penalty`; non-positive finite logits
+/// are multiplied by `penalty`. Non-finite logits and out-of-vocabulary token
+/// IDs are ignored.
+pub fn apply_repetition_penalty(logits: &mut [f32], recent_tokens: &[u32], penalty: f32) {
+    if !penalty.is_finite() || penalty <= 1.0 || recent_tokens.is_empty() || logits.is_empty() {
+        return;
+    }
+    let inv_penalty = 1.0f32 / penalty;
+    for (idx, &tok) in recent_tokens.iter().enumerate() {
+        // Apply once per unique token in `recent_tokens`.
+        if recent_tokens[..idx].contains(&tok) {
+            continue;
+        }
+        let slot = tok as usize;
+        if slot >= logits.len() {
+            continue;
+        }
+        let v = logits[slot];
+        if !v.is_finite() {
+            continue;
+        }
+        logits[slot] = if v > 0.0 {
+            v * inv_penalty
+        } else {
+            v * penalty
+        };
+    }
+}
+
+/// Token sampling configuration for mobile autoregressive generation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SamplingParams {
+    pub temperature: f32,
+    pub top_k: usize,
+    pub top_p: f32,
+    pub repetition_penalty: f32,
+    pub repetition_window: usize,
+    pub seed: u64,
+}
+
+impl SamplingParams {
+    /// Deterministic greedy decoding (`temperature = 0.0`, no repetition penalty).
+    pub const GREEDY: Self = Self {
+        temperature: 0.0,
+        top_k: DEFAULT_TOP_K,
+        top_p: DEFAULT_TOP_P,
+        repetition_penalty: 1.0,
+        repetition_window: 0,
+        seed: 0,
+    };
+
+    /// Default mobile sampling profile with mild repetition penalty.
+    pub const MOBILE_DEFAULT: Self = Self {
+        temperature: 0.6,
+        top_k: DEFAULT_TOP_K,
+        top_p: DEFAULT_TOP_P,
+        repetition_penalty: 1.1,
+        repetition_window: 64,
+        seed: 0,
+    };
+
+    /// Builds sampling parameters from a caller-supplied temperature while
+    /// preserving strict greedy determinism when `temperature < 1e-4`.
+    pub const fn from_temperature(temperature: f32) -> Self {
+        if temperature < 1e-4 {
+            Self {
+                temperature,
+                ..Self::GREEDY
+            }
+        } else {
+            Self {
+                temperature,
+                ..Self::MOBILE_DEFAULT
+            }
+        }
+    }
+}
+
+/// Applies optional repetition penalty over the trailing `params.repetition_window`
+/// tokens and samples the next token ID without heap allocation.
+pub fn sample_next_token(
+    logits: &mut [f32],
+    recent_tokens: &[u32],
+    params: &SamplingParams,
+) -> u32 {
+    if params.repetition_penalty > 1.0 && params.repetition_window > 0 && !recent_tokens.is_empty() {
+        let start = recent_tokens.len().saturating_sub(params.repetition_window);
+        apply_repetition_penalty(logits, &recent_tokens[start..], params.repetition_penalty);
+    }
+    sample_token_calibrated(logits, params.temperature, params.top_k, params.top_p, params.seed)
+}
+
 /// Calibrated token sampling with configurable Top-K, Top-P, and optional seed.
 ///
 /// Zero heap allocations: all candidate ranking and probability calculations use
@@ -5071,6 +5166,34 @@ pub fn generate_with_kv_cache(
     max_new_tokens: usize,
     temperature: f32,
     is_cancelled: &impl Fn() -> bool,
+    on_token_generated: impl FnMut(u32) -> bool,
+) -> Result<usize, InferenceError> {
+    let params = SamplingParams::from_temperature(temperature);
+    generate_with_kv_cache_sampled(
+        prompt_tokens,
+        model,
+        config,
+        kv_cache,
+        scratch,
+        max_new_tokens,
+        &params,
+        is_cancelled,
+        on_token_generated,
+    )
+}
+
+/// Autoregressive token generation reusing an existing [`KvCache`] and [`Scratch`]
+/// with configurable [`SamplingParams`] (temperature, Top-K/Top-P, and bounded
+/// repetition-penalty window).
+pub fn generate_with_kv_cache_sampled(
+    prompt_tokens: &[u32],
+    model: &ModelWeights,
+    config: &ModelConfig,
+    kv_cache: &mut KvCache,
+    scratch: &mut Scratch,
+    max_new_tokens: usize,
+    params: &SamplingParams,
+    is_cancelled: &impl Fn() -> bool,
     mut on_token_generated: impl FnMut(u32) -> bool,
 ) -> Result<usize, InferenceError> {
     if prompt_tokens.is_empty() {
@@ -5132,7 +5255,17 @@ pub fn generate_with_kv_cache(
     }
 
     // 2. Sample first generated token from prompt's final logits
-    let mut next_token = sample_token(&scratch.logits[..config.vocab_size], temperature);
+    const MAX_RECENT_WINDOW: usize = 64;
+    let mut recent = [0u32; MAX_RECENT_WINDOW];
+    let seed_start = prompt_tokens.len().saturating_sub(MAX_RECENT_WINDOW);
+    let mut recent_len = prompt_tokens.len() - seed_start;
+    recent[..recent_len].copy_from_slice(&prompt_tokens[seed_start..]);
+
+    let mut next_token = sample_next_token(
+        &mut scratch.logits[..config.vocab_size],
+        &recent[..recent_len],
+        params,
+    );
     let mut generated_count = 0usize;
     let mut cur_pos = prefill_len;
 
@@ -5150,6 +5283,14 @@ pub fn generate_with_kv_cache(
             break;
         }
 
+        if recent_len < MAX_RECENT_WINDOW {
+            recent[recent_len] = next_token;
+            recent_len += 1;
+        } else {
+            recent.copy_within(1..MAX_RECENT_WINDOW, 0);
+            recent[MAX_RECENT_WINDOW - 1] = next_token;
+        }
+
         // Forward step with new token
         forward_step(
             next_token,
@@ -5161,7 +5302,11 @@ pub fn generate_with_kv_cache(
         )?;
 
         cur_pos += 1;
-        next_token = sample_token(&scratch.logits[..config.vocab_size], temperature);
+        next_token = sample_next_token(
+            &mut scratch.logits[..config.vocab_size],
+            &recent[..recent_len],
+            params,
+        );
     }
 
     Ok(generated_count)
@@ -5620,6 +5765,120 @@ pub mod speech {
         ))
     }
 
+    /// Returns the number of Whisper `(WHISPER_N_FFT, WHISPER_HOP_LENGTH)` frames
+    /// produced for `sample_count` 16 kHz samples.
+    pub const fn whisper_frame_count(sample_count: usize) -> usize {
+        if sample_count < WHISPER_N_FFT {
+            0
+        } else {
+            (sample_count - WHISPER_N_FFT) / WHISPER_HOP_LENGTH + 1
+        }
+    }
+
+    /// Resamples mono audio from `src_rate` Hz to `dst_rate` Hz using linear
+    /// interpolation without heap allocation. Returns the number of samples written.
+    pub fn resample_linear(
+        input: &[f32],
+        src_rate: usize,
+        dst_rate: usize,
+        out: &mut [f32],
+    ) -> usize {
+        if input.is_empty() || src_rate == 0 || dst_rate == 0 || out.is_empty() {
+            return 0;
+        }
+        if src_rate == dst_rate {
+            let n = input.len().min(out.len());
+            out[..n].copy_from_slice(&input[..n]);
+            return n;
+        }
+        let expected = ((input.len() as u64) * (dst_rate as u64)) / (src_rate as u64);
+        let n = (expected as usize).min(out.len());
+        let ratio = (src_rate as f32) / (dst_rate as f32);
+        let max_idx = input.len() - 1;
+        for (i, slot) in out[..n].iter_mut().enumerate() {
+            let src_pos = (i as f32) * ratio;
+            let idx0 = (src_pos as usize).min(max_idx);
+            let idx1 = (idx0 + 1).min(max_idx);
+            let frac = src_pos - (idx0 as f32);
+            *slot = input[idx0] * (1.0f32 - frac) + input[idx1] * frac;
+        }
+        n
+    }
+
+    /// Scales `samples` in place so the peak absolute amplitude equals
+    /// `target_peak.clamp(0.0, 1.0)`. Silent or non-finite buffers are left safe.
+    pub fn peak_normalize_audio(samples: &mut [f32], target_peak: f32) {
+        if samples.is_empty() || !target_peak.is_finite() || target_peak <= 0.0 {
+            return;
+        }
+        let target = target_peak.min(1.0f32);
+        let mut peak = 0.0f32;
+        for &s in samples.iter() {
+            if s.is_finite() {
+                let a = s.abs();
+                if a > peak {
+                    peak = a;
+                }
+            }
+        }
+        if peak <= 1e-8f32 {
+            return;
+        }
+        let scale = target / peak;
+        for s in samples.iter_mut() {
+            *s = if s.is_finite() { *s * scale } else { 0.0f32 };
+        }
+    }
+
+    /// Incremental `#![no_std]`, zero-heap-allocation Whisper 16 kHz PCM16 frame
+    /// streamer producing overlapping `(400, 160)` log10-mel frames.
+    pub struct WhisperFrameStreamer {
+        ring: [f32; WHISPER_N_FFT],
+        filled: usize,
+        window: [f32; WHISPER_N_FFT],
+    }
+
+    impl WhisperFrameStreamer {
+        /// Initializes a fresh Whisper frame streamer with a precomputed 400-pt Hann window.
+        pub fn new() -> Self {
+            let mut window = [0.0f32; WHISPER_N_FFT];
+            hann_window_400(&mut window);
+            Self {
+                ring: [0.0f32; WHISPER_N_FFT],
+                filled: 0,
+                window,
+            }
+        }
+
+        /// Resets buffered audio samples without reallocating.
+        pub fn reset(&mut self) {
+            self.filled = 0;
+        }
+
+        /// Pushes normalized 16 kHz samples and invokes `on_frame` for each
+        /// completed 80-bin log10-mel frame. Returns the number of frames emitted.
+        pub fn push_samples(
+            &mut self,
+            samples: &[f32],
+            mut on_frame: impl FnMut(&[f32; WHISPER_N_MELS]),
+        ) -> usize {
+            let mut emitted = 0usize;
+            let mut mel = [0.0f32; WHISPER_N_MELS];
+            for &s in samples {
+                self.ring[self.filled] = s;
+                self.filled += 1;
+                if self.filled == WHISPER_N_FFT {
+                    compute_whisper_log_mel_frame(&self.ring, &self.window, &mut mel);
+                    on_frame(&mel);
+                    emitted += 1;
+                    self.ring.copy_within(WHISPER_HOP_LENGTH..WHISPER_N_FFT, 0);
+                    self.filled = WHISPER_N_FFT - WHISPER_HOP_LENGTH;
+                }
+            }
+            emitted
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -5733,6 +5992,56 @@ pub mod speech {
                 ),
                 Err(InferenceError::BufferTooSmall)
             );
+        }
+
+        #[test]
+        fn resample_linear_and_peak_normalize_bridge_kokoro_to_whisper_rates() {
+            assert_eq!(whisper_frame_count(399), 0);
+            assert_eq!(whisper_frame_count(400), 1);
+            assert_eq!(whisper_frame_count(720), 3);
+
+            // 24 kHz -> 16 kHz (2:3 ratio): 600 samples -> 400 samples.
+            let mut src_24k = [0.0f32; 600];
+            for (i, slot) in src_24k.iter_mut().enumerate() {
+                *slot = 0.25 * f32_sin(2.0 * PI_F32 * 440.0 * (i as f32) / 24_000.0);
+            }
+            let mut dst_16k = [0.0f32; 512];
+            let written = resample_linear(&src_24k, KOKORO_SAMPLE_RATE, WHISPER_SAMPLE_RATE, &mut dst_16k);
+            assert_eq!(written, 400);
+            assert_eq!(whisper_frame_count(written), 1);
+
+            peak_normalize_audio(&mut dst_16k[..written], 0.8);
+            let peak = dst_16k[..written].iter().fold(0.0f32, |acc, &v| acc.max(v.abs()));
+            assert!((peak - 0.8).abs() < 1e-4, "peak was {}", peak);
+        }
+
+        #[test]
+        fn whisper_frame_streamer_matches_single_frame_log_mel_across_chunked_pushes() {
+            let mut audio = [0.0f32; 720];
+            for (i, slot) in audio.iter_mut().enumerate() {
+                *slot = 0.5 * f32_sin(2.0 * PI_F32 * 1000.0 * (i as f32) / 16_000.0);
+            }
+
+            let mut streamer = WhisperFrameStreamer::new();
+            let mut streamed = [[0.0f32; WHISPER_N_MELS]; 4];
+            let mut idx = 0usize;
+            // Push in irregular chunk sizes (100, 250, 370) to exercise ring boundaries.
+            for chunk in [&audio[..100], &audio[100..350], &audio[350..]] {
+                streamer.push_samples(chunk, |mel| {
+                    streamed[idx] = *mel;
+                    idx += 1;
+                });
+            }
+            assert_eq!(idx, 3);
+
+            // Compare frame 0 directly against `compute_whisper_log_mel_frame`.
+            let mut window = [0.0f32; WHISPER_N_FFT];
+            hann_window_400(&mut window);
+            let mut expected0 = [0.0f32; WHISPER_N_MELS];
+            let mut frame0 = [0.0f32; WHISPER_N_FFT];
+            frame0.copy_from_slice(&audio[..WHISPER_N_FFT]);
+            compute_whisper_log_mel_frame(&frame0, &window, &mut expected0);
+            assert_eq!(streamed[0], expected0);
         }
     }
 }
@@ -10149,5 +10458,35 @@ mod numerical_regressions {
         let logits = [f32::NAN, -2.0, 3.0, f32::NEG_INFINITY];
         assert_eq!(sample_token(&logits, 0.0), 2);
         assert_eq!(sample_token_calibrated(&logits, 1.0, 1, 0.9, 42), 2);
+    }
+
+    #[test]
+    fn repetition_penalty_deduplicates_and_scales_signs() {
+        let mut logits = [4.0f32, -2.0, 1.5, f32::NAN];
+        // Token 0 appears twice, token 1 once, token 99 is out of vocab.
+        apply_repetition_penalty(&mut logits, &[0, 0, 1, 3, 99], 2.0);
+        assert!((logits[0] - 2.0).abs() < 1e-6);
+        assert!((logits[1] - (-4.0)).abs() < 1e-6);
+        assert!((logits[2] - 1.5).abs() < 1e-6);
+        assert!(logits[3].is_nan());
+    }
+
+    #[test]
+    fn sample_next_token_preserves_greedy_and_applies_repetition_penalty() {
+        // Temperature 0.0 via `from_temperature` keeps `repetition_penalty = 1.0` (pure greedy).
+        let greedy = SamplingParams::from_temperature(0.0);
+        let mut logits = [5.0f32, 4.0, 1.0];
+        assert_eq!(sample_next_token(&mut logits, &[0], &greedy), 0);
+        assert_eq!(logits[0], 5.0);
+
+        // Explicit repetition penalty demotes repeated token 0 below token 1.
+        let penalized = SamplingParams {
+            temperature: 0.0,
+            repetition_penalty: 2.0,
+            repetition_window: 4,
+            ..SamplingParams::GREEDY
+        };
+        assert_eq!(sample_next_token(&mut logits, &[0], &penalized), 1);
+        assert!((logits[0] - 2.5).abs() < 1e-6);
     }
 }

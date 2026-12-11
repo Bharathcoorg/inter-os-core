@@ -832,6 +832,24 @@ impl RagIndex {
         removed
     }
 
+    /// Returns the number of indexed chunks currently belonging to `path`.
+    pub fn document_chunk_count(&self, path: &[u8]) -> usize {
+        if path.is_empty() || self.count == 0 {
+            return 0;
+        }
+        let target_len = path.len().min(MAX_DOC_PATH_LEN);
+        let target = &path[..target_len];
+        self.chunks[..self.count.min(MAX_RAG_CHUNKS)]
+            .iter()
+            .filter(|c| c.source_path_len as usize == target_len && &c.source_path[..target_len] == target)
+            .count()
+    }
+
+    /// Returns whether at least one chunk for `path` is currently indexed.
+    pub fn has_document(&self, path: &[u8]) -> bool {
+        self.document_chunk_count(path) > 0
+    }
+
     /// Removes all indexed chunks belonging to `path`, compacting remaining
     /// chunks in order and zeroing vacated slots.
     ///
@@ -3281,6 +3299,8 @@ memory.runtime_overhead=1000000\n";
 
         assert_eq!(index.remove_documents_under_prefix(b"/storage/notes/"), 2);
         assert_eq!(index.count, 1);
+        assert!(!index.has_document(b"/storage/notes/a.txt"));
+        assert_eq!(index.document_chunk_count(b"/storage/downloads/c.txt"), 1);
         assert_eq!(index.chunks[0].source_path_str(), "/storage/downloads/c.txt");
     }
 
