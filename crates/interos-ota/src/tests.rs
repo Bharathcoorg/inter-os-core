@@ -842,3 +842,231 @@ fn a_new_update_cannot_overwrite_a_trial_rollback_slot() {
     assert_eq!(engine.stage_image(551, &bytes, &digest), Err(OtaError::SlotNotBootable));
     assert_eq!(*engine.state(), before);
 }
+
+fn signed_ota_package(version: u32, key: [u8; 32]) -> (Vec<u8>, Vec<u8>) {
+    use crate::package::{build_package, PackageManifest, ARCH_X86_64, BOARD_X86_QEMU_PHONE};
+
+    let (image, _) = payload(version);
+    let mut sig = [0u8; 64];
+    sig[..4].copy_from_slice(&version.to_le_bytes());
+    let manifest =
+        PackageManifest::for_image(&image, BOARD_X86_QEMU_PHONE, ARCH_X86_64, version, key)
+            .with_signature(sig);
+    (build_package(&manifest, &image), image)
+}
+
+fn test_sig_valid(key: &[u8; 32], sig: &[u8; 64], signed: &[u8]) -> bool {
+    // Check key non-zero and signature matches the signed version prefix.
+    *key == [0x44u8; 32] && signed.len() >= 28 && sig[..4] == signed[24..28]
+}
+
+#[test]
+fn multi_generation_upgrade_confirm_rollback_and_downgrade_rejection_across_reboots() {
+    use crate::package::{ARCH_X86_64, BOARD_X86_QEMU_PHONE};
+    use crate::state::TrialAttestation;
+
+    let key = [0x44u8; 32];
+    let mut engine = engine(fresh_device());
+
+    // 1. Upgrade factory v540 (Slot A) -> v550 (Slot B) and confirm durably.
+    let (pkg_550, img_550) = signed_ota_package(550, key);
+    let slot_b = engine
+        .stage_package(&pkg_550, BOARD_X86_QEMU_PHONE, ARCH_X86_64, test_sig_valid)
+        .expect("v550 stages into Slot B");
+    assert_eq!(slot_b, Slot::SlotB);
+    engine.commit_successful_boot().expect("v550 confirms");
+
+    // Simulated reboot 1: Slot B v550 is Valid, version_floor == 550, attestation matches.
+    let mut engine = engine_over(engine.store().device().clone_media());
+    assert_eq!(engine.boot_slot(), Some(Slot::SlotB));
+    assert_eq!(engine.state().version_floor, 550);
+    assert_eq!(
+        engine.state().confirmed_attestation,
+        Some(TrialAttestation {
+            slot: Slot::SlotB,
+            version: 550,
+            digest: sha256(&img_550),
+        })
+    );
+
+    // 2. Stage v560 into Slot A, fail all 3 trial boots -> rolls back to Slot B (v550).
+    let (pkg_560, _) = signed_ota_package(560, key);
+    let slot_a = engine
+        .stage_package(&pkg_560, BOARD_X86_QEMU_PHONE, ARCH_X86_64, test_sig_valid)
+        .expect("v560 stages into Slot A");
+    assert_eq!(slot_a, Slot::SlotA);
+    assert_eq!(engine.handle_boot_failure().expect("fail 1"), Slot::SlotA);
+    assert_eq!(engine.handle_boot_failure().expect("fail 2"), Slot::SlotA);
+    assert_eq!(engine.handle_boot_failure().expect("fail 3"), Slot::SlotB);
+
+    // Simulated reboot 2: Slot B v550 remains active, floor is 550, highest_version is 560.
+    let mut engine = engine_over(engine.store().device().clone_media());
+    assert_eq!(engine.boot_slot(), Some(Slot::SlotB));
+    assert_eq!(engine.state().slot_b.version, 550);
+    assert_eq!(engine.state().version_floor, 550);
+    assert_eq!(engine.state().highest_version(), 560);
+
+    // 3. Reject downgrades below floor, equal to active, between floor and abandoned v560,
+    //    and replay of abandoned v560 without touching media.
+    let writes_before = engine.store().device().writes;
+    let log_before = engine.store().device().write_log.clone();
+    for rejected in [549u32, 550, 555, 560] {
+        let (pkg, _) = signed_ota_package(rejected, key);
+        assert_eq!(
+            engine
+                .stage_package(&pkg, BOARD_X86_QEMU_PHONE, ARCH_X86_64, test_sig_valid)
+                .err(),
+            Some(OtaError::AntiRollback),
+            "version {rejected} must be rejected after v550 confirm and v560 rollback"
+        );
+        let (bytes, digest) = payload(rejected);
+        assert_eq!(
+            engine.stage_image(rejected, &bytes, &digest).err(),
+            Some(OtaError::AntiRollback),
+            "stage_image for version {rejected} must also be rejected"
+        );
+    }
+    assert_eq!(engine.store().device().writes, writes_before);
+    assert_eq!(engine.store().device().write_log, log_before);
+
+    // 4. Only strictly newer v561 succeeds and raises version_floor to 561 across reboot.
+    let (pkg_561, img_561) = signed_ota_package(561, key);
+    assert_eq!(
+        engine
+            .stage_package(&pkg_561, BOARD_X86_QEMU_PHONE, ARCH_X86_64, test_sig_valid)
+            .expect("v561 must stage"),
+        Slot::SlotA
+    );
+    engine.commit_successful_boot().expect("v561 confirms");
+    let rebooted = engine_over(engine.store().device().clone_media());
+    assert_eq!(rebooted.boot_slot(), Some(Slot::SlotA));
+    assert_eq!(rebooted.state().version_floor, 561);
+    assert_eq!(
+        rebooted.state().confirmed_attestation,
+        Some(TrialAttestation {
+            slot: Slot::SlotA,
+            version: 561,
+            digest: sha256(&img_561),
+        })
+    );
+}
+
+#[test]
+fn version_floor_blocks_fallback_to_older_valid_slot_across_reboots() {
+    use crate::policy::select_boot_slot_enforced;
+
+    let mut engine = engine(fresh_device());
+    stage(&mut engine, 550);
+    engine.commit_successful_boot().expect("v550 confirms");
+    assert_eq!(engine.state().version_floor, 550);
+
+    // Simulate a state where Slot A still holds v540 Valid while version_floor is 550,
+    // and Slot B's payload becomes corrupted on media before reboot.
+    let mut state = *engine.state();
+    state.slot_a.status = SlotStatus::Valid;
+    state.slot_a.version = 540;
+    engine.commit_state(state).expect("commit state");
+    engine
+        .store_mut()
+        .device_mut()
+        .corrupt(layout().slot_payload_base(Slot::SlotB), 0, 0xFF);
+
+    let rebooted = engine_over(engine.store().device().clone_media());
+    assert_eq!(rebooted.state().slot_b.status, SlotStatus::Corrupted);
+    assert_eq!(
+        select_boot_slot_enforced(rebooted.state()),
+        None,
+        "must not fall back to Slot A (v540) below version_floor (550)"
+    );
+    assert_eq!(rebooted.boot_slot(), None);
+}
+
+#[test]
+fn stale_metadata_copy_cannot_downgrade_version_floor_across_reboot() {
+    use crate::package::{ARCH_X86_64, BOARD_X86_QEMU_PHONE};
+
+    let key = [0x44u8; 32];
+    let mut engine = engine(fresh_device());
+    let (pkg_550, _) = signed_ota_package(550, key);
+    engine
+        .stage_package(&pkg_550, BOARD_X86_QEMU_PHONE, ARCH_X86_64, test_sig_valid)
+        .expect("stage 550");
+    engine.commit_successful_boot().expect("confirm 550");
+
+    // Determine which metadata LBA holds the older generation and overwrite it with a
+    // valid-digest stale record at generation 1 claiming version_floor = 540.
+    let mut device = engine.store().device().clone_media();
+    let rec_a = MetadataRecord::decode(device.sector(layout().meta_a_lba)).ok();
+    let rec_b = MetadataRecord::decode(device.sector(layout().meta_b_lba)).ok();
+    let (stale_lba, newest_gen) = match (rec_a, rec_b) {
+        (Some(a), Some(b)) if a.generation > b.generation => (layout().meta_b_lba, a.generation),
+        (Some(_a), Some(b)) => (layout().meta_a_lba, b.generation),
+        _ => std::panic!("expected both metadata copies to be populated"),
+    };
+    let stale_bytes = MetadataRecord {
+        generation: 1,
+        state: OtaState::initial(540),
+    }
+    .encode();
+    device.poke(stale_lba, 0, &stale_bytes);
+
+    // Reboot must select the higher-generation copy with version_floor == 550.
+    let mut rebooted = engine_over(device);
+    assert_eq!(rebooted.state().version_floor, 550);
+    assert_eq!(rebooted.boot_slot(), Some(Slot::SlotB));
+    let (pkg_545, _) = signed_ota_package(545, key);
+    assert_eq!(
+        rebooted
+            .stage_package(&pkg_545, BOARD_X86_QEMU_PHONE, ARCH_X86_64, test_sig_valid)
+            .err(),
+        Some(OtaError::AntiRollback)
+    );
+
+    // Conflicting version_floor at the SAME generation is refused as MetadataAmbiguous.
+    let mut conflicting_device = rebooted.store().device().clone_media();
+    let mut downgraded_state = *rebooted.state();
+    downgraded_state.version_floor = 540;
+    let conflict_bytes = MetadataRecord {
+        generation: newest_gen,
+        state: downgraded_state,
+    }
+    .encode();
+    conflicting_device.poke(stale_lba, 0, &conflict_bytes);
+    let mut store = BlockDeviceOtaStore::new(conflicting_device, layout());
+    assert_eq!(store.load().err(), Some(OtaError::MetadataAmbiguous));
+}
+
+#[test]
+fn tampered_package_version_and_untrusted_key_are_rejected_without_touching_media() {
+    use crate::package::{verify_signed_package, PackageError, ARCH_X86_64, BOARD_X86_QEMU_PHONE};
+
+    let key = [0x44u8; 32];
+    let mut engine = engine(fresh_device());
+    let (mut pkg, _) = signed_ota_package(550, key);
+    // Patch the signed version field (offset 24..28) from 550 to 560 without re-signing.
+    pkg[24..28].copy_from_slice(&560u32.to_le_bytes());
+
+    let writes_before = engine.store().device().writes;
+    assert_eq!(
+        engine
+            .stage_package(&pkg, BOARD_X86_QEMU_PHONE, ARCH_X86_64, test_sig_valid)
+            .err(),
+        Some(OtaError::SlotHeaderCorrupt)
+    );
+    assert_eq!(engine.store().device().writes, writes_before);
+
+    // Untrusted publisher key is rejected even when the signature callback itself returns true.
+    let (valid_550, _) = signed_ota_package(550, key);
+    let other_trusted = [[0x99u8; 32]];
+    assert_eq!(
+        verify_signed_package(
+            &valid_550,
+            BOARD_X86_QEMU_PHONE,
+            ARCH_X86_64,
+            550,
+            &other_trusted,
+            test_sig_valid,
+        ),
+        Err(PackageError::SignatureInvalid)
+    );
+}

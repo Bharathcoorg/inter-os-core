@@ -974,4 +974,113 @@ mod tests {
             other => panic!("unexpected outcome: {:?}", other),
         }
     }
+
+    #[test]
+    fn version_floor_prevents_rollback_to_older_valid_slot_across_reboots() {
+        let _guard = crate::ota::tests::OTA_TEST_MUTEX.lock();
+        let key = signing_key(17);
+        let pubkey = key.verifying_key().to_bytes();
+        let layout = test_layout();
+        let dev = setup_initial_v1(&key);
+
+        let mut store = BlockDeviceOtaStore::new(dev, layout);
+        let mut state = store.load().unwrap().unwrap();
+        // Stage and promote v2, but raise version_floor to 2 (v1 is now below the floor).
+        let pkg_v2 = sign_package(&key, b"interos-image-v2-floor", 2);
+        store.write_slot(Slot::SlotB, &pkg_v2).unwrap();
+        state = stage_candidate(&state, Slot::SlotB, 2, pkg_v2.len() as u32, sha256(&pkg_v2));
+        state = promote_to_testing(&state, Slot::SlotB);
+        state.slot_b.boot_tries_left = 1;
+        state.version_floor = 2;
+        store.save(&state).unwrap();
+
+        let dev = MemBlockDevice {
+            sectors: store.device().sectors.clone(),
+        };
+        let outcome = select_and_account_boot(dev, layout, 2, verify_ed25519, |k| *k == pubkey)
+            .expect("boot selection");
+        assert_eq!(
+            outcome,
+            BootStageOutcome::NoBootableSlot,
+            "must refuse to roll back to Slot A (v1) when version_floor is 2"
+        );
+    }
+
+    #[test]
+    fn boot_rejects_testing_slot_equal_version_replay_and_manifest_version_mismatch() {
+        let _guard = crate::ota::tests::OTA_TEST_MUTEX.lock();
+        let key = signing_key(19);
+        let pubkey = key.verifying_key().to_bytes();
+        let layout = test_layout();
+
+        // 1. Equal-version replay: Slot A Valid v2, Slot B Testing v2 -> must roll back to Slot A.
+        let mut store = BlockDeviceOtaStore::new(
+            MemBlockDevice::new(layout.total_sectors() as usize + 8),
+            layout,
+        );
+        let pkg_v2_a = sign_package(&key, b"interos-image-v2-a", 2);
+        store.write_slot(Slot::SlotA, &pkg_v2_a).unwrap();
+        let mut state = OtaState::initial(2);
+        state.slot_a.content_len = pkg_v2_a.len() as u32;
+        state.slot_a.content_digest = sha256(&pkg_v2_a);
+
+        let pkg_v2_b = sign_package(&key, b"interos-image-v2-b", 2);
+        store.write_slot(Slot::SlotB, &pkg_v2_b).unwrap();
+        state = stage_candidate(&state, Slot::SlotB, 2, pkg_v2_b.len() as u32, sha256(&pkg_v2_b));
+        state = promote_to_testing(&state, Slot::SlotB);
+        store.save(&state).unwrap();
+
+        let dev = MemBlockDevice {
+            sectors: store.device().sectors.clone(),
+        };
+        match select_and_account_boot(dev, layout, 1, verify_ed25519, |k| *k == pubkey)
+            .expect("boot selection")
+        {
+            BootStageOutcome::Selected(sel) => {
+                assert_eq!(sel.slot, Slot::SlotA);
+                assert_eq!(sel.version, 2);
+                assert_eq!(
+                    sel.rolled_back_from,
+                    Some((
+                        Slot::SlotB,
+                        RollbackReason::VerificationFailed(SlotRefusal::AntiRollbackFloor)
+                    ))
+                );
+            }
+            other => panic!("unexpected outcome: {:?}", other),
+        }
+
+        // 2. Manifest version mismatch: metadata claims v3, signed package inside Slot B is v2.
+        let pkg_v2_mismatch = sign_package(&key, b"interos-image-v2-mismatch", 2);
+        store.write_slot(Slot::SlotB, &pkg_v2_mismatch).unwrap();
+        state = stage_candidate(
+            &state,
+            Slot::SlotB,
+            3,
+            pkg_v2_mismatch.len() as u32,
+            sha256(&pkg_v2_mismatch),
+        );
+        state = promote_to_testing(&state, Slot::SlotB);
+        store.save(&state).unwrap();
+
+        let dev2 = MemBlockDevice {
+            sectors: store.device().sectors.clone(),
+        };
+        match select_and_account_boot(dev2, layout, 1, verify_ed25519, |k| *k == pubkey)
+            .expect("boot selection")
+        {
+            BootStageOutcome::Selected(sel) => {
+                assert_eq!(sel.slot, Slot::SlotA);
+                assert_eq!(sel.version, 2);
+                assert_eq!(
+                    sel.rolled_back_from,
+                    Some((
+                        Slot::SlotB,
+                        RollbackReason::VerificationFailed(SlotRefusal::VersionMismatch)
+                    ))
+                );
+            }
+            other => panic!("unexpected outcome: {:?}", other),
+        }
+    }
 }

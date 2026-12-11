@@ -157,6 +157,8 @@ pub struct PackageRegistry {
     minimum_protection: interos_pqc::ProtectionLevel,
     #[cfg(test)]
     persist_mode: core::cell::Cell<u8>,
+    #[cfg(test)]
+    test_journal: Option<alloc::sync::Arc<Mutex<tests::TestRegistryJournal>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,6 +180,8 @@ impl PackageRegistry {
             minimum_protection: interos_pqc::ProtectionLevel::ClassicalOnly,
             #[cfg(test)]
             persist_mode: core::cell::Cell::new(0),
+            #[cfg(test)]
+            test_journal: None,
         }
     }
 
@@ -297,6 +301,21 @@ impl PackageRegistry {
 
     fn restore(&mut self) -> RegistryRestoreStatus {
         let mut buf = [0u8; 8192];
+        #[cfg(test)]
+        if let Some(ref journal) = self.test_journal {
+            let loaded = journal.lock().load_latest(&mut buf);
+            return match loaded {
+                Ok(Some((_generation, len))) => {
+                    if self.restore_from_image(&buf[..len]) {
+                        RegistryRestoreStatus::Restored
+                    } else {
+                        RegistryRestoreStatus::CorruptRecord
+                    }
+                }
+                Ok(None) => RegistryRestoreStatus::Absent,
+                Err(_) => RegistryRestoreStatus::StorageError,
+            };
+        }
         let loaded = crate::storage::persistent::load_latest_kind(&mut buf, 1);
         match loaded {
             Ok(Some((_generation, len))) => {
@@ -322,7 +341,7 @@ impl PackageRegistry {
         if !is_v1 && !is_v2 && !is_v3 && !is_v4 && !is_v5 { return false; }
 
         let count = buf[4] as usize;
-        if count > MAX_ENTRIES { return false; }
+        if count == 0 || count > MAX_ENTRIES { return false; }
         let (mut next_android_uid, mut next_principal_id, restored_min_protection, mut pos) = if is_v5 {
             let min_prot = match decode_protection_level(buf[17]) {
                 Some(p) => p,
@@ -488,7 +507,7 @@ impl PackageRegistry {
         if let Some(level) = restored_min_protection {
             self.set_minimum_protection(level);
         }
-        count > 0
+        true
     }
 
     fn persist(&self) -> Result<(), ()> {
@@ -500,6 +519,10 @@ impl PackageRegistry {
         }
         let mut buf = [0u8; 8192];
         let len = self.encode(&mut buf);
+        #[cfg(test)]
+        if let Some(ref journal) = self.test_journal {
+            return journal.lock().commit(&buf[..len]);
+        }
         crate::storage::persistent::commit_kind(&buf[..len], 1).map(|_| ()).map_err(|_| ())
     }
 
@@ -1908,5 +1931,565 @@ mod tests {
         let mut first_boot = PackageRegistry::new();
         first_boot.seed_with_status(RegistryRestoreStatus::Absent);
         assert!(!first_boot.entries.is_empty());
+    }
+
+    /// Dual-slot authenticated journal test double matching `storage::persistent`'s
+    /// two-phase payload-then-header commit and HMAC-SHA256 authentication rules.
+    #[derive(Clone)]
+    pub(super) struct TestRegistrySlot {
+        magic: [u8; 4],
+        version: u32,
+        generation: u64,
+        len: u32,
+        kind: u8,
+        tag: [u8; 32],
+        payload: Vec<u8>,
+    }
+
+    impl TestRegistrySlot {
+        const fn empty() -> Self {
+            Self {
+                magic: [0u8; 4],
+                version: 0,
+                generation: 0,
+                len: 0,
+                kind: 0,
+                tag: [0u8; 32],
+                payload: Vec::new(),
+            }
+        }
+    }
+
+    pub(super) struct TestRegistryJournal {
+        auth_key: [u8; 32],
+        slots: [TestRegistrySlot; 2],
+        fail_next_commit: bool,
+        interrupt_next_write_after_payload: bool,
+        unavailable: bool,
+        commit_count: usize,
+    }
+
+    impl TestRegistryJournal {
+        fn new(seed: [u8; 32]) -> Self {
+            let auth_key = crate::crypto::hmac::HmacSha256::compute(&seed, b"interos.journal.v1");
+            Self {
+                auth_key,
+                slots: [TestRegistrySlot::empty(), TestRegistrySlot::empty()],
+                fail_next_commit: false,
+                interrupt_next_write_after_payload: false,
+                unavailable: false,
+                commit_count: 0,
+            }
+        }
+
+        fn compute_tag(&self, kind: u8, generation: u64, payload: &[u8]) -> [u8; 32] {
+            let mut header = [0u8; 21];
+            header[0] = 1;
+            header[1] = kind;
+            header[2..10].copy_from_slice(&generation.to_le_bytes());
+            header[10..14].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+            header[14..18].copy_from_slice(b"IOSJ");
+
+            let mut msg = Vec::with_capacity(header.len() + payload.len());
+            msg.extend_from_slice(&header);
+            msg.extend_from_slice(payload);
+            crate::crypto::hmac::HmacSha256::compute(&self.auth_key, &msg)
+        }
+
+        fn read_slot(&self, idx: usize) -> Result<Option<(u64, &[u8])>, ()> {
+            let slot = &self.slots[idx];
+            if slot.magic != *b"IOSJ" || slot.version != 1 || slot.kind != 1 {
+                return Ok(None);
+            }
+            let len = slot.len as usize;
+            if len == 0 || len > 8192 {
+                return Err(());
+            }
+            if slot.payload.len() < len {
+                return Ok(None);
+            }
+            let expected = self.compute_tag(slot.kind, slot.generation, &slot.payload[..len]);
+            if expected != slot.tag {
+                return Ok(None);
+            }
+            Ok(Some((slot.generation, &slot.payload[..len])))
+        }
+
+        pub(super) fn load_latest(&self, out: &mut [u8]) -> Result<Option<(u64, usize)>, ()> {
+            if self.unavailable {
+                return Err(());
+            }
+            let mut best: Option<(u64, &[u8])> = None;
+            for idx in 0..2 {
+                if let Some((gen, bytes)) = self.read_slot(idx)? {
+                    if best.map(|(g, _)| gen > g).unwrap_or(true) {
+                        best = Some((gen, bytes));
+                    }
+                }
+            }
+            match best {
+                Some((gen, bytes)) => {
+                    if bytes.len() > out.len() {
+                        return Err(());
+                    }
+                    out[..bytes.len()].copy_from_slice(bytes);
+                    Ok(Some((gen, bytes.len())))
+                }
+                None => Ok(None),
+            }
+        }
+
+        pub(super) fn commit(&mut self, payload: &[u8]) -> Result<(), ()> {
+            if payload.is_empty() || payload.len() > 8192 || self.unavailable {
+                return Err(());
+            }
+            if self.fail_next_commit {
+                self.fail_next_commit = false;
+                return Err(());
+            }
+            let gen_a = match self.read_slot(0) {
+                Ok(Some((g, _))) => g,
+                Ok(None) | Err(()) => 0,
+            };
+            let gen_b = match self.read_slot(1) {
+                Ok(Some((g, _))) => g,
+                Ok(None) | Err(()) => 0,
+            };
+            let target = if gen_a <= gen_b { 0 } else { 1 };
+            let next_gen = gen_a.max(gen_b).saturating_add(1);
+
+            // Phase 1: write payload before header/tag.
+            self.slots[target].payload = payload.to_vec();
+            if self.interrupt_next_write_after_payload {
+                self.interrupt_next_write_after_payload = false;
+                return Err(());
+            }
+
+            // Phase 2: publish header and HMAC tag.
+            self.slots[target].magic = *b"IOSJ";
+            self.slots[target].version = 1;
+            self.slots[target].kind = 1;
+            self.slots[target].generation = next_gen;
+            self.slots[target].len = payload.len() as u32;
+            self.slots[target].tag = self.compute_tag(1, next_gen, payload);
+            self.commit_count += 1;
+            Ok(())
+        }
+
+        fn latest_slot_idx(&self) -> usize {
+            let gen_a = self.read_slot(0).ok().flatten().map(|(g, _)| g).unwrap_or(0);
+            let gen_b = self.read_slot(1).ok().flatten().map(|(g, _)| g).unwrap_or(0);
+            if gen_b > gen_a { 1 } else { 0 }
+        }
+
+        fn tamper_latest_payload(&mut self, offset: usize, xor: u8) {
+            let idx = self.latest_slot_idx();
+            self.slots[idx].payload[offset] ^= xor;
+        }
+
+        fn corrupt_latest_header_len(&mut self, bad_len: u32) {
+            let idx = self.latest_slot_idx();
+            self.slots[idx].len = bad_len;
+        }
+    }
+
+    struct TrustedKeyGuard {
+        key: [u8; 32],
+    }
+
+    impl TrustedKeyGuard {
+        fn new(key: [u8; 32], name: &str) -> Self {
+            crate::package::REVOCATION_REGISTRY
+                .lock()
+                .trusted_keys
+                .insert(key, name.to_string());
+            Self { key }
+        }
+    }
+
+    impl Drop for TrustedKeyGuard {
+        fn drop(&mut self) {
+            let mut reg = crate::package::REVOCATION_REGISTRY.lock();
+            reg.trusted_keys.remove(&self.key);
+            reg.revoked_keys.remove(&self.key);
+        }
+    }
+
+    fn registry_with_journal(
+        journal: &alloc::sync::Arc<Mutex<TestRegistryJournal>>,
+    ) -> PackageRegistry {
+        let mut reg = PackageRegistry::new();
+        reg.test_journal = Some(journal.clone());
+        reg
+    }
+
+    #[test]
+    fn prg5_end_to_end_persistence_and_simulated_reboots_preserve_hybrid_policy() {
+        let signer = [0xB1u8; 32];
+        let _trust = TrustedKeyGuard::new(signer, "com.example.reboot_hybrid");
+        let journal = alloc::sync::Arc::new(Mutex::new(TestRegistryJournal::new([0x31u8; 32])));
+
+        // Boot 1: fresh media (Absent) initializes first-party packages and persists PRG5.
+        let (hybrid_uid, hybrid_pid) = {
+            let mut boot1 = registry_with_journal(&journal);
+            boot1.seed();
+            assert!(!boot1.entries().is_empty());
+            assert_eq!(boot1.minimum_protection(), interos_pqc::ProtectionLevel::ClassicalOnly);
+
+            // Stage a classical package before Hybrid policy is enabled.
+            let classical_staged = manifest_for("com.example.reboot_classic", signer);
+            boot1.stage_verified(&classical_staged).expect("classical stages before Hybrid");
+
+            // Raise policy to Hybrid, attempt downgrade (must be ignored), and install Hybrid app.
+            boot1.set_minimum_protection(interos_pqc::ProtectionLevel::Hybrid);
+            boot1.set_minimum_protection(interos_pqc::ProtectionLevel::ClassicalOnly);
+            assert_eq!(boot1.minimum_protection(), interos_pqc::ProtectionLevel::Hybrid);
+
+            let mut hybrid_v1 = manifest_for("com.example.reboot_hybrid", signer);
+            hybrid_v1.protection = interos_pqc::ProtectionLevel::Hybrid;
+            hybrid_v1.payload_digest = [0x41u8; 32];
+            boot1.stage_verified(&hybrid_v1).expect("hybrid v1 stages");
+            boot1.activate("com.example.reboot_hybrid").expect("hybrid v1 activates");
+            assert!(boot1.launch_allowed("com.example.reboot_hybrid", (1, 0, 0)));
+
+            let entry = boot1
+                .entries()
+                .iter()
+                .find(|e| e.package_id == "com.example.reboot_hybrid")
+                .unwrap();
+            (entry.app_uid, entry.principal_id)
+        };
+
+        // Simulated Reboot 1: brand-new PackageRegistry instance reading only the persistent journal.
+        {
+            let mut boot2 = registry_with_journal(&journal);
+            boot2.seed();
+            assert_eq!(
+                boot2.minimum_protection(),
+                interos_pqc::ProtectionLevel::Hybrid,
+                "Hybrid minimum_protection must survive simulated reboot"
+            );
+            // Monotonicity survives reboot too.
+            boot2.set_minimum_protection(interos_pqc::ProtectionLevel::ClassicalOnly);
+            assert_eq!(boot2.minimum_protection(), interos_pqc::ProtectionLevel::Hybrid);
+
+            // Previously staged ClassicalOnly package is refused at activation under Hybrid policy.
+            assert_eq!(
+                boot2.activate("com.example.reboot_classic").unwrap_err(),
+                RegistryRefusal::ProtectionDowngrade
+            );
+            // New ClassicalOnly RAPP and APK registrations are refused.
+            assert_eq!(
+                boot2.stage_verified(&manifest_for("com.example.new_classical_rapp", signer)).unwrap_err(),
+                RegistryRefusal::ProtectionDowngrade
+            );
+            assert_eq!(
+                boot2
+                    .register_verified_apk(
+                        "com.example.new_classical_apk",
+                        (1, 0, 0),
+                        1,
+                        21,
+                        34,
+                        [0x51u8; 32],
+                        signer,
+                    )
+                    .unwrap_err(),
+                RegistryRefusal::ProtectionDowngrade
+            );
+
+            // Active Hybrid app survived reboot with identical UID, principal ID, and launchability.
+            let entry = boot2
+                .entries()
+                .iter()
+                .find(|e| e.package_id == "com.example.reboot_hybrid")
+                .expect("hybrid app must survive reboot");
+            assert_eq!(entry.app_uid, hybrid_uid);
+            assert_eq!(entry.principal_id, hybrid_pid);
+            assert_eq!(entry.state, PackageState::Active);
+            assert_eq!(entry.protection, interos_pqc::ProtectionLevel::Hybrid);
+            assert!(boot2.launch_allowed("com.example.reboot_hybrid", (1, 0, 0)));
+
+            // Upgrade to v2.0.0 Hybrid and verify UID/principal continuity across a second reboot.
+            let mut hybrid_v2 = manifest_for("com.example.reboot_hybrid", signer);
+            hybrid_v2.version = (2, 0, 0);
+            hybrid_v2.protection = interos_pqc::ProtectionLevel::Hybrid;
+            hybrid_v2.payload_digest = [0x42u8; 32];
+            boot2.stage_verified(&hybrid_v2).expect("hybrid v2 stages");
+            boot2.activate("com.example.reboot_hybrid").expect("hybrid v2 activates");
+        }
+
+        // Simulated Reboot 2: upgraded version and anti-rollback state persist.
+        {
+            let mut boot3 = registry_with_journal(&journal);
+            boot3.seed();
+            assert_eq!(boot3.minimum_protection(), interos_pqc::ProtectionLevel::Hybrid);
+            let entry = boot3
+                .entries()
+                .iter()
+                .find(|e| e.package_id == "com.example.reboot_hybrid")
+                .unwrap();
+            assert_eq!(entry.version, (2, 0, 0));
+            assert_eq!(entry.app_uid, hybrid_uid);
+            assert_eq!(entry.principal_id, hybrid_pid);
+            assert!(boot3.launch_allowed("com.example.reboot_hybrid", (2, 0, 0)));
+
+            let mut downgrade = manifest_for("com.example.reboot_hybrid", signer);
+            downgrade.version = (1, 5, 0);
+            downgrade.protection = interos_pqc::ProtectionLevel::Hybrid;
+            assert_eq!(
+                boot3.stage_verified(&downgrade).unwrap_err(),
+                RegistryRefusal::VersionRejected
+            );
+        }
+    }
+
+    #[test]
+    fn prg5_interrupted_writes_preserve_last_committed_state_and_hybrid_policy_across_reboot() {
+        let signer = [0xB2u8; 32];
+        let _trust = TrustedKeyGuard::new(signer, "com.example.interrupted_write");
+        let journal = alloc::sync::Arc::new(Mutex::new(TestRegistryJournal::new([0x32u8; 32])));
+
+        {
+            let mut boot1 = registry_with_journal(&journal);
+            boot1.seed();
+            boot1.set_minimum_protection(interos_pqc::ProtectionLevel::Hybrid);
+
+            let mut v1 = manifest_for("com.example.interrupted_app", signer);
+            v1.protection = interos_pqc::ProtectionLevel::Hybrid;
+            v1.payload_digest = [0x11u8; 32];
+            boot1.stage_verified(&v1).expect("v1 stages");
+            boot1.activate("com.example.interrupted_app").expect("v1 activates");
+
+            // 1. Synchronous persist failure rolls back in-memory state cleanly.
+            journal.lock().fail_next_commit = true;
+            let mut v2 = manifest_for("com.example.interrupted_app", signer);
+            v2.version = (2, 0, 0);
+            v2.protection = interos_pqc::ProtectionLevel::Hybrid;
+            v2.payload_digest = [0x22u8; 32];
+            assert_eq!(boot1.stage_verified(&v2).unwrap_err(), RegistryRefusal::PersistenceFailed);
+            let current = boot1
+                .entries()
+                .iter()
+                .find(|e| e.package_id == "com.example.interrupted_app")
+                .unwrap();
+            assert_eq!(current.version, (1, 0, 0));
+            assert_eq!(current.state, PackageState::Active);
+
+            // 2. Power cut mid-commit: payload reaches alternating slot, header/MAC never lands.
+            journal.lock().interrupt_next_write_after_payload = true;
+            assert_eq!(boot1.stage_verified(&v2).unwrap_err(), RegistryRefusal::PersistenceFailed);
+        }
+
+        // Simulated reboot recovers the intact sibling generation (v1 Active + Hybrid policy).
+        let mut rebooted = registry_with_journal(&journal);
+        rebooted.seed();
+        assert_eq!(rebooted.minimum_protection(), interos_pqc::ProtectionLevel::Hybrid);
+        let recovered = rebooted
+            .entries()
+            .iter()
+            .find(|e| e.package_id == "com.example.interrupted_app")
+            .expect("v1 must survive mid-write power cut");
+        assert_eq!(recovered.version, (1, 0, 0));
+        assert_eq!(recovered.state, PackageState::Active);
+        assert!(rebooted.launch_allowed("com.example.interrupted_app", (1, 0, 0)));
+    }
+
+    #[test]
+    fn prg5_authenticated_and_unauthenticated_corruption_fail_closed_across_reboot() {
+        let signer = [0xB3u8; 32];
+        let _trust = TrustedKeyGuard::new(signer, "com.example.corruption");
+        let journal = alloc::sync::Arc::new(Mutex::new(TestRegistryJournal::new([0x33u8; 32])));
+
+        let valid_prg5_bytes = {
+            let mut boot1 = registry_with_journal(&journal);
+            boot1.seed();
+            boot1.set_minimum_protection(interos_pqc::ProtectionLevel::Hybrid);
+            let mut v1 = manifest_for("com.example.corrupt_guard", signer);
+            v1.protection = interos_pqc::ProtectionLevel::Hybrid;
+            boot1.stage_verified(&v1).expect("v1 stages");
+            boot1.activate("com.example.corrupt_guard").expect("v1 activates");
+
+            let mut v2 = manifest_for("com.example.corrupt_guard", signer);
+            v2.version = (2, 0, 0);
+            v2.protection = interos_pqc::ProtectionLevel::Hybrid;
+            boot1.stage_verified(&v2).expect("v2 stages");
+
+            let mut buf = [0u8; 8192];
+            let len = boot1.encode(&mut buf);
+            buf[..len].to_vec()
+        };
+
+        // 1. Unauthenticated media corruption in the newest slot: HMAC fails on newest slot,
+        //    recovery falls back to the older intact generation (v1 Active, Hybrid).
+        {
+            let mut j = journal.clone();
+            let mut clone_journal = TestRegistryJournal::new([0x33u8; 32]);
+            clone_journal.slots = j.lock().slots.clone();
+            clone_journal.commit_count = j.lock().commit_count;
+            clone_journal.tamper_latest_payload(18, 0xFF);
+            let clone_arc = alloc::sync::Arc::new(Mutex::new(clone_journal));
+
+            let mut rebooted = registry_with_journal(&clone_arc);
+            rebooted.seed();
+            assert_eq!(rebooted.minimum_protection(), interos_pqc::ProtectionLevel::Hybrid);
+            let recovered = rebooted
+                .entries()
+                .iter()
+                .find(|e| e.package_id == "com.example.corrupt_guard")
+                .expect("older slot must survive tampered newer slot");
+            assert_eq!(recovered.version, (1, 0, 0));
+            assert_eq!(recovered.state, PackageState::Active);
+            let _ = &mut j;
+        }
+
+        // 2. Authenticated corruption: journal HMAC verifies, but PRG5 payload itself is malformed.
+        //    Every variant must fail closed to Hybrid, leave entries empty, and never overwrite disk.
+        let mut corrupt_variants: Vec<Vec<u8>> = Vec::new();
+        // (a) Invalid header minimum_protection byte
+        let mut bad_header_prot = valid_prg5_bytes.clone();
+        bad_header_prot[17] = 99;
+        corrupt_variants.push(bad_header_prot);
+        // (b) Invalid entry protection byte
+        let mut bad_entry_prot = valid_prg5_bytes.clone();
+        bad_entry_prot[18 + RECORD_SIZE_V4 - 1] = 0xFE;
+        corrupt_variants.push(bad_entry_prot);
+        // (c) Truncated entry
+        let mut truncated = valid_prg5_bytes.clone();
+        truncated.pop();
+        corrupt_variants.push(truncated);
+        // (d) Trailing unparsed byte
+        let mut trailing = valid_prg5_bytes.clone();
+        trailing.push(0xAA);
+        corrupt_variants.push(trailing);
+        // (e) Zero entry count in PRG5 header
+        let mut zero_count = valid_prg5_bytes[..18].to_vec();
+        zero_count[4] = 0;
+        corrupt_variants.push(zero_count);
+        // (f) Invalid PackageState byte
+        let mut bad_state = valid_prg5_bytes.clone();
+        bad_state[18 + 32 + 8] = 9;
+        corrupt_variants.push(bad_state);
+
+        for bad_prg5 in corrupt_variants {
+            let mut j = TestRegistryJournal::new([0x34u8; 32]);
+            j.commit(&bad_prg5).expect("authenticated commit of corrupt image");
+            let commits_before = j.commit_count;
+            let j_arc = alloc::sync::Arc::new(Mutex::new(j));
+
+            let mut rebooted = registry_with_journal(&j_arc);
+            rebooted.seed();
+            assert_eq!(
+                rebooted.minimum_protection(),
+                interos_pqc::ProtectionLevel::Hybrid,
+                "authenticated PRG5 corruption must fail closed to Hybrid"
+            );
+            assert!(rebooted.entries().is_empty());
+            assert_eq!(
+                j_arc.lock().commit_count,
+                commits_before,
+                "corrupt record must not be overwritten on boot"
+            );
+            assert_eq!(
+                rebooted.stage_verified(&manifest_for("com.example.blocked", signer)).unwrap_err(),
+                RegistryRefusal::ProtectionDowngrade
+            );
+        }
+
+        // 3. Journal header length corruption (StorageError) also fails closed to Hybrid.
+        {
+            let mut j = TestRegistryJournal::new([0x35u8; 32]);
+            j.commit(&valid_prg5_bytes).unwrap();
+            j.corrupt_latest_header_len(0);
+            let commits_before = j.commit_count;
+            let j_arc = alloc::sync::Arc::new(Mutex::new(j));
+
+            let mut rebooted = registry_with_journal(&j_arc);
+            rebooted.seed();
+            assert_eq!(rebooted.minimum_protection(), interos_pqc::ProtectionLevel::Hybrid);
+            assert!(rebooted.entries().is_empty());
+            assert_eq!(j_arc.lock().commit_count, commits_before);
+        }
+    }
+
+    #[test]
+    fn restore_from_image_is_atomic_and_preserves_monotonic_hybrid_policy() {
+        let signer = [0xB4u8; 32];
+        let _trust = TrustedKeyGuard::new(signer, "com.example.atomic_restore");
+
+        let mut hybrid_reg = PackageRegistry::new();
+        hybrid_reg.persist_mode.set(1);
+        hybrid_reg.set_minimum_protection(interos_pqc::ProtectionLevel::Hybrid);
+        let mut app = manifest_for("com.example.keep_hybrid", signer);
+        app.protection = interos_pqc::ProtectionLevel::Hybrid;
+        hybrid_reg.stage_verified(&app).unwrap();
+        hybrid_reg.activate("com.example.keep_hybrid").unwrap();
+
+        // Failing restore_from_image (including count == 0) must not wipe entries or policy.
+        let mut zero_prg5 = [0u8; 18];
+        zero_prg5[..4].copy_from_slice(b"PRG5");
+        zero_prg5[4] = 0;
+        zero_prg5[17] = encode_protection_level(interos_pqc::ProtectionLevel::ClassicalOnly);
+        assert!(!hybrid_reg.restore_from_image(&zero_prg5));
+        assert_eq!(hybrid_reg.entries().len(), 1);
+        assert_eq!(hybrid_reg.entries()[0].package_id, "com.example.keep_hybrid");
+        assert_eq!(hybrid_reg.minimum_protection(), interos_pqc::ProtectionLevel::Hybrid);
+
+        // Even if a valid PRG5 image declaring ClassicalOnly is restored into a Hybrid registry,
+        // minimum_protection stays Hybrid and ClassicalOnly entries cannot launch.
+        let mut classical_reg = PackageRegistry::new();
+        classical_reg.persist_mode.set(1);
+        classical_reg
+            .stage_verified(&manifest_for("com.example.weak_app", signer))
+            .unwrap();
+        classical_reg.activate("com.example.weak_app").unwrap();
+        let mut buf = [0u8; 8192];
+        let len = classical_reg.encode(&mut buf);
+
+        assert!(hybrid_reg.restore_from_image(&buf[..len]));
+        assert_eq!(hybrid_reg.minimum_protection(), interos_pqc::ProtectionLevel::Hybrid);
+        assert!(!hybrid_reg.launch_allowed("com.example.weak_app", (1, 0, 0)));
+    }
+
+    #[test]
+    fn seed_with_status_restored_migrates_legacy_staged_first_party_and_preserves_hybrid() {
+        let journal = alloc::sync::Arc::new(Mutex::new(TestRegistryJournal::new([0x36u8; 32])));
+        let mut reg = registry_with_journal(&journal);
+        reg.entries.push(PackageEntry {
+            package_id: String::from("org.interos.settings"),
+            generation: 0,
+            state: PackageState::Staged,
+            version: (1, 0, 0),
+            kind: PackageKind::NativeRapp,
+            app_uid: 1002,
+            code_digest: crate::crypto::Sha256::digest(b"org.interos.settings"),
+            version_code: 1,
+            min_sdk: 0,
+            target_sdk: 0,
+            signer_identity: [0u8; 32],
+            principal_id: 1002,
+            protection: interos_pqc::ProtectionLevel::Hybrid,
+        });
+        reg.set_minimum_protection(interos_pqc::ProtectionLevel::Hybrid);
+
+        reg.seed_with_status(RegistryRestoreStatus::Restored);
+
+        // First-party staged generation-0 entry was promoted to Active and persisted,
+        // missing first-party entries were backfilled, and Hybrid policy remained intact.
+        let settings = reg
+            .entries()
+            .iter()
+            .find(|e| e.package_id == "org.interos.settings")
+            .unwrap();
+        assert_eq!(settings.state, PackageState::Active);
+        assert_eq!(reg.entries().len(), crate::package::FIRST_PARTY_PACKAGES.len());
+        assert_eq!(reg.minimum_protection(), interos_pqc::ProtectionLevel::Hybrid);
+        assert_eq!(journal.lock().commit_count, 1);
+
+        // Simulated reboot confirms migrated state + Hybrid policy persisted to PRG5.
+        let mut rebooted = registry_with_journal(&journal);
+        rebooted.seed();
+        assert_eq!(rebooted.minimum_protection(), interos_pqc::ProtectionLevel::Hybrid);
+        assert_eq!(rebooted.entries().len(), crate::package::FIRST_PARTY_PACKAGES.len());
     }
 }
