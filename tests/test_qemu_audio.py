@@ -26,6 +26,27 @@ sys.path.insert(0, os.path.join(ROOT, "tests"))
 from test_interactive_lifecycle import find_qemu, SerialReader
 from verify_x86_boot import kill_proc_on_port
 
+
+def _connect_tcp(port, label, connect_timeout=15.0, sock_timeout=0.5):
+    """Connect to a local QEMU chardev TCP socket with bounded retries."""
+    deadline = time.time() + connect_timeout
+    while time.time() < deadline:
+        sock = None
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.connect(("127.0.0.1", port))
+            sock.settimeout(sock_timeout)
+            return sock
+        except (ConnectionRefusedError, OSError):
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            time.sleep(0.2)
+    raise RuntimeError(f"Failed to connect to {label} socket on 127.0.0.1:{port}.")
+
+
 def test_ac97_qemu_audio():
     print("============================================================")
     print("  InterOS Core — AC'97 Real QEMU Audio & Hardware Verification")
@@ -96,19 +117,10 @@ def test_ac97_qemu_audio():
     time.sleep(0.2)
 
     serial_sock = None
+    monitor_sock = None
     try:
-        deadline = time.time() + 15.0
-        while time.time() < deadline:
-            try:
-                serial_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                serial_sock.connect(('127.0.0.1', ser_port))
-                serial_sock.settimeout(0.5)
-                break
-            except (ConnectionRefusedError, OSError):
-                time.sleep(0.2)
-
-        if not serial_sock:
-            raise RuntimeError("Failed to connect to guest COM1 serial socket.")
+        serial_sock = _connect_tcp(ser_port, "guest COM1 serial", sock_timeout=0.5)
+        monitor_sock = _connect_tcp(mon_port, "QEMU monitor", sock_timeout=5.0)
 
         reader = SerialReader(serial_sock)
 
@@ -138,10 +150,45 @@ def test_ac97_qemu_audio():
         assert vol_set, "Expected VOLUME 75 confirmation with applied_to_hardware=yes"
         print("[VERIFIED] VOLUME 75 successfully applied to AC'97 hardware mixer (quantized to 74% via 5-bit NAM register).")
 
-        # Test 3: Trigger clean ACPI shutdown
+        # Test 3: End the guest session cleanly so QEMU flushes the WAV capture.
+        # Production images compile out COM1 SHUTDOWN behind `debug-control-plane`
+        # and refuse it by name (`err=REFUSED`), so fall back to QEMU monitor `quit`
+        # rather than letting proc.wait() time out and proc.kill() skip wav_fini_out.
+        shutdown_ack_marker = "[SYSTEM] Clean shutdown requested via COM1 serial."
+        shutdown_refused_marker = "err=REFUSED"
         reader.send(b"SHUTDOWN\n")
-        proc.wait(timeout=10.0)
-        print("[VERIFIED] Guest performed clean ACPI shutdown with code 0.")
+        shutdown_seen = reader.wait_for(
+            [shutdown_ack_marker, shutdown_refused_marker],
+            timeout=10.0,
+        )
+        recent_logs = reader.captured_logs[reader.cmd_log_idx:]
+        shutdown_ack = any(shutdown_ack_marker in line for line in recent_logs)
+        shutdown_refused = any(shutdown_refused_marker in line for line in recent_logs)
+        if not (shutdown_seen and (shutdown_ack or shutdown_refused)):
+            print("[DEBUG SERIAL LOGS]:")
+            for log in reader.captured_logs[-40:]:
+                print("  ", log)
+        assert shutdown_seen and (shutdown_ack or shutdown_refused), (
+            "Guest neither acknowledged SHUTDOWN nor refused it by name."
+        )
+
+        serial_sock.close()
+        serial_sock = None
+
+        if shutdown_ack:
+            monitor_sock.close()
+            monitor_sock = None
+            exit_code = proc.wait(timeout=10.0)
+            assert exit_code == 0, f"Expected clean ACPI shutdown exit code 0, got {exit_code}"
+            print("[VERIFIED] Guest performed clean ACPI shutdown with code 0.")
+        else:
+            print("[VERIFIED] Production image refused COM1 SHUTDOWN by name (debug-control-plane disabled).")
+            monitor_sock.sendall(b"quit\n")
+            exit_code = proc.wait(timeout=10.0)
+            monitor_sock.close()
+            monitor_sock = None
+            assert exit_code == 0, f"Expected clean QEMU monitor quit exit code 0, got {exit_code}"
+            print("[VERIFIED] QEMU exited cleanly via monitor 'quit' with code 0 (WAV capture flushed).")
 
         # Test 4: Verify captured WAV audio file
         if os.path.exists(wav_out):
@@ -154,14 +201,25 @@ def test_ac97_qemu_audio():
             print("[INFO] Audio backend did not flush WAV file or backend differed.")
 
     finally:
-        if serial_sock:
+        if proc.poll() is None and monitor_sock is not None:
             try:
-                serial_sock.close()
+                monitor_sock.sendall(b"quit\n")
+                proc.wait(timeout=3.0)
             except Exception:
                 pass
+        for sock in (serial_sock, monitor_sock):
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
         if proc.poll() is None:
-            proc.kill()
-            proc.wait()
+            proc.terminate()
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5.0)
         kill_proc_on_port(ser_port)
         kill_proc_on_port(mon_port)
 
