@@ -132,8 +132,26 @@ fn fossify_file_manager_real_apk_parse_attestation_resources_and_framework_apis(
         "org.fossify.filemanager",
         None,
     );
-    eprintln!(
-        "fossify_file_manager launcher lifecycle probe result: {:?}",
-        lifecycle_res
-    );
+    if let Err(err) = &lifecycle_res {
+        if let Ok(act) = interos_acr::manager::resolve_manifest_activity_reporting(
+            &apk,
+            &all_dexes,
+            "org.fossify.filemanager",
+            None,
+        ) {
+            let mut cur = act.class_name.clone();
+            for _ in 0..16 {
+                if let Some(d) = all_dexes.iter().find(|d| d.methods.iter().any(|m| m.class_name == cur && m.method_name == "onCreate")) {
+                    let vm_err = vm.invoke_method(d, &cur, "onCreate");
+                    eprintln!("fossify onCreate class={} result={:?}", cur, vm_err);
+                    break;
+                }
+                match all_dexes.iter().find_map(|d| d.superclass_of(&cur).map(String::from)) {
+                    Some(sup) => cur = sup,
+                    None => break,
+                }
+            }
+        }
+        eprintln!("fossify_file_manager launcher lifecycle probe result: {:?}", err);
+    }
 }
