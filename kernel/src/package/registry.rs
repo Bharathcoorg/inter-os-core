@@ -159,6 +159,14 @@ pub struct PackageRegistry {
     persist_mode: core::cell::Cell<u8>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegistryRestoreStatus {
+    Restored,
+    Absent,
+    CorruptRecord,
+    StorageError,
+}
+
 impl PackageRegistry {
     pub const fn new() -> Self {
         Self {
@@ -287,11 +295,20 @@ impl PackageRegistry {
         pos
     }
 
-    fn restore(&mut self) -> bool {
+    fn restore(&mut self) -> RegistryRestoreStatus {
         let mut buf = [0u8; 8192];
         let loaded = crate::storage::persistent::load_latest_kind(&mut buf, 1);
-        let Ok(Some((_generation, len))) = loaded else { return false; };
-        self.restore_from_image(&buf[..len])
+        match loaded {
+            Ok(Some((_generation, len))) => {
+                if self.restore_from_image(&buf[..len]) {
+                    RegistryRestoreStatus::Restored
+                } else {
+                    RegistryRestoreStatus::CorruptRecord
+                }
+            }
+            Ok(None) => RegistryRestoreStatus::Absent,
+            Err(_) => RegistryRestoreStatus::StorageError,
+        }
     }
 
     fn restore_from_image(&mut self, buf: &[u8]) -> bool {
@@ -518,35 +535,52 @@ impl PackageRegistry {
     pub fn seed(&mut self) {
         if self.restored { return; }
         self.restored = true;
-        if self.restore() {
-            let mut migrated = false;
-            for entry in self.entries.iter_mut() {
-                if entry.generation == 0
-                    && matches!(entry.state, PackageState::Staged)
-                    && crate::package::first_party_package(&entry.package_id).is_some()
-                {
-                    entry.state = PackageState::Active;
+        let status = self.restore();
+        self.seed_with_status(status);
+    }
+
+    pub fn seed_with_status(&mut self, status: RegistryRestoreStatus) {
+        match status {
+            RegistryRestoreStatus::Restored => {
+                let mut migrated = false;
+                for entry in self.entries.iter_mut() {
+                    if entry.generation == 0
+                        && matches!(entry.state, PackageState::Staged)
+                        && crate::package::first_party_package(&entry.package_id).is_some()
+                    {
+                        entry.state = PackageState::Active;
+                        migrated = true;
+                    }
+                }
+                if self.backfill_first_party_entries() {
                     migrated = true;
                 }
+                if migrated {
+                    let _ = self.persist();
+                    crate::serial_println!("[PACKAGE] migrated first-party registry entries to active state.");
+                }
+                crate::serial_println!("[PACKAGE] persistent registry restored from disk.");
             }
-            if self.backfill_first_party_entries() {
-                migrated = true;
-            }
-            if migrated {
-                let _ = self.persist();
-                crate::serial_println!("[PACKAGE] migrated first-party registry entries to active state.");
-            }
-            crate::serial_println!("[PACKAGE] persistent registry restored from disk.");
-            return;
-        }
-        if !self.entries.is_empty() { return; }
+            RegistryRestoreStatus::Absent => {
+                if !self.entries.is_empty() { return; }
 
-        let _ = self.backfill_first_party_entries();
+                let _ = self.backfill_first_party_entries();
 
-        if self.persist().is_err() {
-            crate::serial_println!("[PACKAGE] registry persistence unavailable; runtime registry remains active.");
-        } else {
-            crate::serial_println!("[PACKAGE] persistent registry initialized.");
+                if self.persist().is_err() {
+                    crate::serial_println!("[PACKAGE] registry persistence unavailable; runtime registry remains active.");
+                } else {
+                    crate::serial_println!("[PACKAGE] persistent registry initialized.");
+                }
+            }
+            RegistryRestoreStatus::CorruptRecord | RegistryRestoreStatus::StorageError => {
+                // Fail closed: never overwrite an existing/corrupted persistent registry
+                // with a fresh ClassicalOnly registry.
+                self.set_minimum_protection(interos_pqc::ProtectionLevel::Hybrid);
+                crate::serial_println!(
+                    "[PACKAGE] persistent registry restoration failed ({:?}); refusing to initialize fresh registry or weaken policy.",
+                    status
+                );
+            }
         }
     }
 
@@ -1846,5 +1880,33 @@ mod tests {
         let mut bad_reg2 = PackageRegistry::new();
         assert!(!bad_reg2.restore_from_image(&bad_entry));
         assert_eq!(bad_reg2.entries.len(), 0);
+    }
+
+    #[test]
+    fn seed_with_status_refuses_to_overwrite_corrupt_registry_or_weaken_policy() {
+        for status in [RegistryRestoreStatus::CorruptRecord, RegistryRestoreStatus::StorageError] {
+            let mut reg = PackageRegistry::new();
+            reg.seed_with_status(status);
+            assert_eq!(
+                reg.minimum_protection(),
+                interos_pqc::ProtectionLevel::Hybrid,
+                "corrupt/unavailable restore ({:?}) must fail closed to Hybrid, never ClassicalOnly",
+                status
+            );
+            assert!(
+                reg.entries.is_empty(),
+                "corrupt/unavailable restore ({:?}) must not silently backfill a fresh registry",
+                status
+            );
+            assert_eq!(
+                reg.stage_verified(&manifest_for("com.example.classical", [0x55u8; 32])).unwrap_err(),
+                RegistryRefusal::ProtectionDowngrade
+            );
+        }
+
+        // Genuine first boot (Absent) still initializes first-party entries.
+        let mut first_boot = PackageRegistry::new();
+        first_boot.seed_with_status(RegistryRestoreStatus::Absent);
+        assert!(!first_boot.entries.is_empty());
     }
 }
