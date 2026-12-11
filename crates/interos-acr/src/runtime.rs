@@ -87,10 +87,18 @@ pub enum HostComponentError {
     ExecutionFailed,
 }
 
+/// Write/mutation operations routed from `ContentResolver` through [`ComponentHost`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostProviderOp {
+    Insert,
+    Update,
+    Delete,
+}
+
 /// Host bridge allowing `DalvikVmState` DEX bytecode to dispatch Android
-/// component operations (`startService`, `bindService`, `sendBroadcast`,
-/// `ContentResolver.query`) into `AcrManager` with `ComponentCaller`
-/// authorization and real return values.
+/// component operations (`startService`, `bindService`, `stopService`,
+/// `unbindService`, `sendBroadcast`, `ContentResolver.{query,insert,update,delete}`)
+/// into `AcrManager` with `ComponentCaller` authorization and real return values.
 pub trait ComponentHost {
     fn host_start_service(
         &mut self,
@@ -104,6 +112,21 @@ pub trait ComponentHost {
         caller_vm: &mut DalvikVmState,
         caller_pid: u32,
         intent: &HostIntent,
+    ) -> Result<Option<(String, String)>, HostComponentError>;
+
+    fn host_stop_service(
+        &mut self,
+        caller_vm: &mut DalvikVmState,
+        caller_pid: u32,
+        intent: &HostIntent,
+    ) -> Result<bool, HostComponentError>;
+
+    fn host_unbind_service(
+        &mut self,
+        caller_vm: &mut DalvikVmState,
+        caller_pid: u32,
+        package_name: Option<&str>,
+        service_name: &str,
     ) -> Result<bool, HostComponentError>;
 
     fn host_send_broadcast(
@@ -119,6 +142,15 @@ pub trait ComponentHost {
         caller_pid: u32,
         authority: &str,
         uri: &str,
+    ) -> Result<HostCursorData, HostComponentError>;
+
+    fn host_mutate_content_provider(
+        &mut self,
+        caller_vm: &mut DalvikVmState,
+        caller_pid: u32,
+        authority: &str,
+        uri: &str,
+        op: HostProviderOp,
     ) -> Result<HostCursorData, HostComponentError>;
 }
 
@@ -1267,6 +1299,8 @@ pub const DEFAULT_HEAP_MAX_BYTES: usize = 16 * 1024 * 1024; // 16 MB default quo
 pub const MAX_HEAP_CEILING_BYTES: usize = 64 * 1024 * 1024; // 64 MB maximum ceiling
 pub const MAX_REGISTERS_LIMIT: usize = 2048;
 /// Reserved DalvikObject field slots for VM-managed View properties.
+const FIELD_SVC_CONN_PKG_OBJ: u16 = 0xFFDC;
+const FIELD_SVC_CONN_CLS_OBJ: u16 = 0xFFDD;
 const FIELD_ON_ITEM_CLICK_METHOD: u16 = 0xFFDE;
 const FIELD_LIST_ADAPTER_OBJ: u16 = 0xFFDF;
 const FIELD_ON_ITEM_CLICK_SET: u16 = 0xFFE0;
@@ -4392,18 +4426,26 @@ impl DalvikVmState {
         } else {
             self.primary_dex.clone()
         };
-        if let Some(target_dex) = target {
+        let saved_regs = self.registers.clone();
+        let saved_str_regs = self.string_registers.clone();
+        let res = if let Some(target_dex) = target {
             if let Some(m) = target_dex.methods.iter().find(|m| m.method_index as u32 == handle) {
                 let cls = m.class_name.clone();
                 let mname = m.method_name.clone();
-                self.invoke_method(&target_dex, &cls, &mname)?;
+                self.invoke_method(&target_dex, &cls, &mname).map(|_| ())
+            } else {
+                Ok(())
             }
         } else if let Some(m) = dex.methods.iter().find(|m| m.method_index as u32 == handle) {
             let cls = m.class_name.clone();
             let mname = m.method_name.clone();
-            self.invoke_method(dex, &cls, &mname)?;
-        }
-        Ok(())
+            self.invoke_method(dex, &cls, &mname).map(|_| ())
+        } else {
+            Ok(())
+        };
+        self.registers = saved_regs;
+        self.string_registers = saved_str_regs;
+        res
     }
 
     fn dispatch_resources_method(
@@ -4706,11 +4748,92 @@ impl DalvikVmState {
                 if intent_id == 0 {
                     return Err(self.throw_npe(Some("Null Intent in Context.bindService")));
                 }
+                let conn_id = arg_values.get(2).copied().unwrap_or(0);
                 let intent = self.extract_host_intent(intent_id)?;
                 let caller_pid = self.pid;
                 match host.host_bind_service(self, caller_pid, &intent) {
-                    Ok(bound) => {
-                        let val = if bound { 1 } else { 0 };
+                    Ok(Some((pkg, cls))) => {
+                        if conn_id != 0 {
+                            let pkg_str_id = self.allocate_string(&pkg)?;
+                            let cls_str_id = self.allocate_string(&cls)?;
+                            let conn_desc = self.get_object(conn_id).ok().map(|o| o.class_descriptor.clone());
+                            if let Ok(conn_obj) = self.get_object_mut(conn_id) {
+                                conn_obj.set_field(FIELD_SVC_CONN_PKG_OBJ, pkg_str_id);
+                                conn_obj.set_field(FIELD_SVC_CONN_CLS_OBJ, cls_str_id);
+                            }
+                            if let Some(desc) = conn_desc {
+                                if let Some((dex_idx, handle)) = self.resolve_listener_method_opt(dex, &desc, "onServiceConnected") {
+                                    self.invoke_listener_callback(dex, dex_idx, handle)?;
+                                }
+                            }
+                        }
+                        self.last_return_value = 1;
+                        self.last_return_string = None;
+                        Ok(1)
+                    }
+                    Ok(None) => {
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    Err(e) => self.map_host_component_error(e, true),
+                }
+            }
+            "unbindService" => {
+                let Some(host) = host else {
+                    return Err(DalvikVmError::UnsupportedFrameworkApi);
+                };
+                let conn_id = arg_values.get(1).copied().unwrap_or(0);
+                if conn_id == 0 {
+                    return Err(self.throw_npe(Some("Null ServiceConnection in Context.unbindService")));
+                }
+                let (pkg, cls, conn_desc) = {
+                    let obj = self.get_object(conn_id)?;
+                    let pkg_id = obj.get_field(FIELD_SVC_CONN_PKG_OBJ);
+                    let cls_id = obj.get_field(FIELD_SVC_CONN_CLS_OBJ);
+                    (
+                        self.get_string_payload(pkg_id),
+                        self.get_string_payload(cls_id).unwrap_or_default(),
+                        obj.class_descriptor.clone(),
+                    )
+                };
+                if cls.is_empty() {
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    return Ok(0);
+                }
+                let caller_pid = self.pid;
+                match host.host_unbind_service(self, caller_pid, pkg.as_deref(), &cls) {
+                    Ok(unbound) => {
+                        if let Ok(obj) = self.get_object_mut(conn_id) {
+                            obj.set_field(FIELD_SVC_CONN_PKG_OBJ, 0);
+                            obj.set_field(FIELD_SVC_CONN_CLS_OBJ, 0);
+                        }
+                        if unbound {
+                            if let Some((dex_idx, handle)) = self.resolve_listener_method_opt(dex, &conn_desc, "onServiceDisconnected") {
+                                self.invoke_listener_callback(dex, dex_idx, handle)?;
+                            }
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    Err(e) => self.map_host_component_error(e, true),
+                }
+            }
+            "stopService" => {
+                let Some(host) = host else {
+                    return Err(DalvikVmError::UnsupportedFrameworkApi);
+                };
+                let intent_id = arg_values.get(1).copied().unwrap_or(0);
+                if intent_id == 0 {
+                    return Err(self.throw_npe(Some("Null Intent in Context.stopService")));
+                }
+                let intent = self.extract_host_intent(intent_id)?;
+                let caller_pid = self.pid;
+                match host.host_stop_service(self, caller_pid, &intent) {
+                    Ok(stopped) => {
+                        let val = if stopped { 1 } else { 0 };
                         self.last_return_value = val;
                         self.last_return_string = None;
                         Ok(val)
@@ -4781,6 +4904,57 @@ impl DalvikVmState {
                         self.last_return_value = c_id;
                         self.last_return_string = None;
                         Ok(c_id)
+                    }
+                    Err(e) => self.map_host_component_error(e, true),
+                }
+            }
+            "insert" => {
+                let Some(host) = host else {
+                    return Err(DalvikVmError::UnsupportedFrameworkApi);
+                };
+                let uri_val = arg_values.get(1).copied().unwrap_or(0);
+                if uri_val == 0 {
+                    return Err(self.throw_npe(Some("Null Uri in ContentResolver.insert")));
+                }
+                let uri_str = self
+                    .extract_uri_string(dex, arg_registers.get(1).copied(), uri_val)
+                    .unwrap_or_default();
+                let authority = Self::parse_uri_authority(&uri_str);
+                let caller_pid = self.pid;
+                match host.host_mutate_content_provider(self, caller_pid, &authority, &uri_str, HostProviderOp::Insert) {
+                    Ok(cursor_data) => {
+                        let inserted_uri = alloc::format!("content://{}/{}", cursor_data.authority, cursor_data.return_value);
+                        let u_id = self.allocate_object("Landroid/net/Uri;")?;
+                        if let Ok(obj) = self.get_object_mut(u_id) {
+                            obj.payload = ObjectPayload::Uri { uri_string: inserted_uri };
+                        }
+                        self.last_return_value = u_id;
+                        self.last_return_string = None;
+                        Ok(u_id)
+                    }
+                    Err(e) => self.map_host_component_error(e, true),
+                }
+            }
+            "update" | "delete" => {
+                let Some(host) = host else {
+                    return Err(DalvikVmError::UnsupportedFrameworkApi);
+                };
+                let uri_val = arg_values.get(1).copied().unwrap_or(0);
+                if uri_val == 0 {
+                    return Err(self.throw_npe(Some("Null Uri in ContentResolver")));
+                }
+                let uri_str = self
+                    .extract_uri_string(dex, arg_registers.get(1).copied(), uri_val)
+                    .unwrap_or_default();
+                let authority = Self::parse_uri_authority(&uri_str);
+                let op = if method_name == "update" { HostProviderOp::Update } else { HostProviderOp::Delete };
+                let caller_pid = self.pid;
+                match host.host_mutate_content_provider(self, caller_pid, &authority, &uri_str, op) {
+                    Ok(cursor_data) => {
+                        let count = cursor_data.return_value;
+                        self.last_return_value = count;
+                        self.last_return_string = None;
+                        Ok(count)
                     }
                     Err(e) => self.map_host_component_error(e, true),
                 }
@@ -9770,6 +9944,8 @@ impl DalvikVmState {
                         | "getContentResolver"
                         | "startService"
                         | "bindService"
+                        | "stopService"
+                        | "unbindService"
                         | "sendBroadcast"
                 ) =>
             {

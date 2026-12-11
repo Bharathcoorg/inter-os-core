@@ -20,6 +20,7 @@ pub use interos_android_format::manifest::{
 };
 use crate::runtime::{
     ComponentHost, DalvikVmError, DalvikVmState, HostComponentError, HostCursorData, HostIntent,
+    HostProviderOp,
 };
 use crate::looper::{Choreographer, Looper, TaskRecord};
 use crate::framework::ActivityLifecycleState;
@@ -272,6 +273,7 @@ pub struct ProviderAcquireOutcome {
 pub enum ProviderOperation {
     Query,
     Insert,
+    Update,
     Delete,
 }
 
@@ -1526,6 +1528,16 @@ impl AcrManager {
         target_pid: u32,
         service_name: &str,
     ) -> Result<ServiceStopOutcome, AcrError> {
+        self.stop_service_with_vm(caller, target_pid, service_name, None)
+    }
+
+    fn stop_service_with_vm(
+        &mut self,
+        caller: ComponentCaller,
+        target_pid: u32,
+        service_name: &str,
+        vm_override: Option<&mut DalvikVmState>,
+    ) -> Result<ServiceStopOutcome, AcrError> {
         let decl = {
             let target = self.apps.get(&target_pid).ok_or(AcrError::AppNotFound)?;
             target
@@ -1587,8 +1599,9 @@ impl AcrManager {
             &decl.class_name,
             Some("onDestroy"),
         )?;
+        let vm = vm_override.unwrap_or(&mut app.vm);
         let (on_destroy, _) =
-            invoke_optional_component_method(&mut app.vm, dex, &decl.class_name, "onDestroy")?;
+            invoke_optional_component_method(vm, dex, &decl.class_name, "onDestroy")?;
         app.services.remove(&decl.class_name);
 
         Ok(ServiceStopOutcome {
@@ -1607,6 +1620,16 @@ impl AcrManager {
         caller: ComponentCaller,
         target_pid: u32,
         service_name: &str,
+    ) -> Result<ServiceStopOutcome, AcrError> {
+        self.unbind_service_with_vm(caller, target_pid, service_name, None)
+    }
+
+    fn unbind_service_with_vm(
+        &mut self,
+        caller: ComponentCaller,
+        target_pid: u32,
+        service_name: &str,
+        vm_override: Option<&mut DalvikVmState>,
     ) -> Result<ServiceStopOutcome, AcrError> {
         let decl = {
             let target = self.apps.get(&target_pid).ok_or(AcrError::AppNotFound)?;
@@ -1645,8 +1668,9 @@ impl AcrManager {
                 &decl.class_name,
                 Some("onDestroy"),
             )?;
+            let vm = vm_override.unwrap_or(&mut app.vm);
             let (on_destroy, _) =
-                invoke_optional_component_method(&mut app.vm, dex, &decl.class_name, "onDestroy")?;
+                invoke_optional_component_method(vm, dex, &decl.class_name, "onDestroy")?;
             app.services.remove(&decl.class_name);
             return Ok(ServiceStopOutcome {
                 class_name: decl.class_name,
@@ -1892,7 +1916,7 @@ impl AcrManager {
         }
         let required_permission = match operation {
             ProviderOperation::Query => decl.read_permission.as_deref(),
-            ProviderOperation::Insert | ProviderOperation::Delete => {
+            ProviderOperation::Insert | ProviderOperation::Update | ProviderOperation::Delete => {
                 decl.write_permission.as_deref()
             }
         };
@@ -1910,6 +1934,7 @@ impl AcrManager {
         let method_name = match operation {
             ProviderOperation::Query => "query",
             ProviderOperation::Insert => "insert",
+            ProviderOperation::Update => "update",
             ProviderOperation::Delete => "delete",
         };
         let dex = find_component_dex(
@@ -1925,7 +1950,7 @@ impl AcrManager {
         if let Some(state) = app.providers.get_mut(&decl.class_name) {
             match operation {
                 ProviderOperation::Query => state.query_count = state.query_count.saturating_add(1),
-                ProviderOperation::Insert => {
+                ProviderOperation::Insert | ProviderOperation::Update => {
                     state.insert_count = state.insert_count.saturating_add(1)
                 }
                 ProviderOperation::Delete => {
@@ -2305,10 +2330,15 @@ impl ComponentHost for AcrManager {
         caller_vm: &mut DalvikVmState,
         caller_pid: u32,
         intent: &HostIntent,
-    ) -> Result<bool, HostComponentError> {
+    ) -> Result<Option<(String, String)>, HostComponentError> {
         let Some((target_pid, service_name)) = self.resolve_service_target(caller_pid, intent) else {
             return Err(HostComponentError::ComponentNotDeclared);
         };
+        let target_pkg = self
+            .apps
+            .get(&target_pid)
+            .map(|a| a.package_name.clone())
+            .unwrap_or_default();
         let vm_override = if target_pid == caller_pid {
             Some(caller_vm)
         } else {
@@ -2320,7 +2350,62 @@ impl ComponentHost for AcrManager {
             &service_name,
             vm_override,
         )
-        .map(|_| true)
+        .map(|o| Some((target_pkg, o.class_name)))
+        .map_err(acr_error_to_host_error)
+    }
+
+    fn host_stop_service(
+        &mut self,
+        caller_vm: &mut DalvikVmState,
+        caller_pid: u32,
+        intent: &HostIntent,
+    ) -> Result<bool, HostComponentError> {
+        let Some((target_pid, service_name)) = self.resolve_service_target(caller_pid, intent) else {
+            return Err(HostComponentError::ComponentNotDeclared);
+        };
+        let vm_override = if target_pid == caller_pid {
+            Some(caller_vm)
+        } else {
+            None
+        };
+        self.stop_service_with_vm(
+            ComponentCaller::App(caller_pid),
+            target_pid,
+            &service_name,
+            vm_override,
+        )
+        .map(|o| o.stopped)
+        .map_err(acr_error_to_host_error)
+    }
+
+    fn host_unbind_service(
+        &mut self,
+        caller_vm: &mut DalvikVmState,
+        caller_pid: u32,
+        package_name: Option<&str>,
+        service_name: &str,
+    ) -> Result<bool, HostComponentError> {
+        let target_pid = if let Some(pkg) = package_name {
+            self.apps
+                .iter()
+                .find(|(_, a)| a.package_name == pkg)
+                .map(|(&pid, _)| pid)
+                .ok_or(HostComponentError::AppNotFound)?
+        } else {
+            caller_pid
+        };
+        let vm_override = if target_pid == caller_pid {
+            Some(caller_vm)
+        } else {
+            None
+        };
+        self.unbind_service_with_vm(
+            ComponentCaller::App(caller_pid),
+            target_pid,
+            service_name,
+            vm_override,
+        )
+        .map(|o| o.stopped || o.destroyed || o.state == ServiceLifecycleState::Destroyed)
         .map_err(acr_error_to_host_error)
     }
 
@@ -2403,6 +2488,34 @@ impl ComponentHost for AcrManager {
         authority: &str,
         _uri: &str,
     ) -> Result<HostCursorData, HostComponentError> {
+        self.host_provider_op(caller_vm, caller_pid, authority, ProviderOperation::Query)
+    }
+
+    fn host_mutate_content_provider(
+        &mut self,
+        caller_vm: &mut DalvikVmState,
+        caller_pid: u32,
+        authority: &str,
+        _uri: &str,
+        op: HostProviderOp,
+    ) -> Result<HostCursorData, HostComponentError> {
+        let mapped = match op {
+            HostProviderOp::Insert => ProviderOperation::Insert,
+            HostProviderOp::Update => ProviderOperation::Update,
+            HostProviderOp::Delete => ProviderOperation::Delete,
+        };
+        self.host_provider_op(caller_vm, caller_pid, authority, mapped)
+    }
+}
+
+impl AcrManager {
+    fn host_provider_op(
+        &mut self,
+        caller_vm: &mut DalvikVmState,
+        caller_pid: u32,
+        authority: &str,
+        op: ProviderOperation,
+    ) -> Result<HostCursorData, HostComponentError> {
         let target_pid = if self
             .apps
             .get(&caller_pid)
@@ -2425,7 +2538,7 @@ impl ComponentHost for AcrManager {
             ComponentCaller::App(caller_pid),
             target_pid,
             authority,
-            ProviderOperation::Query,
+            op,
             vm_override,
         )
         .map(|o| HostCursorData {
@@ -4867,6 +4980,148 @@ mod tests {
                 &[u_cr, u_uri],
                 Some(&mut manager),
             ),
+            Err(DalvikVmError::UnhandledException(_))
+        ));
+        manager.apps.get_mut(&unpriv_pid).unwrap().vm = unpriv_vm;
+    }
+
+    #[test]
+    fn dex_context_bind_unbind_stop_and_content_resolver_mutations_enforce_permissions() {
+        let mut manager = AcrManager::new();
+        let target_pkg = "org.example.svctarget";
+        let target_act = "Lorg/example/svctarget/MainActivity;";
+        let target_svc = "Lorg/example/svctarget/WorkerService;";
+        let target_prov = "Lorg/example/svctarget/ItemsProvider;";
+
+        let target_primary = interos_android_format::dex::create_lifecycle_test_dex(target_act, None);
+        let svc_dex = interos_android_format::dex::create_lifecycle_test_dex(target_svc, None);
+        let ins_dex = interos_android_format::dex::create_lifecycle_test_dex(target_prov, None);
+        let target_apk = interos_android_format::apk::create_signed_test_apk_with_multidex(
+            target_pkg,
+            &[],
+            &[&target_primary, &svc_dex, &ins_dex],
+            Some(".MainActivity"),
+        );
+
+        let priv_primary = interos_android_format::dex::create_lifecycle_test_dex("Lorg/example/privclient/MainActivity;", None);
+        let conn_on = interos_android_format::dex::create_test_dex("Lorg/example/privclient/MyConn;", "onServiceConnected", "ok");
+        let conn_off = interos_android_format::dex::create_test_dex("Lorg/example/privclient/MyConn;", "onServiceDisconnected", "ok");
+        let priv_apk = interos_android_format::apk::create_signed_test_apk_with_multidex(
+            "org.example.privclient",
+            &["android.permission.INTERNET"],
+            &[&priv_primary, &conn_on, &conn_off],
+            Some(".MainActivity"),
+        );
+        let unpriv_apk = interos_android_format::apk::create_signed_test_apk(
+            "org.example.unprivclient",
+            &[],
+        );
+
+        let target_pid = manager.install_and_launch(&target_apk, 10, 1024 * 1024).unwrap();
+        {
+            let target_app = manager.apps.get_mut(&target_pid).unwrap();
+            target_app.declared_components.services.push(ServiceDeclaration {
+                name: String::from(".WorkerService"),
+                class_name: String::from(target_svc),
+                exported: Some(true),
+                enabled: Some(true),
+                permission: Some(String::from("android.permission.INTERNET")),
+                intent_filters: Vec::new(),
+            });
+            target_app.declared_components.providers.push(ProviderDeclaration {
+                name: String::from(".ItemsProvider"),
+                class_name: String::from(target_prov),
+                authorities: alloc::vec![String::from("org.example.svctarget.items")],
+                exported: Some(true),
+                enabled: Some(true),
+                read_permission: None,
+                write_permission: Some(String::from("android.permission.INTERNET")),
+            });
+        }
+        let priv_pid = manager.install_and_launch(&priv_apk, 11, 1024 * 1024).unwrap();
+        let unpriv_pid = manager.install_and_launch(&unpriv_apk, 12, 1024 * 1024).unwrap();
+
+        // 1. Privileged caller: bindService -> unbindService -> startService -> stopService -> ContentResolver insert/update/delete
+        let mut priv_vm = core::mem::replace(&mut manager.apps.get_mut(&priv_pid).unwrap().vm, DalvikVmState::new());
+        priv_vm.pid = priv_pid;
+        let priv_dex = DexPackage::parse(&manager.apps.get(&priv_pid).unwrap().classes_dex).unwrap();
+
+        let ctx_id = priv_vm.allocate_object("Landroid/content/Context;").unwrap();
+        let svc_intent = priv_vm.allocate_object("Landroid/content/Intent;").unwrap();
+        priv_vm.dispatch_framework_method(&priv_dex, "Landroid/content/Intent;", "<init>", &[0], &[svc_intent]).unwrap();
+        let pkg_s = priv_vm.allocate_string(target_pkg).unwrap();
+        let cls_s = priv_vm.allocate_string(".WorkerService").unwrap();
+        priv_vm.dispatch_framework_method(&priv_dex, "Landroid/content/Intent;", "setClassName", &[0, 1, 2], &[svc_intent, pkg_s, cls_s]).unwrap();
+
+        let conn_id = priv_vm.allocate_object("Lorg/example/privclient/MyConn;").unwrap();
+        assert_eq!(
+            priv_vm
+                .dispatch_framework_method_with_host(&priv_dex, "Landroid/content/Context;", "bindService", &[0, 1, 2, 3], &[ctx_id, svc_intent, conn_id, 1], Some(&mut manager))
+                .unwrap(),
+            1
+        );
+        assert!(manager.apps.get(&target_pid).unwrap().services.contains_key(target_svc));
+
+        priv_vm
+            .dispatch_framework_method_with_host(&priv_dex, "Landroid/content/Context;", "unbindService", &[0, 1], &[ctx_id, conn_id], Some(&mut manager))
+            .unwrap();
+        assert!(!manager.apps.get(&target_pid).unwrap().services.contains_key(target_svc));
+
+        priv_vm
+            .dispatch_framework_method_with_host(&priv_dex, "Landroid/content/Context;", "startService", &[0, 1], &[ctx_id, svc_intent], Some(&mut manager))
+            .unwrap();
+        assert_eq!(
+            priv_vm
+                .dispatch_framework_method_with_host(&priv_dex, "Landroid/content/Context;", "stopService", &[0, 1], &[ctx_id, svc_intent], Some(&mut manager))
+                .unwrap(),
+            1
+        );
+        assert!(!manager.apps.get(&target_pid).unwrap().services.contains_key(target_svc));
+
+        let cr_id = priv_vm
+            .dispatch_framework_method_with_host(&priv_dex, "Landroid/content/Context;", "getContentResolver", &[0], &[ctx_id], Some(&mut manager))
+            .unwrap();
+        priv_vm.string_registers.clear();
+        let uri_s = priv_vm.allocate_string("content://org.example.svctarget.items/rows").unwrap();
+        let uri_id = priv_vm.dispatch_framework_method(&priv_dex, "Landroid/net/Uri;", "parse", &[0], &[uri_s]).unwrap();
+
+        let ins_uri = priv_vm
+            .dispatch_framework_method_with_host(&priv_dex, "Landroid/content/ContentResolver;", "insert", &[0, 1, 2], &[cr_id, uri_id, 0], Some(&mut manager))
+            .unwrap();
+        assert_ne!(ins_uri, 0);
+        let ins_uri_str = priv_vm.dispatch_framework_method(&priv_dex, "Landroid/net/Uri;", "toString", &[0], &[ins_uri]).unwrap();
+        assert!(priv_vm.get_string_payload(ins_uri_str).as_deref().unwrap().starts_with("content://org.example.svctarget.items/"));
+
+        priv_vm
+            .dispatch_framework_method_with_host(&priv_dex, "Landroid/content/ContentResolver;", "update", &[0, 1, 2, 3, 4], &[cr_id, uri_id, 0, 0, 0], Some(&mut manager))
+            .unwrap();
+        priv_vm
+            .dispatch_framework_method_with_host(&priv_dex, "Landroid/content/ContentResolver;", "delete", &[0, 1, 2, 3], &[cr_id, uri_id, 0, 0], Some(&mut manager))
+            .unwrap();
+        manager.apps.get_mut(&priv_pid).unwrap().vm = priv_vm;
+
+        // 2. Unprivileged caller: stopService & ContentResolver.insert fail closed with SecurityException
+        let mut unpriv_vm = core::mem::replace(&mut manager.apps.get_mut(&unpriv_pid).unwrap().vm, DalvikVmState::new());
+        unpriv_vm.pid = unpriv_pid;
+        let unpriv_dex = DexPackage::parse(&manager.apps.get(&unpriv_pid).unwrap().classes_dex).unwrap();
+        let u_ctx = unpriv_vm.allocate_object("Landroid/content/Context;").unwrap();
+        let u_intent = unpriv_vm.allocate_object("Landroid/content/Intent;").unwrap();
+        unpriv_vm.dispatch_framework_method(&unpriv_dex, "Landroid/content/Intent;", "<init>", &[0], &[u_intent]).unwrap();
+        let u_pkg = unpriv_vm.allocate_string(target_pkg).unwrap();
+        let u_cls = unpriv_vm.allocate_string(".WorkerService").unwrap();
+        unpriv_vm.dispatch_framework_method(&unpriv_dex, "Landroid/content/Intent;", "setClassName", &[0, 1, 2], &[u_intent, u_pkg, u_cls]).unwrap();
+        assert!(matches!(
+            unpriv_vm.dispatch_framework_method_with_host(&unpriv_dex, "Landroid/content/Context;", "stopService", &[0, 1], &[u_ctx, u_intent], Some(&mut manager)),
+            Err(DalvikVmError::UnhandledException(_))
+        ));
+
+        let u_cr = unpriv_vm
+            .dispatch_framework_method_with_host(&unpriv_dex, "Landroid/content/Context;", "getContentResolver", &[0], &[u_ctx], Some(&mut manager))
+            .unwrap();
+        let u_uri_s = unpriv_vm.allocate_string("content://org.example.svctarget.items/rows").unwrap();
+        let u_uri = unpriv_vm.dispatch_framework_method(&unpriv_dex, "Landroid/net/Uri;", "parse", &[0], &[u_uri_s]).unwrap();
+        assert!(matches!(
+            unpriv_vm.dispatch_framework_method_with_host(&unpriv_dex, "Landroid/content/ContentResolver;", "insert", &[0, 1, 2], &[u_cr, u_uri, 0], Some(&mut manager)),
             Err(DalvikVmError::UnhandledException(_))
         ));
         manager.apps.get_mut(&unpriv_pid).unwrap().vm = unpriv_vm;
