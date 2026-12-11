@@ -665,11 +665,13 @@ class PlatformRealityTests(unittest.TestCase):
 
     def test_fdt_validates_header_regions_before_walking(self):
         fdt = self.read("kernel-aarch64/src/fdt.rs")
+        shared_fdt = self.read("crates/interos-fdt/src/lib.rs")
         new_body = fdt[fdt.index("pub fn new("):fdt.index("pub unsafe fn from_raw_ptr")]
+        self.assertIn("interos_fdt::FdtHeader::parse(data)", new_body)
         # Every region the walk relies on must be proven to fit inside the blob.
-        self.assertIn("struct_end > totalsize", new_body)
-        self.assertIn("strings_end > totalsize", new_body)
-        self.assertIn("totalsize > data.len()", new_body)
+        self.assertIn("struct_end > total", shared_fdt)
+        self.assertIn("str_end > total", shared_fdt)
+        self.assertIn("total > data.len()", shared_fdt)
         self.assertIn("FDT_FIRST_SUPPORTED_VERSION", new_body)
         self.assertIn("FDT_LAST_SUPPORTED_VERSION", new_body)
 
@@ -1175,13 +1177,14 @@ class PlatformRealityTests(unittest.TestCase):
 
     def test_fdt_parser_bounds_strings_and_memory_ranges(self):
         fdt = self.read("kernel-aarch64/src/fdt.rs")
+        shared_fdt = self.read("crates/interos-fdt/src/lib.rs")
         # Header regions are validated against totalsize before any token is read,
         # and the walk limits are proven to lie inside the blob.
-        self.assertIn("let strings_end = (off_dt_strings as usize)", fdt)
-        self.assertIn("checked_add(size_dt_strings as usize)", fdt)
-        self.assertIn("if strings_end > totalsize", fdt)
-        self.assertIn("let struct_end = (off_dt_struct as usize)", fdt)
-        self.assertIn("if struct_end > totalsize", fdt)
+        self.assertIn("interos_fdt::FdtHeader::parse(data)", fdt)
+        self.assertIn(".checked_add(str_sz)", shared_fdt)
+        self.assertIn("if str_end > total", shared_fdt)
+        self.assertIn(".checked_add(struct_sz)", shared_fdt)
+        self.assertIn("if struct_end > total", shared_fdt)
         self.assertIn("fn struct_limit(&self) -> usize", fdt)
         self.assertIn("fn strings_limit(&self) -> usize", fdt)
         # A property length is untrusted input and is checked before slicing.

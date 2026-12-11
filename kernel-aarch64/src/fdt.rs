@@ -69,24 +69,22 @@ pub struct ArmFdtParser<'a> {
 
 impl<'a> ArmFdtParser<'a> {
     pub fn new(data: &'a [u8]) -> Result<Self, FdtError> {
-        if data.len() < core::mem::size_of::<FdtHeader>() {
-            return Err(FdtError::BufferTooShort);
-        }
-
-        let magic = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
-        if magic != FDT_MAGIC {
-            return Err(FdtError::InvalidMagic);
-        }
-
-        let totalsize = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
-        let off_dt_struct = u32::from_be_bytes([data[8], data[9], data[10], data[11]]);
-        let off_dt_strings = u32::from_be_bytes([data[12], data[13], data[14], data[15]]);
-        let off_mem_rsvmap = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
-        let version = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
-        let last_comp_version = u32::from_be_bytes([data[24], data[25], data[26], data[27]]);
-        let boot_cpuid_phys = u32::from_be_bytes([data[28], data[29], data[30], data[31]]);
-        let size_dt_strings = u32::from_be_bytes([data[32], data[33], data[34], data[35]]);
-        let size_dt_struct = u32::from_be_bytes([data[36], data[37], data[38], data[39]]);
+        let parsed = interos_fdt::FdtHeader::parse(data).map_err(|err| match err {
+            interos_fdt::FdtError::BufferTooShort => FdtError::BufferTooShort,
+            interos_fdt::FdtError::InvalidMagic => FdtError::InvalidMagic,
+            interos_fdt::FdtError::UnsupportedVersion(v) => FdtError::UnsupportedVersion(v),
+            _ => FdtError::CorruptedStructure,
+        })?;
+        let magic = parsed.magic;
+        let totalsize = parsed.totalsize;
+        let off_dt_struct = parsed.off_dt_struct;
+        let off_dt_strings = parsed.off_dt_strings;
+        let off_mem_rsvmap = parsed.off_mem_rsvmap;
+        let version = parsed.version;
+        let last_comp_version = parsed.last_comp_version;
+        let boot_cpuid_phys = parsed.boot_cpuid_phys;
+        let size_dt_strings = parsed.size_dt_strings;
+        let size_dt_struct = parsed.size_dt_struct;
 
         if version < FDT_FIRST_SUPPORTED_VERSION {
             return Err(FdtError::UnsupportedVersion(version));
@@ -98,14 +96,7 @@ impl<'a> ArmFdtParser<'a> {
             return Err(FdtError::CorruptedStructure);
         }
 
-        // The blob may be longer than the tree it describes, but never shorter.
         let totalsize = totalsize as usize;
-        if totalsize > data.len() {
-            return Err(FdtError::BufferTooShort);
-        }
-        if totalsize < core::mem::size_of::<FdtHeader>() {
-            return Err(FdtError::BufferTooShort);
-        }
 
         // The reserved-memory map must contain at least one terminating entry.
         if (off_mem_rsvmap as usize)
@@ -115,26 +106,8 @@ impl<'a> ArmFdtParser<'a> {
             return Err(FdtError::CorruptedStructure);
         }
 
-        // Every region must lie inside the blob. Without this the walk limits
-        // below could point past `data` and turn a malformed tree into an
-        // out-of-bounds read.
-        let struct_end = (off_dt_struct as usize)
-            .checked_add(size_dt_struct as usize)
-            .ok_or(FdtError::CorruptedStructure)?;
-        if struct_end > totalsize {
-            return Err(FdtError::CorruptedStructure);
-        }
-
-        let strings_end = (off_dt_strings as usize)
-            .checked_add(size_dt_strings as usize)
-            .ok_or(FdtError::CorruptedStructure)?;
-        if strings_end > totalsize {
-            return Err(FdtError::CorruptedStructure);
-        }
-
-        // The structure block must be 4-octet aligned and long enough to hold
-        // at least the root node plus the FDT_END token.
-        if off_dt_struct % 4 != 0 || size_dt_struct < 8 {
+        // The structure block must be long enough to hold at least the root node plus FDT_END.
+        if size_dt_struct < 8 {
             return Err(FdtError::CorruptedStructure);
         }
 

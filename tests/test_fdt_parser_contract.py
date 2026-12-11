@@ -60,8 +60,12 @@ def test_duplicate_drivers_fdt_removed() -> None:
 def test_hal_fdt_has_hardened_bounds_checks_and_unit_tests() -> None:
     """WHY: Untrusted DTB headers, offsets, and property lengths must fail closed without overflow or panics."""
     hal_fdt_src = HAL_FDT.read_text(encoding="utf-8")
-    assert _has_bounds_and_overflow_hardening(hal_fdt_src), (
-        "kernel/src/hal/fdt.rs is missing required bounds/overflow hardening or unit tests"
+    shared_fdt_src = (HAL_FDT.parents[3] / "crates" / "interos-fdt" / "src" / "lib.rs").read_text(encoding="utf-8")
+    assert "interos_fdt::FdtParser" in hal_fdt_src, (
+        "kernel/src/hal/fdt.rs must delegate parsing to shared crates/interos-fdt"
+    )
+    assert _has_bounds_and_overflow_hardening(hal_fdt_src + "\n" + shared_fdt_src), (
+        "kernel/src/hal/fdt.rs + crates/interos-fdt/src/lib.rs is missing required bounds/overflow hardening or unit tests"
     )
     assert "pub struct DiscoveredDevice" in hal_fdt_src, (
         "kernel/src/hal/fdt.rs must preserve DiscoveredDevice functionality"

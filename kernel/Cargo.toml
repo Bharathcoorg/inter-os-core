@@ -78,6 +78,7 @@ interos-ota = { path = "../crates/interos-ota" }
 # unimplemented post-quantum schemes. It is first-party code; no third-party
 # crate enters the constrained core.
 interos-pqc = { path = "../crates/interos-pqc", features = ["alloc"] }
+interos-fdt = { path = "../crates/interos-fdt" }
 
 [build-dependencies]
 sha2 = "0.10.9"

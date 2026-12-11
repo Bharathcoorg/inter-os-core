@@ -3,9 +3,14 @@
 version = 4
 
 [[package]]
+name = "interos-fdt"
+version = "0.1.0"
+
+[[package]]
 name = "interos-fdt-hosttest"
 version = "0.1.0"
 dependencies = [
+ "interos-fdt",
  "spin",
 ]
 

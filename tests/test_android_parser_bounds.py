@@ -89,15 +89,17 @@ def test_rapp_authenticates_before_parsing_attacker_structure():
 
 
 def test_fdt_property_slice_is_bounded_before_indexing():
-    source = _src("kernel/src/hal/fdt.rs")
-    assert ".checked_add(val_len)" in source
+    hal_source = _src("kernel/src/hal/fdt.rs")
+    assert "interos_fdt::FdtParser" in hal_source
+    source = _src("crates/interos-fdt/src/lib.rs")
+    assert ".checked_add(len)" in source
     assert "val_end > struct_end" in source
-    assert "&self.data[offset..val_end]" in source
+    assert "&self.data[cursor..val_end]" in source
     # The unbounded slice must be gone.
-    assert "&self.data[offset..offset + val_len]" not in source
-    # String reads are bounded by strings_end with checked offset arithmetic.
-    assert ".checked_add(nameoff as usize)" in source
-    assert "self.data[base..strings_end]" in source
+    assert "&self.data[cursor..cursor + len]" not in source
+    # String reads are bounded by str_end with checked offset arithmetic.
+    assert ".checked_add(offset as usize)" in source
+    assert "self.data[start..str_end]" in source
 
 
 def test_sdhci_w1c_loopback_lba_and_fifo_fixes():

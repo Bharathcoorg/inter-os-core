@@ -13,3 +13,4 @@ path = "src/lib.rs"
 
 [dependencies]
 spin = "0.9.8"
+interos-fdt = { path = "../../../crates/interos-fdt" }

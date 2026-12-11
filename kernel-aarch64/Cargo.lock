@@ -140,6 +140,10 @@ name = "interos-android-shared"
 version = "0.1.0"
 
 [[package]]
+name = "interos-fdt"
+version = "0.1.0"
+
+[[package]]
 name = "interos-kernel-core"
 version = "0.1.0"
 dependencies = [
@@ -152,6 +156,7 @@ version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "interos-android-shared",
+ "interos-fdt",
  "interos-kernel-core",
  "linked_list_allocator",
  "spin",
