@@ -139,11 +139,21 @@ fn fossify_file_manager_real_apk_parse_attestation_resources_and_framework_apis(
             "org.fossify.filemanager",
             None,
         ) {
+            let act_id = vm.allocate_object(&act.class_name).unwrap_or(0);
+            if let Some(init_dex) = all_dexes.iter().find(|d| d.methods.iter().any(|m| m.class_name == act.class_name && m.method_name == "<init>")) {
+                let init_res = vm.invoke_method_with_args(init_dex, &act.class_name, "<init>", &[act_id]);
+                eprintln!("fossify <init> class={} result={:?} diag={:?}", act.class_name, init_res, vm.last_unsupported_api());
+            }
             let mut cur = act.class_name.clone();
             for _ in 0..16 {
                 if let Some(d) = all_dexes.iter().find(|d| d.methods.iter().any(|m| m.class_name == cur && m.method_name == "onCreate")) {
-                    let vm_err = vm.invoke_method(d, &cur, "onCreate");
-                    eprintln!("fossify onCreate class={} result={:?}", cur, vm_err);
+                    let vm_err = vm.invoke_method_with_args(d, &cur, "onCreate", &[act_id, 0]);
+                    eprintln!(
+                        "fossify onCreate class={} result={:?} diag={:?}",
+                        cur,
+                        vm_err,
+                        vm.last_unsupported_api()
+                    );
                     break;
                 }
                 match all_dexes.iter().find_map(|d| d.superclass_of(&cur).map(String::from)) {

@@ -555,13 +555,15 @@ impl DexPackage {
                 break;
             }
             let class_idx = u32::from_le_bytes(raw[offset_pos..offset_pos + 4].try_into().unwrap()) as usize;
-            let superclass_idx = u32::from_le_bytes(raw[offset_pos + 8..offset_pos + 12].try_into().unwrap()) as usize;
-            if superclass_idx != u32::MAX as usize {
-                if let (Some(cls), Some(sup)) = (types.get(class_idx), types.get(superclass_idx)) {
-                    if !superclasses.contains_key(cls) {
-                        charge_string_bytes(&mut string_budget, cls.len() + sup.len())?;
-                        superclasses.insert(cls.clone(), sup.clone());
-                    }
+            let cls = types.get(class_idx).ok_or(DexError::TypeIndexOutOfBounds)?;
+            let superclass_idx = u32::from_le_bytes(raw[offset_pos + 8..offset_pos + 12].try_into().unwrap());
+            if superclass_idx != u32::MAX {
+                let sup = types
+                    .get(superclass_idx as usize)
+                    .ok_or(DexError::TypeIndexOutOfBounds)?;
+                if !superclasses.contains_key(cls) {
+                    charge_string_bytes(&mut string_budget, cls.len() + sup.len())?;
+                    superclasses.insert(cls.clone(), sup.clone());
                 }
             }
             let class_data_off = u32::from_le_bytes(raw[offset_pos + 24..offset_pos + 28].try_into().unwrap()) as usize;
@@ -2032,7 +2034,7 @@ mod tests {
         dex[method_ids_off + 4..method_ids_off + 8].copy_from_slice(&3u32.to_le_bytes());
         dex[class_defs_off..class_defs_off + 4].copy_from_slice(&0u32.to_le_bytes());
         dex[class_defs_off + 4..class_defs_off + 8].copy_from_slice(&1u32.to_le_bytes());
-        dex[class_defs_off + 8..class_defs_off + 12].copy_from_slice(&1u32.to_le_bytes());
+        dex[class_defs_off + 8..class_defs_off + 12].copy_from_slice(&u32::MAX.to_le_bytes());
         dex[class_defs_off + 24..class_defs_off + 28].copy_from_slice(&class_data_off.to_le_bytes());
 
         let hdr_bytes = unsafe {
@@ -2132,6 +2134,34 @@ mod tests {
         ];
         let trunc_dex = build_dex_with_insns(&trunc_payload);
         assert_eq!(trunc_dex.audit_bytecode(), Err(DexError::UnexpectedEof));
+    }
+
+    #[test]
+    fn class_def_rejects_out_of_bounds_class_and_superclass_indices() {
+        let base = build_proto_shorty_dex();
+        let hdr_ptr = base.as_ptr() as *const DexHeader;
+        let hdr: DexHeader = unsafe { core::ptr::read_unaligned(hdr_ptr) };
+        let class_defs_off = u32::from_le(hdr.class_defs_off) as usize;
+
+        // 1. Out-of-bounds class_idx (even with superclass_idx == u32::MAX) must fail
+        let mut bad_class = base.clone();
+        bad_class[class_defs_off..class_defs_off + 4].copy_from_slice(&99u32.to_le_bytes());
+        let cksum = compute_adler32(&bad_class[12..]);
+        bad_class[8..12].copy_from_slice(&cksum.to_le_bytes());
+        assert_eq!(
+            DexPackage::parse(&bad_class).err(),
+            Some(DexError::TypeIndexOutOfBounds)
+        );
+
+        // 2. Out-of-bounds non-u32::MAX superclass_idx must fail
+        let mut bad_super = base.clone();
+        bad_super[class_defs_off + 8..class_defs_off + 12].copy_from_slice(&99u32.to_le_bytes());
+        let cksum = compute_adler32(&bad_super[12..]);
+        bad_super[8..12].copy_from_slice(&cksum.to_le_bytes());
+        assert_eq!(
+            DexPackage::parse(&bad_super).err(),
+            Some(DexError::TypeIndexOutOfBounds)
+        );
     }
 }
 
