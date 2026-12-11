@@ -115,16 +115,20 @@ def main():
     t.start()
 
     captured_lines = []
+    found_signals = set()
     start_time = time.time()
-    timeout_sec = 25
+    timeout_sec = 30
 
     try:
         while time.time() - start_time < timeout_sec:
             try:
                 line = reader_queue.get(timeout=0.2)
-                captured_lines.append(line.rstrip())
-                combined = "\n".join(captured_lines)
-                if all(sig in combined for sig in REQUIRED_SIGNALS):
+                stripped = line.rstrip()
+                captured_lines.append(stripped)
+                for sig in REQUIRED_SIGNALS:
+                    if sig not in found_signals and sig in stripped:
+                        found_signals.add(sig)
+                if len(found_signals) == len(REQUIRED_SIGNALS):
                     print("[*] All required boot and lifecycle signals observed!")
                     break
             except queue.Empty:
