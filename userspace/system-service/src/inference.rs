@@ -3355,6 +3355,41 @@ impl ModelConfig {
         Ok(config)
     }
 
+    /// Builds the engine's parameters for the block-streamed execution path,
+    /// pricing only the resident single-block/projection footprint plus scratch
+    /// against the device's address-space and scratch budgets.
+    pub fn streamed_from_gguf(info: &crate::gguf::GgufModelInfo) -> Result<Self, InferenceError> {
+        Self::streamed_from_gguf_against(
+            info,
+            dynamic_user_address_space_budget(),
+            dynamic_scratch_byte_budget(),
+        )
+    }
+
+    /// Streamed admission check against caller-supplied `address_budget` and
+    /// `scratch_budget`, clamping `seq_len` to fit both without charging the
+    /// full unstreamed file weight footprint (`weight_bytes`).
+    pub fn streamed_from_gguf_against(
+        info: &crate::gguf::GgufModelInfo,
+        address_budget: usize,
+        scratch_budget: usize,
+    ) -> Result<Self, InferenceError> {
+        let mut config = Self::geometry_from_gguf(info)?;
+        config.check_attention_shape()?;
+        // Validate declared file_type is a priced quantization before sizing.
+        let _ = config.resident_weight_bytes()?;
+        let effective_budget = address_budget.min(scratch_budget);
+        config.clamp_seq_len_to_budget(effective_budget)?;
+        let working_set = config
+            .resident_weight_bytes()?
+            .saturating_add(config.scratch_bytes());
+        if working_set > address_budget {
+            return Err(InferenceError::ScratchTooLarge(working_set, address_budget));
+        }
+        config.check_scratch_against(scratch_budget)?;
+        Ok(config)
+    }
+
     /// The geometry the file declares, before any budget is applied to it.
     ///
     /// WHY this is separate from the two readers above: the file's own
@@ -11219,5 +11254,61 @@ mod numerical_regressions {
         let mut mixed_inf = [f32::INFINITY, f32::NAN, f32::INFINITY, -10.0];
         softmax(&mut mixed_inf);
         assert_eq!(mixed_inf, [0.5, 0.0, 0.5, 0.0]);
+    }
+
+    #[test]
+    fn test_streamed_from_gguf_admits_gemma4_e2b_under_2gb_budget_while_full_from_gguf_refuses() {
+        let mut info = crate::gguf::GgufModelInfo::empty();
+        info.architecture[..6].copy_from_slice(b"gemma4");
+        info.architecture_reading = crate::gguf::StringReading::Read(6);
+        info.hidden_dim = Some(1536);
+        info.intermediate_dim = None;
+        info.num_layers = Some(35);
+        info.num_heads = Some(8);
+        info.num_kv_heads = Some(1);
+        info.head_dim = Some(512);
+        info.head_dim_swa = Some(256);
+        info.value_length = Some(512);
+        info.value_length_swa = Some(256);
+        info.shared_kv_layers = Some(20);
+        info.sliding_window = Some(512);
+        info.embedding_length_per_layer_input = Some(256);
+        info.final_logit_softcapping = Some(30.0);
+        info.vocab_size = Some(262_144);
+        info.context_length = Some(131_072);
+        info.file_type = Some(2); // Q4_0 as declared by gemma-4-E2B-it-qat-UD-Q2_K_XL.gguf
+        for i in 0..35 {
+            info.ffn_per_layer.values[i] = if i < 15 { 6144 } else { 12288 };
+            info.sliding_window_pattern.values[i] = (i % 5) != 4;
+        }
+        info.ffn_per_layer.len = 35;
+        info.sliding_window_pattern.len = 35;
+
+        // 2 GiB QEMU guest budgets: 1.5 GiB address space, 120 MiB scratch floor.
+        let address_budget_2gb = compute_dynamic_address_space_budget(2 * 1024 * 1024 * 1024);
+        assert_eq!(address_budget_2gb, 1536 * 1024 * 1024);
+
+        // Full in-memory admission rejects E2B because weight_bytes(2) > 1.5 GiB.
+        assert!(matches!(
+            ModelConfig::from_gguf_against(&info, 8, address_budget_2gb, SCRATCH_BYTE_BUDGET),
+            Err(InferenceError::ScratchTooLarge(_, _))
+        ));
+
+        // Streamed admission prices one resident block + scratch and admits E2B cleanly.
+        let streamed = ModelConfig::streamed_from_gguf_against(
+            &info,
+            address_budget_2gb,
+            SCRATCH_BYTE_BUDGET,
+        )
+        .expect("streamed Gemma 4 E2B fits 2 GiB address and 120 MiB scratch budgets");
+        assert!(streamed.seq_len >= 1);
+        assert!(streamed.seq_len < streamed.declared_seq_len);
+        assert!(
+            streamed
+                .resident_weight_bytes()
+                .unwrap()
+                .saturating_add(streamed.scratch_bytes())
+                <= SCRATCH_BYTE_BUDGET
+        );
     }
 }

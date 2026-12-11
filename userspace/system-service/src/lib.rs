@@ -2732,6 +2732,126 @@ pub fn upsert_search_document_neural(
     added
 }
 
+/// Incrementally synchronizes `index` against `records`: removes chunks for
+/// documents no longer present in the ContentIndex snapshot, and embeds/upserts
+/// newly added `text/*` documents via [`upsert_search_document_neural`].
+///
+/// Returns `true` if `index` was modified.
+fn sync_search_documents_from_records(
+    index: &mut rag::RagIndex,
+    records: &[std::content::DocumentRecord<'_>],
+    max_chunks_per_doc: usize,
+    read_doc: &mut impl FnMut(&str, &mut [u8]) -> usize,
+    embed: &mut impl FnMut(&[u8]) -> Option<[i8; rag::RAG_VECTOR_DIM]>,
+) -> bool {
+    if index.vector_space != rag::VectorSpace::NeuralGemmaQ7 || !index.identity.is_bound() {
+        return false;
+    }
+    let mut changed = false;
+
+    // 1. Prune indexed documents that no longer appear as text/* records.
+    let mut stale_paths = [[0u8; rag::MAX_DOC_PATH_LEN]; rag::MAX_RAG_CHUNKS];
+    let mut stale_lens = [0usize; rag::MAX_RAG_CHUNKS];
+    let mut stale_count = 0usize;
+    for chunk in index.chunks[..index.count.min(rag::MAX_RAG_CHUNKS)].iter() {
+        let len = chunk.source_path_len as usize;
+        let cpath = &chunk.source_path[..len];
+        let still_listed = records
+            .iter()
+            .any(|r| r.mime.starts_with("text/") && r.path.as_bytes() == cpath);
+        if !still_listed
+            && !stale_paths[..stale_count]
+                .iter()
+                .zip(stale_lens[..stale_count].iter())
+                .any(|(p, &plen)| plen == len && &p[..plen] == cpath)
+        {
+            stale_paths[stale_count][..len].copy_from_slice(cpath);
+            stale_lens[stale_count] = len;
+            stale_count += 1;
+        }
+    }
+    for i in 0..stale_count {
+        if index.remove_document(&stale_paths[i][..stale_lens[i]]) > 0 {
+            changed = true;
+        }
+    }
+
+    // 2. Embed and upsert newly added text/* documents.
+    let mut content = [0u8; SEARCH_CORPUS_DOCUMENT_BYTES];
+    for record in records.iter() {
+        if !record.mime.starts_with("text/") {
+            continue;
+        }
+        let path_bytes = record.path.as_bytes();
+        if path_bytes.is_empty()
+            || rag::is_path_excluded(path_bytes)
+            || index.has_document(path_bytes)
+        {
+            continue;
+        }
+        let read = read_doc(record.path, &mut content);
+        if read == 0 {
+            continue;
+        }
+        if upsert_search_document_neural(
+            index,
+            path_bytes,
+            &content[..read],
+            max_chunks_per_doc,
+            embed,
+        ) > 0
+        {
+            changed = true;
+        }
+    }
+
+    changed
+}
+
+/// Queries the kernel ContentIndex registry and incrementally syncs any new or
+/// removed `text/*` documents into `index` using the installed embedding model.
+fn sync_search_corpus_incremental(index: &mut rag::RagIndex, model_path: &str) -> bool {
+    if index.vector_space != rag::VectorSpace::NeuralGemmaQ7 || !index.identity.is_bound() {
+        return false;
+    }
+    let mut listing = [0u8; 4096];
+    let listed = match std::content::content_index_list(&mut listing) {
+        Ok(len) => len,
+        Err(_) => return false,
+    };
+    let mut records: [std::content::DocumentRecord<'_>; 16] = core::array::from_fn(|_| {
+        std::content::DocumentRecord {
+            id: 0,
+            path: "",
+            mime: "",
+            provenance: "",
+            length: 0,
+            mtime: 0,
+        }
+    });
+    let listed_count = std::content::parse_index(&listing[..listed], &mut records);
+    let text_documents = records
+        .iter()
+        .take(listed_count)
+        .filter(|record| record.mime.starts_with("text/"))
+        .count();
+    let share = corpus_share_per_document(text_documents).max(1);
+    sync_search_documents_from_records(
+        index,
+        &records[..listed_count],
+        share,
+        &mut |path, out| {
+            let Ok(fd) = std::fs_open(path, std::FS_READ) else {
+                return 0;
+            };
+            let read = std::fs_read(fd, out).unwrap_or(0);
+            let _ = std::fs_close(fd);
+            read
+        },
+        &mut |chunk| embed_text_for_search(model_path, chunk),
+    )
+}
+
 /// Writes a retrieval reply -- the response header, then each hit with its path
 /// and its snippet -- and returns how many bytes it wrote.
 ///
@@ -3020,7 +3140,9 @@ fn user_session_matches(
 
 fn bound_user_unlocked(uid: u32) -> bool {
     let active_uid = std::user_get_current();
-    user_session_matches(uid, active_uid, std::user_get_lock_state(active_uid).ok())
+    let lock_state = std::user_get_lock_state(active_uid).ok();
+    observe_auth_state_snapshot(active_uid, lock_state);
+    user_session_matches(uid, active_uid, lock_state)
 }
 
 fn handle_search_ipc(
@@ -3180,6 +3302,26 @@ fn handle_search_ipc(
                 handle,
                 std::ai::SERVICE_KEYSTORE_TASK_ID,
             );
+        }
+    } else if let Some(model_path) = model_path {
+        if sync_search_corpus_incremental(index, model_path) {
+            if !bound_user_unlocked(bound_uid) {
+                index.reset_user_session();
+                tx_buf.fill(0);
+                send_search_refusal(
+                    sender_task_id,
+                    tx_buf,
+                    "[searchd] retrieval refused: user session changed during indexing.",
+                );
+                return;
+            }
+            if let Some(handle) = search_handle {
+                let _ = index.save_to_disk_with_handle(
+                    rag::PATH_SEARCH_INDEX_STORAGE,
+                    handle,
+                    std::ai::SERVICE_KEYSTORE_TASK_ID,
+                );
+            }
         }
     }
 
@@ -3720,6 +3862,7 @@ fn invalidate_agent_session(
     state.set_locked(true);
     registry.expire_session_grants();
     registry.clear_invocation_grants();
+    notify_auth_state_invalidated();
 }
 
 // Distinct correlation identifiers for every dispatch; do not reuse a clock
@@ -3765,6 +3908,7 @@ fn handle_agent_ipc(
                     let locked = payload.get(1).copied().unwrap_or(0) != 0;
                     state.set_locked(locked);
                     if locked {
+                        notify_auth_state_invalidated();
                         state.generation = state.generation.saturating_add(1);
                         tool_registry.expire_session_grants();
                         tool_registry.clear_invocation_grants();
@@ -5003,6 +5147,11 @@ pub fn run_ai() -> ! {
 
     loop {
         let _ = std::service_heartbeat(std::ai::SERVICE_INFERENCE);
+        {
+            let active_uid = std::user_get_current();
+            let lock_state = std::user_get_lock_state(active_uid).ok();
+            observe_auth_state_snapshot(active_uid, lock_state);
+        }
 
         // WHY the probe is re-run here: an install puts a file in the namespace
         // this probe reads, and a probe only taken at startup keeps answering
@@ -6955,12 +7104,64 @@ pub fn invalidate_resident_tokenizer_cache() {
     }
 }
 
+static AUTH_EPOCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+static AUTH_OBSERVER: TicketSpinLock<Option<(u32, bool)>> = TicketSpinLock::new(None);
+
+/// Returns the current authentication epoch. Incremented on every lock,
+/// logout, user switch, or explicit KV cache invalidation.
+pub fn current_auth_epoch() -> u64 {
+    AUTH_EPOCH.load(core::sync::atomic::Ordering::SeqCst)
+}
+
+/// Increments `AUTH_EPOCH`, invalidating any in-flight generation or cached
+/// KV owner captured before the transition.
+pub fn advance_auth_epoch() -> u64 {
+    AUTH_EPOCH.fetch_add(1, core::sync::atomic::Ordering::SeqCst) + 1
+}
+
+/// Observes a `(active_uid, lock_state)` snapshot and advances `AUTH_EPOCH`
+/// (and zeroes `RESIDENT_KV_CACHE`) whenever the foreground user or unlock
+/// state changes (lock, unlock, logout, or user switch).
+fn observe_auth_state_snapshot(
+    active_uid: u32,
+    lock_state: Option<std::UserLockState>,
+) -> u64 {
+    let unlocked_now = active_uid != 0 && matches!(lock_state, Some(std::UserLockState::Unlocked));
+    let transitioned = {
+        let mut guard = AUTH_OBSERVER.lock();
+        match *guard {
+            Some((prev_uid, prev_unlocked))
+                if prev_uid != active_uid || prev_unlocked != unlocked_now =>
+            {
+                *guard = Some((active_uid, unlocked_now));
+                true
+            }
+            None => {
+                *guard = Some((active_uid, unlocked_now));
+                false
+            }
+            Some(_) => false,
+        }
+    };
+    if transitioned {
+        invalidate_resident_kv_cache();
+    }
+    current_auth_epoch()
+}
+
+/// Explicitly signals a lock, logout, or user-switch transition, incrementing
+/// `AUTH_EPOCH` and zeroing any resident KV cache.
+pub fn notify_auth_state_invalidated() {
+    invalidate_resident_kv_cache();
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct KvCacheOwner {
     model_handle: u64,
     user_id: u32,
     principal_id: u64,
     task_id: u64,
+    auth_epoch: u64,
 }
 
 struct ResidentKvState {
@@ -6975,6 +7176,7 @@ static RESIDENT_KV_CACHE: TicketSpinLock<ResidentKvState> = TicketSpinLock::new(
 
 /// Zeroes and drops any cached key/value state held across generation turns.
 pub fn invalidate_resident_kv_cache() {
+    advance_auth_epoch();
     let mut guard = RESIDENT_KV_CACHE.lock();
     if let Some(mut cache) = guard.cache.take() {
         cache.reset_zeroing();
@@ -6997,6 +7199,7 @@ pub fn invalidate_resident_kv_cache_for(model_handle: u64) {
 pub fn invalidate_resident_kv_cache_for_user(user_id: u32) {
     let mut guard = RESIDENT_KV_CACHE.lock();
     if guard.owner.map(|o| o.user_id) == Some(user_id) {
+        advance_auth_epoch();
         if let Some(mut cache) = guard.cache.take() {
             cache.reset_zeroing();
         }
@@ -7016,6 +7219,7 @@ pub fn invalidate_resident_kv_cache_for_task(task_id: u64) {
 }
 
 fn resolve_kv_cache_owner(model_handle: u64, sender_task_id: u64) -> Option<KvCacheOwner> {
+    let epoch_before = current_auth_epoch();
     let id = match std::task_identity_query(sender_task_id) {
         Ok(id) => id,
         Err(_) => {
@@ -7027,11 +7231,17 @@ fn resolve_kv_cache_owner(model_handle: u64, sender_task_id: u64) -> Option<KvCa
         invalidate_resident_kv_cache();
         return None;
     }
+    let epoch_after = current_auth_epoch();
+    if epoch_after != epoch_before {
+        invalidate_resident_kv_cache();
+        return None;
+    }
     Some(KvCacheOwner {
         model_handle,
         user_id: id.user_id,
         principal_id: id.principal_id,
         task_id: sender_task_id,
+        auth_epoch: epoch_after,
     })
 }
 
@@ -7047,7 +7257,11 @@ fn take_or_alloc_resident_kv_cache(
         (prev_owner, taken)
     };
     if let (Some(prev_owner), Some(mut cache)) = existing {
-        if unlocked && owner == Some(prev_owner) && cache.matches_config(config) {
+        if unlocked
+            && owner == Some(prev_owner)
+            && prev_owner.auth_epoch == current_auth_epoch()
+            && cache.matches_config(config)
+        {
             return Ok((cache, true));
         }
         cache.reset_zeroing();
@@ -7070,12 +7284,83 @@ fn store_resident_kv_cache(
         invalidate_resident_kv_cache();
         return;
     };
+    if owner.auth_epoch != current_auth_epoch() {
+        cache.reset_zeroing();
+        invalidate_resident_kv_cache();
+        return;
+    }
     let mut guard = RESIDENT_KV_CACHE.lock();
+    if owner.auth_epoch != current_auth_epoch() {
+        cache.reset_zeroing();
+        if let Some(mut old) = guard.cache.take() {
+            old.reset_zeroing();
+        }
+        guard.owner = None;
+        return;
+    }
     if let Some(mut old) = guard.cache.take() {
         old.reset_zeroing();
     }
     guard.owner = Some(owner);
     guard.cache = Some(cache);
+}
+
+#[derive(Clone, Copy)]
+struct ActiveGenerationAuth {
+    owner: Option<KvCacheOwner>,
+    captured_auth_epoch: u64,
+}
+
+impl ActiveGenerationAuth {
+    fn new(owner: Option<KvCacheOwner>, captured_auth_epoch: u64) -> Self {
+        Self {
+            owner,
+            captured_auth_epoch,
+        }
+    }
+
+    fn is_valid(&self, unlocked_now: bool) -> bool {
+        match self.owner {
+            Some(o) => {
+                unlocked_now
+                    && o.auth_epoch == self.captured_auth_epoch
+                    && current_auth_epoch() == self.captured_auth_epoch
+            }
+            None => false,
+        }
+    }
+
+    fn finish_kv_and_authorize_delivery(
+        &self,
+        res_ok: bool,
+        unlocked_now: bool,
+        mut kv_cache: inference::KvCache,
+        generated_bytes: &mut alloc::vec::Vec<u8>,
+    ) -> bool {
+        if res_ok && self.is_valid(unlocked_now) {
+            store_resident_kv_cache(self.owner, true, kv_cache);
+            if self.is_valid(unlocked_now) {
+                return true;
+            }
+            invalidate_resident_kv_cache();
+            generated_bytes.fill(0);
+            return false;
+        }
+        kv_cache.reset_zeroing();
+        if !self.is_valid(unlocked_now) {
+            invalidate_resident_kv_cache();
+        }
+        generated_bytes.fill(0);
+        false
+    }
+}
+
+fn format_redacted_token_log(token_index: usize, byte_len: usize) -> alloc::string::String {
+    alloc::format!(
+        "[aid] transformer: token {} is generated: [redacted; {} bytes]",
+        token_index,
+        byte_len
+    )
 }
 
 pub fn invalidate_resident_model_cache() {
@@ -7657,6 +7942,7 @@ fn run_installed_generation(
     session_id: u64,
     tx_buf: &mut [u8; 1024],
 ) -> bool {
+    let captured_auth_epoch = current_auth_epoch();
     // WHY the route announces itself: a request that reaches the service and
     // then produces no answer at all looks the same as a request that never
     // arrived, and only the device's own words can tell the two apart. The
@@ -7779,7 +8065,7 @@ fn run_installed_generation(
         (table, info)
     };
 
-    let mut config = match ModelConfig::from_gguf(&info) {
+    let mut config = match ModelConfig::streamed_from_gguf(&info) {
         Ok(config) => config,
         Err(err) => {
             // WHY the geometry error is named here: this arm is the route's
@@ -8230,12 +8516,17 @@ fn run_installed_generation(
     let mut decode_buf = [0u8; tokenizer::MAX_PIECE_BYTES];
 
     let kv_owner = resolve_kv_cache_owner(model_handle, sender_task_id);
+    let active_auth = ActiveGenerationAuth::new(kv_owner, captured_auth_epoch);
+    let auth_revoked = core::cell::Cell::new(false);
     let is_cancelled = || {
-        if let Some(o) = kv_owner {
-            if !bound_user_unlocked(o.user_id) {
-                invalidate_resident_kv_cache();
-                return true;
-            }
+        let unlocked_now = active_auth
+            .owner
+            .map(|o| bound_user_unlocked(o.user_id))
+            .unwrap_or(false);
+        if !active_auth.is_valid(unlocked_now) {
+            auth_revoked.set(true);
+            invalidate_resident_kv_cache();
+            return true;
         }
         if ACTIVE_SESSION_CANCELLED.load(core::sync::atomic::Ordering::SeqCst) == session_id
             || with_broker_ledger(|l| l.is_cancelled(ledger_session_id))
@@ -8302,7 +8593,24 @@ fn run_installed_generation(
     let run_started_ms = std::get_ticks().unwrap_or(0);
     let mut first_token_ms: Option<u64> = None;
     let params = inference::SamplingParams::from_temperature(temperature);
-    let kv_unlocked_before = kv_owner.map(|o| bound_user_unlocked(o.user_id)).unwrap_or(false);
+    let eos_id = tokenizer.eos_id();
+    let eot_id = tokenizer.eot_id();
+    let kv_unlocked_before = active_auth
+        .owner
+        .map(|o| bound_user_unlocked(o.user_id))
+        .unwrap_or(false);
+    if !active_auth.is_valid(kv_unlocked_before) {
+        let _ = std::fs_close(fd);
+        invalidate_resident_kv_cache();
+        reply_with_answer(
+            sender_task_id,
+            std::ai::STATUS_UNAVAILABLE,
+            b"Generation refused: user session locked or revoked before execution.",
+            tx_buf,
+        );
+        return true;
+    }
+    let mut delivery_authorized = false;
     let ran = match take_or_alloc_resident_kv_cache(kv_owner, kv_unlocked_before, &config) {
         Err(err) => Err(err),
         Ok((mut kv_cache, _reused)) => {
@@ -8315,6 +8623,9 @@ fn run_installed_generation(
                 &params,
                 &is_cancelled,
                 |token_id, measurement| {
+                    if Some(token_id) == eos_id || Some(token_id) == eot_id {
+                        return false;
+                    }
                     if let Ok(tokenizer) = get_or_build_resident_tokenizer(path) {
                         let n = tokenizer.decode_token(token_id, &mut decode_buf);
                         if n > 0 {
@@ -8323,11 +8634,7 @@ fn run_installed_generation(
                             if first_token_ms.is_none() {
                                 first_token_ms = Some(std::get_ticks().unwrap_or(run_started_ms));
                             }
-                            let _ = std::log(&alloc::format!(
-                                "[aid] transformer: token {} is generated: {}",
-                                tokens_decoded,
-                                alloc::string::String::from_utf8_lossy(&decode_buf[..n])
-                            ));
+                            let _ = std::log(&format_redacted_token_log(tokens_decoded, n));
                             let measured_at_ms = std::get_ticks().unwrap_or(run_started_ms);
                             let _ = std::log(&alloc::format!(
                                 "[aid] device measurement: token {} of the run so far; first token after {} ms; the run has taken {} ms; {} bytes read across {} tensor(s); the widest block slot held {} bytes; the session reserved {} bytes of key/value cache.",
@@ -8346,15 +8653,16 @@ fn run_installed_generation(
                     true
                 },
             );
-            let kv_unlocked_after = kv_owner.map(|o| bound_user_unlocked(o.user_id)).unwrap_or(false);
-            if res.is_ok() && kv_unlocked_after {
-                store_resident_kv_cache(kv_owner, kv_unlocked_after, kv_cache);
-            } else {
-                kv_cache.reset_zeroing();
-                if !kv_unlocked_after {
-                    invalidate_resident_kv_cache();
-                }
-            }
+            let kv_unlocked_after = active_auth
+                .owner
+                .map(|o| bound_user_unlocked(o.user_id))
+                .unwrap_or(false);
+            delivery_authorized = active_auth.finish_kv_and_authorize_delivery(
+                res.is_ok(),
+                kv_unlocked_after,
+                kv_cache,
+                &mut generated_bytes,
+            );
             res
         }
     };
@@ -8381,14 +8689,12 @@ fn run_installed_generation(
 
     match ran {
         Ok(count) if count > 0 => {
-            if generated_bytes.is_empty() {
-                let mut scratch = [0u8; NOTICE_WINDOW_BYTES];
-                let mut notice = Notice::new(&mut scratch);
-                notice.word(b"Generation unavailable: the model sampled ");
-                notice.number(count as u32);
-                notice.word(b" tokens, but decoding them through the file's own vocabulary produced no bytes. No answer was authored to stand in for them.");
-                reply_with_answer(sender_task_id, std::ai::STATUS_UNAVAILABLE, notice.finish(), tx_buf);
-            } else if !kv_owner.map(|o| bound_user_unlocked(o.user_id)).unwrap_or(false)
+            let unlocked_deliver = active_auth
+                .owner
+                .map(|o| bound_user_unlocked(o.user_id))
+                .unwrap_or(false);
+            if !delivery_authorized
+                || !active_auth.is_valid(unlocked_deliver)
                 || is_cancelled()
             {
                 generated_bytes.fill(0);
@@ -8399,6 +8705,13 @@ fn run_installed_generation(
                     b"Generation refused: user session locked or revoked before delivery.",
                     tx_buf,
                 );
+            } else if generated_bytes.is_empty() {
+                let mut scratch = [0u8; NOTICE_WINDOW_BYTES];
+                let mut notice = Notice::new(&mut scratch);
+                notice.word(b"Generation unavailable: the model sampled ");
+                notice.number(count as u32);
+                notice.word(b" tokens, but decoding them through the file's own vocabulary produced no bytes. No answer was authored to stand in for them.");
+                reply_with_answer(sender_task_id, std::ai::STATUS_UNAVAILABLE, notice.finish(), tx_buf);
             } else {
                 let _ = std::log("[aid] native transformer execution generated new tokens.");
                 reply_with_answer(sender_task_id, std::ai::STATUS_SUCCESS, generated_bytes.as_slice(), tx_buf);
@@ -8406,18 +8719,48 @@ fn run_installed_generation(
             true
         }
         Ok(_) => {
-            // WHY this is an arm of its own: a run that finished without a token
-            // is not a run that could not read the weights, and answering it with
-            // the file's own declaration would claim the reply read none of the
-            // file's tensors when the run had already read them.
-            let mut scratch = [0u8; NOTICE_WINDOW_BYTES];
-            let mut notice = Notice::new(&mut scratch);
-            notice.word(b"Generation unavailable: the model sampled no token to decode, so no answer was authored to stand in for one.");
-            reply_with_answer(sender_task_id, std::ai::STATUS_UNAVAILABLE, notice.finish(), tx_buf);
+            let unlocked_deliver = active_auth
+                .owner
+                .map(|o| bound_user_unlocked(o.user_id))
+                .unwrap_or(false);
+            if !delivery_authorized || !active_auth.is_valid(unlocked_deliver) {
+                generated_bytes.fill(0);
+                invalidate_resident_kv_cache();
+                reply_with_answer(
+                    sender_task_id,
+                    std::ai::STATUS_UNAVAILABLE,
+                    b"Generation refused: user session locked or revoked before delivery.",
+                    tx_buf,
+                );
+            } else {
+                // WHY this is an arm of its own: a run that finished without a token
+                // is not a run that could not read the weights, and answering it with
+                // the file's own declaration would claim the reply read none of the
+                // file's tensors when the run had already read them.
+                let mut scratch = [0u8; NOTICE_WINDOW_BYTES];
+                let mut notice = Notice::new(&mut scratch);
+                notice.word(b"Generation unavailable: the model sampled no token to decode, so no answer was authored to stand in for one.");
+                reply_with_answer(sender_task_id, std::ai::STATUS_UNAVAILABLE, notice.finish(), tx_buf);
+            }
             true
         }
         Err(weights::LoadError::Graph(crate::inference::InferenceError::Cancelled)) => {
-            let _ = std::log("[aid] generation cancelled; resources reclaimed.");
+            let unlocked_now = active_auth
+                .owner
+                .map(|o| bound_user_unlocked(o.user_id))
+                .unwrap_or(false);
+            if auth_revoked.get() || !active_auth.is_valid(unlocked_now) {
+                generated_bytes.fill(0);
+                invalidate_resident_kv_cache();
+                reply_with_answer(
+                    sender_task_id,
+                    std::ai::STATUS_UNAVAILABLE,
+                    b"Generation refused: user session locked or revoked during execution.",
+                    tx_buf,
+                );
+            } else {
+                let _ = std::log("[aid] generation cancelled; resources reclaimed.");
+            }
             true
         }
         Err(error) => {
@@ -12801,7 +13144,10 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 
 #[cfg(test)]
 mod acr_component_ipc_tests {
+    extern crate std as rust_std;
     use super::*;
+
+    static TEST_AUTH_KV_LOCK: rust_std::sync::Mutex<()> = rust_std::sync::Mutex::new(());
 
     #[test]
     fn acr_component_command_requires_instance_and_valid_payloads() {
@@ -13240,13 +13586,16 @@ mod acr_component_ipc_tests {
 
     #[test]
     fn test_resident_kv_cache_reuse_and_invalidation() {
+        let _lock = TEST_AUTH_KV_LOCK.lock().unwrap();
         invalidate_resident_kv_cache();
         let cfg = inference::ModelConfig::default_test_config();
+        let epoch_a = current_auth_epoch();
         let owner_a = Some(KvCacheOwner {
             model_handle: 101,
             user_id: 0,
             principal_id: 10,
             task_id: 21,
+            auth_epoch: epoch_a,
         });
 
         let (mut kv1, reused1) = take_or_alloc_resident_kv_cache(owner_a, true, &cfg).expect("cold alloc");
@@ -13255,7 +13604,7 @@ mod acr_component_ipc_tests {
         kv1.record_token(1, 9);
         store_resident_kv_cache(owner_a, true, kv1);
 
-        // Same owner + unlocked + same model_handle -> warm reuse.
+        // Same owner + unlocked + same model_handle + same auth_epoch -> warm reuse.
         let (kv2, reused2) = take_or_alloc_resident_kv_cache(owner_a, true, &cfg).expect("warm reuse");
         assert!(reused2);
         assert_eq!(kv2.cached_tokens(), &[7, 9]);
@@ -13267,6 +13616,7 @@ mod acr_component_ipc_tests {
             user_id: 1,
             principal_id: 10,
             task_id: 21,
+            auth_epoch: current_auth_epoch(),
         });
         let (kv_u, reused_u) = take_or_alloc_resident_kv_cache(owner_other_user, true, &cfg).expect("other user");
         assert!(!reused_u);
@@ -13281,6 +13631,7 @@ mod acr_component_ipc_tests {
             user_id: 0,
             principal_id: 11,
             task_id: 21,
+            auth_epoch: current_auth_epoch(),
         });
         let (kv_p, reused_p) = take_or_alloc_resident_kv_cache(owner_other_principal, true, &cfg).expect("other principal");
         assert!(!reused_p);
@@ -13295,6 +13646,7 @@ mod acr_component_ipc_tests {
             user_id: 0,
             principal_id: 10,
             task_id: 22,
+            auth_epoch: current_auth_epoch(),
         });
         let (kv_t, reused_t) = take_or_alloc_resident_kv_cache(owner_other_task, true, &cfg).expect("other task");
         assert!(!reused_t);
@@ -13308,7 +13660,14 @@ mod acr_component_ipc_tests {
         assert!(!reused_locked);
         assert!(kv_locked.cached_tokens().is_empty());
         store_resident_kv_cache(owner_a, false, kv_locked);
-        let (_kv_after_lock, reused_after_lock) = take_or_alloc_resident_kv_cache(owner_a, true, &cfg).expect("after lock");
+        let owner_after_lock = Some(KvCacheOwner {
+            model_handle: 101,
+            user_id: 0,
+            principal_id: 10,
+            task_id: 21,
+            auth_epoch: current_auth_epoch(),
+        });
+        let (_kv_after_lock, reused_after_lock) = take_or_alloc_resident_kv_cache(owner_after_lock, true, &cfg).expect("after lock");
         assert!(!reused_after_lock);
 
         // Adversarial 5: Unauthenticated caller (None) cannot store or reuse.
@@ -13324,6 +13683,7 @@ mod acr_component_ipc_tests {
             user_id: 2,
             principal_id: 30,
             task_id: 40,
+            auth_epoch: current_auth_epoch(),
         });
         let kv_b = take_or_alloc_resident_kv_cache(owner_b, true, &cfg).expect("owner_b").0;
         store_resident_kv_cache(owner_b, true, kv_b);
@@ -13335,6 +13695,259 @@ mod acr_component_ipc_tests {
         let (_kv_b3, reused_b3) = take_or_alloc_resident_kv_cache(owner_b, true, &cfg).expect("b cleared");
         assert!(!reused_b3);
         invalidate_resident_kv_cache();
+    }
+
+    #[test]
+    fn test_redacted_token_log_omits_raw_token_text_and_keeps_acceptance_prefix() {
+        let line = format_redacted_token_log(3, 14);
+        assert!(line.starts_with("[aid] transformer: token 3 is generated:"));
+        assert_eq!(line, "[aid] transformer: token 3 is generated: [redacted; 14 bytes]");
+        assert!(!line.contains("secret"));
+    }
+
+    #[test]
+    fn test_auth_epoch_lock_then_unlock_invalidates_kv_cache_and_blocks_republish() {
+        let _lock = TEST_AUTH_KV_LOCK.lock().unwrap();
+        invalidate_resident_kv_cache();
+        let cfg = inference::ModelConfig::default_test_config();
+
+        // Establish unlocked foreground user 1000.
+        let epoch_initial = observe_auth_state_snapshot(1000, Some(std::UserLockState::Unlocked));
+        let owner_before_lock = KvCacheOwner {
+            model_handle: 501,
+            user_id: 1000,
+            principal_id: 77,
+            task_id: 88,
+            auth_epoch: epoch_initial,
+        };
+
+        let (mut kv, reused) =
+            take_or_alloc_resident_kv_cache(Some(owner_before_lock), true, &cfg).expect("cold");
+        assert!(!reused);
+        kv.record_token(0, 42);
+        store_resident_kv_cache(Some(owner_before_lock), true, kv);
+
+        // Lock then immediately unlock user 1000 before the stale owner returns.
+        let epoch_locked = observe_auth_state_snapshot(1000, Some(std::UserLockState::Locked));
+        assert!(epoch_locked > epoch_initial);
+        let epoch_unlocked = observe_auth_state_snapshot(1000, Some(std::UserLockState::Unlocked));
+        assert!(epoch_unlocked > epoch_locked);
+
+        // Even though user 1000 is unlocked again, stale owner_before_lock cannot reuse...
+        let (kv_stale, reused_stale) =
+            take_or_alloc_resident_kv_cache(Some(owner_before_lock), true, &cfg).expect("stale miss");
+        assert!(!reused_stale);
+        assert!(kv_stale.cached_tokens().is_empty());
+
+        // ...and cannot republish KV state even if unlocked == true is passed!
+        let mut kv_tainted = kv_stale;
+        kv_tainted.record_token(0, 99);
+        store_resident_kv_cache(Some(owner_before_lock), true, kv_tainted);
+
+        let owner_fresh = KvCacheOwner {
+            model_handle: 501,
+            user_id: 1000,
+            principal_id: 77,
+            task_id: 88,
+            auth_epoch: current_auth_epoch(),
+        };
+        let (kv_after, reused_after) =
+            take_or_alloc_resident_kv_cache(Some(owner_fresh), true, &cfg).expect("after");
+        assert!(!reused_after, "stale KV cache must never be republished across lock/unlock");
+        assert!(kv_after.cached_tokens().is_empty());
+        invalidate_resident_kv_cache();
+    }
+
+    #[test]
+    fn test_auth_epoch_active_generation_lock_unlock_prevents_kv_republish_and_delivery() {
+        let _lock = TEST_AUTH_KV_LOCK.lock().unwrap();
+        invalidate_resident_kv_cache();
+        let cfg = inference::ModelConfig::default_test_config();
+
+        // Scenario 1: Lock -> Unlock during an active generation run.
+        let start_epoch = observe_auth_state_snapshot(1000, Some(std::UserLockState::Unlocked));
+        let owner = KvCacheOwner {
+            model_handle: 700,
+            user_id: 1000,
+            principal_id: 12,
+            task_id: 34,
+            auth_epoch: start_epoch,
+        };
+        let active = ActiveGenerationAuth::new(Some(owner), start_epoch);
+        assert!(active.is_valid(true));
+
+        let (mut kv_run1, _) =
+            take_or_alloc_resident_kv_cache(Some(owner), true, &cfg).expect("run1 alloc");
+        kv_run1.record_token(0, 11);
+        let mut generated1 = alloc::vec::Vec::from(b"sensitive secret reply".as_slice());
+
+        // Adversarial transition: lock -> unlock while generation was in flight.
+        let _ = observe_auth_state_snapshot(1000, Some(std::UserLockState::Locked));
+        let _ = observe_auth_state_snapshot(1000, Some(std::UserLockState::Unlocked));
+
+        assert!(
+            !active.is_valid(true),
+            "in-flight generation must be invalidated after lock-then-unlock even if unlocked again"
+        );
+        let delivered1 = active.finish_kv_and_authorize_delivery(
+            true,
+            true,
+            kv_run1,
+            &mut generated1,
+        );
+        assert!(!delivered1, "response delivery must be refused after lock-then-unlock");
+        assert!(generated1.iter().all(|&b| b == 0), "generated bytes must be zeroed");
+
+        // Fresh turn with new epoch must see cold KV cache (no stale KV republished).
+        let fresh_epoch = current_auth_epoch();
+        let fresh_owner = KvCacheOwner {
+            model_handle: 700,
+            user_id: 1000,
+            principal_id: 12,
+            task_id: 34,
+            auth_epoch: fresh_epoch,
+        };
+        let (kv_fresh, reused_fresh) =
+            take_or_alloc_resident_kv_cache(Some(fresh_owner), true, &cfg).expect("fresh");
+        assert!(!reused_fresh);
+        assert!(kv_fresh.cached_tokens().is_empty());
+
+        // Scenario 2: User switch (1000 -> 1001 -> 1000) during active generation.
+        let active2 = ActiveGenerationAuth::new(Some(fresh_owner), fresh_epoch);
+        let mut kv_run2 = kv_fresh;
+        kv_run2.record_token(0, 22);
+        let mut generated2 = alloc::vec::Vec::from(b"another secret".as_slice());
+        let _ = observe_auth_state_snapshot(1001, Some(std::UserLockState::Unlocked));
+        let _ = observe_auth_state_snapshot(1000, Some(std::UserLockState::Unlocked));
+        assert!(!active2.is_valid(true));
+        assert!(!active2.finish_kv_and_authorize_delivery(true, true, kv_run2, &mut generated2));
+        assert!(generated2.iter().all(|&b| b == 0));
+
+        // Scenario 3: Logout (1000 -> 0 -> 1000) during active generation.
+        let epoch3 = current_auth_epoch();
+        let owner3 = KvCacheOwner {
+            model_handle: 700,
+            user_id: 1000,
+            principal_id: 12,
+            task_id: 34,
+            auth_epoch: epoch3,
+        };
+        let active3 = ActiveGenerationAuth::new(Some(owner3), epoch3);
+        let (mut kv_run3, _) =
+            take_or_alloc_resident_kv_cache(Some(owner3), true, &cfg).expect("run3");
+        kv_run3.record_token(0, 33);
+        let mut generated3 = alloc::vec::Vec::from(b"logout secret".as_slice());
+        let _ = observe_auth_state_snapshot(0, None);
+        let _ = observe_auth_state_snapshot(1000, Some(std::UserLockState::Unlocked));
+        assert!(!active3.is_valid(true));
+        assert!(!active3.finish_kv_and_authorize_delivery(true, true, kv_run3, &mut generated3));
+        assert!(generated3.iter().all(|&b| b == 0));
+
+        invalidate_resident_kv_cache();
+    }
+
+    #[test]
+    fn test_sync_search_documents_upserts_new_and_prunes_deleted_documents() {
+        let mut index = rag::RagIndex::new(true);
+        assert!(index.bind_neural_artifact([0x77u8; 32], 1, 2048, 55));
+
+        let mut embed = |text: &[u8]| -> Option<[i8; rag::RAG_VECTOR_DIM]> {
+            let mut v = [0i8; rag::RAG_VECTOR_DIM];
+            v[0] = (text.first().copied().unwrap_or(1) % 90) as i8 + 10;
+            Some(v)
+        };
+
+        let records_initial = [
+            std::content::DocumentRecord {
+                id: 1,
+                path: "/storage/notes/keep.txt",
+                mime: "text/plain",
+                provenance: "user",
+                length: 16,
+                mtime: 1,
+            },
+            std::content::DocumentRecord {
+                id: 2,
+                path: "/storage/notes/remove.txt",
+                mime: "text/plain",
+                provenance: "user",
+                length: 16,
+                mtime: 2,
+            },
+            std::content::DocumentRecord {
+                id: 3,
+                path: "/storage/photo.png",
+                mime: "image/png",
+                provenance: "user",
+                length: 1024,
+                mtime: 3,
+            },
+        ];
+
+        let mut read_doc = |path: &str, out: &mut [u8]| -> usize {
+            let bytes: &[u8] = match path {
+                "/storage/notes/keep.txt" => b"retained budget note",
+                "/storage/notes/remove.txt" => b"obsolete reminder note",
+                "/storage/notes/added.txt" => b"freshly added architecture note",
+                "/vault/excluded.txt" => b"must never be indexed",
+                _ => b"",
+            };
+            let n = bytes.len().min(out.len());
+            out[..n].copy_from_slice(&bytes[..n]);
+            n
+        };
+
+        assert!(sync_search_documents_from_records(
+            &mut index,
+            &records_initial,
+            2,
+            &mut read_doc,
+            &mut embed,
+        ));
+        assert!(index.has_document(b"/storage/notes/keep.txt"));
+        assert!(index.has_document(b"/storage/notes/remove.txt"));
+        assert!(!index.has_document(b"/storage/photo.png"));
+
+        // Second pass with identical records makes no changes.
+        assert!(!sync_search_documents_from_records(
+            &mut index,
+            &records_initial,
+            2,
+            &mut read_doc,
+            &mut embed,
+        ));
+
+        // Remove `remove.txt`, add `added.txt`, and list an excluded vault path.
+        let records_updated = [
+            records_initial[0],
+            std::content::DocumentRecord {
+                id: 4,
+                path: "/storage/notes/added.txt",
+                mime: "text/markdown",
+                provenance: "user",
+                length: 31,
+                mtime: 4,
+            },
+            std::content::DocumentRecord {
+                id: 5,
+                path: "/vault/excluded.txt",
+                mime: "text/plain",
+                provenance: "user",
+                length: 21,
+                mtime: 5,
+            },
+        ];
+        assert!(sync_search_documents_from_records(
+            &mut index,
+            &records_updated,
+            2,
+            &mut read_doc,
+            &mut embed,
+        ));
+        assert!(index.has_document(b"/storage/notes/keep.txt"));
+        assert!(!index.has_document(b"/storage/notes/remove.txt"));
+        assert!(index.has_document(b"/storage/notes/added.txt"));
+        assert!(!index.has_document(b"/vault/excluded.txt"));
     }
 }
 
