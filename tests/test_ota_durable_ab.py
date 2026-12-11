@@ -331,8 +331,8 @@ def _ota_geometry_faults(store: str, tool: str, python: str) -> list:
         return faults
     if base != 2048:
         faults.append(f"the OTA base is {base}, not 2048")
-    if sectors != 32 * 1024:
-        faults.append(f"the OTA slot size is {sectors}, not {32 * 1024}")
+    if sectors != 48 * 1024:
+        faults.append(f"the OTA slot size is {sectors}, not {48 * 1024}")
     if "pub const fn x86_phone_ota_region() -> Layout" not in store:
         faults.append("the crate no longer offers the platform's geometry as one constructor")
     # The host tool must read the crate's numbers, not carry its own.

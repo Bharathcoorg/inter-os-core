@@ -426,6 +426,20 @@ pub fn capability_policy(id: ServiceId, parent_id: TaskId) -> Result<Vec<Service
             // pipe is the separate consumer capability, which this service does not
             // hold, so it cannot take back what it handed out.
             policy.push(ServiceCapabilitySpec { cap_type: CapabilityType::ShmProducer, rights: Rights::WRITE, object_id: 0 });
+            // WHY read-only `SystemControl` on the user objects: `searchd` must verify
+            // that the bound user is active and unlocked (`UserLockState`) before
+            // serving private RAG retrieval, without holding `Rights::INVOKE` to
+            // lock, unlock, switch, or alter credentials.
+            policy.push(ServiceCapabilitySpec {
+                cap_type: CapabilityType::SystemControl,
+                rights: Rights::READ,
+                object_id: crate::syscall::user_control_object(crate::user::UserId::OWNER.0),
+            });
+            policy.push(ServiceCapabilitySpec {
+                cap_type: CapabilityType::SystemControl,
+                rights: Rights::READ,
+                object_id: crate::syscall::user_control_object(crate::user::UserId::GUEST.0),
+            });
         }
         ServiceId::Search => {
             policy.push(ServiceCapabilitySpec { cap_type: CapabilityType::FileSystemRead, rights: Rights::READ, object_id: 0 });
@@ -448,6 +462,20 @@ pub fn capability_policy(id: ServiceId, parent_id: TaskId) -> Result<Vec<Service
             // arrived. Producer only, and only over a channel this service
             // claims for the caller that asked.
             policy.push(ServiceCapabilitySpec { cap_type: CapabilityType::ShmProducer, rights: Rights::WRITE, object_id: 0 });
+            // WHY read-only `SystemControl` on the user objects: `searchd` must verify
+            // that the bound user is active and unlocked (`UserLockState`) before
+            // serving private RAG retrieval, without holding `Rights::INVOKE` to
+            // lock, unlock, switch, or alter credentials.
+            policy.push(ServiceCapabilitySpec {
+                cap_type: CapabilityType::SystemControl,
+                rights: Rights::READ,
+                object_id: crate::syscall::user_control_object(crate::user::UserId::OWNER.0),
+            });
+            policy.push(ServiceCapabilitySpec {
+                cap_type: CapabilityType::SystemControl,
+                rights: Rights::READ,
+                object_id: crate::syscall::user_control_object(crate::user::UserId::GUEST.0),
+            });
         }
         ServiceId::Agent => {
             policy.push(ServiceCapabilitySpec { cap_type: CapabilityType::FileSystemRead, rights: Rights::READ, object_id: 0 });
@@ -1718,6 +1746,21 @@ mod tests {
             resource_limits(ServiceId::Storage).max_address_space_bytes
                 < search.max_address_space_bytes,
             "the engine's budget must stay wider than a storage service's"
+        );
+    }
+
+    #[test]
+    fn search_service_can_read_user_lock_state_without_control_authority() {
+        let search = capability_policy(ServiceId::Search, TaskId(1)).expect("search policy");
+        let owner_obj = crate::syscall::user_control_object(crate::user::UserId::OWNER.0);
+        let owner_cap = search
+            .iter()
+            .find(|c| c.cap_type == CapabilityType::SystemControl && c.object_id == owner_obj)
+            .expect("search service must hold read-only lock-state authority for owner");
+        assert!(owner_cap.rights.contains(Rights::READ));
+        assert!(
+            !owner_cap.rights.contains(Rights::INVOKE),
+            "search service must not hold user-control INVOKE authority"
         );
     }
 

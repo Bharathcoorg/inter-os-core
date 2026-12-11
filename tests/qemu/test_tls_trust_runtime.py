@@ -692,7 +692,13 @@ def parse_window(window):
            "bytes": None, "trunc": None, "err": None, "doc_len": None,
            "lines": [log_line(l) for l in window], "crash": []}
     for index, line in enumerate(window):
-        if "Navigation target URL:" in line and index + 1 < len(window):
+        if "[BROWSER APP] Navigation target:" in line:
+            cleaned = log_line(line)
+            marker = "[BROWSER APP] Navigation target:"
+            pos = cleaned.find(marker)
+            if pos >= 0:
+                row["echoed_url"] = cleaned[pos + len(marker):].strip()[:128]
+        elif "Navigation target URL:" in line and index + 1 < len(window):
             row["echoed_url"] = log_line(window[index + 1])[:128]
     for line in window:
         if REFUSED in line:

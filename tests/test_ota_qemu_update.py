@@ -66,7 +66,7 @@ PRODUCTION_IMAGE = ROOT / "target" / "inter-os-bios.img"
 DEVELOPMENT_IMAGE = ROOT / "target" / "verify" / "e2e_acceptance" / "inter-os-bios-tls-dev.img"
 
 BASE_LBA = 2048
-SLOT_SECTORS = 32 * 1024
+SLOT_SECTORS = 48 * 1024
 
 PRODUCTION_ANSWER = "err=REFUSED"
 DEVELOPMENT_ANSWER = "System reboot requested"

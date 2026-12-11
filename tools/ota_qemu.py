@@ -52,7 +52,7 @@ LAUNCHER_MARKER = "[LAUNCHER] Step 5"
 # crate, and `tests/test_ota_durable_ab.py` pins these two values to
 # `interos_ota::store::X86_PHONE_OTA_BASE_LBA` and `X86_PHONE_OTA_SLOT_SECTORS`.
 OTA_BASE_LBA = 2048
-OTA_SLOT_SECTORS = 32 * 1024
+OTA_SLOT_SECTORS = 48 * 1024
 
 
 class OtaError(RuntimeError):

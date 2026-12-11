@@ -882,6 +882,31 @@ fn require_own_or_delegated_user(user_id: u32) -> Result<(), SyscallResult> {
     require_user_control_object(user_id)
 }
 
+/// Authorizes read-only lock-state queries for the caller's own account or a
+/// service holding `SystemControl` `READ` (or `INVOKE`) on `user_control_object(user_id)`.
+fn require_own_or_readable_user(user_id: u32) -> Result<(), SyscallResult> {
+    if caller_user_id() == Some(user_id) {
+        return Ok(());
+    }
+    let sched = SCHEDULER.lock();
+    let task = sched.current_task().ok_or(SyscallResult::PermissionDenied)?;
+    if task.id == TaskId(1)
+        || task.cap_table.authorize_object(
+            CapabilityType::SystemControl,
+            Rights::READ,
+            user_control_object(user_id),
+        )
+        || task.cap_table.authorize_object(
+            CapabilityType::SystemControl,
+            Rights::INVOKE,
+            user_control_object(user_id),
+        )
+    {
+        return Ok(());
+    }
+    Err(SyscallResult::PermissionDenied)
+}
+
 /// Whether the account `uid` is locked, as the KERNEL knows it.
 ///
 /// WHY the caller's flag is not consulted: `NotificationQuery` used to take
@@ -3876,7 +3901,7 @@ pub extern "C" fn sys_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
         107 => {
             // UserLockState: a1 = uid
             let Ok(target_uid) = u32::try_from(a1) else { return SyscallResult::InvalidArguments as i64; };
-            if let Err(e) = require_own_or_delegated_user(target_uid) { return e as i64; }
+            if let Err(e) = require_own_or_readable_user(target_uid) { return e as i64; }
             let mgr = crate::user::USER_MANAGER.lock();
             match mgr.get_lock_state(crate::user::UserId(target_uid)) {
                 Ok(crate::user::UserLockState::Unlocked) => 0,

@@ -7085,8 +7085,33 @@ impl BrowserApp {
         self.form_post_len = 0;
 
         let parsed = parse_uri(target);
-        // Do not emit full addresses: query strings may carry private tokens.
-        std::log("[BROWSER APP] Navigation requested").ok();
+        // Do not emit query strings, fragments, or userinfo: they may carry private tokens.
+        let stripped = target.split(|&b| b == b'?' || b == b'#').next().unwrap_or(b"");
+        let sanitized = if let Some(scheme_end) = stripped.windows(3).position(|w| w == b"://") {
+            let after_scheme = &stripped[scheme_end + 3..];
+            let authority_end = after_scheme.iter().position(|&b| b == b'/').unwrap_or(after_scheme.len());
+            if let Some(at_pos) = after_scheme[..authority_end].iter().position(|&b| b == b'@') {
+                // Omit userinfo@ from log line
+                &stripped[scheme_end + 3 + at_pos + 1..]
+            } else {
+                stripped
+            }
+        } else {
+            stripped
+        };
+        if let Ok(safe_url) = core::str::from_utf8(sanitized) {
+            let mut log_buf = [0u8; 288];
+            let prefix = b"[BROWSER APP] Navigation target: ";
+            let plen = prefix.len();
+            let ulen = safe_url.len().min(log_buf.len() - plen);
+            log_buf[..plen].copy_from_slice(prefix);
+            log_buf[plen..plen + ulen].copy_from_slice(&safe_url.as_bytes()[..ulen]);
+            if let Ok(msg) = core::str::from_utf8(&log_buf[..plen + ulen]) {
+                std::log(msg).ok();
+            }
+        } else {
+            std::log("[BROWSER APP] Navigation requested").ok();
+        }
 
         // WHY the address is judged before anything is requested: the
         // browser used to stand in `interos.tech` for an address that named

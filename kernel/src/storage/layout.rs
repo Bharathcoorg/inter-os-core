@@ -154,12 +154,12 @@ mod tests {
         // boot area, and the filesystem, the vault and the journal follow.
         let data = DeviceLayout::canonical(SIX_GIB_SECTORS).expect("a layout for the canonical disk");
         assert!(data.conflict_with(&region).is_some());
-        // WHY THE SIZE IS ASSERTED: the platform's OTA geometry is 16 MiB per
-        // slot, so the region is 33 MiB of the disk. A region that fitted
+        // WHY THE SIZE IS ASSERTED: the platform's OTA geometry is 24 MiB per
+        // slot, so the region is ~48 MiB of the disk. A region that fitted
         // inside the data disk's boot area would be a claim about a layout
         // nobody uses; this one is the geometry the host tool writes and the
         // guest reads, and it reaches past the boot area into the filesystem.
-        assert_eq!(region.end - region.start, 67_588 - 2048);
+        assert_eq!(region.end - region.start, 100_356 - 2048);
         assert!(region.end > BLOCK_FS_BASE_LBA);
     }
 

@@ -58,11 +58,11 @@ pub const SLOT_HEADER_MAGIC: [u8; 8] = *b"INTR_SLH";
 /// would overwrite it. One mebibyte of reserved space keeps the two apart.
 pub const X86_PHONE_OTA_BASE_LBA: u32 = 2048;
 
-/// The sectors reserved for one slot's image on the x86 QEMU phone (16 MiB).
+/// The sectors reserved for one slot's image on the x86 QEMU phone (24 MiB).
 ///
-/// WHY 16 MiB: it holds the phone's boot image with room to spare, and the
-/// QEMU journey that installs a second image writes a payload of this order.
-pub const X86_PHONE_OTA_SLOT_SECTORS: u32 = 32 * 1024;
+/// WHY 24 MiB: it holds the phone's boot image (~16.5 MiB) with room to spare,
+/// and the QEMU journey that installs a second image writes a payload of this order.
+pub const X86_PHONE_OTA_SLOT_SECTORS: u32 = 48 * 1024;
 
 /// Slot header format version.
 pub const SLOT_HEADER_VERSION: u32 = 1;

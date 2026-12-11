@@ -92,7 +92,7 @@ def test_host_helper_is_reference_and_media_writer_only():
     assert "def boot_slot_image(" not in src, "host helper must not boot host-selected slot images"
     assert '"select"' not in src, "host helper must not invoke ota-qemu-tool select"
     assert "OTA_BASE_LBA = 2048" in src
-    assert "OTA_SLOT_SECTORS = 32 * 1024" in src
+    assert "OTA_SLOT_SECTORS = 48 * 1024" in src
 
     sample_log = "\n".join([
         "[OTA] selected_slot=B version=2 digest=" + ("a" * 64) + " status=testing tries_left=2",

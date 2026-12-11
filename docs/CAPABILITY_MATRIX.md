@@ -193,12 +193,12 @@ does not mint them to that application.
 | `settings_set` | `fs.write` | `apps/browser/src/main.rs:3015` |
 | `log` | `serial.output` | `apps/browser/src/main.rs:4054` |
 | `dns_resolve` | `network.receive`, `network.send`, `network.socket` | `apps/browser/src/main.rs:4268` |
-| `app_launch` | `process.spawn`, `system.control` | `apps/browser/src/main.rs:13399` |
-| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/browser/src/main.rs:14031` |
-| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/browser/src/main.rs:14041` |
-| `event_poll` | `event.poll` | `apps/browser/src/main.rs:14076` |
-| `input_event_poll` | `event.poll` | `apps/browser/src/main.rs:14088` |
-| `net_recvfrom` | `network.receive` | `apps/browser/src/main.rs:14200` |
+| `app_launch` | `process.spawn`, `system.control` | `apps/browser/src/main.rs:13424` |
+| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/browser/src/main.rs:14056` |
+| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/browser/src/main.rs:14066` |
+| `event_poll` | `event.poll` | `apps/browser/src/main.rs:14101` |
+| `input_event_poll` | `event.poll` | `apps/browser/src/main.rs:14113` |
+| `net_recvfrom` | `network.receive` | `apps/browser/src/main.rs:14225` |
 
 **Declared but not exercised**: `CAP_CONTENT_INDEX`, `CAP_CONTENT_INTENT`
 
