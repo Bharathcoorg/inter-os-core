@@ -241,7 +241,15 @@ where
         let meta = *state.slot(slot);
         let verification = if meta.content_len == 0 {
             // Factory baseline slot (image lives on boot disk, not in OTA staging).
-            if meta.version == 0 || meta.version < min_floor.max(1) {
+            // A Testing (trial) slot must always carry a signed package; never
+            // permit content_len == 0 to bypass signature verification on a trial.
+            if meta.status != SlotStatus::Valid {
+                Err(SlotRefusal::NotAPackage)
+            } else if !constant_time_eq_32(&meta.content_digest, &[0u8; 32]) {
+                Err(SlotRefusal::PayloadLengthMismatch)
+            } else if meta.version == 0
+                || meta.version < min_floor.max(state.version_floor).max(1)
+            {
                 Err(SlotRefusal::AntiRollbackFloor)
             } else {
                 Ok(None)
@@ -335,13 +343,26 @@ pub fn confirm_trial_boot<D: OtaBlockDevice>(
         _ => return Err(OtaError::SlotNotBootable),
     }
 
-    if meta.content_len > 0 {
-        if verify_slot_payload_against_metadata(store.device_mut(), &layout, active, &meta).is_err()
-        {
-            let corrupted = mark_corrupted(&state, active);
-            let _ = store.save(&corrupted);
-            return Err(OtaError::SlotDigestMismatch);
-        }
+    if meta.content_len == 0 {
+        let corrupted = mark_corrupted(&state, active);
+        let _ = store.save(&corrupted);
+        return Err(OtaError::SlotContentMissing);
+    }
+
+    let alt = state.slot(active.alternate());
+    if meta.version == 0
+        || meta.version < state.version_floor.max(1)
+        || (alt.status == SlotStatus::Valid && meta.version <= alt.version)
+    {
+        let corrupted = mark_corrupted(&state, active);
+        let _ = store.save(&corrupted);
+        return Err(OtaError::AntiRollback);
+    }
+
+    if verify_slot_payload_against_metadata(store.device_mut(), &layout, active, &meta).is_err() {
+        let corrupted = mark_corrupted(&state, active);
+        let _ = store.save(&corrupted);
+        return Err(OtaError::SlotDigestMismatch);
     }
 
     let valid_state = promote_to_valid(&state, active);
@@ -563,7 +584,7 @@ where
         let policy = crate::crypto::signature_envelope::policy_for(
             crate::crypto::signature_envelope::ArtifactClass::BootImage,
         );
-        crate::crypto::signature_envelope::verify_package_envelope(
+        let report = crate::crypto::signature_envelope::verify_package_envelope(
             crate::crypto::signature_envelope::ArtifactClass::BootImage,
             &policy,
             &envelope,
@@ -571,6 +592,9 @@ where
             &manifest.publisher_key,
         )
         .map_err(|_| SlotRefusal::SignatureInvalid)?;
+        if report.level != interos_pqc::ProtectionLevel::Hybrid {
+            return Err(SlotRefusal::SignatureInvalid);
+        }
     }
 
     Ok(VerifiedPackageInfo {
@@ -1081,6 +1105,528 @@ mod tests {
                 );
             }
             other => panic!("unexpected outcome: {:?}", other),
+        }
+    }
+
+    struct BootTrustGuard {
+        ed_keys: alloc::vec::Vec<[u8; 32]>,
+        pq_keys: alloc::vec::Vec<[u8; 32]>,
+        revoked: alloc::vec::Vec<[u8; 32]>,
+    }
+
+    impl Drop for BootTrustGuard {
+        fn drop(&mut self) {
+            let mut reg = crate::package::revocation::REVOCATION_REGISTRY.lock();
+            for k in &self.ed_keys {
+                reg.trusted_update_keys.remove(k);
+            }
+            for k in &self.pq_keys {
+                reg.trusted_update_pq_keys.remove(k);
+            }
+            for k in &self.revoked {
+                reg.revoked_keys.remove(k);
+            }
+        }
+    }
+
+    fn build_hybrid_boot_package(
+        ed_key: &SigningKey,
+        pq_sk: &interos_pqc::SecretKey<{ interos_pqc::ML_DSA_65_SECRET_KEY_LEN }>,
+        pq_id: [u8; 32],
+        image: &[u8],
+        version: u32,
+    ) -> alloc::vec::Vec<u8> {
+        use interos_pqc::{
+            mldsa::ml_dsa_65_sign_deterministic, SignatureAlgorithm, SignatureEntry,
+            SignatureEnvelope,
+        };
+        let mut pkg = sign_package(ed_key, image, version);
+        let pubkey = ed_key.verifying_key().to_bytes();
+        let ed_key_id = crate::crypto::signature_envelope::key_id_for_ed25519_key(&pubkey);
+        let manifest = PackageManifest::decode(&pkg).unwrap();
+        let digest = crate::crypto::sha256::Sha256::digest(&manifest.signed_bytes());
+        let mut env = SignatureEnvelope {
+            payload_digest: digest,
+            entries: alloc::vec![
+                SignatureEntry {
+                    algorithm: SignatureAlgorithm::Ed25519,
+                    key_id: ed_key_id,
+                    signature: alloc::vec![0u8; 64],
+                },
+                SignatureEntry {
+                    algorithm: SignatureAlgorithm::MlDsa65,
+                    key_id: pq_id,
+                    signature: alloc::vec![0u8; interos_pqc::ML_DSA_65_SIGNATURE_LEN],
+                },
+            ],
+        };
+        let msg = env.signed_message();
+        env.entries[0].signature = ed_key.sign(&msg).to_bytes().to_vec();
+        env.entries[1].signature = ml_dsa_65_sign_deterministic(pq_sk, &msg, &[])
+            .expect("mldsa65 sign")
+            .as_slice()
+            .to_vec();
+        pkg.extend_from_slice(&env.to_bytes());
+        pkg
+    }
+
+    #[test]
+    fn boot_rejects_classical_only_slot_when_update_pq_root_is_provisioned() {
+        let _guard = crate::ota::tests::OTA_TEST_MUTEX.lock();
+        use interos_pqc::{mldsa::ml_dsa_65_keygen, SignatureAlgorithm};
+        use crate::package::revocation::{pq_key_id, PqTrustRoot, REVOCATION_REGISTRY};
+
+        let layout = test_layout();
+        let mut store =
+            BlockDeviceOtaStore::new(MemBlockDevice::new(layout.total_sectors() as usize), layout);
+
+        let key = SigningKey::from_bytes(&[0xA1u8; 32]);
+        let pubkey = key.verifying_key().to_bytes();
+        let (pq_pk, pq_sk) = ml_dsa_65_keygen(&[0xA2u8; 32]).expect("keygen");
+        let pq_id = pq_key_id(pq_pk.as_slice());
+
+        let _trust_guard = BootTrustGuard {
+            ed_keys: alloc::vec![pubkey],
+            pq_keys: alloc::vec![pq_id],
+            revoked: alloc::vec![],
+        };
+        {
+            let mut reg = REVOCATION_REGISTRY.lock();
+            reg.trusted_update_keys
+                .insert(pubkey, alloc::string::String::from("boot-ed-fallback"));
+            reg.trusted_update_pq_keys.insert(
+                pq_id,
+                PqTrustRoot {
+                    algorithm: SignatureAlgorithm::MlDsa65,
+                    public_key: pq_pk.as_slice().to_vec(),
+                    publisher: alloc::string::String::from("boot-pq-fallback"),
+                },
+            );
+        }
+
+        // Slot A: valid hybrid v1.
+        let hybrid_v1 = build_hybrid_boot_package(&key, &pq_sk, pq_id, b"hybrid-v1", 1);
+        store.write_slot(Slot::SlotA, &hybrid_v1).unwrap();
+        let mut state = OtaState::initial(1);
+        state.slot_a.content_len = hybrid_v1.len() as u32;
+        state.slot_a.content_digest = sha256(&hybrid_v1);
+
+        // Slot B: classical-only v2 (no IOSQ envelope) -> must fail closed and roll back.
+        let classical_v2 = sign_package(&key, b"classical-only-v2", 2);
+        store.write_slot(Slot::SlotB, &classical_v2).unwrap();
+        state = stage_candidate(
+            &state,
+            Slot::SlotB,
+            2,
+            classical_v2.len() as u32,
+            sha256(&classical_v2),
+        );
+        state = promote_to_testing(&state, Slot::SlotB);
+        store.save(&state).unwrap();
+
+        let dev = MemBlockDevice {
+            sectors: store.device().sectors.clone(),
+        };
+        match select_and_account_boot(dev, layout, 1, verify_ed25519, |k| *k == pubkey)
+            .expect("boot selection")
+        {
+            BootStageOutcome::Selected(sel) => {
+                assert_eq!(sel.slot, Slot::SlotA);
+                assert_eq!(sel.version, 1);
+                assert_eq!(
+                    sel.rolled_back_from,
+                    Some((
+                        Slot::SlotB,
+                        RollbackReason::VerificationFailed(SlotRefusal::SignatureInvalid)
+                    ))
+                );
+            }
+            other => panic!("unexpected outcome: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn boot_rejects_malformed_trailing_and_mismatched_boot_envelopes() {
+        let _guard = crate::ota::tests::OTA_TEST_MUTEX.lock();
+        use interos_pqc::{
+            mldsa::{ml_dsa_65_keygen, ml_dsa_65_sign_deterministic},
+            SignatureAlgorithm, SignatureEntry, SignatureEnvelope,
+        };
+        use crate::crypto::signature_envelope::key_id_for_ed25519_key;
+        use crate::package::revocation::{pq_key_id, PqTrustRoot, REVOCATION_REGISTRY};
+
+        let layout = test_layout();
+        let mut store =
+            BlockDeviceOtaStore::new(MemBlockDevice::new(layout.total_sectors() as usize), layout);
+
+        let key = SigningKey::from_bytes(&[0xB1u8; 32]);
+        let other_key = SigningKey::from_bytes(&[0xB2u8; 32]);
+        let pubkey = key.verifying_key().to_bytes();
+        let other_pubkey = other_key.verifying_key().to_bytes();
+        let (pq_pk, pq_sk) = ml_dsa_65_keygen(&[0xB3u8; 32]).expect("keygen");
+        let pq_id = pq_key_id(pq_pk.as_slice());
+
+        let _trust_guard = BootTrustGuard {
+            ed_keys: alloc::vec![pubkey, other_pubkey],
+            pq_keys: alloc::vec![pq_id],
+            revoked: alloc::vec![],
+        };
+        {
+            let mut reg = REVOCATION_REGISTRY.lock();
+            reg.trusted_update_keys
+                .insert(pubkey, alloc::string::String::from("boot-ed-1"));
+            reg.trusted_update_keys
+                .insert(other_pubkey, alloc::string::String::from("boot-ed-2"));
+            reg.trusted_update_pq_keys.insert(
+                pq_id,
+                PqTrustRoot {
+                    algorithm: SignatureAlgorithm::MlDsa65,
+                    public_key: pq_pk.as_slice().to_vec(),
+                    publisher: alloc::string::String::from("boot-pq-1"),
+                },
+            );
+        }
+
+        let hybrid_v1 = build_hybrid_boot_package(&key, &pq_sk, pq_id, b"hybrid-v1", 1);
+        store.write_slot(Slot::SlotA, &hybrid_v1).unwrap();
+        let mut base_state = OtaState::initial(1);
+        base_state.slot_a.content_len = hybrid_v1.len() as u32;
+        base_state.slot_a.content_digest = sha256(&hybrid_v1);
+
+        // Case 1: Trailing garbage bytes appended after a valid hybrid IOSQ envelope.
+        let mut trailing_garbage =
+            build_hybrid_boot_package(&key, &pq_sk, pq_id, b"hybrid-v2-trail", 2);
+        trailing_garbage.extend_from_slice(&[0xDE, 0xAD]);
+        store.write_slot(Slot::SlotB, &trailing_garbage).unwrap();
+        let s1 = promote_to_testing(
+            &stage_candidate(
+                &base_state,
+                Slot::SlotB,
+                2,
+                trailing_garbage.len() as u32,
+                sha256(&trailing_garbage),
+            ),
+            Slot::SlotB,
+        );
+        store.save(&s1).unwrap();
+        let dev1 = MemBlockDevice {
+            sectors: store.device().sectors.clone(),
+        };
+        match select_and_account_boot(dev1, layout, 1, verify_ed25519, |k| {
+            *k == pubkey || *k == other_pubkey
+        })
+        .unwrap()
+        {
+            BootStageOutcome::Selected(sel) => {
+                assert_eq!(sel.slot, Slot::SlotA);
+                assert_eq!(
+                    sel.rolled_back_from,
+                    Some((
+                        Slot::SlotB,
+                        RollbackReason::VerificationFailed(SlotRefusal::SignatureInvalid)
+                    ))
+                );
+            }
+            other => panic!("unexpected outcome: {:?}", other),
+        }
+
+        // Case 2: Classical-only IOSQ envelope (only Ed25519, missing ML-DSA-65).
+        let mut classical_env_pkg = sign_package(&key, b"hybrid-v2-cl-env", 2);
+        let manifest = PackageManifest::decode(&classical_env_pkg).unwrap();
+        let digest = crate::crypto::sha256::Sha256::digest(&manifest.signed_bytes());
+        let mut cl_env = SignatureEnvelope {
+            payload_digest: digest,
+            entries: alloc::vec![SignatureEntry {
+                algorithm: SignatureAlgorithm::Ed25519,
+                key_id: key_id_for_ed25519_key(&pubkey),
+                signature: alloc::vec![0u8; 64],
+            }],
+        };
+        let msg = cl_env.signed_message();
+        cl_env.entries[0].signature = key.sign(&msg).to_bytes().to_vec();
+        classical_env_pkg.extend_from_slice(&cl_env.to_bytes());
+        store.write_slot(Slot::SlotB, &classical_env_pkg).unwrap();
+        let s2 = promote_to_testing(
+            &stage_candidate(
+                &base_state,
+                Slot::SlotB,
+                2,
+                classical_env_pkg.len() as u32,
+                sha256(&classical_env_pkg),
+            ),
+            Slot::SlotB,
+        );
+        store.save(&s2).unwrap();
+        let dev2 = MemBlockDevice {
+            sectors: store.device().sectors.clone(),
+        };
+        match select_and_account_boot(dev2, layout, 1, verify_ed25519, |k| {
+            *k == pubkey || *k == other_pubkey
+        })
+        .unwrap()
+        {
+            BootStageOutcome::Selected(sel) => {
+                assert_eq!(sel.slot, Slot::SlotA);
+                assert_eq!(
+                    sel.rolled_back_from,
+                    Some((
+                        Slot::SlotB,
+                        RollbackReason::VerificationFailed(SlotRefusal::SignatureInvalid)
+                    ))
+                );
+            }
+            other => panic!("unexpected outcome: {:?}", other),
+        }
+
+        // Case 3: Envelope Ed25519 entry signed by a DIFFERENT trusted key (mismatching manifest.publisher_key).
+        let mut mismatched_pkg = sign_package(&key, b"hybrid-v2-wrong-ed", 2);
+        let manifest3 = PackageManifest::decode(&mismatched_pkg).unwrap();
+        let digest3 = crate::crypto::sha256::Sha256::digest(&manifest3.signed_bytes());
+        let mut mm_env = SignatureEnvelope {
+            payload_digest: digest3,
+            entries: alloc::vec![
+                SignatureEntry {
+                    algorithm: SignatureAlgorithm::Ed25519,
+                    key_id: key_id_for_ed25519_key(&other_pubkey),
+                    signature: alloc::vec![0u8; 64],
+                },
+                SignatureEntry {
+                    algorithm: SignatureAlgorithm::MlDsa65,
+                    key_id: pq_id,
+                    signature: alloc::vec![0u8; interos_pqc::ML_DSA_65_SIGNATURE_LEN],
+                },
+            ],
+        };
+        let msg3 = mm_env.signed_message();
+        mm_env.entries[0].signature = other_key.sign(&msg3).to_bytes().to_vec();
+        mm_env.entries[1].signature = ml_dsa_65_sign_deterministic(&pq_sk, &msg3, &[])
+            .unwrap()
+            .as_slice()
+            .to_vec();
+        mismatched_pkg.extend_from_slice(&mm_env.to_bytes());
+        store.write_slot(Slot::SlotB, &mismatched_pkg).unwrap();
+        let s3 = promote_to_testing(
+            &stage_candidate(
+                &base_state,
+                Slot::SlotB,
+                2,
+                mismatched_pkg.len() as u32,
+                sha256(&mismatched_pkg),
+            ),
+            Slot::SlotB,
+        );
+        store.save(&s3).unwrap();
+        let dev3 = MemBlockDevice {
+            sectors: store.device().sectors.clone(),
+        };
+        match select_and_account_boot(dev3, layout, 1, verify_ed25519, |k| {
+            *k == pubkey || *k == other_pubkey
+        })
+        .unwrap()
+        {
+            BootStageOutcome::Selected(sel) => {
+                assert_eq!(sel.slot, Slot::SlotA);
+                assert_eq!(
+                    sel.rolled_back_from,
+                    Some((
+                        Slot::SlotB,
+                        RollbackReason::VerificationFailed(SlotRefusal::SignatureInvalid)
+                    ))
+                );
+            }
+            other => panic!("unexpected outcome: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn boot_rejects_testing_slot_zero_len_bypass_and_baseline_nonzero_digest() {
+        let _guard = crate::ota::tests::OTA_TEST_MUTEX.lock();
+        let key = signing_key(23);
+        let pubkey = key.verifying_key().to_bytes();
+        let layout = test_layout();
+        let dev = setup_initial_v1(&key);
+
+        let mut store = BlockDeviceOtaStore::new(dev, layout);
+        let mut state = store.load().unwrap().unwrap();
+        // Stage a Testing slot claiming content_len == 0 (bypass attempt).
+        state = stage_candidate(&state, Slot::SlotB, 2, 0, [0u8; 32]);
+        state = promote_to_testing(&state, Slot::SlotB);
+        store.save(&state).unwrap();
+
+        let dev1 = MemBlockDevice {
+            sectors: store.device().sectors.clone(),
+        };
+        match select_and_account_boot(dev1, layout, 1, verify_ed25519, |k| *k == pubkey).unwrap() {
+            BootStageOutcome::Selected(sel) => {
+                assert_eq!(sel.slot, Slot::SlotA);
+                assert_eq!(
+                    sel.rolled_back_from,
+                    Some((
+                        Slot::SlotB,
+                        RollbackReason::VerificationFailed(SlotRefusal::NotAPackage)
+                    ))
+                );
+            }
+            other => panic!("unexpected outcome: {:?}", other),
+        }
+
+        // Valid factory baseline slot with content_len == 0 but non-zero content_digest must be refused.
+        let mut bad_baseline = OtaState::initial(1);
+        bad_baseline.slot_a.content_digest = [0xAAu8; 32];
+        store.save(&bad_baseline).unwrap();
+        let dev2 = MemBlockDevice {
+            sectors: store.device().sectors.clone(),
+        };
+        assert_eq!(
+            select_and_account_boot(dev2, layout, 1, verify_ed25519, |k| *k == pubkey).unwrap(),
+            BootStageOutcome::NoBootableSlot
+        );
+    }
+
+    #[test]
+    fn confirm_trial_boot_rejects_empty_content_and_anti_rollback_violation() {
+        let _guard = crate::ota::tests::OTA_TEST_MUTEX.lock();
+        let key = signing_key(29);
+        let layout = test_layout();
+        let dev = setup_initial_v1(&key);
+
+        // 1. Testing slot with content_len == 0 must fail with SlotContentMissing.
+        let mut store = BlockDeviceOtaStore::new(dev, layout);
+        let mut state = store.load().unwrap().unwrap();
+        state = stage_candidate(&state, Slot::SlotB, 2, 0, [0u8; 32]);
+        state = promote_to_testing(&state, Slot::SlotB);
+        store.save(&state).unwrap();
+
+        let dev1 = MemBlockDevice {
+            sectors: store.device().sectors.clone(),
+        };
+        assert_eq!(
+            confirm_trial_boot(dev1, layout),
+            Err(OtaError::SlotContentMissing)
+        );
+
+        // 2. Testing slot with version <= valid alternate slot (or < version_floor) must fail with AntiRollback.
+        let pkg_v1_b = sign_package(&key, b"interos-v1-replay", 1);
+        store.write_slot(Slot::SlotB, &pkg_v1_b).unwrap();
+        let mut s2 = OtaState::initial(1);
+        s2.slot_a.content_len = state.slot_a.content_len;
+        s2.slot_a.content_digest = state.slot_a.content_digest;
+        s2 = stage_candidate(
+            &s2,
+            Slot::SlotB,
+            1,
+            pkg_v1_b.len() as u32,
+            sha256(&pkg_v1_b),
+        );
+        s2 = promote_to_testing(&s2, Slot::SlotB);
+        store.save(&s2).unwrap();
+
+        let dev2 = MemBlockDevice {
+            sectors: store.device().sectors.clone(),
+        };
+        assert_eq!(confirm_trial_boot(dev2, layout), Err(OtaError::AntiRollback));
+    }
+
+    #[test]
+    fn boot_rejects_wrong_board_arch_and_tampered_inner_image() {
+        let _guard = crate::ota::tests::OTA_TEST_MUTEX.lock();
+        let key = signing_key(31);
+        let pubkey = key.verifying_key().to_bytes();
+        let layout = test_layout();
+        let dev = setup_initial_v1(&key);
+
+        let mut store = BlockDeviceOtaStore::new(dev, layout);
+        let base_state = store.load().unwrap().unwrap();
+
+        // 1. Wrong board.
+        let unsigned_board =
+            PackageManifest::for_image(b"img", BOARD_X86_QEMU_PHONE + 1, ARCH_X86_64, 2, pubkey);
+        let sig_board = key.sign(&unsigned_board.signed_bytes()).to_bytes();
+        let pkg_board = build_package(&unsigned_board.with_signature(sig_board), b"img");
+        store.write_slot(Slot::SlotB, &pkg_board).unwrap();
+        let s1 = promote_to_testing(
+            &stage_candidate(
+                &base_state,
+                Slot::SlotB,
+                2,
+                pkg_board.len() as u32,
+                sha256(&pkg_board),
+            ),
+            Slot::SlotB,
+        );
+        store.save(&s1).unwrap();
+        let dev1 = MemBlockDevice {
+            sectors: store.device().sectors.clone(),
+        };
+        match select_and_account_boot(dev1, layout, 1, verify_ed25519, |k| *k == pubkey).unwrap() {
+            BootStageOutcome::Selected(sel) => assert_eq!(
+                sel.rolled_back_from,
+                Some((
+                    Slot::SlotB,
+                    RollbackReason::VerificationFailed(SlotRefusal::WrongBoard)
+                ))
+            ),
+            other => panic!("unexpected: {:?}", other),
+        }
+
+        // 2. Wrong architecture.
+        let unsigned_arch =
+            PackageManifest::for_image(b"img", BOARD_X86_QEMU_PHONE, ARCH_X86_64 + 1, 2, pubkey);
+        let sig_arch = key.sign(&unsigned_arch.signed_bytes()).to_bytes();
+        let pkg_arch = build_package(&unsigned_arch.with_signature(sig_arch), b"img");
+        store.write_slot(Slot::SlotB, &pkg_arch).unwrap();
+        let s2 = promote_to_testing(
+            &stage_candidate(
+                &base_state,
+                Slot::SlotB,
+                2,
+                pkg_arch.len() as u32,
+                sha256(&pkg_arch),
+            ),
+            Slot::SlotB,
+        );
+        store.save(&s2).unwrap();
+        let dev2 = MemBlockDevice {
+            sectors: store.device().sectors.clone(),
+        };
+        match select_and_account_boot(dev2, layout, 1, verify_ed25519, |k| *k == pubkey).unwrap() {
+            BootStageOutcome::Selected(sel) => assert_eq!(
+                sel.rolled_back_from,
+                Some((
+                    Slot::SlotB,
+                    RollbackReason::VerificationFailed(SlotRefusal::WrongArchitecture)
+                ))
+            ),
+            other => panic!("unexpected: {:?}", other),
+        }
+
+        // 3. Corrupted inner image bytes (content_digest matches outer wrapper, inner image flipped).
+        let mut pkg_bad_img = sign_package(&key, b"interos-good-img", 2);
+        pkg_bad_img[PACKAGE_HEADER_LEN] ^= 0xFF;
+        store.write_slot(Slot::SlotB, &pkg_bad_img).unwrap();
+        let s3 = promote_to_testing(
+            &stage_candidate(
+                &base_state,
+                Slot::SlotB,
+                2,
+                pkg_bad_img.len() as u32,
+                sha256(&pkg_bad_img),
+            ),
+            Slot::SlotB,
+        );
+        store.save(&s3).unwrap();
+        let dev3 = MemBlockDevice {
+            sectors: store.device().sectors.clone(),
+        };
+        match select_and_account_boot(dev3, layout, 1, verify_ed25519, |k| *k == pubkey).unwrap() {
+            BootStageOutcome::Selected(sel) => assert_eq!(
+                sel.rolled_back_from,
+                Some((
+                    Slot::SlotB,
+                    RollbackReason::VerificationFailed(SlotRefusal::ImageDigestMismatch)
+                ))
+            ),
+            other => panic!("unexpected: {:?}", other),
         }
     }
 }

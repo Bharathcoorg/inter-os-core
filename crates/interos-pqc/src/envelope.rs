@@ -157,9 +157,22 @@ impl AlgorithmSet {
         self.0 == 0
     }
 
-    /// The number of algorithms in the set.
-    pub const fn len(self) -> u32 {
-        self.0.count_ones()
+    /// Whether `self` is a subset of `other`.
+    pub const fn is_subset_of(self, other: AlgorithmSet) -> bool {
+        (self.0 & !other.0) == 0
+    }
+
+    /// Whether the set contains at least one post-quantum algorithm.
+    pub const fn has_post_quantum(self) -> bool {
+        self.contains(SignatureAlgorithm::MlDsa65)
+            || self.contains(SignatureAlgorithm::SlhDsa128s)
+            || self.contains(SignatureAlgorithm::MlDsa87)
+    }
+
+    /// Whether the set contains at least one classical algorithm.
+    pub const fn has_classical(self) -> bool {
+        self.contains(SignatureAlgorithm::Ed25519)
+            || self.contains(SignatureAlgorithm::EcdsaP256Sha256)
     }
 }
 
@@ -213,10 +226,14 @@ pub enum SignatureError {
     UnknownAlgorithm,
     /// The envelope names the same algorithm twice.
     DuplicateAlgorithm,
+    /// A signature entry is empty.
+    EmptySignature,
     /// A signature is larger than the format allows.
     SignatureTooLong,
     /// The bytes continue past the end of the envelope.
     TrailingBytes,
+    /// The device policy is empty or inconsistent.
+    InvalidPolicy,
     /// The envelope carries an algorithm the device's policy does not permit.
     AlgorithmNotPermitted,
     /// The envelope does not carry an algorithm the device's policy requires.
@@ -238,8 +255,10 @@ impl SignatureError {
             SignatureError::BadAlgorithmCount => "the envelope names no algorithm or too many",
             SignatureError::UnknownAlgorithm => "the envelope names an algorithm this device does not know",
             SignatureError::DuplicateAlgorithm => "the envelope names one algorithm twice",
+            SignatureError::EmptySignature => "a signature entry is empty",
             SignatureError::SignatureTooLong => "a signature is larger than the format allows",
             SignatureError::TrailingBytes => "the bytes continue past the end of the envelope",
+            SignatureError::InvalidPolicy => "the device policy is empty or inconsistent",
             SignatureError::AlgorithmNotPermitted => "the envelope carries an algorithm this device does not permit",
             SignatureError::MissingRequiredAlgorithm => "the envelope is missing a signature this device requires",
             SignatureError::SignatureInvalid => "a required signature did not verify",
@@ -313,7 +332,10 @@ impl SignatureEnvelope {
         let mut entries: Vec<SignatureEntry> = Vec::new();
         let mut cursor = ENVELOPE_HEADER_LEN;
         for _ in 0..count {
-            if cursor + 2 + KEY_ID_LEN + 2 > bytes.len() {
+            let entry_hdr_end = cursor
+                .checked_add(2 + KEY_ID_LEN + 2)
+                .ok_or(SignatureError::TooShort)?;
+            if entry_hdr_end > bytes.len() {
                 return Err(SignatureError::TooShort);
             }
             let algorithm = match SignatureAlgorithm::from_id(u16::from_le_bytes([
@@ -328,14 +350,20 @@ impl SignatureEnvelope {
             cursor += 2 + KEY_ID_LEN;
             let signature_len = u16::from_le_bytes([bytes[cursor], bytes[cursor + 1]]) as usize;
             cursor += 2;
+            if signature_len == 0 {
+                return Err(SignatureError::EmptySignature);
+            }
             if signature_len > MAX_SIGNATURE_LEN {
                 return Err(SignatureError::SignatureTooLong);
             }
-            if cursor + signature_len > bytes.len() {
+            let sig_end = cursor
+                .checked_add(signature_len)
+                .ok_or(SignatureError::TooShort)?;
+            if sig_end > bytes.len() {
                 return Err(SignatureError::TooShort);
             }
-            let signature = bytes[cursor..cursor + signature_len].to_vec();
-            cursor += signature_len;
+            let signature = bytes[cursor..sig_end].to_vec();
+            cursor = sig_end;
             if entries
                 .iter()
                 .any(|entry| entry.algorithm == algorithm)
@@ -392,6 +420,28 @@ impl SignatureEnvelope {
         message
     }
 
+    /// Validates structural invariants on a `SignatureEnvelope` (including
+    /// envelopes constructed in memory rather than via `parse`).
+    pub fn validate(&self) -> Result<(), SignatureError> {
+        if self.entries.is_empty() || self.entries.len() > MAX_SIGNATURES {
+            return Err(SignatureError::BadAlgorithmCount);
+        }
+        let mut seen = AlgorithmSet::empty();
+        for entry in &self.entries {
+            if seen.contains(entry.algorithm) {
+                return Err(SignatureError::DuplicateAlgorithm);
+            }
+            seen.insert(entry.algorithm);
+            if entry.signature.is_empty() {
+                return Err(SignatureError::EmptySignature);
+            }
+            if entry.signature.len() > MAX_SIGNATURE_LEN {
+                return Err(SignatureError::SignatureTooLong);
+            }
+        }
+        Ok(())
+    }
+
     /// The algorithms the envelope carries.
     pub fn present_algorithms(&self) -> AlgorithmSet {
         let mut set = AlgorithmSet::empty();
@@ -432,6 +482,17 @@ impl SignaturePolicy {
         }
     }
 
+    /// Builds a validated policy, rejecting empty or inconsistent rules
+    /// (`required` empty or not a subset of `allowed`).
+    pub fn try_new(
+        required: &[SignatureAlgorithm],
+        allowed: &[SignatureAlgorithm],
+    ) -> Result<Self, SignatureError> {
+        let policy = Self::new(required, allowed);
+        policy.validate()?;
+        Ok(policy)
+    }
+
     /// A policy that accepts a classical Ed25519 signature and nothing else.
     pub const fn classical_only() -> Self {
         SignaturePolicy {
@@ -443,6 +504,10 @@ impl SignaturePolicy {
     /// A policy that requires one classical and one post-quantum signature,
     /// and permits the classical schemes the platform interoperates with.
     pub fn hybrid(classical: SignatureAlgorithm, post_quantum: SignatureAlgorithm) -> Self {
+        assert!(
+            classical.is_classical() && post_quantum.is_post_quantum(),
+            "hybrid policy requires one classical and one post-quantum algorithm"
+        );
         SignaturePolicy::new(
             &[classical, post_quantum],
             &[
@@ -454,6 +519,44 @@ impl SignaturePolicy {
                 SignatureAlgorithm::SlhDsa128s,
             ],
         )
+    }
+
+    /// Builds a validated hybrid policy, rejecting non-classical/non-PQ
+    /// combinations such as two classical algorithms.
+    pub fn try_hybrid(
+        classical: SignatureAlgorithm,
+        post_quantum: SignatureAlgorithm,
+    ) -> Result<Self, SignatureError> {
+        if !classical.is_classical() || !post_quantum.is_post_quantum() {
+            return Err(SignatureError::InvalidPolicy);
+        }
+        Ok(Self::hybrid(classical, post_quantum))
+    }
+
+    /// Builds a strict hybrid policy that requires `classical` and
+    /// `post_quantum` and refuses any additional algorithm in the envelope.
+    pub fn strict_hybrid(
+        classical: SignatureAlgorithm,
+        post_quantum: SignatureAlgorithm,
+    ) -> Result<Self, SignatureError> {
+        if !classical.is_classical() || !post_quantum.is_post_quantum() {
+            return Err(SignatureError::InvalidPolicy);
+        }
+        Ok(Self::new(&[classical, post_quantum], &[classical, post_quantum]))
+    }
+
+    /// Validates that the policy requires at least one algorithm and that every
+    /// required algorithm is also permitted.
+    pub const fn validate(&self) -> Result<(), SignatureError> {
+        if self.required.is_empty() || !self.required.is_subset_of(self.allowed) {
+            return Err(SignatureError::InvalidPolicy);
+        }
+        Ok(())
+    }
+
+    /// Whether this policy requires at least one post-quantum algorithm.
+    pub const fn requires_post_quantum(&self) -> bool {
+        self.required.has_post_quantum()
     }
 
     /// The algorithms that must verify.
@@ -479,7 +582,9 @@ impl SignaturePolicy {
         expected_digest: &[u8; DIGEST_LEN],
         verifier: &dyn SignatureVerifier,
     ) -> Result<ProtectionReport, SignatureError> {
-        if &envelope.payload_digest != expected_digest {
+        self.validate()?;
+        envelope.validate()?;
+        if !constant_time_eq_32(&envelope.payload_digest, expected_digest) {
             return Err(SignatureError::PayloadDigestMismatch);
         }
         for entry in &envelope.entries {
@@ -487,6 +592,7 @@ impl SignaturePolicy {
                 return Err(SignatureError::AlgorithmNotPermitted);
             }
         }
+        let message = envelope.signed_message();
         for algorithm in algorithm_list(self.required) {
             let Some(entry) = envelope
                 .entries
@@ -495,7 +601,6 @@ impl SignaturePolicy {
             else {
                 return Err(SignatureError::MissingRequiredAlgorithm);
             };
-            let message = envelope.signed_message();
             if !verifier.verify(algorithm, &entry.key_id, &message, &entry.signature) {
                 return Err(SignatureError::SignatureInvalid);
             }
@@ -510,6 +615,16 @@ impl SignaturePolicy {
             present: envelope.present_algorithms(),
         })
     }
+}
+
+/// Constant-time 32-byte equality check for payload digests.
+#[inline(never)]
+fn constant_time_eq_32(left: &[u8; DIGEST_LEN], right: &[u8; DIGEST_LEN]) -> bool {
+    let mut diff = 0u8;
+    for (a, b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
+    }
+    core::hint::black_box(diff) == 0
 }
 
 /// The algorithms in a set, in identifier order.
@@ -870,6 +985,212 @@ mod tests {
         assert_eq!(
             SignatureEnvelope::parse(&bytes).expect_err("an oversized signature"),
             SignatureError::SignatureTooLong
+        );
+    }
+
+    #[test]
+    fn empty_signature_and_excessive_count_and_high_flags_are_refused() {
+        // Empty signature entry (signature_len = 0) must be rejected.
+        let mut empty_sig = SignatureEnvelope {
+            payload_digest: [0x12u8; DIGEST_LEN],
+            entries: vec![SignatureEntry {
+                algorithm: SignatureAlgorithm::Ed25519,
+                key_id: [1u8; KEY_ID_LEN],
+                signature: Vec::new(),
+            }],
+        }
+        .to_bytes();
+        assert_eq!(
+            SignatureEnvelope::parse(&empty_sig).expect_err("empty signature must be refused"),
+            SignatureError::EmptySignature
+        );
+
+        // High-byte flag bits must also be rejected.
+        let mut high_flag = envelope_with(&[SignatureAlgorithm::Ed25519]).to_bytes();
+        high_flag[7] = 0x80;
+        assert_eq!(
+            SignatureEnvelope::parse(&high_flag).expect_err("high flag bit must be refused"),
+            SignatureError::BadFlags
+        );
+
+        // Algorithm count above MAX_SIGNATURES (4) must be rejected.
+        empty_sig[5] = (MAX_SIGNATURES + 1) as u8;
+        assert_eq!(
+            SignatureEnvelope::parse(&empty_sig).expect_err("count > MAX_SIGNATURES"),
+            SignatureError::BadAlgorithmCount
+        );
+    }
+
+    #[test]
+    fn malformed_policy_and_manual_malformed_envelope_are_refused() {
+        let valid_env = envelope_with(&[
+            SignatureAlgorithm::Ed25519,
+            SignatureAlgorithm::MlDsa65,
+        ]);
+
+        // Empty required set must never verify anything.
+        let empty_policy = SignaturePolicy::new(&[], &[SignatureAlgorithm::Ed25519]);
+        assert_eq!(
+            empty_policy.verify(&valid_env, &valid_env.payload_digest, &TestVerifier),
+            Err(SignatureError::InvalidPolicy)
+        );
+        assert_eq!(
+            SignaturePolicy::try_new(&[], &[SignatureAlgorithm::Ed25519]),
+            Err(SignatureError::InvalidPolicy)
+        );
+
+        // Required algorithm not in allowed set is inconsistent.
+        let inconsistent = SignaturePolicy::new(
+            &[SignatureAlgorithm::Ed25519, SignatureAlgorithm::MlDsa65],
+            &[SignatureAlgorithm::Ed25519],
+        );
+        assert_eq!(
+            inconsistent.verify(&valid_env, &valid_env.payload_digest, &TestVerifier),
+            Err(SignatureError::InvalidPolicy)
+        );
+
+        // Manually constructed envelope with duplicate algorithms or empty signature
+        // cannot bypass parser invariants when passed directly to verify().
+        let hybrid = SignaturePolicy::hybrid(
+            SignatureAlgorithm::Ed25519,
+            SignatureAlgorithm::MlDsa65,
+        );
+        let mut dup_env = valid_env.clone();
+        dup_env.entries.push(valid_env.entries[0].clone());
+        assert_eq!(
+            hybrid.verify(&dup_env, &dup_env.payload_digest, &TestVerifier),
+            Err(SignatureError::DuplicateAlgorithm)
+        );
+
+        let mut empty_entry_env = valid_env;
+        empty_entry_env.entries[1].signature.clear();
+        assert_eq!(
+            hybrid.verify(&empty_entry_env, &empty_entry_env.payload_digest, &TestVerifier),
+            Err(SignatureError::EmptySignature)
+        );
+    }
+
+    #[test]
+    fn try_hybrid_and_strict_hybrid_prevent_classical_fallback_and_extra_schemes() {
+        // try_hybrid rejects two classical or two PQ schemes or reversed order.
+        assert_eq!(
+            SignaturePolicy::try_hybrid(
+                SignatureAlgorithm::Ed25519,
+                SignatureAlgorithm::EcdsaP256Sha256,
+            ),
+            Err(SignatureError::InvalidPolicy)
+        );
+        assert_eq!(
+            SignaturePolicy::try_hybrid(
+                SignatureAlgorithm::MlDsa65,
+                SignatureAlgorithm::MlDsa87,
+            ),
+            Err(SignatureError::InvalidPolicy)
+        );
+        assert_eq!(
+            SignaturePolicy::try_hybrid(
+                SignatureAlgorithm::MlDsa65,
+                SignatureAlgorithm::Ed25519,
+            ),
+            Err(SignatureError::InvalidPolicy)
+        );
+
+        let strict = SignaturePolicy::strict_hybrid(
+            SignatureAlgorithm::Ed25519,
+            SignatureAlgorithm::MlDsa65,
+        )
+        .expect("strict hybrid policy constructs");
+        assert!(strict.requires_post_quantum());
+
+        // Strict hybrid accepts exact Ed25519 + ML-DSA-65.
+        let exact = envelope_with(&[
+            SignatureAlgorithm::Ed25519,
+            SignatureAlgorithm::MlDsa65,
+        ]);
+        assert_eq!(
+            strict
+                .verify(&exact, &exact.payload_digest, &TestVerifier)
+                .expect("exact hybrid verifies")
+                .level,
+            ProtectionLevel::Hybrid
+        );
+
+        // Strict hybrid refuses an extra unverified algorithm (e.g. SLH-DSA or ML-DSA-87).
+        let with_extra = envelope_with(&[
+            SignatureAlgorithm::Ed25519,
+            SignatureAlgorithm::MlDsa65,
+            SignatureAlgorithm::SlhDsa128s,
+        ]);
+        assert_eq!(
+            strict.verify(&with_extra, &with_extra.payload_digest, &TestVerifier),
+            Err(SignatureError::AlgorithmNotPermitted)
+        );
+    }
+
+    #[test]
+    fn slh_dsa_readiness_fails_closed_without_classical_fallback() {
+        struct FailSlhDsaVerifier;
+        impl SignatureVerifier for FailSlhDsaVerifier {
+            fn verify(
+                &self,
+                algorithm: SignatureAlgorithm,
+                key_id: &[u8; KEY_ID_LEN],
+                message: &[u8],
+                signature: &[u8],
+            ) -> bool {
+                if algorithm == SignatureAlgorithm::SlhDsa128s {
+                    return false;
+                }
+                TestVerifier.verify(algorithm, key_id, message, signature)
+            }
+        }
+
+        let policy = SignaturePolicy::hybrid(
+            SignatureAlgorithm::Ed25519,
+            SignatureAlgorithm::SlhDsa128s,
+        );
+        let classical_only = envelope_with(&[SignatureAlgorithm::Ed25519]);
+        assert_eq!(
+            policy.verify(&classical_only, &classical_only.payload_digest, &FailSlhDsaVerifier),
+            Err(SignatureError::MissingRequiredAlgorithm)
+        );
+
+        let with_slh = envelope_with(&[
+            SignatureAlgorithm::Ed25519,
+            SignatureAlgorithm::SlhDsa128s,
+        ]);
+        assert_eq!(
+            policy.verify(&with_slh, &with_slh.payload_digest, &FailSlhDsaVerifier),
+            Err(SignatureError::SignatureInvalid)
+        );
+    }
+
+    #[test]
+    fn key_id_and_signature_length_modifications_invalidate_envelope_signatures() {
+        let policy = SignaturePolicy::hybrid(
+            SignatureAlgorithm::Ed25519,
+            SignatureAlgorithm::MlDsa65,
+        );
+        let base = envelope_with(&[
+            SignatureAlgorithm::Ed25519,
+            SignatureAlgorithm::MlDsa65,
+        ]);
+
+        // Redirecting key_id in an entry header invalidates both signatures.
+        let mut swapped_key = base.clone();
+        swapped_key.entries[1].key_id[0] ^= 0x01;
+        assert_eq!(
+            policy.verify(&swapped_key, &swapped_key.payload_digest, &TestVerifier),
+            Err(SignatureError::SignatureInvalid)
+        );
+
+        // Changing signature length of ML-DSA-65 invalidates Ed25519 too because
+        // signed_message binds every entry header's length.
+        let mut resized = base;
+        resized.entries[1].signature.push(0x00);
+        assert_eq!(
+            policy.verify(&resized, &resized.payload_digest, &TestVerifier),
+            Err(SignatureError::SignatureInvalid)
         );
     }
 }
