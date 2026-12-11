@@ -109,6 +109,14 @@ pub struct PostedNotification {
     pub ongoing: bool,
 }
 
+/// Toast shown via `android.widget.Toast.show()` in `DalvikVmState`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShownToast {
+    pub toast_id: u32,
+    pub text: String,
+    pub duration: i32,
+}
+
 /// Result returned by a launched Activity via `Activity.setResult` and
 /// delivered to the caller's `onActivityResult(requestCode, resultCode, data)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -874,6 +882,59 @@ fn android_base64_decode(input: &[u8], flags: u32) -> Result<Vec<u8>, &'static s
     Ok(out)
 }
 
+/// Parses an Android `Color.parseColor` string (`#RRGGBB`, `#AARRGGBB`, or named color).
+fn android_parse_color(color_string: &str) -> Result<u32, &'static str> {
+    if let Some(hex) = color_string.strip_prefix('#') {
+        if hex.len() == 6 {
+            let rgb = u32::from_str_radix(hex, 16).map_err(|_| "Unknown color")?;
+            return Ok(0xFF00_0000 | rgb);
+        } else if hex.len() == 8 {
+            return u32::from_str_radix(hex, 16).map_err(|_| "Unknown color");
+        } else {
+            return Err("Unknown color");
+        }
+    }
+    if color_string.eq_ignore_ascii_case("black") {
+        Ok(0xFF00_0000)
+    } else if color_string.eq_ignore_ascii_case("darkgray") || color_string.eq_ignore_ascii_case("darkgrey") {
+        Ok(0xFF44_4444)
+    } else if color_string.eq_ignore_ascii_case("gray") || color_string.eq_ignore_ascii_case("grey") {
+        Ok(0xFF88_8888)
+    } else if color_string.eq_ignore_ascii_case("lightgray") || color_string.eq_ignore_ascii_case("lightgrey") {
+        Ok(0xFFCC_CCCC)
+    } else if color_string.eq_ignore_ascii_case("white") {
+        Ok(0xFFFF_FFFF)
+    } else if color_string.eq_ignore_ascii_case("red") {
+        Ok(0xFFFF_0000)
+    } else if color_string.eq_ignore_ascii_case("green") || color_string.eq_ignore_ascii_case("lime") {
+        Ok(0xFF00_FF00)
+    } else if color_string.eq_ignore_ascii_case("blue") {
+        Ok(0xFF00_00FF)
+    } else if color_string.eq_ignore_ascii_case("yellow") {
+        Ok(0xFFFF_FF00)
+    } else if color_string.eq_ignore_ascii_case("cyan") || color_string.eq_ignore_ascii_case("aqua") {
+        Ok(0xFF00_FFFF)
+    } else if color_string.eq_ignore_ascii_case("magenta") || color_string.eq_ignore_ascii_case("fuchsia") {
+        Ok(0xFFFF_00FF)
+    } else if color_string.eq_ignore_ascii_case("transparent") {
+        Ok(0x0000_0000)
+    } else if color_string.eq_ignore_ascii_case("maroon") {
+        Ok(0xFF80_0000)
+    } else if color_string.eq_ignore_ascii_case("navy") {
+        Ok(0xFF00_0080)
+    } else if color_string.eq_ignore_ascii_case("olive") {
+        Ok(0xFF80_8000)
+    } else if color_string.eq_ignore_ascii_case("purple") {
+        Ok(0xFF80_0080)
+    } else if color_string.eq_ignore_ascii_case("silver") {
+        Ok(0xFFC0_C0C0)
+    } else if color_string.eq_ignore_ascii_case("teal") {
+        Ok(0xFF00_8080)
+    } else {
+        Err("Unknown color")
+    }
+}
+
 /// Software square root using Newton-Raphson method for no_std targets.
 pub fn soft_sqrt(val: f64) -> f64 {
     if val < 0.0 || val.is_nan() {
@@ -1030,6 +1091,11 @@ pub enum ObjectPayload {
         first: u32,
         second: u32,
         third: u32,
+    },
+    Toast {
+        text: String,
+        duration: i32,
+        cancelled: bool,
     },
 }
 
@@ -1332,6 +1398,11 @@ impl DalvikObject {
             "Landroid/util/ArrayMap;" | "Landroidx/collection/ArrayMap;" => ObjectPayload::ArrayMap(Vec::new()),
             "Lkotlin/Pair;" => ObjectPayload::KotlinPair { first: 0, second: 0 },
             "Lkotlin/Triple;" => ObjectPayload::KotlinTriple { first: 0, second: 0, third: 0 },
+            "Landroid/widget/Toast;" => ObjectPayload::Toast {
+                text: String::new(),
+                duration: 0,
+                cancelled: false,
+            },
             desc if desc.contains("Exception") || desc.contains("Throwable") || desc.contains("Error") => {
                 ObjectPayload::Throwable { message: None, cause_id: None }
             }
@@ -1443,6 +1514,7 @@ impl DalvikObject {
             ObjectPayload::Cursor { authority, class_name, .. } => authority.len() + class_name.len(),
             ObjectPayload::Throwable { message, .. } => message.as_ref().map(|s| s.len()).unwrap_or(0),
             ObjectPayload::ArrayAdapter { items, .. } => items.iter().map(|s| s.len() + 24).sum(),
+            ObjectPayload::Toast { text, .. } => text.len(),
             _ => 0,
         };
         size
@@ -1576,6 +1648,7 @@ pub struct DalvikVmState {
     pub activity_result_code: i32,
     pub activity_result_data: Option<HostIntent>,
     pub posted_notifications: Vec<PostedNotification>,
+    pub shown_toasts: Vec<ShownToast>,
     pub notification_channels: BTreeSet<String>,
 }
 
@@ -1955,6 +2028,7 @@ impl DalvikVmState {
             activity_result_code: 0,
             activity_result_data: None,
             posted_notifications: Vec::new(),
+            shown_toasts: Vec::new(),
             notification_channels: BTreeSet::new(),
         }
     }
@@ -9574,6 +9648,233 @@ impl DalvikVmState {
                 }
                 _ => Err(DalvikVmError::UnsupportedFrameworkApi),
             },
+            "android/graphics/Color" => match method_name {
+                "parseColor" => {
+                    if arg_values.is_empty() {
+                        return Err(DalvikVmError::InvalidBytecode);
+                    }
+                    if arg_values[0] == 0
+                        && arg_registers
+                            .first()
+                            .and_then(|&r| self.string_registers.get(r))
+                            .and_then(|s| s.as_deref())
+                            .is_none()
+                    {
+                        return Err(self.throw_exception(
+                            "Ljava/lang/IllegalArgumentException;",
+                            Some("Unknown color"),
+                        ));
+                    }
+                    let color_str = self
+                        .resolve_arg_string(dex, arg_registers, arg_values, 0)
+                        .ok_or_else(|| {
+                            self.throw_exception(
+                                "Ljava/lang/IllegalArgumentException;",
+                                Some("Unknown color"),
+                            )
+                        })?;
+                    let color = android_parse_color(&color_str).map_err(|msg| {
+                        self.throw_exception("Ljava/lang/IllegalArgumentException;", Some(msg))
+                    })?;
+                    self.last_return_value = color;
+                    self.last_return_string = None;
+                    Ok(color)
+                }
+                "argb" => {
+                    if arg_values.len() < 4 {
+                        return Err(DalvikVmError::InvalidBytecode);
+                    }
+                    let color = ((arg_values[0] & 0xFF) << 24)
+                        | ((arg_values[1] & 0xFF) << 16)
+                        | ((arg_values[2] & 0xFF) << 8)
+                        | (arg_values[3] & 0xFF);
+                    self.last_return_value = color;
+                    self.last_return_string = None;
+                    Ok(color)
+                }
+                "rgb" => {
+                    if arg_values.len() < 3 {
+                        return Err(DalvikVmError::InvalidBytecode);
+                    }
+                    let color = 0xFF00_0000
+                        | ((arg_values[0] & 0xFF) << 16)
+                        | ((arg_values[1] & 0xFF) << 8)
+                        | (arg_values[2] & 0xFF);
+                    self.last_return_value = color;
+                    self.last_return_string = None;
+                    Ok(color)
+                }
+                "alpha" => {
+                    if arg_values.is_empty() {
+                        return Err(DalvikVmError::InvalidBytecode);
+                    }
+                    let c = (arg_values[0] >> 24) & 0xFF;
+                    self.last_return_value = c;
+                    self.last_return_string = None;
+                    Ok(c)
+                }
+                "red" => {
+                    if arg_values.is_empty() {
+                        return Err(DalvikVmError::InvalidBytecode);
+                    }
+                    let c = (arg_values[0] >> 16) & 0xFF;
+                    self.last_return_value = c;
+                    self.last_return_string = None;
+                    Ok(c)
+                }
+                "green" => {
+                    if arg_values.is_empty() {
+                        return Err(DalvikVmError::InvalidBytecode);
+                    }
+                    let c = (arg_values[0] >> 8) & 0xFF;
+                    self.last_return_value = c;
+                    self.last_return_string = None;
+                    Ok(c)
+                }
+                "blue" => {
+                    if arg_values.is_empty() {
+                        return Err(DalvikVmError::InvalidBytecode);
+                    }
+                    let c = arg_values[0] & 0xFF;
+                    self.last_return_value = c;
+                    self.last_return_string = None;
+                    Ok(c)
+                }
+                _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+            },
+            "android/widget/Toast" => match method_name {
+                "<init>" => {
+                    let receiver_id = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
+                    if receiver_id == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in Toast.<init>")));
+                    }
+                    if let Ok(obj) = self.get_object_mut(receiver_id) {
+                        obj.payload = ObjectPayload::Toast {
+                            text: String::new(),
+                            duration: 0,
+                            cancelled: false,
+                        };
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+                "makeText" => {
+                    if arg_values.len() < 3 {
+                        return Err(DalvikVmError::InvalidBytecode);
+                    }
+                    if arg_values[0] == 0 {
+                        return Err(self.throw_npe(Some("Null Context in Toast.makeText")));
+                    }
+                    let text = self
+                        .resolve_arg_string(dex, arg_registers, arg_values, 1)
+                        .or_else(|| self.resolve_resource_string(arg_values[1]))
+                        .unwrap_or_default();
+                    let duration = arg_values[2] as i32;
+                    let toast_id = self.allocate_object("Landroid/widget/Toast;")?;
+                    if let Ok(obj) = self.get_object_mut(toast_id) {
+                        obj.payload = ObjectPayload::Toast {
+                            text,
+                            duration,
+                            cancelled: false,
+                        };
+                    }
+                    self.last_return_value = toast_id;
+                    self.last_return_string = None;
+                    Ok(toast_id)
+                }
+                "setText" => {
+                    if arg_values.len() < 2 {
+                        return Err(DalvikVmError::InvalidBytecode);
+                    }
+                    let receiver_id = arg_values[0];
+                    if receiver_id == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in Toast.setText")));
+                    }
+                    let new_text = self
+                        .resolve_arg_string(dex, arg_registers, arg_values, 1)
+                        .or_else(|| self.resolve_resource_string(arg_values[1]))
+                        .unwrap_or_default();
+                    match &mut self.get_object_mut(receiver_id)?.payload {
+                        ObjectPayload::Toast { text, .. } => {
+                            *text = new_text;
+                        }
+                        _ => return Err(DalvikVmError::InvalidBytecode),
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+                "setDuration" => {
+                    if arg_values.len() < 2 {
+                        return Err(DalvikVmError::InvalidBytecode);
+                    }
+                    let receiver_id = arg_values[0];
+                    if receiver_id == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in Toast.setDuration")));
+                    }
+                    let new_dur = arg_values[1] as i32;
+                    match &mut self.get_object_mut(receiver_id)?.payload {
+                        ObjectPayload::Toast { duration, .. } => {
+                            *duration = new_dur;
+                        }
+                        _ => return Err(DalvikVmError::InvalidBytecode),
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+                "show" => {
+                    const MAX_SHOWN_TOASTS: usize = 64;
+                    const MAX_TOAST_TEXT_BYTES: usize = 512;
+                    let receiver_id = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
+                    if receiver_id == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in Toast.show")));
+                    }
+                    let (raw_text, duration) = match &mut self.get_object_mut(receiver_id)?.payload {
+                        ObjectPayload::Toast { text, duration, cancelled } => {
+                            *cancelled = false;
+                            (text.clone(), *duration)
+                        }
+                        _ => return Err(DalvikVmError::InvalidBytecode),
+                    };
+                    let mut bounded_text = String::new();
+                    for ch in raw_text.chars() {
+                        if bounded_text.len().saturating_add(ch.len_utf8()) > MAX_TOAST_TEXT_BYTES {
+                            break;
+                        }
+                        bounded_text.push(ch);
+                    }
+                    if self.shown_toasts.len() >= MAX_SHOWN_TOASTS {
+                        self.shown_toasts.remove(0);
+                    }
+                    self.shown_toasts.push(ShownToast {
+                        toast_id: receiver_id,
+                        text: bounded_text,
+                        duration,
+                    });
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+                "cancel" => {
+                    let receiver_id = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
+                    if receiver_id == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in Toast.cancel")));
+                    }
+                    match &mut self.get_object_mut(receiver_id)?.payload {
+                        ObjectPayload::Toast { cancelled, .. } => {
+                            *cancelled = true;
+                        }
+                        _ => return Err(DalvikVmError::InvalidBytecode),
+                    }
+                    self.shown_toasts.retain(|t| t.toast_id != receiver_id);
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+                _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+            },
             "android/util/Log" => match method_name {
                 "v" | "d" | "i" | "w" | "e" => {
                     if arg_values.len() < 2 {
@@ -15549,6 +15850,107 @@ mod tests {
         }
         assert_eq!(vm.captured_logs.len(), 64);
         assert!(vm.captured_logs.iter().all(|l| l.len() <= 512));
+    }
+
+    #[test]
+    fn test_vm_color_and_toast_positive() {
+        let dex_bytes = create_test_dex("Lorg/interos/Test;", "onCreate", "test");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+        let mut vm = DalvikVmState::new();
+
+        // 1. Color.parseColor: #RRGGBB, #AARRGGBB, and named colors
+        let s_rgb = vm.allocate_string("#1A2B3C").unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/graphics/Color;", "parseColor", &[0], &[s_rgb]).unwrap(),
+            0xFF1A_2B3C
+        );
+        let s_argb = vm.allocate_string("#801A2B3C").unwrap();
+        let parsed_argb = vm.dispatch_framework_method(&dex, "Landroid/graphics/Color;", "parseColor", &[0], &[s_argb]).unwrap();
+        assert_eq!(parsed_argb, 0x801A_2B3C);
+
+        let s_red = vm.allocate_string("RED").unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/graphics/Color;", "parseColor", &[0], &[s_red]).unwrap(),
+            0xFFFF_0000
+        );
+        let s_trans = vm.allocate_string("transparent").unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/graphics/Color;", "parseColor", &[0], &[s_trans]).unwrap(),
+            0x0000_0000
+        );
+
+        // Color.argb / rgb / alpha / red / green / blue
+        let c_argb = vm.dispatch_framework_method(&dex, "Landroid/graphics/Color;", "argb", &[0, 1, 2, 3], &[0x80, 0x1A, 0x2B, 0x3C]).unwrap();
+        assert_eq!(c_argb, 0x801A_2B3C);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/graphics/Color;", "rgb", &[0, 1, 2], &[0x1A, 0x2B, 0x3C]).unwrap(), 0xFF1A_2B3C);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/graphics/Color;", "alpha", &[0], &[c_argb]).unwrap(), 0x80);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/graphics/Color;", "red", &[0], &[c_argb]).unwrap(), 0x1A);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/graphics/Color;", "green", &[0], &[c_argb]).unwrap(), 0x2B);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/graphics/Color;", "blue", &[0], &[c_argb]).unwrap(), 0x3C);
+
+        // 2. Toast.makeText, setText, show, cancel
+        let ctx_id = vm.allocate_object("Landroid/app/Activity;").unwrap();
+        let msg1 = vm.allocate_string("Saved!").unwrap();
+        let toast_id = vm.dispatch_framework_method(&dex, "Landroid/widget/Toast;", "makeText", &[0, 1, 2], &[ctx_id, msg1, 1]).unwrap();
+        assert_ne!(toast_id, 0);
+        assert!(vm.shown_toasts.is_empty());
+
+        let msg2 = vm.allocate_string("Profile updated").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/Toast;", "setText", &[0, 1], &[toast_id, msg2]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/Toast;", "show", &[0], &[toast_id]).unwrap();
+        assert_eq!(vm.shown_toasts.len(), 1);
+        assert_eq!(vm.shown_toasts[0].toast_id, toast_id);
+        assert_eq!(vm.shown_toasts[0].text, "Profile updated");
+        assert_eq!(vm.shown_toasts[0].duration, 1);
+
+        vm.dispatch_framework_method(&dex, "Landroid/widget/Toast;", "cancel", &[0], &[toast_id]).unwrap();
+        assert!(vm.shown_toasts.is_empty());
+    }
+
+    #[test]
+    fn test_vm_color_and_toast_negative_and_bounds() {
+        let dex_bytes = create_test_dex("Lorg/interos/Test;", "onCreate", "test");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+        let mut vm = DalvikVmState::new();
+
+        // 1. Color.parseColor throws IllegalArgumentException on null, empty, bad length, or bad hex
+        for bad in [None, Some(""), Some("#12345"), Some("#GGGGGG"), Some("not_a_color")] {
+            let arg = match bad {
+                Some(s) => vm.allocate_string(s).unwrap(),
+                None => 0,
+            };
+            match vm.dispatch_framework_method(&dex, "Landroid/graphics/Color;", "parseColor", &[0], &[arg]) {
+                Err(DalvikVmError::UnhandledException(ex_id)) => {
+                    assert_eq!(vm.get_object(ex_id).unwrap().class_descriptor, "Ljava/lang/IllegalArgumentException;");
+                }
+                other => panic!("expected IllegalArgumentException for {:?}, got {:?}", bad, other),
+            }
+        }
+
+        // 2. Toast null Context / null receiver fails closed
+        let msg = vm.allocate_string("hi").unwrap();
+        assert!(matches!(
+            vm.dispatch_framework_method(&dex, "Landroid/widget/Toast;", "makeText", &[0, 1, 2], &[0, msg, 0]),
+            Err(DalvikVmError::UnhandledException(_))
+        ));
+        assert!(matches!(
+            vm.dispatch_framework_method(&dex, "Landroid/widget/Toast;", "show", &[0], &[0]),
+            Err(DalvikVmError::UnhandledException(_))
+        ));
+        assert!(matches!(
+            vm.dispatch_framework_method(&dex, "Landroid/widget/Toast;", "cancel", &[0], &[0]),
+            Err(DalvikVmError::UnhandledException(_))
+        ));
+
+        // 3. Toast bounds: max 64 shown_toasts and max 512 bytes per toast text
+        let ctx_id = vm.allocate_object("Landroid/app/Activity;").unwrap();
+        let long_msg = vm.allocate_string(&"t".repeat(1024)).unwrap();
+        for _ in 0..80 {
+            let tid = vm.dispatch_framework_method(&dex, "Landroid/widget/Toast;", "makeText", &[0, 1, 2], &[ctx_id, long_msg, 0]).unwrap();
+            vm.dispatch_framework_method(&dex, "Landroid/widget/Toast;", "show", &[0], &[tid]).unwrap();
+        }
+        assert_eq!(vm.shown_toasts.len(), 64);
+        assert!(vm.shown_toasts.iter().all(|t| t.text.len() <= 512));
     }
 
     #[test]
