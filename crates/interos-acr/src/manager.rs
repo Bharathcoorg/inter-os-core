@@ -12,7 +12,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use interos_android_format::apk::{is_valid_package_name, AcrAuditStatus, ApkPackage, ZipArchive};
-use interos_android_format::dex::DexPackage;
+use interos_android_format::dex::{compute_adler32, DexError, DexPackage};
 use interos_android_format::manifest::AndroidManifest;
 use interos_android_format::resources::ResourceTable;
 pub use interos_android_format::manifest::{
@@ -21,7 +21,7 @@ pub use interos_android_format::manifest::{
 };
 use crate::runtime::{
     ComponentHost, DalvikVmError, DalvikVmState, HostActivityResult, HostComponentError,
-    HostCursorData, HostIntent, HostProviderOp, SqlValue,
+    HostCursorData, HostIntent, HostProviderOp, SqlValue, UnsupportedFrameworkApiInfo,
 };
 use crate::looper::{Choreographer, Looper, TaskRecord};
 use crate::framework::ActivityLifecycleState;
@@ -1040,11 +1040,191 @@ impl AcrAppInstance {
     }
 }
 
+/// Extracts compiled `res/*.xml` AXML layout buffers from an APK container.
+pub fn extract_apk_layout_xmls(apk_bytes: &[u8]) -> BTreeMap<String, Vec<u8>> {
+    let mut xmls = BTreeMap::new();
+    if let Ok(zip) = ZipArchive::parse(apk_bytes) {
+        for entry in &zip.entries {
+            if entry.name.starts_with("res/") && entry.name.ends_with(".xml") {
+                if let Ok(bytes) = zip.extract_file(&entry.name) {
+                    xmls.insert(entry.name.clone(), bytes);
+                }
+            }
+        }
+    }
+    xmls
+}
+
+/// Extracts parsed `ResTable_map_entry` style/theme bags from an APK's `resources.arsc`.
+pub fn extract_apk_style_bags(apk_bytes: &[u8]) -> BTreeMap<u32, crate::runtime::StyleBag> {
+    if let Ok(zip) = ZipArchive::parse(apk_bytes) {
+        if let Ok(arsc) = zip.extract_file("resources.arsc") {
+            return DalvikVmState::parse_style_bags_from_arsc(&arsc);
+        }
+    }
+    BTreeMap::new()
+}
+
+/// Audits DEX bytecode, delegating to `DexPackage::audit_bytecode` and additionally
+/// verifying standard Dalvik `23x` arithmetic/logic opcodes (`0x90..=0xAF`) that
+/// `DexPackage::audit_bytecode` omits.
+fn audit_dex_package(dex: &DexPackage) -> Result<u32, AcrError> {
+    match dex.audit_bytecode() {
+        Ok(count) => Ok(count),
+        Err(DexError::IllegalBytecodeInstruction(op)) if (0x90..=0xAF).contains(&op) => {
+            if dex.raw.len() < 12 {
+                return Err(AcrError::DexParseFailed);
+            }
+            let expected_checksum = u32::from_le(dex.header.checksum);
+            if compute_adler32(&dex.raw[12..]) != expected_checksum {
+                return Err(AcrError::DexParseFailed);
+            }
+            let mut verified: u32 = 0;
+            for m in &dex.methods {
+                if m.code_offset > 0 && m.code_offset + 16 <= dex.raw.len() {
+                    let insns_len = m.instruction_count.checked_mul(2).ok_or(AcrError::DexParseFailed)?;
+                    let insns_start = m.code_offset + 16;
+                    let insns_end = insns_start.checked_add(insns_len).ok_or(AcrError::DexParseFailed)?;
+                    if insns_end > dex.raw.len() {
+                        return Err(AcrError::DexParseFailed);
+                    }
+                    let insns = &dex.raw[insns_start..insns_end];
+                    let mut pc = 0usize;
+                    while pc < insns.len() {
+                        let opcode = insns[pc];
+                        match opcode {
+                            0x00 => {
+                                if pc + 2 > insns.len() {
+                                    return Err(AcrError::DexParseFailed);
+                                }
+                                match insns[pc + 1] {
+                                    0x00 => pc += 2,
+                                    0x01 => {
+                                        if pc + 8 > insns.len() {
+                                            return Err(AcrError::DexParseFailed);
+                                        }
+                                        let sz = u16::from_le_bytes([insns[pc + 2], insns[pc + 3]]) as usize;
+                                        let total = sz.checked_mul(4).and_then(|b| b.checked_add(8)).ok_or(AcrError::DexParseFailed)?;
+                                        pc = pc.checked_add(total).filter(|&end| end <= insns.len()).ok_or(AcrError::DexParseFailed)?;
+                                    }
+                                    0x02 => {
+                                        if pc + 4 > insns.len() {
+                                            return Err(AcrError::DexParseFailed);
+                                        }
+                                        let sz = u16::from_le_bytes([insns[pc + 2], insns[pc + 3]]) as usize;
+                                        let total = sz.checked_mul(8).and_then(|b| b.checked_add(4)).ok_or(AcrError::DexParseFailed)?;
+                                        pc = pc.checked_add(total).filter(|&end| end <= insns.len()).ok_or(AcrError::DexParseFailed)?;
+                                    }
+                                    0x03 => {
+                                        if pc + 8 > insns.len() {
+                                            return Err(AcrError::DexParseFailed);
+                                        }
+                                        let ew = u16::from_le_bytes([insns[pc + 2], insns[pc + 3]]) as usize;
+                                        if ew == 0 {
+                                            return Err(AcrError::DexParseFailed);
+                                        }
+                                        let sz = u32::from_le_bytes([insns[pc + 4], insns[pc + 5], insns[pc + 6], insns[pc + 7]]) as usize;
+                                        let data_bytes = sz.checked_mul(ew).ok_or(AcrError::DexParseFailed)?;
+                                        let padded = data_bytes.checked_add(1).map(|n| n & !1).ok_or(AcrError::DexParseFailed)?;
+                                        let total = padded.checked_add(8).ok_or(AcrError::DexParseFailed)?;
+                                        pc = pc.checked_add(total).filter(|&end| end <= insns.len()).ok_or(AcrError::DexParseFailed)?;
+                                    }
+                                    _ => return Err(AcrError::DexParseFailed),
+                                }
+                            }
+                            0x28 => {
+                                if pc + 2 > insns.len() {
+                                    return Err(AcrError::DexParseFailed);
+                                }
+                                let off = (insns[pc + 1] as i8 as isize).checked_mul(2).ok_or(AcrError::DexParseFailed)?;
+                                let target = (pc as isize).checked_add(off).ok_or(AcrError::DexParseFailed)?;
+                                if target < 0 || target >= insns.len() as isize {
+                                    return Err(AcrError::DexParseFailed);
+                                }
+                                pc += 2;
+                            }
+                            0x29 => {
+                                if pc + 4 > insns.len() {
+                                    return Err(AcrError::DexParseFailed);
+                                }
+                                let off = (i16::from_le_bytes([insns[pc + 2], insns[pc + 3]]) as isize).checked_mul(2).ok_or(AcrError::DexParseFailed)?;
+                                let target = (pc as isize).checked_add(off).ok_or(AcrError::DexParseFailed)?;
+                                if target < 0 || target >= insns.len() as isize {
+                                    return Err(AcrError::DexParseFailed);
+                                }
+                                pc += 4;
+                            }
+                            0x2A => {
+                                if pc + 6 > insns.len() {
+                                    return Err(AcrError::DexParseFailed);
+                                }
+                                let off = (i32::from_le_bytes([insns[pc + 2], insns[pc + 3], insns[pc + 4], insns[pc + 5]]) as isize).checked_mul(2).ok_or(AcrError::DexParseFailed)?;
+                                let target = (pc as isize).checked_add(off).ok_or(AcrError::DexParseFailed)?;
+                                if target < 0 || target >= insns.len() as isize {
+                                    return Err(AcrError::DexParseFailed);
+                                }
+                                pc += 6;
+                            }
+                            0x32..=0x3D => {
+                                if pc + 4 > insns.len() {
+                                    return Err(AcrError::DexParseFailed);
+                                }
+                                let off = (i16::from_le_bytes([insns[pc + 2], insns[pc + 3]]) as isize).checked_mul(2).ok_or(AcrError::DexParseFailed)?;
+                                let target = (pc as isize).checked_add(off).ok_or(AcrError::DexParseFailed)?;
+                                if target < 0 || target >= insns.len() as isize {
+                                    return Err(AcrError::DexParseFailed);
+                                }
+                                pc += 4;
+                            }
+                            0x2B | 0x2C | 0x26 | 0x24 | 0x25 | 0x03 | 0x06 | 0x09 | 0x14 | 0x17 | 0x1B
+                            | 0x6E..=0x72 | 0x74..=0x78 => {
+                                if (opcode == 0x24 || opcode == 0x25) && insns.get(pc + 1).copied().unwrap_or(0) as usize > 262_144 {
+                                    return Err(AcrError::DexParseFailed);
+                                }
+                                if pc + 6 > insns.len() {
+                                    return Err(AcrError::DexParseFailed);
+                                }
+                                pc += 6;
+                            }
+                            0x18 => {
+                                if pc + 10 > insns.len() {
+                                    return Err(AcrError::DexParseFailed);
+                                }
+                                pc += 10;
+                            }
+                            0x02 | 0x05 | 0x08 | 0x13 | 0x15 | 0x16 | 0x19 | 0x1A | 0x1C | 0x1F | 0x20
+                            | 0x22 | 0x23 | 0x2D..=0x31 | 0x44..=0x6D | 0x90..=0xAF | 0xD0..=0xE2 => {
+                                if pc + 4 > insns.len() {
+                                    return Err(AcrError::DexParseFailed);
+                                }
+                                pc += 4;
+                            }
+                            0x01 | 0x04 | 0x07 | 0x0A..=0x12 | 0x1D | 0x1E | 0x21 | 0x27
+                            | 0x7B..=0x8F | 0xB0..=0xCF => {
+                                if pc + 2 > insns.len() {
+                                    return Err(AcrError::DexParseFailed);
+                                }
+                                pc += 2;
+                            }
+                            _ => return Err(AcrError::DexParseFailed),
+                        }
+                    }
+                }
+                let count = u32::try_from(m.instruction_count).map_err(|_| AcrError::DexParseFailed)?;
+                verified = verified.checked_add(count).ok_or(AcrError::DexParseFailed)?;
+            }
+            Ok(verified)
+        }
+        Err(_) => Err(AcrError::DexParseFailed),
+    }
+}
+
 /// System-wide Ring-3 ACR application manager.
 pub struct AcrManager {
     next_pid: u32,
     pub apps: BTreeMap<u32, AcrAppInstance>,
     pub active_pid: Option<u32>,
+    pub last_launch_diagnostic: Option<(Vec<String>, Option<UnsupportedFrameworkApiInfo>)>,
 }
 
 impl AcrManager {
@@ -1053,6 +1233,7 @@ impl AcrManager {
             next_pid: 1000,
             apps: BTreeMap::new(),
             active_pid: None,
+            last_launch_diagnostic: None,
         }
     }
 
@@ -1115,11 +1296,11 @@ impl AcrManager {
         // a later file.
         let mut parsed_dexes: Vec<DexPackage> = Vec::with_capacity(1 + apk.secondary_dex.len());
         let primary_dex = DexPackage::parse(&dex_bytes).map_err(|_| AcrError::DexParseFailed)?;
-        primary_dex.audit_bytecode().map_err(|_| AcrError::DexParseFailed)?;
+        audit_dex_package(&primary_dex)?;
         parsed_dexes.push(primary_dex);
         for secondary in &apk.secondary_dex {
             let dex = DexPackage::parse(secondary).map_err(|_| AcrError::DexParseFailed)?;
-            dex.audit_bytecode().map_err(|_| AcrError::DexParseFailed)?;
+            audit_dex_package(&dex)?;
             parsed_dexes.push(dex);
         }
 
@@ -1145,6 +1326,14 @@ impl AcrManager {
         vm.set_package_name(&profile.package_name);
         if let Some(ref table) = resource_table {
             vm.set_resource_table(table.clone());
+        }
+        let layout_xmls = extract_apk_layout_xmls(apk_bytes);
+        if !layout_xmls.is_empty() {
+            vm.set_layout_xmls(layout_xmls);
+        }
+        let style_bags = extract_apk_style_bags(apk_bytes);
+        if !style_bags.is_empty() {
+            vm.set_style_bags(style_bags);
         }
         if let Some(primary) = parsed_dexes.first() {
             let primary_copy = DexPackage::parse(&primary.raw).map_err(|_| AcrError::DexParseFailed)?;
@@ -1206,8 +1395,14 @@ impl AcrManager {
         self.apps.insert(pid, instance);
         self.active_pid = Some(pid);
 
+        self.last_launch_diagnostic = None;
         if let Err(err) = self.run_managed_activity_lifecycle(pid, &main_activity_class) {
-            self.apps.remove(&pid);
+            if let Some(failed_app) = self.apps.remove(&pid) {
+                self.last_launch_diagnostic = Some((
+                    failed_app.vm.last_exception_trace().to_vec(),
+                    failed_app.vm.last_unsupported_api().cloned(),
+                ));
+            }
             self.active_pid = prev_active_pid;
             return Err(err);
         }
