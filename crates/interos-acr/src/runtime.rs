@@ -2722,7 +2722,7 @@ impl DalvikVmState {
     }
 
     /// Allocates an actual VM-local object identity; IDs are never reused during this VM's life.
-    pub(crate) fn allocate_object(&mut self, class_descriptor: &str) -> Result<u32, DalvikVmError> {
+    pub fn allocate_object(&mut self, class_descriptor: &str) -> Result<u32, DalvikVmError> {
         let est_size = 64 + class_descriptor.len();
         if self.heap_used_bytes.saturating_add(est_size) > self.gc_trigger_threshold_bytes {
             self.gc_mark_and_sweep();

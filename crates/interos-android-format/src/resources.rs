@@ -111,6 +111,10 @@ impl StringPool {
             return Err(ResourceError::MalformedStringPool);
         }
 
+        if string_count == 0 {
+            return Ok((Self { strings: Vec::new() }, pool_data_end));
+        }
+
         let pool_data_start = offset
             .checked_add(strings_start)
             .ok_or(ResourceError::MalformedStringPool)?;
@@ -180,9 +184,7 @@ impl StringPool {
                 if end > pool_data_end {
                     return Err(ResourceError::MalformedStringPool);
                 }
-                core::str::from_utf8(&data[cur..end])
-                    .map(|s| Some(String::from(s)))
-                    .map_err(|_| ResourceError::MalformedStringPool)
+                decode_android_utf8(&data[cur..end]).map(Some)
             } else {
                 let len_hdr_end = abs_str_off
                     .checked_add(2)
@@ -251,6 +253,69 @@ impl StringPool {
     pub fn len(&self) -> usize {
         self.strings.len()
     }
+}
+
+/// Decodes an Android `resources.arsc` UTF-8 / Modified UTF-8 (CESU-8) string.
+///
+/// Fast-paths standard UTF-8; falls back to decoding CESU-8 surrogate pairs
+/// (used by AAPT2 for supplementary Unicode characters such as emoji) while
+/// still failing closed on truncated or invalid byte sequences.
+fn decode_android_utf8(bytes: &[u8]) -> Result<String, ResourceError> {
+    if let Ok(s) = core::str::from_utf8(bytes) {
+        return Ok(String::from(s));
+    }
+    let mut u16_units = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b0 = bytes[i];
+        if b0 < 0x80 {
+            u16_units.push(b0 as u16);
+            i += 1;
+        } else if (b0 & 0xE0) == 0xC0 {
+            if i + 1 >= bytes.len() || (bytes[i + 1] & 0xC0) != 0x80 {
+                return Err(ResourceError::MalformedStringPool);
+            }
+            let cp = (((b0 & 0x1F) as u32) << 6) | ((bytes[i + 1] & 0x3F) as u32);
+            if cp == 0 && b0 != 0xC0 {
+                return Err(ResourceError::MalformedStringPool);
+            }
+            u16_units.push(cp as u16);
+            i += 2;
+        } else if (b0 & 0xF0) == 0xE0 {
+            if i + 2 >= bytes.len()
+                || (bytes[i + 1] & 0xC0) != 0x80
+                || (bytes[i + 2] & 0xC0) != 0x80
+            {
+                return Err(ResourceError::MalformedStringPool);
+            }
+            let cp = (((b0 & 0x0F) as u32) << 12)
+                | (((bytes[i + 1] & 0x3F) as u32) << 6)
+                | ((bytes[i + 2] & 0x3F) as u32);
+            u16_units.push(cp as u16);
+            i += 3;
+        } else if (b0 & 0xF8) == 0xF0 {
+            if i + 3 >= bytes.len()
+                || (bytes[i + 1] & 0xC0) != 0x80
+                || (bytes[i + 2] & 0xC0) != 0x80
+                || (bytes[i + 3] & 0xC0) != 0x80
+            {
+                return Err(ResourceError::MalformedStringPool);
+            }
+            let cp = (((b0 & 0x07) as u32) << 18)
+                | (((bytes[i + 1] & 0x3F) as u32) << 12)
+                | (((bytes[i + 2] & 0x3F) as u32) << 6)
+                | ((bytes[i + 3] & 0x3F) as u32);
+            let ch = char::from_u32(cp).ok_or(ResourceError::MalformedStringPool)?;
+            let mut pair = [0u16; 2];
+            for unit in ch.encode_utf16(&mut pair) {
+                u16_units.push(*unit);
+            }
+            i += 4;
+        } else {
+            return Err(ResourceError::MalformedStringPool);
+        }
+    }
+    String::from_utf16(&u16_units).map_err(|_| ResourceError::MalformedStringPool)
 }
 
 /// A parsed resource entry within a package type.
@@ -948,6 +1013,33 @@ mod tests {
         assert_eq!(
             ResourceTable::parse(&bad_entry_arsc).unwrap_err(),
             ResourceError::MalformedChunk
+        );
+    }
+
+    #[test]
+    fn string_pool_handles_empty_pool_and_cesu8_surrogates() {
+        // 1. Empty string pool with strings_start == 0 (standard AAPT2 output when string_count == 0)
+        let mut empty_pool = [0u8; 28];
+        empty_pool[0..2].copy_from_slice(&RES_STRING_POOL_TYPE.to_le_bytes());
+        empty_pool[2..4].copy_from_slice(&28u16.to_le_bytes());
+        empty_pool[4..8].copy_from_slice(&28u32.to_le_bytes());
+        let (parsed_empty, consumed) = StringPool::parse(&empty_pool, 0).expect("empty pool parses");
+        assert_eq!(consumed, 28);
+        assert_eq!(parsed_empty.len(), 0);
+
+        // 2. UTF-8 pool containing AAPT2 CESU-8 surrogate pair for U+1F642 (SLIGHTLY SMILING FACE):
+        //    \xed\xa0\xbd\xed\xb9\x82
+        let cesu8 = [b'h', b'i', 0xED, 0xA0, 0xBD, 0xED, 0xB9, 0x82];
+        assert_eq!(decode_android_utf8(&cesu8).unwrap(), "hi\u{1F642}");
+
+        // 3. Truncated CESU-8 / invalid UTF-8 byte sequence fails closed.
+        assert_eq!(
+            decode_android_utf8(&[0xED, 0xA0]).unwrap_err(),
+            ResourceError::MalformedStringPool
+        );
+        assert_eq!(
+            decode_android_utf8(&[0xFF, 0xFE]).unwrap_err(),
+            ResourceError::MalformedStringPool
         );
     }
 }
