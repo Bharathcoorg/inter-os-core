@@ -4215,6 +4215,63 @@ impl KvCache {
         }
     }
 
+    /// Zeroes K and V rows for positions `start_pos..end_pos` across every
+    /// KV-owning layer.
+    fn zero_position_range(&mut self, start_pos: usize, end_pos: usize) {
+        let end = end_pos.min(self.seq_len);
+        let start = start_pos.min(end);
+        if start == end {
+            return;
+        }
+        for layer in 0..self.num_layers {
+            let kv_heads = self.geom.layer_kv_heads(layer);
+            let head_dim = self.geom.layer_head_dim(layer);
+            let pos_floats = kv_heads.saturating_mul(head_dim);
+            if pos_floats == 0 {
+                continue;
+            }
+            let Some(layer_start) = self.row_start(layer, 0, 0) else {
+                continue;
+            };
+            let Some(off_start) = start
+                .checked_mul(pos_floats)
+                .and_then(|n| layer_start.checked_add(n))
+            else {
+                continue;
+            };
+            let Some(off_end) = end
+                .checked_mul(pos_floats)
+                .and_then(|n| layer_start.checked_add(n))
+            else {
+                continue;
+            };
+            if off_end > self.k.len() || off_end > self.v.len() {
+                continue;
+            }
+            self.k[off_start..off_end].fill(0.0);
+            self.v[off_start..off_end].fill(0.0);
+        }
+    }
+
+    /// Truncates the valid KV-cache length to `new_len` positions and zeroes
+    /// vacated K/V tail rows (`new_len..old_len`) across every KV-owning layer.
+    pub fn truncate_to(&mut self, new_len: usize) {
+        let active = self.len.min(self.seq_len);
+        let clamped = new_len.min(active);
+        self.zero_position_range(clamped, active);
+        self.len = clamped;
+        if self.tokens.len() > clamped {
+            self.tokens.truncate(clamped);
+        }
+    }
+
+    /// Resets the cache to empty (`len = 0`) and zeroes all previously active
+    /// K/V rows so no stale turn activations remain.
+    pub fn reset_zeroing(&mut self) {
+        self.truncate_to(0);
+        self.tokens.clear();
+    }
+
     /// Returns the number of positions remaining before `seq_len` is reached.
     pub fn remaining_capacity(&self) -> usize {
         self.seq_len.saturating_sub(self.len)
@@ -4259,9 +4316,8 @@ impl KvCache {
                 self.k.copy_within(layer_start + drop_floats..layer_end, layer_start);
                 self.v.copy_within(layer_start + drop_floats..layer_end, layer_start);
             }
-            self.k[layer_start + keep_floats..layer_end].fill(0.0);
-            self.v[layer_start + keep_floats..layer_end].fill(0.0);
         }
+        self.zero_position_range(keep, active);
 
         self.len = keep;
         if self.tokens.len() == active {
@@ -5413,13 +5469,21 @@ pub fn generate_with_kv_cache_sampled(
     if prompt_tokens.len() > config.seq_len {
         return Err(InferenceError::ContextLengthExceeded);
     }
+    for &tok in prompt_tokens {
+        if tok as usize >= config.vocab_size {
+            return Err(InferenceError::TokenOutOfVocabulary(
+                tok,
+                config.vocab_size,
+            ));
+        }
+    }
     let prefill_len = prompt_tokens.len();
     let mut reuse_len = kv_cache.common_prefix_len(prompt_tokens);
     // Always run at least the final prompt token so `scratch.logits` is populated.
     if reuse_len == prefill_len && reuse_len > 0 {
         reuse_len -= 1;
     }
-    kv_cache.truncate(reuse_len);
+    kv_cache.truncate_to(reuse_len);
 
     for pos in reuse_len..prefill_len {
         if is_cancelled() {
@@ -10458,6 +10522,90 @@ pub mod tests {
         assert!(cache.cached_tokens().is_empty());
         assert!(cache.k.iter().chain(cache.v.iter()).all(|&v| v == 0.0));
         assert_eq!(cache.evict_oldest(1), 0);
+    }
+
+    #[test]
+    fn test_kv_cache_truncate_to_and_reset_zeroing_preserve_prefix_and_clear_tail() {
+        let mut config = ModelConfig::default_test_config();
+        config.num_layers = 2;
+        config.seq_len = 4;
+        config.num_kv_heads = 2;
+        config.head_dim = 4;
+        let mut cache = KvCache::new(&config).unwrap();
+
+        for pos in 0..3usize {
+            let val = (pos + 1) as f32;
+            for layer in 0..2 {
+                for head in 0..2 {
+                    cache.write(layer, pos, head, &[val; 4], &[-val; 4]).unwrap();
+                }
+            }
+            cache.record_token(pos, 50 + pos as u32);
+        }
+
+        // Truncating past active length is a safe no-op.
+        cache.truncate_to(99);
+        assert_eq!(cache.len, 3);
+        assert_eq!(cache.cached_tokens(), &[50, 51, 52]);
+
+        // Truncating to 1 preserves pos 0 and zeroes positions 1..3.
+        cache.truncate_to(1);
+        assert_eq!(cache.len, 1);
+        assert_eq!(cache.cached_tokens(), &[50]);
+        assert_eq!(cache.k_row(0, 0, 0).unwrap(), &[1.0; 4]);
+        assert_eq!(cache.k_row(1, 1, 1).unwrap(), &[0.0; 4]);
+        assert_eq!(cache.v_row(1, 2, 0).unwrap(), &[0.0; 4]);
+
+        // reset_zeroing clears pos 0 as well.
+        cache.reset_zeroing();
+        assert_eq!(cache.len, 0);
+        assert!(cache.cached_tokens().is_empty());
+        assert!(cache.k.iter().chain(cache.v.iter()).all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn test_generate_with_kv_cache_rejects_out_of_vocab_prompt_without_mutating_cache() {
+        let fixture = LittleModel::new();
+        let config = LittleModel::config();
+        let blocks = [Some(fixture.layer())];
+        let model = fixture.weights(&blocks);
+        let (mut scratch, mut kv_cache) = fit(&config);
+
+        let prompt = [crate::tokenizer::TOKEN_BOS, 261];
+        let gen1 = generate_with_kv_cache(
+            &prompt,
+            &model,
+            &config,
+            &mut kv_cache,
+            &mut scratch,
+            1,
+            0.0,
+            &|| false,
+            |_| true,
+        )
+        .expect("initial turn succeeds");
+        assert!(gen1 > 0);
+        let saved_len = kv_cache.len;
+        let saved_tokens = kv_cache.cached_tokens().to_vec();
+
+        // Negative: an out-of-vocab token in a follow-up prompt must fail before
+        // truncating or overwriting the existing KV cache.
+        let bad_prompt = [crate::tokenizer::TOKEN_BOS, config.vocab_size as u32];
+        let err = generate_with_kv_cache(
+            &bad_prompt,
+            &model,
+            &config,
+            &mut kv_cache,
+            &mut scratch,
+            1,
+            0.0,
+            &|| false,
+            |_| true,
+        )
+        .unwrap_err();
+        assert!(matches!(err, InferenceError::TokenOutOfVocabulary(_, _)));
+        assert_eq!(kv_cache.len, saved_len);
+        assert_eq!(kv_cache.cached_tokens(), saved_tokens.as_slice());
     }
 
     #[test]
