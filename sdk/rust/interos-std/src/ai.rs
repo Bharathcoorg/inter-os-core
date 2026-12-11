@@ -88,6 +88,18 @@ pub const SERVICE_KEYSTORE: u8 = 16;
 /// Virtual TaskId used to route IPC directly to the keystore service (Service #16).
 pub const SERVICE_KEYSTORE_TASK_ID: u64 = 0xFFFF_0010;
 
+/// The service id the platform's audio manager answers to.
+pub const SERVICE_AUDIO: u8 = crate::audio::SERVICE_AUDIO;
+
+/// Virtual TaskId used to route IPC directly to the audio service (`audiod`, Service #7).
+pub const SERVICE_AUDIO_TASK_ID: u64 = crate::audio::SERVICE_AUDIO_TASK_ID;
+
+/// The service id the platform's voice / speech service answers to.
+pub const SERVICE_VOICE: u8 = crate::audio::SERVICE_VOICE;
+
+/// Virtual TaskId used to route IPC directly to the voice service (`voiced`, Service #15).
+pub const SERVICE_VOICE_TASK_ID: u64 = crate::audio::SERVICE_VOICE_TASK_ID;
+
 /// Virtual TaskId used to route IPC directly to the storage service (Service #3).
 ///
 /// WHY the storage service and not the inference service writes a model file:
@@ -226,6 +238,21 @@ pub const MSG_TYPE_TOOL_EXEC: u32 = 0x544F_4F4C;
 
 /// IPC message type for resolving semantic ModelRole to configured model artifact: `0x524F_4C45` (ASCII `b"ROLE"`).
 pub const MSG_TYPE_ROLE_RESOLVE: u32 = 0x524F_4C45;
+
+/// IPC message type for Whisper streaming speech recognition (`b"VASR"`).
+pub const MSG_TYPE_VOICE_ASR: u32 = crate::audio::MSG_TYPE_VOICE_ASR;
+
+/// IPC message type for Kokoro streaming speech synthesis (`b"VTTS"`).
+pub const MSG_TYPE_VOICE_TTS: u32 = crate::audio::MSG_TYPE_VOICE_TTS;
+
+/// IPC message type for voice activity detection probes and state notices (`b"VVAD"`).
+pub const MSG_TYPE_VOICE_VAD: u32 = crate::audio::MSG_TYPE_VOICE_VAD;
+
+/// IPC message type for live microphone PCM16 audio capture control and chunks (`b"ACAP"`).
+pub const MSG_TYPE_AUDIO_CAPTURE: u32 = crate::audio::MSG_TYPE_AUDIO_CAPTURE;
+
+/// IPC message type for audio playback / stream control notices (`b"APLY"`).
+pub const MSG_TYPE_AUDIO_PLAYBACK: u32 = crate::audio::MSG_TYPE_AUDIO_PLAYBACK;
 
 /// Status code: Success.
 pub const STATUS_SUCCESS: u32 = 0;

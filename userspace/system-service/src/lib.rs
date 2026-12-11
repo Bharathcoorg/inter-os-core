@@ -37,6 +37,7 @@ pub mod inference;
 pub mod model_ops;
 pub mod rag;
 pub mod tokenizer;
+pub mod voice;
 pub mod weights;
 
 /// The device's monotonic clock, in milliseconds, or `None` where there is no
@@ -295,6 +296,10 @@ pub use rag::{
     compute_chunk_id, format_rag_prompt, RagChunk, RagIndex, RagMatch, MAX_CHUNK_TEXT_LEN,
     MAX_DOC_PATH_LEN, MAX_RAG_CHUNKS, PATH_SEARCH_INDEX_DATA, PATH_SEARCH_INDEX_STORAGE,
     RAG_INDEX_MAGIC, RAG_INDEX_VERSION, RAG_VECTOR_DIM, STORAGE_SEARCH_DIRS,
+};
+pub use voice::{
+    handle_audio_capture_ipc, handle_voice_asr_ipc, handle_voice_ipc, handle_voice_tts_ipc,
+    run_voice, KernelVoicePlatform, VoicePlatform, VoiceServiceState,
 };
 pub use tokenizer::{
     FileTokenizer, TOKEN_BOS, TOKEN_EOS, TOKEN_PAD, TOKEN_UNK,

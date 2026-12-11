@@ -2032,5 +2032,122 @@ mod tests {
         }
         assert!(register_init_task(TaskId(1)).is_err());
     }
+
+    #[test]
+    fn audio_service_holds_minimal_least_privilege_capabilities() {
+        let policy = capability_policy(ServiceId::Audio, TaskId(1)).expect("audio policy");
+
+        assert!(
+            policy.iter().any(|c| c.cap_type == CapabilityType::SystemControl
+                && c.object_id == SERVICE_AUDIO_CONTROL_OBJECT
+                && c.rights == Rights::INVOKE),
+            "audiod must hold scoped audio control object with INVOKE"
+        );
+        assert!(
+            policy.iter().any(|c| c.cap_type == CapabilityType::AudioStream
+                && c.rights == (Rights::READ | Rights::WRITE)
+                && c.object_id == 0),
+            "audiod must hold AudioStream READ|WRITE for PCM output"
+        );
+        assert!(
+            policy.iter().any(|c| c.cap_type == CapabilityType::IpcReceive
+                && c.rights.contains(Rights::READ)),
+            "audiod must hold IpcReceive"
+        );
+
+        for denied in [
+            CapabilityType::IpcSend,
+            CapabilityType::FileSystemRead,
+            CapabilityType::FileSystemWrite,
+            CapabilityType::MemoryHeap,
+            CapabilityType::VoiceService,
+            CapabilityType::AudioCapture,
+            CapabilityType::ProcessSpawn,
+            CapabilityType::ProcessKill,
+            CapabilityType::ShmProducer,
+            CapabilityType::ShmConsumer,
+            CapabilityType::StorageRawBlock,
+            CapabilityType::CryptoEntropyRead,
+            CapabilityType::OtaManagement,
+            CapabilityType::InferenceService,
+            CapabilityType::SearchService,
+            CapabilityType::AgentTask,
+        ] {
+            assert!(
+                !policy.iter().any(|c| c.cap_type == denied),
+                "audiod must not be granted {:?}",
+                denied
+            );
+        }
+    }
+
+    #[test]
+    fn voice_service_holds_minimal_least_privilege_capabilities() {
+        let policy = capability_policy(ServiceId::Voice, TaskId(1)).expect("voice policy");
+
+        assert!(
+            policy.iter().any(|c| c.cap_type == CapabilityType::AudioStream
+                && c.rights == (Rights::READ | Rights::WRITE)
+                && c.object_id == 0),
+            "voiced must hold AudioStream READ|WRITE for Kokoro TTS playback"
+        );
+        assert!(
+            policy.iter().any(|c| c.cap_type == CapabilityType::AudioCapture
+                && c.rights == (Rights::READ | Rights::INVOKE)
+                && c.object_id == 0),
+            "voiced must hold AudioCapture READ|INVOKE for Whisper microphone capture"
+        );
+        assert!(
+            policy.iter().any(|c| c.cap_type == CapabilityType::IpcSend
+                && c.rights == Rights::WRITE),
+            "voiced must hold IpcSend WRITE to reply to voice callers"
+        );
+        assert!(
+            policy.iter().any(|c| c.cap_type == CapabilityType::VoiceService
+                && c.rights == (Rights::READ | Rights::WRITE | Rights::INVOKE)
+                && c.object_id == 0),
+            "voiced must hold VoiceService authority"
+        );
+        assert!(
+            policy.iter().any(|c| c.cap_type == CapabilityType::IpcReceive
+                && c.rights.contains(Rights::READ)),
+            "voiced must hold IpcReceive"
+        );
+
+        for denied in [
+            CapabilityType::FileSystemRead,
+            CapabilityType::FileSystemWrite,
+            CapabilityType::MemoryHeap,
+            CapabilityType::SystemControl,
+            CapabilityType::ProcessSpawn,
+            CapabilityType::ProcessKill,
+            CapabilityType::ShmProducer,
+            CapabilityType::ShmConsumer,
+            CapabilityType::StorageRawBlock,
+            CapabilityType::CryptoEntropyRead,
+            CapabilityType::OtaManagement,
+            CapabilityType::InferenceService,
+            CapabilityType::SearchService,
+            CapabilityType::AgentTask,
+        ] {
+            assert!(
+                !policy.iter().any(|c| c.cap_type == denied),
+                "voiced must not be granted {:?}",
+                denied
+            );
+        }
+    }
+
+    #[test]
+    fn boot_profiles_include_audio_and_keep_voice_out_of_always_on_sets() {
+        let base = declared_services(BootProfile::OsOnly);
+        let agents = declared_services(BootProfile::Agents);
+
+        assert!(base.contains(&ServiceId::Audio));
+        assert!(agents.contains(&ServiceId::Audio));
+        assert!(!base.contains(&ServiceId::Voice));
+        assert!(!AI_SERVICES.contains(&ServiceId::Voice));
+        assert!(!agents.contains(&ServiceId::Voice));
+    }
 }
 
