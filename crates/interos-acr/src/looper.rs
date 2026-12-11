@@ -81,6 +81,25 @@ impl MessageQueue {
         before - self.messages.len()
     }
 
+    pub fn has_handler_messages(&self, handler: u32, what: u32) -> bool {
+        self.messages
+            .iter()
+            .any(|m| m.target_handler_id == handler && m.what == what && m.obj_id == 0)
+    }
+
+    pub fn remove_handler_callbacks(&mut self, handler: u32, runnable_id: u32) -> usize {
+        let before = self.messages.len();
+        self.messages
+            .retain(|m| m.target_handler_id != handler || m.obj_id != runnable_id);
+        before - self.messages.len()
+    }
+
+    pub fn remove_all_handler_callbacks_and_messages(&mut self, handler: u32) -> usize {
+        let before = self.messages.len();
+        self.messages.retain(|m| m.target_handler_id != handler);
+        before - self.messages.len()
+    }
+
     /// Pending handler targets and Runnable objects remain live until dispatch or removal.
     pub fn object_roots(&self) -> impl Iterator<Item = u32> + '_ {
         self.messages.iter().flat_map(|m| [m.target_handler_id, m.obj_id])

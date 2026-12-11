@@ -19,8 +19,8 @@ pub use interos_android_format::manifest::{
     ProviderDeclaration, ReceiverDeclaration, ServiceDeclaration,
 };
 use crate::runtime::{
-    ComponentHost, DalvikVmError, DalvikVmState, HostComponentError, HostCursorData, HostIntent,
-    HostProviderOp,
+    ComponentHost, DalvikVmError, DalvikVmState, HostActivityResult, HostComponentError,
+    HostCursorData, HostIntent, HostProviderOp, SqlValue,
 };
 use crate::looper::{Choreographer, Looper, TaskRecord};
 use crate::framework::ActivityLifecycleState;
@@ -287,6 +287,9 @@ pub struct ProviderAccessOutcome {
     pub on_create: Option<LifecycleStepOutcome>,
     pub operation_outcome: LifecycleStepOutcome,
     pub return_value: u32,
+    pub row_count: usize,
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<SqlValue>>,
 }
 
 /// Bounded maximum number of receivers resolved for a single implicit broadcast intent.
@@ -1791,6 +1794,7 @@ impl AcrManager {
             }
 
             let app = self.apps.get_mut(&target_pid).ok_or(AcrError::AppNotFound)?;
+            let target_pkg = app.package_name.clone();
             let vm = target_vm_override.as_deref_mut().unwrap_or(&mut app.vm);
             let dex = find_component_dex(
                 &app.parsed_dex,
@@ -1798,8 +1802,23 @@ impl AcrManager {
                 &decl.class_name,
                 Some("onReceive"),
             )?;
-            let (on_receive, _) =
-                invoke_required_component_method(vm, dex, &decl.class_name, "onReceive")?;
+            let ctx_id = vm.allocate_object("Landroid/content/Context;").map_err(|_| AcrError::MethodExecutionFailed)?;
+            let intent_id = vm
+                .allocate_intent_object(
+                    if action.is_empty() { None } else { Some(action) },
+                    None,
+                    Some(&target_pkg),
+                    Some(&decl.class_name),
+                )
+                .map_err(|_| AcrError::MethodExecutionFailed)?;
+            let on_receive = invoke_required_component_method(
+                vm,
+                dex,
+                &decl.class_name,
+                "onReceive",
+                &[0, ctx_id, intent_id],
+            )?
+            .0;
             delivered.push(ReceiverDispatchResult {
                 class_name: decl.class_name,
                 on_receive,
@@ -1946,6 +1965,12 @@ impl AcrManager {
         let vm = target_vm_override.unwrap_or(&mut app.vm);
         let (operation_outcome, return_value) =
             invoke_optional_component_method(vm, dex, &decl.class_name, method_name)?;
+        let (columns, rows, row_count) = if operation == ProviderOperation::Query {
+            vm.extract_cursor_data(return_value)
+                .unwrap_or_else(|| (Vec::new(), Vec::new(), 1))
+        } else {
+            (Vec::new(), Vec::new(), 1)
+        };
 
         if let Some(state) = app.providers.get_mut(&decl.class_name) {
             match operation {
@@ -1966,6 +1991,9 @@ impl AcrManager {
             on_create,
             operation_outcome,
             return_value,
+            row_count,
+            columns,
+            rows,
         })
     }
 
@@ -2301,6 +2329,133 @@ fn acr_error_to_host_error(err: AcrError) -> HostComponentError {
 }
 
 impl ComponentHost for AcrManager {
+    fn host_start_activity(
+        &mut self,
+        caller_vm: &mut DalvikVmState,
+        caller_pid: u32,
+        intent: &HostIntent,
+        request_code: Option<i32>,
+    ) -> Result<Option<HostActivityResult>, HostComponentError> {
+        let req = if let Some(comp) = intent.component.as_deref() {
+            IntentRequest::explicit(intent.action.as_deref().unwrap_or(""), comp)
+        } else if let Some(act) = intent.action.as_deref() {
+            IntentRequest::implicit(act)
+        } else {
+            return Err(HostComponentError::ComponentNotDeclared);
+        };
+
+        let target_pid = if let Some(pkg) = intent.package_name.as_deref() {
+            self.apps
+                .iter()
+                .find(|(_, a)| a.package_name == pkg)
+                .map(|(&pid, _)| pid)
+                .ok_or(HostComponentError::AppNotFound)?
+        } else if let Some(comp) = intent.component.as_deref() {
+            if self
+                .apps
+                .get(&caller_pid)
+                .is_some_and(|a| a.declared_activities.iter().any(|act| activity_matches(act, comp)))
+            {
+                caller_pid
+            } else {
+                self.apps
+                    .iter()
+                    .find(|(_, a)| a.declared_activities.iter().any(|act| activity_matches(act, comp)))
+                    .map(|(&pid, _)| pid)
+                    .ok_or(HostComponentError::ComponentNotDeclared)?
+            }
+        } else {
+            let caller = ComponentCaller::App(caller_pid);
+            if self.resolve_activity_intent(caller, caller_pid, &req).is_ok() {
+                caller_pid
+            } else if let Some(&pid) = self
+                .apps
+                .keys()
+                .find(|&&pid| self.resolve_activity_intent(caller, pid, &req).is_ok())
+            {
+                pid
+            } else {
+                return Err(HostComponentError::ComponentNotDeclared);
+            }
+        };
+
+        let resolved = self
+            .resolve_activity_intent(ComponentCaller::App(caller_pid), target_pid, &req)
+            .map_err(acr_error_to_host_error)?;
+
+        if target_pid == caller_pid {
+            let dex = {
+                let app = self.apps.get(&target_pid).ok_or(HostComponentError::AppNotFound)?;
+                let source = find_component_dex(
+                    &app.parsed_dex,
+                    &app.secondary_dex,
+                    &resolved.class_name,
+                    Some("onCreate"),
+                )
+                .map_err(acr_error_to_host_error)?;
+                DexPackage::parse(&source.raw).map_err(|_| HostComponentError::ExecutionFailed)?
+            };
+            caller_vm.activity_result_code = 0;
+            caller_vm.activity_result_data = None;
+            let mut state = ActivityLifecycleState::Uninitialized;
+            finish_lifecycle_step(
+                caller_vm.invoke_method(&dex, &resolved.class_name, "onCreate"),
+                true,
+                ActivityLifecycleState::Created,
+                &mut state,
+            )
+            .map_err(acr_error_to_host_error)?;
+            finish_lifecycle_step(
+                caller_vm.invoke_method(&dex, &resolved.class_name, "onStart"),
+                false,
+                ActivityLifecycleState::Started,
+                &mut state,
+            )
+            .map_err(acr_error_to_host_error)?;
+            finish_lifecycle_step(
+                caller_vm.invoke_method(&dex, &resolved.class_name, "onResume"),
+                false,
+                ActivityLifecycleState::Resumed,
+                &mut state,
+            )
+            .map_err(acr_error_to_host_error)?;
+            if let Some(app) = self.apps.get_mut(&target_pid) {
+                app.activity_state = state;
+            }
+            if request_code.is_some() {
+                let data = caller_vm.activity_result_data.take();
+                return Ok(Some(HostActivityResult {
+                    result_code: caller_vm.activity_result_code,
+                    data_action: data.as_ref().and_then(|d| d.action.clone()),
+                    data_uri: data.as_ref().and_then(|d| d.data_uri.clone()),
+                    data_package: data.as_ref().and_then(|d| d.package_name.clone()),
+                    data_component: data.as_ref().and_then(|d| d.component.clone()),
+                }));
+            }
+            return Ok(None);
+        }
+
+        if let Some(app) = self.apps.get_mut(&target_pid) {
+            app.vm.activity_result_code = 0;
+            app.vm.activity_result_data = None;
+        }
+        self.run_managed_activity_lifecycle(target_pid, &resolved.class_name)
+            .map_err(acr_error_to_host_error)?;
+        self.active_pid = Some(target_pid);
+        if request_code.is_some() {
+            let app = self.apps.get_mut(&target_pid).ok_or(HostComponentError::AppNotFound)?;
+            let data = app.vm.activity_result_data.take();
+            return Ok(Some(HostActivityResult {
+                result_code: app.vm.activity_result_code,
+                data_action: data.as_ref().and_then(|d| d.action.clone()),
+                data_uri: data.as_ref().and_then(|d| d.data_uri.clone()),
+                data_package: data.as_ref().and_then(|d| d.package_name.clone()),
+                data_component: data.as_ref().and_then(|d| d.component.clone()),
+            }));
+        }
+        Ok(None)
+    }
+
     fn host_start_service(
         &mut self,
         caller_vm: &mut DalvikVmState,
@@ -2544,8 +2699,10 @@ impl AcrManager {
         .map(|o| HostCursorData {
             authority: o.authority,
             class_name: o.class_name,
-            row_count: 1,
+            row_count: o.row_count,
             return_value: o.return_value,
+            columns: o.columns,
+            rows: o.rows,
         })
         .map_err(acr_error_to_host_error)
     }
@@ -2657,8 +2814,9 @@ fn invoke_required_component_method(
     dex: &DexPackage,
     class_name: &str,
     method_name: &str,
+    args: &[u32],
 ) -> Result<(LifecycleStepOutcome, u32), AcrError> {
-    match vm.invoke_method(dex, class_name, method_name) {
+    match vm.invoke_method_with_args(dex, class_name, method_name, args) {
         Ok(val) => Ok((LifecycleStepOutcome::ApplicationCode, val)),
         Err(DalvikVmError::MethodNotFound) => Err(AcrError::LifecycleMethodMissing),
         Err(_) => Err(AcrError::MethodExecutionFailed),
@@ -5122,6 +5280,340 @@ mod tests {
         let u_uri = unpriv_vm.dispatch_framework_method(&unpriv_dex, "Landroid/net/Uri;", "parse", &[0], &[u_uri_s]).unwrap();
         assert!(matches!(
             unpriv_vm.dispatch_framework_method_with_host(&unpriv_dex, "Landroid/content/ContentResolver;", "insert", &[0, 1, 2], &[u_cr, u_uri, 0], Some(&mut manager)),
+            Err(DalvikVmError::UnhandledException(_))
+        ));
+        manager.apps.get_mut(&unpriv_pid).unwrap().vm = unpriv_vm;
+    }
+
+    #[test]
+    fn dex_send_broadcast_on_receive_and_content_resolver_cursor_rows_enforce_permissions() {
+        let mut manager = AcrManager::new();
+        let target_pkg = "org.example.bcastprov";
+        let target_act = "Lorg/example/bcastprov/MainActivity;";
+        let target_pub_rcv = "Lorg/example/bcastprov/PublicReceiver;";
+        let target_priv_rcv = "Lorg/example/bcastprov/PrivateReceiver;";
+        let target_prov = "Lorg/example/bcastprov/UsersProvider;";
+
+        let primary_dex = interos_android_format::dex::create_lifecycle_test_dex(target_act, None);
+        let pub_rcv_dex = interos_android_format::dex::create_test_dex(target_pub_rcv, "onReceive", "public-ok");
+        let priv_rcv_dex = interos_android_format::dex::create_test_dex(target_priv_rcv, "onReceive", "private-ok");
+        let query_dex = interos_android_format::dex::create_test_dex(target_prov, "query", "placeholder");
+
+        let target_apk = interos_android_format::apk::create_signed_test_apk_with_multidex(
+            target_pkg,
+            &[],
+            &[&primary_dex, &pub_rcv_dex, &priv_rcv_dex, &query_dex],
+            Some(".MainActivity"),
+        );
+        let priv_apk = interos_android_format::apk::create_signed_test_apk(
+            "org.example.privbcast",
+            &["android.permission.INTERNET"],
+        );
+        let unpriv_apk = interos_android_format::apk::create_signed_test_apk(
+            "org.example.unprivbcast",
+            &[],
+        );
+
+        let target_pid = manager.install_and_launch(&target_apk, 20, 1024 * 1024).unwrap();
+        let priv_pid = manager.install_and_launch(&priv_apk, 21, 1024 * 1024).unwrap();
+        let unpriv_pid = manager.install_and_launch(&unpriv_apk, 22, 1024 * 1024).unwrap();
+
+        // Populate a MatrixCursor in target_app.vm and patch UsersProvider.query() to return its object ID.
+        let mc_id = {
+            let target_app = manager.apps.get_mut(&target_pid).unwrap();
+            let dummy_dex = target_app.parsed_dex.as_ref().unwrap();
+            let mc_id = target_app.vm.allocate_object("Landroid/database/MatrixCursor;").unwrap();
+            let cols_arr = target_app.vm.allocate_array("[Ljava/lang/String;", 2).unwrap();
+            let c0 = target_app.vm.allocate_string("name").unwrap();
+            let c1 = target_app.vm.allocate_string("score").unwrap();
+            target_app.vm.set_array_element(cols_arr, 0, c0).unwrap();
+            target_app.vm.set_array_element(cols_arr, 1, c1).unwrap();
+            target_app
+                .vm
+                .dispatch_framework_method(&dummy_dex, "Landroid/database/MatrixCursor;", "<init>", &[0, 1], &[mc_id, cols_arr])
+                .unwrap();
+
+            let row1 = target_app.vm.allocate_array("[Ljava/lang/Object;", 2).unwrap();
+            let r1_name = target_app.vm.allocate_string("alice").unwrap();
+            target_app.vm.set_array_element(row1, 0, r1_name).unwrap();
+            target_app.vm.set_array_element(row1, 1, 42).unwrap();
+            target_app
+                .vm
+                .dispatch_framework_method(&dummy_dex, "Landroid/database/MatrixCursor;", "addRow", &[0, 1], &[mc_id, row1])
+                .unwrap();
+
+            let row2 = target_app.vm.allocate_array("[Ljava/lang/Object;", 2).unwrap();
+            let r2_name = target_app.vm.allocate_string("bob").unwrap();
+            target_app.vm.set_array_element(row2, 0, r2_name).unwrap();
+            target_app.vm.set_array_element(row2, 1, 99).unwrap();
+            target_app
+                .vm
+                .dispatch_framework_method(&dummy_dex, "Landroid/database/MatrixCursor;", "addRow", &[0, 1], &[mc_id, row2])
+                .unwrap();
+
+            // Patch UsersProvider.query() instructions to: const/16 v0, mc_id; return v0
+            for sec_dex in &mut target_app.secondary_dex {
+                if let Some(m) = sec_dex.methods.iter().find(|m| m.class_name == target_prov && m.method_name == "query") {
+                    let insns_off = m.code_offset + 16;
+                    if insns_off + 6 <= sec_dex.raw.len() {
+                        let lo = (mc_id & 0xff) as u8;
+                        let hi = ((mc_id >> 8) & 0xff) as u8;
+                        sec_dex.raw[insns_off..insns_off + 6].copy_from_slice(&[0x13, 0x00, lo, hi, 0x0f, 0x00]);
+                    }
+                }
+            }
+
+            target_app.declared_components.receivers.push(ReceiverDeclaration {
+                name: String::from(".PublicReceiver"),
+                class_name: String::from(target_pub_rcv),
+                exported: Some(true),
+                enabled: Some(true),
+                permission: Some(String::from("android.permission.INTERNET")),
+                intent_filters: alloc::vec![IntentFilter {
+                    actions: alloc::vec![String::from("org.example.ACTION_NOTIFY")],
+                    categories: Vec::new(),
+                    schemes: Vec::new(),
+                    mime_types: Vec::new(),
+                }],
+            });
+            target_app.declared_components.receivers.push(ReceiverDeclaration {
+                name: String::from(".PrivateReceiver"),
+                class_name: String::from(target_priv_rcv),
+                exported: Some(false),
+                enabled: Some(true),
+                permission: None,
+                intent_filters: alloc::vec![IntentFilter {
+                    actions: alloc::vec![String::from("org.example.ACTION_NOTIFY")],
+                    categories: Vec::new(),
+                    schemes: Vec::new(),
+                    mime_types: Vec::new(),
+                }],
+            });
+            target_app.declared_components.providers.push(ProviderDeclaration {
+                name: String::from(".UsersProvider"),
+                class_name: String::from(target_prov),
+                authorities: alloc::vec![String::from("org.example.bcastprov.users")],
+                exported: Some(true),
+                enabled: Some(true),
+                read_permission: Some(String::from("android.permission.INTERNET")),
+                write_permission: None,
+            });
+            mc_id
+        };
+        assert_ne!(mc_id, 0);
+
+        // 1. Privileged caller: implicit sendBroadcast delivers to PublicReceiver.onReceive (not PrivateReceiver),
+        //    and ContentResolver.query returns populated multi-row Cursor.
+        let mut priv_vm = core::mem::replace(&mut manager.apps.get_mut(&priv_pid).unwrap().vm, DalvikVmState::new());
+        priv_vm.pid = priv_pid;
+        let priv_dex = DexPackage::parse(&manager.apps.get(&priv_pid).unwrap().classes_dex).unwrap();
+
+        let exec_before_priv_bcast = manager.apps.get(&target_pid).unwrap().vm.instructions_executed;
+        let ctx_id = priv_vm.allocate_object("Landroid/content/Context;").unwrap();
+        let bcast_intent = priv_vm.allocate_object("Landroid/content/Intent;").unwrap();
+        let act_s = priv_vm.allocate_string("org.example.ACTION_NOTIFY").unwrap();
+        priv_vm.dispatch_framework_method(&priv_dex, "Landroid/content/Intent;", "<init>", &[0, 1], &[bcast_intent, act_s]).unwrap();
+        priv_vm
+            .dispatch_framework_method_with_host(&priv_dex, "Landroid/content/Context;", "sendBroadcast", &[0, 1], &[ctx_id, bcast_intent], Some(&mut manager))
+            .expect("privileged implicit sendBroadcast succeeds");
+
+        let target_vm = &manager.apps.get(&target_pid).unwrap().vm;
+        assert!(target_vm.instructions_executed > exec_before_priv_bcast);
+        assert_eq!(target_vm.string_registers.first().and_then(|s| s.as_deref()), Some("public-ok"));
+
+        let cr_id = priv_vm
+            .dispatch_framework_method_with_host(&priv_dex, "Landroid/content/Context;", "getContentResolver", &[0], &[ctx_id], Some(&mut manager))
+            .unwrap();
+        priv_vm.string_registers.clear();
+        let uri_s = priv_vm.allocate_string("content://org.example.bcastprov.users/list").unwrap();
+        let uri_id = priv_vm.dispatch_framework_method(&priv_dex, "Landroid/net/Uri;", "parse", &[0], &[uri_s]).unwrap();
+        let cursor_id = priv_vm
+            .dispatch_framework_method_with_host(&priv_dex, "Landroid/content/ContentResolver;", "query", &[0, 1], &[cr_id, uri_id], Some(&mut manager))
+            .expect("privileged ContentResolver.query succeeds");
+        assert_eq!(priv_vm.dispatch_framework_method(&priv_dex, "Landroid/database/Cursor;", "getCount", &[0], &[cursor_id]).unwrap(), 2);
+        assert_eq!(priv_vm.dispatch_framework_method(&priv_dex, "Landroid/database/Cursor;", "getColumnCount", &[0], &[cursor_id]).unwrap(), 2);
+        let col_name_s = priv_vm.allocate_string("name").unwrap();
+        let col_score_s = priv_vm.allocate_string("score").unwrap();
+        assert_eq!(priv_vm.dispatch_framework_method(&priv_dex, "Landroid/database/Cursor;", "getColumnIndex", &[0, 1], &[cursor_id, col_name_s]).unwrap(), 0);
+        assert_eq!(priv_vm.dispatch_framework_method(&priv_dex, "Landroid/database/Cursor;", "getColumnIndex", &[0, 1], &[cursor_id, col_score_s]).unwrap(), 1);
+
+        assert_eq!(priv_vm.dispatch_framework_method(&priv_dex, "Landroid/database/Cursor;", "moveToFirst", &[0], &[cursor_id]).unwrap(), 1);
+        let r1_name_id = priv_vm.dispatch_framework_method(&priv_dex, "Landroid/database/Cursor;", "getString", &[0, 1], &[cursor_id, 0]).unwrap();
+        assert_eq!(priv_vm.get_string_payload(r1_name_id).as_deref(), Some("alice"));
+        assert_eq!(priv_vm.dispatch_framework_method(&priv_dex, "Landroid/database/Cursor;", "getInt", &[0, 1], &[cursor_id, 1]).unwrap(), 42);
+
+        assert_eq!(priv_vm.dispatch_framework_method(&priv_dex, "Landroid/database/Cursor;", "moveToNext", &[0], &[cursor_id]).unwrap(), 1);
+        let r2_name_id = priv_vm.dispatch_framework_method(&priv_dex, "Landroid/database/Cursor;", "getString", &[0, 1], &[cursor_id, 0]).unwrap();
+        assert_eq!(priv_vm.get_string_payload(r2_name_id).as_deref(), Some("bob"));
+        assert_eq!(priv_vm.dispatch_framework_method(&priv_dex, "Landroid/database/Cursor;", "getInt", &[0, 1], &[cursor_id, 1]).unwrap(), 99);
+        assert_eq!(priv_vm.dispatch_framework_method(&priv_dex, "Landroid/database/Cursor;", "moveToNext", &[0], &[cursor_id]).unwrap(), 0);
+        manager.apps.get_mut(&priv_pid).unwrap().vm = priv_vm;
+
+        // 2. Unprivileged caller: explicit sendBroadcast to permission-protected or non-exported receiver
+        //    and ContentResolver.query both fail closed with SecurityException; implicit sendBroadcast does not deliver.
+        let exec_before = manager.apps.get(&target_pid).unwrap().vm.instructions_executed;
+        let mut unpriv_vm = core::mem::replace(&mut manager.apps.get_mut(&unpriv_pid).unwrap().vm, DalvikVmState::new());
+        unpriv_vm.pid = unpriv_pid;
+        let unpriv_dex = DexPackage::parse(&manager.apps.get(&unpriv_pid).unwrap().classes_dex).unwrap();
+        let u_ctx = unpriv_vm.allocate_object("Landroid/content/Context;").unwrap();
+
+        let u_imp = unpriv_vm.allocate_object("Landroid/content/Intent;").unwrap();
+        let u_act = unpriv_vm.allocate_string("org.example.ACTION_NOTIFY").unwrap();
+        unpriv_vm.dispatch_framework_method(&unpriv_dex, "Landroid/content/Intent;", "<init>", &[0, 1], &[u_imp, u_act]).unwrap();
+        unpriv_vm.dispatch_framework_method_with_host(&unpriv_dex, "Landroid/content/Context;", "sendBroadcast", &[0, 1], &[u_ctx, u_imp], Some(&mut manager)).unwrap();
+        assert_eq!(manager.apps.get(&target_pid).unwrap().vm.instructions_executed, exec_before);
+
+        let u_exp_perm = unpriv_vm.allocate_object("Landroid/content/Intent;").unwrap();
+        unpriv_vm.dispatch_framework_method(&unpriv_dex, "Landroid/content/Intent;", "<init>", &[0], &[u_exp_perm]).unwrap();
+        let u_pkg = unpriv_vm.allocate_string(target_pkg).unwrap();
+        let u_pub_cls = unpriv_vm.allocate_string(".PublicReceiver").unwrap();
+        unpriv_vm.dispatch_framework_method(&unpriv_dex, "Landroid/content/Intent;", "setClassName", &[0, 1, 2], &[u_exp_perm, u_pkg, u_pub_cls]).unwrap();
+        assert!(matches!(
+            unpriv_vm.dispatch_framework_method_with_host(&unpriv_dex, "Landroid/content/Context;", "sendBroadcast", &[0, 1], &[u_ctx, u_exp_perm], Some(&mut manager)),
+            Err(DalvikVmError::UnhandledException(_))
+        ));
+
+        let u_exp_priv = unpriv_vm.allocate_object("Landroid/content/Intent;").unwrap();
+        unpriv_vm.dispatch_framework_method(&unpriv_dex, "Landroid/content/Intent;", "<init>", &[0], &[u_exp_priv]).unwrap();
+        let u_priv_cls = unpriv_vm.allocate_string(".PrivateReceiver").unwrap();
+        unpriv_vm.dispatch_framework_method(&unpriv_dex, "Landroid/content/Intent;", "setClassName", &[0, 1, 2], &[u_exp_priv, u_pkg, u_priv_cls]).unwrap();
+        assert!(matches!(
+            unpriv_vm.dispatch_framework_method_with_host(&unpriv_dex, "Landroid/content/Context;", "sendBroadcast", &[0, 1], &[u_ctx, u_exp_priv], Some(&mut manager)),
+            Err(DalvikVmError::UnhandledException(_))
+        ));
+
+        let u_cr = unpriv_vm
+            .dispatch_framework_method_with_host(&unpriv_dex, "Landroid/content/Context;", "getContentResolver", &[0], &[u_ctx], Some(&mut manager))
+            .unwrap();
+        unpriv_vm.string_registers.clear();
+        let u_uri_s = unpriv_vm.allocate_string("content://org.example.bcastprov.users/list").unwrap();
+        let u_uri = unpriv_vm.dispatch_framework_method(&unpriv_dex, "Landroid/net/Uri;", "parse", &[0], &[u_uri_s]).unwrap();
+        assert!(matches!(
+            unpriv_vm.dispatch_framework_method_with_host(&unpriv_dex, "Landroid/content/ContentResolver;", "query", &[0, 1], &[u_cr, u_uri], Some(&mut manager)),
+            Err(DalvikVmError::UnhandledException(_))
+        ));
+        manager.apps.get_mut(&unpriv_pid).unwrap().vm = unpriv_vm;
+    }
+
+    #[test]
+    fn dex_activity_start_for_result_set_result_and_permission_enforcement() {
+        let mut manager = AcrManager::new();
+        let target_pkg = "org.example.acttarget";
+        let target_main = "Lorg/example/acttarget/MainActivity;";
+        let target_pub = "Lorg/example/acttarget/PickerActivity;";
+        let target_priv = "Lorg/example/acttarget/SecretActivity;";
+
+        let main_dex = interos_android_format::dex::create_lifecycle_test_dex(target_main, None);
+        let pub_dex = interos_android_format::dex::create_lifecycle_test_dex(target_pub, None);
+        let priv_dex = interos_android_format::dex::create_lifecycle_test_dex(target_priv, None);
+        let target_apk = interos_android_format::apk::create_signed_test_apk_with_multidex(
+            target_pkg,
+            &[],
+            &[&main_dex, &pub_dex, &priv_dex],
+            Some(".MainActivity"),
+        );
+
+        let caller_act = "Lorg/example/actcaller/MainActivity;";
+        let caller_primary = interos_android_format::dex::create_lifecycle_test_dex(caller_act, None);
+        let caller_res_cb = interos_android_format::dex::create_test_dex(caller_act, "onActivityResult", "result-delivered");
+        let priv_caller_apk = interos_android_format::apk::create_signed_test_apk_with_multidex(
+            "org.example.actcaller",
+            &["android.permission.INTERNET"],
+            &[&caller_primary, &caller_res_cb],
+            Some(".MainActivity"),
+        );
+        let unpriv_caller_apk = interos_android_format::apk::create_signed_test_apk(
+            "org.example.unprivactcaller",
+            &[],
+        );
+
+        let target_pid = manager.install_and_launch(&target_apk, 30, 1024 * 1024).unwrap();
+        {
+            let target_app = manager.apps.get_mut(&target_pid).unwrap();
+            target_app.declared_activities.push(ActivityDeclaration {
+                name: String::from(".PickerActivity"),
+                class_name: String::from(target_pub),
+                exported: Some(true),
+                enabled: Some(true),
+                launch_mode: interos_android_format::manifest::ActivityLaunchMode::Standard,
+                intent_filters: Vec::new(),
+            });
+            target_app.declared_activities.push(ActivityDeclaration {
+                name: String::from(".SecretActivity"),
+                class_name: String::from(target_priv),
+                exported: Some(false),
+                enabled: Some(true),
+                launch_mode: interos_android_format::manifest::ActivityLaunchMode::Standard,
+                intent_filters: Vec::new(),
+            });
+        }
+        let priv_pid = manager.install_and_launch(&priv_caller_apk, 31, 1024 * 1024).unwrap();
+        let unpriv_pid = manager.install_and_launch(&unpriv_caller_apk, 32, 1024 * 1024).unwrap();
+
+        // 1. Privileged caller: startActivityForResult -> PickerActivity runs -> onActivityResult delivered
+        let mut priv_vm = core::mem::replace(&mut manager.apps.get_mut(&priv_pid).unwrap().vm, DalvikVmState::new());
+        priv_vm.pid = priv_pid;
+        let priv_dex = DexPackage::parse(&manager.apps.get(&priv_pid).unwrap().classes_dex).unwrap();
+
+        let caller_act_id = priv_vm.allocate_object(caller_act).unwrap();
+        let pick_intent = priv_vm.allocate_object("Landroid/content/Intent;").unwrap();
+        priv_vm.dispatch_framework_method(&priv_dex, "Landroid/content/Intent;", "<init>", &[0], &[pick_intent]).unwrap();
+        let pkg_s = priv_vm.allocate_string(target_pkg).unwrap();
+        let cls_s = priv_vm.allocate_string(".PickerActivity").unwrap();
+        priv_vm.dispatch_framework_method(&priv_dex, "Landroid/content/Intent;", "setClassName", &[0, 1, 2], &[pick_intent, pkg_s, cls_s]).unwrap();
+
+        let exec_before = priv_vm.instructions_executed;
+        let res_code = priv_vm
+            .dispatch_framework_method_with_host(
+                &priv_dex,
+                "Landroid/app/Activity;",
+                "startActivityForResult",
+                &[0, 1, 2],
+                &[caller_act_id, pick_intent, 1001],
+                Some(&mut manager),
+            )
+            .expect("privileged startActivityForResult succeeds");
+        assert_eq!(res_code, 0); // default RESULT_CANCELED when PickerActivity didn't call setResult
+        assert!(priv_vm.instructions_executed > exec_before);
+        assert_eq!(priv_vm.string_registers.first().and_then(|s| s.as_deref()), Some("result-delivered"));
+
+        // Verify Activity.setResult(RESULT_OK = -1, resultIntent) records result code + data on VM
+        let res_intent = priv_vm.allocate_object("Landroid/content/Intent;").unwrap();
+        let res_act_s = priv_vm.allocate_string("org.example.RESULT_OK_DATA").unwrap();
+        priv_vm.dispatch_framework_method(&priv_dex, "Landroid/content/Intent;", "<init>", &[0, 1], &[res_intent, res_act_s]).unwrap();
+        priv_vm
+            .dispatch_framework_method(&priv_dex, "Landroid/app/Activity;", "setResult", &[0, 1, 2], &[caller_act_id, (-1i32) as u32, res_intent])
+            .unwrap();
+        assert_eq!(priv_vm.activity_result_code, -1);
+        assert_eq!(
+            priv_vm.activity_result_data.as_ref().and_then(|d| d.action.as_deref()),
+            Some("org.example.RESULT_OK_DATA")
+        );
+        manager.apps.get_mut(&priv_pid).unwrap().vm = priv_vm;
+
+        // 2. Unprivileged caller: startActivityForResult / startActivity to exported=false activity fails closed with SecurityException,
+        //    and startActivityForResult to undeclared activity fails closed.
+        let mut unpriv_vm = core::mem::replace(&mut manager.apps.get_mut(&unpriv_pid).unwrap().vm, DalvikVmState::new());
+        unpriv_vm.pid = unpriv_pid;
+        let unpriv_dex = DexPackage::parse(&manager.apps.get(&unpriv_pid).unwrap().classes_dex).unwrap();
+        let u_act = unpriv_vm.allocate_object("Landroid/app/Activity;").unwrap();
+        let u_pkg = unpriv_vm.allocate_string(target_pkg).unwrap();
+
+        let u_missing_intent = unpriv_vm.allocate_object("Landroid/content/Intent;").unwrap();
+        unpriv_vm.dispatch_framework_method(&unpriv_dex, "Landroid/content/Intent;", "<init>", &[0], &[u_missing_intent]).unwrap();
+        let u_missing_cls = unpriv_vm.allocate_string(".MissingActivity").unwrap();
+        unpriv_vm.dispatch_framework_method(&unpriv_dex, "Landroid/content/Intent;", "setClassName", &[0, 1, 2], &[u_missing_intent, u_pkg, u_missing_cls]).unwrap();
+        assert!(matches!(
+            unpriv_vm.dispatch_framework_method_with_host(&unpriv_dex, "Landroid/app/Activity;", "startActivityForResult", &[0, 1, 2], &[u_act, u_missing_intent, 7], Some(&mut manager)),
+            Err(DalvikVmError::UnhandledException(_))
+        ));
+
+        let u_priv_intent = unpriv_vm.allocate_object("Landroid/content/Intent;").unwrap();
+        unpriv_vm.dispatch_framework_method(&unpriv_dex, "Landroid/content/Intent;", "<init>", &[0], &[u_priv_intent]).unwrap();
+        let u_priv_cls = unpriv_vm.allocate_string(".SecretActivity").unwrap();
+        unpriv_vm.dispatch_framework_method(&unpriv_dex, "Landroid/content/Intent;", "setClassName", &[0, 1, 2], &[u_priv_intent, u_pkg, u_priv_cls]).unwrap();
+        assert!(matches!(
+            unpriv_vm.dispatch_framework_method_with_host(&unpriv_dex, "Landroid/app/Activity;", "startActivity", &[0, 1], &[u_act, u_priv_intent], Some(&mut manager)),
             Err(DalvikVmError::UnhandledException(_))
         ));
         manager.apps.get_mut(&unpriv_pid).unwrap().vm = unpriv_vm;

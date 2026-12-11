@@ -73,6 +73,8 @@ pub struct HostCursorData {
     pub class_name: String,
     pub row_count: usize,
     pub return_value: u32,
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<SqlValue>>,
 }
 
 /// Errors returned by [`ComponentHost`] when enforcing manifest `enabled`,
@@ -95,11 +97,30 @@ pub enum HostProviderOp {
     Delete,
 }
 
+/// Result returned by a launched Activity via `Activity.setResult` and
+/// delivered to the caller's `onActivityResult(requestCode, resultCode, data)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostActivityResult {
+    pub result_code: i32,
+    pub data_action: Option<String>,
+    pub data_uri: Option<String>,
+    pub data_package: Option<String>,
+    pub data_component: Option<String>,
+}
+
 /// Host bridge allowing `DalvikVmState` DEX bytecode to dispatch Android
-/// component operations (`startService`, `bindService`, `stopService`,
-/// `unbindService`, `sendBroadcast`, `ContentResolver.{query,insert,update,delete}`)
+/// component operations (`startActivity`, `startActivityForResult`, `startService`,
+/// `bindService`, `stopService`, `unbindService`, `sendBroadcast`,
+/// `ContentResolver.{query,insert,update,delete}`)
 /// into `AcrManager` with `ComponentCaller` authorization and real return values.
 pub trait ComponentHost {
+    fn host_start_activity(
+        &mut self,
+        caller_vm: &mut DalvikVmState,
+        caller_pid: u32,
+        intent: &HostIntent,
+        request_code: Option<i32>,
+    ) -> Result<Option<HostActivityResult>, HostComponentError>;
     fn host_start_service(
         &mut self,
         caller_vm: &mut DalvikVmState,
@@ -1148,7 +1169,7 @@ impl DalvikObject {
                 uri_string: String::new(),
             },
             "Landroid/content/ContentResolver;" => ObjectPayload::ContentResolver,
-            "Landroid/database/Cursor;" => ObjectPayload::Cursor {
+            "Landroid/database/Cursor;" | "Landroid/database/MatrixCursor;" => ObjectPayload::Cursor {
                 authority: String::new(),
                 class_name: String::new(),
                 row_count: 0,
@@ -1299,6 +1320,13 @@ pub const DEFAULT_HEAP_MAX_BYTES: usize = 16 * 1024 * 1024; // 16 MB default quo
 pub const MAX_HEAP_CEILING_BYTES: usize = 64 * 1024 * 1024; // 64 MB maximum ceiling
 pub const MAX_REGISTERS_LIMIT: usize = 2048;
 /// Reserved DalvikObject field slots for VM-managed View properties.
+const FIELD_MSG_WHAT: u16 = 0xFFD5;
+const FIELD_MSG_ARG1: u16 = 0xFFD6;
+const FIELD_MSG_ARG2: u16 = 0xFFD7;
+const FIELD_VIEW_ALPHA_BITS: u16 = 0xFFD8;
+const FIELD_VIEW_TAG_OBJ: u16 = 0xFFD9;
+const FIELD_VIEW_DISABLED: u16 = 0xFFDA;
+const FIELD_VIEW_HAS_ALPHA: u16 = 0xFFDB;
 const FIELD_SVC_CONN_PKG_OBJ: u16 = 0xFFDC;
 const FIELD_SVC_CONN_CLS_OBJ: u16 = 0xFFDD;
 const FIELD_ON_ITEM_CLICK_METHOD: u16 = 0xFFDE;
@@ -1405,6 +1433,8 @@ pub struct DalvikVmState {
     pub gc_total_pause_ticks: u64,
     pub main_looper: super::looper::Looper,
     http_transport: Option<alloc::boxed::Box<dyn HttpTransport>>,
+    pub activity_result_code: i32,
+    pub activity_result_data: Option<HostIntent>,
 }
 
 /// Execution state of a managed Java thread.
@@ -1779,6 +1809,8 @@ impl DalvikVmState {
             gc_total_pause_ticks: 0,
             main_looper: super::looper::Looper::new(),
             http_transport: None,
+            activity_result_code: 0,
+            activity_result_data: None,
         }
     }
 
@@ -2468,7 +2500,7 @@ impl DalvikVmState {
         Ok(id)
     }
 
-    fn allocate_array(&mut self, element_type: &str, length: usize) -> Result<u32, DalvikVmError> {
+    pub(crate) fn allocate_array(&mut self, element_type: &str, length: usize) -> Result<u32, DalvikVmError> {
         if length > 65536 {
             return Err(DalvikVmError::ObjectHeapLimitExceeded);
         }
@@ -2544,6 +2576,15 @@ impl DalvikVmState {
         self.objects.iter_mut().find(|o| o.id == id).ok_or(DalvikVmError::NullPointerDereference)
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_array_element(&mut self, array_id: u32, index: usize, value: u32) -> Result<(), DalvikVmError> {
+        let obj = self.get_object_mut(array_id)?;
+        let elems = obj.array_elements.as_mut().ok_or(DalvikVmError::InvalidBytecode)?;
+        let slot = elems.get_mut(index).ok_or(DalvikVmError::ArrayIndexOutOfBounds)?;
+        *slot = value;
+        Ok(())
+    }
+
     /// Allocates a new String object identity with the given content.
     pub fn allocate_string(&mut self, text: &str) -> Result<u32, DalvikVmError> {
         let id = self.allocate_object("Ljava/lang/String;")?;
@@ -2570,6 +2611,42 @@ impl DalvikVmState {
             }
         }
         None
+    }
+
+    /// Extracts populated cursor columns, rows, and row count if `id` refers
+    /// to a `Cursor` or `MatrixCursor` object in the VM heap.
+    pub fn extract_cursor_data(&self, id: u32) -> Option<(Vec<String>, Vec<Vec<SqlValue>>, usize)> {
+        if id == 0 {
+            return None;
+        }
+        match &self.get_object(id).ok()?.payload {
+            ObjectPayload::Cursor { columns, rows, row_count, .. } => {
+                Some((columns.clone(), rows.clone(), *row_count))
+            }
+            _ => None,
+        }
+    }
+
+    /// Allocates an `Intent` object populated with the given host routing fields.
+    pub fn allocate_intent_object(
+        &mut self,
+        action: Option<&str>,
+        data_uri: Option<&str>,
+        package_name: Option<&str>,
+        component: Option<&str>,
+    ) -> Result<u32, DalvikVmError> {
+        let id = self.allocate_object("Landroid/content/Intent;")?;
+        if let Ok(obj) = self.get_object_mut(id) {
+            obj.payload = ObjectPayload::Intent {
+                action: action.map(String::from),
+                categories: Vec::new(),
+                data_uri: data_uri.map(String::from),
+                extras: BTreeMap::new(),
+                package_name: package_name.map(String::from),
+                component: component.map(String::from),
+            };
+        }
+        Ok(id)
     }
 
     /// Seamlessly resolves a string argument across shadow registers, object heap, and DEX string pool.
@@ -3004,17 +3081,42 @@ impl DalvikVmState {
         };
         let mut bind_idx = 0usize;
         for cond in wc.split(" AND ").flat_map(|s| s.split(" and ")) {
-            let Some((col_raw, val_raw)) = cond.split_once('=') else {
+            let (op, col_raw, val_raw) = if let Some((c, v)) = cond.split_once(">=") {
+                (">=", c, v)
+            } else if let Some((c, v)) = cond.split_once("<=") {
+                ("<=", c, v)
+            } else if let Some((c, v)) = cond.split_once("!=") {
+                ("!=", c, v)
+            } else if let Some((c, v)) = cond.split_once("<>") {
+                ("!=", c, v)
+            } else if let Some((c, v)) = cond.split_once('=') {
+                ("=", c, v)
+            } else if let Some((c, v)) = cond.split_once('>') {
+                (">", c, v)
+            } else if let Some((c, v)) = cond.split_once('<') {
+                ("<", c, v)
+            } else {
                 continue;
             };
             let col = col_raw.trim();
             let expected = Self::sqlite_parse_literal(val_raw, bind_args, &mut bind_idx);
             let actual = row.get(col).cloned().unwrap_or(SqlValue::Null);
-            let matched = match (&actual, &expected) {
-                (SqlValue::Integer(a), SqlValue::Integer(b)) => a == b,
-                (SqlValue::Text(a), SqlValue::Text(b)) => a == b,
-                (SqlValue::Null, SqlValue::Null) => true,
-                _ => actual.as_str() == expected.as_str(),
+            let cmp_res = match (&actual, &expected) {
+                (SqlValue::Integer(a), SqlValue::Integer(b)) => Some(a.cmp(b)),
+                (SqlValue::Integer(a), SqlValue::Text(b)) => b.trim().parse::<i64>().ok().map(|b_i| a.cmp(&b_i)),
+                (SqlValue::Text(a), SqlValue::Integer(b)) => a.trim().parse::<i64>().ok().map(|a_i| a_i.cmp(b)),
+                (SqlValue::Text(a), SqlValue::Text(b)) => Some(a.cmp(b)),
+                (SqlValue::Null, SqlValue::Null) => Some(core::cmp::Ordering::Equal),
+                _ => Some(actual.as_str().cmp(&expected.as_str())),
+            };
+            let matched = match (op, cmp_res) {
+                ("=", Some(core::cmp::Ordering::Equal)) => true,
+                ("!=", Some(o)) => o != core::cmp::Ordering::Equal,
+                (">", Some(core::cmp::Ordering::Greater)) => true,
+                (">=", Some(core::cmp::Ordering::Greater | core::cmp::Ordering::Equal)) => true,
+                ("<", Some(core::cmp::Ordering::Less)) => true,
+                ("<=", Some(core::cmp::Ordering::Less | core::cmp::Ordering::Equal)) => true,
+                _ => false,
             };
             if !matched {
                 return false;
@@ -3187,12 +3289,17 @@ impl DalvikVmState {
         columns: Option<&[String]>,
         selection: Option<&str>,
         selection_args: &[SqlValue],
+        order_by: Option<&str>,
+        limit: Option<&str>,
     ) -> Result<u32, DalvikVmError> {
         let (out_cols, out_rows) = {
             let obj = self.get_object(db_id)?;
             let ObjectPayload::SqliteDatabase(db) = &obj.payload else {
                 return Err(DalvikVmError::InvalidBytecode);
             };
+            if db.closed {
+                return Err(self.throw_exception("Ljava/lang/IllegalStateException;", Some("SQLiteDatabase is closed")));
+            }
             let Some(tbl) = db.tables.get(table) else {
                 return Err(self.throw_exception("Landroid/database/sqlite/SQLiteException;", Some("No such table")));
             };
@@ -3200,16 +3307,46 @@ impl DalvikVmState {
                 Some(cols) if !cols.is_empty() => cols.to_vec(),
                 _ => tbl.columns.clone(),
             };
-            let mut out_rows = Vec::new();
-            for row in &tbl.rows {
-                if Self::sqlite_row_matches_where(row, selection, selection_args) {
-                    let projected: Vec<SqlValue> = out_cols
-                        .iter()
-                        .map(|c| row.get(c).cloned().unwrap_or(SqlValue::Null))
-                        .collect();
-                    out_rows.push(projected);
+            let mut matched: Vec<&BTreeMap<String, SqlValue>> = tbl
+                .rows
+                .iter()
+                .filter(|row| Self::sqlite_row_matches_where(row, selection, selection_args))
+                .collect();
+            if let Some(ord) = order_by.map(str::trim).filter(|s| !s.is_empty()) {
+                let mut parts = ord.split_whitespace();
+                if let Some(col_name) = parts.next() {
+                    let desc = parts.next().is_some_and(|d| d.eq_ignore_ascii_case("DESC"));
+                    matched.sort_by(|a, b| {
+                        let va = a.get(col_name);
+                        let vb = b.get(col_name);
+                        let ord_cmp = match (va, vb) {
+                            (Some(SqlValue::Integer(x)), Some(SqlValue::Integer(y))) => x.cmp(y),
+                            (Some(SqlValue::RealBits(x)), Some(SqlValue::RealBits(y))) => f64::from_bits(*x)
+                                .partial_cmp(&f64::from_bits(*y))
+                                .unwrap_or(core::cmp::Ordering::Equal),
+                            (Some(x), Some(y)) => x.as_str().cmp(&y.as_str()),
+                            (None, Some(_)) => core::cmp::Ordering::Less,
+                            (Some(_), None) => core::cmp::Ordering::Greater,
+                            (None, None) => core::cmp::Ordering::Equal,
+                        };
+                        if desc { ord_cmp.reverse() } else { ord_cmp }
+                    });
                 }
             }
+            if let Some(lim_str) = limit.map(str::trim).filter(|s| !s.is_empty()) {
+                if let Ok(max_rows) = lim_str.parse::<usize>() {
+                    matched.truncate(max_rows);
+                }
+            }
+            let out_rows: Vec<Vec<SqlValue>> = matched
+                .into_iter()
+                .map(|row| {
+                    out_cols
+                        .iter()
+                        .map(|c| row.get(c).cloned().unwrap_or(SqlValue::Null))
+                        .collect()
+                })
+                .collect();
             (out_cols, out_rows)
         };
         let row_count = out_rows.len();
@@ -3246,18 +3383,40 @@ impl DalvikVmState {
             .find(" FROM ")
             .ok_or_else(|| self.throw_exception("Landroid/database/sqlite/SQLiteException;", Some("Missing FROM")))?;
         let cols_part = after_select[..from_pos].trim();
-        let after_from = after_select[from_pos + 6..].trim();
-        let (table_name, where_part) = if let Some(wp) = after_from.to_ascii_uppercase().find(" WHERE ") {
-            (after_from[..wp].trim(), Some(after_from[wp + 7..].trim()))
+        let mut rest = after_select[from_pos + 6..].trim();
+        let limit_part = if let Some(lp) = rest.to_ascii_uppercase().find(" LIMIT ") {
+            let lim = rest[lp + 7..].trim();
+            rest = rest[..lp].trim();
+            Some(lim)
         } else {
-            (after_from, None)
+            None
+        };
+        let order_part = if let Some(op) = rest.to_ascii_uppercase().find(" ORDER BY ") {
+            let ord = rest[op + 10..].trim();
+            rest = rest[..op].trim();
+            Some(ord)
+        } else {
+            None
+        };
+        let (table_name, where_part) = if let Some(wp) = rest.to_ascii_uppercase().find(" WHERE ") {
+            (rest[..wp].trim(), Some(rest[wp + 7..].trim()))
+        } else {
+            (rest, None)
         };
         let cols_opt = if cols_part == "*" {
             None
         } else {
             Some(Self::sqlite_split_csv_respecting_quotes(cols_part))
         };
-        self.sqlite_query_to_cursor(db_id, table_name, cols_opt.as_deref(), where_part, selection_args)
+        self.sqlite_query_to_cursor(
+            db_id,
+            table_name,
+            cols_opt.as_deref(),
+            where_part,
+            selection_args,
+            order_part,
+            limit_part,
+        )
     }
 
     fn json_value_from_dalvik_arg(
@@ -3925,6 +4084,88 @@ impl DalvikVmState {
                         if let ObjectPayload::View { children, .. } = &mut obj.payload {
                             children.clear();
                         }
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(Some(0))
+                }
+                "setTag" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in View.setTag")));
+                    }
+                    let tag = arg_values.get(1).copied().unwrap_or(0);
+                    if let Ok(obj) = self.get_object_mut(receiver) {
+                        obj.set_field(FIELD_VIEW_TAG_OBJ, tag);
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(Some(0))
+                }
+                "getTag" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in View.getTag")));
+                    }
+                    let tag = self.get_object(receiver).map(|o| o.get_field(FIELD_VIEW_TAG_OBJ)).unwrap_or(0);
+                    self.last_return_value = tag;
+                    self.last_return_string = None;
+                    Ok(Some(tag))
+                }
+                "setEnabled" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in View.setEnabled")));
+                    }
+                    let enabled = arg_values.get(1).copied().unwrap_or(0) != 0;
+                    if let Ok(obj) = self.get_object_mut(receiver) {
+                        obj.set_field(FIELD_VIEW_DISABLED, if enabled { 0 } else { 1 });
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(Some(0))
+                }
+                "isEnabled" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in View.isEnabled")));
+                    }
+                    let disabled = self.get_object(receiver).map(|o| o.get_field(FIELD_VIEW_DISABLED)).unwrap_or(0) != 0;
+                    let res = if disabled { 0 } else { 1 };
+                    self.last_return_value = res;
+                    self.last_return_string = None;
+                    Ok(Some(res))
+                }
+                "setAlpha" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in View.setAlpha")));
+                    }
+                    let bits = arg_values.get(1).copied().unwrap_or(1.0f32.to_bits());
+                    if let Ok(obj) = self.get_object_mut(receiver) {
+                        obj.set_field(FIELD_VIEW_HAS_ALPHA, 1);
+                        obj.set_field(FIELD_VIEW_ALPHA_BITS, bits);
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(Some(0))
+                }
+                "getAlpha" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in View.getAlpha")));
+                    }
+                    let bits = self
+                        .get_object(receiver)
+                        .map(|o| {
+                            if o.get_field(FIELD_VIEW_HAS_ALPHA) != 0 {
+                                o.get_field(FIELD_VIEW_ALPHA_BITS)
+                            } else {
+                                1.0f32.to_bits()
+                            }
+                        })
+                        .unwrap_or(1.0f32.to_bits());
+                    self.last_return_value = bits;
+                    self.last_return_string = None;
+                    Ok(Some(bits))
+                }
+                "setSelection" | "selectAll" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in EditText selection")));
                     }
                     self.last_return_value = 0;
                     self.last_return_string = None;
@@ -4841,6 +5082,102 @@ impl DalvikVmState {
                     Err(e) => self.map_host_component_error(e, true),
                 }
             }
+            "startActivity" => {
+                let Some(host) = host else {
+                    return Err(DalvikVmError::UnsupportedFrameworkApi);
+                };
+                let intent_id = arg_values.get(1).copied().unwrap_or(0);
+                if intent_id == 0 {
+                    return Err(self.throw_npe(Some("Null Intent in Context.startActivity")));
+                }
+                let intent = self.extract_host_intent(intent_id)?;
+                let caller_pid = self.pid;
+                match host.host_start_activity(self, caller_pid, &intent, None) {
+                    Ok(_) => {
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    Err(e) => self.map_host_component_error(e, false),
+                }
+            }
+            "startActivityForResult" => {
+                let Some(host) = host else {
+                    return Err(DalvikVmError::UnsupportedFrameworkApi);
+                };
+                let caller_act_id = arg_values.first().copied().unwrap_or(0);
+                let intent_id = arg_values.get(1).copied().unwrap_or(0);
+                if intent_id == 0 {
+                    return Err(self.throw_npe(Some("Null Intent in Activity.startActivityForResult")));
+                }
+                let request_code = arg_values.get(2).copied().unwrap_or(0) as i32;
+                let intent = self.extract_host_intent(intent_id)?;
+                let caller_pid = self.pid;
+                match host.host_start_activity(self, caller_pid, &intent, Some(request_code)) {
+                    Ok(Some(res)) => {
+                        let data_intent_id = if res.data_action.is_some()
+                            || res.data_uri.is_some()
+                            || res.data_package.is_some()
+                            || res.data_component.is_some()
+                        {
+                            self.allocate_intent_object(
+                                res.data_action.as_deref(),
+                                res.data_uri.as_deref(),
+                                res.data_package.as_deref(),
+                                res.data_component.as_deref(),
+                            )?
+                        } else {
+                            0
+                        };
+                        if caller_act_id != 0 {
+                            if let Ok(desc) = self.get_object(caller_act_id).map(|o| o.class_descriptor.clone()) {
+                                if let Some((dex_idx, handle)) = self.resolve_listener_method_opt(dex, &desc, "onActivityResult") {
+                                    let target = if dex_idx > 0 {
+                                        self.secondary_dexes.get((dex_idx - 1) as usize).cloned()
+                                    } else {
+                                        self.primary_dex.clone()
+                                    };
+                                    let args = [caller_act_id, request_code as u32, res.result_code as u32, data_intent_id];
+                                    if let Some(target_dex) = target {
+                                        if let Some(m) = target_dex.methods.iter().find(|m| m.method_index as u32 == handle) {
+                                            let cls = m.class_name.clone();
+                                            let mname = m.method_name.clone();
+                                            self.invoke_method_with_args(&target_dex, &cls, &mname, &args)?;
+                                        }
+                                    } else if let Some(m) = dex.methods.iter().find(|m| m.method_index as u32 == handle) {
+                                        let cls = m.class_name.clone();
+                                        let mname = m.method_name.clone();
+                                        self.invoke_method_with_args(dex, &cls, &mname, &args)?;
+                                    }
+                                }
+                            }
+                        }
+                        self.last_return_value = res.result_code as u32;
+                        self.last_return_string = None;
+                        Ok(res.result_code as u32)
+                    }
+                    Ok(None) => {
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    Err(e) => self.map_host_component_error(e, false),
+                }
+            }
+            "setResult" => {
+                let result_code = arg_values.get(1).copied().unwrap_or(0) as i32;
+                let data_id = arg_values.get(2).copied().unwrap_or(0);
+                let data_intent = if data_id != 0 {
+                    Some(self.extract_host_intent(data_id)?)
+                } else {
+                    None
+                };
+                self.activity_result_code = result_code;
+                self.activity_result_data = data_intent;
+                self.last_return_value = 0;
+                self.last_return_string = None;
+                Ok(0)
+            }
             "sendBroadcast" => {
                 let Some(host) = host else {
                     return Err(DalvikVmError::UnsupportedFrameworkApi);
@@ -4897,8 +5234,8 @@ impl DalvikVmState {
                                 position: -1,
                                 return_value: cursor_data.return_value,
                                 closed: false,
-                                columns: Vec::new(),
-                                rows: Vec::new(),
+                                columns: cursor_data.columns,
+                                rows: cursor_data.rows,
                             };
                         }
                         self.last_return_value = c_id;
@@ -4975,6 +5312,59 @@ impl DalvikVmState {
             return Err(self.throw_npe(Some("Null receiver in Cursor")));
         }
         match method_name {
+            "<init>" => {
+                let col_arr_id = arg_values.get(1).copied().unwrap_or(0);
+                let mut cols = Vec::new();
+                if col_arr_id != 0 {
+                    if let Ok(arr) = self.get_object(col_arr_id) {
+                        if let Some(elems) = &arr.array_elements {
+                            for &el in elems {
+                                let name = self.get_string_payload(el).unwrap_or_default();
+                                cols.push(name);
+                            }
+                        }
+                    }
+                }
+                if let Ok(obj) = self.get_object_mut(receiver) {
+                    if let ObjectPayload::Cursor { columns, rows, row_count, position, .. } = &mut obj.payload {
+                        *columns = cols;
+                        rows.clear();
+                        *row_count = 0;
+                        *position = -1;
+                    }
+                }
+                self.last_return_value = 0;
+                self.last_return_string = None;
+                Ok(0)
+            }
+            "addRow" => {
+                let row_arr_id = arg_values.get(1).copied().unwrap_or(0);
+                let mut row_vals = Vec::new();
+                if row_arr_id != 0 {
+                    if let Ok(arr) = self.get_object(row_arr_id) {
+                        if let Some(elems) = &arr.array_elements {
+                            for &el in elems {
+                                if el == 0 {
+                                    row_vals.push(SqlValue::Null);
+                                } else if let Some(s) = self.get_string_payload(el) {
+                                    row_vals.push(SqlValue::Text(s));
+                                } else {
+                                    row_vals.push(SqlValue::Integer(el as i32 as i64));
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Ok(obj) = self.get_object_mut(receiver) {
+                    if let ObjectPayload::Cursor { rows, row_count, .. } = &mut obj.payload {
+                        rows.push(row_vals);
+                        *row_count = rows.len();
+                    }
+                }
+                self.last_return_value = 0;
+                self.last_return_string = None;
+                Ok(0)
+            }
             "getCount" => {
                 let count = match &self.get_object(receiver)?.payload {
                     ObjectPayload::Cursor { row_count, .. } => *row_count as u32,
@@ -7958,6 +8348,7 @@ impl DalvikVmState {
             }
             "kotlin/jvm/internal/Intrinsics" => match method_name {
                 "checkNotNullParameter"
+                | "checkParameterIsNotNull"
                 | "checkNotNullExpressionValue"
                 | "checkExpressionValueIsNotNull"
                 | "checkReturnedValueIsNotNull"
@@ -7975,6 +8366,46 @@ impl DalvikVmState {
                     self.last_return_value = 0;
                     self.last_return_string = None;
                     Ok(0)
+                }
+                "stringPlus" => {
+                    let s0 = if arg_values.first().copied().unwrap_or(0) == 0 {
+                        String::from("null")
+                    } else {
+                        self.resolve_view_string_arg(dex, arg_registers, arg_values, 0)
+                    };
+                    let arg1 = arg_values.get(1).copied().unwrap_or(0);
+                    let s1 = if arg1 == 0 {
+                        String::from("null")
+                    } else if let Some(s) = self.get_string_payload(arg1) {
+                        s
+                    } else {
+                        alloc::format!("{}", arg1 as i32)
+                    };
+                    let combined = alloc::format!("{}{}", s0, s1);
+                    let id = self.allocate_string(&combined)?;
+                    self.last_return_value = id;
+                    self.last_return_string = Some(combined);
+                    Ok(id)
+                }
+                "compare" => {
+                    let a = arg_values.first().copied().unwrap_or(0) as i32;
+                    let b = arg_values.get(1).copied().unwrap_or(0) as i32;
+                    let res = match a.cmp(&b) {
+                        core::cmp::Ordering::Less => (-1i32) as u32,
+                        core::cmp::Ordering::Equal => 0,
+                        core::cmp::Ordering::Greater => 1,
+                    };
+                    self.last_return_value = res;
+                    self.last_return_string = None;
+                    Ok(res)
+                }
+                "throwNpe" => {
+                    let msg = if arg_values.first().copied().unwrap_or(0) != 0 {
+                        self.resolve_view_string_arg(dex, arg_registers, arg_values, 0)
+                    } else {
+                        String::from("KotlinNullPointerException")
+                    };
+                    Err(self.throw_npe(Some(&msg)))
                 }
                 "areEqual" => {
                     let a = arg_values.first().copied().unwrap_or(0);
@@ -7998,6 +8429,210 @@ impl DalvikVmState {
                     let prop = self.resolve_view_string_arg(dex, arg_registers, arg_values, 0);
                     let msg = alloc::format!("lateinit property {} has not been initialized", prop);
                     Err(self.throw_exception("Ljava/lang/IllegalStateException;", Some(&msg)))
+                }
+                _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+            },
+            "java/util/Arrays" => match method_name {
+                "asList" => {
+                    let arr_id = arg_values.first().copied().unwrap_or(0);
+                    if arr_id == 0 {
+                        return Err(self.throw_npe(Some("Null array in Arrays.asList")));
+                    }
+                    let elems = self
+                        .get_object(arr_id)?
+                        .array_elements
+                        .clone()
+                        .ok_or(DalvikVmError::InvalidBytecode)?;
+                    let list_id = self.allocate_object("Ljava/util/ArrayList;")?;
+                    if let Ok(obj) = self.get_object_mut(list_id) {
+                        obj.payload = ObjectPayload::ArrayList(elems);
+                    }
+                    self.last_return_value = list_id;
+                    self.last_return_string = None;
+                    Ok(list_id)
+                }
+                "copyOf" => {
+                    let arr_id = arg_values.first().copied().unwrap_or(0);
+                    if arr_id == 0 {
+                        return Err(self.throw_npe(Some("Null array in Arrays.copyOf")));
+                    }
+                    let new_len_i = arg_values.get(1).copied().unwrap_or(0) as i32;
+                    if new_len_i < 0 {
+                        return Err(self.throw_exception("Ljava/lang/NegativeArraySizeException;", Some("Negative length")));
+                    }
+                    let new_len = (new_len_i as usize).min(65536);
+                    let (desc, orig_elems) = {
+                        let obj = self.get_object(arr_id)?;
+                        (
+                            obj.class_descriptor.clone(),
+                            obj.array_elements.clone().ok_or(DalvikVmError::InvalidBytecode)?,
+                        )
+                    };
+                    let new_arr = self.allocate_array(&desc, new_len)?;
+                    if let Ok(obj) = self.get_object_mut(new_arr) {
+                        if let Some(dst) = &mut obj.array_elements {
+                            let n = orig_elems.len().min(new_len);
+                            dst[..n].copy_from_slice(&orig_elems[..n]);
+                        }
+                    }
+                    self.last_return_value = new_arr;
+                    self.last_return_string = None;
+                    Ok(new_arr)
+                }
+                "fill" => {
+                    let arr_id = arg_values.first().copied().unwrap_or(0);
+                    if arr_id == 0 {
+                        return Err(self.throw_npe(Some("Null array in Arrays.fill")));
+                    }
+                    let (from, to, val) = if arg_values.len() >= 4 {
+                        (
+                            arg_values[1] as usize,
+                            arg_values[2] as usize,
+                            arg_values[3],
+                        )
+                    } else {
+                        (0, usize::MAX, arg_values.get(1).copied().unwrap_or(0))
+                    };
+                    let obj = self.get_object_mut(arr_id)?;
+                    let elems = obj.array_elements.as_mut().ok_or(DalvikVmError::InvalidBytecode)?;
+                    let end = to.min(elems.len());
+                    if from > end {
+                        return Err(self.throw_exception("Ljava/lang/IllegalArgumentException;", Some("fromIndex > toIndex")));
+                    }
+                    for slot in &mut elems[from..end] {
+                        *slot = val;
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+                "equals" => {
+                    let a = arg_values.first().copied().unwrap_or(0);
+                    let b = arg_values.get(1).copied().unwrap_or(0);
+                    let eq = if a == b {
+                        true
+                    } else if a == 0 || b == 0 {
+                        false
+                    } else {
+                        match (
+                            self.get_object(a).ok().and_then(|o| o.array_elements.as_ref()),
+                            self.get_object(b).ok().and_then(|o| o.array_elements.as_ref()),
+                        ) {
+                            (Some(ea), Some(eb)) => ea == eb,
+                            _ => false,
+                        }
+                    };
+                    let res = if eq { 1 } else { 0 };
+                    self.last_return_value = res;
+                    self.last_return_string = None;
+                    Ok(res)
+                }
+                "toString" => {
+                    let arr_id = arg_values.first().copied().unwrap_or(0);
+                    let s = if arr_id == 0 {
+                        String::from("null")
+                    } else if let Some(elems) = self.get_object(arr_id).ok().and_then(|o| o.array_elements.as_ref()) {
+                        let mut out = String::from("[");
+                        for (i, &el) in elems.iter().enumerate() {
+                            if i > 0 {
+                                out.push_str(", ");
+                            }
+                            if let Some(txt) = self.get_string_payload(el) {
+                                out.push_str(&txt);
+                            } else {
+                                let _ = core::fmt::Write::write_fmt(&mut out, format_args!("{}", el as i32));
+                            }
+                        }
+                        out.push(']');
+                        out
+                    } else {
+                        String::from("[]")
+                    };
+                    let id = self.allocate_string(&s)?;
+                    self.last_return_value = id;
+                    self.last_return_string = Some(s);
+                    Ok(id)
+                }
+                _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+            },
+            "java/util/Collections" => match method_name {
+                "emptyList" => {
+                    let list_id = self.allocate_object("Ljava/util/ArrayList;")?;
+                    self.last_return_value = list_id;
+                    self.last_return_string = None;
+                    Ok(list_id)
+                }
+                "emptyMap" => {
+                    let map_id = self.allocate_object("Ljava/util/HashMap;")?;
+                    self.last_return_value = map_id;
+                    self.last_return_string = None;
+                    Ok(map_id)
+                }
+                "singletonList" => {
+                    let item = arg_values.first().copied().unwrap_or(0);
+                    let list_id = self.allocate_object("Ljava/util/ArrayList;")?;
+                    if let Ok(obj) = self.get_object_mut(list_id) {
+                        obj.payload = ObjectPayload::ArrayList(alloc::vec![item]);
+                    }
+                    self.last_return_value = list_id;
+                    self.last_return_string = None;
+                    Ok(list_id)
+                }
+                "unmodifiableList" => {
+                    let src_id = arg_values.first().copied().unwrap_or(0);
+                    if src_id == 0 {
+                        return Err(self.throw_npe(Some("Null list in Collections.unmodifiableList")));
+                    }
+                    let elems = match &self.get_object(src_id)?.payload {
+                        ObjectPayload::ArrayList(v) => v.clone(),
+                        _ => return Err(DalvikVmError::InvalidBytecode),
+                    };
+                    let list_id = self.allocate_object("Ljava/util/ArrayList;")?;
+                    if let Ok(obj) = self.get_object_mut(list_id) {
+                        obj.payload = ObjectPayload::ArrayList(elems);
+                    }
+                    self.last_return_value = list_id;
+                    self.last_return_string = None;
+                    Ok(list_id)
+                }
+                "reverse" => {
+                    let list_id = arg_values.first().copied().unwrap_or(0);
+                    if list_id == 0 {
+                        return Err(self.throw_npe(Some("Null list in Collections.reverse")));
+                    }
+                    if let ObjectPayload::ArrayList(v) = &mut self.get_object_mut(list_id)?.payload {
+                        v.reverse();
+                    } else {
+                        return Err(DalvikVmError::InvalidBytecode);
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+                "sort" => {
+                    let list_id = arg_values.first().copied().unwrap_or(0);
+                    if list_id == 0 {
+                        return Err(self.throw_npe(Some("Null list in Collections.sort")));
+                    }
+                    let elems = match &self.get_object(list_id)?.payload {
+                        ObjectPayload::ArrayList(v) => v.clone(),
+                        _ => return Err(DalvikVmError::InvalidBytecode),
+                    };
+                    let mut keyed: Vec<(Option<String>, u32)> = elems
+                        .into_iter()
+                        .map(|id| (self.get_string_payload(id), id))
+                        .collect();
+                    keyed.sort_by(|(sa, ia), (sb, ib)| match (sa, sb) {
+                        (Some(a), Some(b)) => a.cmp(b),
+                        _ => (*ia as i32).cmp(&(*ib as i32)),
+                    });
+                    let sorted: Vec<u32> = keyed.into_iter().map(|(_, id)| id).collect();
+                    if let ObjectPayload::ArrayList(v) = &mut self.get_object_mut(list_id)?.payload {
+                        *v = sorted;
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
                 }
                 _ => Err(DalvikVmError::UnsupportedFrameworkApi),
             },
@@ -8233,14 +8868,28 @@ impl DalvikVmState {
                     }
                     "remove" => {
                         let key = self.resolve_view_string_arg(dex, arg_registers, arg_values, 1);
-                        if let Ok(obj) = self.get_object_mut(receiver_id) {
+                        let removed = if let Ok(obj) = self.get_object_mut(receiver_id) {
                             if let ObjectPayload::JsonObject(map) = &mut obj.payload {
-                                map.remove(&key);
+                                map.remove(&key)
+                            } else {
+                                None
                             }
-                        }
-                        self.last_return_value = 0;
-                        self.last_return_string = None;
-                        Ok(0)
+                        } else {
+                            None
+                        };
+                        let res = match removed.and_then(|v| v.as_str()) {
+                            Some(s) => {
+                                let id = self.allocate_string(&s)?;
+                                self.last_return_string = Some(s);
+                                id
+                            }
+                            None => {
+                                self.last_return_string = None;
+                                0
+                            }
+                        };
+                        self.last_return_value = res;
+                        Ok(res)
                     }
                     "length" => {
                         let len = self.get_object(receiver_id).ok().and_then(|o| match &o.payload {
@@ -8250,6 +8899,30 @@ impl DalvikVmState {
                         self.last_return_value = len;
                         self.last_return_string = None;
                         Ok(len)
+                    }
+                    "names" => {
+                        let keys: Vec<JsonValue> = self
+                            .get_object(receiver_id)
+                            .ok()
+                            .and_then(|o| match &o.payload {
+                                ObjectPayload::JsonObject(map) => Some(
+                                    map.keys().map(|k| JsonValue::String(k.clone())).collect(),
+                                ),
+                                _ => None,
+                            })
+                            .unwrap_or_default();
+                        let res = if keys.is_empty() {
+                            0
+                        } else {
+                            let arr_id = self.allocate_object("Lorg/json/JSONArray;")?;
+                            if let Ok(obj) = self.get_object_mut(arr_id) {
+                                obj.payload = ObjectPayload::JsonArray(keys);
+                            }
+                            arr_id
+                        };
+                        self.last_return_value = res;
+                        self.last_return_string = None;
+                        Ok(res)
                     }
                     "toString" => {
                         let mut s = String::new();
@@ -8443,6 +9116,39 @@ impl DalvikVmState {
                         self.last_return_string = None;
                         Ok(len)
                     }
+                    "remove" => {
+                        let idx = arg_values.get(1).copied().unwrap_or(0) as i32;
+                        let removed = if idx >= 0 {
+                            if let Ok(obj) = self.get_object_mut(receiver_id) {
+                                if let ObjectPayload::JsonArray(arr) = &mut obj.payload {
+                                    if (idx as usize) < arr.len() {
+                                        Some(arr.remove(idx as usize))
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        let res = match removed.and_then(|v| v.as_str()) {
+                            Some(s) => {
+                                let id = self.allocate_string(&s)?;
+                                self.last_return_string = Some(s);
+                                id
+                            }
+                            None => {
+                                self.last_return_string = None;
+                                0
+                            }
+                        };
+                        self.last_return_value = res;
+                        Ok(res)
+                    }
                     "toString" => {
                         let mut s = String::new();
                         if let Ok(o) = self.get_object(receiver_id) {
@@ -8575,7 +9281,7 @@ impl DalvikVmState {
             "android/content/ContentResolver" => {
                 self.dispatch_content_resolver_method(dex, method_name, arg_registers, arg_values, host)
             }
-            "android/database/Cursor" => {
+            "android/database/Cursor" | "android/database/MatrixCursor" => {
                 self.dispatch_cursor_method(dex, method_name, arg_registers, arg_values)
             }
             "java/net/URL" => {
@@ -9091,6 +9797,96 @@ impl DalvikVmState {
                         self.last_return_value = 0;
                         self.last_return_string = None;
                         Ok(0)
+                    }
+                    "hasMessages" => {
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in Handler.hasMessages")));
+                        }
+                        let what = arg_values.get(1).copied().unwrap_or(0);
+                        let has = if self.main_looper.queue.has_handler_messages(receiver_id, what) {
+                            1
+                        } else {
+                            0
+                        };
+                        self.last_return_value = has;
+                        self.last_return_string = None;
+                        Ok(has)
+                    }
+                    "removeCallbacks" => {
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in Handler.removeCallbacks")));
+                        }
+                        let runnable_id = arg_values.get(1).copied().unwrap_or(0);
+                        if runnable_id != 0 {
+                            self.main_looper.queue.remove_handler_callbacks(receiver_id, runnable_id);
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "removeCallbacksAndMessages" => {
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in Handler.removeCallbacksAndMessages")));
+                        }
+                        let token = arg_values.get(1).copied().unwrap_or(0);
+                        if token == 0 {
+                            self.main_looper.queue.remove_all_handler_callbacks_and_messages(receiver_id);
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "obtainMessage" => {
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in Handler.obtainMessage")));
+                        }
+                        let what = arg_values.get(1).copied().unwrap_or(0);
+                        let arg1 = arg_values.get(2).copied().unwrap_or(0);
+                        let arg2 = arg_values.get(3).copied().unwrap_or(0);
+                        let msg_id = self.allocate_object("Landroid/os/Message;")?;
+                        if let Ok(obj) = self.get_object_mut(msg_id) {
+                            obj.set_field(FIELD_MSG_WHAT, what);
+                            obj.set_field(FIELD_MSG_ARG1, arg1);
+                            obj.set_field(FIELD_MSG_ARG2, arg2);
+                        }
+                        self.last_return_value = msg_id;
+                        self.last_return_string = None;
+                        Ok(msg_id)
+                    }
+                    "sendMessage" | "sendMessageDelayed" => {
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in Handler.sendMessage")));
+                        }
+                        let msg_id = arg_values.get(1).copied().unwrap_or(0);
+                        if msg_id == 0 {
+                            return Err(self.throw_npe(Some("Null Message in Handler.sendMessage")));
+                        }
+                        let (what, arg1, arg2) = {
+                            let obj = self.get_object(msg_id)?;
+                            (
+                                obj.get_field(FIELD_MSG_WHAT),
+                                obj.get_field(FIELD_MSG_ARG1),
+                                obj.get_field(FIELD_MSG_ARG2),
+                            )
+                        };
+                        let delay = if method_name == "sendMessageDelayed" {
+                            let lo = arg_values.get(2).copied().unwrap_or(0) as u64;
+                            let hi = arg_values.get(3).copied().unwrap_or(0) as u64;
+                            (((hi << 32) | lo) as i64).max(0) as u64
+                        } else {
+                            0
+                        };
+                        let accepted = self.main_looper.queue.enqueue_message(super::looper::Message {
+                            what,
+                            arg1: arg1 as i32,
+                            arg2: arg2 as i32,
+                            obj_id: 0,
+                            target_handler_id: receiver_id,
+                            when_ticks: self.now_ticks.saturating_add(delay),
+                        });
+                        self.last_return_value = u32::from(accepted);
+                        self.last_return_string = None;
+                        Ok(u32::from(accepted))
                     }
                     "getLooper" => {
                         let looper_id = match &self.get_object(receiver_id)?.payload {
@@ -9720,12 +10516,24 @@ impl DalvikVmState {
                             None
                         };
                         let sel_args = self.extract_sql_string_array_arg(arg_values.get(4).copied().unwrap_or(0));
+                        let order_by = if arg_values.get(6).copied().unwrap_or(0) != 0 {
+                            Some(self.resolve_view_string_arg(dex, arg_registers, arg_values, 6))
+                        } else {
+                            None
+                        };
+                        let limit = if arg_values.get(7).copied().unwrap_or(0) != 0 {
+                            Some(self.resolve_view_string_arg(dex, arg_registers, arg_values, 7))
+                        } else {
+                            None
+                        };
                         let c_id = self.sqlite_query_to_cursor(
                             receiver_id,
                             &table,
                             if cols.is_empty() { None } else { Some(&cols) },
                             selection.as_deref(),
                             &sel_args,
+                            order_by.as_deref(),
+                            limit.as_deref(),
                         )?;
                         self.last_return_value = c_id;
                         self.last_return_string = None;
@@ -9946,6 +10754,9 @@ impl DalvikVmState {
                         | "bindService"
                         | "stopService"
                         | "unbindService"
+                        | "startActivity"
+                        | "startActivityForResult"
+                        | "setResult"
                         | "sendBroadcast"
                 ) =>
             {
@@ -10036,6 +10847,18 @@ impl DalvikVmState {
         self.invoke_method_with_host(dex, class_name, method_name, None)
     }
 
+    /// Invokes a specific method on a class by name with explicit Dalvik
+    /// parameter register values (`p0..pN`).
+    pub fn invoke_method_with_args(
+        &mut self,
+        dex: &DexPackage,
+        class_name: &str,
+        method_name: &str,
+        args: &[u32],
+    ) -> Result<u32, DalvikVmError> {
+        self.invoke_method_with_host_and_args(dex, class_name, method_name, None, args)
+    }
+
     /// Invokes a specific method on a class by name with an optional [`ComponentHost`]
     /// for dispatching `Context` and `ContentResolver` component calls back to `AcrManager`.
     pub fn invoke_method_with_host<'h>(
@@ -10045,25 +10868,52 @@ impl DalvikVmState {
         method_name: &str,
         host: Option<&mut (dyn ComponentHost + 'h)>,
     ) -> Result<u32, DalvikVmError> {
+        self.invoke_method_with_host_and_args(dex, class_name, method_name, host, &[])
+    }
+
+    /// Invokes a specific method on a class by name with an optional [`ComponentHost`]
+    /// and explicit Dalvik parameter register values (`p0..pN`).
+    pub fn invoke_method_with_host_and_args<'h>(
+        &mut self,
+        dex: &DexPackage,
+        class_name: &str,
+        method_name: &str,
+        host: Option<&mut (dyn ComponentHost + 'h)>,
+        args: &[u32],
+    ) -> Result<u32, DalvikVmError> {
         if self.call_depth >= 32 {
             return Err(DalvikVmError::ExecutionStepLimit);
         }
         if method_name != "<clinit>" {
             self.ensure_class_initialized(dex, class_name)?;
         }
+        let method_meta = dex
+            .methods
+            .iter()
+            .find(|m| m.class_name == class_name && m.method_name == method_name)
+            .map(|m| (m.registers_size as usize, m.ins_size as usize));
+        let initial_size = method_meta.map(|(r, _)| r).unwrap_or(32).max(32).min(MAX_REGISTERS_LIMIT);
         let saved_regs = if self.call_depth == 0 {
-            let initial_size = (dex.methods.iter().find(|m| m.class_name == class_name && m.method_name == method_name).map(|m| m.registers_size as usize).unwrap_or(32)).max(32).min(MAX_REGISTERS_LIMIT);
             self.registers = alloc::vec![0u32; initial_size];
             self.string_registers = alloc::vec![None; initial_size];
             None
         } else {
             let regs = core::mem::take(&mut self.registers);
             let strs = core::mem::take(&mut self.string_registers);
-            let initial_size = (dex.methods.iter().find(|m| m.class_name == class_name && m.method_name == method_name).map(|m| m.registers_size as usize).unwrap_or(32)).max(32).min(MAX_REGISTERS_LIMIT);
             self.registers = alloc::vec![0u32; initial_size];
             self.string_registers = alloc::vec![None; initial_size];
             Some((regs, strs))
         };
+        if !args.is_empty() {
+            let (regs_sz, ins_sz) = method_meta.unwrap_or((initial_size, args.len()));
+            let param_start = regs_sz.saturating_sub(ins_sz);
+            for (idx, &val) in args.iter().enumerate() {
+                let reg_idx = param_start + idx;
+                if reg_idx < self.registers.len() {
+                    self.registers[reg_idx] = val;
+                }
+            }
+        }
         self.call_depth += 1;
         let result = self.invoke_method_inner(dex, class_name, method_name, host);
         self.call_depth -= 1;
@@ -15595,6 +16445,192 @@ mod tests {
 
         vm.dispatch_framework_method(&dex, "Landroid/widget/ArrayAdapter;", "clear", &[0], &[adapter_id]).unwrap();
         assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/widget/ArrayAdapter;", "getCount", &[0], &[adapter_id]).unwrap(), 0);
+    }
+
+    #[test]
+    fn sqlite_raw_query_order_limit_cursor_and_shared_prefs_vfs_roundtrip() {
+        let pkg = "org.interos.sqlprefs.test";
+        {
+            let mut fs = crate::vfs::ANDROID_SANDBOX_FS.lock();
+            fs.provision_app_sandbox(pkg);
+        }
+
+        let dex_bytes = create_test_dex("Lorg/interos/Main;", "onCreate", "ok");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+        let caller = crate::vfs::AndroidCaller::app(2043, pkg, Vec::new());
+        let priv_dir = alloc::format!("/data/data/{}", pkg);
+
+        let mut vm = DalvikVmState::new();
+        vm.set_caller_context(caller.clone());
+        vm.private_data_dir = priv_dir.clone();
+
+        // 1. SQLiteDatabase: execSQL + rawQuery with WHERE ? + ORDER BY DESC + LIMIT -> Cursor traversal
+        let db_name = vm.allocate_string("scores.db").unwrap();
+        let db = vm
+            .dispatch_framework_method(&dex, "Landroid/content/Context;", "openOrCreateDatabase", &[0, 1, 2, 3], &[0, db_name, 0, 0])
+            .unwrap();
+        let create_sql = vm.allocate_string("CREATE TABLE players (name TEXT, score INTEGER)").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/database/sqlite/SQLiteDatabase;", "execSQL", &[0, 1], &[db, create_sql]).unwrap();
+        for stmt in [
+            "INSERT INTO players (name, score) VALUES ('alice', 10)",
+            "INSERT INTO players (name, score) VALUES ('bob', 50)",
+            "INSERT INTO players (name, score) VALUES ('carol', 30)",
+        ] {
+            let s = vm.allocate_string(stmt).unwrap();
+            vm.dispatch_framework_method(&dex, "Landroid/database/sqlite/SQLiteDatabase;", "execSQL", &[0, 1], &[db, s]).unwrap();
+        }
+        let raw_sql = vm
+            .allocate_string("SELECT name, score FROM players WHERE score >= ? ORDER BY score DESC LIMIT 2")
+            .unwrap();
+        let sel_args = vm.allocate_array("[Ljava/lang/String;", 1).unwrap();
+        let min_score = vm.allocate_string("20").unwrap();
+        vm.set_array_element(sel_args, 0, min_score).unwrap();
+        let cursor = vm
+            .dispatch_framework_method(&dex, "Landroid/database/sqlite/SQLiteDatabase;", "rawQuery", &[0, 1, 2], &[db, raw_sql, sel_args])
+            .unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/database/Cursor;", "getCount", &[0], &[cursor]).unwrap(), 2);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/database/Cursor;", "moveToFirst", &[0], &[cursor]).unwrap(), 1);
+        let n0 = vm.dispatch_framework_method(&dex, "Landroid/database/Cursor;", "getString", &[0, 1], &[cursor, 0]).unwrap();
+        assert_eq!(vm.get_string_payload(n0).as_deref(), Some("bob"));
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/database/Cursor;", "getInt", &[0, 1], &[cursor, 1]).unwrap(), 50);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/database/Cursor;", "moveToNext", &[0], &[cursor]).unwrap(), 1);
+        let n1 = vm.dispatch_framework_method(&dex, "Landroid/database/Cursor;", "getString", &[0, 1], &[cursor, 0]).unwrap();
+        assert_eq!(vm.get_string_payload(n1).as_deref(), Some("carol"));
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/database/Cursor;", "getInt", &[0, 1], &[cursor, 1]).unwrap(), 30);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/database/Cursor;", "moveToNext", &[0], &[cursor]).unwrap(), 0);
+
+        // Negative: closed DB rawQuery fails with IllegalStateException
+        vm.dispatch_framework_method(&dex, "Landroid/database/sqlite/SQLiteDatabase;", "close", &[0], &[db]).unwrap();
+        assert!(matches!(
+            vm.dispatch_framework_method(&dex, "Landroid/database/sqlite/SQLiteDatabase;", "rawQuery", &[0, 1, 2], &[db, raw_sql, 0]),
+            Err(DalvikVmError::UnhandledException(_))
+        ));
+
+        // 2. SharedPreferences: putString/putInt/putBoolean + apply -> persisted in VFS sandbox & loaded by fresh VM
+        let sp_name = vm.allocate_string("user_prefs").unwrap();
+        let sp = vm.dispatch_framework_method(&dex, "Landroid/content/Context;", "getSharedPreferences", &[0, 1, 2], &[0, sp_name, 0]).unwrap();
+        let ed = vm.dispatch_framework_method(&dex, "Landroid/content/SharedPreferences;", "edit", &[0], &[sp]).unwrap();
+        let k_s = vm.allocate_string("theme").unwrap();
+        let v_s = vm.allocate_string("dark").unwrap();
+        let k_i = vm.allocate_string("launches").unwrap();
+        let k_b = vm.allocate_string("onboarded").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/content/SharedPreferences$Editor;", "putString", &[0, 1, 2], &[ed, k_s, v_s]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/content/SharedPreferences$Editor;", "putInt", &[0, 1, 2], &[ed, k_i, 3]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/content/SharedPreferences$Editor;", "putBoolean", &[0, 1, 2], &[ed, k_b, 1]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/content/SharedPreferences$Editor;", "apply", &[0], &[ed]).unwrap();
+
+        // Negative: path traversal preference name cannot resolve a VFS path
+        assert!(vm.shared_prefs_path("../escape").is_none());
+
+        let mut vm2 = DalvikVmState::new();
+        vm2.set_caller_context(caller);
+        vm2.private_data_dir = priv_dir;
+        let sp2_name = vm2.allocate_string("user_prefs").unwrap();
+        let sp2 = vm2.dispatch_framework_method(&dex, "Landroid/content/Context;", "getSharedPreferences", &[0, 1, 2], &[0, sp2_name, 0]).unwrap();
+        let k2_s = vm2.allocate_string("theme").unwrap();
+        let k2_i = vm2.allocate_string("launches").unwrap();
+        let k2_b = vm2.allocate_string("onboarded").unwrap();
+        let got_s = vm2.dispatch_framework_method(&dex, "Landroid/content/SharedPreferences;", "getString", &[0, 1, 2], &[sp2, k2_s, 0]).unwrap();
+        assert_eq!(vm2.get_string_payload(got_s).as_deref(), Some("dark"));
+        assert_eq!(vm2.dispatch_framework_method(&dex, "Landroid/content/SharedPreferences;", "getInt", &[0, 1, 2], &[sp2, k2_i, 0]).unwrap(), 3);
+        assert_eq!(vm2.dispatch_framework_method(&dex, "Landroid/content/SharedPreferences;", "getBoolean", &[0, 1, 2], &[sp2, k2_b, 0]).unwrap(), 1);
+    }
+
+    #[test]
+    fn kotlin_intrinsics_arrays_collections_and_view_state_methods() {
+        let mut vm = DalvikVmState::new();
+        let dex_bytes = create_test_dex("Lorg/interos/Main;", "onCreate", "ok");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+
+        // 1. Kotlin Intrinsics: stringPlus, compare, checkParameterIsNotNull, throwNpe
+        let prefix = vm.allocate_string("v=").unwrap();
+        let plus_id = vm.dispatch_framework_method(&dex, "Lkotlin/jvm/internal/Intrinsics;", "stringPlus", &[0, 1], &[prefix, 7]).unwrap();
+        assert_eq!(vm.get_string_payload(plus_id).as_deref(), Some("v=7"));
+        assert_eq!(vm.dispatch_framework_method(&dex, "Lkotlin/jvm/internal/Intrinsics;", "compare", &[0, 1], &[3, 9]).unwrap(), (-1i32) as u32);
+        assert!(vm.dispatch_framework_method(&dex, "Lkotlin/jvm/internal/Intrinsics;", "checkParameterIsNotNull", &[0, 1], &[0, prefix]).is_err());
+        assert!(vm.dispatch_framework_method(&dex, "Lkotlin/jvm/internal/Intrinsics;", "throwNpe", &[], &[]).is_err());
+
+        // 2. Arrays & Collections
+        let arr = vm.allocate_array("[Ljava/lang/String;", 2).unwrap();
+        let sb = vm.allocate_string("beta").unwrap();
+        let sa = vm.allocate_string("alpha").unwrap();
+        vm.set_array_element(arr, 0, sb).unwrap();
+        vm.set_array_element(arr, 1, sa).unwrap();
+        let arr_str = vm.dispatch_framework_method(&dex, "Ljava/util/Arrays;", "toString", &[0], &[arr]).unwrap();
+        assert_eq!(vm.get_string_payload(arr_str).as_deref(), Some("[beta, alpha]"));
+        let copy_arr = vm.dispatch_framework_method(&dex, "Ljava/util/Arrays;", "copyOf", &[0, 1], &[arr, 3]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Ljava/util/Arrays;", "equals", &[0, 1], &[arr, copy_arr]).unwrap(), 0);
+
+        let list = vm.dispatch_framework_method(&dex, "Ljava/util/Arrays;", "asList", &[0], &[arr]).unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/util/Collections;", "sort", &[0], &[list]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Ljava/util/ArrayList;", "get", &[0, 1], &[list, 0]).unwrap(), sa);
+        vm.dispatch_framework_method(&dex, "Ljava/util/Collections;", "reverse", &[0], &[list]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Ljava/util/ArrayList;", "get", &[0, 1], &[list, 0]).unwrap(), sb);
+        let empty = vm.dispatch_framework_method(&dex, "Ljava/util/Collections;", "emptyList", &[], &[]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Ljava/util/ArrayList;", "size", &[0], &[empty]).unwrap(), 0);
+        assert!(vm.dispatch_framework_method(&dex, "Ljava/util/Arrays;", "copyOf", &[0, 1], &[arr, (-1i32) as u32]).is_err());
+        assert!(vm.dispatch_framework_method(&dex, "Ljava/util/Collections;", "sort", &[0], &[0]).is_err());
+
+        // 3. View tag/enabled/clickable/alpha + EditText selection
+        let btn = vm.allocate_object("Landroid/widget/Button;").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/Button;", "<init>", &[0, 1], &[btn, 0]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/widget/Button;", "isEnabled", &[0], &[btn]).unwrap(), 1);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/widget/Button;", "isClickable", &[0], &[btn]).unwrap(), 1);
+        vm.dispatch_framework_method(&dex, "Landroid/view/View;", "setEnabled", &[0, 1], &[btn, 0]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/view/View;", "isEnabled", &[0], &[btn]).unwrap(), 0);
+        vm.dispatch_framework_method(&dex, "Landroid/view/View;", "setTag", &[0, 1], &[btn, sa]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/view/View;", "getTag", &[0], &[btn]).unwrap(), sa);
+        vm.dispatch_framework_method(&dex, "Landroid/view/View;", "setAlpha", &[0, 1], &[btn, 0.5f32.to_bits()]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/view/View;", "getAlpha", &[0], &[btn]).unwrap(), 0.5f32.to_bits());
+        assert!(vm.dispatch_framework_method(&dex, "Landroid/view/View;", "getTag", &[0], &[0]).is_err());
+    }
+
+    #[test]
+    fn handler_looper_json_object_and_array_extensions() {
+        let mut vm = DalvikVmState::new();
+        let dex_bytes = create_test_dex("Lorg/interos/Main;", "onCreate", "ok");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+
+        // 1. Looper + Handler message/callback lifecycle + null guards
+        let looper = vm.dispatch_framework_method(&dex, "Landroid/os/Looper;", "getMainLooper", &[], &[]).unwrap();
+        assert_ne!(looper, 0);
+        let handler = vm.allocate_object("Landroid/os/Handler;").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/os/Handler;", "<init>", &[0, 1], &[handler, looper]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/os/Handler;", "getLooper", &[0], &[handler]).unwrap(), looper);
+
+        let msg = vm.dispatch_framework_method(&dex, "Landroid/os/Handler;", "obtainMessage", &[0, 1, 2, 3], &[handler, 42, 7, 9]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/os/Handler;", "sendMessage", &[0, 1], &[handler, msg]).unwrap(), 1);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/os/Handler;", "hasMessages", &[0, 1], &[handler, 42]).unwrap(), 1);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/os/Handler;", "hasMessages", &[0, 1], &[handler, 99]).unwrap(), 0);
+
+        let runnable = vm.allocate_object("Ljava/lang/Object;").unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/os/Handler;", "postDelayed", &[0, 1, 2, 3], &[handler, runnable, 10, 0]).unwrap(), 1);
+        vm.dispatch_framework_method(&dex, "Landroid/os/Handler;", "removeCallbacks", &[0, 1], &[handler, runnable]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/os/Handler;", "hasMessages", &[0, 1], &[handler, 42]).unwrap(), 1);
+        vm.dispatch_framework_method(&dex, "Landroid/os/Handler;", "removeCallbacksAndMessages", &[0, 1], &[handler, 0]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/os/Handler;", "hasMessages", &[0, 1], &[handler, 42]).unwrap(), 0);
+
+        assert!(vm.dispatch_framework_method(&dex, "Landroid/os/Handler;", "post", &[0, 1], &[handler, 0]).is_err());
+        assert!(vm.dispatch_framework_method(&dex, "Landroid/os/Handler;", "sendMessage", &[0, 1], &[handler, 0]).is_err());
+
+        // 2. JSONObject length/names/remove & JSONArray remove
+        let json_s = vm.allocate_string("{\"a\":\"one\",\"b\":2}").unwrap();
+        let jo = vm.allocate_object("Lorg/json/JSONObject;").unwrap();
+        vm.dispatch_framework_method(&dex, "Lorg/json/JSONObject;", "<init>", &[0, 1], &[jo, json_s]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Lorg/json/JSONObject;", "length", &[0], &[jo]).unwrap(), 2);
+        let names = vm.dispatch_framework_method(&dex, "Lorg/json/JSONObject;", "names", &[0], &[jo]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Lorg/json/JSONArray;", "length", &[0], &[names]).unwrap(), 2);
+        let key_a = vm.allocate_string("a").unwrap();
+        let removed_a = vm.dispatch_framework_method(&dex, "Lorg/json/JSONObject;", "remove", &[0, 1], &[jo, key_a]).unwrap();
+        assert_eq!(vm.get_string_payload(removed_a).as_deref(), Some("one"));
+        assert_eq!(vm.dispatch_framework_method(&dex, "Lorg/json/JSONObject;", "length", &[0], &[jo]).unwrap(), 1);
+
+        let arr_s = vm.allocate_string("[\"x\",\"y\"]").unwrap();
+        let ja = vm.allocate_object("Lorg/json/JSONArray;").unwrap();
+        vm.dispatch_framework_method(&dex, "Lorg/json/JSONArray;", "<init>", &[0, 1], &[ja, arr_s]).unwrap();
+        let removed_0 = vm.dispatch_framework_method(&dex, "Lorg/json/JSONArray;", "remove", &[0, 1], &[ja, 0]).unwrap();
+        assert_eq!(vm.get_string_payload(removed_0).as_deref(), Some("x"));
+        assert_eq!(vm.dispatch_framework_method(&dex, "Lorg/json/JSONArray;", "length", &[0], &[ja]).unwrap(), 1);
     }
 }
 
