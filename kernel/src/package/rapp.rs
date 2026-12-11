@@ -16,7 +16,7 @@
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use ed25519_dalek::{Signature, VerifyingKey};
-use interos_pqc::{ProtectionLevel, SignatureAlgorithm, SignatureEnvelope, SignatureError};
+use interos_pqc::{ProtectionLevel, SignatureEnvelope};
 use crate::crypto::{Sha256, SHA256_DIGEST_LENGTH};
 use crate::crypto::signature_envelope::{
     rapp_package_policy, verify_package_envelope, ArtifactClass, VerificationError,

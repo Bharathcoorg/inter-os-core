@@ -494,11 +494,17 @@ where
 
     // 3. Single-pass streaming SHA-256 over both the full slot package
     //    (against `meta.content_digest`) and the inner image bytes (against
-    //    `manifest.image_digest`).
+    //    `manifest.image_digest`), while capturing any trailing IOSQ envelope.
     let mut pkg_hasher = Sha256::new();
     let mut img_hasher = Sha256::new();
     let payload_base = layout.slot_payload_base(slot);
     let total_pkg = meta.content_len as usize;
+    let trailing_len = total_pkg.saturating_sub(img_end);
+    const MAX_BOOT_ENVELOPE_BYTES: usize = 16 * 1024;
+    if trailing_len > MAX_BOOT_ENVELOPE_BYTES {
+        return Err(SlotRefusal::SignatureInvalid);
+    }
+    let mut trailing = alloc::vec::Vec::with_capacity(trailing_len);
     let mut offset = 0usize;
     let mut sector_idx = 0u32;
     let mut sector = [0u8; 512];
@@ -524,6 +530,12 @@ where
                 img_hasher.update(&buf[img_s..img_e]);
             }
         }
+        if sec_end > img_end {
+            let trail_s = img_end.saturating_sub(sec_start);
+            if take > trail_s {
+                trailing.extend_from_slice(&buf[trail_s..take]);
+            }
+        }
 
         offset += take;
         sector_idx += 1;
@@ -534,6 +546,31 @@ where
     }
     if !constant_time_eq_32(&img_hasher.finalize(), &manifest.image_digest) {
         return Err(SlotRefusal::ImageDigestMismatch);
+    }
+
+    // 4. Post-quantum hybrid boot verification: when update PQ roots are
+    //    provisioned on the device (or a trailing IOSQ envelope is attached),
+    //    require both classical Ed25519 and post-quantum ML-DSA-65 under the
+    //    device-owned `ArtifactClass::BootImage` policy.
+    let has_update_pq_roots = !crate::package::revocation::REVOCATION_REGISTRY
+        .lock()
+        .trusted_update_pq_keys
+        .is_empty();
+    if has_update_pq_roots || !trailing.is_empty() {
+        let envelope = interos_pqc::SignatureEnvelope::parse(&trailing)
+            .map_err(|_| SlotRefusal::SignatureInvalid)?;
+        let signed_digest = crate::crypto::sha256::Sha256::digest(&manifest.signed_bytes());
+        let policy = crate::crypto::signature_envelope::policy_for(
+            crate::crypto::signature_envelope::ArtifactClass::BootImage,
+        );
+        crate::crypto::signature_envelope::verify_package_envelope(
+            crate::crypto::signature_envelope::ArtifactClass::BootImage,
+            &policy,
+            &envelope,
+            &signed_digest,
+            &manifest.publisher_key,
+        )
+        .map_err(|_| SlotRefusal::SignatureInvalid)?;
     }
 
     Ok(VerifiedPackageInfo {
@@ -658,6 +695,7 @@ mod tests {
 
     #[test]
     fn trial_boot_decrements_attempts_and_confirms_on_milestone() {
+        let _guard = crate::ota::tests::OTA_TEST_MUTEX.lock();
         let key = signing_key(7);
         let pubkey = key.verifying_key().to_bytes();
         let layout = test_layout();
@@ -710,6 +748,7 @@ mod tests {
 
     #[test]
     fn unconfirmed_trial_exhausts_attempts_and_rolls_back_to_valid_slot() {
+        let _guard = crate::ota::tests::OTA_TEST_MUTEX.lock();
         let key = signing_key(9);
         let pubkey = key.verifying_key().to_bytes();
         let layout = test_layout();
@@ -746,6 +785,7 @@ mod tests {
 
     #[test]
     fn untrusted_publisher_or_anti_rollback_refuses_trial_and_rolls_back() {
+        let _guard = crate::ota::tests::OTA_TEST_MUTEX.lock();
         let key = signing_key(11);
         let untrusted_key = signing_key(99);
         let pubkey = key.verifying_key().to_bytes();
@@ -783,6 +823,7 @@ mod tests {
 
     #[test]
     fn anti_rollback_floor_rejects_downgrade_trial_slot() {
+        let _guard = crate::ota::tests::OTA_TEST_MUTEX.lock();
         let key = signing_key(15);
         let pubkey = key.verifying_key().to_bytes();
         let layout = test_layout();
@@ -819,6 +860,114 @@ mod tests {
                     Some((
                         Slot::SlotB,
                         RollbackReason::VerificationFailed(SlotRefusal::AntiRollbackFloor)
+                    ))
+                );
+            }
+            other => panic!("unexpected outcome: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn boot_slot_enforces_hybrid_ed25519_plus_mldsa65_and_rolls_back_tampered_pq() {
+        let _guard = crate::ota::tests::OTA_TEST_MUTEX.lock();
+        use interos_pqc::{
+            mldsa::{ml_dsa_65_keygen, ml_dsa_65_sign_deterministic},
+            SignatureAlgorithm, SignatureEnvelope, SignatureEntry,
+        };
+        use crate::crypto::signature_envelope::key_id_for_ed25519_key;
+        use crate::package::revocation::{pq_key_id, REVOCATION_REGISTRY};
+
+        let layout = test_layout();
+        let mut store = BlockDeviceOtaStore::new(MemBlockDevice::new(layout.total_sectors() as usize), layout);
+
+        let key = SigningKey::from_bytes(&[0x51u8; 32]);
+        let pubkey = key.verifying_key().to_bytes();
+        let ed_key_id = key_id_for_ed25519_key(&pubkey);
+        let (pq_pk, pq_sk) = ml_dsa_65_keygen(&[0x61u8; 32]).expect("keygen");
+        let pq_id = pq_key_id(pq_pk.as_slice());
+
+        {
+            let mut reg = REVOCATION_REGISTRY.lock();
+            reg.trusted_update_keys.insert(pubkey, alloc::string::String::from("boot-ed-test"));
+            reg.trusted_update_pq_keys.insert(
+                pq_id,
+                crate::package::revocation::PqTrustRoot {
+                    algorithm: SignatureAlgorithm::MlDsa65,
+                    public_key: pq_pk.as_slice().to_vec(),
+                    publisher: alloc::string::String::from("boot-pq-test"),
+                },
+            );
+        }
+
+        let attach_hybrid = |mut pkg: alloc::vec::Vec<u8>, tamper_pq: bool| -> alloc::vec::Vec<u8> {
+            let manifest = PackageManifest::decode(&pkg).unwrap();
+            let digest = crate::crypto::sha256::Sha256::digest(&manifest.signed_bytes());
+            let mut env = SignatureEnvelope {
+                payload_digest: digest,
+                entries: alloc::vec![
+                    SignatureEntry {
+                        algorithm: SignatureAlgorithm::Ed25519,
+                        key_id: ed_key_id,
+                        signature: alloc::vec![0u8; 64],
+                    },
+                    SignatureEntry {
+                        algorithm: SignatureAlgorithm::MlDsa65,
+                        key_id: pq_id,
+                        signature: alloc::vec![0u8; interos_pqc::ML_DSA_65_SIGNATURE_LEN],
+                    },
+                ],
+            };
+            let msg = env.signed_message();
+            env.entries[0].signature = key.sign(&msg).to_bytes().to_vec();
+            env.entries[1].signature = ml_dsa_65_sign_deterministic(&pq_sk, &msg, &[])
+                .expect("mldsa65 sign")
+                .as_slice()
+                .to_vec();
+            if tamper_pq {
+                env.entries[1].signature[0] ^= 0xFF;
+            }
+            pkg.extend_from_slice(&env.to_bytes());
+            pkg
+        };
+
+        // Slot A: valid hybrid v1 (last-good fallback).
+        let hybrid_v1 = attach_hybrid(sign_package(&key, b"interos-hybrid-v1", 1), false);
+        store.write_slot(Slot::SlotA, &hybrid_v1).unwrap();
+        let mut state = OtaState::initial(1);
+        state.active_slot = Slot::SlotA;
+        state.slot_a.status = SlotStatus::Valid;
+        state.slot_a.version = 1;
+        state.slot_a.content_len = hybrid_v1.len() as u32;
+        state.slot_a.content_digest = sha256(&hybrid_v1);
+
+        // Slot B: tampered ML-DSA-65 signature (Ed25519 intact) in Testing -> must roll back to Slot A.
+        let tampered_v2 = attach_hybrid(sign_package(&key, b"interos-hybrid-v2-bad-pq", 2), true);
+        store.write_slot(Slot::SlotB, &tampered_v2).unwrap();
+        state = stage_candidate(&state, Slot::SlotB, 2, tampered_v2.len() as u32, sha256(&tampered_v2));
+        state = promote_to_testing(&state, Slot::SlotB);
+        store.save(&state).unwrap();
+
+        let dev = MemBlockDevice {
+            sectors: store.device().sectors.clone(),
+        };
+        let outcome = select_and_account_boot(dev, layout, 1, verify_ed25519, |k| *k == pubkey)
+            .expect("boot selection");
+
+        {
+            let mut reg = REVOCATION_REGISTRY.lock();
+            reg.trusted_update_keys.remove(&pubkey);
+            reg.trusted_update_pq_keys.remove(&pq_id);
+        }
+
+        match outcome {
+            BootStageOutcome::Selected(sel) => {
+                assert_eq!(sel.slot, Slot::SlotA);
+                assert_eq!(sel.version, 1);
+                assert_eq!(
+                    sel.rolled_back_from,
+                    Some((
+                        Slot::SlotB,
+                        RollbackReason::VerificationFailed(SlotRefusal::SignatureInvalid)
                     ))
                 );
             }

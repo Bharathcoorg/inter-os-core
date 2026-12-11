@@ -11,6 +11,7 @@ const MAX_ENTRIES: usize = 32;
 const RECORD_SIZE_V1: usize = 48;
 const RECORD_SIZE_V2: usize = 84;
 const RECORD_SIZE_V3: usize = 140;
+const RECORD_SIZE_V4: usize = 141;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackageState { Staged, Active, RolledBack }
@@ -69,6 +70,42 @@ pub enum RegistryRefusal {
     SignerMismatch,
     /// No Android application UID is available.
     UidExhausted,
+    /// The package provides weaker signature protection than the device policy
+    /// or the previously installed package requires (e.g. classical-only downgrade
+    /// of a hybrid post-quantum package).
+    ProtectionDowngrade,
+}
+
+fn protection_satisfies(
+    offered: interos_pqc::ProtectionLevel,
+    required: interos_pqc::ProtectionLevel,
+) -> bool {
+    match required {
+        interos_pqc::ProtectionLevel::ClassicalOnly => true,
+        interos_pqc::ProtectionLevel::PostQuantumOnly => matches!(
+            offered,
+            interos_pqc::ProtectionLevel::PostQuantumOnly | interos_pqc::ProtectionLevel::Hybrid
+        ),
+        interos_pqc::ProtectionLevel::Hybrid => {
+            matches!(offered, interos_pqc::ProtectionLevel::Hybrid)
+        }
+    }
+}
+
+fn encode_protection_level(level: interos_pqc::ProtectionLevel) -> u8 {
+    match level {
+        interos_pqc::ProtectionLevel::ClassicalOnly => 0,
+        interos_pqc::ProtectionLevel::PostQuantumOnly => 1,
+        interos_pqc::ProtectionLevel::Hybrid => 2,
+    }
+}
+
+fn decode_protection_level(byte: u8) -> interos_pqc::ProtectionLevel {
+    match byte {
+        1 => interos_pqc::ProtectionLevel::PostQuantumOnly,
+        2 => interos_pqc::ProtectionLevel::Hybrid,
+        _ => interos_pqc::ProtectionLevel::ClassicalOnly,
+    }
 }
 
 /// Answers whether the publisher key that signed a registry record is still
@@ -107,6 +144,7 @@ pub struct PackageEntry {
     pub target_sdk: u32,
     pub signer_identity: [u8; 32],
     pub principal_id: u64,
+    pub protection: interos_pqc::ProtectionLevel,
 }
 
 pub struct PackageRegistry {
@@ -115,6 +153,7 @@ pub struct PackageRegistry {
     next_android_uid: u32,
     next_principal_id: u64,
     restored: bool,
+    minimum_protection: interos_pqc::ProtectionLevel,
     #[cfg(test)]
     persist_mode: core::cell::Cell<u8>,
 }
@@ -127,9 +166,18 @@ impl PackageRegistry {
             next_android_uid: 10000,
             next_principal_id: 10000,
             restored: false,
+            minimum_protection: interos_pqc::ProtectionLevel::ClassicalOnly,
             #[cfg(test)]
             persist_mode: core::cell::Cell::new(0),
         }
+    }
+
+    pub fn set_minimum_protection(&mut self, level: interos_pqc::ProtectionLevel) {
+        self.minimum_protection = level;
+    }
+
+    pub const fn minimum_protection(&self) -> interos_pqc::ProtectionLevel {
+        self.minimum_protection
     }
 
     /// Allocates a durable, collision-free Android application UID in range 10000..19999.
@@ -188,7 +236,7 @@ impl PackageRegistry {
 
     fn encode(&self, out: &mut [u8]) -> usize {
         let count = self.entries.len().min(MAX_ENTRIES);
-        out[0..4].copy_from_slice(b"PRG3");
+        out[0..4].copy_from_slice(b"PRG4");
         out[4] = count as u8;
         out[5..9].copy_from_slice(&self.next_android_uid.to_le_bytes());
         out[9..17].copy_from_slice(&self.next_principal_id.to_le_bytes());
@@ -229,6 +277,8 @@ impl PackageRegistry {
             pos += 32;
             out[pos..pos + 8].copy_from_slice(&e.principal_id.to_le_bytes());
             pos += 8;
+            out[pos] = encode_protection_level(e.protection);
+            pos += 1;
         }
         pos
     }
@@ -243,14 +293,15 @@ impl PackageRegistry {
     fn restore_from_image(&mut self, buf: &[u8]) -> bool {
         let len = buf.len();
         if len < 5 { return false; }
+        let is_v4 = len >= 17 && &buf[..4] == b"PRG4";
         let is_v3 = len >= 17 && &buf[..4] == b"PRG3";
         let is_v2 = &buf[..4] == b"PRG2";
         let is_v1 = &buf[..4] == b"PRG1";
-        if !is_v1 && !is_v2 && !is_v3 { return false; }
+        if !is_v1 && !is_v2 && !is_v3 && !is_v4 { return false; }
 
         let count = buf[4] as usize;
         if count > MAX_ENTRIES { return false; }
-        let (mut next_android_uid, mut next_principal_id, mut pos) = if is_v3 {
+        let (mut next_android_uid, mut next_principal_id, mut pos) = if is_v3 || is_v4 {
             (
                 u32::from_le_bytes([buf[5], buf[6], buf[7], buf[8]]),
                 u64::from_le_bytes([
@@ -263,7 +314,9 @@ impl PackageRegistry {
             (10000u32, 10000u64, 5usize)
         };
 
-        let record_size = if is_v3 {
+        let record_size = if is_v4 {
+            RECORD_SIZE_V4
+        } else if is_v3 {
             RECORD_SIZE_V3
         } else if is_v2 {
             RECORD_SIZE_V2
@@ -302,7 +355,7 @@ impl PackageRegistry {
             let minor = u16::from_le_bytes([buf[pos],buf[pos+1]]); pos += 2;
             let patch = u16::from_le_bytes([buf[pos],buf[pos+1]]); pos += 2;
 
-            let (kind, app_uid, code_digest, version_code, min_sdk, target_sdk, signer_identity, principal_id) = if is_v3 {
+            let (kind, app_uid, code_digest, version_code, min_sdk, target_sdk, signer_identity, principal_id, protection) = if is_v3 || is_v4 {
                 let k = match buf[pos] {
                     1 => PackageKind::AndroidApk,
                     _ => PackageKind::NativeRapp,
@@ -330,7 +383,14 @@ impl PackageRegistry {
                     buf[pos+4], buf[pos+5], buf[pos+6], buf[pos+7],
                 ]);
                 pos += 8;
-                (k, uid, cd, vc, msdk, tsdk, signer, pid)
+                let prot = if is_v4 {
+                    let p = decode_protection_level(buf[pos]);
+                    pos += 1;
+                    p
+                } else {
+                    interos_pqc::ProtectionLevel::ClassicalOnly
+                };
+                (k, uid, cd, vc, msdk, tsdk, signer, pid, prot)
             } else if is_v2 {
                 let k = match buf[pos] {
                     1 => PackageKind::AndroidApk,
@@ -342,7 +402,7 @@ impl PackageRegistry {
                 let mut cd = [0u8; 32];
                 cd.copy_from_slice(&buf[pos..pos+32]);
                 pos += 32;
-                (k, uid, cd, 1u64, 21u32, 34u32, cd, uid as u64)
+                (k, uid, cd, 1u64, 21u32, 34u32, cd, uid as u64, interos_pqc::ProtectionLevel::ClassicalOnly)
             } else {
                 (
                     PackageKind::NativeRapp,
@@ -353,6 +413,7 @@ impl PackageRegistry {
                     0u32,
                     crate::crypto::Sha256::digest(id.as_bytes()),
                     1000 + (i as u64),
+                    interos_pqc::ProtectionLevel::ClassicalOnly,
                 )
             };
 
@@ -374,6 +435,7 @@ impl PackageRegistry {
                 target_sdk,
                 signer_identity,
                 principal_id,
+                protection,
             });
         }
         if pos != len {
@@ -419,6 +481,7 @@ impl PackageRegistry {
                     target_sdk: 0,
                     signer_identity: [0u8; 32],
                     principal_id: uid as u64,
+                    protection: interos_pqc::ProtectionLevel::Hybrid,
                 });
                 added = true;
             }
@@ -495,6 +558,9 @@ impl PackageRegistry {
         if crate::package::first_party_package(&manifest.package_id).is_some() {
             return Err(RegistryRefusal::FirstPartyConflict);
         }
+        if !protection_satisfies(manifest.protection, self.minimum_protection) {
+            return Err(RegistryRefusal::ProtectionDowngrade);
+        }
         {
             let crl = crate::package::REVOCATION_REGISTRY.lock();
             if crl.is_package_revoked(&manifest.package_id) {
@@ -527,6 +593,9 @@ impl PackageRegistry {
             if previous.signer_identity != [0u8; 32] && previous.signer_identity != manifest.publisher_key {
                 return Err(RegistryRefusal::SignerMismatch);
             }
+            if !protection_satisfies(manifest.protection, previous.protection) {
+                return Err(RegistryRefusal::ProtectionDowngrade);
+            }
             if manifest.version < previous.version {
                 return Err(RegistryRefusal::VersionRejected); // Strict monotonic anti-rollback invariant
             }
@@ -555,6 +624,7 @@ impl PackageRegistry {
                 target_sdk: 0,
                 signer_identity: manifest.publisher_key,
                 principal_id: pid,
+                protection: manifest.protection,
             };
         } else {
             let uid = self.allocate_native_uid()?;
@@ -574,6 +644,7 @@ impl PackageRegistry {
                 target_sdk: 0,
                 signer_identity: manifest.publisher_key,
                 principal_id: pid,
+                protection: manifest.protection,
             });
         }
 
@@ -896,6 +967,7 @@ impl PackageRegistry {
             target_sdk,
             signer_identity,
             principal_id,
+            protection: interos_pqc::ProtectionLevel::ClassicalOnly,
         };
 
         if let Some(idx) = existing {
@@ -952,6 +1024,7 @@ impl PackageRegistry {
             target_sdk: 0,
             signer_identity: [0u8; 32],
             principal_id: uid as u64,
+            protection: interos_pqc::ProtectionLevel::ClassicalOnly,
         });
     }
 
@@ -978,6 +1051,7 @@ impl PackageRegistry {
             target_sdk: 0,
             signer_identity,
             principal_id: uid as u64,
+            protection: interos_pqc::ProtectionLevel::ClassicalOnly,
         });
     }
 
@@ -1005,6 +1079,7 @@ impl PackageRegistry {
             target_sdk: 0,
             signer_identity,
             principal_id: uid as u64,
+            protection: interos_pqc::ProtectionLevel::ClassicalOnly,
         });
     }
 
@@ -1542,6 +1617,7 @@ mod tests {
             target_sdk: 0,
             signer_identity: [0x55u8; 32],
             principal_id: 2050,
+            protection: interos_pqc::ProtectionLevel::ClassicalOnly,
         };
         assert!(registry.restore_entry(replacement).is_err());
         assert_eq!(registry.generation, 7);
@@ -1560,6 +1636,7 @@ mod tests {
             target_sdk: 0,
             signer_identity: [0x55u8; 32],
             principal_id: 2051,
+            protection: interos_pqc::ProtectionLevel::ClassicalOnly,
         };
         assert!(registry.restore_entry(new_entry).is_err());
         assert!(registry.entries().iter().all(|e| e.package_id != "com.example.added"));
@@ -1581,15 +1658,17 @@ mod tests {
             target_sdk: 0,
             signer_identity: [0x77u8; 32],
             principal_id: u64::MAX,
+            protection: interos_pqc::ProtectionLevel::Hybrid,
         });
         registry.next_principal_id = u64::MAX;
 
-        // Encode to PRG3 and restore: must not panic on u64::MAX + 1.
+        // Encode to PRG4 and restore: must not panic on u64::MAX + 1.
         let mut buf = [0u8; 8192];
         let len = registry.encode(&mut buf);
         let mut restored = PackageRegistry::new();
         assert!(restored.restore_from_image(&buf[..len]));
         assert_eq!(restored.entries()[0].principal_id, u64::MAX);
+        assert_eq!(restored.entries()[0].protection, interos_pqc::ProtectionLevel::Hybrid);
 
         // Allocation must not hang or collide when u64::MAX is already present.
         let pid = restored.allocate_principal_id();
@@ -1615,5 +1694,46 @@ mod tests {
         assert_eq!(target.entries().len(), MAX_ENTRIES);
         assert!(!target.backfill_first_party_entries());
         assert_eq!(target.entries().len(), MAX_ENTRIES);
+    }
+
+    #[test]
+    fn stage_verified_rejects_classical_downgrade_of_hybrid_package() {
+        let signer = [0xA4u8; 32];
+        let mut registry = PackageRegistry::new();
+        registry.persist_mode.set(1);
+
+        let mut hybrid = manifest_for("com.example.pqcapp", signer);
+        hybrid.protection = interos_pqc::ProtectionLevel::Hybrid;
+        registry.stage_verified(&hybrid).expect("hybrid v1 must stage");
+
+        // Attempting to update the hybrid-protected package with a higher-version
+        // classical-only manifest must be refused as a protection downgrade.
+        let mut classical_update = manifest_for("com.example.pqcapp", signer);
+        classical_update.version = (2, 0, 0);
+        classical_update.protection = interos_pqc::ProtectionLevel::ClassicalOnly;
+        assert_eq!(
+            registry.stage_verified(&classical_update).unwrap_err(),
+            RegistryRefusal::ProtectionDowngrade
+        );
+        assert_eq!(registry.entries()[0].version, (1, 0, 0));
+        assert_eq!(registry.entries()[0].protection, interos_pqc::ProtectionLevel::Hybrid);
+    }
+
+    #[test]
+    fn stage_verified_enforces_device_minimum_protection_policy() {
+        let signer = [0xA5u8; 32];
+        let mut registry = PackageRegistry::new();
+        registry.persist_mode.set(1);
+        registry.set_minimum_protection(interos_pqc::ProtectionLevel::Hybrid);
+
+        let classical = manifest_for("com.example.legacy", signer);
+        assert_eq!(
+            registry.stage_verified(&classical).unwrap_err(),
+            RegistryRefusal::ProtectionDowngrade
+        );
+
+        let mut hybrid = manifest_for("com.example.modern", signer);
+        hybrid.protection = interos_pqc::ProtectionLevel::Hybrid;
+        registry.stage_verified(&hybrid).expect("hybrid package must satisfy hybrid policy");
     }
 }

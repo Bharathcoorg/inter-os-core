@@ -917,7 +917,7 @@ pub fn ring3_rollback_slot() -> Result<Slot, Ring3OtaError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use alloc::vec;
     use alloc::vec::Vec;
@@ -985,7 +985,7 @@ mod tests {
         assert!(hex.starts_with("abab"));
     }
 
-    static OTA_TEST_MUTEX: crate::sync::Mutex<()> = crate::sync::Mutex::new(());
+    pub(crate) static OTA_TEST_MUTEX: crate::sync::Mutex<()> = crate::sync::Mutex::new(());
 
     #[test]
     fn ring3_ota_stage_confirm_and_rollback_cycle_works_and_refuses_untrusted() {
