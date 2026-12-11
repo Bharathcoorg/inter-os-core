@@ -173,7 +173,9 @@ impl PackageRegistry {
     }
 
     pub fn set_minimum_protection(&mut self, level: interos_pqc::ProtectionLevel) {
-        self.minimum_protection = level;
+        if protection_satisfies(level, self.minimum_protection) {
+            self.minimum_protection = level;
+        }
     }
 
     pub const fn minimum_protection(&self) -> interos_pqc::ProtectionLevel {
@@ -236,11 +238,12 @@ impl PackageRegistry {
 
     fn encode(&self, out: &mut [u8]) -> usize {
         let count = self.entries.len().min(MAX_ENTRIES);
-        out[0..4].copy_from_slice(b"PRG4");
+        out[0..4].copy_from_slice(b"PRG5");
         out[4] = count as u8;
         out[5..9].copy_from_slice(&self.next_android_uid.to_le_bytes());
         out[9..17].copy_from_slice(&self.next_principal_id.to_le_bytes());
-        let mut pos = 17usize;
+        out[17] = encode_protection_level(self.minimum_protection);
+        let mut pos = 18usize;
         for e in self.entries.iter().take(count) {
             let id = e.package_id.as_bytes();
             let take = id.len().min(32);
@@ -293,28 +296,40 @@ impl PackageRegistry {
     fn restore_from_image(&mut self, buf: &[u8]) -> bool {
         let len = buf.len();
         if len < 5 { return false; }
+        let is_v5 = len >= 18 && &buf[..4] == b"PRG5";
         let is_v4 = len >= 17 && &buf[..4] == b"PRG4";
         let is_v3 = len >= 17 && &buf[..4] == b"PRG3";
         let is_v2 = &buf[..4] == b"PRG2";
         let is_v1 = &buf[..4] == b"PRG1";
-        if !is_v1 && !is_v2 && !is_v3 && !is_v4 { return false; }
+        if !is_v1 && !is_v2 && !is_v3 && !is_v4 && !is_v5 { return false; }
 
         let count = buf[4] as usize;
         if count > MAX_ENTRIES { return false; }
-        let (mut next_android_uid, mut next_principal_id, mut pos) = if is_v3 || is_v4 {
+        let (mut next_android_uid, mut next_principal_id, restored_min_protection, mut pos) = if is_v5 {
             (
                 u32::from_le_bytes([buf[5], buf[6], buf[7], buf[8]]),
                 u64::from_le_bytes([
                     buf[9], buf[10], buf[11], buf[12],
                     buf[13], buf[14], buf[15], buf[16],
                 ]),
+                Some(decode_protection_level(buf[17])),
+                18usize,
+            )
+        } else if is_v3 || is_v4 {
+            (
+                u32::from_le_bytes([buf[5], buf[6], buf[7], buf[8]]),
+                u64::from_le_bytes([
+                    buf[9], buf[10], buf[11], buf[12],
+                    buf[13], buf[14], buf[15], buf[16],
+                ]),
+                None,
                 17usize,
             )
         } else {
-            (10000u32, 10000u64, 5usize)
+            (10000u32, 10000u64, None, 5usize)
         };
 
-        let record_size = if is_v4 {
+        let record_size = if is_v4 || is_v5 {
             RECORD_SIZE_V4
         } else if is_v3 {
             RECORD_SIZE_V3
@@ -355,7 +370,7 @@ impl PackageRegistry {
             let minor = u16::from_le_bytes([buf[pos],buf[pos+1]]); pos += 2;
             let patch = u16::from_le_bytes([buf[pos],buf[pos+1]]); pos += 2;
 
-            let (kind, app_uid, code_digest, version_code, min_sdk, target_sdk, signer_identity, principal_id, protection) = if is_v3 || is_v4 {
+            let (kind, app_uid, code_digest, version_code, min_sdk, target_sdk, signer_identity, principal_id, protection) = if is_v3 || is_v4 || is_v5 {
                 let k = match buf[pos] {
                     1 => PackageKind::AndroidApk,
                     _ => PackageKind::NativeRapp,
@@ -383,7 +398,7 @@ impl PackageRegistry {
                     buf[pos+4], buf[pos+5], buf[pos+6], buf[pos+7],
                 ]);
                 pos += 8;
-                let prot = if is_v4 {
+                let prot = if is_v4 || is_v5 {
                     let p = decode_protection_level(buf[pos]);
                     pos += 1;
                     p
@@ -445,6 +460,9 @@ impl PackageRegistry {
         self.generation = max_generation;
         self.next_android_uid = next_android_uid;
         self.next_principal_id = next_principal_id;
+        if let Some(level) = restored_min_protection {
+            self.set_minimum_protection(level);
+        }
         count > 0
     }
 
@@ -691,6 +709,9 @@ impl PackageRegistry {
         if !matches!(previous.state, PackageState::Staged | PackageState::Active) {
             return Err(RegistryRefusal::NotStaged);
         }
+        if !protection_satisfies(previous.protection, self.minimum_protection) {
+            return Err(RegistryRefusal::ProtectionDowngrade);
+        }
 
         let old = self.entries.clone();
         let next_generation = self.generation.saturating_add(1);
@@ -861,6 +882,7 @@ impl PackageRegistry {
                     && version == e.version
                     && !package_revoked
                     && publisher_allowed
+                    && protection_satisfies(e.protection, self.minimum_protection)
             })
             .unwrap_or(false)
     }
@@ -883,6 +905,9 @@ impl PackageRegistry {
         if signer_identity == [0u8; 32] {
             crate::serial_println!("[PACKAGE] registration rejected: zero-valued signer identity for '{}'", package_id);
             return Err(RegistryRefusal::MissingPublisher);
+        }
+        if !protection_satisfies(interos_pqc::ProtectionLevel::ClassicalOnly, self.minimum_protection) {
+            return Err(RegistryRefusal::ProtectionDowngrade);
         }
 
         // WHY the registry answers the trust question itself: the registry is a
@@ -1735,5 +1760,67 @@ mod tests {
         let mut hybrid = manifest_for("com.example.modern", signer);
         hybrid.protection = interos_pqc::ProtectionLevel::Hybrid;
         registry.stage_verified(&hybrid).expect("hybrid package must satisfy hybrid policy");
+    }
+
+    #[test]
+    fn minimum_protection_policy_persists_across_reboot_and_resists_downgrade() {
+        let signer = [0xA6u8; 32];
+        let mut registry = PackageRegistry::new();
+        registry.persist_mode.set(1);
+
+        // Stage a classical-only package before minimum_protection is raised.
+        let classical = manifest_for("com.example.staged_classical", signer);
+        registry.stage_verified(&classical).expect("classical stages under ClassicalOnly");
+
+        // Raise minimum_protection to Hybrid and attempt to downgrade it back.
+        registry.set_minimum_protection(interos_pqc::ProtectionLevel::Hybrid);
+        assert_eq!(registry.minimum_protection(), interos_pqc::ProtectionLevel::Hybrid);
+        registry.set_minimum_protection(interos_pqc::ProtectionLevel::ClassicalOnly);
+        assert_eq!(
+            registry.minimum_protection(),
+            interos_pqc::ProtectionLevel::Hybrid,
+            "minimum_protection must not downgrade once raised"
+        );
+
+        // Previously staged classical-only package must be refused at activation.
+        assert_eq!(
+            registry.activate("com.example.staged_classical").unwrap_err(),
+            RegistryRefusal::ProtectionDowngrade
+        );
+
+        // Classical-only APK registration must also be refused under Hybrid policy.
+        assert_eq!(
+            registry
+                .register_verified_apk(
+                    "com.example.apk_classical",
+                    (1, 0, 0),
+                    1,
+                    21,
+                    34,
+                    [0x11u8; 32],
+                    signer,
+                )
+                .unwrap_err(),
+            RegistryRefusal::ProtectionDowngrade
+        );
+
+        // Persist (PRG5) and restore into a fresh registry: Hybrid policy must survive.
+        let mut buf = [0u8; 8192];
+        let len = registry.encode(&mut buf);
+        assert_eq!(&buf[..4], b"PRG5");
+
+        let mut restored = PackageRegistry::new();
+        restored.persist_mode.set(1);
+        assert!(restored.restore_from_image(&buf[..len]));
+        assert_eq!(restored.minimum_protection(), interos_pqc::ProtectionLevel::Hybrid);
+        assert_eq!(
+            restored.stage_verified(&manifest_for("com.example.after_reboot", signer)).unwrap_err(),
+            RegistryRefusal::ProtectionDowngrade
+        );
+
+        // Even if a classical-only entry was marked Active in-memory or in legacy PRG4,
+        // launch_allowed refuses it once minimum_protection is Hybrid.
+        restored.insert_active_for_test("com.example.legacy_active", (1, 0, 0));
+        assert!(!restored.launch_allowed("com.example.legacy_active", (1, 0, 0)));
     }
 }
