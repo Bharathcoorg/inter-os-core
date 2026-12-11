@@ -270,17 +270,17 @@ does not mint them to that application.
 
 | SDK entry point | Capability checked by the kernel | Evidence |
 | --- | --- | --- |
-| `camera_toggle_flash` | `hardware.port_io`, `system.control` | `apps/camera/src/lib.rs:1588` |
-| `camera_autofocus_state` | `hardware.port_io`, `system.control` | `apps/camera/src/lib.rs:1630` |
-| `camera_capture` | `hardware.port_io`, `system.control` | `apps/camera/src/lib.rs:1871` |
-| `service_package_launch` | `fs.read`, `system.control` | `apps/camera/src/lib.rs:1982` |
+| `camera_toggle_flash` | `hardware.port_io`, `system.control` | `apps/camera/src/lib.rs:1637` |
+| `camera_autofocus_state` | `hardware.port_io`, `system.control` | `apps/camera/src/lib.rs:1679` |
+| `camera_capture` | `hardware.port_io`, `system.control` | `apps/camera/src/lib.rs:1920` |
+| `service_package_launch` | `fs.read`, `system.control` | `apps/camera/src/lib.rs:2031` |
 | `settings_get` | `fs.read`, `fs.write` | `apps/camera/src/main.rs:318` |
 | `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/camera/src/main.rs:1929` |
 | `log` | `serial.output` | `apps/camera/src/main.rs:1947` |
-| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/camera/src/main.rs:2284` |
-| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/camera/src/main.rs:2301` |
-| `event_poll` | `event.poll` | `apps/camera/src/main.rs:2305` |
-| `input_event_poll` | `event.poll` | `apps/camera/src/main.rs:2362` |
+| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/camera/src/main.rs:2347` |
+| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/camera/src/main.rs:2364` |
+| `event_poll` | `event.poll` | `apps/camera/src/main.rs:2368` |
+| `input_event_poll` | `event.poll` | `apps/camera/src/main.rs:2429` |
 
 **Declared but not exercised**: none
 
@@ -375,14 +375,14 @@ does not mint them to that application.
 
 | SDK entry point | Capability checked by the kernel | Evidence |
 | --- | --- | --- |
-| `get_ticks` | `timer.tick` | `apps/gallery/src/main.rs:140` |
-| `settings_get` | `fs.read`, `fs.write` | `apps/gallery/src/main.rs:871` |
-| `log` | `serial.output` | `apps/gallery/src/main.rs:976` |
-| `settings_set` | `fs.write` | `apps/gallery/src/main.rs:2094` |
-| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/gallery/src/main.rs:5955` |
-| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/gallery/src/main.rs:5965` |
-| `event_poll` | `event.poll` | `apps/gallery/src/main.rs:5972` |
-| `input_event_poll` | `event.poll` | `apps/gallery/src/main.rs:6086` |
+| `get_ticks` | `timer.tick` | `apps/gallery/src/main.rs:141` |
+| `settings_get` | `fs.read`, `fs.write` | `apps/gallery/src/main.rs:872` |
+| `log` | `serial.output` | `apps/gallery/src/main.rs:977` |
+| `settings_set` | `fs.write` | `apps/gallery/src/main.rs:2093` |
+| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/gallery/src/main.rs:6090` |
+| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/gallery/src/main.rs:6100` |
+| `event_poll` | `event.poll` | `apps/gallery/src/main.rs:6107` |
+| `input_event_poll` | `event.poll` | `apps/gallery/src/main.rs:6221` |
 
 **Declared but not exercised**: `CAP_CONTENT_INDEX`, `CAP_CONTENT_INTENT`
 
@@ -464,16 +464,16 @@ does not mint them to that application.
 | `settings_set` | `fs.write` | `apps/music/src/lib.rs:546` |
 | `settings_get` | `fs.read`, `fs.write` | `apps/music/src/lib.rs:1371` |
 | `log` | `serial.output` | `apps/music/src/main.rs:276` |
-| `get_ticks` | `timer.tick` | `apps/music/src/main.rs:2901` |
-| `ipc_send` | `ai.inference`, `ipc.send`, `search.service` | `apps/music/src/main.rs:3598` |
-| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/music/src/main.rs:3753` |
-| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/music/src/main.rs:3784` |
-| `event_poll` | `event.poll` | `apps/music/src/main.rs:3805` |
-| `input_event_poll` | `event.poll` | `apps/music/src/main.rs:3817` |
-| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/music/src/main.rs:3833` |
-| `audio_stream_open` | `audio.stream` | `apps/music/src/playback.rs:389` |
-| `audio_stream_status` | `audio.stream` | `apps/music/src/playback.rs:576` |
-| `audio_stream_write` | `audio.stream` | `apps/music/src/playback.rs:638` |
+| `get_ticks` | `timer.tick` | `apps/music/src/main.rs:2893` |
+| `ipc_send` | `ai.inference`, `ipc.send`, `search.service` | `apps/music/src/main.rs:3607` |
+| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/music/src/main.rs:3762` |
+| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/music/src/main.rs:3793` |
+| `event_poll` | `event.poll` | `apps/music/src/main.rs:3814` |
+| `input_event_poll` | `event.poll` | `apps/music/src/main.rs:3826` |
+| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/music/src/main.rs:3842` |
+| `audio_stream_open` | `audio.stream` | `apps/music/src/playback.rs:384` |
+| `audio_stream_status` | `audio.stream` | `apps/music/src/playback.rs:711` |
+| `audio_stream_write` | `audio.stream` | `apps/music/src/playback.rs:773` |
 
 **Declared but not exercised**: `CAP_CONTENT_INDEX`
 
@@ -575,15 +575,15 @@ does not mint them to that application.
 | SDK entry point | Capability checked by the kernel | Evidence |
 | --- | --- | --- |
 | `settings_get` | `fs.read`, `fs.write` | `apps/video_player/src/main.rs:206` |
-| `log` | `serial.output` | `apps/video_player/src/main.rs:2310` |
-| `audio_stream_open` | `audio.stream` | `apps/video_player/src/main.rs:2353` |
-| `get_ticks` | `timer.tick` | `apps/video_player/src/main.rs:2359` |
-| `audio_stream_write` | `audio.stream` | `apps/video_player/src/main.rs:2492` |
-| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/video_player/src/main.rs:4868` |
-| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/video_player/src/main.rs:4878` |
-| `event_poll` | `event.poll` | `apps/video_player/src/main.rs:4892` |
-| `input_event_poll` | `event.poll` | `apps/video_player/src/main.rs:4905` |
-| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/video_player/src/main.rs:4913` |
+| `log` | `serial.output` | `apps/video_player/src/main.rs:2355` |
+| `audio_stream_open` | `audio.stream` | `apps/video_player/src/main.rs:2401` |
+| `get_ticks` | `timer.tick` | `apps/video_player/src/main.rs:2407` |
+| `audio_stream_write` | `audio.stream` | `apps/video_player/src/main.rs:2540` |
+| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/video_player/src/main.rs:4906` |
+| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/video_player/src/main.rs:4916` |
+| `event_poll` | `event.poll` | `apps/video_player/src/main.rs:4930` |
+| `input_event_poll` | `event.poll` | `apps/video_player/src/main.rs:4943` |
+| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/video_player/src/main.rs:4951` |
 
 **Declared but not exercised**: none
 

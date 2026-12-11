@@ -8,8 +8,8 @@
 //!   empty, so the player reports an idle transport and an empty track list)
 //! - Every transport target is >= 56 px (previous/next 64 px, play/pause 88 px)
 //! - The transport feeds the platform's AC'97 PCM stream; the elapsed position
-//!   is the frame count the device reports, and no scrubber is drawn because
-//!   the transport cannot seek
+//!   is the frame count the device reports plus seek offset, and the timeline
+//!   scrubber seeks accurately when duration is known
 //! - Album artwork is a neutral placeholder glyph, never a fabricated cover
 //! - All strings are measured with `interos_std::design::font::measure` /
 //!   `ellipsize` at the coordinates they are drawn at
@@ -2334,12 +2334,6 @@ fn get_music_pixel(x: usize, y: usize, app: &MusicApp, f: &Frame) -> u32 {
 
     // 3b. The library's search field, the order control and the import
     //     control.
-    //
-    // WHY the seek bar is not here: no audio backend reports a playback
-    // position and this app has no transport that can seek, so a scrubber
-    // would be a control that cannot do anything. The design document says
-    // to omit the control when seeking is unsupported, and a note under an
-    // inert bar is a workaround, not an answer.
     if let Some(c) = draw_rounded_rect(
         x,
         y,
@@ -2442,27 +2436,25 @@ fn get_music_pixel(x: usize, y: usize, app: &MusicApp, f: &Frame) -> u32 {
     // WHY the band is 826..836: the bar is drawn on rows 828..833 and its
     // thumb reaches rows 827..835, so the band has to cover both of them.
     if y >= 826 && y <= 836 && x >= TIMELINE_RECT.x && x < TIMELINE_RECT.x + TIMELINE_RECT.w {
-        let dur = app.player.duration_ms().unwrap_or_else(|| {
-            app.store.get(app.current_track_idx).map(|t| (t.duration_sec() as u64) * 1000).unwrap_or(0)
-        });
-        let pos = app.player.position_ms().unwrap_or(0);
-        let fill_w = if dur > 0 {
-            ((pos.min(dur) * (TIMELINE_RECT.w as u64)) / dur) as usize
-        } else {
-            0
-        };
-        let thumb_cx = TIMELINE_RECT.x + fill_w;
-        let dx = (x as isize) - (thumb_cx as isize);
-        let dy = (y as isize) - (TIMELINE_THUMB_CY as isize);
-        if dx * dx + dy * dy <= 16 {
-            return THEME.on_surface;
-        }
-        if y >= TIMELINE_RECT.y && y < TIMELINE_RECT.y + TIMELINE_RECT.h {
-            if x < TIMELINE_RECT.x + fill_w {
-                return THEME.primary;
-            } else {
-                return THEME.surface_container_high;
+        let dur = track_duration_ms(app);
+        if dur > 0 {
+            let pos = app.player.position_ms().unwrap_or(0);
+            let fill_w = ((pos.min(dur) * (TIMELINE_RECT.w as u64)) / dur) as usize;
+            let thumb_cx = TIMELINE_RECT.x + fill_w;
+            let dx = (x as isize) - (thumb_cx as isize);
+            let dy = (y as isize) - (TIMELINE_THUMB_CY as isize);
+            if dx * dx + dy * dy <= 16 {
+                return THEME.on_surface;
             }
+            if y >= TIMELINE_RECT.y && y < TIMELINE_RECT.y + TIMELINE_RECT.h {
+                if x < TIMELINE_RECT.x + fill_w {
+                    return THEME.primary;
+                } else {
+                    return THEME.surface_container_high;
+                }
+            }
+        } else if y >= TIMELINE_RECT.y && y < TIMELINE_RECT.y + TIMELINE_RECT.h {
+            return THEME.surface_container_high;
         }
     }
 
@@ -3129,6 +3121,30 @@ fn repaint(surface: u32, app: &MusicApp, dirty: Dirty) {
     }
 }
 
+/// Returns the active track's duration in milliseconds when known.
+fn track_duration_ms(app: &MusicApp) -> u64 {
+    if app.store.is_empty() {
+        return 0;
+    }
+    app.player.duration_ms().unwrap_or_else(|| {
+        app.store
+            .get(app.current_track_idx)
+            .map(|t| (t.duration_sec() as u64) * 1000)
+            .unwrap_or(0)
+    })
+}
+
+/// Maps a horizontal coordinate on `TIMELINE_RECT` to a track timestamp and seeks.
+fn seek_timeline_at_x(app: &mut MusicApp, x: usize) -> bool {
+    let dur = track_duration_ms(app);
+    if dur == 0 || x < TIMELINE_RECT.x || x >= TIMELINE_RECT.x + TIMELINE_RECT.w {
+        return false;
+    }
+    let offset_x = (x - TIMELINE_RECT.x) as u64;
+    let target_ms = (offset_x * dur) / (TIMELINE_RECT.w as u64);
+    app.seek(target_ms)
+}
+
 /// Exactly the transport discs drawn by `get_music_pixel`.
 fn in_transport(x: usize, y: usize, cx: usize, r: usize) -> bool {
     let dx = (x as i32) - cx as i32;
@@ -3191,16 +3207,9 @@ fn handle_tap(app: &mut MusicApp, px: u32, py: u32) -> Tap<'static> {
 
     // Timeline seeking hit-test
     if y >= TIMELINE_TOUCH_Y0 && y <= TIMELINE_TOUCH_Y1 && x >= TIMELINE_RECT.x && x < TIMELINE_RECT.x + TIMELINE_RECT.w {
-        let dur = app.player.duration_ms().unwrap_or_else(|| {
-            app.store.get(app.current_track_idx).map(|t| (t.duration_sec() as u64) * 1000).unwrap_or(0)
-        });
-        if dur > 0 {
-            let offset_x = (x - TIMELINE_RECT.x) as u64;
-            let target_ms = (offset_x * dur) / (TIMELINE_RECT.w as u64);
-            if app.seek(target_ms) {
-                let _ = std::audio_haptic_click();
-                return Tap::Redraw(Dirty::Meta);
-            }
+        if seek_timeline_at_x(app, x) {
+            let _ = std::audio_haptic_click();
+            return Tap::Redraw(Dirty::Meta);
         }
         return Tap::Redraw(Dirty::None);
     }
@@ -3465,7 +3474,7 @@ fn handle_music_key(app: &mut MusicApp, key: std::InputKeyEvent) -> Tap<'static>
     // the field they are typing into.
     if app.search_focused {
         return match key.code {
-            input_key_code::ESCAPE => {
+            input_key_code::ESCAPE | input_key_code::ENTER => {
                 app.search_focused = false;
                 Tap::Redraw(Dirty::All)
             }
@@ -3553,7 +3562,7 @@ fn handle_music_key(app: &mut MusicApp, key: std::InputKeyEvent) -> Tap<'static>
                 Tap::Redraw(Dirty::None)
             }
         }
-        input_key_code::ARROW_UP => {
+        input_key_code::ARROW_UP | input_key_code::VOLUME_UP => {
             if app.step_volume(true) {
                 app.clear_feedback();
                 Tap::Redraw(Dirty::Volume)
@@ -3561,7 +3570,7 @@ fn handle_music_key(app: &mut MusicApp, key: std::InputKeyEvent) -> Tap<'static>
                 Tap::Redraw(Dirty::None)
             }
         }
-        input_key_code::ARROW_DOWN => {
+        input_key_code::ARROW_DOWN | input_key_code::VOLUME_DOWN => {
             if app.step_volume(false) {
                 app.clear_feedback();
                 Tap::Redraw(Dirty::Volume)
@@ -3841,15 +3850,6 @@ pub extern "C" fn _start() -> ! {
                             continue;
                         }
                         if input.kind == 4 || input.kind == 6 || input.kind == 7 || input.kind == 8 || input.kind == 10 {
-                            // A drag that ends over the track list is a list
-                            // gesture; anything else is the system's
-                            // navigation gesture.
-                            //
-                            // WHY the list needed the gesture: the library
-                            // holds up to eight tracks and the visible band
-                            // holds three, so the lower five could not be
-                            // reached at all. The scroll model owns the
-                            // offset and the thumb, so they cannot disagree.
                             let over_list = input.y >= LIST_TOP as u32
                                 && (input.y as usize) < LIST_HIT_Y1
                                 && !music.add_open;
@@ -3858,20 +3858,45 @@ pub extern "C" fn _start() -> ! {
                                 dirty = merge(dirty, Dirty::All);
                                 continue;
                             }
-                            std::log("[MUSIC APP] Navigation gesture recognized. Leaving to launcher.",
-                            )
-                            .ok();
-                            if music.state == PlaybackState::Playing {
-                                std::log("[MUSIC APP] App moved to background; audio playback continues.").ok();
-                                let _ = std::app_background();
-                            } else {
-                                music.player.stop();
-                                music.state = PlaybackState::Stopped;
-                                music.publish_now_playing();
-                                if surface > 0 {
-                                    let _ = std::surface_destroy(surface);
+                            let over_timeline = (input.y as usize) >= TIMELINE_TOUCH_Y0
+                                && (input.y as usize) <= TIMELINE_TOUCH_Y1
+                                && (input.x as usize) >= TIMELINE_RECT.x
+                                && (input.x as usize) < TIMELINE_RECT.x + TIMELINE_RECT.w;
+                            if (input.kind == 4 || input.kind == 10) && over_timeline {
+                                if seek_timeline_at_x(&mut music, input.x as usize) {
+                                    dirty = merge(dirty, Dirty::Meta);
                                 }
-                                std::exit_with_code(0);
+                                continue;
+                            }
+                            if input.kind == 6 {
+                                if music.search_focused {
+                                    music.search_focused = false;
+                                    dirty = merge(dirty, Dirty::All);
+                                    continue;
+                                }
+                                if music.add_open {
+                                    music.cancel_add();
+                                    dirty = merge(dirty, Dirty::All);
+                                    continue;
+                                }
+                            }
+                            let is_home_gesture = HOME_HIT.contains(input.x as usize, input.y as usize);
+                            if input.kind == 6 || is_home_gesture {
+                                std::log("[MUSIC APP] Navigation gesture recognized. Leaving to launcher.",
+                                )
+                                .ok();
+                                if music.state == PlaybackState::Playing {
+                                    std::log("[MUSIC APP] App moved to background; audio playback continues.").ok();
+                                    let _ = std::app_background();
+                                } else {
+                                    music.player.stop();
+                                    music.state = PlaybackState::Stopped;
+                                    music.publish_now_playing();
+                                    if surface > 0 {
+                                        let _ = std::surface_destroy(surface);
+                                    }
+                                    std::exit_with_code(0);
+                                }
                             }
                             continue;
                         }

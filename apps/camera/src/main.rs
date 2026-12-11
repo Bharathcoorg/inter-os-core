@@ -2080,6 +2080,122 @@ fn handle_settings_tap(camera: &mut CameraApp, x: usize, y: usize, page: &mut us
     }
 }
 
+fn trigger_shutter(camera: &mut CameraApp) -> Tap {
+    if camera.status == CameraStatus::AuthorityRefused {
+        std::log("[CAMERA APP] Shutter unavailable: kernel refused camera authority for this task.").ok();
+        camera.refuse_shutter();
+        return Tap::Redraw(Dirty::Dock);
+    }
+
+    if camera.timer_mode != TimerMode::Off && camera.countdown_ticks == 0 {
+        camera.countdown_ticks = camera.timer_mode.seconds() * 10;
+        camera.shutter_feedback_ticks = 4;
+        camera.clear_shutter_notice();
+        std::log("[CAMERA APP] Self-timer countdown initiated.").ok();
+        std::audio_haptic_click().ok();
+        return Tap::Redraw(Dirty::Viewfinder);
+    }
+
+    camera.shutter_feedback_ticks = 4;
+    std::log("[CAMERA APP] Shutter haptic feedback pulse dispatched.").ok();
+    let outcome = if camera.mode == CameraMode::Video {
+        camera.stream_video_frame()
+    } else {
+        camera.capture_still_photo()
+    };
+    match outcome {
+        CaptureOutcome::Published => {
+            std::log("[CAMERA APP] The photo is on the device and the document index describes it.").ok();
+        }
+        CaptureOutcome::WrittenNotIndexed => {
+            std::log("[CAMERA APP] The photo is on the device, but the document index did not describe it.").ok();
+        }
+        CaptureOutcome::WriteRefused(code) => {
+            log_capture_code(
+                b"[CAMERA APP] The frame was captured but the platform refused to write it, code -",
+                code,
+            );
+        }
+        CaptureOutcome::CaptureRefused(code) => {
+            log_capture_code(b"[CAMERA APP] Capture refused, code -", code);
+        }
+        CaptureOutcome::NoVideoStream => {
+            std::log("[CAMERA APP] The camera HAL exposes no video stream; this platform cannot deliver a video frame.").ok();
+        }
+        CaptureOutcome::None => {
+            std::log("[CAMERA APP] The shutter produced no frame.").ok();
+        }
+    }
+    camera.refresh_settings_values();
+    Tap::Redraw(Dirty::All)
+}
+
+fn handle_camera_key(camera: &mut CameraApp, key: std::InputKeyEvent) -> Tap {
+    use std::input_key_code;
+    if !key.pressed {
+        return Tap::None;
+    }
+    match key.code {
+        input_key_code::ESCAPE => {
+            if camera.screen == CameraScreen::Settings {
+                camera.screen = CameraScreen::Viewfinder;
+                Tap::Redraw(Dirty::Viewfinder)
+            } else {
+                Tap::Leave("[CAMERA APP] Escape pressed. Exiting to launcher.")
+            }
+        }
+        code if code == b' ' as u32 || code == input_key_code::ENTER => {
+            if camera.screen == CameraScreen::Viewfinder {
+                trigger_shutter(camera)
+            } else {
+                Tap::None
+            }
+        }
+        code if code == b'g' as u32 || code == b'G' as u32 => {
+            camera.guides = !camera.guides;
+            camera.refresh_settings_values();
+            Tap::Redraw(Dirty::Viewfinder)
+        }
+        code if code == b'f' as u32 || code == b'F' as u32 => {
+            let _ = camera.toggle_flash();
+            camera.refresh_settings_values();
+            Tap::Redraw(if camera.screen == CameraScreen::Settings {
+                Dirty::Viewfinder
+            } else {
+                Dirty::TopRow
+            })
+        }
+        code if code == b'c' as u32 || code == b'C' as u32 => {
+            camera.filter = camera.filter.next();
+            camera.refresh_settings_values();
+            Tap::Redraw(if camera.screen == CameraScreen::Settings {
+                Dirty::Viewfinder
+            } else {
+                Dirty::TopRow
+            })
+        }
+        code if (code == b'm' as u32 || code == b'M' as u32)
+            && camera.screen == CameraScreen::Viewfinder =>
+        {
+            camera.mode = camera.mode.next();
+            Tap::Redraw(Dirty::All)
+        }
+        code if (code == b't' as u32 || code == b'T' as u32)
+            && camera.screen == CameraScreen::Viewfinder =>
+        {
+            camera.timer_mode = camera.timer_mode.next();
+            Tap::Redraw(Dirty::Viewfinder)
+        }
+        code if (code == b'a' as u32 || code == b'A' as u32)
+            && camera.screen == CameraScreen::Viewfinder =>
+        {
+            camera.aspect_ratio = camera.aspect_ratio.toggle();
+            Tap::Redraw(Dirty::All)
+        }
+        _ => Tap::None,
+    }
+}
+
 fn handle_camera_touch(camera: &mut CameraApp, x: u32, y: u32, page: &mut usize) -> Tap {
     let x = x as usize;
     let y = y as usize;
@@ -2191,61 +2307,7 @@ fn handle_camera_touch(camera: &mut CameraApp, x: u32, y: u32, page: &mut usize)
 
     // 9. Center Shutter Button (r=48 core, outer ring 64px)
     if shutter_hit(x as isize - SHUTTER_CX as isize, y as isize - SHUTTER_CY as isize) {
-        if camera.status == CameraStatus::AuthorityRefused {
-            std::log("[CAMERA APP] Shutter unavailable: kernel refused camera authority for this task.").ok();
-            // WHY the dock repaints for a press that did nothing: the press
-            // has an answer and the user has to be able to read it. Before
-            // this the refusal reached the serial log only, which left the
-            // control looking broken rather than refused.
-            camera.refuse_shutter();
-            return Tap::Redraw(Dirty::Dock);
-        }
-
-        // If self-timer is enabled, begin countdown
-        if camera.timer_mode != TimerMode::Off && camera.countdown_ticks == 0 {
-            camera.countdown_ticks = camera.timer_mode.seconds() * 10;
-            camera.shutter_feedback_ticks = 4;
-            // WHY the caption goes when a countdown starts: the strip under
-            // the shutter answers the press that just happened, and a press
-            // that is counting down has not been refused.
-            camera.clear_shutter_notice();
-            std::log("[CAMERA APP] Self-timer countdown initiated.").ok();
-            std::audio_haptic_click().ok();
-            return Tap::Redraw(Dirty::Viewfinder);
-        }
-
-        camera.shutter_feedback_ticks = 4;
-        std::log("[CAMERA APP] Shutter haptic feedback pulse dispatched.").ok();
-        let outcome = if camera.mode == CameraMode::Video {
-            camera.stream_video_frame()
-        } else {
-            camera.capture_still_photo()
-        };
-        match outcome {
-            CaptureOutcome::Published => {
-                std::log("[CAMERA APP] The photo is on the device and the document index describes it.").ok();
-            }
-            CaptureOutcome::WrittenNotIndexed => {
-                std::log("[CAMERA APP] The photo is on the device, but the document index did not describe it.").ok();
-            }
-            CaptureOutcome::WriteRefused(code) => {
-                log_capture_code(
-                    b"[CAMERA APP] The frame was captured but the platform refused to write it, code -",
-                    code,
-                );
-            }
-            CaptureOutcome::CaptureRefused(code) => {
-                log_capture_code(b"[CAMERA APP] Capture refused, code -", code);
-            }
-            CaptureOutcome::NoVideoStream => {
-                std::log("[CAMERA APP] The camera HAL exposes no video stream; this platform cannot deliver a video frame.").ok();
-            }
-            CaptureOutcome::None => {
-                std::log("[CAMERA APP] The shutter produced no frame.").ok();
-            }
-        }
-        camera.refresh_settings_values();
-        return Tap::Redraw(Dirty::All);
+        return trigger_shutter(camera);
     }
 
     Tap::None
@@ -2261,6 +2323,7 @@ pub extern "C" fn _start() -> ! {
     // model's. Zero heap, one usize, reset when the surface is reopened.
     let mut sheet_page = 0usize;
     refresh_clock(&mut camera);
+    camera.sync_existing_photos();
     camera.refresh_shots_label();
     camera.refresh_status_text();
 
@@ -2332,7 +2395,11 @@ pub extern "C" fn _start() -> ! {
                     camera.countdown_ticks -= 1;
                     if camera.countdown_ticks == 0 {
                         camera.shutter_feedback_ticks = 4;
-                        let _ = camera.capture_still_photo();
+                        let _ = if camera.mode == CameraMode::Video {
+                            camera.stream_video_frame()
+                        } else {
+                            camera.capture_still_photo()
+                        };
                         camera.refresh_settings_values();
                         if surface > 0 {
                             render_camera_ui(surface, &camera, sheet_page);
@@ -2360,7 +2427,29 @@ pub extern "C" fn _start() -> ! {
                 };
                 let mut dirty = Dirty::None;
                 while std::input_event_poll(&mut input).is_ok() {
-                    if input.kind == 4 || input.kind == 6 || input.kind == 7 || input.kind == 8 || input.kind == 10 {
+                    if let Some(key) = input.key_event() {
+                        match handle_camera_key(&mut camera, key) {
+                            Tap::Leave(msg) => {
+                                std::log(msg).ok();
+                                exit_to_launcher(surface);
+                            }
+                            Tap::Redraw(d) => dirty = dirty.widen(d),
+                            Tap::None => {}
+                        }
+                        continue;
+                    }
+                    if input.kind == 6 {
+                        if camera.screen == CameraScreen::Settings {
+                            camera.screen = CameraScreen::Viewfinder;
+                            dirty = dirty.widen(Dirty::Viewfinder);
+                            continue;
+                        }
+                        std::log("[CAMERA APP] Back gesture recognized. Returning to launcher.").ok();
+                        exit_to_launcher(surface);
+                    }
+                    if (input.kind == 4 || input.kind == 7 || input.kind == 8 || input.kind == 10)
+                        && HOME_HIT.contains(input.x as usize, input.y as usize)
+                    {
                         std::log("[CAMERA APP] Navigation gesture recognized. Returning to launcher.").ok();
                         exit_to_launcher(surface);
                     }

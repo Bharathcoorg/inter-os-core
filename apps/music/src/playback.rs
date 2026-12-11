@@ -260,11 +260,9 @@ impl Player {
         }
     }
 
-    /// Opens the file the track was imported from and starts the stream.
-    ///
-    /// Returns `true` only when the device accepted the stream and the first
-    /// samples were handed to it.
-    pub fn start(&mut self, store: &TrackStore, track: usize) -> bool {
+    /// Opens the file the track was imported from and prepares the audio stream
+    /// without enqueueing any samples yet.
+    fn open_for_stream(&mut self, store: &TrackStore, track: usize) -> bool {
         let volume = self.volume;
         self.stop();
         self.volume = volume;
@@ -344,10 +342,6 @@ impl Player {
                     self.pending_len = available;
                     self.data_remaining -= available as u64;
                 }
-                if info.data_len == 0 {
-                    self.finish();
-                    return true;
-                }
 
                 let Ok(mut converter) = PcmConverter::new(info) else {
                     self.stop();
@@ -361,6 +355,7 @@ impl Player {
                 let flac = unsafe { &mut *core::ptr::addr_of_mut!(FLAC_DECODER) };
                 *flac = FlacDecoder::new();
                 let pushed = flac.push(&header[..read]);
+                self.flac_info = flac.stream_info();
                 if pushed < read {
                     let leftover = read - pushed;
                     self.pending[..leftover].copy_from_slice(&header[pushed..read]);
@@ -393,6 +388,24 @@ impl Player {
         }
         self.cap = cap;
         self.stream = true;
+        self.state = PlayerState::Paused;
+        true
+    }
+
+    /// Opens the file the track was imported from and starts the stream.
+    ///
+    /// Returns `true` only when the device accepted the stream and the first
+    /// samples were handed to it.
+    pub fn start(&mut self, store: &TrackStore, track: usize) -> bool {
+        if !self.open_for_stream(store, track) {
+            return false;
+        }
+        if self.format == Some(AudioFormat::Wav)
+            && self.info.map_or(false, |info| info.data_len == 0)
+        {
+            self.finish();
+            return true;
+        }
         self.state = PlayerState::Playing;
         self.pump();
         // WHY the device is asked before the caller is told the track
@@ -420,8 +433,8 @@ impl Player {
 
     /// Seeks to a position in milliseconds within the current track.
     ///
-    /// Reopens the track and skips decoded/uncompressed frames up to `target_ms`.
-    /// Returns `true` if seek succeeded.
+    /// Reopens the track without queueing t=0 samples, skips uncompressed/decoded
+    /// frames up to `target_ms`, and only resumes streaming if playback was active.
     pub fn seek(&mut self, store: &TrackStore, target_ms: u64) -> bool {
         if !self.holds(self.track) {
             return false;
@@ -430,113 +443,235 @@ impl Player {
         let volume = self.volume;
         let was_playing = self.state == PlayerState::Playing;
 
-        if !self.start(store, track) {
+        if !self.open_for_stream(store, track) {
             return false;
         }
         self.set_volume(volume);
+        self.resampler = None;
+        self.decoded_pos = 0;
+        self.decoded_len = 0;
+        self.out_pos = 0;
+        self.out_len = 0;
 
-        match self.format {
-            Some(AudioFormat::Wav) => {
-                let Some(info) = self.info else { return false; };
-                let frame_size = (info.channels as u64) * (info.bits_per_sample as u64 / 8);
-                if frame_size == 0 || info.sample_rate == 0 { return false; }
-                let target_frames = (target_ms * info.sample_rate as u64) / 1000;
-                let target_bytes = target_frames * frame_size;
-                let skip_bytes = target_bytes.min(info.data_len);
+        let target_ms = clamped_seek_ms(target_ms, self.duration_ms());
+        let mut actual_ms = 0u64;
+        let mut hit_eof = false;
 
-                let from_pending = (self.pending_len as u64).min(skip_bytes);
-                if from_pending > 0 {
-                    self.pending.copy_within((from_pending as usize)..self.pending_len, 0);
-                    self.pending_len -= from_pending as usize;
-                }
-                let mut remaining_to_skip = skip_bytes - from_pending;
-
-                let fd = match self.fd {
-                    Some(fd) => fd,
-                    None => return false,
-                };
-                let scratch = unsafe { &mut *core::ptr::addr_of_mut!(READ_SCRATCH) };
-                while remaining_to_skip > 0 {
-                    let want = (remaining_to_skip as usize).min(READ_BYTES);
-                    match std::fs_read(fd, &mut scratch[..want]) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            remaining_to_skip -= n as u64;
-                            self.data_remaining = self.data_remaining.saturating_sub(n as u64);
-                        }
-                        Err(_) => return false,
+        if target_ms > 0 {
+            match self.format {
+                Some(AudioFormat::Wav) => {
+                    let Some(info) = self.info else {
+                        self.stop();
+                        return false;
+                    };
+                    let skip_bytes = wav_seek_byte_offset(target_ms, &info);
+                    let from_pending = (self.pending_len as u64).min(skip_bytes);
+                    if from_pending > 0 {
+                        self.pending
+                            .copy_within((from_pending as usize)..self.pending_len, 0);
+                        self.pending_len -= from_pending as usize;
                     }
-                }
-            }
-            Some(AudioFormat::Flac) => {
-                let Some(flac_info) = self.flac_info else { return false; };
-                if flac_info.sample_rate == 0 { return false; }
-                let target_samples = ((target_ms * flac_info.sample_rate as u64) / 1000) * flac_info.channels as u64;
-                let mut skipped = 0u64;
-                let flac = unsafe { &mut *core::ptr::addr_of_mut!(FLAC_DECODER) };
-                let decoded_buf = unsafe { &mut *core::ptr::addr_of_mut!(DECODED_SCRATCH) };
-                let fd = match self.fd {
-                    Some(fd) => fd,
-                    None => return false,
-                };
-                let read_buf = unsafe { &mut *core::ptr::addr_of_mut!(READ_SCRATCH) };
+                    let mut skipped = from_pending;
+                    let mut remaining_to_skip = skip_bytes - from_pending;
 
-                while skipped < target_samples {
-                    match flac.next_frame(decoded_buf) {
-                        Ok(Some(info)) => {
-                            skipped += info.samples as u64;
-                        }
-                        Ok(None) => {
-                            match std::fs_read(fd, read_buf) {
-                                Ok(0) => break,
-                                Ok(n) => {
-                                    flac.push(&read_buf[..n]);
-                                }
-                                Err(_) => break,
+                    let Some(fd) = self.fd else {
+                        self.stop();
+                        return false;
+                    };
+                    let scratch = unsafe { &mut *core::ptr::addr_of_mut!(READ_SCRATCH) };
+                    while remaining_to_skip > 0 {
+                        let want = (remaining_to_skip as usize).min(READ_BYTES);
+                        match std::fs_read(fd, &mut scratch[..want]) {
+                            Ok(0) => {
+                                self.data_remaining = 0;
+                                hit_eof = true;
+                                break;
+                            }
+                            Ok(n) => {
+                                skipped += n as u64;
+                                remaining_to_skip -= n as u64;
+                                self.data_remaining =
+                                    self.data_remaining.saturating_sub(n as u64);
+                            }
+                            Err(_) => {
+                                self.stop();
+                                self.error = PlaybackError::ReadRefused;
+                                return false;
                             }
                         }
-                        Err(_) => break,
+                    }
+                    actual_ms = wav_bytes_to_ms(skipped, &info);
+                    if self.data_remaining == 0 && self.pending_len == 0 {
+                        hit_eof = true;
                     }
                 }
-            }
-            Some(AudioFormat::Mp3) => {
-                let target_samples = ((target_ms * 44100) / 1000) * 2;
-                let mut skipped = 0u64;
-                let mp3 = unsafe { &mut *core::ptr::addr_of_mut!(MP3_DECODER) };
-                let decoded_buf = unsafe { &mut *core::ptr::addr_of_mut!(DECODED_SCRATCH) };
-                let fd = match self.fd {
-                    Some(fd) => fd,
-                    None => return false,
-                };
-                let read_buf = unsafe { &mut *core::ptr::addr_of_mut!(READ_SCRATCH) };
+                Some(AudioFormat::Flac) => {
+                    let target_us = target_ms.saturating_mul(1_000);
+                    let mut skipped_us = 0u64;
+                    let flac = unsafe { &mut *core::ptr::addr_of_mut!(FLAC_DECODER) };
+                    let decoded_buf = unsafe { &mut *core::ptr::addr_of_mut!(DECODED_SCRATCH) };
+                    let Some(fd) = self.fd else {
+                        self.stop();
+                        return false;
+                    };
+                    let read_buf = unsafe { &mut *core::ptr::addr_of_mut!(READ_SCRATCH) };
 
-                while skipped < target_samples {
-                    match mp3.next_frame(decoded_buf) {
-                        Ok(Some(info)) => {
-                            skipped += info.samples() as u64;
-                        }
-                        Ok(None) => {
-                            match std::fs_read(fd, read_buf) {
-                                Ok(0) => break,
-                                Ok(n) => {
-                                    let avail = mp3.available();
-                                    let take = n.min(avail);
-                                    let _ = mp3.push(&read_buf[..take]);
+                    while skipped_us < target_us {
+                        if self.pending_len > 0 {
+                            let pushed = flac.push(&self.pending[..self.pending_len]);
+                            if pushed > 0 {
+                                if pushed < self.pending_len {
+                                    self.pending.copy_within(pushed..self.pending_len, 0);
                                 }
-                                Err(_) => break,
+                                self.pending_len -= pushed;
                             }
                         }
-                        Err(_) => break,
+                        match flac.next_frame(decoded_buf) {
+                            Ok(Some(info)) => {
+                                if self.flac_info.is_none() {
+                                    self.flac_info = flac.stream_info();
+                                }
+                                let frames = if info.channels > 0 {
+                                    info.samples as u64 / info.channels as u64
+                                } else {
+                                    0
+                                };
+                                skipped_us = skipped_us
+                                    .saturating_add(frame_duration_us(frames, info.sample_rate));
+                            }
+                            Ok(None) => {
+                                if self.file_eof {
+                                    self.decoder_done = true;
+                                    hit_eof = true;
+                                    break;
+                                }
+                                match std::fs_read(fd, read_buf) {
+                                    Ok(0) => {
+                                        self.file_eof = true;
+                                        flac.finish();
+                                    }
+                                    Ok(n) => {
+                                        let pushed = flac.push(&read_buf[..n]);
+                                        if pushed < n {
+                                            let leftover = n - pushed;
+                                            let can_take =
+                                                leftover.min(READ_BYTES - self.pending_len);
+                                            self.pending[self.pending_len
+                                                ..self.pending_len + can_take]
+                                                .copy_from_slice(
+                                                    &read_buf[pushed..pushed + can_take],
+                                                );
+                                            self.pending_len += can_take;
+                                        }
+                                    }
+                                    Err(_) => {
+                                        self.stop();
+                                        self.error = PlaybackError::ReadRefused;
+                                        return false;
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                hit_eof = true;
+                                break;
+                            }
+                        }
                     }
+                    actual_ms = skipped_us / 1_000;
+                }
+                Some(AudioFormat::Mp3) => {
+                    let target_us = target_ms.saturating_mul(1_000);
+                    let mut skipped_us = 0u64;
+                    let mp3 = unsafe { &mut *core::ptr::addr_of_mut!(MP3_DECODER) };
+                    let decoded_buf = unsafe { &mut *core::ptr::addr_of_mut!(DECODED_SCRATCH) };
+                    let Some(fd) = self.fd else {
+                        self.stop();
+                        return false;
+                    };
+                    let read_buf = unsafe { &mut *core::ptr::addr_of_mut!(READ_SCRATCH) };
+
+                    while skipped_us < target_us {
+                        if self.pending_len > 0 {
+                            let avail = mp3.available();
+                            let take = self.pending_len.min(avail);
+                            if take > 0 {
+                                let _ = mp3.push(&self.pending[..take]);
+                                if take < self.pending_len {
+                                    self.pending.copy_within(take..self.pending_len, 0);
+                                }
+                                self.pending_len -= take;
+                            }
+                        }
+                        match mp3.next_frame(decoded_buf) {
+                            Ok(Some(info)) => {
+                                let frames = if info.channels > 0 {
+                                    info.samples() as u64 / info.channels as u64
+                                } else {
+                                    0
+                                };
+                                skipped_us = skipped_us
+                                    .saturating_add(frame_duration_us(frames, info.sample_rate));
+                            }
+                            Ok(None) => {
+                                if self.file_eof {
+                                    self.decoder_done = true;
+                                    hit_eof = true;
+                                    break;
+                                }
+                                match std::fs_read(fd, read_buf) {
+                                    Ok(0) => {
+                                        self.file_eof = true;
+                                        mp3.finish();
+                                    }
+                                    Ok(n) => {
+                                        let avail = mp3.available();
+                                        let take = n.min(avail);
+                                        if take > 0 {
+                                            let _ = mp3.push(&read_buf[..take]);
+                                        }
+                                        if take < n {
+                                            let leftover = n - take;
+                                            let can_take =
+                                                leftover.min(READ_BYTES - self.pending_len);
+                                            self.pending[self.pending_len
+                                                ..self.pending_len + can_take]
+                                                .copy_from_slice(
+                                                    &read_buf[take..take + can_take],
+                                                );
+                                            self.pending_len += can_take;
+                                        }
+                                    }
+                                    Err(_) => {
+                                        self.stop();
+                                        self.error = PlaybackError::ReadRefused;
+                                        return false;
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                hit_eof = true;
+                                break;
+                            }
+                        }
+                    }
+                    actual_ms = skipped_us / 1_000;
+                }
+                None => {
+                    self.stop();
+                    return false;
                 }
             }
-            None => return false,
         }
 
-        self.seek_offset_ms = target_ms;
+        self.seek_offset_ms = actual_ms;
+        if hit_eof {
+            self.finish();
+            return true;
+        }
         if was_playing {
             self.state = PlayerState::Playing;
             self.pump();
+            self.poll();
         } else {
             self.state = PlayerState::Paused;
         }
@@ -933,6 +1068,48 @@ impl Player {
     }
 }
 
+/// Clamps a seek target to the known track duration when one is reported.
+pub const fn clamped_seek_ms(target_ms: u64, duration_ms: Option<u64>) -> u64 {
+    match duration_ms {
+        Some(dur) if target_ms > dur => dur,
+        _ => target_ms,
+    }
+}
+
+/// Computes the frame-aligned WAV byte offset for `target_ms`, clamped to `info.data_len`.
+pub const fn wav_seek_byte_offset(target_ms: u64, info: &WavInfo) -> u64 {
+    let frame_size = (info.channels as u64) * (info.bits_per_sample as u64 / 8);
+    if frame_size == 0 || info.sample_rate == 0 {
+        return 0;
+    }
+    let target_frames = target_ms.saturating_mul(info.sample_rate as u64) / 1_000;
+    let target_bytes = target_frames.saturating_mul(frame_size);
+    if target_bytes > info.data_len {
+        let max_frames = info.data_len / frame_size;
+        max_frames * frame_size
+    } else {
+        target_bytes
+    }
+}
+
+/// Converts a skipped WAV byte count back to milliseconds.
+pub const fn wav_bytes_to_ms(bytes: u64, info: &WavInfo) -> u64 {
+    let frame_size = (info.channels as u64) * (info.bits_per_sample as u64 / 8);
+    if frame_size == 0 || info.sample_rate == 0 {
+        return 0;
+    }
+    let frames = bytes / frame_size;
+    frames.saturating_mul(1_000) / info.sample_rate as u64
+}
+
+/// Computes the duration of `frames` PCM frames at `sample_rate` in microseconds.
+pub const fn frame_duration_us(frames: u64, sample_rate: u32) -> u64 {
+    if sample_rate == 0 {
+        return 0;
+    }
+    frames.saturating_mul(1_000_000) / sample_rate as u64
+}
+
 /// Applies software volume scaling to interleaved 16-bit PCM samples.
 fn scale_pcm_volume(samples: &mut [i16], volume: u8) {
     if volume >= 100 {
@@ -1054,5 +1231,38 @@ mod tests {
         let mut player = Player::EMPTY;
         let store = TrackStore::EMPTY;
         assert!(!player.seek(&store, 1000));
+    }
+
+    #[test]
+    fn wav_seek_byte_offset_aligns_frames_and_clamps_to_data_len() {
+        let info = WavInfo {
+            format_tag: 1,
+            sample_rate: 48_000,
+            channels: 2,
+            bits_per_sample: 16,
+            data_offset: 44,
+            data_len: 48_000 * 4 * 2, // 2 seconds
+        };
+        assert_eq!(wav_seek_byte_offset(0, &info), 0);
+        assert_eq!(wav_seek_byte_offset(500, &info), 24_000 * 4);
+        assert_eq!(wav_seek_byte_offset(5_000, &info), info.data_len);
+        assert_eq!(wav_bytes_to_ms(24_000 * 4, &info), 500);
+
+        let unaligned = WavInfo {
+            data_len: 48_000 * 4 + 3,
+            ..info
+        };
+        // Clamped offset stays aligned to 4-byte stereo 16-bit frame boundary.
+        assert_eq!(wav_seek_byte_offset(5_000, &unaligned), 48_000 * 4);
+    }
+
+    #[test]
+    fn frame_duration_us_and_clamped_seek_handle_varied_rates_and_bounds() {
+        assert_eq!(frame_duration_us(1152, 48_000), 24_000);
+        assert_eq!(frame_duration_us(1152, 44_100), 26_122);
+        assert_eq!(frame_duration_us(1024, 0), 0);
+        assert_eq!(clamped_seek_ms(3_500, Some(2_000)), 2_000);
+        assert_eq!(clamped_seek_ms(1_500, Some(2_000)), 1_500);
+        assert_eq!(clamped_seek_ms(1_500, None), 1_500);
     }
 }

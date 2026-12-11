@@ -1243,6 +1243,45 @@ pub fn volume_seek_percent(touch_x: usize, bar_x: usize, bar_w: usize) -> u32 {
     ((rel_x as u32 * 100) / bar_w as u32).min(100)
 }
 
+/// Result of reconciling a volume/mute request with the audio service response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VolumeOutcome {
+    pub percent: u32,
+    pub muted: bool,
+    pub known: bool,
+    pub applied: bool,
+}
+
+/// Applies the platform's `audio_set_volume` response without fabricating an
+/// unconfirmed level when the service refuses or returns an out-of-range value.
+pub const fn apply_volume_result(
+    result: Result<u32, i64>,
+    saved_percent: u32,
+    requested_muted: bool,
+    current_percent: u32,
+    current_muted: bool,
+    current_known: bool,
+) -> VolumeOutcome {
+    match result {
+        Ok(val) if val <= 100 => VolumeOutcome {
+            percent: if requested_muted {
+                if saved_percent > 100 { 100 } else { saved_percent }
+            } else {
+                val
+            },
+            muted: requested_muted,
+            known: true,
+            applied: true,
+        },
+        _ => VolumeOutcome {
+            percent: current_percent,
+            muted: current_muted,
+            known: current_known,
+            applied: false,
+        },
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Metadata String Formatters
 // -----------------------------------------------------------------------------
@@ -2368,5 +2407,35 @@ mod tests {
         assert_eq!(SpeakerState::from_volume(true, true), SpeakerState::Muted);
         assert_eq!(SpeakerState::from_volume(false, false), SpeakerState::Unknown);
         assert_eq!(SpeakerState::from_volume(false, true), SpeakerState::On);
+    }
+
+    #[test]
+    fn test_apply_volume_result_refuses_unconfirmed_levels() {
+        // When audio service refuses, volume_known stays false and level is unchanged.
+        let refused = apply_volume_result(Err(-1), 60, false, 0, false, false);
+        assert!(!refused.applied);
+        assert!(!refused.known);
+        assert_eq!(refused.percent, 0);
+        assert!(!refused.muted);
+
+        // Out-of-range responses (>100) are not accepted as valid volume levels.
+        let out_of_range = apply_volume_result(Ok(150), 60, false, 40, false, true);
+        assert!(!out_of_range.applied);
+        assert!(out_of_range.known);
+        assert_eq!(out_of_range.percent, 40);
+
+        // Accepted level updates state truthfully.
+        let ok = apply_volume_result(Ok(75), 75, false, 40, true, true);
+        assert!(ok.applied);
+        assert!(ok.known);
+        assert_eq!(ok.percent, 75);
+        assert!(!ok.muted);
+
+        // Muting keeps the saved restore percentage while setting muted=true.
+        let muted = apply_volume_result(Ok(0), 75, true, 75, false, true);
+        assert!(muted.applied);
+        assert!(muted.known);
+        assert_eq!(muted.percent, 75);
+        assert!(muted.muted);
     }
 }

@@ -53,8 +53,9 @@ pub use gallery::{
     double_tap_zoom, encode_ppm,
     filter_counts, filter_from_setting, fit_size, grid_row_count, has_image_suffix, META_LINE_MAX,
     has_video_suffix, is_media_file, measure_image_header, media_at_with_storage,
-    viewer_display_size, viewer_index_after_removal, viewer_pan_limit, viewer_source_pixel,
-    viewer_step_index, write_filter_label, write_zoom_label, Filter, FilterCounts, GalleryTab,
+    step_viewer_zoom, viewer_display_size, viewer_index_after_removal, viewer_pan_limit,
+    viewer_source_pixel, viewer_step_index, write_filter_label, write_zoom_label, Filter,
+    FilterCounts, GalleryTab,
     GridPlan, GridRow, Media, MetaSubject, StorageMediaItem, Thumbnail, TimelineGroup, VideoCodec,
     VideoPlayerState, GRID_CELL, GRID_COLUMNS, MAX_STORAGE_ITEMS, SECTION_ROW_H, THUMB_H, THUMB_W,
     VIEWER_MAX_ITEMS,
@@ -1892,12 +1893,10 @@ impl GalleryApp {
         }
         // A file longer than the read buffer arrives truncated, and a decoder
         // handed a truncated document would either refuse it (correct) or, at
-        // worst, decode a partial picture as if it were whole. Refuse it here
-        // by size, before the decoder sees it.
+        // worst, decode a partial picture as if it were whole. Refuse decode here
+        // by size while preserving the real header dimensions measured above.
         if self.storage_items[idx].size > FILE_SCRATCH_LEN as u64 {
             std::log("[GALLERY] The document is larger than the gallery's decode buffer; showing the thumbnail instead.").ok();
-            self.detail_w = 0;
-            self.detail_h = 0;
             return;
         }
         // An animated GIF advances frame by frame into the shared canvas. A
@@ -5328,6 +5327,7 @@ fn confirm_delete(app: &mut GalleryApp) {
         app.set_toast(b"Delete failed; the file is still there", true);
         return;
     }
+    let _ = std::content::content_index_refresh();
 
     // The bytes are gone; now the in-memory list and the thumbnails must agree.
     unsafe {
@@ -5458,6 +5458,9 @@ fn create_screenshot(app: &mut GalleryApp) {
     // timeline plan and the header sentence are rebuilt from the list as it
     // now stands. The toast reports what actually happened: a capture the
     // platform refused is not announced as saved.
+    if saved {
+        let _ = std::content::content_index_refresh();
+    }
     let _ = app.rescan_storage();
     app.refresh_media_state();
     if saved {
@@ -5500,6 +5503,11 @@ fn handle_tap(app: &mut GalleryApp, x: usize, y: usize) -> Tap {
             app.photo_fullscreen = false;
             app.reset_viewer_transform();
             std::log("[GALLERY] Exited fullscreen photo viewer.").ok();
+            return Tap::Redraw(Dirty::All);
+        }
+        if app.photo_zoom > 1000 && VIEWER_ZOOM.contains(x, y) {
+            app.reset_viewer_transform();
+            std::log("[GALLERY] Zoom pill tapped; reset viewer zoom to 1.0x.").ok();
             return Tap::Redraw(Dirty::All);
         }
         // The picture itself is driven by pinch, pan and double-tap; a single
@@ -5903,6 +5911,133 @@ fn handle_tap(app: &mut GalleryApp, x: usize, y: usize) -> Tap {
     Tap::None
 }
 
+fn handle_gallery_key(app: &mut GalleryApp, key: std::InputKeyEvent) -> Tap {
+    use std::input_key_code;
+    if !key.pressed {
+        return Tap::None;
+    }
+    if key.code == input_key_code::ESCAPE {
+        return navigate_back(app);
+    }
+    if app.delete_confirm.is_some() || app.show_wallpaper_sheet {
+        return Tap::None;
+    }
+    if let Some(_) = app.open {
+        if let Some(ref mut player) = app.video_player {
+            return match key.code {
+                code if code == b' ' as u32 => {
+                    player.toggle_play();
+                    Tap::Redraw(Dirty::All)
+                }
+                code if code == b'f' as u32 || code == b'F' as u32 => {
+                    player.is_fullscreen = !player.is_fullscreen;
+                    Tap::Redraw(Dirty::All)
+                }
+                _ => Tap::None,
+            };
+        }
+        if app.show_info_overlay {
+            if key.code == b'i' as u32 || key.code == b'I' as u32 {
+                app.show_info_overlay = false;
+                return Tap::Redraw(Dirty::All);
+            }
+            return Tap::None;
+        }
+        return match key.code {
+            input_key_code::ARROW_LEFT => {
+                if app.photo_fullscreen && app.photo_zoom > 1000 {
+                    app.pan_viewer(64, 0);
+                    Tap::Redraw(Dirty::All)
+                } else if app.step_viewer(false) {
+                    Tap::Redraw(Dirty::All)
+                } else {
+                    Tap::None
+                }
+            }
+            input_key_code::ARROW_RIGHT => {
+                if app.photo_fullscreen && app.photo_zoom > 1000 {
+                    app.pan_viewer(-64, 0);
+                    Tap::Redraw(Dirty::All)
+                } else if app.step_viewer(true) {
+                    Tap::Redraw(Dirty::All)
+                } else {
+                    Tap::None
+                }
+            }
+            input_key_code::ARROW_UP if app.photo_fullscreen && app.photo_zoom > 1000 => {
+                app.pan_viewer(0, 64);
+                Tap::Redraw(Dirty::All)
+            }
+            input_key_code::ARROW_DOWN if app.photo_fullscreen && app.photo_zoom > 1000 => {
+                app.pan_viewer(0, -64);
+                Tap::Redraw(Dirty::All)
+            }
+            code if code == b'f' as u32 || code == b'F' as u32 => {
+                app.photo_fullscreen = !app.photo_fullscreen;
+                app.reset_viewer_transform();
+                Tap::Redraw(Dirty::All)
+            }
+            code if (code == b'i' as u32 || code == b'I' as u32) && !app.photo_fullscreen => {
+                app.show_info_overlay = !app.show_info_overlay;
+                Tap::Redraw(Dirty::All)
+            }
+            code if (code == b'+' as u32 || code == b'=' as u32) && app.photo_fullscreen => {
+                let target = step_viewer_zoom(app.photo_zoom, true);
+                app.zoom_viewer(target);
+                Tap::Redraw(Dirty::All)
+            }
+            code if (code == b'-' as u32 || code == b'_' as u32) && app.photo_fullscreen => {
+                let target = step_viewer_zoom(app.photo_zoom, false);
+                app.zoom_viewer(target);
+                if target == 1000 {
+                    app.reset_viewer_transform();
+                }
+                Tap::Redraw(Dirty::All)
+            }
+            code if code == b' ' as u32 && app.photo_fullscreen => {
+                let target = double_tap_zoom(app.photo_zoom);
+                app.zoom_viewer(target);
+                if target == 1000 {
+                    app.reset_viewer_transform();
+                }
+                Tap::Redraw(Dirty::All)
+            }
+            _ => Tap::None,
+        };
+    }
+
+    match key.code {
+        input_key_code::ARROW_UP => {
+            if app.scroll_by(120) {
+                Tap::Redraw(Dirty::All)
+            } else {
+                Tap::None
+            }
+        }
+        input_key_code::ARROW_DOWN => {
+            if app.scroll_by(-120) {
+                Tap::Redraw(Dirty::All)
+            } else {
+                Tap::None
+            }
+        }
+        input_key_code::ARROW_LEFT => {
+            let cur = app.tab as usize;
+            let next = if cur == 0 { 3 } else { cur - 1 };
+            app.select_tab(GalleryTab::from_index(next));
+            app.reset_scroll();
+            Tap::Redraw(Dirty::All)
+        }
+        input_key_code::ARROW_RIGHT => {
+            let next = ((app.tab as usize) + 1) % 4;
+            app.select_tab(GalleryTab::from_index(next));
+            app.reset_scroll();
+            Tap::Redraw(Dirty::All)
+        }
+        _ => Tap::None,
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Entry Point & Event Reactor Loop
 // -----------------------------------------------------------------------------
@@ -6084,6 +6219,17 @@ pub extern "C" fn _start() -> ! {
                 };
                 let mut dirty = Dirty::None;
                 while std::input_event_poll(&mut input).is_ok() {
+                    if let Some(key) = input.key_event() {
+                        match handle_gallery_key(&mut app, key) {
+                            Tap::Leave(msg) => {
+                                std::log(msg).ok();
+                                exit_to_launcher(surface);
+                            }
+                            Tap::Redraw(d) => dirty = dirty.widen(d),
+                            Tap::None => {}
+                        }
+                        continue;
+                    }
                     // Swipe up home gesture -> Return to launcher.
                     //
                     // WHY the gesture is bound to the home strip and not to

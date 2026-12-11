@@ -1172,6 +1172,51 @@ pub fn photo_path(index: u32, out: &mut [u8; PHOTO_PATH_MAX]) -> usize {
     n
 }
 
+/// Scans a VFS directory listing (`name|size|type` lines) for `shot-<N>.ppm`
+/// files and returns the highest `<N>` found (or `0` when none exist).
+pub fn scan_existing_photo_index(listing: &[u8]) -> u32 {
+    let mut max_id = 0u32;
+    for line in listing.split(|&b| b == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let mut fields = line.split(|&b| b == b'|');
+        let Some(name) = fields.next() else {
+            continue;
+        };
+        let Some(_size) = fields.next() else {
+            continue;
+        };
+        let kind = fields.next().unwrap_or(b"file");
+        if kind == b"dir" {
+            continue;
+        }
+        if name.len() <= 9 || !name.starts_with(b"shot-") || !name.ends_with(b".ppm") {
+            continue;
+        }
+        let digits = &name[5..name.len() - 4];
+        let mut value = 0u32;
+        let mut valid = !digits.is_empty();
+        for &d in digits {
+            if !d.is_ascii_digit() {
+                valid = false;
+                break;
+            }
+            value = match value.checked_mul(10).and_then(|v| v.checked_add((d - b'0') as u32)) {
+                Some(v) => v,
+                None => {
+                    valid = false;
+                    break;
+                }
+            };
+        }
+        if valid && value > max_id {
+            max_id = value;
+        }
+    }
+    max_id
+}
+
 /// Appends a decimal number to `out` and returns how many bytes it wrote.
 pub fn append_decimal(mut value: u32, out: &mut [u8]) -> usize {
     if value == 0 {
@@ -1434,6 +1479,9 @@ pub struct CameraApp {
     pub total_photos: u32,
     /// How many of those frames are on the device as documents.
     pub photos_published: u32,
+    /// Highest `shot-<N>.ppm` index observed on storage or written this session,
+    /// so captures after a relaunch never overwrite prior photos.
+    pub next_shot_id: u32,
     /// What the platform has told the camera about the camera.
     pub status: CameraStatus,
     /// The error code the platform last answered with.
@@ -1526,6 +1574,7 @@ impl CameraApp {
             exposure_bias: 0,
             total_photos: 0,
             photos_published: 0,
+            next_shot_id: 0,
             status: CameraStatus::AuthorityHeld,
             last_error: 0,
             frame_label: [0; 16],
@@ -1992,6 +2041,18 @@ impl CameraApp {
         }
     }
 
+    /// Reads `/storage/photos` to advance `next_shot_id` past any existing
+    /// `shot-<N>.ppm` files so new captures never overwrite prior sessions.
+    pub fn sync_existing_photos(&mut self) {
+        let mut buf = [0u8; 4096];
+        if let Ok(n) = std::fs_list(PHOTO_DIR, &mut buf) {
+            let max_existing = scan_existing_photo_index(&buf[..n]);
+            if max_existing > self.next_shot_id {
+                self.next_shot_id = max_existing;
+            }
+        }
+    }
+
     /// Writes the captured frame into the shared storage area and asks the
     /// platform to describe it.
     ///
@@ -2000,8 +2061,9 @@ impl CameraApp {
     /// photo the gallery cannot find is not a photo the user can open. `Err`
     /// carries the code the platform refused the write with.
     pub fn publish_photo(&mut self, width: u32, height: u32, format: FrameFormat) -> Result<bool, i64> {
+        let shot_id = self.next_shot_id.max(self.photos_published).saturating_add(1);
         let mut path = [0u8; PHOTO_PATH_MAX];
-        let path_len = photo_path(self.photos_published + 1, &mut path);
+        let path_len = photo_path(shot_id, &mut path);
         let path_str = match core::str::from_utf8(&path[..path_len]) {
             Ok(s) => s,
             Err(_) => return Err(ERR_INVALID_ARGUMENTS),
@@ -2036,6 +2098,7 @@ impl CameraApp {
 
         copy_bytes(&mut self.last_photo, &path[..path_len]);
         self.last_photo_len = path_len;
+        self.next_shot_id = shot_id;
         self.photos_published = self.photos_published.saturating_add(1);
 
         // The index is rebuilt from the storage area, so a photo that was
@@ -2073,40 +2136,9 @@ impl CameraApp {
         format: FrameFormat,
     ) -> Result<(), i64> {
         let source = unsafe { &*addr_of_mut!(FRAME_BUFFER) };
-        let channels = format.bytes_per_pixel();
-        let mut scratch = [0u8; 1024];
-        let mut written_rows = 0u32;
-        let row_bytes = (width as usize) * channels;
-        while written_rows < height {
-            let row = written_rows as usize;
-            let start = row * row_bytes;
-            if start >= source.len() {
-                break;
-            }
-            let end = core::cmp::min(start + row_bytes, source.len());
-            let row_pixels = (end - start) / channels;
-            let mut out = 0usize;
-            let mut pixel = 0usize;
-            while pixel < row_pixels && out + 3 <= scratch.len() {
-                let base = start + pixel * channels;
-                let (r, g, b) = match format {
-                    FrameFormat::Rgba8888 => (source[base], source[base + 1], source[base + 2]),
-                    FrameFormat::Rgb888 => (source[base], source[base + 1], source[base + 2]),
-                    FrameFormat::Gray8 => (source[base], source[base], source[base]),
-                };
-                scratch[out] = r;
-                scratch[out + 1] = g;
-                scratch[out + 2] = b;
-                out += 3;
-                pixel += 1;
-            }
-            if out == 0 {
-                break;
-            }
-            std::fs_write(fd, &scratch[..out])?;
-            written_rows += 1;
-        }
-        Ok(())
+        write_rgb_frame_chunks(source, width, height, format, |chunk| {
+            std::fs_write(fd, chunk).map(|_| ())
+        })
     }
 
     /// The title of a settings row.
@@ -2173,6 +2205,61 @@ pub fn copy_bytes(out: &mut [u8], src: &[u8]) -> usize {
     let n = core::cmp::min(out.len(), src.len());
     out[..n].copy_from_slice(&src[..n]);
     n
+}
+
+/// Converts a raw captured frame (`source`) into packed RGB24 PPM payload chunks,
+/// flushing bounded 1024-byte chunks across arbitrarily wide rows without truncation.
+pub fn write_rgb_frame_chunks<F>(
+    source: &[u8],
+    width: u32,
+    height: u32,
+    format: FrameFormat,
+    mut write_chunk: F,
+) -> Result<(), i64>
+where
+    F: FnMut(&[u8]) -> Result<(), i64>,
+{
+    let channels = format.bytes_per_pixel();
+    let mut scratch = [0u8; 1024];
+    let row_bytes = (width as usize).saturating_mul(channels);
+    if row_bytes == 0 {
+        return Ok(());
+    }
+    let mut written_rows = 0u32;
+    while written_rows < height {
+        let row = written_rows as usize;
+        let start = row.saturating_mul(row_bytes);
+        if start >= source.len() {
+            break;
+        }
+        let end = core::cmp::min(start + row_bytes, source.len());
+        let row_pixels = (end - start) / channels;
+        let mut out = 0usize;
+        let mut pixel = 0usize;
+        while pixel < row_pixels {
+            if out + 3 > scratch.len() {
+                write_chunk(&scratch[..out])?;
+                out = 0;
+            }
+            let base = start + pixel * channels;
+            let (r, g, b) = match format {
+                FrameFormat::Rgba8888 | FrameFormat::Rgb888 => {
+                    (source[base], source[base + 1], source[base + 2])
+                }
+                FrameFormat::Gray8 => (source[base], source[base], source[base]),
+            };
+            scratch[out] = r;
+            scratch[out + 1] = g;
+            scratch[out + 2] = b;
+            out += 3;
+            pixel += 1;
+        }
+        if out > 0 {
+            write_chunk(&scratch[..out])?;
+        }
+        written_rows += 1;
+    }
+    Ok(())
 }
 
 /// The buffer the camera captures into.
@@ -2830,5 +2917,60 @@ mod tests {
         let light_ring = back_button::pixel_for_theme(back_button::X, 80, &theme::THEME)
             .expect("the light theme owns the same geometry");
         assert!(wcag(light_ring, band) < 3.0, "the light ring reads at {} on the chassis", wcag(light_ring, band));
+    }
+
+    #[test]
+    fn write_rgb_frame_chunks_handles_rows_wider_than_scratch_buffer() {
+        // 640 pixels wide > 341 pixels (1024 / 3), which previously truncated every row.
+        let width = 640u32;
+        let height = 2u32;
+        let mut rgb_src = [0u8; 640 * 2 * 3];
+        for row in 0..2 {
+            for col in 0..640 {
+                let idx = (row * 640 + col) * 3;
+                rgb_src[idx] = (col & 0xFF) as u8;
+                rgb_src[idx + 1] = ((col >> 1) & 0xFF) as u8;
+                rgb_src[idx + 2] = row as u8;
+            }
+        }
+        let mut out = [0u8; 640 * 2 * 3];
+        let mut written = 0usize;
+        write_rgb_frame_chunks(&rgb_src, width, height, FrameFormat::Rgb888, |chunk| {
+            out[written..written + chunk.len()].copy_from_slice(chunk);
+            written += chunk.len();
+            Ok(())
+        })
+        .expect("chunked write succeeds");
+        assert_eq!(written, 640 * 2 * 3);
+        assert_eq!(&out[..], &rgb_src[..]);
+
+        // Also check RGBA8888 -> RGB24 and Gray8 -> RGB24 across >341px row width.
+        let mut rgba_src = [0u8; 400 * 4];
+        for col in 0..400 {
+            rgba_src[col * 4] = (col % 251) as u8;
+            rgba_src[col * 4 + 1] = 10;
+            rgba_src[col * 4 + 2] = 20;
+            rgba_src[col * 4 + 3] = 255;
+        }
+        let mut rgba_out = [0u8; 400 * 3];
+        let mut rgba_written = 0usize;
+        write_rgb_frame_chunks(&rgba_src, 400, 1, FrameFormat::Rgba8888, |chunk| {
+            rgba_out[rgba_written..rgba_written + chunk.len()].copy_from_slice(chunk);
+            rgba_written += chunk.len();
+            Ok(())
+        })
+        .expect("rgba write succeeds");
+        assert_eq!(rgba_written, 400 * 3);
+        assert_eq!(rgba_out[399 * 3], (399 % 251) as u8);
+        assert_eq!(rgba_out[399 * 3 + 1], 10);
+        assert_eq!(rgba_out[399 * 3 + 2], 20);
+    }
+
+    #[test]
+    fn scan_existing_photo_index_finds_highest_shot_number() {
+        let listing = b"shot-1.ppm|100|file\nother.jpg|50|file\nshot-12.ppm|200|file\nshot-99.ppm|0|dir\nshot-bad.ppm|10|file\nshot-4.ppm|80|file\n";
+        assert_eq!(scan_existing_photo_index(listing), 12);
+        assert_eq!(scan_existing_photo_index(b""), 0);
+        assert_eq!(scan_existing_photo_index(b"notes.txt|12|file\n"), 0);
     }
 }

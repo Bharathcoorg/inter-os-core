@@ -217,6 +217,13 @@ pub fn find_avi_first_mjpeg_frame(data: &[u8]) -> Option<&[u8]> {
         ]) as usize;
         let payload_start = pos + 8;
         let payload_end = payload_start.saturating_add(chunk_len);
+        if chunk_id == b"LIST" && chunk_len >= 4 {
+            if pos + 12 > data.len() {
+                break;
+            }
+            pos += 12;
+            continue;
+        }
         if payload_end > data.len() {
             break;
         }
@@ -226,10 +233,6 @@ pub fn find_avi_first_mjpeg_frame(data: &[u8]) -> Option<&[u8]> {
             && data[payload_start + 1] == 0xD8
         {
             return Some(&data[payload_start..payload_end]);
-        }
-        if chunk_id == b"LIST" && chunk_len >= 4 {
-            pos += 12;
-            continue;
         }
         pos = payload_end + (chunk_len & 1);
     }
@@ -885,6 +888,32 @@ pub fn double_tap_zoom(zoom: u32) -> u32 {
     } else {
         2000
     }
+}
+
+/// Steps the viewer zoom level up or down through calibrated increments, clamped
+/// to `[VIEWER_MIN_ZOOM, VIEWER_MAX_ZOOM]`.
+pub fn step_viewer_zoom(current: u32, zoom_in: bool) -> u32 {
+    let clamped = clamp_viewer_zoom(current);
+    let next = if zoom_in {
+        if clamped < 1500 {
+            1500
+        } else if clamped < 2000 {
+            2000
+        } else if clamped < 3000 {
+            3000
+        } else {
+            4000
+        }
+    } else if clamped > 3000 {
+        3000
+    } else if clamped > 2000 {
+        2000
+    } else if clamped > 1500 {
+        1500
+    } else {
+        1000
+    };
+    clamp_viewer_zoom(next)
 }
 
 /// The size an image occupies when fitted into a view, preserving its aspect.
@@ -2644,6 +2673,44 @@ mod tests {
                 room
             );
         }
+    }
+
+    #[test]
+    fn test_find_avi_first_mjpeg_frame_descends_into_truncated_movi_list() {
+        // Construct a RIFF AVI where the movi LIST declares a huge size (simulating a
+        // >64 KiB AVI truncated to FILE_SCRATCH), yet the first 00dc frame sits inside.
+        let mut buf = [0u8; 64];
+        buf[0..4].copy_from_slice(b"RIFF");
+        buf[4..8].copy_from_slice(&100_000u32.to_le_bytes());
+        buf[8..12].copy_from_slice(b"AVI ");
+        buf[12..16].copy_from_slice(b"LIST");
+        buf[16..20].copy_from_slice(&90_000u32.to_le_bytes());
+        buf[20..24].copy_from_slice(b"movi");
+        // Put a fake non-video JPEG earlier inside hdrl? No, this tests 00dc inside truncated LIST.
+        buf[24..28].copy_from_slice(b"00dc");
+        buf[28..32].copy_from_slice(&6u32.to_le_bytes());
+        buf[32..38].copy_from_slice(&[0xFF, 0xD8, 0xFF, 0xE0, 0xFF, 0xD9]);
+        let frame = find_avi_first_mjpeg_frame(&buf).expect("finds 00dc inside truncated movi LIST");
+        assert_eq!(frame, &[0xFF, 0xD8, 0xFF, 0xE0, 0xFF, 0xD9]);
+    }
+
+    #[test]
+    fn test_step_viewer_zoom_steps_and_clamps() {
+        let mut z = 1000;
+        z = step_viewer_zoom(z, true);
+        assert_eq!(z, 1500);
+        z = step_viewer_zoom(z, true);
+        assert_eq!(z, 2000);
+        z = step_viewer_zoom(z, true);
+        assert_eq!(z, 3000);
+        z = step_viewer_zoom(z, true);
+        assert_eq!(z, clamp_viewer_zoom(4000));
+        z = step_viewer_zoom(z, true);
+        assert_eq!(z, clamp_viewer_zoom(4000));
+
+        z = step_viewer_zoom(z, false);
+        assert!(z <= 3000);
+        assert_eq!(step_viewer_zoom(1000, false), 1000);
     }
 }
 

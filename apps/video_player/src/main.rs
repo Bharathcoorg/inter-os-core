@@ -2069,6 +2069,39 @@ impl VideoApp {
         self.duration_sec.saturating_sub(self.elapsed_sec)
     }
 
+    /// Applies a volume or mute change through the platform audio service and
+    /// syncs any active software PCM converter, preserving `volume_known = false`
+    /// when the service refuses.
+    pub fn set_system_volume(&mut self, target_pct: u32, muted: bool) -> bool {
+        let clamped_pct = target_pct.min(100);
+        let eff_vol = if muted { 0 } else { clamped_pct };
+        let res = std::audio_set_volume(eff_vol);
+        let outcome = video_player::apply_volume_result(
+            res,
+            clamped_pct,
+            muted,
+            self.volume_percent,
+            self.is_muted,
+            self.volume_known,
+        );
+        self.volume_percent = outcome.percent;
+        self.is_muted = outcome.muted;
+        self.volume_known = outcome.known;
+        if outcome.applied {
+            let effective_pcm_vol = if self.is_muted {
+                0u8
+            } else {
+                self.volume_percent as u8
+            };
+            if let Some(pb) = self.avi.as_mut() {
+                if let Some(conv) = pb.pcm_conv.as_mut() {
+                    conv.set_volume_percent(effective_pcm_vol);
+                }
+            }
+        }
+        outcome.applied
+    }
+
     /// Opens playlist entry `index` and reports whether the screen may call it
     /// playing.
     ///
@@ -2137,7 +2170,12 @@ impl VideoApp {
                             }
                         }
                     }
-                    self.elapsed_sec = clamped;
+                    self.frame_counter = pb.shown;
+                    self.elapsed_sec = if pb.next_index < target_frame {
+                        pb.elapsed_secs()
+                    } else {
+                        clamped
+                    };
                 }
             }
             return;
@@ -2281,10 +2319,17 @@ impl VideoApp {
             }
             VideoCodec::Mjpeg => {
                 if let Ok(info) = video_player::parse_mjpeg_frame(data, 0) {
-                    if info.width > 0 && info.height > 0 {
-                        self.status = DecoderStatus::Ready;
-                        self.has_frame = true;
-                        return;
+                    if info.end > info.start && info.end <= data.len() {
+                        if let Ok((w, h, _)) = show_avi_frame(&data[info.start..info.end], self.aspect) {
+                            if self.playlist.current < self.playlist.count {
+                                let item = &mut self.playlist.items[self.playlist.current];
+                                item.width = w;
+                                item.height = h;
+                            }
+                            self.status = DecoderStatus::Ready;
+                            self.has_frame = true;
+                            return;
+                        }
                     }
                 }
                 self.status = DecoderStatus::CorruptData;
@@ -2346,7 +2391,10 @@ impl VideoApp {
                 data_offset: 0,
                 data_len: 0,
             };
-            if let Ok(conv) = interos_std::wav::PcmConverter::new(wav_info) {
+            if let Ok(mut conv) = interos_std::wav::PcmConverter::new(wav_info) {
+                if self.volume_known {
+                    conv.set_volume_percent(if self.is_muted { 0 } else { self.volume_percent as u8 });
+                }
                 pcm_conv = Some(conv);
             }
             if let Ok(cap) = std::capability_handle(std::cap_type::AUDIO_STREAM, 0) {
@@ -4577,19 +4625,13 @@ fn handle_touch(app: &mut VideoApp, px: u32, py: u32) -> EventAction {
             // inside, gated to the platform's minimum height.
             if LAND_VOL_HIT.contains(x, y) {
                 let pct = volume_seek_percent(x, LAND_VOL_X, LAND_VOL_W);
-                app.volume_percent = pct;
-                app.is_muted = false;
-                app.volume_known = true;
-                let _ = std::audio_set_volume(pct);
+                app.set_system_volume(pct, false);
                 return EventAction::Redraw(Dirty::All);
             }
 
             // Speaker mute in landscape: the plate the HUD now paints.
             if LAND_MUTE_BTN.contains(x, y) {
-                app.is_muted = !app.is_muted;
-                app.volume_known = true;
-                let eff_vol = if app.is_muted { 0 } else { app.volume_percent };
-                let _ = std::audio_set_volume(eff_vol);
+                app.set_system_volume(app.volume_percent, !app.is_muted);
                 let _ = std::audio_haptic_click();
                 return EventAction::Redraw(Dirty::All);
             }
@@ -4706,9 +4748,11 @@ fn handle_touch(app: &mut VideoApp, px: u32, py: u32) -> EventAction {
     if NEXT_HIT.contains(x, y) {
         if app.playlist.next(app.loop_mode).is_some() {
             app.load_current_track();
-            if app.avi.is_some() {
-                app.state = PlaybackState::Playing;
-            }
+            app.state = if app.has_frame {
+                PlaybackState::Playing
+            } else {
+                PlaybackState::Stopped
+            };
             let _ = std::audio_haptic_click();
             return EventAction::Redraw(Dirty::All);
         }
@@ -4716,10 +4760,7 @@ fn handle_touch(app: &mut VideoApp, px: u32, py: u32) -> EventAction {
 
     // Volume HUD: Speaker Mute Toggle
     if VOL_MUTE_BTN.contains(x, y) {
-        app.is_muted = !app.is_muted;
-        app.volume_known = true;
-        let eff_vol = if app.is_muted { 0 } else { app.volume_percent };
-        let _ = std::audio_set_volume(eff_vol);
+        app.set_system_volume(app.volume_percent, !app.is_muted);
         let _ = std::audio_haptic_click();
         return EventAction::Redraw(Dirty::Volume);
     }
@@ -4727,10 +4768,7 @@ fn handle_touch(app: &mut VideoApp, px: u32, py: u32) -> EventAction {
     // Volume HUD: Volume Bar Seek
     if VOL_HIT.contains(x, y) {
         let pct = volume_seek_percent(x, VOL_BAR_X, VOL_BAR_W);
-        app.volume_percent = pct;
-        app.is_muted = false;
-        app.volume_known = true;
-        let _ = std::audio_set_volume(pct);
+        app.set_system_volume(pct, false);
         return EventAction::Redraw(Dirty::Volume);
     }
 
@@ -4919,42 +4957,37 @@ pub extern "C" fn _start() -> ! {
                                         dirty = merge_dirty(dirty, Dirty::All);
                                     }
                                     std::input_key_code::ARROW_LEFT => {
-                                        if app.avi.is_some() {
-                                            std::log("[VIDEO PLAYER] A sequential AVI cannot seek; position unchanged.").ok();
-                                        } else {
-                                            app.elapsed_sec = app.elapsed_sec.saturating_sub(5);
-                                            dirty = merge_dirty(dirty, Dirty::Scrubber);
+                                        if app.duration_sec > 0 {
+                                            let target = app.elapsed_sec.saturating_sub(5);
+                                            app.seek_to_sec(target);
+                                            dirty = merge_dirty(dirty, Dirty::All);
                                         }
                                     }
                                     std::input_key_code::ARROW_RIGHT => {
-                                        if app.avi.is_some() {
-                                            std::log("[VIDEO PLAYER] A sequential AVI cannot seek; position unchanged.").ok();
-                                        } else {
-                                            app.elapsed_sec =
-                                                (app.elapsed_sec + 5).min(app.duration_sec);
-                                            dirty = merge_dirty(dirty, Dirty::Scrubber);
+                                        if app.duration_sec > 0 {
+                                            let target = (app.elapsed_sec + 5).min(app.duration_sec);
+                                            app.seek_to_sec(target);
+                                            dirty = merge_dirty(dirty, Dirty::All);
                                         }
                                     }
-                                    std::input_key_code::ARROW_UP => {
-                                        app.volume_percent = (app.volume_percent + 10).min(100);
-                                        app.is_muted = false;
-                                        app.volume_known = true;
-                                        let _ = std::audio_set_volume(app.volume_percent);
-                                        dirty = merge_dirty(dirty, Dirty::Volume);
+                                    std::input_key_code::ARROW_UP
+                                    | std::input_key_code::VOLUME_UP => {
+                                        let target = (app.volume_percent + 10).min(100);
+                                        if app.set_system_volume(target, false) {
+                                            dirty = merge_dirty(dirty, Dirty::Volume);
+                                        }
                                     }
-                                    std::input_key_code::ARROW_DOWN => {
-                                        app.volume_percent = app.volume_percent.saturating_sub(10);
-                                        app.volume_known = true;
-                                        let _ = std::audio_set_volume(app.volume_percent);
-                                        dirty = merge_dirty(dirty, Dirty::Volume);
+                                    std::input_key_code::ARROW_DOWN
+                                    | std::input_key_code::VOLUME_DOWN => {
+                                        let target = app.volume_percent.saturating_sub(10);
+                                        if app.set_system_volume(target, false) {
+                                            dirty = merge_dirty(dirty, Dirty::Volume);
+                                        }
                                     }
                                     code if code == b'm' as u32 || code == b'M' as u32 => {
-                                        app.is_muted = !app.is_muted;
-                                        app.volume_known = true;
-                                        let eff_vol =
-                                            if app.is_muted { 0 } else { app.volume_percent };
-                                        let _ = std::audio_set_volume(eff_vol);
-                                        dirty = merge_dirty(dirty, Dirty::Volume);
+                                        if app.set_system_volume(app.volume_percent, !app.is_muted) {
+                                            dirty = merge_dirty(dirty, Dirty::Volume);
+                                        }
                                     }
                                     code if code == b's' as u32 || code == b'S' as u32 => {
                                         app.speed = app.speed.next();
@@ -4963,6 +4996,11 @@ pub extern "C" fn _start() -> ! {
                                     }
                                     code if code == b'o' as u32 || code == b'O' as u32 => {
                                         app.orientation = app.orientation.toggle();
+                                        if app.orientation == Orientation::Portrait {
+                                            app.aspect = AspectRatio::Fit;
+                                        } else {
+                                            app.hud_visible = true;
+                                        }
                                         dirty = merge_dirty(dirty, Dirty::All);
                                     }
                                     code if code == b'p' as u32 || code == b'P' as u32 => {
@@ -5003,6 +5041,29 @@ pub extern "C" fn _start() -> ! {
                                 }
                                 dirty = merge_dirty(dirty, Dirty::All);
                                 continue;
+                            }
+                            if input.kind == 6 {
+                                if app.info_open {
+                                    app.info_open = false;
+                                    dirty = merge_dirty(dirty, Dirty::All);
+                                    continue;
+                                }
+                                if app.library_open {
+                                    app.library_open = false;
+                                    dirty = merge_dirty(dirty, Dirty::All);
+                                    continue;
+                                }
+                                if app.orientation == Orientation::Landscape {
+                                    app.orientation = Orientation::Portrait;
+                                    app.aspect = AspectRatio::Fit;
+                                    dirty = merge_dirty(dirty, Dirty::All);
+                                    continue;
+                                }
+                                app.close_avi();
+                                if surface > 0 {
+                                    let _ = std::surface_destroy(surface);
+                                }
+                                std::exit_with_code(0);
                             }
                             if HOME_HIT.contains(input.x as usize, input.y as usize) {
                                 app.close_avi();
