@@ -267,6 +267,8 @@ pub struct AppState {
     /// scrollable" in one place, and the list that used its own counter
     /// could scroll past its last card and could not say that it had more.
     pub list_scroll: ScrollState,
+    /// The editor body's scroll position for long notes.
+    pub editor_scroll: ScrollState,
     /// The soft keyboard's scroll position.
     ///
     /// WHY the keyboard scrolls: the symbols page has more rows than the
@@ -327,6 +329,26 @@ impl AppState {
         self.cursor_pos = self
             .editor_buf
             .cursor_line_col(EDITOR_BODY_SCALE, EDITOR_TEXT_COL_W);
+        self.sync_editor_scroll();
+        self.ensure_editor_cursor_visible();
+    }
+
+    pub fn sync_editor_scroll(&mut self) {
+        let body_max_y: usize = if self.keyboard_visible { 910 } else { 1318 };
+        let viewport_h = body_max_y.saturating_sub(EDITOR_TEXT_Y0);
+        let content_h = self.line_spans_count * EDITOR_LINE_STRIDE;
+        self.editor_scroll = ScrollState::new(content_h, viewport_h, self.editor_scroll.offset);
+    }
+
+    pub fn ensure_editor_cursor_visible(&mut self) {
+        let cur_top = self.cursor_pos.0 * EDITOR_LINE_STRIDE;
+        let cur_bottom = cur_top + EDITOR_LINE_STRIDE;
+        if cur_top < self.editor_scroll.offset {
+            self.editor_scroll.offset = cur_top;
+        } else if cur_bottom > self.editor_scroll.offset + self.editor_scroll.viewport_h {
+            self.editor_scroll.offset = cur_bottom.saturating_sub(self.editor_scroll.viewport_h);
+        }
+        self.editor_scroll.clamp();
     }
 
     pub fn sync_editor_to_note(&mut self) {
@@ -1913,22 +1935,35 @@ fn render_note_editor(x: usize, y: usize, state: &AppState) -> u32 {
     // Starts at EDITOR_TEXT_Y0 (clean 26px below the title's text)
     let body_max_y = if state.keyboard_visible { 910 } else { 1318 };
     if y >= EDITOR_BODY_Y0 && y < body_max_y {
+        let scroll_y = state.editor_scroll.offset;
+        if let Some((thumb_y, thumb_h)) = state.editor_scroll.thumb_rect(
+            EDITOR_TEXT_Y0,
+            body_max_y.saturating_sub(EDITOR_TEXT_Y0),
+            24,
+        ) {
+            if x >= LIST_TRACK_X && x < LIST_TRACK_X + LIST_TRACK_W && y >= thumb_y && y < thumb_y + thumb_h {
+                return THEME.primary;
+            }
+        }
         // The ruled page.
         //
         // WHY the page is ruled: the design document asks for a ruled note
         // page, and an editor with no geometry under the text gives the
         // writer nothing to write on. The rule belongs to the note, so it
         // is drawn in the note's own border colour and not in the app's.
-        if y >= EDITOR_TEXT_Y0 + EDITOR_RULE_DY && x >= RULE_X0 && x < RULE_X1 {
-            let line_index = (y - EDITOR_TEXT_Y0 - EDITOR_RULE_DY) / EDITOR_LINE_STRIDE;
-            if (y - EDITOR_TEXT_Y0 - EDITOR_RULE_DY) % EDITOR_LINE_STRIDE == 0 {
-                let ruled = if state.editor_buf.len == 0 {
-                    line_index == 0
-                } else {
-                    line_index < state.line_spans_count
-                };
-                if ruled {
-                    return theme.border;
+        if y >= EDITOR_TEXT_Y0 && x >= RULE_X0 && x < RULE_X1 {
+            let doc_y = (y - EDITOR_TEXT_Y0) + scroll_y;
+            if doc_y >= EDITOR_RULE_DY {
+                let line_index = (doc_y - EDITOR_RULE_DY) / EDITOR_LINE_STRIDE;
+                if (doc_y - EDITOR_RULE_DY) % EDITOR_LINE_STRIDE == 0 {
+                    let ruled = if state.editor_buf.len == 0 {
+                        line_index == 0
+                    } else {
+                        line_index < state.line_spans_count
+                    };
+                    if ruled {
+                        return theme.border;
+                    }
                 }
             }
         }
@@ -1938,11 +1973,20 @@ fn render_note_editor(x: usize, y: usize, state: &AppState) -> u32 {
             }
         } else {
             let body_bytes = state.editor_buf.as_bytes();
+            let iy = y as isize;
             for line_idx in 0..state.line_spans_count {
                 let span = state.line_spans[line_idx];
-                let line_y = EDITOR_TEXT_Y0 + line_idx * EDITOR_LINE_STRIDE;
+                let line_y_signed =
+                    EDITOR_TEXT_Y0 as isize - scroll_y as isize + (line_idx * EDITOR_LINE_STRIDE) as isize;
+                if line_y_signed + EDITOR_LINE_STRIDE as isize <= EDITOR_BODY_Y0 as isize
+                    || line_y_signed >= body_max_y as isize
+                    || line_y_signed < 0
+                {
+                    continue;
+                }
+                let line_y = line_y_signed as usize;
 
-                if y >= line_y && y < line_y + EDITOR_LINE_STRIDE {
+                if iy >= line_y_signed && iy < line_y_signed + EDITOR_LINE_STRIDE as isize {
                     let line_slice = &body_bytes[span.start..span.end];
                     let is_chk = line_slice.starts_with(b"[ ] ") || line_slice.starts_with(b"[x] ") || line_slice.starts_with(b"[X] ");
                     let is_done = line_slice.starts_with(b"[x] ") || line_slice.starts_with(b"[X] ");
@@ -2003,8 +2047,13 @@ fn render_note_editor(x: usize, y: usize, state: &AppState) -> u32 {
             let prefix_col = cur_col.saturating_sub(if is_chk { 4 } else { 0 }).min(text_slice.len());
             let cur_adv = std::design::font::measure(&text_slice[..prefix_col], 2);
             let cur_x = text_x0 + cur_adv;
-            let cur_y = EDITOR_TEXT_Y0 + cur_line * EDITOR_LINE_STRIDE + 4;
-            if x >= cur_x && x <= cur_x + 2 && y >= cur_y && y <= cur_y + 24 {
+            let cur_y = EDITOR_TEXT_Y0 as isize - scroll_y as isize + (cur_line * EDITOR_LINE_STRIDE) as isize + 4;
+            if cur_y >= EDITOR_BODY_Y0 as isize
+                && (y as isize) >= cur_y
+                && (y as isize) <= cur_y + 24
+                && x >= cur_x
+                && x <= cur_x + 2
+            {
                 return theme.accent;
             }
         }
@@ -2240,6 +2289,7 @@ fn apply_key_action(state: &mut AppState, action: KeyAction) {
         }
         KeyAction::Done => {
             state.keyboard_visible = false;
+            state.sync_editor_scroll();
         }
         KeyAction::Char(c) => {
             inject_char(state, c);
@@ -2273,6 +2323,8 @@ fn handle_tap(state: &mut AppState, ux: usize, uy: usize) -> TapAction {
             state.sync_list_extent();
             state.keyboard_visible = false;
             state.swatch_picker_open = false;
+            state.export_status = None;
+            state.editor_scroll.offset = 0;
             return TapAction::Redraw;
         }
         std::log("[NOTES APP] Back control pressed at root. Exiting to launcher.").ok();
@@ -2303,6 +2355,8 @@ fn handle_tap(state: &mut AppState, ux: usize, uy: usize) -> TapAction {
                 if state.search_len > 0 && chrome::search_clear_claims(ux, uy) {
                     state.search_len = 0;
                     state.search_query = [0; 32];
+                    state.list_scroll.offset = 0;
+                    state.sync_list_extent();
                     return TapAction::Redraw;
                 }
                 state.search_active = true;
@@ -2353,6 +2407,9 @@ fn handle_tap(state: &mut AppState, ux: usize, uy: usize) -> TapAction {
                     state.update_editor_layout();
                     state.keyboard_visible = true;
                     state.swatch_picker_open = false;
+                    state.export_status = None;
+                    state.editor_scroll.offset = 0;
+                    state.sync_editor_scroll();
                     state.view = ViewMode::Editor;
                     return TapAction::Redraw;
                 }
@@ -2372,6 +2429,9 @@ fn handle_tap(state: &mut AppState, ux: usize, uy: usize) -> TapAction {
                     state.update_editor_layout();
                     state.keyboard_visible = true;
                     state.swatch_picker_open = false;
+                    state.export_status = None;
+                    state.editor_scroll.offset = 0;
+                    state.sync_editor_scroll();
                     state.view = ViewMode::Editor;
                     return TapAction::Redraw;
                 }
@@ -2387,6 +2447,9 @@ fn handle_tap(state: &mut AppState, ux: usize, uy: usize) -> TapAction {
                     state.update_editor_layout();
                     state.keyboard_visible = false;
                     state.swatch_picker_open = true;
+                    state.export_status = None;
+                    state.editor_scroll.offset = 0;
+                    state.sync_editor_scroll();
                     state.view = ViewMode::Editor;
                     return TapAction::Redraw;
                 }
@@ -2425,9 +2488,11 @@ fn handle_tap(state: &mut AppState, ux: usize, uy: usize) -> TapAction {
                             state.selected_note_id = note.id;
                             state.editor_buf.load_from_slice(note.body_bytes());
                             state.focus = EditorFocus::Body;
-                            state.update_editor_layout();
                             state.keyboard_visible = false;
                             state.swatch_picker_open = false;
+                            state.export_status = None;
+                            state.editor_scroll.offset = 0;
+                            state.update_editor_layout();
                             state.view = ViewMode::Editor;
                             std::log("[NOTES] Note opened in editor.").ok();
                             return TapAction::Redraw;
@@ -2467,6 +2532,7 @@ fn handle_tap(state: &mut AppState, ux: usize, uy: usize) -> TapAction {
             if uy >= EDITOR_TITLE_Y0 && uy < EDITOR_TITLE_Y1 && ux >= 40 && ux <= 680 {
                 state.focus = EditorFocus::Title;
                 state.keyboard_visible = true;
+                state.sync_editor_scroll();
                 return TapAction::Redraw;
             }
 
@@ -2529,6 +2595,7 @@ fn handle_tap(state: &mut AppState, ux: usize, uy: usize) -> TapAction {
                         _ => {
                             state.keyboard_visible = false;
                             state.swatch_picker_open = false;
+                            state.sync_editor_scroll();
                             return TapAction::Redraw;
                         }
                     }
@@ -2560,8 +2627,8 @@ fn handle_tap(state: &mut AppState, ux: usize, uy: usize) -> TapAction {
                     // Checkbox tool
                     if in_circle(ux, uy, chrome::READING_TOOL_CXS[0], chrome::READING_TOOL_CY, chrome::TOOL_R) {
                         state.editor_buf.insert_checklist_item();
-                        state.update_editor_layout();
                         state.keyboard_visible = true;
+                        state.update_editor_layout();
                         return TapAction::Redraw;
                     }
                     // Palette tool
@@ -2574,6 +2641,8 @@ fn handle_tap(state: &mut AppState, ux: usize, uy: usize) -> TapAction {
                         state.export_status = None;
                         state.focus = EditorFocus::Body;
                         state.keyboard_visible = true;
+                        state.sync_editor_scroll();
+                        state.ensure_editor_cursor_visible();
                         return TapAction::Redraw;
                     }
                     // Markdown Export button ("MD")
@@ -2595,7 +2664,8 @@ fn handle_tap(state: &mut AppState, ux: usize, uy: usize) -> TapAction {
             // Body Area Taps: Checkbox toggles and text positioning (Scale 2 Body)
             let body_max_y = if state.keyboard_visible { 910 } else { 1318 };
             if uy >= EDITOR_BODY_Y0 && uy <= body_max_y && ux >= 28 && ux <= 684 {
-                let line_idx = (uy.saturating_sub(EDITOR_TEXT_Y0)) / EDITOR_LINE_STRIDE;
+                let doc_y = uy.saturating_sub(EDITOR_TEXT_Y0) + state.editor_scroll.offset;
+                let line_idx = doc_y / EDITOR_LINE_STRIDE;
                 if line_idx < state.line_spans_count {
                     let span = state.line_spans[line_idx];
                     // Check if tap hit the checkbox directly at x: 28..80 (>= 48px touch target)
@@ -3154,6 +3224,7 @@ pub extern "C" fn _start() -> ! {
         save_failed: false,
         export_status: None,
         list_scroll: ScrollState::new(0, LIST_VIEWPORT_H, 0),
+        editor_scroll: ScrollState::new(0, 1318usize.saturating_sub(EDITOR_TEXT_Y0), 0),
         kb_scroll: ScrollState::new(keyboard::content_h(false), keyboard::viewport_h(), 0),
         pinned_only: false,
         selected_category: 0,
@@ -3318,7 +3389,7 @@ pub extern "C" fn _start() -> ! {
                         continue;
                     }
                     if (input.kind == 4 || input.kind == 10) && over_editor {
-                        // Scrolling or gesture over editor content area does not exit
+                        state.editor_scroll.apply_drag(input.dy);
                         needs_redraw = true;
                         continue;
                     }

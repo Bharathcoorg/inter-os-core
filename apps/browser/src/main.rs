@@ -5670,22 +5670,30 @@ impl BrowserApp {
     }
 
     fn toggle_check(&mut self, index: usize) {
+        let dom = unsafe { &*core::ptr::addr_of!(PAGE_DOM) };
         let out = unsafe { &mut *core::ptr::addr_of_mut!(PAGE_LAYOUT) };
         if index >= out.field_count {
             return;
         }
-        let checked = !out.fields[index].checked;
+        let is_radio = out.fields[index].input == layout::InputType::Radio;
+        let checked = if is_radio {
+            true
+        } else {
+            !out.fields[index].checked
+        };
         out.fields[index].checked = checked;
         // A radio group holds one answer: choosing one clears the others
         // that share its name.
-        if out.fields[index].input == layout::InputType::Radio && checked {
-            let name = out.fields[index].name;
-            for other in 0..out.field_count {
-                if other != index
-                    && out.fields[other].input == layout::InputType::Radio
-                    && out.fields[other].name == name
-                {
-                    out.fields[other].checked = false;
+        if is_radio && checked {
+            let group_name = out.fields[index].name.get(dom);
+            if !group_name.is_empty() {
+                for other in 0..out.field_count {
+                    if other != index
+                        && out.fields[other].input == layout::InputType::Radio
+                        && out.fields[other].name.get(dom) == group_name
+                    {
+                        out.fields[other].checked = false;
+                    }
                 }
             }
         }
@@ -5799,6 +5807,7 @@ impl BrowserApp {
                     text[index][..n].copy_from_slice(&value[..n]);
                     (*core::ptr::addr_of_mut!(FIELD_TEXT_LEN))[index] = n as u8;
                 }
+                self.sync_field_to_dom(index);
             }
             let _ = std::audio_haptic_click();
             return;
@@ -13667,8 +13676,13 @@ fn handle_tap(app: &mut BrowserApp, px: u32, py: u32) -> Tap<'static> {
                 return Tap::Redraw;
             }
 
-            // 3. Background tapped in document area: blur field
+            // 3. Background tapped in document area: blur field and notify root listeners
             app.blur_field();
+            let root = unsafe { (*core::ptr::addr_of!(PAGE_DOM)).root() };
+            let (listener_mutated, _) = app.dispatch_persisted_event(root, b"click");
+            if listener_mutated {
+                app.relayout_page();
+            }
         }
 
         // Tap on content area scrolls if not a link or field

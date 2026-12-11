@@ -332,9 +332,10 @@ pub fn compute(
     for index in 0..path_len {
         ancestors[index] = path[path_len - 1 - index];
     }
+    let subject = compound(dom, node);
     let inline = dom.attr(node, b"style");
     let inherited_ua = style.css;
-    let cascaded = css::cascade(sheet, compound(dom, node), &ancestors[..path_len], inline);
+    let cascaded = css::cascade(sheet, subject, &ancestors[..path_len], inline);
     style.css = cascaded;
     // A user-agent background (the code block surface) survives when the
     // author did not set one; an author declaration always wins.
@@ -367,15 +368,51 @@ pub fn compute(
             style.scale = parent.scale;
         }
         style.bold |= parent.bold;
-        // CSS text-align, list-style-type, and white-space inherit.
+        // CSS text-align, list-style-type, and white-space inherit unless
+        // the element's user-agent role specifies its own (ul/ol/pre).
         style.text_align = parent.text_align;
-        style.list_style_type = parent.list_style_type;
-        style.white_space = parent.white_space;
-        style.preformatted |= parent.preformatted;
+        if tag != b"ul" && tag != b"ol" {
+            style.list_style_type = parent.list_style_type;
+        }
+        if tag != b"pre" {
+            style.white_space = parent.white_space;
+            style.preformatted |= parent.preformatted;
+        }
+    }
+
+    // Apply matching stylesheet rules' box/layout declarations in specificity +
+    // source order before inline style overrides.
+    let rule_count = sheet.len.min(css::MAX_RULES);
+    if rule_count > 0 {
+        let mut matched = [0u8; css::MAX_RULES];
+        let mut matched_len = 0usize;
+        for idx in 0..rule_count {
+            if css::selector_matches(&sheet.rules[idx].selector, &subject, &ancestors[..path_len]) {
+                matched[matched_len] = idx as u8;
+                matched_len += 1;
+            }
+        }
+        // Stable insertion sort by ascending specificity, preserving source order on ties.
+        for i in 1..matched_len {
+            let cur_idx = matched[i];
+            let cur_spec = sheet.rules[cur_idx as usize].selector.specificity;
+            let mut j = i;
+            while j > 0 && sheet.rules[matched[j - 1] as usize].selector.specificity > cur_spec {
+                matched[j] = matched[j - 1];
+                j -= 1;
+            }
+            matched[j] = cur_idx;
+        }
+        for &idx in &matched[..matched_len] {
+            let decls = sheet.rules[idx as usize].declarations;
+            if !decls.is_empty() {
+                apply_declarations(&mut style, Some(decls), sheet.tokens, false);
+            }
+        }
     }
 
     // Apply author inline declarations for extended box properties and record unsupported styles.
-    apply_declarations(&mut style, inline);
+    apply_declarations(&mut style, inline, sheet.tokens, true);
 
     if dom.has_attr(node, b"hidden") {
         style.hidden = true;
@@ -708,7 +745,12 @@ fn dimension(raw: Option<&[u8]>) -> u16 {
     }
 }
 
-fn apply_declarations(style: &mut BoxStyle, raw: Option<&[u8]>) {
+fn apply_declarations(
+    style: &mut BoxStyle,
+    raw: Option<&[u8]>,
+    tokens: css::TokenStore<'_>,
+    record_unsupported: bool,
+) {
     let Some(raw) = raw else { return };
     for decl in raw.split(|&b| b == b';') {
         let decl = trim_ascii(decl);
@@ -719,15 +761,20 @@ fn apply_declarations(style: &mut BoxStyle, raw: Option<&[u8]>) {
             continue;
         };
         let prop = trim_ascii(&decl[..colon]);
-        let val = trim_ascii(&decl[colon + 1..]);
-        if prop.is_empty() || val.is_empty() {
+        let val = trim_ascii(css::resolve_custom(tokens, trim_ascii(&decl[colon + 1..])));
+        if prop.is_empty() || val.is_empty() || prop.starts_with(b"--") {
             continue;
         }
-        apply_single_declaration(style, prop, val);
+        apply_single_declaration(style, prop, val, record_unsupported);
     }
 }
 
-fn apply_single_declaration(style: &mut BoxStyle, prop: &[u8], val: &[u8]) {
+fn apply_single_declaration(
+    style: &mut BoxStyle,
+    prop: &[u8],
+    val: &[u8],
+    record_unsupported: bool,
+) {
     if prop.eq_ignore_ascii_case(b"text-align") {
         if val.eq_ignore_ascii_case(b"left") {
             style.text_align = TextAlign::Left;
@@ -735,7 +782,7 @@ fn apply_single_declaration(style: &mut BoxStyle, prop: &[u8], val: &[u8]) {
             style.text_align = TextAlign::Center;
         } else if val.eq_ignore_ascii_case(b"right") {
             style.text_align = TextAlign::Right;
-        } else {
+        } else if record_unsupported {
             style.record_unsupported(prop);
         }
     } else if prop.eq_ignore_ascii_case(b"list-style-type") || prop.eq_ignore_ascii_case(b"list-style") {
@@ -745,7 +792,7 @@ fn apply_single_declaration(style: &mut BoxStyle, prop: &[u8], val: &[u8]) {
             style.list_style_type = ListStyleType::Decimal;
         } else if val.eq_ignore_ascii_case(b"none") {
             style.list_style_type = ListStyleType::None;
-        } else {
+        } else if record_unsupported {
             style.record_unsupported(prop);
         }
     } else if prop.eq_ignore_ascii_case(b"white-space") {
@@ -758,7 +805,7 @@ fn apply_single_declaration(style: &mut BoxStyle, prop: &[u8], val: &[u8]) {
         } else if val.eq_ignore_ascii_case(b"pre") || val.eq_ignore_ascii_case(b"pre-wrap") {
             style.white_space = WhiteSpace::Pre;
             style.preformatted = true;
-        } else {
+        } else if record_unsupported {
             style.record_unsupported(prop);
         }
     } else if prop.eq_ignore_ascii_case(b"position") {
@@ -768,7 +815,7 @@ fn apply_single_declaration(style: &mut BoxStyle, prop: &[u8], val: &[u8]) {
             style.position = Position::Relative;
         } else if val.eq_ignore_ascii_case(b"absolute") {
             style.position = Position::Absolute;
-        } else {
+        } else if record_unsupported {
             style.record_unsupported(prop);
         }
     } else if prop.eq_ignore_ascii_case(b"top") {
@@ -794,16 +841,20 @@ fn apply_single_declaration(style: &mut BoxStyle, prop: &[u8], val: &[u8]) {
     } else if prop.eq_ignore_ascii_case(b"display") {
         if val.eq_ignore_ascii_case(b"flex") {
             style.display = Display::Flex;
+            style.hidden = false;
         } else if val.eq_ignore_ascii_case(b"grid") {
             style.display = Display::Grid;
+            style.hidden = false;
         } else if val.eq_ignore_ascii_case(b"block") {
             style.display = Display::Block;
+            style.hidden = false;
         } else if val.eq_ignore_ascii_case(b"inline") {
             style.display = Display::Inline;
+            style.hidden = false;
         } else if val.eq_ignore_ascii_case(b"none") {
             style.display = Display::None;
             style.hidden = true;
-        } else {
+        } else if record_unsupported {
             style.record_unsupported(prop);
         }
     } else if prop.eq_ignore_ascii_case(b"grid-template-columns") {
@@ -829,7 +880,7 @@ fn apply_single_declaration(style: &mut BoxStyle, prop: &[u8], val: &[u8]) {
             style.flex_direction = FlexDirection::Column;
         } else if val.eq_ignore_ascii_case(b"row") {
             style.flex_direction = FlexDirection::Row;
-        } else {
+        } else if record_unsupported {
             style.record_unsupported(prop);
         }
     } else if prop.eq_ignore_ascii_case(b"gap") || prop.eq_ignore_ascii_case(b"grid-gap") {
@@ -847,7 +898,7 @@ fn apply_single_declaration(style: &mut BoxStyle, prop: &[u8], val: &[u8]) {
             style.justify_content = JustifyContent::SpaceBetween;
         } else if val.eq_ignore_ascii_case(b"flex-start") {
             style.justify_content = JustifyContent::FlexStart;
-        } else {
+        } else if record_unsupported {
             style.record_unsupported(prop);
         }
     } else if prop.eq_ignore_ascii_case(b"box-sizing") {
@@ -855,12 +906,49 @@ fn apply_single_declaration(style: &mut BoxStyle, prop: &[u8], val: &[u8]) {
             style.box_sizing = BoxSizing::BorderBox;
         } else if val.eq_ignore_ascii_case(b"content-box") {
             style.box_sizing = BoxSizing::ContentBox;
-        } else {
+        } else if record_unsupported {
             style.record_unsupported(prop);
+        }
+    } else if prop.eq_ignore_ascii_case(b"font-weight") {
+        if val.eq_ignore_ascii_case(b"bold")
+            || val.eq_ignore_ascii_case(b"600")
+            || val.eq_ignore_ascii_case(b"700")
+            || val.eq_ignore_ascii_case(b"800")
+            || val.eq_ignore_ascii_case(b"900")
+        {
+            style.bold = true;
+        } else if val.eq_ignore_ascii_case(b"normal") || val.eq_ignore_ascii_case(b"400") {
+            style.bold = false;
+        } else if record_unsupported {
+            style.record_unsupported(prop);
+        }
+    } else if prop.eq_ignore_ascii_case(b"margin-bottom") {
+        if let Some(n) = parse_css_length(val) {
+            style.margin_bottom = n.clamp(0, 128);
+        }
+    } else if prop.eq_ignore_ascii_case(b"margin-left") {
+        if let Some(n) = parse_css_length(val) {
+            style.margin_left = n.clamp(0, 128);
+        }
+    } else if prop.eq_ignore_ascii_case(b"margin-right") {
+        if let Some(n) = parse_css_length(val) {
+            style.margin_right = n.clamp(0, 128);
+        }
+    } else if prop.eq_ignore_ascii_case(b"padding-top") {
+        if let Some(n) = parse_css_length(val) {
+            style.padding_top = n.clamp(0, 128);
+        }
+    } else if prop.eq_ignore_ascii_case(b"padding-bottom") {
+        if let Some(n) = parse_css_length(val) {
+            style.padding_bottom = n.clamp(0, 128);
+        }
+    } else if prop.eq_ignore_ascii_case(b"padding-right") {
+        if let Some(n) = parse_css_length(val) {
+            style.padding_right = n.clamp(0, 128);
         }
     } else if is_known_css_property(prop) {
         // Standard core properties are cascaded by css::cascade or handled at the element level.
-    } else {
+    } else if record_unsupported {
         // Emit explicit unsupported notice instead of silently ignoring unknown styles.
         style.record_unsupported(prop);
     }
@@ -1299,5 +1387,82 @@ mod tests {
         let svg3_style = compute(&dom3, svg3, &sheet, None);
         assert_eq!(svg3_style.width, 60);
         assert_eq!(svg3_style.height, 30);
+    }
+
+    #[test]
+    fn stylesheet_rules_cascade_box_layout_properties_with_specificity_and_inline_override() {
+        let mut dom = Dom::new();
+        dom.parse(
+            b"<html><head><style>\
+            div { display: block; text-align: left; }\
+            .row { display: flex; flex-direction: row; justify-content: space-between; gap: 12px; font-weight: bold; }\
+            #hero { text-align: center; }\
+            .hidden { display: none; }\
+            </style></head><body>\
+            <div id='hero' class='row'><span>A</span></div>\
+            <div class='hidden' style='display: block'>Shown</div>\
+            <div class='hidden'>Gone</div>\
+            </body></html>",
+        );
+        let sheet = css::parse_stylesheet(dom.css(), dom.token_store());
+        let divs: [NodeId; 3] = {
+            let mut ids = [0u16; 3];
+            let mut k = 0usize;
+            for (i, n) in dom.nodes().iter().enumerate() {
+                if n.is_element() && n.tag.get(&dom) == b"div" {
+                    ids[k] = i as NodeId;
+                    k += 1;
+                }
+            }
+            assert_eq!(k, 3);
+            ids
+        };
+
+        let hero = compute(&dom, divs[0], &sheet, None);
+        assert_eq!(hero.display, Display::Flex);
+        assert_eq!(hero.flex_direction, FlexDirection::Row);
+        assert_eq!(hero.justify_content, JustifyContent::SpaceBetween);
+        assert_eq!(hero.gap, 12);
+        assert!(hero.bold);
+        assert_eq!(hero.text_align, TextAlign::Center);
+
+        let overridden = compute(&dom, divs[1], &sheet, None);
+        assert_eq!(overridden.display, Display::Block);
+        assert!(!overridden.hidden);
+
+        let hidden = compute(&dom, divs[2], &sheet, None);
+        assert_eq!(hidden.display, Display::None);
+        assert!(hidden.hidden);
+    }
+
+    #[test]
+    fn nested_pre_and_list_preserve_user_agent_white_space_and_marker() {
+        let mut dom = Dom::new();
+        dom.parse(b"<div><pre>a  b</pre><ol><ul><li>item</li></ul></ol></div>");
+        let sheet = css::Stylesheet::empty();
+
+        let find_tag = |tag: &[u8]| -> NodeId {
+            dom.nodes()
+                .iter()
+                .enumerate()
+                .find(|(_, n)| n.is_element() && n.tag.get(&dom) == tag)
+                .map(|(i, _)| i as NodeId)
+                .unwrap()
+        };
+
+        let div_id = find_tag(b"div");
+        let pre_id = find_tag(b"pre");
+        let ol_id = find_tag(b"ol");
+        let ul_id = find_tag(b"ul");
+
+        let div_s = compute(&dom, div_id, &sheet, None);
+        let pre_s = compute(&dom, pre_id, &sheet, Some(&div_s));
+        assert_eq!(pre_s.white_space, WhiteSpace::Pre);
+        assert!(pre_s.preformatted);
+
+        let ol_s = compute(&dom, ol_id, &sheet, Some(&div_s));
+        assert_eq!(ol_s.list_style_type, ListStyleType::Decimal);
+        let ul_s = compute(&dom, ul_id, &sheet, Some(&ol_s));
+        assert_eq!(ul_s.list_style_type, ListStyleType::Disc);
     }
 }

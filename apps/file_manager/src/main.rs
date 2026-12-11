@@ -1183,6 +1183,29 @@ impl FileManagerApp {
         self.scroll.offset != before
     }
 
+    /// Scrolls the list or grid minimally so `index` is inside the visible card.
+    pub fn ensure_entry_visible(&mut self, index: usize) {
+        let card = entries_card();
+        let (item_top, item_h) = match self.layout {
+            LayoutMode::List => {
+                let rh = file_manager::entry_row_h();
+                (index * rh, rh)
+            }
+            LayoutMode::Grid => {
+                let row = index / file_manager::GRID_COLS;
+                let ch = file_manager::grid_cell_h();
+                (row * (ch + file_manager::GRID_GAP), ch)
+            }
+        };
+        let mut offset = self.scroll.offset;
+        if item_top < offset {
+            offset = item_top;
+        } else if item_top + item_h > offset + card.h {
+            offset = (item_top + item_h).saturating_sub(card.h);
+        }
+        self.scroll = self.scroll_for(offset);
+    }
+
     /// Opens the confirmation sheet for an action over the current selection.
     pub fn open_confirmation(&mut self, action: FileAction) -> bool {
         let mut rows = [0usize; MAX_PARSED_ENTRIES];
@@ -4539,6 +4562,7 @@ fn handle_browse_tap(app: &mut FileManagerApp, x: usize, y: usize, surface: u32)
     // and the gate beside the derivation refuses the day it stops being one.
     let (crumb_y0, crumb_y1) = crumb_hit();
     if y >= crumb_y0 && y < crumb_y1 {
+        app.query.blur();
         if let Some(index) = crumb_at(app, x) {
             let prefix_len = app.crumbs[index].prefix_len;
             let mut prefix = [0u8; 128];
@@ -4556,16 +4580,19 @@ fn handle_browse_tap(app: &mut FileManagerApp, x: usize, y: usize, surface: u32)
 
     // The sort and layout toolbar.
     if toolbar_pill(0).contains(x, y) {
+        app.query.blur();
         app.apply_sort();
         return Tap::Redraw(Dirty::All);
     }
     if toolbar_pill(1).contains(x, y) {
+        app.query.blur();
         if app.layout != LayoutMode::List {
             app.toggle_layout();
         }
         return Tap::Redraw(Dirty::All);
     }
     if toolbar_pill(2).contains(x, y) {
+        app.query.blur();
         if app.layout != LayoutMode::Grid {
             app.toggle_layout();
         }
@@ -4574,6 +4601,7 @@ fn handle_browse_tap(app: &mut FileManagerApp, x: usize, y: usize, surface: u32)
 
     // The action bar.
     if (ACTION_BAR_Y0..ACTION_BAR_Y1).contains(&y) {
+        app.query.blur();
         for slot in 0..7usize {
             if action_slot_rect(slot).contains(x, y) {
                 return handle_action_slot(app, slot);
@@ -4585,6 +4613,7 @@ fn handle_browse_tap(app: &mut FileManagerApp, x: usize, y: usize, surface: u32)
     // The entries card: a row or a cell.
     let count = app.card_item_count();
     if count > 0 && entries_card().contains(x, y) {
+        app.query.blur();
         let hit = match app.layout {
             LayoutMode::List => entry_at_point(entries_card(), app.scroll.offset, count, x, y),
             LayoutMode::Grid => grid_at_point(entries_card(), app.scroll.offset, count, x, y),
@@ -4603,6 +4632,11 @@ fn handle_browse_tap(app: &mut FileManagerApp, x: usize, y: usize, surface: u32)
             std::log("[FILE_MANAGER] Details opened for the selected document.").ok();
             return Tap::Redraw(Dirty::All);
         }
+    }
+
+    if app.query.is_focused() {
+        app.query.blur();
+        return Tap::Redraw(Dirty::All);
     }
 
     let _ = surface;
@@ -4772,41 +4806,113 @@ fn handle_details_tap(app: &mut FileManagerApp, x: usize, y: usize) -> Tap {
     Tap::None
 }
 
-/// Puts a key into the field that has the keyboard's attention.
+/// Puts a key into the field that has the keyboard's attention, or drives
+/// keyboard navigation/scrolling in Browse mode.
 fn handle_key(app: &mut FileManagerApp, code: u32) -> bool {
-    if app.has_pending && app.rename_field.is_focused() {
-        if code < 0x80 {
-            return app.rename_field.push(code as u8);
-        }
-        if code == 0x10002 {
-            app.rename_field.pop();
+    use std::input_key_code;
+    if app.has_pending {
+        if code == input_key_code::ESCAPE || code == 27 {
+            app.close_confirmation();
             return true;
         }
-        if code == 0x10001 {
-            app.rename_field.clear();
+        if app.rename_field.is_focused() {
+            if code == input_key_code::BACKSPACE || code == 8 || code == 127 {
+                app.rename_field.pop();
+                return true;
+            }
+            if (0x20..=0x7e).contains(&code) {
+                return app.rename_field.push(code as u8);
+            }
+        }
+        return false;
+    }
+    if app.has_details {
+        if code == input_key_code::ESCAPE || code == 27 {
+            app.close_details();
             return true;
         }
         return false;
     }
-    if !app.has_pending && !app.has_details && app.query.is_focused() {
-        if code < 0x80 {
+    if app.view != ViewMode::Browse {
+        return false;
+    }
+    if app.query.is_focused() {
+        if code == input_key_code::BACKSPACE || code == 8 || code == 127 {
+            app.query.pop();
+            app.run_search();
+            return true;
+        }
+        if code == input_key_code::ESCAPE || code == 27 {
+            app.clear_search();
+            return true;
+        }
+        if code == input_key_code::ENTER {
+            app.query.blur();
+            if !app.query.is_empty() {
+                app.run_search();
+            }
+            return true;
+        }
+        if (0x20..=0x7e).contains(&code) {
             if !app.query.push(code as u8) {
                 return false;
             }
             app.run_search();
             return true;
         }
-        if code == 0x10002 {
-            app.query.pop();
-            app.run_search();
-            return true;
-        }
-        if code == 0x10001 {
-            app.clear_search();
-            return true;
-        }
     }
-    false
+
+    let count = app.card_item_count();
+    match code {
+        input_key_code::ARROW_DOWN => {
+            if count > 0 {
+                let next = match app.selected_entry {
+                    Some(cur) if cur + 1 < count => cur + 1,
+                    Some(cur) => cur,
+                    None => 0,
+                };
+                app.selected_entry = Some(next);
+                app.ensure_entry_visible(next);
+                app.set_status();
+                return true;
+            }
+            false
+        }
+        input_key_code::ARROW_UP => {
+            if count > 0 {
+                let prev = match app.selected_entry {
+                    Some(cur) => cur.saturating_sub(1),
+                    None => 0,
+                };
+                app.selected_entry = Some(prev);
+                app.ensure_entry_visible(prev);
+                app.set_status();
+                return true;
+            }
+            false
+        }
+        input_key_code::PAGE_DOWN => app.scroll_by(-(entries_card().h as i32 / 2)),
+        input_key_code::PAGE_UP => app.scroll_by(entries_card().h as i32 / 2),
+        input_key_code::ENTER => {
+            if let Some(index) = app.selected_entry.filter(|&i| i < count) {
+                if app.card_item_is_dir(index) {
+                    app.navigate_into(index);
+                } else {
+                    app.show_details(index);
+                }
+                return true;
+            }
+            false
+        }
+        input_key_code::ESCAPE | 27 => {
+            if app.searching {
+                app.clear_search();
+                return true;
+            }
+            false
+        }
+        _ => false,
+    }
 }
 
 /// The row or cell under a long press.
@@ -5230,9 +5336,9 @@ pub extern "C" fn _start() -> ! {
                         }
                     }
 
-                    // A key goes to whichever field has the attention.
-                    if input.kind == 11 {
-                        if handle_key(&mut app, input.x) {
+                    // A key goes to whichever field has the attention (press events only).
+                    if let Some(key) = input.key_event() {
+                        if key.pressed && handle_key(&mut app, key.code) {
                             dirty = Dirty::All;
                         }
                     }

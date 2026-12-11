@@ -480,20 +480,20 @@ impl NativeFlowEngine {
         self.scroll_y = self.scroll_y.clamp(0, max_scroll);
     }
 
-    fn run_node_onclick(&mut self, node: NodeId) -> bool {
+    fn run_node_attr_script(&mut self, node: NodeId, attr: &[u8]) -> bool {
         if !self.csp.allows_inline_script() {
             return false;
         }
-        let Some(onclick) = self.dom.attr(node, b"onclick") else {
+        let Some(script) = self.dom.attr(node, attr) else {
             return false;
         };
         let mut buf = [0u8; SCRIPT_BUF_BYTES];
-        if onclick.len() > buf.len() {
+        if script.len() > buf.len() {
             self.script_report.truncated = true;
             return false;
         }
-        let n = onclick.len();
-        buf[..n].copy_from_slice(&onclick[..n]);
+        let n = script.len();
+        buf[..n].copy_from_slice(&script[..n]);
         let mut origin = [0u8; crate::MAX_STORAGE_ORIGIN_LEN];
         let origin_len = crate::origin_of(
             &self.current_url[..self.current_url_len],
@@ -522,7 +522,7 @@ impl NativeFlowEngine {
         }
     }
 
-    fn dispatch_persisted_click(&mut self, node: NodeId) -> (bool, bool) {
+    fn dispatch_persisted_event(&mut self, node: NodeId, event: &[u8]) -> (bool, bool) {
         if !self.csp.allows_inline_script() || self.listeners.is_empty() {
             return (false, false);
         }
@@ -538,7 +538,7 @@ impl NativeFlowEngine {
         match crate::js::dispatch_persisted_listener_with_policy(
             &mut self.listeners,
             node,
-            b"click",
+            event,
             &mut self.dom,
             crate::js::DEFAULT_STEP_BUDGET,
             Some((&mut self.storage, &origin[..origin_len])),
@@ -554,6 +554,113 @@ impl NativeFlowEngine {
                 (false, false)
             }
         }
+    }
+
+    fn toggle_check_field(&mut self, index: usize) {
+        if index >= self.layout.field_count {
+            return;
+        }
+        let is_radio = self.layout.fields[index].input == crate::layout::InputType::Radio;
+        let checked = if is_radio {
+            true
+        } else {
+            !self.layout.fields[index].checked
+        };
+        self.layout.fields[index].checked = checked;
+        if is_radio && checked {
+            let group_ref = self.layout.fields[index].name;
+            let group_name = group_ref.get(&self.dom);
+            if !group_name.is_empty() {
+                for other in 0..self.layout.field_count {
+                    if other != index
+                        && self.layout.fields[other].input == crate::layout::InputType::Radio
+                        && self.layout.fields[other].name.get(&self.dom) == group_name
+                    {
+                        self.layout.fields[other].checked = false;
+                    }
+                }
+            }
+        }
+        for i in 0..self.layout.field_count {
+            let field = self.layout.fields[i];
+            if field.node != crate::layout::NO_NODE
+                && field.kind == crate::layout::FieldKind::Input
+                && matches!(
+                    field.input,
+                    crate::layout::InputType::Checkbox | crate::layout::InputType::Radio
+                )
+            {
+                if field.checked {
+                    let _ = self.dom.set_attr(field.node, b"checked", b"checked");
+                } else {
+                    let _ = self.dom.remove_attr(field.node, b"checked");
+                }
+            }
+        }
+    }
+
+    fn cycle_select_field(&mut self, index: usize) {
+        if index >= self.layout.field_count {
+            return;
+        }
+        let field = self.layout.fields[index];
+        if field.node == crate::layout::NO_NODE {
+            return;
+        }
+        let current = field.value.get(&self.dom);
+        let mut first_id: Option<NodeId> = None;
+        let mut next_id: Option<NodeId> = None;
+        let mut seen = false;
+        let mut child = self.dom.first_child(field.node);
+        while let Some(id) = child {
+            if self.dom.node(id).is_element() && self.dom.tag(id) == b"option" {
+                let opt_val = self.option_value(id);
+                if first_id.is_none() {
+                    first_id = Some(id);
+                }
+                if seen && next_id.is_none() {
+                    next_id = Some(id);
+                }
+                if opt_val == current {
+                    seen = true;
+                }
+            }
+            child = self.dom.next_sibling(id);
+        }
+        let chosen = next_id.or(first_id);
+        if let Some(chosen_id) = chosen {
+            let mut val_buf = [0u8; 64];
+            let val_bytes = self.option_value(chosen_id);
+            let n = val_bytes.len().min(val_buf.len());
+            val_buf[..n].copy_from_slice(&val_bytes[..n]);
+
+            let mut cur = self.dom.first_child(field.node);
+            while let Some(id) = cur {
+                if self.dom.node(id).is_element() && self.dom.tag(id) == b"option" {
+                    if id == chosen_id {
+                        let _ = self.dom.set_attr(id, b"selected", b"selected");
+                    } else {
+                        let _ = self.dom.remove_attr(id, b"selected");
+                    }
+                }
+                cur = self.dom.next_sibling(id);
+            }
+            let _ = self.dom.set_attr(field.node, b"value", &val_buf[..n]);
+        }
+    }
+
+    fn option_value(&self, opt_node: NodeId) -> &[u8] {
+        if let Some(val) = self.dom.attr(opt_node, b"value") {
+            return val;
+        }
+        let mut child = self.dom.first_child(opt_node);
+        while let Some(id) = child {
+            if self.dom.node(id).is_text() {
+                return self.dom.text_of(id);
+            }
+            child = self.dom.next_sibling(id);
+        }
+        b""
     }
 
     fn load_html_inner(
@@ -824,7 +931,61 @@ impl BrowserEngine for NativeFlowEngine {
                 }
                 return if on_border { border_col } else { bg_col };
             }
-            return if on_border { 0xFF94A3B8 } else { 0xFFF8FAFC };
+            if field.kind == crate::layout::FieldKind::Input
+                && matches!(
+                    field.input,
+                    crate::layout::InputType::Checkbox | crate::layout::InputType::Radio
+                )
+            {
+                if on_border {
+                    return if field.checked { 0xFF2563EB } else { 0xFF64748B };
+                }
+                if field.checked {
+                    let inset = 4usize;
+                    if x >= fx + inset
+                        && x < fx + fw.saturating_sub(inset)
+                        && doc_y_u >= fy + inset
+                        && doc_y_u < fy + fh.saturating_sub(inset)
+                    {
+                        return 0xFF2563EB;
+                    }
+                }
+                return 0xFFF8FAFC;
+            }
+            let bg_col = 0xFFF8FAFC;
+            let val = field.value.get(&self.dom);
+            let (display_bytes, fg_col): (&[u8], u32) = if !val.is_empty() {
+                (val, 0xFF1E293B)
+            } else {
+                (field.placeholder.get(&self.dom), 0xFF64748B)
+            };
+            if !display_bytes.is_empty() && !on_border {
+                let mut masked = [b'*'; 64];
+                let shown: &[u8] = if field.input == crate::layout::InputType::Password && !val.is_empty() {
+                    let n = val.len().min(masked.len());
+                    &masked[..n]
+                } else {
+                    let _ = &mut masked;
+                    display_bytes
+                };
+                let lh = interos_std::font::line_height(1);
+                let tx = fx + 8;
+                let ty = fy + fh.saturating_sub(lh) / 2;
+                if let Some(px) = interos_std::font::test_glyph_aa(
+                    x,
+                    doc_y_u,
+                    tx,
+                    ty,
+                    1,
+                    shown,
+                    fg_col,
+                    bg_col,
+                    false,
+                ) {
+                    return px;
+                }
+            }
+            return if on_border { 0xFF94A3B8 } else { bg_col };
         }
 
         // 3. Check rect items (backgrounds, borders)
@@ -851,8 +1012,8 @@ impl BrowserEngine for NativeFlowEngine {
             let mut prevented = false;
             for nid in 0..self.dom.node_count() as NodeId {
                 if self.dom.node(nid).link == link_id {
-                    let attr_mutated = self.run_node_onclick(nid);
-                    let (listener_mutated, listener_prevented) = self.dispatch_persisted_click(nid);
+                    let attr_mutated = self.run_node_attr_script(nid, b"onclick");
+                    let (listener_mutated, listener_prevented) = self.dispatch_persisted_event(nid, b"click");
                     prevented = listener_prevented;
                     if attr_mutated || listener_mutated {
                         self.relayout();
@@ -878,19 +1039,38 @@ impl BrowserEngine for NativeFlowEngine {
         if let Some(field_idx) = self.layout.field_at(x as usize, doc_y as usize) {
             if field_idx < self.layout.field_count {
                 let field = self.layout.fields[field_idx];
-                let attr_mutated = self.run_node_onclick(field.node);
-                let (listener_mutated, _) = self.dispatch_persisted_click(field.node);
+                let attr_mutated = self.run_node_attr_script(field.node, b"onclick");
+                let (listener_mutated, _) = self.dispatch_persisted_event(field.node, b"click");
                 if attr_mutated || listener_mutated {
                     self.relayout();
+                }
+                if field.kind == crate::layout::FieldKind::Select {
+                    self.cycle_select_field(field_idx);
+                    let change_attr = self.run_node_attr_script(field.node, b"onchange");
+                    let (change_listener, _) = self.dispatch_persisted_event(field.node, b"change");
+                    let _ = (change_attr, change_listener);
+                    self.relayout();
+                    return EngineAction::None;
+                }
+                if field.kind == crate::layout::FieldKind::Input
+                    && matches!(
+                        field.input,
+                        crate::layout::InputType::Checkbox | crate::layout::InputType::Radio
+                    )
+                {
+                    self.toggle_check_field(field_idx);
+                    let change_attr = self.run_node_attr_script(field.node, b"onchange");
+                    let (change_listener, _) = self.dispatch_persisted_event(field.node, b"change");
+                    if change_attr || change_listener {
+                        self.relayout();
+                    }
+                    return EngineAction::None;
                 }
                 if field.kind == crate::layout::FieldKind::Button
                     || (field.kind == crate::layout::FieldKind::Input
                         && matches!(
                             field.input,
-                            crate::layout::InputType::Submit
-                                | crate::layout::InputType::Reset
-                                | crate::layout::InputType::Checkbox
-                                | crate::layout::InputType::Radio
+                            crate::layout::InputType::Submit | crate::layout::InputType::Reset
                         ))
                 {
                     return EngineAction::None;
@@ -900,7 +1080,7 @@ impl BrowserEngine for NativeFlowEngine {
         }
 
         let root = self.dom.root();
-        let (listener_mutated, _) = self.dispatch_persisted_click(root);
+        let (listener_mutated, _) = self.dispatch_persisted_event(root, b"click");
         if listener_mutated {
             self.relayout();
         }
@@ -1678,5 +1858,75 @@ if (!isNaN(n) && isNaN(parseInt('bad', 99))) {\
             ),
             Ok((false, false))
         );
+    }
+
+    #[test]
+    fn native_flow_engine_toggles_checkbox_radio_and_cycles_select_with_change_events() {
+        let html = "<html><head><style>\
+.hidden { display: none; }\
+.panel { display: flex; gap: 10px; }\
+</style></head><body>\
+<div class=\"hidden\">HIDDEN_BLOCK</div>\
+<div class=\"panel\">\
+<input id=\"cb\" type=\"checkbox\">\
+<input id=\"r1\" type=\"radio\" name=\"choice\" value=\"a\" checked>\
+<input id=\"r2\" type=\"radio\" name=\"choice\" value=\"b\">\
+<select id=\"sel\"><option value=\"one\">One</option><option value=\"two\">Two</option></select>\
+<input id=\"txt\" type=\"text\" placeholder=\"Type\">\
+</div>\
+<p id=\"status\">INIT</p>\
+<script>\
+var cb = document.getElementById('cb');\
+var r2 = document.getElementById('r2');\
+var sel = document.getElementById('sel');\
+var st = document.getElementById('status');\
+cb.addEventListener('change', function() { if (cb.checked) { st.textContent = 'CB_ON'; } else { st.textContent = 'CB_OFF'; } });\
+r2.addEventListener('change', function() { st.textContent = 'R2_ON'; });\
+sel.addEventListener('change', function() { st.textContent = 'SEL_' + sel.value; });\
+</script></body></html>";
+        let mut engine = NativeFlowEngine::new(720, 1234);
+        assert!(engine.load_html(html, Some("https://app.test/form")).is_ok());
+        assert_eq!(engine.script_report().last_error, None);
+
+        // Hidden block from <style> rule must not appear in runs.
+        let has_hidden = engine.layout().runs[..engine.layout().run_count]
+            .iter()
+            .any(|r| r.bytes(engine.dom()).windows(12).any(|w| w == b"HIDDEN_BLOCK"));
+        assert!(!has_hidden, ".hidden display:none must hide block");
+
+        // 1. Tap checkbox -> becomes checked, renders checked pixel, fires 'change'.
+        let cb = engine.layout().fields[0];
+        let cb_cx = (cb.x as usize) + (cb.w as usize) / 2;
+        let cb_cy = (cb.y as usize) + (cb.h as usize) / 2;
+        assert_ne!(engine.render_pixel(cb_cx, cb_cy), 0xFF2563EB);
+        assert_eq!(engine.handle_touch(cb_cx as u32, cb_cy as u32, 1), EngineAction::None);
+        assert_eq!(engine.render_pixel(cb_cx, cb_cy), 0xFF2563EB);
+        assert!(engine.layout().runs[..engine.layout().run_count]
+            .iter()
+            .any(|r| r.bytes(engine.dom()).windows(5).any(|w| w == b"CB_ON")));
+
+        // 2. Tap radio r2 -> clears r1, checks r2, fires 'change'.
+        let r2 = engine.layout().fields[2];
+        engine.handle_touch(
+            (r2.x as u32) + (r2.w as u32) / 2,
+            (r2.y as u32) + (r2.h as u32) / 2,
+            1,
+        );
+        assert!(!engine.layout().fields[1].checked, "r1 must uncheck when r2 selected");
+        assert!(engine.layout().fields[2].checked, "r2 must check on tap");
+        assert!(engine.layout().runs[..engine.layout().run_count]
+            .iter()
+            .any(|r| r.bytes(engine.dom()).windows(5).any(|w| w == b"R2_ON")));
+
+        // 3. Tap select -> cycles from 'one' to 'two' and fires 'change'.
+        let sel = engine.layout().fields[3];
+        engine.handle_touch(
+            (sel.x as u32) + (sel.w as u32) / 2,
+            (sel.y as u32) + (sel.h as u32) / 2,
+            1,
+        );
+        assert!(engine.layout().runs[..engine.layout().run_count]
+            .iter()
+            .any(|r| r.bytes(engine.dom()).windows(7).any(|w| w == b"SEL_two")));
     }
 }

@@ -344,17 +344,20 @@ impl<'a> Selector<'a> {
     };
 }
 
-/// One rule: the selector that matches and the style it contributes.
+/// One rule: the selector that matches, the reader style it contributes,
+/// and the raw declaration body for box-layout properties.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Rule<'a> {
     pub selector: Selector<'a>,
     pub style: ComputedStyle,
+    pub declarations: &'a [u8],
 }
 
 impl<'a> Rule<'a> {
     pub const EMPTY: Self = Self {
         selector: Selector::EMPTY,
         style: ComputedStyle::DEFAULT,
+        declarations: b"",
     };
 }
 
@@ -1002,6 +1005,94 @@ fn next_rule(css: &[u8], limit: usize, mut i: usize) -> Option<RulePos> {
     }
 }
 
+/// Returns true if a declaration body contains at least one supported box-layout
+/// property (`display`, `flex-direction`, `justify-content`, `gap`, `text-align`,
+/// `white-space`, `list-style*`, `position`, `width`, `height`, `box-sizing`,
+/// `font-weight`, etc.) with a recognized value.
+pub fn has_box_declaration(body: &[u8], tokens: TokenStore<'_>) -> bool {
+    let mut start = 0usize;
+    while start < body.len() {
+        let end = body[start..]
+            .iter()
+            .position(|&b| b == b';')
+            .map(|p| start + p)
+            .unwrap_or(body.len());
+        let decl = trim(&body[start..end]);
+        start = end.saturating_add(1);
+        if decl.is_empty() || decl.len() > MAX_DECLARATION_LEN {
+            continue;
+        }
+        let Some(colon) = decl.iter().position(|&b| b == b':') else {
+            continue;
+        };
+        let prop = trim(&decl[..colon]);
+        let val = resolve_custom(tokens, trim(&decl[colon + 1..]));
+        if prop.is_empty() || val.is_empty() || custom_property(prop).is_some() {
+            continue;
+        }
+        if is_supported_box_decl(prop, val) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_supported_box_decl(prop: &[u8], val: &[u8]) -> bool {
+    let has_num = |v: &[u8]| -> bool {
+        let v = trim(v);
+        !v.is_empty() && (v[0].is_ascii_digit() || ((v[0] == b'-' || v[0] == b'+') && v.len() > 1 && v[1].is_ascii_digit()))
+    };
+    if eq_ignore_ascii(prop, b"display") {
+        eq_ignore_ascii(val, b"flex")
+            || eq_ignore_ascii(val, b"grid")
+            || eq_ignore_ascii(val, b"block")
+            || eq_ignore_ascii(val, b"inline")
+            || eq_ignore_ascii(val, b"none")
+    } else if eq_ignore_ascii(prop, b"flex-direction") {
+        eq_ignore_ascii(val, b"row") || eq_ignore_ascii(val, b"column")
+    } else if eq_ignore_ascii(prop, b"justify-content") {
+        eq_ignore_ascii(val, b"flex-start")
+            || eq_ignore_ascii(val, b"center")
+            || eq_ignore_ascii(val, b"flex-end")
+            || eq_ignore_ascii(val, b"space-between")
+    } else if eq_ignore_ascii(prop, b"gap")
+        || eq_ignore_ascii(prop, b"grid-gap")
+        || eq_ignore_ascii(prop, b"top")
+        || eq_ignore_ascii(prop, b"bottom")
+        || eq_ignore_ascii(prop, b"left")
+        || eq_ignore_ascii(prop, b"right")
+        || eq_ignore_ascii(prop, b"width")
+        || eq_ignore_ascii(prop, b"height")
+    {
+        has_num(val)
+    } else if eq_ignore_ascii(prop, b"grid-template-columns") {
+        !trim(val).is_empty()
+    } else if eq_ignore_ascii(prop, b"text-align") {
+        eq_ignore_ascii(val, b"left") || eq_ignore_ascii(val, b"center") || eq_ignore_ascii(val, b"right")
+    } else if eq_ignore_ascii(prop, b"list-style-type") || eq_ignore_ascii(prop, b"list-style") {
+        eq_ignore_ascii(val, b"disc") || eq_ignore_ascii(val, b"decimal") || eq_ignore_ascii(val, b"none")
+    } else if eq_ignore_ascii(prop, b"white-space") {
+        eq_ignore_ascii(val, b"normal")
+            || eq_ignore_ascii(val, b"nowrap")
+            || eq_ignore_ascii(val, b"pre")
+            || eq_ignore_ascii(val, b"pre-wrap")
+    } else if eq_ignore_ascii(prop, b"position") {
+        eq_ignore_ascii(val, b"static") || eq_ignore_ascii(val, b"relative") || eq_ignore_ascii(val, b"absolute")
+    } else if eq_ignore_ascii(prop, b"box-sizing") {
+        eq_ignore_ascii(val, b"border-box") || eq_ignore_ascii(val, b"content-box")
+    } else if eq_ignore_ascii(prop, b"font-weight") {
+        eq_ignore_ascii(val, b"bold")
+            || eq_ignore_ascii(val, b"normal")
+            || eq_ignore_ascii(val, b"400")
+            || eq_ignore_ascii(val, b"600")
+            || eq_ignore_ascii(val, b"700")
+            || eq_ignore_ascii(val, b"800")
+            || eq_ignore_ascii(val, b"900")
+    } else {
+        false
+    }
+}
+
 /// Parses a stylesheet into a bounded rule list.
 ///
 /// A rule that cannot be parsed is skipped; a comment, an at-rule and a
@@ -1023,7 +1114,7 @@ pub fn parse_stylesheet<'a>(css: &'a [u8], tokens: TokenStore<'a>) -> Stylesheet
         let body = &css[pos.body_start..pos.body_end];
 
         let style = parse_declarations(body, ComputedStyle::DEFAULT, tokens);
-        if style.is_default() {
+        if style.is_default() && !has_box_declaration(body, tokens) {
             continue;
         }
         // A selector list is split only as far as the rule and selector
@@ -1036,7 +1127,11 @@ pub fn parse_stylesheet<'a>(css: &'a [u8], tokens: TokenStore<'a>) -> Stylesheet
                 .map(|p| selector_at + p)
                 .unwrap_or(selector_text.len());
             if let Some(selector) = parse_selector(&selector_text[selector_at..comma]) {
-                sheet.rules[sheet.len] = Rule { selector, style };
+                sheet.rules[sheet.len] = Rule {
+                    selector,
+                    style,
+                    declarations: body,
+                };
                 sheet.len += 1;
             }
             selector_at = comma.saturating_add(1);
@@ -1172,9 +1267,10 @@ pub fn keep_readable_rules(
         let Some(pos) = next_rule(css, limit, read) else {
             break;
         };
+        let body = &css[pos.body_start..pos.body_end];
         let style =
-            parse_declarations(&css[pos.body_start..pos.body_end], ComputedStyle::DEFAULT, tokens);
-        let carries = !style.is_default()
+            parse_declarations(body, ComputedStyle::DEFAULT, tokens);
+        let carries = (!style.is_default() || has_box_declaration(body, tokens))
             && selector_reaches(css, pos.selector_start, pos.selector_end, names);
         read = pos.next;
         if !carries {
@@ -1980,5 +2076,16 @@ a{color:#0969da;text-decoration:underline}h1{font-size:large;margin-top:24px}";
             keep_readable_rules(&mut css, MAX_RULES, TokenStore::NONE, NameSet::NONE);
         assert_eq!(kept, 1);
         assert_eq!(&css[..written], b"p{color:#f0f6fc;padding-left:4px}");
+    }
+
+    #[test]
+    fn keep_readable_rules_preserves_box_layout_rules() {
+        let mut css = *b":root{--gap:8px}.row{display:flex;gap:8px}.hide{display:none}";
+        let (written, kept) =
+            keep_readable_rules(&mut css, MAX_RULES, TokenStore::NONE, NameSet::NONE);
+        assert_eq!(kept, 2);
+        assert_eq!(&css[..written], b".row{display:flex;gap:8px}.hide{display:none}");
+        let sheet = parse_stylesheet(&css[..written], TokenStore::NONE);
+        assert_eq!(sheet.len, 2);
     }
 }

@@ -193,12 +193,12 @@ does not mint them to that application.
 | `settings_set` | `fs.write` | `apps/browser/src/main.rs:3027` |
 | `log` | `serial.output` | `apps/browser/src/main.rs:4066` |
 | `dns_resolve` | `network.receive`, `network.send`, `network.socket` | `apps/browser/src/main.rs:4280` |
-| `app_launch` | `process.spawn`, `system.control` | `apps/browser/src/main.rs:13455` |
-| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/browser/src/main.rs:14087` |
-| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/browser/src/main.rs:14097` |
-| `event_poll` | `event.poll` | `apps/browser/src/main.rs:14144` |
-| `input_event_poll` | `event.poll` | `apps/browser/src/main.rs:14144` |
-| `net_recvfrom` | `network.receive` | `apps/browser/src/main.rs:14256` |
+| `app_launch` | `process.spawn`, `system.control` | `apps/browser/src/main.rs:13464` |
+| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/browser/src/main.rs:14101` |
+| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/browser/src/main.rs:14111` |
+| `event_poll` | `event.poll` | `apps/browser/src/main.rs:14146` |
+| `input_event_poll` | `event.poll` | `apps/browser/src/main.rs:14158` |
+| `net_recvfrom` | `network.receive` | `apps/browser/src/main.rs:14270` |
 
 **Declared but not exercised**: `CAP_CONTENT_INDEX`, `CAP_CONTENT_INTENT`
 
@@ -243,16 +243,16 @@ does not mint them to that application.
 | --- | --- | --- |
 | `settings_set` | `fs.write` | `apps/calendar/src/main.rs:92` |
 | `settings_get` | `fs.read`, `fs.write` | `apps/calendar/src/main.rs:179` |
-| `rtc_get_time` | `rtc.read` | `apps/calendar/src/main.rs:542` |
-| `log` | `serial.output` | `apps/calendar/src/main.rs:573` |
-| `get_random` | `crypto.entropy` | `apps/calendar/src/main.rs:647` |
-| `vault_encrypt_sector` | `storage.raw_block` | `apps/calendar/src/main.rs:653` |
-| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/calendar/src/main.rs:3327` |
-| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/calendar/src/main.rs:3338` |
-| `ipc_send` | `ai.inference`, `ipc.send`, `search.service` | `apps/calendar/src/main.rs:3900` |
-| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/calendar/src/main.rs:4032` |
-| `event_poll` | `event.poll` | `apps/calendar/src/main.rs:4105` |
-| `input_event_poll` | `event.poll` | `apps/calendar/src/main.rs:4117` |
+| `rtc_get_time` | `rtc.read` | `apps/calendar/src/main.rs:563` |
+| `log` | `serial.output` | `apps/calendar/src/main.rs:594` |
+| `get_random` | `crypto.entropy` | `apps/calendar/src/main.rs:668` |
+| `vault_encrypt_sector` | `storage.raw_block` | `apps/calendar/src/main.rs:674` |
+| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/calendar/src/main.rs:3489` |
+| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/calendar/src/main.rs:3500` |
+| `ipc_send` | `ai.inference`, `ipc.send`, `search.service` | `apps/calendar/src/main.rs:4112` |
+| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/calendar/src/main.rs:4244` |
+| `event_poll` | `event.poll` | `apps/calendar/src/main.rs:4317` |
+| `input_event_poll` | `event.poll` | `apps/calendar/src/main.rs:4329` |
 
 **Declared but not exercised**: none
 
@@ -352,14 +352,14 @@ does not mint them to that application.
 | --- | --- | --- |
 | `settings_get` | `fs.read`, `fs.write` | `apps/file_manager/src/main.rs:293` |
 | `log` | `serial.output` | `apps/file_manager/src/main.rs:318` |
-| `get_ticks` | `timer.tick` | `apps/file_manager/src/main.rs:3897` |
-| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/file_manager/src/main.rs:4189` |
-| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/file_manager/src/main.rs:4358` |
-| `ipc_send` | `ai.inference`, `ipc.send`, `search.service` | `apps/file_manager/src/main.rs:4868` |
-| `storage_query` | `fs.read`, `storage.raw_block` | `apps/file_manager/src/main.rs:5124` |
-| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/file_manager/src/main.rs:5136` |
-| `event_poll` | `event.poll` | `apps/file_manager/src/main.rs:5179` |
-| `input_event_poll` | `event.poll` | `apps/file_manager/src/main.rs:5205` |
+| `get_ticks` | `timer.tick` | `apps/file_manager/src/main.rs:3920` |
+| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/file_manager/src/main.rs:4212` |
+| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/file_manager/src/main.rs:4381` |
+| `ipc_send` | `ai.inference`, `ipc.send`, `search.service` | `apps/file_manager/src/main.rs:4974` |
+| `storage_query` | `fs.read`, `storage.raw_block` | `apps/file_manager/src/main.rs:5230` |
+| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/file_manager/src/main.rs:5242` |
+| `event_poll` | `event.poll` | `apps/file_manager/src/main.rs:5285` |
+| `input_event_poll` | `event.poll` | `apps/file_manager/src/main.rs:5311` |
 
 **Declared but not exercised**: none
 
@@ -493,14 +493,14 @@ does not mint them to that application.
 
 | SDK entry point | Capability checked by the kernel | Evidence |
 | --- | --- | --- |
-| `log` | `serial.output` | `apps/notes/src/main.rs:317` |
-| `settings_get` | `fs.read`, `fs.write` | `apps/notes/src/main.rs:478` |
-| `ipc_send` | `ai.inference`, `ipc.send`, `search.service` | `apps/notes/src/main.rs:2944` |
-| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/notes/src/main.rs:3119` |
-| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/notes/src/main.rs:3215` |
-| `event_poll` | `event.poll` | `apps/notes/src/main.rs:3244` |
-| `input_event_poll` | `event.poll` | `apps/notes/src/main.rs:3256` |
-| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/notes/src/main.rs:3271` |
+| `log` | `serial.output` | `apps/notes/src/main.rs:319` |
+| `settings_get` | `fs.read`, `fs.write` | `apps/notes/src/main.rs:500` |
+| `ipc_send` | `ai.inference`, `ipc.send`, `search.service` | `apps/notes/src/main.rs:3014` |
+| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/notes/src/main.rs:3189` |
+| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/notes/src/main.rs:3286` |
+| `event_poll` | `event.poll` | `apps/notes/src/main.rs:3315` |
+| `input_event_poll` | `event.poll` | `apps/notes/src/main.rs:3327` |
+| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/notes/src/main.rs:3342` |
 
 **Declared but not exercised**: `CAP_REALTIME_CLOCK`, `CAP_CONTENT_INDEX`
 

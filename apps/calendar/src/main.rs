@@ -426,6 +426,8 @@ pub struct CalendarApp {
     /// Bounded search query for Agenda search filter.
     search_query: [u8; 16],
     search_len: usize,
+    /// Whether the inline search keyboard is visible in Agenda Search mode.
+    search_kb_open: bool,
     /// What the last commit actually did, in words.
     commit_status: &'static str,
     clock: [u8; 5],
@@ -465,6 +467,7 @@ impl CalendarApp {
             agenda_filter: AgendaFilter::All,
             search_query: [0; 16],
             search_len: 0,
+            search_kb_open: false,
             commit_status: "NO EVENT CREATED YET",
             clock: [b' '; 5],
             clock_ok: false,
@@ -522,6 +525,24 @@ impl CalendarApp {
         self.title[self.title_len] = b;
         self.title_len += 1;
         true
+    }
+
+    fn push_search(&mut self, b: u8) -> bool {
+        if self.search_len >= self.search_query.len() {
+            return false;
+        }
+        self.search_query[self.search_len] = b;
+        self.search_len += 1;
+        true
+    }
+
+    fn recurrence_of(&self, event: &EventRecord) -> calendar::Recurrence {
+        for i in 0..self.store.len() {
+            if &self.store.records[i] == event {
+                return self.recurrences[i];
+            }
+        }
+        calendar::Recurrence::Once
     }
 
     pub fn sync_rtc(&mut self) -> bool {
@@ -1305,6 +1326,25 @@ const KB_DEL_X1: usize = 466;
 const KB_NEXT_X0: usize = 474;
 const KB_NEXT_X1: usize = 694;
 
+// Agenda filter pill (>= MIN_TARGET 44px) and search bar / inline keyboard geometry
+const AGENDA_FILTER_X0: usize = 388;
+const AGENDA_FILTER_X1: usize = 524;
+const AGENDA_FILTER_Y0: usize = 174;
+const AGENDA_FILTER_Y1: usize = 220;
+const _: () = assert!(AGENDA_FILTER_Y1 - AGENDA_FILTER_Y0 >= std::design::touch::MIN_TARGET);
+
+const AGENDA_SEARCH_X0: usize = 24;
+const AGENDA_SEARCH_X1: usize = 696;
+const AGENDA_SEARCH_Y0: usize = 226;
+const AGENDA_SEARCH_Y1: usize = 276;
+const AGENDA_SEARCH_CLEAR_X0: usize = 640;
+const AGENDA_SEARCH_CARDS_Y0: usize = 288;
+const AGENDA_SEARCH_KB_Y0: usize = 880;
+const _: () = assert!(AGENDA_SEARCH_Y1 - AGENDA_SEARCH_Y0 >= std::design::touch::MIN_TARGET);
+const _: () = assert!(AGENDA_SEARCH_X1 - AGENDA_SEARCH_CLEAR_X0 >= std::design::touch::MIN_TARGET);
+const _: () = assert!(AGENDA_SEARCH_KB_Y0 > ACTION_BTN_Y1);
+const _: () = assert!(AGENDA_SEARCH_KB_Y0 + 3 * KB_ROW_PITCH + KB_ROW_H < 1392);
+
 // Steppers
 fn step_btn_rects(x0: usize, x1: usize) -> ((usize, usize, usize, usize), (usize, usize, usize, usize)) {
     let y0 = STEP_BTN_Y0;
@@ -1369,8 +1409,8 @@ fn grid_cell_at(x: usize, y: usize, start_dow: u8, num_days: u8) -> Option<u8> {
     None
 }
 
-fn key_rect(row: usize, col: usize) -> Option<(usize, usize, usize, usize)> {
-    let y0 = KB_Y0 + row * KB_ROW_PITCH;
+fn key_rect_at(base_y0: usize, row: usize, col: usize) -> Option<(usize, usize, usize, usize)> {
+    let y0 = base_y0 + row * KB_ROW_PITCH;
     let y1 = y0 + KB_ROW_H;
     match row {
         0 | 1 => {
@@ -1426,10 +1466,10 @@ fn key_label(row: usize, col: usize) -> &'static [u8] {
     }
 }
 
-fn keyboard_key_at(x: usize, y: usize) -> Option<(usize, usize)> {
+fn keyboard_key_at_y0(base_y0: usize, x: usize, y: usize) -> Option<(usize, usize)> {
     for row in 0..4 {
         for col in 0..KB_LETTER_COLS {
-            if let Some((x0, y0, x1, y1)) = key_rect(row, col) {
+            if let Some((x0, y0, x1, y1)) = key_rect_at(base_y0, row, col) {
                 if x >= x0 && x < x1 && y >= y0 && y < y1 {
                     return Some((row, col));
                 }
@@ -1437,6 +1477,10 @@ fn keyboard_key_at(x: usize, y: usize) -> Option<(usize, usize)> {
         }
     }
     None
+}
+
+fn keyboard_key_at(x: usize, y: usize) -> Option<(usize, usize)> {
+    keyboard_key_at_y0(KB_Y0, x, y)
 }
 
 // -----------------------------------------------------------------------------
@@ -2208,20 +2252,34 @@ fn agenda_view_pixel(
     y: usize,
     app: &CalendarApp,
 ) -> u32 {
-    // Header (y: 176..220)
-    if y >= 176 && y < 220 {
+    // Header (y: 174..220)
+    if y >= AGENDA_FILTER_Y0 && y < AGENDA_FILTER_Y1 {
         if let Some(c) = test_text_bold(x, y, 28, 184, 2, b"AGENDA TIMELINE", 340, THEME.on_surface, THEME.surface) {
             return c;
         }
-        // Filter toggle pill (x: 388..524)
-        if x >= 388 && x < 524 && y >= 178 && y < 218 {
+        // Filter toggle pill (x: 388..524, y: 174..220, height >= MIN_TARGET)
+        if x >= AGENDA_FILTER_X0 && x < AGENDA_FILTER_X1 {
+            let rx = (x - AGENDA_FILTER_X0).min(AGENDA_FILTER_X1 - 1 - x);
+            let ry = (y - AGENDA_FILTER_Y0).min(AGENDA_FILTER_Y1 - 1 - y);
+            if rx < R_CHIP && ry < R_CHIP {
+                let cdx = (R_CHIP - rx) as isize;
+                let cdy = (R_CHIP - ry) as isize;
+                if cdx * cdx + cdy * cdy >= (R_CHIP * R_CHIP) as isize {
+                    return THEME.surface;
+                }
+            }
             let label: &[u8] = match app.agenda_filter {
                 AgendaFilter::All => b"ALL",
                 AgendaFilter::Today => b"TODAY",
                 AgendaFilter::Search => b"SEARCH",
             };
-            if let Some(c) = test_text_bold(x, y, 404, 188, 1, label, 108, THEME.primary, THEME.surface_container_high) {
+            let lx = centered_x(label, 1, AGENDA_FILTER_X0, AGENDA_FILTER_X1 - AGENDA_FILTER_X0);
+            let ly = AGENDA_FILTER_Y0 + ((AGENDA_FILTER_Y1 - AGENDA_FILTER_Y0).saturating_sub(std::design::font::line_height(1))) / 2;
+            if let Some(c) = test_text_bold(x, y, lx, ly, 1, label, AGENDA_FILTER_X1 - AGENDA_FILTER_X0, THEME.primary, THEME.surface_container_high) {
                 return c;
+            }
+            if rx < 2 || ry < 2 {
+                return THEME.border;
             }
             return THEME.surface_container_high;
         }
@@ -2234,14 +2292,78 @@ fn agenda_view_pixel(
         return THEME.surface;
     }
 
-    let mut all_items = [EventRecord::EMPTY; MAX_EVENTS];
-    let total = agenda_filtered_events(app, &mut all_items);
+    let searching = app.agenda_filter == AgendaFilter::Search;
+    if searching && x >= AGENDA_SEARCH_X0 && x < AGENDA_SEARCH_X1 && y >= AGENDA_SEARCH_Y0 && y < AGENDA_SEARCH_Y1 {
+        let rx = (x - AGENDA_SEARCH_X0).min(AGENDA_SEARCH_X1 - 1 - x);
+        let ry = (y - AGENDA_SEARCH_Y0).min(AGENDA_SEARCH_Y1 - 1 - y);
+        if rx < R_CHIP && ry < R_CHIP {
+            let cdx = (R_CHIP - rx) as isize;
+            let cdy = (R_CHIP - ry) as isize;
+            if cdx * cdx + cdy * cdy >= (R_CHIP * R_CHIP) as isize {
+                return THEME.surface;
+            }
+        }
+        if app.search_len > 0 && x >= AGENDA_SEARCH_CLEAR_X0 {
+            let cx = (AGENDA_SEARCH_CLEAR_X0 + (AGENDA_SEARCH_X1 - AGENDA_SEARCH_CLEAR_X0) / 2) as isize;
+            let cy = (AGENDA_SEARCH_Y0 + (AGENDA_SEARCH_Y1 - AGENDA_SEARCH_Y0) / 2) as isize;
+            let dx = (x as isize) - cx;
+            let dy = (y as isize) - cy;
+            let adx = dx.abs();
+            let ady = dy.abs();
+            if (adx - ady).abs() <= 1 && adx <= 7 && ady <= 7 {
+                return THEME.on_surface;
+            }
+        }
+        let query_text: &[u8] = if app.search_len == 0 {
+            b"Search event titles..."
+        } else {
+            &app.search_query[..app.search_len]
+        };
+        let text_color = if app.search_len == 0 {
+            THEME.on_surface_variant
+        } else {
+            THEME.on_surface
+        };
+        let text_y = AGENDA_SEARCH_Y0 + ((AGENDA_SEARCH_Y1 - AGENDA_SEARCH_Y0).saturating_sub(std::design::font::line_height(2))) / 2;
+        if let Some(c) = test_text(
+            x,
+            y,
+            AGENDA_SEARCH_X0 + 16,
+            text_y,
+            2,
+            query_text,
+            AGENDA_SEARCH_CLEAR_X0 - AGENDA_SEARCH_X0 - 20,
+            text_color,
+            THEME.surface_container_high,
+        ) {
+            return c;
+        }
+        if app.search_kb_open {
+            let caret_base = if app.search_len == 0 {
+                0
+            } else {
+                std::design::font::measure(&app.search_query[..app.search_len], 2)
+                    .min(AGENDA_SEARCH_CLEAR_X0 - AGENDA_SEARCH_X0 - 28)
+            };
+            let caret_x = AGENDA_SEARCH_X0 + 16 + caret_base + 2;
+            if x >= caret_x && x < caret_x + 3 && y >= text_y && y < text_y + std::design::font::line_height(2) {
+                return THEME.primary;
+            }
+        }
+        if rx < 2 || ry < 2 {
+            return if app.search_kb_open { THEME.primary } else { THEME.border };
+        }
+        return THEME.surface_container_high;
+    }
 
-    if total == 0 {
-        // Empty state card (y: 220..520)
-        if x >= 24 && x < W - 24 && y >= 220 && y < 520 {
-            let rx = (x - 24).min(W - 25 - x);
-            let ry = (y - 220).min(519 - y);
+    if searching && app.search_kb_open && y >= AGENDA_SEARCH_KB_Y0 - 12 {
+        let kb_y1 = AGENDA_SEARCH_KB_Y0 + 3 * KB_ROW_PITCH + KB_ROW_H + 12;
+        if x >= 12 && x < W - 12 && y < kb_y1 {
+            if let Some((row, col)) = keyboard_key_at_y0(AGENDA_SEARCH_KB_Y0, x, y) {
+                return key_pixel_at(x, y, AGENDA_SEARCH_KB_Y0, row, col, b"DONE");
+            }
+            let rx = (x - 12).min(W - 13 - x);
+            let ry = (y - (AGENDA_SEARCH_KB_Y0 - 12)).min(kb_y1 - 1 - y);
             if rx < R_CARD && ry < R_CARD {
                 let cdx = (R_CARD - rx) as isize;
                 let cdy = (R_CARD - ry) as isize;
@@ -2249,12 +2371,51 @@ fn agenda_view_pixel(
                     return THEME.surface;
                 }
             }
-            let hx = centered_x(b"No Scheduled Events", 2, 24, 672);
-            if let Some(c) = test_text_bold(x, y, hx, 310, 2, b"No Scheduled Events", 672, THEME.on_surface, THEME.surface_container) {
+            if rx < 2 || ry < 2 {
+                return THEME.border;
+            }
+            return THEME.surface_container;
+        }
+    }
+
+    let mut all_items = [EventRecord::EMPTY; MAX_EVENTS];
+    let total = agenda_filtered_events(app, &mut all_items);
+    let cards_y0 = if searching {
+        AGENDA_SEARCH_CARDS_Y0
+    } else {
+        calendar::AGENDA_CARDS_Y0
+    };
+
+    if total == 0 {
+        let empty_y0 = cards_y0;
+        let empty_y1 = (empty_y0 + 260).min(ACTION_BTN_Y0 - 12);
+        // Empty state card
+        if x >= 24 && x < W - 24 && y >= empty_y0 && y < empty_y1 {
+            let rx = (x - 24).min(W - 25 - x);
+            let ry = (y - empty_y0).min(empty_y1 - 1 - y);
+            if rx < R_CARD && ry < R_CARD {
+                let cdx = (R_CARD - rx) as isize;
+                let cdy = (R_CARD - ry) as isize;
+                if cdx * cdx + cdy * cdy >= (R_CARD * R_CARD) as isize {
+                    return THEME.surface;
+                }
+            }
+            let headline: &[u8] = if searching && app.search_len > 0 {
+                b"No Matching Events"
+            } else {
+                b"No Scheduled Events"
+            };
+            let subline: &[u8] = if searching && app.search_len > 0 {
+                b"Try another title query above"
+            } else {
+                b"Create your first event below"
+            };
+            let hx = centered_x(headline, 2, 24, 672);
+            if let Some(c) = test_text_bold(x, y, hx, empty_y0 + 70, 2, headline, 672, THEME.on_surface, THEME.surface_container) {
                 return c;
             }
-            let dx0 = centered_x(b"Create your first event below", 2, 24, 672);
-            if let Some(c) = test_text(x, y, dx0, 370, 2, b"Create your first event below", 672, THEME.on_surface_variant, THEME.surface_container) {
+            let dx0 = centered_x(subline, 2, 24, 672);
+            if let Some(c) = test_text(x, y, dx0, empty_y0 + 130, 2, subline, 672, THEME.on_surface_variant, THEME.surface_container) {
                 return c;
             }
             if rx < 2 || ry < 2 {
@@ -2264,24 +2425,22 @@ fn agenda_view_pixel(
         }
     } else {
         // Chronological cards: only the ones that end above the action button.
-        //
-        // WHY the rung is read here and handed down: the plate, the three run
-        // origins, the stride and the count the band holds all come from the same
-        // `*_at(lvl)` faces `handle_tap` answers below, so a rung that grew a card
-        // moved the row it opens. The read is a relaxed load and a downward walk
-        // over this crate's const arithmetic; the platform call that would not
-        // belong in a pixel -- `settings_get` -- is answered once per wake.
         let lvl = calendar::draw_level();
         let card_h = calendar::agenda_card_h_at(lvl);
+        let pitch = calendar::agenda_card_pitch_at(lvl);
         let rows = calendar::agenda_rows_at(lvl);
         let dt_y = calendar::agenda_line_y_at(0, lvl);
         let title_y = calendar::agenda_line_y_at(1, lvl);
         let label_y = calendar::agenda_line_y_at(2, lvl);
-        for (i, item) in all_items[..total.min(calendar::agenda_card_max_at(lvl))]
+        let max_cards = calendar::agenda_card_max_at(lvl);
+        for (i, item) in all_items[..total.min(max_cards)]
             .iter()
             .enumerate()
         {
-            let card_y = calendar::AGENDA_CARDS_Y0 + i * calendar::agenda_card_pitch_at(lvl);
+            let card_y = cards_y0 + i * pitch;
+            if card_y + card_h > ACTION_BTN_Y0 {
+                break;
+            }
             if y >= card_y && y < card_y + card_h && x >= 24 && x < W - 24 {
                 let rx = (x - 24).min(W - 25 - x);
                 let ry = (y - card_y).min(card_y + card_h - 1 - y);
@@ -2318,15 +2477,6 @@ fn agenda_view_pixel(
                     return c;
                 }
 
-                // Chevron '>'
-                //
-                // WHY it goes through chevron_pixel: the arm test here measured
-                // dx to the right of a left-hand apex, which drew a '<' on a
-                // row that opens forward.
-                //
-                // WHY its band follows the plate: the arrow sits on the title
-                // line's box, so a card that grew at a raised rung moves the mark
-                // that says the row opens, instead of leaving it over the line.
                 if x >= 644 && x < 664 && y >= card_y + title_y && y < card_y + title_y + rows {
                     if chevron_pixel(x, y, 658, (card_y + title_y + rows / 2) as isize, ChevronDir::Right) {
                         return THEME.on_surface_variant;
@@ -2653,6 +2803,14 @@ fn details_pixel(x: usize, y: usize, app: &CalendarApp, event: &EventRecord) -> 
     if let Some(c) = test_text_bold(x, y, DETAILS_X0 + 24, 650, 2, full_dt, 600, THEME.primary, THEME.surface_container) {
         return c;
     }
+    let repeat_label: &[u8] = match app.recurrence_of(event) {
+        calendar::Recurrence::Once => b"Repeat: Once",
+        calendar::Recurrence::Daily => b"Repeat: Daily",
+        calendar::Recurrence::Weekly => b"Repeat: Weekly",
+    };
+    if let Some(c) = test_text(x, y, DETAILS_X0 + 24, 686, 1, repeat_label, 300, THEME.on_surface_variant, THEME.surface_container) {
+        return c;
+    }
 
     // Section 3: Security & Storage
     if let Some(c) = test_text(x, y, DETAILS_X0 + 24, 712, 2, b"SECURITY & STORAGE", 300, THEME.on_surface_variant, THEME.surface_container) {
@@ -2930,7 +3088,7 @@ fn title_step_pixel(x: usize, y: usize, app: &CalendarApp) -> u32 {
     for row in 0..4 {
         for col in 0..KB_LETTER_COLS {
             if keyboard_key_at(x, y) == Some((row, col)) {
-                return key_pixel(x, y, row, col);
+                return key_pixel_at(x, y, KB_Y0, row, col, b"NEXT");
             }
         }
     }
@@ -2938,9 +3096,13 @@ fn title_step_pixel(x: usize, y: usize, app: &CalendarApp) -> u32 {
     THEME.surface_container
 }
 
-fn key_pixel(x: usize, y: usize, row: usize, col: usize) -> u32 {
-    let label = key_label(row, col);
-    let Some((x0, y0, x1, y1)) = key_rect(row, col) else {
+fn key_pixel_at(x: usize, y: usize, base_y0: usize, row: usize, col: usize, confirm_label: &[u8]) -> u32 {
+    let label = if row == 3 && col == 2 {
+        confirm_label
+    } else {
+        key_label(row, col)
+    };
+    let Some((x0, y0, x1, y1)) = key_rect_at(base_y0, row, col) else {
         return THEME.surface;
     };
     if label.is_empty() {
@@ -3814,29 +3976,78 @@ fn handle_tap(app: &mut CalendarApp, x: usize, y: usize) -> Tap {
             }
         }
         ViewMode::Agenda => {
-            if x >= 388 && x < 524 && y >= 178 && y < 218 {
+            if x >= AGENDA_FILTER_X0 && x < AGENDA_FILTER_X1 && y >= AGENDA_FILTER_Y0 && y < AGENDA_FILTER_Y1 {
                 app.agenda_filter = match app.agenda_filter {
                     AgendaFilter::All => AgendaFilter::Today,
-                    AgendaFilter::Today => AgendaFilter::Search,
-                    AgendaFilter::Search => AgendaFilter::All,
+                    AgendaFilter::Today => {
+                        app.search_kb_open = true;
+                        AgendaFilter::Search
+                    }
+                    AgendaFilter::Search => {
+                        app.search_kb_open = false;
+                        AgendaFilter::All
+                    }
                 };
                 return Tap::Redraw(Dirty::CONTENT);
             }
+
+            let searching = app.agenda_filter == AgendaFilter::Search;
+            if searching && x >= AGENDA_SEARCH_X0 && x < AGENDA_SEARCH_X1 && y >= AGENDA_SEARCH_Y0 && y < AGENDA_SEARCH_Y1 {
+                if app.search_len > 0 && x >= AGENDA_SEARCH_CLEAR_X0 {
+                    app.search_len = 0;
+                    app.search_query = [0; 16];
+                } else {
+                    app.search_kb_open = true;
+                }
+                return Tap::Redraw(Dirty::CONTENT);
+            }
+
+            if searching && app.search_kb_open {
+                if let Some((row, col)) = keyboard_key_at_y0(AGENDA_SEARCH_KB_Y0, x, y) {
+                    match (row, col) {
+                        (3, 0) => {
+                            let _ = app.push_search(b' ');
+                        }
+                        (3, 1) => {
+                            if app.search_len > 0 {
+                                app.search_len -= 1;
+                                app.search_query[app.search_len] = 0;
+                            }
+                        }
+                        (3, 2) => {
+                            app.search_kb_open = false;
+                        }
+                        (0 | 1 | 2, _) => {
+                            let label = key_label(row, col);
+                            if label.len() == 1 {
+                                let _ = app.push_search(label[0]);
+                            }
+                        }
+                        _ => {}
+                    }
+                    return Tap::Redraw(Dirty::CONTENT);
+                }
+            }
+
             let mut all_items = [EventRecord::EMPTY; MAX_EVENTS];
             let total = agenda_filtered_events(app, &mut all_items);
+            let cards_y0 = if searching {
+                AGENDA_SEARCH_CARDS_Y0
+            } else {
+                calendar::AGENDA_CARDS_Y0
+            };
 
-            // WHY the chain is answered from the same faces the painter inked: the
-            // rung sizes the plate and its stride, so a card that grew took its
-            // press band with it. Answering the authored stride under a rung-aware
-            // plate would open the event two rows above the one the finger landed
-            // on, and a band that shrank would cost the row its reachability.
             let lvl = calendar::draw_level();
             let card_h = calendar::agenda_card_h_at(lvl);
+            let pitch = calendar::agenda_card_pitch_at(lvl);
             for (i, item) in all_items[..total.min(calendar::agenda_card_max_at(lvl))]
                 .iter()
                 .enumerate()
             {
-                let card_y = calendar::AGENDA_CARDS_Y0 + i * calendar::agenda_card_pitch_at(lvl);
+                let card_y = cards_y0 + i * pitch;
+                if card_y + card_h > ACTION_BTN_Y0 {
+                    break;
+                }
                 if y >= card_y && y < card_y + card_h && x >= 24 && x < W - 24 {
                     app.details_event = Some(*item);
                     return Tap::Redraw(Dirty::CONTENT);
@@ -3845,6 +4056,7 @@ fn handle_tap(app: &mut CalendarApp, x: usize, y: usize) -> Tap {
 
             // "+ New Event" button
             if x >= ACTION_BTN_X0 && x < ACTION_BTN_X1 && y >= ACTION_BTN_Y0 && y < ACTION_BTN_Y1 {
+                app.search_kb_open = false;
                 open_flow(app);
                 return Tap::Redraw(Dirty::CONTENT);
             }
@@ -4141,6 +4353,69 @@ pub extern "C" fn _start() {
                         // tap dropped the second of two identical letters in
                         // the title field, so "ACCEPTANCE" was stored with one
                         // of its doubled letters missing.
+                        if let Some(key) = input.key_event() {
+                            if key.pressed {
+                                use std::input_key_code;
+                                if calendar.flow == Flow::Title {
+                                    match key.code {
+                                        input_key_code::BACKSPACE | 8 | 127 => {
+                                            if calendar.title_len > 0 {
+                                                calendar.title_len -= 1;
+                                                dirty = dirty.widen(Dirty::CONTENT);
+                                            }
+                                        }
+                                        input_key_code::ENTER => {
+                                            calendar.flow = Flow::Date;
+                                            dirty = dirty.widen(Dirty::CONTENT);
+                                        }
+                                        input_key_code::ESCAPE | 27 => {
+                                            calendar.flow = Flow::None;
+                                            calendar.commit_status = "CANCELLED: NO EVENT WRITTEN";
+                                            dirty = dirty.widen(Dirty::CONTENT);
+                                        }
+                                        c if (32..=126).contains(&c) => {
+                                            if calendar.push_title(c as u8) {
+                                                dirty = dirty.widen(Dirty::CONTENT);
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                } else if calendar.view_mode == ViewMode::Agenda
+                                    && calendar.agenda_filter == AgendaFilter::Search
+                                    && calendar.details_event.is_none()
+                                    && calendar.flow == Flow::None
+                                {
+                                    match key.code {
+                                        input_key_code::BACKSPACE | 8 | 127 => {
+                                            if calendar.search_len > 0 {
+                                                calendar.search_len -= 1;
+                                                calendar.search_query[calendar.search_len] = 0;
+                                                dirty = dirty.widen(Dirty::CONTENT);
+                                            }
+                                        }
+                                        input_key_code::ENTER => {
+                                            calendar.search_kb_open = false;
+                                            dirty = dirty.widen(Dirty::CONTENT);
+                                        }
+                                        input_key_code::ESCAPE | 27 => {
+                                            if calendar.search_kb_open {
+                                                calendar.search_kb_open = false;
+                                            } else if calendar.search_len > 0 {
+                                                calendar.search_len = 0;
+                                                calendar.search_query = [0; 16];
+                                            }
+                                            dirty = dirty.widen(Dirty::CONTENT);
+                                        }
+                                        c if (32..=126).contains(&c) => {
+                                            if calendar.push_search(c as u8) {
+                                                dirty = dirty.widen(Dirty::CONTENT);
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
                         if std::input_event_is_tap(input.kind) {
                             match handle_tap(&mut calendar, input.x as usize, input.y as usize) {
                                 Tap::Leave(msg) => {
