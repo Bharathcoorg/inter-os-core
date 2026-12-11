@@ -1136,6 +1136,19 @@ pub enum ObjectPayload {
         field_name: String,
         field_idx: Option<u16>,
     },
+    RegexPattern {
+        pattern: String,
+        flags: i32,
+    },
+    RegexMatcher {
+        pattern_id: u32,
+        pattern: String,
+        flags: i32,
+        input: String,
+        cursor: usize,
+        last_match: Option<(usize, usize)>,
+        groups: Vec<Option<(usize, usize)>>,
+    },
 }
 
 /// Parsed URL components for `java.net.URL`.
@@ -1582,6 +1595,10 @@ impl DalvikObject {
             ObjectPayload::ArrayAdapter { items, .. } => items.iter().map(|s| s.len() + 24).sum(),
             ObjectPayload::Toast { text, .. } => text.len(),
             ObjectPayload::Iterator { items, .. } => items.len() * core::mem::size_of::<u32>(),
+            ObjectPayload::RegexPattern { pattern, .. } => pattern.len(),
+            ObjectPayload::RegexMatcher { pattern, input, groups, .. } => {
+                pattern.len() + input.len() + groups.len() * core::mem::size_of::<Option<(usize, usize)>>()
+            }
             _ => 0,
         };
         size
@@ -1915,6 +1932,762 @@ fn split_java_string(s: &str, regex: &str, limit: i32) -> Vec<String> {
             s.split(&delim).map(String::from).collect()
         }
     };
+    if limit == 0 {
+        while parts.len() > 1 && parts.last().is_some_and(|p| p.is_empty()) {
+            parts.pop();
+        }
+    }
+    parts
+}
+
+const REGEX_FLAG_CASE_INSENSITIVE: i32 = 2;
+const REGEX_FLAG_MULTILINE: i32 = 8;
+const REGEX_FLAG_DOTALL: i32 = 32;
+const REGEX_MAX_STEPS: usize = 100_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RegexBuiltin {
+    Digit,
+    NonDigit,
+    Word,
+    NonWord,
+    Space,
+    NonSpace,
+    CombiningDiacriticalMarks,
+    CombiningMark,
+    Ascii,
+    Alpha,
+    Alnum,
+}
+
+impl RegexBuiltin {
+    fn matches(self, c: char) -> bool {
+        match self {
+            RegexBuiltin::Digit => c.is_ascii_digit(),
+            RegexBuiltin::NonDigit => !c.is_ascii_digit(),
+            RegexBuiltin::Word => c.is_ascii_alphanumeric() || c == '_',
+            RegexBuiltin::NonWord => !(c.is_ascii_alphanumeric() || c == '_'),
+            RegexBuiltin::Space => matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0B' | '\x0C'),
+            RegexBuiltin::NonSpace => !matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0B' | '\x0C'),
+            RegexBuiltin::CombiningDiacriticalMarks => ('\u{0300}'..='\u{036F}').contains(&c),
+            RegexBuiltin::CombiningMark => {
+                ('\u{0300}'..='\u{036F}').contains(&c)
+                    || ('\u{1AB0}'..='\u{1AFF}').contains(&c)
+                    || ('\u{1DC0}'..='\u{1DFF}').contains(&c)
+                    || ('\u{20D0}'..='\u{20FF}').contains(&c)
+                    || ('\u{FE20}'..='\u{FE2F}').contains(&c)
+            }
+            RegexBuiltin::Ascii => c.is_ascii(),
+            RegexBuiltin::Alpha => c.is_ascii_alphabetic(),
+            RegexBuiltin::Alnum => c.is_ascii_alphanumeric(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum RegexClassItem {
+    Char(char),
+    Range(char, char),
+    Builtin(RegexBuiltin),
+}
+
+#[derive(Debug, Clone)]
+enum RegexAtom {
+    Any,
+    Literal(char),
+    Class { negated: bool, items: Vec<RegexClassItem> },
+    Builtin { negated: bool, kind: RegexBuiltin },
+}
+
+#[derive(Debug, Clone)]
+enum RegexNode {
+    Empty,
+    Seq(Vec<RegexNode>),
+    Alt(Vec<RegexNode>),
+    Group { index: usize, inner: alloc::boxed::Box<RegexNode> },
+    AnchorStart,
+    AnchorEnd,
+    WordBoundary { negated: bool },
+    Repeat { node: alloc::boxed::Box<RegexNode>, min: usize, max: Option<usize>, lazy: bool },
+    Atom(RegexAtom),
+}
+
+struct RegexParser {
+    chars: Vec<char>,
+    pos: usize,
+    group_count: usize,
+}
+
+impl RegexParser {
+    fn new(pattern: &str) -> Self {
+        Self {
+            chars: pattern.chars().collect(),
+            pos: 0,
+            group_count: 0,
+        }
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn next_char(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.pos += 1;
+        Some(c)
+    }
+
+    fn parse(&mut self) -> Result<(RegexNode, usize), &'static str> {
+        let node = self.parse_alt()?;
+        if self.pos < self.chars.len() {
+            return Err("Unexpected trailing ')' in regex");
+        }
+        Ok((node, self.group_count))
+    }
+
+    fn parse_alt(&mut self) -> Result<RegexNode, &'static str> {
+        let mut branches = alloc::vec![self.parse_seq()?];
+        while self.peek() == Some('|') {
+            self.next_char();
+            branches.push(self.parse_seq()?);
+        }
+        if branches.len() == 1 {
+            Ok(branches.pop().unwrap())
+        } else {
+            Ok(RegexNode::Alt(branches))
+        }
+    }
+
+    fn parse_seq(&mut self) -> Result<RegexNode, &'static str> {
+        let mut items = Vec::new();
+        while let Some(c) = self.peek() {
+            if c == ')' || c == '|' {
+                break;
+            }
+            if c == '\\' && self.chars.get(self.pos + 1) == Some(&'Q') {
+                self.pos += 2;
+                while self.pos < self.chars.len() {
+                    if self.chars[self.pos] == '\\' && self.chars.get(self.pos + 1) == Some(&'E') {
+                        self.pos += 2;
+                        break;
+                    }
+                    items.push(RegexNode::Atom(RegexAtom::Literal(self.chars[self.pos])));
+                    self.pos += 1;
+                }
+                continue;
+            }
+            let atom = self.parse_base()?;
+            let quantified = self.parse_quantifier(atom)?;
+            items.push(quantified);
+        }
+        match items.len() {
+            0 => Ok(RegexNode::Empty),
+            1 => Ok(items.pop().unwrap()),
+            _ => Ok(RegexNode::Seq(items)),
+        }
+    }
+
+    fn parse_base(&mut self) -> Result<RegexNode, &'static str> {
+        let c = self.next_char().ok_or("Unexpected end of regex")?;
+        match c {
+            '^' => Ok(RegexNode::AnchorStart),
+            '$' => Ok(RegexNode::AnchorEnd),
+            '.' => Ok(RegexNode::Atom(RegexAtom::Any)),
+            '*' | '+' | '?' => Err("Dangling regex quantifier"),
+            '{' => Err("Dangling '{' quantifier in regex"),
+            '[' => self.parse_class(),
+            '(' => {
+                let capturing = if self.peek() == Some('?') {
+                    self.next_char();
+                    match self.next_char() {
+                        Some(':') => false,
+                        Some(_) | None => false,
+                    }
+                } else {
+                    true
+                };
+                let idx = if capturing {
+                    self.group_count += 1;
+                    self.group_count
+                } else {
+                    0
+                };
+                let inner = self.parse_alt()?;
+                if self.next_char() != Some(')') {
+                    return Err("Unclosed '(' in regex");
+                }
+                Ok(RegexNode::Group {
+                    index: idx,
+                    inner: alloc::boxed::Box::new(inner),
+                })
+            }
+            '\\' => self.parse_escape_node(),
+            other => Ok(RegexNode::Atom(RegexAtom::Literal(other))),
+        }
+    }
+
+    fn parse_escape_node(&mut self) -> Result<RegexNode, &'static str> {
+        let esc = self.next_char().ok_or("Trailing '\\' in regex")?;
+        match esc {
+            'b' => Ok(RegexNode::WordBoundary { negated: false }),
+            'B' => Ok(RegexNode::WordBoundary { negated: true }),
+            'd' => Ok(RegexNode::Atom(RegexAtom::Builtin { negated: false, kind: RegexBuiltin::Digit })),
+            'D' => Ok(RegexNode::Atom(RegexAtom::Builtin { negated: false, kind: RegexBuiltin::NonDigit })),
+            'w' => Ok(RegexNode::Atom(RegexAtom::Builtin { negated: false, kind: RegexBuiltin::Word })),
+            'W' => Ok(RegexNode::Atom(RegexAtom::Builtin { negated: false, kind: RegexBuiltin::NonWord })),
+            's' => Ok(RegexNode::Atom(RegexAtom::Builtin { negated: false, kind: RegexBuiltin::Space })),
+            'S' => Ok(RegexNode::Atom(RegexAtom::Builtin { negated: false, kind: RegexBuiltin::NonSpace })),
+            'p' | 'P' => {
+                let negated = esc == 'P';
+                let kind = self.parse_unicode_property()?;
+                Ok(RegexNode::Atom(RegexAtom::Builtin { negated, kind }))
+            }
+            _ => Ok(RegexNode::Atom(RegexAtom::Literal(self.decode_char_escape(esc)?))),
+        }
+    }
+
+    fn parse_unicode_property(&mut self) -> Result<RegexBuiltin, &'static str> {
+        if self.next_char() != Some('{') {
+            return Err("Expected '{' after \\p");
+        }
+        let mut name = String::new();
+        while let Some(c) = self.next_char() {
+            if c == '}' {
+                return match name.as_str() {
+                    "InCombiningDiacriticalMarks"
+                    | "IsCombiningDiacriticalMarks"
+                    | "InCombining_Diacritical_Marks" => Ok(RegexBuiltin::CombiningDiacriticalMarks),
+                    "M" | "Mn" | "Mc" | "Me" | "IsM" => Ok(RegexBuiltin::CombiningMark),
+                    "ASCII" => Ok(RegexBuiltin::Ascii),
+                    "Alpha" => Ok(RegexBuiltin::Alpha),
+                    "Alnum" => Ok(RegexBuiltin::Alnum),
+                    "Digit" => Ok(RegexBuiltin::Digit),
+                    "Space" => Ok(RegexBuiltin::Space),
+                    _ => Err("Unsupported Unicode property class"),
+                };
+            }
+            name.push(c);
+        }
+        Err("Unclosed '\\p{' in regex")
+    }
+
+    fn decode_char_escape(&mut self, esc: char) -> Result<char, &'static str> {
+        match esc {
+            'n' => Ok('\n'),
+            'r' => Ok('\r'),
+            't' => Ok('\t'),
+            'f' => Ok('\x0C'),
+            'a' => Ok('\x07'),
+            'e' => Ok('\x1B'),
+            'x' => self.parse_hex_char(2),
+            'u' => self.parse_hex_char(4),
+            other => Ok(other),
+        }
+    }
+
+    fn parse_hex_char(&mut self, digits: usize) -> Result<char, &'static str> {
+        let mut val: u32 = 0;
+        for _ in 0..digits {
+            let c = self.next_char().ok_or("Incomplete hex escape in regex")?;
+            let d = c.to_digit(16).ok_or("Invalid hex digit in regex")?;
+            val = (val << 4) | d;
+        }
+        char::from_u32(val).ok_or("Invalid Unicode scalar in regex")
+    }
+
+    fn parse_class(&mut self) -> Result<RegexNode, &'static str> {
+        let negated = if self.peek() == Some('^') {
+            self.next_char();
+            true
+        } else {
+            false
+        };
+        let mut items = Vec::new();
+        let mut first = true;
+        while let Some(c) = self.next_char() {
+            if c == ']' && !first {
+                return Ok(RegexNode::Atom(RegexAtom::Class { negated, items }));
+            }
+            first = false;
+            if c == '\\' {
+                let esc = self.next_char().ok_or("Trailing '\\' in character class")?;
+                match esc {
+                    'd' => items.push(RegexClassItem::Builtin(RegexBuiltin::Digit)),
+                    'D' => items.push(RegexClassItem::Builtin(RegexBuiltin::NonDigit)),
+                    'w' => items.push(RegexClassItem::Builtin(RegexBuiltin::Word)),
+                    'W' => items.push(RegexClassItem::Builtin(RegexBuiltin::NonWord)),
+                    's' => items.push(RegexClassItem::Builtin(RegexBuiltin::Space)),
+                    'S' => items.push(RegexClassItem::Builtin(RegexBuiltin::NonSpace)),
+                    'p' => {
+                        let kind = self.parse_unicode_property()?;
+                        items.push(RegexClassItem::Builtin(kind));
+                    }
+                    _ => {
+                        let ch = self.decode_char_escape(esc)?;
+                        self.push_class_char_or_range(ch, &mut items)?;
+                    }
+                }
+            } else {
+                self.push_class_char_or_range(c, &mut items)?;
+            }
+        }
+        Err("Unclosed '[' in regex")
+    }
+
+    fn push_class_char_or_range(
+        &mut self,
+        start_ch: char,
+        items: &mut Vec<RegexClassItem>,
+    ) -> Result<(), &'static str> {
+        if self.peek() == Some('-') && self.chars.get(self.pos + 1).copied() != Some(']') {
+            self.next_char();
+            let end_raw = self.next_char().ok_or("Unclosed range in character class")?;
+            let end_ch = if end_raw == '\\' {
+                let esc = self.next_char().ok_or("Trailing '\\' in character class range")?;
+                self.decode_char_escape(esc)?
+            } else {
+                end_raw
+            };
+            if start_ch > end_ch {
+                return Err("Illegal character range in regex");
+            }
+            items.push(RegexClassItem::Range(start_ch, end_ch));
+        } else {
+            items.push(RegexClassItem::Char(start_ch));
+        }
+        Ok(())
+    }
+
+    fn parse_quantifier(&mut self, node: RegexNode) -> Result<RegexNode, &'static str> {
+        let (min, max) = match self.peek() {
+            Some('*') => {
+                self.next_char();
+                (0, None)
+            }
+            Some('+') => {
+                self.next_char();
+                (1, None)
+            }
+            Some('?') => {
+                self.next_char();
+                (0, Some(1))
+            }
+            Some('{') => {
+                self.next_char();
+                let mut min_val = 0usize;
+                let mut has_min = false;
+                while let Some(c) = self.peek() {
+                    if let Some(d) = c.to_digit(10) {
+                        has_min = true;
+                        min_val = min_val.saturating_mul(10).saturating_add(d as usize);
+                        self.next_char();
+                    } else {
+                        break;
+                    }
+                }
+                if !has_min {
+                    return Err("Illegal repetition quantifier in regex");
+                }
+                let max_val = if self.peek() == Some(',') {
+                    self.next_char();
+                    if self.peek() == Some('}') {
+                        None
+                    } else {
+                        let mut mv = 0usize;
+                        let mut has_max = false;
+                        while let Some(c) = self.peek() {
+                            if let Some(d) = c.to_digit(10) {
+                                has_max = true;
+                                mv = mv.saturating_mul(10).saturating_add(d as usize);
+                                self.next_char();
+                            } else {
+                                break;
+                            }
+                        }
+                        if !has_max || mv < min_val {
+                            return Err("Illegal repetition range in regex");
+                        }
+                        Some(mv)
+                    }
+                } else {
+                    Some(min_val)
+                };
+                if self.next_char() != Some('}') {
+                    return Err("Unclosed '{' quantifier in regex");
+                }
+                (min_val, max_val)
+            }
+            _ => return Ok(node),
+        };
+        let lazy = if self.peek() == Some('?') {
+            self.next_char();
+            true
+        } else {
+            false
+        };
+        Ok(RegexNode::Repeat {
+            node: alloc::boxed::Box::new(node),
+            min,
+            max,
+            lazy,
+        })
+    }
+}
+
+struct RegexExecCtx<'a> {
+    chars: &'a [char],
+    flags: i32,
+    steps: usize,
+    groups: Vec<Option<(usize, usize)>>,
+}
+
+fn regex_chars_equal(a: char, b: char, case_insensitive: bool) -> bool {
+    if a == b {
+        return true;
+    }
+    if !case_insensitive {
+        return false;
+    }
+    a.to_ascii_lowercase() == b.to_ascii_lowercase()
+}
+
+fn regex_atom_matches(atom: &RegexAtom, c: char, flags: i32) -> bool {
+    let ci = (flags & REGEX_FLAG_CASE_INSENSITIVE) != 0;
+    let dotall = (flags & REGEX_FLAG_DOTALL) != 0;
+    match atom {
+        RegexAtom::Any => dotall || (c != '\n' && c != '\r'),
+        RegexAtom::Literal(lit) => regex_chars_equal(c, *lit, ci),
+        RegexAtom::Builtin { negated, kind } => {
+            let m = kind.matches(c);
+            if *negated { !m } else { m }
+        }
+        RegexAtom::Class { negated, items } => {
+            let matched = items.iter().any(|item| match item {
+                RegexClassItem::Char(ch) => regex_chars_equal(c, *ch, ci),
+                RegexClassItem::Range(lo, hi) => {
+                    if ci {
+                        let cl = c.to_ascii_lowercase();
+                        let lol = lo.to_ascii_lowercase();
+                        let hil = hi.to_ascii_lowercase();
+                        (c >= *lo && c <= *hi) || (cl >= lol && cl <= hil)
+                    } else {
+                        c >= *lo && c <= *hi
+                    }
+                }
+                RegexClassItem::Builtin(b) => b.matches(c),
+            });
+            if *negated { !matched } else { matched }
+        }
+    }
+}
+
+fn regex_is_word_char(c: Option<char>) -> bool {
+    c.is_some_and(|ch| RegexBuiltin::Word.matches(ch))
+}
+
+fn regex_exec_seq(
+    items: &[RegexNode],
+    pos: usize,
+    ctx: &mut RegexExecCtx<'_>,
+    cont: &dyn Fn(&mut RegexExecCtx<'_>, usize) -> Option<usize>,
+) -> Option<usize> {
+    if items.is_empty() {
+        return cont(ctx, pos);
+    }
+    regex_exec_node(&items[0], pos, ctx, &|c2, next_pos| {
+        regex_exec_seq(&items[1..], next_pos, c2, cont)
+    })
+}
+
+fn regex_exec_repeat(
+    node: &RegexNode,
+    count: usize,
+    min: usize,
+    max: Option<usize>,
+    lazy: bool,
+    pos: usize,
+    ctx: &mut RegexExecCtx<'_>,
+    cont: &dyn Fn(&mut RegexExecCtx<'_>, usize) -> Option<usize>,
+) -> Option<usize> {
+    ctx.steps += 1;
+    if ctx.steps > REGEX_MAX_STEPS {
+        return None;
+    }
+    if count < min {
+        return regex_exec_node(node, pos, ctx, &|c2, next_pos| {
+            regex_exec_repeat(node, count + 1, min, max, lazy, next_pos, c2, cont)
+        });
+    }
+    if max.is_some_and(|m| count >= m) {
+        return cont(ctx, pos);
+    }
+    if lazy {
+        let saved = ctx.groups.clone();
+        if let Some(end) = cont(ctx, pos) {
+            return Some(end);
+        }
+        ctx.groups = saved;
+        regex_exec_node(node, pos, ctx, &|c2, next_pos| {
+            if next_pos == pos {
+                cont(c2, next_pos)
+            } else {
+                regex_exec_repeat(node, count + 1, min, max, lazy, next_pos, c2, cont)
+            }
+        })
+    } else {
+        let saved = ctx.groups.clone();
+        if let Some(end) = regex_exec_node(node, pos, ctx, &|c2, next_pos| {
+            if next_pos == pos {
+                cont(c2, next_pos)
+            } else {
+                regex_exec_repeat(node, count + 1, min, max, lazy, next_pos, c2, cont)
+            }
+        }) {
+            return Some(end);
+        }
+        ctx.groups = saved;
+        cont(ctx, pos)
+    }
+}
+
+fn regex_exec_node(
+    node: &RegexNode,
+    pos: usize,
+    ctx: &mut RegexExecCtx<'_>,
+    cont: &dyn Fn(&mut RegexExecCtx<'_>, usize) -> Option<usize>,
+) -> Option<usize> {
+    ctx.steps += 1;
+    if ctx.steps > REGEX_MAX_STEPS {
+        return None;
+    }
+    match node {
+        RegexNode::Empty => cont(ctx, pos),
+        RegexNode::Seq(items) => regex_exec_seq(items, pos, ctx, cont),
+        RegexNode::Alt(branches) => {
+            let saved = ctx.groups.clone();
+            for b in branches {
+                if let Some(end) = regex_exec_node(b, pos, ctx, cont) {
+                    return Some(end);
+                }
+                ctx.groups = saved.clone();
+            }
+            None
+        }
+        RegexNode::Group { index, inner } => {
+            let idx = *index;
+            let saved = if idx > 0 { ctx.groups.get(idx).copied().flatten() } else { None };
+            let res = regex_exec_node(inner, pos, ctx, &|c2, end_pos| {
+                if idx > 0 && idx < c2.groups.len() {
+                    c2.groups[idx] = Some((pos, end_pos));
+                }
+                cont(c2, end_pos)
+            });
+            if res.is_none() && idx > 0 && idx < ctx.groups.len() {
+                ctx.groups[idx] = saved;
+            }
+            res
+        }
+        RegexNode::AnchorStart => {
+            let ok = pos == 0
+                || ((ctx.flags & REGEX_FLAG_MULTILINE) != 0
+                    && pos > 0
+                    && ctx.chars[pos - 1] == '\n');
+            if ok { cont(ctx, pos) } else { None }
+        }
+        RegexNode::AnchorEnd => {
+            let ok = pos == ctx.chars.len()
+                || ((ctx.flags & REGEX_FLAG_MULTILINE) != 0
+                    && pos < ctx.chars.len()
+                    && ctx.chars[pos] == '\n');
+            if ok { cont(ctx, pos) } else { None }
+        }
+        RegexNode::WordBoundary { negated } => {
+            let prev_w = regex_is_word_char(pos.checked_sub(1).and_then(|i| ctx.chars.get(i).copied()));
+            let cur_w = regex_is_word_char(ctx.chars.get(pos).copied());
+            let is_boundary = prev_w != cur_w;
+            if is_boundary != *negated { cont(ctx, pos) } else { None }
+        }
+        RegexNode::Repeat { node, min, max, lazy } => {
+            regex_exec_repeat(node, 0, *min, *max, *lazy, pos, ctx, cont)
+        }
+        RegexNode::Atom(atom) => {
+            if let Some(&c) = ctx.chars.get(pos) {
+                if regex_atom_matches(atom, c, ctx.flags) {
+                    return cont(ctx, pos + 1);
+                }
+            }
+            None
+        }
+    }
+}
+
+fn regex_char_offsets(input: &str) -> (Vec<char>, Vec<usize>) {
+    let mut chars = Vec::new();
+    let mut offsets = Vec::new();
+    for (byte_idx, ch) in input.char_indices() {
+        chars.push(ch);
+        offsets.push(byte_idx);
+    }
+    offsets.push(input.len());
+    (chars, offsets)
+}
+
+fn regex_match_at(
+    ast: &RegexNode,
+    group_count: usize,
+    chars: &[char],
+    flags: i32,
+    start: usize,
+    require_full: bool,
+) -> Option<(usize, Vec<Option<(usize, usize)>>)> {
+    let mut ctx = RegexExecCtx {
+        chars,
+        flags,
+        steps: 0,
+        groups: alloc::vec![None; group_count + 1],
+    };
+    let end = regex_exec_node(ast, start, &mut ctx, &|c2, end_pos| {
+        if require_full && end_pos != c2.chars.len() {
+            None
+        } else {
+            Some(end_pos)
+        }
+    })?;
+    ctx.groups[0] = Some((start, end));
+    Some((end, ctx.groups))
+}
+
+fn regex_find_from(
+    ast: &RegexNode,
+    group_count: usize,
+    chars: &[char],
+    flags: i32,
+    start: usize,
+) -> Option<(usize, usize, Vec<Option<(usize, usize)>>)> {
+    for pos in start..=chars.len() {
+        if let Some((end, groups)) = regex_match_at(ast, group_count, chars, flags, pos, false) {
+            return Some((pos, end, groups));
+        }
+    }
+    None
+}
+
+fn regex_expand_replacement(
+    replacement: &str,
+    input: &str,
+    offsets: &[usize],
+    groups: &[Option<(usize, usize)>],
+) -> String {
+    let mut out = String::new();
+    let mut chars = replacement.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else if c == '$' {
+            if let Some(&d) = chars.peek() {
+                if let Some(mut idx) = d.to_digit(10).map(|v| v as usize) {
+                    chars.next();
+                    while let Some(&d2) = chars.peek() {
+                        if let Some(digit) = d2.to_digit(10) {
+                            let cand = idx * 10 + digit as usize;
+                            if cand < groups.len() {
+                                idx = cand;
+                                chars.next();
+                            } else {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Some(Some((gs, ge))) = groups.get(idx).copied() {
+                        if let (Some(&bs), Some(&be)) = (offsets.get(gs), offsets.get(ge)) {
+                            out.push_str(&input[bs..be]);
+                        }
+                    }
+                    continue;
+                }
+            }
+            out.push('$');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn regex_replace(
+    ast: &RegexNode,
+    group_count: usize,
+    input: &str,
+    replacement: &str,
+    flags: i32,
+    first_only: bool,
+) -> String {
+    let (chars, offsets) = regex_char_offsets(input);
+    let mut out = String::new();
+    let mut last_char = 0usize;
+    let mut search_from = 0usize;
+    while search_from <= chars.len() {
+        let Some((ms, me, groups)) = regex_find_from(ast, group_count, &chars, flags, search_from) else {
+            break;
+        };
+        out.push_str(&input[offsets[last_char]..offsets[ms]]);
+        out.push_str(&regex_expand_replacement(replacement, input, &offsets, &groups));
+        last_char = me;
+        if first_only {
+            break;
+        }
+        if me == ms {
+            if me >= chars.len() {
+                break;
+            }
+            out.push(chars[me]);
+            last_char = me + 1;
+            search_from = me + 1;
+        } else {
+            search_from = me;
+        }
+    }
+    out.push_str(&input[offsets[last_char]..]);
+    out
+}
+
+fn regex_split(
+    ast: &RegexNode,
+    group_count: usize,
+    input: &str,
+    flags: i32,
+    limit: i32,
+) -> Vec<String> {
+    let (chars, offsets) = regex_char_offsets(input);
+    let mut parts = Vec::new();
+    let mut last_char = 0usize;
+    let mut search_from = 0usize;
+    let match_limited = limit > 0;
+    while search_from <= chars.len() {
+        if match_limited && parts.len() + 1 >= limit as usize {
+            break;
+        }
+        let Some((ms, me, _)) = regex_find_from(ast, group_count, &chars, flags, search_from) else {
+            break;
+        };
+        if last_char == 0 && ms == 0 && me == 0 && !chars.is_empty() {
+            // Java Pattern.split skips an initial zero-width match when input is non-empty.
+            search_from = 1;
+            continue;
+        }
+        parts.push(String::from(&input[offsets[last_char]..offsets[ms]]));
+        last_char = me;
+        search_from = if me == ms { me + 1 } else { me };
+    }
+    if last_char == 0 && parts.is_empty() {
+        parts.push(String::from(input));
+        return parts;
+    }
+    parts.push(String::from(&input[offsets[last_char]..]));
     if limit == 0 {
         while parts.len() > 1 && parts.last().is_some_and(|p| p.is_empty()) {
             parts.pop();
@@ -2868,6 +3641,11 @@ impl DalvikVmState {
                             queue.push(*target);
                         }
                     }
+                    ObjectPayload::RegexMatcher { pattern_id, .. } => {
+                        if *pattern_id > 0 && *pattern_id < self.next_object_id && marked.insert(*pattern_id) {
+                            queue.push(*pattern_id);
+                        }
+                    }
                     ObjectPayload::Iterator { items, .. } => {
                         for item in items {
                             if *item > 0 && *item < self.next_object_id && marked.insert(*item) {
@@ -3262,6 +4040,20 @@ impl DalvikVmState {
         }
         self.main_looper_obj_id = Some(id);
         Ok(id)
+    }
+
+    /// Returns the `Landroid/os/Looper;` object ID bound to `self.current_thread_id`, or `0` if none exists.
+    fn current_thread_looper_id(&mut self) -> Result<u32, DalvikVmError> {
+        if self.current_thread_id == 1 {
+            self.ensure_main_looper_object()
+        } else {
+            Ok(self
+                .objects
+                .iter()
+                .find(|o| matches!(o.payload, ObjectPayload::Looper { thread_id } if thread_id == self.current_thread_id))
+                .map(|o| o.id)
+                .unwrap_or(0))
+        }
     }
 
     fn resolve_thread_id_from_obj(&self, obj_id: u32) -> Option<u64> {
@@ -12896,6 +13688,354 @@ impl DalvikVmState {
                 }
                 _ => Err(DalvikVmError::UnsupportedFrameworkApi),
             },
+            "java/util/regex/Pattern" => match method_name {
+                "compile" => {
+                    let pat_id = arg_values.first().copied().unwrap_or(0);
+                    if pat_id == 0 {
+                        return Err(self.throw_npe(Some("Null pattern in Pattern.compile")));
+                    }
+                    let pattern = self.resolve_view_string_arg(dex, arg_registers, arg_values, 0);
+                    let flags = arg_values.get(1).copied().unwrap_or(0) as i32;
+                    if let Err(msg) = RegexParser::new(&pattern).parse() {
+                        return Err(self.throw_exception("Ljava/util/regex/PatternSyntaxException;", Some(msg)));
+                    }
+                    let obj_id = self.allocate_object("Ljava/util/regex/Pattern;")?;
+                    if let Ok(obj) = self.get_object_mut(obj_id) {
+                        obj.payload = ObjectPayload::RegexPattern { pattern, flags };
+                    }
+                    self.last_return_value = obj_id;
+                    self.last_return_string = None;
+                    Ok(obj_id)
+                }
+                "matcher" => {
+                    let receiver_id = arg_values.first().copied().unwrap_or(0);
+                    if receiver_id == 0 {
+                        return Err(self.throw_npe(Some("Null Pattern in Pattern.matcher")));
+                    }
+                    let input_id = arg_values.get(1).copied().unwrap_or(0);
+                    if input_id == 0 {
+                        return Err(self.throw_npe(Some("Null input in Pattern.matcher")));
+                    }
+                    let input = self.resolve_view_string_arg(dex, arg_registers, arg_values, 1);
+                    let (pattern, flags) = match &self.get_object(receiver_id)?.payload {
+                        ObjectPayload::RegexPattern { pattern, flags } => (pattern.clone(), *flags),
+                        _ => return Err(DalvikVmError::UnsupportedFrameworkApi),
+                    };
+                    let m_id = self.allocate_object("Ljava/util/regex/Matcher;")?;
+                    if let Ok(obj) = self.get_object_mut(m_id) {
+                        obj.payload = ObjectPayload::RegexMatcher {
+                            pattern_id: receiver_id,
+                            pattern,
+                            flags,
+                            input,
+                            cursor: 0,
+                            last_match: None,
+                            groups: Vec::new(),
+                        };
+                    }
+                    self.last_return_value = m_id;
+                    self.last_return_string = None;
+                    Ok(m_id)
+                }
+                "pattern" | "toString" => {
+                    let receiver_id = arg_values.first().copied().unwrap_or(0);
+                    if receiver_id == 0 {
+                        return Err(self.throw_npe(Some("Null Pattern in Pattern.pattern")));
+                    }
+                    let pattern = match &self.get_object(receiver_id)?.payload {
+                        ObjectPayload::RegexPattern { pattern, .. } => pattern.clone(),
+                        _ => return Err(DalvikVmError::UnsupportedFrameworkApi),
+                    };
+                    let sid = self.allocate_string(&pattern)?;
+                    self.last_return_value = sid;
+                    self.last_return_string = Some(pattern);
+                    Ok(sid)
+                }
+                "flags" => {
+                    let receiver_id = arg_values.first().copied().unwrap_or(0);
+                    if receiver_id == 0 {
+                        return Err(self.throw_npe(Some("Null Pattern in Pattern.flags")));
+                    }
+                    let flags = match &self.get_object(receiver_id)?.payload {
+                        ObjectPayload::RegexPattern { flags, .. } => *flags as u32,
+                        _ => return Err(DalvikVmError::UnsupportedFrameworkApi),
+                    };
+                    self.last_return_value = flags;
+                    self.last_return_string = None;
+                    Ok(flags)
+                }
+                "split" => {
+                    let receiver_id = arg_values.first().copied().unwrap_or(0);
+                    if receiver_id == 0 {
+                        return Err(self.throw_npe(Some("Null Pattern in Pattern.split")));
+                    }
+                    let input_id = arg_values.get(1).copied().unwrap_or(0);
+                    if input_id == 0 {
+                        return Err(self.throw_npe(Some("Null input in Pattern.split")));
+                    }
+                    let input = self.resolve_view_string_arg(dex, arg_registers, arg_values, 1);
+                    let limit = arg_values.get(2).copied().unwrap_or(0) as i32;
+                    let (pattern, flags) = match &self.get_object(receiver_id)?.payload {
+                        ObjectPayload::RegexPattern { pattern, flags } => (pattern.clone(), *flags),
+                        _ => return Err(DalvikVmError::UnsupportedFrameworkApi),
+                    };
+                    let (ast, gc) = RegexParser::new(&pattern)
+                        .parse()
+                        .map_err(|msg| self.throw_exception("Ljava/util/regex/PatternSyntaxException;", Some(msg)))?;
+                    let parts = regex_split(&ast, gc, &input, flags, limit);
+                    let arr_id = self.allocate_array("[Ljava/lang/String;", parts.len())?;
+                    let mut str_ids = Vec::with_capacity(parts.len());
+                    for p in &parts {
+                        str_ids.push(self.allocate_string(p)?);
+                    }
+                    if let Ok(arr_obj) = self.get_object_mut(arr_id) {
+                        arr_obj.array_elements = Some(str_ids);
+                    }
+                    self.last_return_value = arr_id;
+                    self.last_return_string = None;
+                    Ok(arr_id)
+                }
+                "matches" => {
+                    let pat_id = arg_values.first().copied().unwrap_or(0);
+                    let input_id = arg_values.get(1).copied().unwrap_or(0);
+                    if pat_id == 0 || input_id == 0 {
+                        return Err(self.throw_npe(Some("Null argument in Pattern.matches")));
+                    }
+                    let pattern = self.resolve_view_string_arg(dex, arg_registers, arg_values, 0);
+                    let input = self.resolve_view_string_arg(dex, arg_registers, arg_values, 1);
+                    let (ast, gc) = RegexParser::new(&pattern)
+                        .parse()
+                        .map_err(|msg| self.throw_exception("Ljava/util/regex/PatternSyntaxException;", Some(msg)))?;
+                    let (chars, _) = regex_char_offsets(&input);
+                    let res = u32::from(regex_match_at(&ast, gc, &chars, 0, 0, true).is_some());
+                    self.last_return_value = res;
+                    self.last_return_string = None;
+                    Ok(res)
+                }
+                "quote" => {
+                    let s_id = arg_values.first().copied().unwrap_or(0);
+                    if s_id == 0 {
+                        return Err(self.throw_npe(Some("Null argument in Pattern.quote")));
+                    }
+                    let raw = self.resolve_view_string_arg(dex, arg_registers, arg_values, 0);
+                    let mut out = String::from("\\Q");
+                    out.push_str(&raw.replace("\\E", "\\E\\\\E\\Q"));
+                    out.push_str("\\E");
+                    let sid = self.allocate_string(&out)?;
+                    self.last_return_value = sid;
+                    self.last_return_string = Some(out);
+                    Ok(sid)
+                }
+                _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+            },
+            "java/util/regex/Matcher" => {
+                let receiver_id = arg_values.first().copied().unwrap_or(0);
+                if receiver_id == 0 {
+                    return Err(self.throw_npe(Some("Null receiver in Matcher")));
+                }
+                match method_name {
+                    "pattern" => {
+                        let pid = match &self.get_object(receiver_id)?.payload {
+                            ObjectPayload::RegexMatcher { pattern_id, .. } => *pattern_id,
+                            _ => return Err(DalvikVmError::UnsupportedFrameworkApi),
+                        };
+                        self.last_return_value = pid;
+                        self.last_return_string = None;
+                        Ok(pid)
+                    }
+                    "matches" | "lookingAt" => {
+                        let (pattern, flags, input) = match &self.get_object(receiver_id)?.payload {
+                            ObjectPayload::RegexMatcher { pattern, flags, input, .. } => {
+                                (pattern.clone(), *flags, input.clone())
+                            }
+                            _ => return Err(DalvikVmError::UnsupportedFrameworkApi),
+                        };
+                        let (ast, gc) = RegexParser::new(&pattern)
+                            .parse()
+                            .map_err(|msg| self.throw_exception("Ljava/util/regex/PatternSyntaxException;", Some(msg)))?;
+                        let (chars, _) = regex_char_offsets(&input);
+                        let full = method_name == "matches";
+                        let found = regex_match_at(&ast, gc, &chars, flags, 0, full);
+                        let matched = found.is_some();
+                        if let Ok(obj) = self.get_object_mut(receiver_id) {
+                            if let ObjectPayload::RegexMatcher { cursor, last_match, groups, .. } = &mut obj.payload {
+                                match found {
+                                    Some((end, grps)) => {
+                                        *last_match = Some((0, end));
+                                        *cursor = if end == 0 { 1 } else { end };
+                                        *groups = grps;
+                                    }
+                                    None => {
+                                        *last_match = None;
+                                        *cursor = 0;
+                                        groups.clear();
+                                    }
+                                }
+                            }
+                        }
+                        let res = u32::from(matched);
+                        self.last_return_value = res;
+                        self.last_return_string = None;
+                        Ok(res)
+                    }
+                    "find" => {
+                        let explicit_start = if arg_values.len() > 1 {
+                            let s = arg_values[1] as i32;
+                            if s < 0 {
+                                return Err(self.throw_exception("Ljava/lang/IndexOutOfBoundsException;", Some("Negative start index in Matcher.find")));
+                            }
+                            Some(s as usize)
+                        } else {
+                            None
+                        };
+                        let (pattern, flags, input, cur_cursor) = match &self.get_object(receiver_id)?.payload {
+                            ObjectPayload::RegexMatcher { pattern, flags, input, cursor, .. } => {
+                                (pattern.clone(), *flags, input.clone(), *cursor)
+                            }
+                            _ => return Err(DalvikVmError::UnsupportedFrameworkApi),
+                        };
+                        let (chars, _) = regex_char_offsets(&input);
+                        if let Some(s) = explicit_start {
+                            if s > chars.len() {
+                                return Err(self.throw_exception("Ljava/lang/IndexOutOfBoundsException;", Some("Start index out of bounds in Matcher.find")));
+                            }
+                        }
+                        let start_pos = explicit_start.unwrap_or(cur_cursor);
+                        let (ast, gc) = RegexParser::new(&pattern)
+                            .parse()
+                            .map_err(|msg| self.throw_exception("Ljava/util/regex/PatternSyntaxException;", Some(msg)))?;
+                        let found = if start_pos <= chars.len() {
+                            regex_find_from(&ast, gc, &chars, flags, start_pos)
+                        } else {
+                            None
+                        };
+                        let matched = found.is_some();
+                        if let Ok(obj) = self.get_object_mut(receiver_id) {
+                            if let ObjectPayload::RegexMatcher { cursor, last_match, groups, .. } = &mut obj.payload {
+                                match found {
+                                    Some((ms, me, grps)) => {
+                                        *last_match = Some((ms, me));
+                                        *cursor = if me == ms { me + 1 } else { me };
+                                        *groups = grps;
+                                    }
+                                    None => {
+                                        *last_match = None;
+                                        *cursor = chars.len() + 1;
+                                        groups.clear();
+                                    }
+                                }
+                            }
+                        }
+                        let res = u32::from(matched);
+                        self.last_return_value = res;
+                        self.last_return_string = None;
+                        Ok(res)
+                    }
+                    "start" | "end" => {
+                        let group_idx = arg_values.get(1).copied().unwrap_or(0) as usize;
+                        let (last_match, groups) = match &self.get_object(receiver_id)?.payload {
+                            ObjectPayload::RegexMatcher { last_match, groups, .. } => (*last_match, groups.clone()),
+                            _ => return Err(DalvikVmError::UnsupportedFrameworkApi),
+                        };
+                        if last_match.is_none() {
+                            return Err(self.throw_exception("Ljava/lang/IllegalStateException;", Some("No match found")));
+                        }
+                        if group_idx >= groups.len() {
+                            return Err(self.throw_exception("Ljava/lang/IndexOutOfBoundsException;", Some("No group")));
+                        }
+                        let val = groups[group_idx]
+                            .map(|(s, e)| if method_name == "start" { s as u32 } else { e as u32 })
+                            .unwrap_or((-1i32) as u32);
+                        self.last_return_value = val;
+                        self.last_return_string = None;
+                        Ok(val)
+                    }
+                    "group" => {
+                        let group_idx = arg_values.get(1).copied().unwrap_or(0) as usize;
+                        let (input, last_match, groups) = match &self.get_object(receiver_id)?.payload {
+                            ObjectPayload::RegexMatcher { input, last_match, groups, .. } => {
+                                (input.clone(), *last_match, groups.clone())
+                            }
+                            _ => return Err(DalvikVmError::UnsupportedFrameworkApi),
+                        };
+                        if last_match.is_none() {
+                            return Err(self.throw_exception("Ljava/lang/IllegalStateException;", Some("No match found")));
+                        }
+                        if group_idx >= groups.len() {
+                            return Err(self.throw_exception("Ljava/lang/IndexOutOfBoundsException;", Some("No group")));
+                        }
+                        if let Some((gs, ge)) = groups[group_idx] {
+                            let (_, offsets) = regex_char_offsets(&input);
+                            let sub = String::from(&input[offsets[gs]..offsets[ge]]);
+                            let sid = self.allocate_string(&sub)?;
+                            self.last_return_value = sid;
+                            self.last_return_string = Some(sub);
+                            Ok(sid)
+                        } else {
+                            self.last_return_value = 0;
+                            self.last_return_string = None;
+                            Ok(0)
+                        }
+                    }
+                    "groupCount" => {
+                        let pattern = match &self.get_object(receiver_id)?.payload {
+                            ObjectPayload::RegexMatcher { pattern, .. } => pattern.clone(),
+                            _ => return Err(DalvikVmError::UnsupportedFrameworkApi),
+                        };
+                        let (_, gc) = RegexParser::new(&pattern)
+                            .parse()
+                            .map_err(|msg| self.throw_exception("Ljava/util/regex/PatternSyntaxException;", Some(msg)))?;
+                        self.last_return_value = gc as u32;
+                        self.last_return_string = None;
+                        Ok(gc as u32)
+                    }
+                    "replaceAll" | "replaceFirst" => {
+                        let rep_id = arg_values.get(1).copied().unwrap_or(0);
+                        if rep_id == 0 {
+                            return Err(self.throw_npe(Some("Null replacement in Matcher.replace")));
+                        }
+                        let rep = self.resolve_view_string_arg(dex, arg_registers, arg_values, 1);
+                        let (pattern, flags, input) = match &self.get_object(receiver_id)?.payload {
+                            ObjectPayload::RegexMatcher { pattern, flags, input, .. } => {
+                                (pattern.clone(), *flags, input.clone())
+                            }
+                            _ => return Err(DalvikVmError::UnsupportedFrameworkApi),
+                        };
+                        let (ast, gc) = RegexParser::new(&pattern)
+                            .parse()
+                            .map_err(|msg| self.throw_exception("Ljava/util/regex/PatternSyntaxException;", Some(msg)))?;
+                        let replaced = regex_replace(&ast, gc, &input, &rep, flags, method_name == "replaceFirst");
+                        let sid = self.allocate_string(&replaced)?;
+                        self.last_return_value = sid;
+                        self.last_return_string = Some(replaced);
+                        Ok(sid)
+                    }
+                    "reset" => {
+                        let new_input = if arg_values.len() > 1 {
+                            if arg_values[1] == 0 {
+                                return Err(self.throw_npe(Some("Null input in Matcher.reset")));
+                            }
+                            Some(self.resolve_view_string_arg(dex, arg_registers, arg_values, 1))
+                        } else {
+                            None
+                        };
+                        if let Ok(obj) = self.get_object_mut(receiver_id) {
+                            if let ObjectPayload::RegexMatcher { input, cursor, last_match, groups, .. } = &mut obj.payload {
+                                if let Some(inp) = new_input {
+                                    *input = inp;
+                                }
+                                *cursor = 0;
+                                *last_match = None;
+                                groups.clear();
+                            }
+                        }
+                        self.last_return_value = receiver_id;
+                        self.last_return_string = None;
+                        Ok(receiver_id)
+                    }
+                    _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+                }
+            },
             "android/content/res/Resources$Theme" => match method_name {
                 "applyStyle" | "setTo" | "resolveAttribute" => {
                     self.last_return_value = 0;
@@ -13223,15 +14363,7 @@ impl DalvikVmState {
                     Ok(id)
                 }
                 "myLooper" => {
-                    let id = if self.current_thread_id == 1 {
-                        self.ensure_main_looper_object()?
-                    } else {
-                        self.objects
-                            .iter()
-                            .find(|o| matches!(o.payload, ObjectPayload::Looper { thread_id } if thread_id == self.current_thread_id))
-                            .map(|o| o.id)
-                            .unwrap_or(0)
-                    };
+                    let id = self.current_thread_looper_id()?;
                     self.last_return_value = id;
                     self.last_return_string = None;
                     Ok(id)
@@ -13254,6 +14386,30 @@ impl DalvikVmState {
                     self.last_return_value = 0;
                     self.last_return_string = None;
                     Ok(0)
+                }
+                "prepareMainLooper" => {
+                    self.ensure_main_looper_object()?;
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+                "isCurrentThread" => {
+                    let receiver_id = arg_values.first().copied().unwrap_or(0);
+                    if receiver_id == 0 {
+                        return Err(self.throw_npe(Some("Null Looper in isCurrentThread")));
+                    }
+                    let is_current = self
+                        .get_object(receiver_id)
+                        .ok()
+                        .and_then(|o| match o.payload {
+                            ObjectPayload::Looper { thread_id } => Some(thread_id == self.current_thread_id),
+                            _ => None,
+                        })
+                        .unwrap_or(false);
+                    let res = u32::from(is_current);
+                    self.last_return_value = res;
+                    self.last_return_string = None;
+                    Ok(res)
                 }
                 "getThread" => {
                     let receiver_id = arg_values.first().copied().unwrap_or(0);
@@ -13279,7 +14435,38 @@ impl DalvikVmState {
                 let receiver_id = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
                 match method_name {
                     "<init>" => {
-                        let looper_id = arg_values.get(1).copied().unwrap_or(0);
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in Handler.<init>")));
+                        }
+                        let looper_id = match self.current_invoke_proto.as_deref() {
+                            Some(proto) if proto.starts_with("(Landroid/os/Looper;") => {
+                                let explicit = arg_values.get(1).copied().unwrap_or(0);
+                                if explicit == 0 {
+                                    return Err(self.throw_npe(Some("Null Looper in Handler.<init>")));
+                                }
+                                explicit
+                            }
+                            Some(_) => self.current_thread_looper_id()?,
+                            None => {
+                                let candidate = arg_values.get(1).copied().unwrap_or(0);
+                                if candidate != 0
+                                    && self.get_object(candidate).ok().is_some_and(|o| {
+                                        matches!(o.payload, ObjectPayload::Looper { .. })
+                                            || o.class_descriptor == "Landroid/os/Looper;"
+                                    })
+                                {
+                                    candidate
+                                } else {
+                                    self.current_thread_looper_id()?
+                                }
+                            }
+                        };
+                        if looper_id == 0 {
+                            return Err(self.throw_exception(
+                                "Ljava/lang/RuntimeException;",
+                                Some("Can't create handler inside thread that has not called Looper.prepare()"),
+                            ));
+                        }
                         if let Ok(obj) = self.get_object_mut(receiver_id) {
                             obj.payload = ObjectPayload::Handler { looper_id };
                         }
@@ -21201,6 +22388,230 @@ mod tests {
 
         vm.dispatch_framework_method(&dex, "Landroid/app/NotificationManager;", "cancel", &[0, 1], &[nm, 7]).unwrap();
         assert!(vm.posted_notifications.is_empty());
+    }
+
+    #[test]
+    fn looper_main_thread_identity_and_handler_default_constructor() {
+        let dex_bytes = create_test_dex("Lorg/interos/Main;", "onCreate", "ok");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+
+        // Case A: Thread.currentThread() called before Looper.getMainLooper().getThread()
+        let mut vm = DalvikVmState::new();
+        let current_thread = vm
+            .dispatch_framework_method(&dex, "Ljava/lang/Thread;", "currentThread", &[], &[])
+            .unwrap();
+        let main_looper = vm
+            .dispatch_framework_method(&dex, "Landroid/os/Looper;", "getMainLooper", &[], &[])
+            .unwrap();
+        let looper_thread = vm
+            .dispatch_framework_method(&dex, "Landroid/os/Looper;", "getThread", &[0], &[main_looper])
+            .unwrap();
+        assert_ne!(current_thread, 0);
+        assert_ne!(main_looper, 0);
+        assert_eq!(looper_thread, current_thread);
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/os/Looper;", "myLooper", &[], &[]).unwrap(),
+            main_looper
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/os/Looper;", "isCurrentThread", &[0], &[main_looper]).unwrap(),
+            1
+        );
+
+        // Case B: Looper.getMainLooper().getThread() called before Thread.currentThread()
+        let mut vm2 = DalvikVmState::new();
+        let ml2 = vm2
+            .dispatch_framework_method(&dex, "Landroid/os/Looper;", "getMainLooper", &[], &[])
+            .unwrap();
+        let lt2 = vm2
+            .dispatch_framework_method(&dex, "Landroid/os/Looper;", "getThread", &[0], &[ml2])
+            .unwrap();
+        let ct2 = vm2
+            .dispatch_framework_method(&dex, "Ljava/lang/Thread;", "currentThread", &[], &[])
+            .unwrap();
+        assert_eq!(lt2, ct2);
+
+        // Default 0-arg Handler() and Handler(Callback) bind to current thread's myLooper()
+        let h_default = vm.allocate_object("Landroid/os/Handler;").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/os/Handler;", "<init>", &[0], &[h_default])
+            .unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/os/Handler;", "getLooper", &[0], &[h_default]).unwrap(),
+            main_looper
+        );
+
+        let cb = vm.allocate_object("Ljava/lang/Object;").unwrap();
+        let h_cb = vm.allocate_object("Landroid/os/Handler;").unwrap();
+        vm.current_invoke_proto = Some(String::from("(Landroid/os/Handler$Callback;)V"));
+        vm.dispatch_framework_method(&dex, "Landroid/os/Handler;", "<init>", &[0, 1], &[h_cb, cb])
+            .unwrap();
+        vm.current_invoke_proto = None;
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/os/Handler;", "getLooper", &[0], &[h_cb]).unwrap(),
+            main_looper
+        );
+
+        // Survives GC with canonical IDs intact
+        vm.gc_mark_and_sweep();
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/os/Looper;", "getThread", &[0], &[main_looper]).unwrap(),
+            vm.dispatch_framework_method(&dex, "Ljava/lang/Thread;", "currentThread", &[], &[]).unwrap()
+        );
+
+        // Background thread: Handler() fails before Looper.prepare(), binds after Looper.prepare()
+        vm.spawn_thread(2, "worker-1");
+        vm.current_thread_id = 2;
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/os/Looper;", "isCurrentThread", &[0], &[main_looper]).unwrap(),
+            0
+        );
+        let h_unprepared = vm.allocate_object("Landroid/os/Handler;").unwrap();
+        assert!(vm
+            .dispatch_framework_method(&dex, "Landroid/os/Handler;", "<init>", &[0], &[h_unprepared])
+            .is_err());
+
+        vm.dispatch_framework_method(&dex, "Landroid/os/Looper;", "prepare", &[], &[]).unwrap();
+        let bg_looper = vm
+            .dispatch_framework_method(&dex, "Landroid/os/Looper;", "myLooper", &[], &[])
+            .unwrap();
+        assert_ne!(bg_looper, 0);
+        assert_ne!(bg_looper, main_looper);
+        let bg_looper_thread = vm
+            .dispatch_framework_method(&dex, "Landroid/os/Looper;", "getThread", &[0], &[bg_looper])
+            .unwrap();
+        let bg_current_thread = vm
+            .dispatch_framework_method(&dex, "Ljava/lang/Thread;", "currentThread", &[], &[])
+            .unwrap();
+        assert_eq!(bg_looper_thread, bg_current_thread);
+        let h_bg = vm.allocate_object("Landroid/os/Handler;").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/os/Handler;", "<init>", &[0], &[h_bg])
+            .unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/os/Handler;", "getLooper", &[0], &[h_bg]).unwrap(),
+            bg_looper
+        );
+    }
+
+    #[test]
+    fn regex_pattern_and_matcher_apis() {
+        let dex_bytes = create_test_dex("Lorg/interos/Main;", "onCreate", "ok");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+        let mut vm = DalvikVmState::new();
+
+        // 1. Combining diacritical marks pattern used by Fossify Commons ConstantsKt
+        let diacritics_pat_s = vm.allocate_string("\\p{InCombiningDiacriticalMarks}+").unwrap();
+        let diacritics_pat = vm
+            .dispatch_framework_method(&dex, "Ljava/util/regex/Pattern;", "compile", &[0], &[diacritics_pat_s])
+            .unwrap();
+        let decomposed = vm.allocate_string("Caf\u{0065}\u{0301} na\u{0069}\u{0308}ve").unwrap();
+        let diacritics_matcher = vm
+            .dispatch_framework_method(&dex, "Ljava/util/regex/Pattern;", "matcher", &[0, 1], &[diacritics_pat, decomposed])
+            .unwrap();
+        let empty_s = vm.allocate_string("").unwrap();
+        let stripped_id = vm
+            .dispatch_framework_method(&dex, "Ljava/util/regex/Matcher;", "replaceAll", &[0, 1], &[diacritics_matcher, empty_s])
+            .unwrap();
+        assert_eq!(vm.get_string_payload(stripped_id).as_deref(), Some("Cafe naive"));
+
+        // 2. Capture groups, case-insensitive flag, matches(), start/end/group
+        let pat_s = vm.allocate_string("([a-z]+)-(\\d+)").unwrap();
+        let pat = vm
+            .dispatch_framework_method(&dex, "Ljava/util/regex/Pattern;", "compile", &[0, 1], &[pat_s, 2])
+            .unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/util/regex/Pattern;", "flags", &[0], &[pat]).unwrap(),
+            2
+        );
+        let input_s = vm.allocate_string("Item-42").unwrap();
+        let matcher = vm
+            .dispatch_framework_method(&dex, "Ljava/util/regex/Pattern;", "matcher", &[0, 1], &[pat, input_s])
+            .unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/util/regex/Matcher;", "groupCount", &[0], &[matcher]).unwrap(),
+            2
+        );
+        assert!(vm
+            .dispatch_framework_method(&dex, "Ljava/util/regex/Matcher;", "group", &[0], &[matcher])
+            .is_err());
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/util/regex/Matcher;", "matches", &[0], &[matcher]).unwrap(),
+            1
+        );
+        let g1 = vm
+            .dispatch_framework_method(&dex, "Ljava/util/regex/Matcher;", "group", &[0, 1], &[matcher, 1])
+            .unwrap();
+        let g2 = vm
+            .dispatch_framework_method(&dex, "Ljava/util/regex/Matcher;", "group", &[0, 1], &[matcher, 2])
+            .unwrap();
+        assert_eq!(vm.get_string_payload(g1).as_deref(), Some("Item"));
+        assert_eq!(vm.get_string_payload(g2).as_deref(), Some("42"));
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/util/regex/Matcher;", "start", &[0, 1], &[matcher, 2]).unwrap(),
+            5
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/util/regex/Matcher;", "end", &[0, 1], &[matcher, 2]).unwrap(),
+            7
+        );
+
+        // 3. find() loop, reset(), replaceFirst(), split(), matches(), quote()
+        let multi_s = vm.allocate_string("foo-1 bar-22").unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/util/regex/Matcher;", "reset", &[0, 1], &[matcher, multi_s])
+            .unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/util/regex/Matcher;", "find", &[0], &[matcher]).unwrap(),
+            1
+        );
+        let m1 = vm
+            .dispatch_framework_method(&dex, "Ljava/util/regex/Matcher;", "group", &[0], &[matcher])
+            .unwrap();
+        assert_eq!(vm.get_string_payload(m1).as_deref(), Some("foo-1"));
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/util/regex/Matcher;", "find", &[0], &[matcher]).unwrap(),
+            1
+        );
+        let m2 = vm
+            .dispatch_framework_method(&dex, "Ljava/util/regex/Matcher;", "group", &[0], &[matcher])
+            .unwrap();
+        assert_eq!(vm.get_string_payload(m2).as_deref(), Some("bar-22"));
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/util/regex/Matcher;", "find", &[0], &[matcher]).unwrap(),
+            0
+        );
+
+        let rep_first_s = vm.allocate_string("[$1:$2]").unwrap();
+        let rf = vm
+            .dispatch_framework_method(&dex, "Ljava/util/regex/Matcher;", "replaceFirst", &[0, 1], &[matcher, rep_first_s])
+            .unwrap();
+        assert_eq!(vm.get_string_payload(rf).as_deref(), Some("[foo:1] bar-22"));
+
+        let sep_pat_s = vm.allocate_string(",\\s*").unwrap();
+        let sep_pat = vm
+            .dispatch_framework_method(&dex, "Ljava/util/regex/Pattern;", "compile", &[0], &[sep_pat_s])
+            .unwrap();
+        let csv_s = vm.allocate_string("a, b,c").unwrap();
+        let parts_arr = vm
+            .dispatch_framework_method(&dex, "Ljava/util/regex/Pattern;", "split", &[0, 1], &[sep_pat, csv_s])
+            .unwrap();
+        let elems = vm.get_object(parts_arr).unwrap().array_elements.clone().unwrap();
+        assert_eq!(elems.len(), 3);
+        assert_eq!(vm.get_string_payload(elems[0]).as_deref(), Some("a"));
+        assert_eq!(vm.get_string_payload(elems[1]).as_deref(), Some("b"));
+        assert_eq!(vm.get_string_payload(elems[2]).as_deref(), Some("c"));
+
+        // 4. Matcher.pattern() survives GC and invalid syntax throws PatternSyntaxException
+        vm.registers[0] = matcher;
+        vm.gc_mark_and_sweep();
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/util/regex/Matcher;", "pattern", &[0], &[matcher]).unwrap(),
+            pat
+        );
+
+        let bad_pat_s = vm.allocate_string("[unclosed").unwrap();
+        assert!(matches!(
+            vm.dispatch_framework_method(&dex, "Ljava/util/regex/Pattern;", "compile", &[0], &[bad_pat_s]),
+            Err(DalvikVmError::UnhandledException(_))
+        ));
     }
 }
 
