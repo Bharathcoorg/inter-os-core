@@ -8229,10 +8229,18 @@ fn run_installed_generation(
     // wider than this bound, so it is the widest piece the file can declare.
     let mut decode_buf = [0u8; tokenizer::MAX_PIECE_BYTES];
 
+    let kv_owner = resolve_kv_cache_owner(model_handle, sender_task_id);
     let is_cancelled = || {
+        if let Some(o) = kv_owner {
+            if !bound_user_unlocked(o.user_id) {
+                invalidate_resident_kv_cache();
+                return true;
+            }
+        }
         if ACTIVE_SESSION_CANCELLED.load(core::sync::atomic::Ordering::SeqCst) == session_id
             || with_broker_ledger(|l| l.is_cancelled(ledger_session_id))
         {
+            invalidate_resident_kv_cache_for_task(sender_task_id);
             return true;
         }
         let mut poll_buf = [0u8; 1024];
@@ -8248,6 +8256,7 @@ fn run_installed_generation(
                         let mut backend = NATIVE_GGUF_BACKEND.lock();
                         let _ = backend.cancel(bsid);
                     }
+                    invalidate_resident_kv_cache_for_task(sender_task_id);
                     let _ = std::log("[aid] cancellation requested via IPC during generation");
                     let mut cancel_tx = [0u8; 1024];
                     emit_inference_response(
@@ -8293,7 +8302,6 @@ fn run_installed_generation(
     let run_started_ms = std::get_ticks().unwrap_or(0);
     let mut first_token_ms: Option<u64> = None;
     let params = inference::SamplingParams::from_temperature(temperature);
-    let kv_owner = resolve_kv_cache_owner(model_handle, sender_task_id);
     let kv_unlocked_before = kv_owner.map(|o| bound_user_unlocked(o.user_id)).unwrap_or(false);
     let ran = match take_or_alloc_resident_kv_cache(kv_owner, kv_unlocked_before, &config) {
         Err(err) => Err(err),
@@ -8380,6 +8388,17 @@ fn run_installed_generation(
                 notice.number(count as u32);
                 notice.word(b" tokens, but decoding them through the file's own vocabulary produced no bytes. No answer was authored to stand in for them.");
                 reply_with_answer(sender_task_id, std::ai::STATUS_UNAVAILABLE, notice.finish(), tx_buf);
+            } else if !kv_owner.map(|o| bound_user_unlocked(o.user_id)).unwrap_or(false)
+                || is_cancelled()
+            {
+                generated_bytes.fill(0);
+                invalidate_resident_kv_cache();
+                reply_with_answer(
+                    sender_task_id,
+                    std::ai::STATUS_UNAVAILABLE,
+                    b"Generation refused: user session locked or revoked before delivery.",
+                    tx_buf,
+                );
             } else {
                 let _ = std::log("[aid] native transformer execution generated new tokens.");
                 reply_with_answer(sender_task_id, std::ai::STATUS_SUCCESS, generated_bytes.as_slice(), tx_buf);
