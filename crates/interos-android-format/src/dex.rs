@@ -9,6 +9,7 @@
 //! Inter OS executes Android bytecode in a capability-bounded sandbox
 //! without copying Linux kernel binders, Android ART internals, or ambient authority.
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -365,6 +366,7 @@ pub struct DexPackage {
     pub strings: Vec<String>,
     pub types: Vec<String>,
     pub methods: Vec<DexMethod>,
+    pub superclasses: BTreeMap<String, String>,
 }
 
 impl DexPackage {
@@ -540,6 +542,7 @@ impl DexPackage {
             return Err(DexError::UnexpectedEof);
         }
         let mut methods = Vec::new();
+        let mut superclasses = BTreeMap::new();
         // WHY dedup: N class_defs pointing at one shared class_data blob used
         // to decode that blob N times, multiplying records by N. A well-formed
         // DEX gives every class its own class_data_item, so a repeated offset
@@ -550,6 +553,16 @@ impl DexPackage {
             let offset_pos = class_defs_off + i * 32;
             if offset_pos + 32 > raw.len() {
                 break;
+            }
+            let class_idx = u32::from_le_bytes(raw[offset_pos..offset_pos + 4].try_into().unwrap()) as usize;
+            let superclass_idx = u32::from_le_bytes(raw[offset_pos + 8..offset_pos + 12].try_into().unwrap()) as usize;
+            if superclass_idx != u32::MAX as usize {
+                if let (Some(cls), Some(sup)) = (types.get(class_idx), types.get(superclass_idx)) {
+                    if !superclasses.contains_key(cls) {
+                        charge_string_bytes(&mut string_budget, cls.len() + sup.len())?;
+                        superclasses.insert(cls.clone(), sup.clone());
+                    }
+                }
             }
             let class_data_off = u32::from_le_bytes(raw[offset_pos + 24..offset_pos + 28].try_into().unwrap()) as usize;
             if class_data_off == 0 || class_data_off >= raw.len() {
@@ -678,7 +691,13 @@ impl DexPackage {
             strings,
             types,
             methods,
+            superclasses,
         })
+    }
+
+    /// Returns the superclass descriptor for `class_name`, if declared in this DEX.
+    pub fn superclass_of(&self, class_name: &str) -> Option<&str> {
+        self.superclasses.get(class_name).map(|s| s.as_str())
     }
 
     /// Zero-allocation string lookup directly over raw byte slice.
@@ -1882,6 +1901,7 @@ mod tests {
             strings: Vec::new(),
             types: Vec::new(),
             methods: Vec::new(),
+            superclasses: BTreeMap::new(),
         };
         for _ in 0..2 {
             forged.methods.push(DexMethod {

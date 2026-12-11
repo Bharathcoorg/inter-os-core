@@ -606,35 +606,34 @@ pub fn run_activity_lifecycle_steps<D: DexCollection>(
     dexes: &D,
     activity_class: &str,
 ) -> Result<ActivityLifecycleOutcome, AcrError> {
-    let dex = dexes
-        .dex_files()
-        .iter()
-        .find(|dex| dex_defines_class(dex, activity_class))
-        .ok_or(AcrError::ActivityClassNotFound)?;
+    let all_dexes = dexes.dex_files();
+    if !all_dexes.iter().any(|dex| dex_defines_class(dex, activity_class)) {
+        return Err(AcrError::ActivityClassNotFound);
+    }
 
     let mut state = ActivityLifecycleState::Uninitialized;
 
-    let on_create = run_lifecycle_step(
+    let on_create = run_lifecycle_step_with_hierarchy(
         vm,
-        dex,
+        all_dexes,
         activity_class,
         "onCreate",
         true,
         ActivityLifecycleState::Created,
         &mut state,
     )?;
-    let on_start = run_lifecycle_step(
+    let on_start = run_lifecycle_step_with_hierarchy(
         vm,
-        dex,
+        all_dexes,
         activity_class,
         "onStart",
         false,
         ActivityLifecycleState::Started,
         &mut state,
     )?;
-    let on_resume = run_lifecycle_step(
+    let on_resume = run_lifecycle_step_with_hierarchy(
         vm,
-        dex,
+        all_dexes,
         activity_class,
         "onResume",
         false,
@@ -648,6 +647,68 @@ pub fn run_activity_lifecycle_steps<D: DexCollection>(
         on_start,
         on_resume,
     })
+}
+
+fn resolve_lifecycle_method<'a>(
+    dexes: &'a [DexPackage],
+    start_class: &str,
+    method: &str,
+) -> Option<(&'a DexPackage, String)> {
+    let mut current = String::from(start_class);
+    let mut visited: Vec<String> = Vec::new();
+    for _ in 0..16 {
+        if visited.iter().any(|c| c == &current) {
+            break;
+        }
+        if let Some(dex) = dexes.iter().find(|d| {
+            d.methods
+                .iter()
+                .any(|m| m.class_name == current && m.method_name == method)
+        }) {
+            return Some((dex, current));
+        }
+        visited.push(current.clone());
+        let next_super = dexes
+            .iter()
+            .find_map(|d| d.superclass_of(&current).map(String::from));
+        match next_super {
+            Some(sup) if !sup.is_empty() && sup != "Ljava/lang/Object;" => {
+                current = sup;
+            }
+            _ => break,
+        }
+    }
+    None
+}
+
+fn run_lifecycle_step_with_hierarchy(
+    vm: &mut DalvikVmState,
+    dexes: &[DexPackage],
+    activity_class: &str,
+    method: &str,
+    required: bool,
+    state_after_step: ActivityLifecycleState,
+    state: &mut ActivityLifecycleState,
+) -> Result<LifecycleStepOutcome, AcrError> {
+    match resolve_lifecycle_method(dexes, activity_class, method) {
+        Some((dex, target_class)) => {
+            finish_lifecycle_step(
+                vm.invoke_method(dex, &target_class, method),
+                required,
+                state_after_step,
+                state,
+            )
+        }
+        None => {
+            vm.string_registers.clear();
+            finish_lifecycle_step(
+                Err(DalvikVmError::MethodNotFound),
+                required,
+                state_after_step,
+                state,
+            )
+        }
+    }
 }
 
 /// Runs the lifecycle of a manifest-selected activity and wires the APK's
@@ -701,18 +762,6 @@ pub fn run_manifest_activity_lifecycle_state<D: DexCollection>(
 /// WHY a step that is not required still advances the state: Android runs the
 /// framework's default implementation in place of a step the application does
 /// not define, and the lifecycle advances through it.
-fn run_lifecycle_step(
-    vm: &mut DalvikVmState,
-    dex: &DexPackage,
-    activity_class: &str,
-    method: &str,
-    required: bool,
-    state_after_step: ActivityLifecycleState,
-    state: &mut ActivityLifecycleState,
-) -> Result<LifecycleStepOutcome, AcrError> {
-    finish_lifecycle_step(vm.invoke_method(dex, activity_class, method), required, state_after_step, state)
-}
-
 fn finish_lifecycle_step(
     result: Result<u32, DalvikVmError>,
     required: bool,
