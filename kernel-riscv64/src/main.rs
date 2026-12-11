@@ -730,6 +730,7 @@ pub extern "C" fn kmain(hart_id: usize, dtb_addr: usize) -> ! {
 
 static PANICKING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     if !PANICKING.swap(true, core::sync::atomic::Ordering::SeqCst) {

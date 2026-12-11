@@ -594,7 +594,7 @@ mod tests {
         // Simulate reboot: drop the manager, reconstruct over the same backing.
         drop(mgr);
         let mgr2 =
-            OtaManager::with_store(MemStore { backing: handle }, 0, pubkey, TEST_BOARD)
+            OtaManager::with_store(MemStore { backing: handle, ..Default::default() }, 0, pubkey, TEST_BOARD)
                 .expect("reload must succeed");
 
         assert_eq!(mgr2.active_slot, PartitionSlot::SlotB);
@@ -625,7 +625,7 @@ mod tests {
         // Reboot: the decremented counter must be read back from the store.
         drop(mgr);
         let mgr2 =
-            OtaManager::with_store(MemStore { backing: handle }, 0, pubkey, TEST_BOARD)
+            OtaManager::with_store(MemStore { backing: handle, ..Default::default() }, 0, pubkey, TEST_BOARD)
                 .expect("reload must succeed");
 
         assert_eq!(mgr2.active_slot, PartitionSlot::SlotB);
