@@ -539,6 +539,9 @@ fn decode_chunk(wire: &[u8], space: VectorSpace) -> Result<RagChunk, ()> {
         return Err(());
     }
     chunk.source_path.copy_from_slice(field!(source_path, MAX_DOC_PATH_LEN));
+    if is_path_excluded(&chunk.source_path[..chunk.source_path_len as usize]) {
+        return Err(());
+    }
     chunk.text.copy_from_slice(field!(text, MAX_CHUNK_TEXT_LEN));
     for (dst, &src) in chunk.embedding.iter_mut().zip(field!(embedding, RAG_VECTOR_DIM)) {
         *dst = src as i8;
@@ -829,11 +832,10 @@ impl RagIndex {
     /// Removes all indexed chunks whose `source_path` starts with `prefix`,
     /// compacting remaining chunks in order and zeroing vacated slots.
     pub fn remove_documents_under_prefix(&mut self, prefix: &[u8]) -> usize {
-        if prefix.is_empty() || self.count == 0 {
+        if prefix.is_empty() || prefix.len() > MAX_DOC_PATH_LEN || self.count == 0 {
             return 0;
         }
-        let prefix_len = prefix.len().min(MAX_DOC_PATH_LEN);
-        let prefix = &prefix[..prefix_len];
+        let prefix_len = prefix.len();
         self.compact_removing(|chunk| {
             let len = chunk.source_path_len as usize;
             len >= prefix_len && &chunk.source_path[..prefix_len] == prefix
@@ -842,14 +844,13 @@ impl RagIndex {
 
     /// Returns the number of indexed chunks currently belonging to `path`.
     pub fn document_chunk_count(&self, path: &[u8]) -> usize {
-        if path.is_empty() || self.count == 0 {
+        if path.is_empty() || path.len() > MAX_DOC_PATH_LEN || self.count == 0 {
             return 0;
         }
-        let target_len = path.len().min(MAX_DOC_PATH_LEN);
-        let target = &path[..target_len];
+        let target_len = path.len();
         self.chunks[..self.count.min(MAX_RAG_CHUNKS)]
             .iter()
-            .filter(|c| c.source_path_len as usize == target_len && &c.source_path[..target_len] == target)
+            .filter(|c| c.source_path_len as usize == target_len && &c.source_path[..target_len] == path)
             .count()
     }
 
@@ -863,14 +864,13 @@ impl RagIndex {
     ///
     /// Returns the number of chunks removed.
     pub fn remove_document(&mut self, path: &[u8]) -> usize {
-        if path.is_empty() || self.count == 0 {
+        if path.is_empty() || path.len() > MAX_DOC_PATH_LEN || self.count == 0 {
             return 0;
         }
-        let target_len = path.len().min(MAX_DOC_PATH_LEN);
-        let target = &path[..target_len];
+        let target_len = path.len();
         self.compact_removing(|chunk| {
             let len = chunk.source_path_len as usize;
-            len == target_len && &chunk.source_path[..len] == target
+            len == target_len && &chunk.source_path[..len] == path
         })
     }
 
@@ -950,6 +950,7 @@ impl RagIndex {
             || chunk.source_path_len as usize > MAX_DOC_PATH_LEN
             || chunk.text_len as usize > MAX_CHUNK_TEXT_LEN
             || chunk.end_offset < chunk.start_offset
+            || is_path_excluded(&chunk.source_path[..chunk.source_path_len as usize])
         {
             return Err(());
         }
@@ -962,6 +963,72 @@ impl RagIndex {
                 *existing = chunk;
                 return Ok(false);
             }
+        }
+        if self.add_chunk(chunk) {
+            Ok(true)
+        } else {
+            Err(())
+        }
+    }
+
+    /// Returns the number of free chunk slots remaining before capacity is reached.
+    pub fn remaining_capacity(&self) -> usize {
+        MAX_RAG_CHUNKS.saturating_sub(self.count)
+    }
+
+    /// Evicts the oldest indexed chunk (`chunks[0]`), shifting remaining chunks
+    /// forward and zeroing the vacated tail slot. Returns `false` if empty.
+    pub fn evict_oldest_chunk(&mut self) -> bool {
+        if self.count == 0 {
+            return false;
+        }
+        let count = self.count.min(MAX_RAG_CHUNKS);
+        for i in 1..count {
+            self.chunks[i - 1] = self.chunks[i];
+        }
+        self.chunks[count - 1] = RagChunk::default();
+        self.count = count - 1;
+        true
+    }
+
+    /// Evicts all chunks belonging to the oldest indexed document
+    /// (`chunks[0].source_path`), compacting remaining chunks and zeroing
+    /// vacated slots. Returns the number of chunks removed.
+    pub fn evict_oldest_document(&mut self) -> usize {
+        if self.count == 0 {
+            return 0;
+        }
+        let path_len = (self.chunks[0].source_path_len as usize).min(MAX_DOC_PATH_LEN);
+        let mut path_buf = [0u8; MAX_DOC_PATH_LEN];
+        path_buf[..path_len].copy_from_slice(&self.chunks[0].source_path[..path_len]);
+        self.remove_document(&path_buf[..path_len])
+    }
+
+    /// Inserts `chunk` or updates an existing chunk sharing `(id, source_path)`
+    /// in place. If the index is at `MAX_RAG_CHUNKS` capacity, evicts the
+    /// oldest chunk to make room after validating `chunk`.
+    pub fn upsert_chunk_evicting(&mut self, chunk: RagChunk) -> Result<bool, ()> {
+        let path_len = chunk.source_path_len as usize;
+        if chunk.vector_space != self.vector_space
+            || chunk.source_path_len == 0
+            || path_len > MAX_DOC_PATH_LEN
+            || chunk.text_len as usize > MAX_CHUNK_TEXT_LEN
+            || chunk.end_offset < chunk.start_offset
+            || is_path_excluded(&chunk.source_path[..path_len])
+        {
+            return Err(());
+        }
+        for existing in &mut self.chunks[..self.count.min(MAX_RAG_CHUNKS)] {
+            if existing.id == chunk.id
+                && existing.source_path_len as usize == path_len
+                && existing.source_path[..path_len] == chunk.source_path[..path_len]
+            {
+                *existing = chunk;
+                return Ok(false);
+            }
+        }
+        if self.count >= MAX_RAG_CHUNKS && !self.evict_oldest_chunk() {
+            return Err(());
         }
         if self.add_chunk(chunk) {
             Ok(true)
@@ -1119,6 +1186,9 @@ impl RagIndex {
         }
 
         let dim = dim.clamp(128, RAG_VECTOR_DIM).min(query.len());
+        if query[..dim].iter().all(|&b| b == 0) {
+            return 0;
+        }
         let max_results = top_k.min(out_matches.len());
         let mut found_count = 0usize;
 
@@ -1156,23 +1226,39 @@ impl RagIndex {
                 snippet_len: chunk.text_len,
             };
 
-            let mut insert_pos = found_count;
-            while insert_pos > 0 && out_matches[insert_pos - 1].score_q15 < score_q15 {
-                if insert_pos < max_results {
-                    out_matches[insert_pos] = out_matches[insert_pos - 1];
-                }
-                insert_pos -= 1;
-            }
-
-            if insert_pos < max_results {
-                out_matches[insert_pos] = item;
-                if found_count < max_results {
-                    found_count += 1;
-                }
-            }
+            Self::insert_ranked_match(out_matches, &mut found_count, max_results, item);
         }
 
         found_count
+    }
+
+    /// Inserts `item` into `out_matches[..*found_count]` (capped at `max_results`)
+    /// sorted by descending `score_q15`, breaking ties deterministically by
+    /// ascending `chunk_id`.
+    fn insert_ranked_match(
+        out_matches: &mut [RagMatch],
+        found_count: &mut usize,
+        max_results: usize,
+        item: RagMatch,
+    ) {
+        let mut insert_pos = *found_count;
+        while insert_pos > 0
+            && (out_matches[insert_pos - 1].score_q15 < item.score_q15
+                || (out_matches[insert_pos - 1].score_q15 == item.score_q15
+                    && out_matches[insert_pos - 1].chunk_id > item.chunk_id))
+        {
+            if insert_pos < max_results {
+                out_matches[insert_pos] = out_matches[insert_pos - 1];
+            }
+            insert_pos -= 1;
+        }
+
+        if insert_pos < max_results {
+            out_matches[insert_pos] = item;
+            if *found_count < max_results {
+                *found_count += 1;
+            }
+        }
     }
 
     /// Computes a deterministic, case-insensitive ASCII lexical match score in
@@ -1257,6 +1343,10 @@ impl RagIndex {
         }
 
         let dim = dim.clamp(128, RAG_VECTOR_DIM).min(query_vec.len());
+        let zero_vec = query_vec[..dim].iter().all(|&b| b == 0);
+        if (query_text.trim_ascii().is_empty() || semantic_weight_pct >= 100) && zero_vec {
+            return 0;
+        }
         let max_results = top_k.min(out_matches.len());
         let w_sem = semantic_weight_pct.min(100) as i32;
         let w_lex = 100 - w_sem;
@@ -1291,20 +1381,7 @@ impl RagIndex {
                 snippet_len: chunk.text_len,
             };
 
-            let mut insert_pos = found_count;
-            while insert_pos > 0 && out_matches[insert_pos - 1].score_q15 < score_q15 {
-                if insert_pos < max_results {
-                    out_matches[insert_pos] = out_matches[insert_pos - 1];
-                }
-                insert_pos -= 1;
-            }
-
-            if insert_pos < max_results {
-                out_matches[insert_pos] = item;
-                if found_count < max_results {
-                    found_count += 1;
-                }
-            }
+            Self::insert_ranked_match(out_matches, &mut found_count, max_results, item);
         }
 
         found_count
@@ -1320,7 +1397,7 @@ impl RagIndex {
         min_confidence: u8,
         out_matches: &mut [RagMatch],
     ) -> usize {
-        if query.is_empty() || self.count == 0 || out_matches.is_empty() || top_k == 0 {
+        if query.trim_ascii().is_empty() || self.count == 0 || out_matches.is_empty() || top_k == 0 {
             return 0;
         }
         let clamped_dim = dim.clamp(128, RAG_VECTOR_DIM);
@@ -1521,7 +1598,7 @@ impl RagIndex {
         min_confidence: u8,
         out_matches: &mut [RagMatch],
     ) -> usize {
-        if query.is_empty() || self.count == 0 || out_matches.is_empty() || top_k == 0 {
+        if query.trim_ascii().is_empty() || self.count == 0 || out_matches.is_empty() || top_k == 0 {
             return 0;
         }
         if self.vector_space != VectorSpace::LexicalQ7 {
@@ -1573,21 +1650,8 @@ impl RagIndex {
                 snippet_len: chunk.text_len,
             };
 
-            // Insertion sort into top-K results (descending score)
-            let mut insert_pos = found_count;
-            while insert_pos > 0 && out_matches[insert_pos - 1].score_q15 < score_q15 {
-                if insert_pos < max_results {
-                    out_matches[insert_pos] = out_matches[insert_pos - 1];
-                }
-                insert_pos -= 1;
-            }
-
-            if insert_pos < max_results {
-                out_matches[insert_pos] = item;
-                if found_count < max_results {
-                    found_count += 1;
-                }
-            }
+            // Insertion sort into top-K results (descending score, ascending chunk_id tie-break)
+            Self::insert_ranked_match(out_matches, &mut found_count, max_results, item);
         }
 
         found_count
@@ -1608,6 +1672,28 @@ impl RagIndex {
             return 0; // Refuse comparison across mismatched vector spaces!
         }
         self.search(query, target_dim, top_k, min_confidence, out_matches)
+    }
+
+    /// Performs pre-embedded vector search while strictly enforcing both
+    /// `VectorSpaceIdentity` and exact vector dimension parity.
+    pub fn search_with_vector_and_identity(
+        &self,
+        query: &[i8],
+        space: VectorSpace,
+        dim: usize,
+        top_k: usize,
+        min_confidence: u8,
+        query_identity: &VectorSpaceIdentity,
+        out_matches: &mut [RagMatch],
+    ) -> usize {
+        if query_identity != &self.identity
+            || space != self.vector_space
+            || dim != self.identity.dimension as usize
+            || query.len() < dim
+        {
+            return 0;
+        }
+        self.search_with_vector(query, space, dim, top_k, min_confidence, out_matches)
     }
 
     /// Performs neural cosine similarity ranking across all indexed chunks for a query using an inference backend.
@@ -1691,20 +1777,7 @@ impl RagIndex {
                 snippet_len: chunk.text_len,
             };
 
-            let mut insert_pos = found_count;
-            while insert_pos > 0 && out_matches[insert_pos - 1].score_q15 < score_q15 {
-                if insert_pos < max_results {
-                    out_matches[insert_pos] = out_matches[insert_pos - 1];
-                }
-                insert_pos -= 1;
-            }
-
-            if insert_pos < max_results {
-                out_matches[insert_pos] = item;
-                if found_count < max_results {
-                    found_count += 1;
-                }
-            }
+            Self::insert_ranked_match(out_matches, &mut found_count, max_results, item);
         }
 
         found_count
@@ -3406,5 +3479,278 @@ memory.runtime_overhead=1000000\n";
         assert_eq!(index.deduplicate_chunks(), 1);
         assert_eq!(index.count, 1);
         assert_eq!(index.chunks[1].id, 0);
+    }
+
+    #[test]
+    fn rag_overlong_prefix_vector_identity_and_decode_excluded_path() {
+        let mut index = RagIndex::new(false);
+        let max_path = [b'a'; MAX_DOC_PATH_LEN];
+        let mut chunk = RagChunk::default();
+        chunk.id = 77;
+        chunk.source_path = max_path;
+        chunk.source_path_len = MAX_DOC_PATH_LEN as u8;
+        chunk.vector_space = VectorSpace::LexicalQ7;
+        chunk.embedding[0] = 64;
+        assert!(index.add_chunk(chunk));
+
+        // An overlong (> MAX_DOC_PATH_LEN) path/prefix must not truncate and match `max_path`.
+        let mut overlong = [b'a'; MAX_DOC_PATH_LEN + 8];
+        overlong[MAX_DOC_PATH_LEN..].copy_from_slice(b"/extra!!");
+        assert_eq!(index.document_chunk_count(&overlong), 0);
+        assert_eq!(index.remove_document(&overlong), 0);
+        assert_eq!(index.remove_documents_under_prefix(&overlong), 0);
+        assert_eq!(index.count, 1);
+
+        // search_with_vector_and_identity enforces exact identity + dimension parity.
+        let mut matches = [RagMatch::default(); 2];
+        let mut q = [0i8; RAG_VECTOR_DIM];
+        q[0] = 64;
+        let lex_id = VectorSpaceIdentity::lexical_baseline();
+        assert_eq!(
+            index.search_with_vector_and_identity(
+                &q,
+                VectorSpace::LexicalQ7,
+                RAG_VECTOR_DIM,
+                2,
+                0,
+                &lex_id,
+                &mut matches,
+            ),
+            1
+        );
+        let mut wrong_id = lex_id;
+        wrong_id.artifact_digest[0] ^= 0xff;
+        assert_eq!(
+            index.search_with_vector_and_identity(
+                &q,
+                VectorSpace::LexicalQ7,
+                RAG_VECTOR_DIM,
+                2,
+                0,
+                &wrong_id,
+                &mut matches,
+            ),
+            0
+        );
+        assert_eq!(
+            index.search_with_vector_and_identity(
+                &q[..128],
+                VectorSpace::LexicalQ7,
+                128,
+                2,
+                0,
+                &lex_id,
+                &mut matches,
+            ),
+            0
+        );
+
+        // decode_chunk refuses excluded paths such as /vault/secret.
+        let mut excluded = RagChunk::default();
+        excluded.id = 88;
+        excluded.source_path[..13].copy_from_slice(b"/vault/secret");
+        excluded.source_path_len = 13;
+        excluded.vector_space = VectorSpace::LexicalQ7;
+        let wire = encode_chunk(&excluded);
+        assert!(decode_chunk(&wire, VectorSpace::LexicalQ7).is_err());
+    }
+
+    #[test]
+    fn test_evict_oldest_chunk_and_document_zeroes_vacated_slots() {
+        let mut index = RagIndex::new(false);
+        assert_eq!(index.remaining_capacity(), MAX_RAG_CHUNKS);
+        assert!(!index.evict_oldest_chunk());
+        assert_eq!(index.evict_oldest_document(), 0);
+
+        let mut c1 = RagChunk::default();
+        c1.id = 1;
+        c1.source_path[..12].copy_from_slice(b"/notes/a.txt");
+        c1.source_path_len = 12;
+        c1.end_offset = 10;
+        let mut c2 = c1;
+        c2.id = 2;
+        c2.chunk_index = 1;
+        let mut c3 = RagChunk::default();
+        c3.id = 3;
+        c3.source_path[..12].copy_from_slice(b"/notes/b.txt");
+        c3.source_path_len = 12;
+        c3.end_offset = 10;
+
+        assert!(index.add_chunk(c1));
+        assert!(index.add_chunk(c2));
+        assert!(index.add_chunk(c3));
+        assert_eq!(index.remaining_capacity(), MAX_RAG_CHUNKS - 3);
+
+        // Evicting oldest chunk removes id=1 and zeroes the vacated tail slot.
+        assert!(index.evict_oldest_chunk());
+        assert_eq!(index.count, 2);
+        assert_eq!(index.chunks[0].id, 2);
+        assert_eq!(index.chunks[1].id, 3);
+        assert_eq!(index.chunks[2].id, 0);
+        assert_eq!(index.chunks[2].source_path_len, 0);
+
+        // Evicting oldest document removes all remaining chunks of /notes/a.txt (id=2).
+        assert_eq!(index.evict_oldest_document(), 1);
+        assert_eq!(index.count, 1);
+        assert_eq!(index.chunks[0].id, 3);
+        assert_eq!(index.chunks[1].id, 0);
+    }
+
+    #[test]
+    fn test_upsert_chunk_evicting_handles_full_index_and_rejects_invalid_inputs() {
+        let mut index = RagIndex::new(false);
+        for i in 0..MAX_RAG_CHUNKS {
+            let mut c = RagChunk::default();
+            c.id = i as u64;
+            c.source_path[..10].copy_from_slice(b"/notes/doc");
+            c.source_path_len = 10;
+            c.chunk_index = i as u16;
+            c.end_offset = 5;
+            assert_eq!(index.upsert_chunk_evicting(c), Ok(true));
+        }
+        assert_eq!(index.count, MAX_RAG_CHUNKS);
+        assert_eq!(index.remaining_capacity(), 0);
+
+        // In-place update at full capacity succeeds without evicting id=0.
+        let mut update = index.chunks[5];
+        update.text[..7].copy_from_slice(b"updated");
+        update.text_len = 7;
+        assert_eq!(index.upsert_chunk_evicting(update), Ok(false));
+        assert_eq!(index.count, MAX_RAG_CHUNKS);
+        assert_eq!(index.chunks[0].id, 0);
+        assert_eq!(index.chunks[5].text_str(), "updated");
+
+        // Negative cases must fail BEFORE evicting any existing chunk.
+        let mut bad_space = update;
+        bad_space.id = 999;
+        bad_space.vector_space = VectorSpace::NeuralGemmaQ7;
+        assert!(index.upsert_chunk_evicting(bad_space).is_err());
+
+        let mut bad_empty_path = update;
+        bad_empty_path.id = 999;
+        bad_empty_path.source_path_len = 0;
+        assert!(index.upsert_chunk_evicting(bad_empty_path).is_err());
+
+        let mut bad_excluded = update;
+        bad_excluded.id = 999;
+        bad_excluded.source_path[..13].copy_from_slice(b"/vault/secret");
+        bad_excluded.source_path_len = 13;
+        assert!(index.upsert_chunk_evicting(bad_excluded).is_err());
+
+        let mut bad_offsets = update;
+        bad_offsets.id = 999;
+        bad_offsets.start_offset = 20;
+        bad_offsets.end_offset = 10;
+        assert!(index.upsert_chunk_evicting(bad_offsets).is_err());
+
+        // Oldest chunk (id=0) must still be intact after all rejected upserts.
+        assert_eq!(index.chunks[0].id, 0);
+
+        // Inserting a valid new chunk evicts id=0 and appends id=999 at tail.
+        let mut newest = RagChunk::default();
+        newest.id = 999;
+        newest.source_path[..10].copy_from_slice(b"/notes/new");
+        newest.source_path_len = 10;
+        newest.end_offset = 4;
+        assert_eq!(index.upsert_chunk_evicting(newest), Ok(true));
+        assert_eq!(index.count, MAX_RAG_CHUNKS);
+        assert_eq!(index.chunks[0].id, 1);
+        assert_eq!(index.chunks[MAX_RAG_CHUNKS - 1].id, 999);
+    }
+
+    #[test]
+    fn test_search_edge_cases_empty_whitespace_zero_norm_k_zero_and_tie_breaking() {
+        let mut index = RagIndex::new(false);
+        let mut c_high = RagChunk::default();
+        c_high.id = 200;
+        c_high.source_path[..10].copy_from_slice(b"/notes/b.t");
+        c_high.source_path_len = 10;
+        c_high.end_offset = 5;
+        c_high.embedding[0] = 64;
+
+        let mut c_low = c_high;
+        c_low.id = 100;
+        c_low.source_path[..10].copy_from_slice(b"/notes/a.t");
+
+        // Insert higher chunk_id first to verify tie-breaking is by chunk_id, not slot order.
+        assert!(index.add_chunk(c_high));
+        assert!(index.add_chunk(c_low));
+
+        let mut matches = [RagMatch::default(); 4];
+        let mut q_valid = [0i8; RAG_VECTOR_DIM];
+        q_valid[0] = 64;
+        let lex_id = VectorSpaceIdentity::lexical_baseline();
+
+        // Positive: identical score_q15 ties break deterministically by ascending chunk_id.
+        let n = index.search_with_vector_and_identity(
+            &q_valid,
+            VectorSpace::LexicalQ7,
+            RAG_VECTOR_DIM,
+            2,
+            0,
+            &lex_id,
+            &mut matches,
+        );
+        assert_eq!(n, 2);
+        assert_eq!(matches[0].score_q15, matches[1].score_q15);
+        assert_eq!(matches[0].chunk_id, 100);
+        assert_eq!(matches[1].chunk_id, 200);
+
+        // Negative: k == 0 returns 0 across all search variants.
+        assert_eq!(index.search(b"notes", RAG_VECTOR_DIM, 0, 0, &mut matches), 0);
+        assert_eq!(
+            index.search_with_vector(&q_valid, VectorSpace::LexicalQ7, RAG_VECTOR_DIM, 0, 0, &mut matches),
+            0
+        );
+        assert_eq!(
+            index.search_with_vector_and_identity(
+                &q_valid,
+                VectorSpace::LexicalQ7,
+                RAG_VECTOR_DIM,
+                0,
+                0,
+                &lex_id,
+                &mut matches
+            ),
+            0
+        );
+        assert_eq!(index.search_hybrid(b"notes", RAG_VECTOR_DIM, 50, 0, 0, &mut matches), 0);
+
+        // Negative: empty and whitespace-only queries return 0 even with min_confidence == 0.
+        assert_eq!(index.search(b"", RAG_VECTOR_DIM, 4, 0, &mut matches), 0);
+        assert_eq!(index.search(b"   \t\n", RAG_VECTOR_DIM, 4, 0, &mut matches), 0);
+        assert_eq!(index.search_hybrid(b"   \r\n", RAG_VECTOR_DIM, 50, 4, 0, &mut matches), 0);
+
+        // Negative: zero-norm query vectors return 0 even with min_confidence == 0.
+        let q_zero = [0i8; RAG_VECTOR_DIM];
+        assert_eq!(
+            index.search_with_vector(&q_zero, VectorSpace::LexicalQ7, RAG_VECTOR_DIM, 4, 0, &mut matches),
+            0
+        );
+        assert_eq!(
+            index.search_with_vector_and_identity(
+                &q_zero,
+                VectorSpace::LexicalQ7,
+                RAG_VECTOR_DIM,
+                4,
+                0,
+                &lex_id,
+                &mut matches
+            ),
+            0
+        );
+        assert_eq!(
+            index.search_hybrid_with_vector(
+                b"   ",
+                &q_zero,
+                VectorSpace::LexicalQ7,
+                RAG_VECTOR_DIM,
+                50,
+                4,
+                0,
+                &mut matches
+            ),
+            0
+        );
     }
 }

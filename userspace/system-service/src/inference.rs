@@ -4215,6 +4215,66 @@ impl KvCache {
         }
     }
 
+    /// Returns the number of positions remaining before `seq_len` is reached.
+    pub fn remaining_capacity(&self) -> usize {
+        self.seq_len.saturating_sub(self.len)
+    }
+
+    /// Evicts the oldest `drop_count` cached positions across every KV-owning
+    /// layer, shifting remaining positions left, zeroing vacated tail slots,
+    /// and updating tracked prefix tokens. Returns the number of positions
+    /// evicted.
+    pub fn evict_oldest(&mut self, drop_count: usize) -> usize {
+        let active = self.len.min(self.seq_len);
+        if drop_count == 0 || active == 0 {
+            return 0;
+        }
+        let drop = drop_count.min(active);
+        let keep = active - drop;
+
+        for layer in 0..self.num_layers {
+            let kv_heads = self.geom.layer_kv_heads(layer);
+            let head_dim = self.geom.layer_head_dim(layer);
+            let pos_floats = kv_heads.saturating_mul(head_dim);
+            if pos_floats == 0 {
+                continue;
+            }
+            let Some(layer_start) = self.row_start(layer, 0, 0) else {
+                continue;
+            };
+            let Some(used_floats) = active.checked_mul(pos_floats) else {
+                continue;
+            };
+            let Some(drop_floats) = drop.checked_mul(pos_floats) else {
+                continue;
+            };
+            let keep_floats = used_floats - drop_floats;
+            let Some(layer_end) = layer_start.checked_add(used_floats) else {
+                continue;
+            };
+            if layer_end > self.k.len() || layer_end > self.v.len() {
+                continue;
+            }
+            if keep_floats > 0 {
+                self.k.copy_within(layer_start + drop_floats..layer_end, layer_start);
+                self.v.copy_within(layer_start + drop_floats..layer_end, layer_start);
+            }
+            self.k[layer_start + keep_floats..layer_end].fill(0.0);
+            self.v[layer_start + keep_floats..layer_end].fill(0.0);
+        }
+
+        self.len = keep;
+        if self.tokens.len() == active {
+            if keep > 0 {
+                self.tokens.copy_within(drop..active, 0);
+            }
+            self.tokens.truncate(keep);
+        } else {
+            self.tokens.clear();
+        }
+        drop
+    }
+
     /// Records that `token_id` was evaluated and cached at `pos`.
     pub fn record_token(&mut self, pos: usize, token_id: u32) {
         if pos >= self.seq_len { return; }
@@ -5976,8 +6036,14 @@ pub mod speech {
             self.filled = 0;
         }
 
+        /// Returns the number of audio samples currently buffered in the ring.
+        pub fn buffered_samples(&self) -> usize {
+            self.filled
+        }
+
         /// Pushes normalized 16 kHz samples and invokes `on_frame` for each
-        /// completed 80-bin log10-mel frame. Returns the number of frames emitted.
+        /// completed 80-bin log10-mel frame. Non-finite samples are clamped to
+        /// `0.0`. Returns the number of frames emitted.
         pub fn push_samples(
             &mut self,
             samples: &[f32],
@@ -5986,7 +6052,7 @@ pub mod speech {
             let mut emitted = 0usize;
             let mut mel = [0.0f32; WHISPER_N_MELS];
             for &s in samples {
-                self.ring[self.filled] = s;
+                self.ring[self.filled] = if s.is_finite() { s } else { 0.0f32 };
                 self.filled += 1;
                 if self.filled == WHISPER_N_FFT {
                     compute_whisper_log_mel_frame(&self.ring, &self.window, &mut mel);
@@ -5997,6 +6063,21 @@ pub mod speech {
                 }
             }
             emitted
+        }
+
+        /// Zero-pads any remaining buffered tail samples to `WHISPER_N_FFT`,
+        /// emits one final 80-bin log10-mel frame if `buffered_samples() > 0`,
+        /// and resets the streamer. Returns `1` if a frame was emitted, else `0`.
+        pub fn flush(&mut self, mut on_frame: impl FnMut(&[f32; WHISPER_N_MELS])) -> usize {
+            if self.filled == 0 {
+                return 0;
+            }
+            self.ring[self.filled..WHISPER_N_FFT].fill(0.0f32);
+            let mut mel = [0.0f32; WHISPER_N_MELS];
+            compute_whisper_log_mel_frame(&self.ring, &self.window, &mut mel);
+            on_frame(&mel);
+            self.filled = 0;
+            1
         }
     }
 
@@ -6240,6 +6321,49 @@ pub mod speech {
             frame0.copy_from_slice(&audio[..WHISPER_N_FFT]);
             compute_whisper_log_mel_frame(&frame0, &window, &mut expected0);
             assert_eq!(streamed[0], expected0);
+        }
+
+        #[test]
+        fn whisper_frame_streamer_flushes_partial_tail_and_sanitizes_non_finite() {
+            let mut streamer = WhisperFrameStreamer::new();
+            let mut flushed = 0usize;
+            assert_eq!(streamer.flush(|_| flushed += 1), 0);
+            assert_eq!(flushed, 0);
+
+            let mut tail = [0.0f32; 200];
+            for (i, slot) in tail.iter_mut().enumerate() {
+                *slot = 0.25 * f32_sin(2.0 * PI_F32 * 440.0 * (i as f32) / 16_000.0);
+            }
+            assert_eq!(streamer.push_samples(&tail, |_| flushed += 1), 0);
+            assert_eq!(streamer.buffered_samples(), 200);
+
+            let mut tail_mel = [0.0f32; WHISPER_N_MELS];
+            assert_eq!(
+                streamer.flush(|mel| {
+                    tail_mel = *mel;
+                    flushed += 1;
+                }),
+                1
+            );
+            assert_eq!(flushed, 1);
+            assert_eq!(streamer.buffered_samples(), 0);
+
+            let mut window = [0.0f32; WHISPER_N_FFT];
+            hann_window_400(&mut window);
+            let mut padded = [0.0f32; WHISPER_N_FFT];
+            padded[..200].copy_from_slice(&tail);
+            let mut expected = [0.0f32; WHISPER_N_MELS];
+            compute_whisper_log_mel_frame(&padded, &window, &mut expected);
+            assert_eq!(tail_mel, expected);
+
+            // Non-finite samples must be sanitized to 0.0 without NaN/Inf propagation.
+            let mut dirty = [0.1f32; WHISPER_N_FFT];
+            dirty[0] = f32::NAN;
+            dirty[10] = f32::INFINITY;
+            dirty[20] = f32::NEG_INFINITY;
+            let mut dirty_mel = [0.0f32; WHISPER_N_MELS];
+            assert_eq!(streamer.push_samples(&dirty, |mel| dirty_mel = *mel), 1);
+            assert!(dirty_mel.iter().all(|v| v.is_finite()));
         }
 
         #[test]
@@ -10274,6 +10398,66 @@ pub mod tests {
         assert!(cache.k.iter().chain(cache.v.iter()).all(|value| *value == 0.0));
         assert!(cache.cached_tokens().is_empty());
         assert_eq!(cache.len, 0);
+    }
+
+    #[test]
+    fn test_kv_cache_evict_oldest_shifts_rows_zeroes_tail_and_handles_bounds() {
+        let mut config = ModelConfig::default_test_config();
+        config.num_layers = 2;
+        config.seq_len = 4;
+        config.num_kv_heads = 2;
+        config.head_dim = 4;
+        let mut cache = KvCache::new(&config).unwrap();
+
+        assert_eq!(cache.remaining_capacity(), 4);
+        assert_eq!(cache.evict_oldest(1), 0);
+
+        for pos in 0..4usize {
+            let base = (pos + 1) as f32;
+            for layer in 0..2 {
+                for head in 0..2 {
+                    let k = [base + layer as f32 * 10.0 + head as f32; 4];
+                    let v = [-k[0]; 4];
+                    cache.write(layer, pos, head, &k, &v).unwrap();
+                }
+            }
+            cache.record_token(pos, 100 + pos as u32);
+        }
+        assert_eq!(cache.len, 4);
+        assert_eq!(cache.remaining_capacity(), 0);
+        assert_eq!(cache.evict_oldest(0), 0);
+
+        // Negative: writing past seq_len or with wrong head_dim fails cleanly.
+        assert!(matches!(
+            cache.write(0, 4, 0, &[0.0; 4], &[0.0; 4]),
+            Err(InferenceError::ContextLengthExceeded)
+        ));
+        assert!(matches!(
+            cache.write(0, 0, 0, &[0.0; 2], &[0.0; 4]),
+            Err(InferenceError::BufferTooSmall)
+        ));
+
+        // Positive: evict oldest 1 position, freeing slot 3 and shifting 1..4 -> 0..3.
+        assert_eq!(cache.evict_oldest(1), 1);
+        assert_eq!(cache.len, 3);
+        assert_eq!(cache.remaining_capacity(), 1);
+        assert_eq!(cache.cached_tokens(), &[101, 102, 103]);
+        assert_eq!(cache.k_row(1, 0, 1).unwrap(), &[13.0; 4]);
+        assert_eq!(cache.v_row(1, 0, 1).unwrap(), &[-13.0; 4]);
+        assert_eq!(cache.k_row(1, 3, 1).unwrap(), &[0.0; 4]);
+        assert_eq!(cache.v_row(1, 3, 1).unwrap(), &[0.0; 4]);
+
+        // Newly freed slot 3 is writable again.
+        cache.write(0, 3, 0, &[99.0; 4], &[-99.0; 4]).unwrap();
+        cache.record_token(3, 104);
+        assert_eq!(cache.cached_tokens(), &[101, 102, 103, 104]);
+
+        // Over-eviction clamps to active length and zeroes all remaining slots.
+        assert_eq!(cache.evict_oldest(99), 4);
+        assert_eq!(cache.len, 0);
+        assert!(cache.cached_tokens().is_empty());
+        assert!(cache.k.iter().chain(cache.v.iter()).all(|&v| v == 0.0));
+        assert_eq!(cache.evict_oldest(1), 0);
     }
 
     #[test]
