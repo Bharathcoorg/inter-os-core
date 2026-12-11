@@ -97,6 +97,18 @@ pub enum HostProviderOp {
     Delete,
 }
 
+/// Notification posted via `NotificationManager.notify` in `DalvikVmState`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostedNotification {
+    pub id: i32,
+    pub tag: Option<String>,
+    pub channel_id: String,
+    pub title: String,
+    pub text: String,
+    pub small_icon: u32,
+    pub ongoing: bool,
+}
+
 /// Result returned by a launched Activity via `Activity.setResult` and
 /// delivered to the caller's `onActivityResult(requestCode, resultCode, data)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -335,6 +347,9 @@ pub enum BundleValue {
     Float(u32),
     Boolean(bool),
     Bundle(BTreeMap<String, BundleValue>),
+    StringArrayList(Vec<String>),
+    Parcelable(u32),
+    Serializable(u32),
 }
 
 /// Typed value stored inside `org.json.JSONObject` / `org.json.JSONArray`.
@@ -736,9 +751,127 @@ impl BundleValue {
         core::mem::size_of::<Self>() + match self {
             BundleValue::String(s) => s.len(),
             BundleValue::Bundle(m) => m.iter().map(|(k, v)| k.len() + v.estimated_size_bytes() + 32).sum(),
+            BundleValue::StringArrayList(list) => {
+                list.iter().map(|s| s.len() + core::mem::size_of::<String>()).sum()
+            }
             _ => 0,
         }
     }
+}
+
+/// Encodes bytes using Android `android.util.Base64` flags (`DEFAULT=0`, `NO_PADDING=1`, `NO_WRAP=2`, `CRLF=4`, `URL_SAFE=8`).
+fn android_base64_encode(input: &[u8], flags: u32) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    const STD_ALPHA: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const URL_ALPHA: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let no_padding = (flags & 1) != 0;
+    let no_wrap = (flags & 2) != 0;
+    let crlf = (flags & 4) != 0;
+    let url_safe = (flags & 8) != 0;
+    let alpha = if url_safe { URL_ALPHA } else { STD_ALPHA };
+
+    let mut raw_chars = Vec::with_capacity(((input.len() + 2) / 3) * 4);
+    let mut i = 0;
+    while i < input.len() {
+        let b0 = input[i];
+        let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
+        let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
+        let triple = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
+        raw_chars.push(alpha[((triple >> 18) & 0x3F) as usize] as char);
+        raw_chars.push(alpha[((triple >> 12) & 0x3F) as usize] as char);
+        if i + 1 < input.len() {
+            raw_chars.push(alpha[((triple >> 6) & 0x3F) as usize] as char);
+        } else if !no_padding {
+            raw_chars.push('=');
+        }
+        if i + 2 < input.len() {
+            raw_chars.push(alpha[(triple & 0x3F) as usize] as char);
+        } else if !no_padding {
+            raw_chars.push('=');
+        }
+        i += 3;
+    }
+
+    let mut out = String::with_capacity(raw_chars.len() + (raw_chars.len() / 76) * 2 + 2);
+    let line_sep = if crlf { "\r\n" } else { "\n" };
+    for (idx, ch) in raw_chars.into_iter().enumerate() {
+        if !no_wrap && idx > 0 && idx % 76 == 0 {
+            out.push_str(line_sep);
+        }
+        out.push(ch);
+    }
+    if !no_wrap {
+        out.push_str(line_sep);
+    }
+    out
+}
+
+/// Decodes bytes using Android `android.util.Base64` flags (`DEFAULT=0`, `NO_WRAP=2`, `URL_SAFE=8`).
+fn android_base64_decode(input: &[u8], flags: u32) -> Result<Vec<u8>, &'static str> {
+    let url_safe = (flags & 8) != 0;
+    let mut vals: Vec<u8> = Vec::with_capacity(input.len());
+    let mut pad_count = 0usize;
+    let mut total_non_ws = 0usize;
+
+    for &b in input {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            continue;
+        }
+        total_non_ws += 1;
+        if b == b'=' {
+            pad_count += 1;
+            if pad_count > 2 {
+                return Err("bad base-64");
+            }
+            continue;
+        }
+        if pad_count > 0 {
+            return Err("bad base-64");
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' if !url_safe => 62,
+            b'/' if !url_safe => 63,
+            b'-' if url_safe => 62,
+            b'_' if url_safe => 63,
+            _ => return Err("bad base-64"),
+        };
+        vals.push(v);
+    }
+
+    if total_non_ws == 0 {
+        return Ok(Vec::new());
+    }
+    if total_non_ws % 4 == 1 || (pad_count > 0 && total_non_ws % 4 != 0) {
+        return Err("bad base-64");
+    }
+
+    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
+    let mut i = 0;
+    while i + 3 < vals.len() {
+        let n = ((vals[i] as u32) << 18)
+            | ((vals[i + 1] as u32) << 12)
+            | ((vals[i + 2] as u32) << 6)
+            | (vals[i + 3] as u32);
+        out.push(((n >> 16) & 0xFF) as u8);
+        out.push(((n >> 8) & 0xFF) as u8);
+        out.push((n & 0xFF) as u8);
+        i += 4;
+    }
+    let rem = vals.len() - i;
+    if rem == 2 {
+        let n = ((vals[i] as u32) << 18) | ((vals[i + 1] as u32) << 12);
+        out.push(((n >> 16) & 0xFF) as u8);
+    } else if rem == 3 {
+        let n = ((vals[i] as u32) << 18) | ((vals[i + 1] as u32) << 12) | ((vals[i + 2] as u32) << 6);
+        out.push(((n >> 16) & 0xFF) as u8);
+        out.push(((n >> 8) & 0xFF) as u8);
+    }
+    Ok(out)
 }
 
 /// Software square root using Newton-Raphson method for no_std targets.
@@ -1320,6 +1453,11 @@ pub const DEFAULT_HEAP_MAX_BYTES: usize = 16 * 1024 * 1024; // 16 MB default quo
 pub const MAX_HEAP_CEILING_BYTES: usize = 64 * 1024 * 1024; // 64 MB maximum ceiling
 pub const MAX_REGISTERS_LIMIT: usize = 2048;
 /// Reserved DalvikObject field slots for VM-managed View properties.
+const FIELD_NOTIF_TITLE_OBJ: u16 = 0xFFD0;
+const FIELD_NOTIF_TEXT_OBJ: u16 = 0xFFD1;
+const FIELD_NOTIF_CHANNEL_OBJ: u16 = 0xFFD2;
+const FIELD_NOTIF_ICON: u16 = 0xFFD3;
+const FIELD_NOTIF_ONGOING: u16 = 0xFFD4;
 const FIELD_MSG_WHAT: u16 = 0xFFD5;
 const FIELD_MSG_ARG1: u16 = 0xFFD6;
 const FIELD_MSG_ARG2: u16 = 0xFFD7;
@@ -1378,6 +1516,8 @@ pub struct DalvikVmState {
     pub last_return_wide_hi: u32,
     /// Shadow return string for methods returning String objects.
     pub last_return_string: Option<String>,
+    /// Shorty prototype of the currently-executing framework invoke (if any).
+    current_invoke_proto: Option<String>,
     /// Intercepted Android framework logging calls.
     pub captured_logs: Vec<String>,
     /// Nested DEX calls are bounded to prevent recursive bytecode exhaustion.
@@ -1435,6 +1575,8 @@ pub struct DalvikVmState {
     http_transport: Option<alloc::boxed::Box<dyn HttpTransport>>,
     pub activity_result_code: i32,
     pub activity_result_data: Option<HostIntent>,
+    pub posted_notifications: Vec<PostedNotification>,
+    pub notification_channels: BTreeSet<String>,
 }
 
 /// Execution state of a managed Java thread.
@@ -1779,6 +1921,7 @@ impl DalvikVmState {
             last_return_value: 0,
             last_return_wide_hi: 0,
             last_return_string: None,
+            current_invoke_proto: None,
             captured_logs: Vec::new(),
             call_depth: 0,
             pending_exception: None,
@@ -1811,6 +1954,8 @@ impl DalvikVmState {
             http_transport: None,
             activity_result_code: 0,
             activity_result_data: None,
+            posted_notifications: Vec::new(),
+            notification_channels: BTreeSet::new(),
         }
     }
 
@@ -2442,6 +2587,29 @@ impl DalvikVmState {
                             }
                         }
                     }
+                    ObjectPayload::Bundle(map) | ObjectPayload::Intent { extras: map, .. } => {
+                        fn mark_bundle(
+                            map: &BTreeMap<String, BundleValue>,
+                            next_id: u32,
+                            marked: &mut BTreeSet<u32>,
+                            queue: &mut Vec<u32>,
+                        ) {
+                            for val in map.values() {
+                                match val {
+                                    BundleValue::Parcelable(id) | BundleValue::Serializable(id) => {
+                                        if *id > 0 && *id < next_id && marked.insert(*id) {
+                                            queue.push(*id);
+                                        }
+                                    }
+                                    BundleValue::Bundle(sub) => {
+                                        mark_bundle(sub, next_id, marked, queue);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        mark_bundle(map, self.next_object_id, &mut marked, &mut queue);
+                    }
                     _ => {}
                 }
             }
@@ -2838,7 +3006,10 @@ impl DalvikVmState {
                 BundleValue::Boolean(b) => {
                     let _ = core::fmt::Write::write_fmt(&mut out, format_args!("B:{}={}\n", ek, if *b { 1 } else { 0 }));
                 }
-                BundleValue::Bundle(_) => {}
+                BundleValue::Bundle(_)
+                | BundleValue::StringArrayList(_)
+                | BundleValue::Parcelable(_)
+                | BundleValue::Serializable(_) => {}
             }
         }
         let _ = super::vfs::ANDROID_SANDBOX_FS
@@ -4847,6 +5018,17 @@ impl DalvikVmState {
                 self.last_return_string = None;
                 Ok(db_id)
             }
+            "getSystemService" => {
+                let svc = self.resolve_view_string_arg(dex, arg_registers, arg_values, 1);
+                if svc == "notification" {
+                    let nm_id = self.allocate_object("Landroid/app/NotificationManager;")?;
+                    self.last_return_value = nm_id;
+                    self.last_return_string = None;
+                    Ok(nm_id)
+                } else {
+                    Err(DalvikVmError::UnsupportedFrameworkApi)
+                }
+            }
             "getSharedPreferences" => {
                 let name_shadow = if arg_registers.len() > 1 && arg_registers[1] < self.string_registers.len() {
                     self.string_registers[arg_registers[1]].as_deref()
@@ -5691,6 +5873,212 @@ impl DalvikVmState {
     /// no content view has been set through the VM view model.
     pub fn content_view(&self) -> Option<crate::view::View> {
         self.build_view(self.content_view_id?)
+    }
+
+    fn resolve_arg_string(
+        &self,
+        dex: &DexPackage,
+        arg_registers: &[usize],
+        arg_values: &[u32],
+        idx: usize,
+    ) -> Option<String> {
+        let val = arg_values.get(idx).copied()?;
+        let shadow = arg_registers
+            .get(idx)
+            .and_then(|&r| self.string_registers.get(r))
+            .and_then(|s| s.as_deref());
+        self.resolve_string_arg(dex, val, shadow)
+    }
+
+    fn require_bundle_or_intent_map(
+        &self,
+        id: u32,
+    ) -> Result<&BTreeMap<String, BundleValue>, DalvikVmError> {
+        if id == 0 {
+            return Err(DalvikVmError::NullPointerDereference);
+        }
+        match &self.get_object(id)?.payload {
+            ObjectPayload::Bundle(map) | ObjectPayload::Intent { extras: map, .. } => Ok(map),
+            _ => Err(DalvikVmError::InvalidBytecode),
+        }
+    }
+
+    fn require_bundle_or_intent_map_mut(
+        &mut self,
+        id: u32,
+    ) -> Result<&mut BTreeMap<String, BundleValue>, DalvikVmError> {
+        if id == 0 {
+            return Err(DalvikVmError::NullPointerDereference);
+        }
+        match &mut self.get_object_mut(id)?.payload {
+            ObjectPayload::Bundle(map) | ObjectPayload::Intent { extras: map, .. } => Ok(map),
+            _ => Err(DalvikVmError::InvalidBytecode),
+        }
+    }
+
+    fn bundle_get_value(&self, id: u32, key: &str) -> Result<Option<BundleValue>, DalvikVmError> {
+        Ok(self.require_bundle_or_intent_map(id)?.get(key).cloned())
+    }
+
+    fn bundle_insert_value(
+        &mut self,
+        id: u32,
+        key: String,
+        val: BundleValue,
+    ) -> Result<(), DalvikVmError> {
+        self.require_bundle_or_intent_map_mut(id)?.insert(key, val);
+        Ok(())
+    }
+
+    fn bundle_remove_value(&mut self, id: u32, key: &str) -> Result<(), DalvikVmError> {
+        self.require_bundle_or_intent_map_mut(id)?.remove(key);
+        Ok(())
+    }
+
+    fn bundle_contains_key(&self, id: u32, key: &str) -> Result<bool, DalvikVmError> {
+        Ok(self.require_bundle_or_intent_map(id)?.contains_key(key))
+    }
+
+    fn extract_string_array_list(&self, list_id: u32) -> Result<Vec<String>, DalvikVmError> {
+        let obj = self.get_object(list_id)?;
+        let items = match &obj.payload {
+            ObjectPayload::ArrayList(items) => items,
+            _ => return Err(DalvikVmError::InvalidBytecode),
+        };
+        let mut out = Vec::with_capacity(items.len());
+        for &item_id in items {
+            if item_id == 0 {
+                continue;
+            }
+            let s = self
+                .get_string_payload(item_id)
+                .ok_or(DalvikVmError::InvalidBytecode)?;
+            out.push(s);
+        }
+        Ok(out)
+    }
+
+    fn allocate_string_array_list(&mut self, items: &[String]) -> Result<u32, DalvikVmError> {
+        let list_id = self.allocate_object("Ljava/util/ArrayList;")?;
+        let mut ids = Vec::with_capacity(items.len());
+        for s in items {
+            ids.push(self.allocate_string(s)?);
+        }
+        if let Ok(obj) = self.get_object_mut(list_id) {
+            obj.payload = ObjectPayload::ArrayList(ids);
+        }
+        Ok(list_id)
+    }
+
+    fn resolve_bundle_parcelable(&mut self, val: Option<BundleValue>) -> Result<u32, DalvikVmError> {
+        match val {
+            Some(BundleValue::Parcelable(id)) => {
+                if id != 0 && self.get_object(id).is_ok() {
+                    Ok(id)
+                } else {
+                    Ok(0)
+                }
+            }
+            Some(BundleValue::Bundle(sub)) => {
+                let b_id = self.allocate_object("Landroid/os/Bundle;")?;
+                if let Ok(obj) = self.get_object_mut(b_id) {
+                    obj.payload = ObjectPayload::Bundle(sub);
+                }
+                Ok(b_id)
+            }
+            _ => Ok(0),
+        }
+    }
+
+    fn resolve_bundle_serializable(
+        &mut self,
+        val: Option<BundleValue>,
+    ) -> Result<u32, DalvikVmError> {
+        match val {
+            Some(BundleValue::Serializable(id)) => {
+                if id != 0 && self.get_object(id).is_ok() {
+                    Ok(id)
+                } else {
+                    Ok(0)
+                }
+            }
+            Some(BundleValue::String(s)) => self.allocate_string(&s),
+            Some(BundleValue::StringArrayList(items)) => self.allocate_string_array_list(&items),
+            _ => Ok(0),
+        }
+    }
+
+    fn resolve_bundle_subbundle(&mut self, val: Option<BundleValue>) -> Result<u32, DalvikVmError> {
+        match val {
+            Some(BundleValue::Bundle(sub)) => {
+                let b_id = self.allocate_object("Landroid/os/Bundle;")?;
+                if let Ok(obj) = self.get_object_mut(b_id) {
+                    obj.payload = ObjectPayload::Bundle(sub);
+                }
+                Ok(b_id)
+            }
+            _ => Ok(0),
+        }
+    }
+
+    fn resolve_bundle_string_array_list(
+        &mut self,
+        val: Option<BundleValue>,
+    ) -> Result<u32, DalvikVmError> {
+        match val {
+            Some(BundleValue::StringArrayList(items)) => self.allocate_string_array_list(&items),
+            _ => Ok(0),
+        }
+    }
+
+    fn extract_byte_array(&mut self, arr_id: u32) -> Result<Vec<u8>, DalvikVmError> {
+        const MAX_BYTE_ARRAY_BYTES: usize = 256 * 1024;
+        if arr_id == 0 {
+            return Err(self.throw_npe(Some("Null byte[] argument")));
+        }
+        let obj = self.get_object(arr_id)?;
+        let elems = obj
+            .array_elements
+            .as_ref()
+            .ok_or(DalvikVmError::InvalidBytecode)?;
+        if elems.len() > MAX_BYTE_ARRAY_BYTES {
+            return Err(self.throw_exception(
+                "Ljava/lang/IllegalArgumentException;",
+                Some("Byte array exceeds maximum bounded size"),
+            ));
+        }
+        Ok(elems.iter().map(|&v| v as u8).collect())
+    }
+
+    fn allocate_byte_array(&mut self, bytes: &[u8]) -> Result<u32, DalvikVmError> {
+        let arr_id = self.allocate_array("[B", bytes.len())?;
+        if let Ok(obj) = self.get_object_mut(arr_id) {
+            if let Some(elems) = obj.array_elements.as_mut() {
+                for (i, &b) in bytes.iter().enumerate() {
+                    elems[i] = b as u32;
+                }
+            }
+        }
+        Ok(arr_id)
+    }
+
+    fn stringify_vm_object(&self, obj_id: u32) -> String {
+        if obj_id == 0 {
+            return String::from("null");
+        }
+        if let Some(s) = self.get_string_payload(obj_id) {
+            return s;
+        }
+        match self.get_object(obj_id) {
+            Ok(obj) => match &obj.payload {
+                ObjectPayload::StringBuilder(s) => s.clone(),
+                ObjectPayload::BoxedInteger(v) => alloc::format!("{}", v),
+                ObjectPayload::BoxedLong(v) => alloc::format!("{}", v),
+                ObjectPayload::BoxedBoolean(v) => alloc::format!("{}", v),
+                _ => obj.class_descriptor.clone(),
+            },
+            Err(_) => String::from("null"),
+        }
     }
 
     pub fn dispatch_framework_method(
@@ -6577,54 +6965,140 @@ impl DalvikVmState {
                             return Err(DalvikVmError::InvalidBytecode);
                         }
                         let receiver_id = arg_values[0];
-                        let key_shadow = if arg_registers.len() > 1 && arg_registers[1] < self.string_registers.len() {
-                            self.string_registers[arg_registers[1]].as_deref()
-                        } else {
-                            None
-                        };
-                        let key = self.resolve_string_arg(dex, arg_values[1], key_shadow).unwrap_or_default();
-                        let val_shadow = if arg_registers.len() > 2 && arg_registers[2] < self.string_registers.len() {
-                            self.string_registers[arg_registers[2]].as_deref()
-                        } else {
-                            None
-                        };
-                        let val_bundle = if let Some(s) = self.resolve_string_arg(dex, arg_values[2], val_shadow) {
-                            BundleValue::String(s)
-                        } else {
-                            BundleValue::Int(arg_values[2] as i32)
-                        };
-                        if let Ok(obj) = self.get_object_mut(receiver_id) {
-                            if let ObjectPayload::Intent { extras, .. } = &mut obj.payload {
-                                extras.insert(key, val_bundle);
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in Intent.putExtra")));
+                        }
+                        let key = self
+                            .resolve_arg_string(dex, arg_registers, arg_values, 1)
+                            .unwrap_or_default();
+                        let val_bundle = match self.current_invoke_proto.as_deref() {
+                            Some("LLZ") => BundleValue::Boolean(arg_values[2] != 0),
+                            Some("LLI" | "LLB" | "LLS" | "LLC") => {
+                                BundleValue::Int(arg_values[2] as i32)
                             }
+                            Some("LLF") => BundleValue::Float(arg_values[2]),
+                            Some("LLJ" | "LLD") => {
+                                let lo = arg_values[2] as u64;
+                                let hi = arg_values.get(3).copied().unwrap_or(0) as u64;
+                                BundleValue::Long(((hi << 32) | lo) as i64)
+                            }
+                            Some("LLL") => {
+                                if let Some(s) =
+                                    self.resolve_arg_string(dex, arg_registers, arg_values, 2)
+                                {
+                                    BundleValue::String(s)
+                                } else if arg_values[2] == 0 {
+                                    BundleValue::Parcelable(0)
+                                } else {
+                                    let obj = self.get_object(arg_values[2])?;
+                                    match &obj.payload {
+                                        ObjectPayload::Bundle(map) => {
+                                            BundleValue::Bundle(map.clone())
+                                        }
+                                        ObjectPayload::ArrayList(_)
+                                        | ObjectPayload::HashMap(_)
+                                        | ObjectPayload::BoxedInteger(_)
+                                        | ObjectPayload::BoxedLong(_)
+                                        | ObjectPayload::BoxedBoolean(_) => {
+                                            BundleValue::Serializable(arg_values[2])
+                                        }
+                                        _ => BundleValue::Parcelable(arg_values[2]),
+                                    }
+                                }
+                            }
+                            _ => {
+                                if arg_values.len() >= 4 {
+                                    let lo = arg_values[2] as u64;
+                                    let hi = arg_values[3] as u64;
+                                    BundleValue::Long(((hi << 32) | lo) as i64)
+                                } else if let Some(s) =
+                                    self.resolve_arg_string(dex, arg_registers, arg_values, 2)
+                                {
+                                    BundleValue::String(s)
+                                } else if arg_values[2] != 0 && arg_values[2] != receiver_id {
+                                    if let Ok(obj) = self.get_object(arg_values[2]) {
+                                        match &obj.payload {
+                                            ObjectPayload::Bundle(map) => {
+                                                BundleValue::Bundle(map.clone())
+                                            }
+                                            ObjectPayload::Intent { .. }
+                                            | ObjectPayload::ComponentName { .. }
+                                            | ObjectPayload::Uri { .. } => {
+                                                BundleValue::Parcelable(arg_values[2])
+                                            }
+                                            ObjectPayload::ArrayList(_)
+                                            | ObjectPayload::HashMap(_) => {
+                                                BundleValue::Serializable(arg_values[2])
+                                            }
+                                            _ => BundleValue::Int(arg_values[2] as i32),
+                                        }
+                                    } else {
+                                        BundleValue::Int(arg_values[2] as i32)
+                                    }
+                                } else {
+                                    BundleValue::Int(arg_values[2] as i32)
+                                }
+                            }
+                        };
+                        self.bundle_insert_value(receiver_id, key, val_bundle)?;
+                        self.last_return_value = receiver_id;
+                        self.last_return_string = None;
+                        Ok(receiver_id)
+                    }
+                    "putStringArrayListExtra" => {
+                        if arg_values.len() < 3 {
+                            return Err(DalvikVmError::InvalidBytecode);
+                        }
+                        let receiver_id = arg_values[0];
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in Intent.putStringArrayListExtra")));
+                        }
+                        let key = self
+                            .resolve_arg_string(dex, arg_registers, arg_values, 1)
+                            .unwrap_or_default();
+                        let list_id = arg_values[2];
+                        if list_id == 0 {
+                            self.bundle_insert_value(receiver_id, key, BundleValue::Parcelable(0))?;
+                        } else {
+                            let strings = self.extract_string_array_list(list_id)?;
+                            self.bundle_insert_value(
+                                receiver_id,
+                                key,
+                                BundleValue::StringArrayList(strings),
+                            )?;
                         }
                         self.last_return_value = receiver_id;
                         self.last_return_string = None;
                         Ok(receiver_id)
+                    }
+                    "getStringArrayListExtra" => {
+                        if arg_values.len() < 2 {
+                            return Err(DalvikVmError::InvalidBytecode);
+                        }
+                        let receiver_id = arg_values[0];
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in Intent.getStringArrayListExtra")));
+                        }
+                        let key = self
+                            .resolve_arg_string(dex, arg_registers, arg_values, 1)
+                            .unwrap_or_default();
+                        let val = self.bundle_get_value(receiver_id, &key)?;
+                        let list_id = self.resolve_bundle_string_array_list(val)?;
+                        self.last_return_value = list_id;
+                        self.last_return_string = None;
+                        Ok(list_id)
                     }
                     "getStringExtra" => {
                         if arg_values.len() < 2 {
                             return Err(DalvikVmError::InvalidBytecode);
                         }
                         let receiver_id = arg_values[0];
-                        let key_shadow = if arg_registers.len() > 1 && arg_registers[1] < self.string_registers.len() {
-                            self.string_registers[arg_registers[1]].as_deref()
-                        } else {
-                            None
-                        };
-                        let key = self.resolve_string_arg(dex, arg_values[1], key_shadow).unwrap_or_default();
-                        let val = if let Ok(obj) = self.get_object(receiver_id) {
-                            match &obj.payload {
-                                ObjectPayload::Intent { extras, .. } => {
-                                    match extras.get(&key) {
-                                        Some(BundleValue::String(s)) => Some(s.clone()),
-                                        _ => None,
-                                    }
-                                }
-                                _ => None,
-                            }
-                        } else {
-                            None
+                        let key = self
+                            .resolve_arg_string(dex, arg_registers, arg_values, 1)
+                            .unwrap_or_default();
+                        let val = match self.bundle_get_value(receiver_id, &key)? {
+                            Some(BundleValue::String(s)) => Some(s),
+                            _ => None,
                         };
                         match val {
                             Some(s) => {
@@ -6645,53 +7119,178 @@ impl DalvikVmState {
                             return Err(DalvikVmError::InvalidBytecode);
                         }
                         let receiver_id = arg_values[0];
-                        let key_shadow = if arg_registers.len() > 1 && arg_registers[1] < self.string_registers.len() {
-                            self.string_registers[arg_registers[1]].as_deref()
-                        } else {
-                            None
-                        };
-                        let key = self.resolve_string_arg(dex, arg_values[1], key_shadow).unwrap_or_default();
+                        let key = self
+                            .resolve_arg_string(dex, arg_registers, arg_values, 1)
+                            .unwrap_or_default();
                         let default_val = arg_values.get(2).copied().unwrap_or(0);
-                        let val = if let Ok(obj) = self.get_object(receiver_id) {
-                            match &obj.payload {
-                                ObjectPayload::Intent { extras, .. } => {
-                                    match extras.get(&key) {
-                                        Some(BundleValue::Int(v)) => *v as u32,
-                                        _ => default_val,
-                                    }
-                                }
-                                _ => default_val,
-                            }
-                        } else {
-                            default_val
+                        let val = match self.bundle_get_value(receiver_id, &key)? {
+                            Some(BundleValue::Int(v)) => v as u32,
+                            _ => default_val,
                         };
                         self.last_return_value = val;
                         self.last_return_string = None;
                         Ok(val)
+                    }
+                    "getBooleanExtra" => {
+                        if arg_values.len() < 2 {
+                            return Err(DalvikVmError::InvalidBytecode);
+                        }
+                        let receiver_id = arg_values[0];
+                        let key = self
+                            .resolve_arg_string(dex, arg_registers, arg_values, 1)
+                            .unwrap_or_default();
+                        let default_val = arg_values.get(2).copied().unwrap_or(0) != 0;
+                        let b = match self.bundle_get_value(receiver_id, &key)? {
+                            Some(BundleValue::Boolean(v)) => v,
+                            _ => default_val,
+                        };
+                        let res = if b { 1 } else { 0 };
+                        self.last_return_value = res;
+                        self.last_return_string = None;
+                        Ok(res)
+                    }
+                    "getLongExtra" => {
+                        if arg_values.len() < 2 {
+                            return Err(DalvikVmError::InvalidBytecode);
+                        }
+                        let receiver_id = arg_values[0];
+                        let key = self
+                            .resolve_arg_string(dex, arg_registers, arg_values, 1)
+                            .unwrap_or_default();
+                        let def_lo = arg_values.get(2).copied().unwrap_or(0) as u64;
+                        let def_hi = arg_values.get(3).copied().unwrap_or(0) as u64;
+                        let default_val = ((def_hi << 32) | def_lo) as i64;
+                        let val = match self.bundle_get_value(receiver_id, &key)? {
+                            Some(BundleValue::Long(v)) => v,
+                            _ => default_val,
+                        };
+                        let lo = (val as u64 & 0xFFFF_FFFF) as u32;
+                        let hi = ((val as u64 >> 32) & 0xFFFF_FFFF) as u32;
+                        self.last_return_value = lo;
+                        self.last_return_wide_hi = hi;
+                        self.last_return_string = None;
+                        Ok(lo)
+                    }
+                    "getFloatExtra" => {
+                        if arg_values.len() < 2 {
+                            return Err(DalvikVmError::InvalidBytecode);
+                        }
+                        let receiver_id = arg_values[0];
+                        let key = self
+                            .resolve_arg_string(dex, arg_registers, arg_values, 1)
+                            .unwrap_or_default();
+                        let default_val = arg_values.get(2).copied().unwrap_or(0);
+                        let val = match self.bundle_get_value(receiver_id, &key)? {
+                            Some(BundleValue::Float(bits)) => bits,
+                            _ => default_val,
+                        };
+                        self.last_return_value = val;
+                        self.last_return_string = None;
+                        Ok(val)
+                    }
+                    "getParcelableExtra" => {
+                        if arg_values.len() < 2 {
+                            return Err(DalvikVmError::InvalidBytecode);
+                        }
+                        let receiver_id = arg_values[0];
+                        let key = self
+                            .resolve_arg_string(dex, arg_registers, arg_values, 1)
+                            .unwrap_or_default();
+                        let val = self.bundle_get_value(receiver_id, &key)?;
+                        let obj_id = self.resolve_bundle_parcelable(val)?;
+                        self.last_return_value = obj_id;
+                        self.last_return_string = None;
+                        Ok(obj_id)
+                    }
+                    "getSerializableExtra" => {
+                        if arg_values.len() < 2 {
+                            return Err(DalvikVmError::InvalidBytecode);
+                        }
+                        let receiver_id = arg_values[0];
+                        let key = self
+                            .resolve_arg_string(dex, arg_registers, arg_values, 1)
+                            .unwrap_or_default();
+                        let val = self.bundle_get_value(receiver_id, &key)?;
+                        let obj_id = self.resolve_bundle_serializable(val)?;
+                        self.last_return_value = obj_id;
+                        self.last_return_string = self.get_string_payload(obj_id);
+                        Ok(obj_id)
+                    }
+                    "getBundleExtra" => {
+                        if arg_values.len() < 2 {
+                            return Err(DalvikVmError::InvalidBytecode);
+                        }
+                        let receiver_id = arg_values[0];
+                        let key = self
+                            .resolve_arg_string(dex, arg_registers, arg_values, 1)
+                            .unwrap_or_default();
+                        let val = self.bundle_get_value(receiver_id, &key)?;
+                        let b_id = self.resolve_bundle_subbundle(val)?;
+                        self.last_return_value = b_id;
+                        self.last_return_string = None;
+                        Ok(b_id)
+                    }
+                    "hasExtra" => {
+                        if arg_values.len() < 2 {
+                            return Err(DalvikVmError::InvalidBytecode);
+                        }
+                        let receiver_id = arg_values[0];
+                        let key = self
+                            .resolve_arg_string(dex, arg_registers, arg_values, 1)
+                            .unwrap_or_default();
+                        let res = if self.bundle_contains_key(receiver_id, &key)? { 1 } else { 0 };
+                        self.last_return_value = res;
+                        self.last_return_string = None;
+                        Ok(res)
+                    }
+                    "removeExtra" => {
+                        if arg_values.len() < 2 {
+                            return Err(DalvikVmError::InvalidBytecode);
+                        }
+                        let receiver_id = arg_values[0];
+                        let key = self
+                            .resolve_arg_string(dex, arg_registers, arg_values, 1)
+                            .unwrap_or_default();
+                        self.bundle_remove_value(receiver_id, &key)?;
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
                     }
                     "putExtras" => {
                         if arg_values.len() < 2 {
                             return Err(DalvikVmError::InvalidBytecode);
                         }
                         let receiver_id = arg_values[0];
-                        let bundle_id = arg_values[1];
-                        let bundle_extras = if let Ok(b_obj) = self.get_object(bundle_id) {
-                            match &b_obj.payload {
-                                ObjectPayload::Bundle(map) => Some(map.clone()),
-                                _ => None,
-                            }
-                        } else {
-                            None
-                        };
-                        if let Some(map) = bundle_extras {
-                            if let Ok(obj) = self.get_object_mut(receiver_id) {
-                                if let ObjectPayload::Intent { extras, .. } = &mut obj.payload {
-                                    for (k, v) in map {
-                                        extras.insert(k, v);
-                                    }
-                                }
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in Intent.putExtras")));
+                        }
+                        let src_id = arg_values[1];
+                        if src_id != 0 {
+                            let src_extras = self.require_bundle_or_intent_map(src_id)?.clone();
+                            let dst = self.require_bundle_or_intent_map_mut(receiver_id)?;
+                            for (k, v) in src_extras {
+                                dst.insert(k, v);
                             }
                         }
+                        self.last_return_value = receiver_id;
+                        self.last_return_string = None;
+                        Ok(receiver_id)
+                    }
+                    "replaceExtras" => {
+                        if arg_values.len() < 2 {
+                            return Err(DalvikVmError::InvalidBytecode);
+                        }
+                        let receiver_id = arg_values[0];
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in Intent.replaceExtras")));
+                        }
+                        let src_id = arg_values[1];
+                        let new_map = if src_id != 0 {
+                            self.require_bundle_or_intent_map(src_id)?.clone()
+                        } else {
+                            BTreeMap::new()
+                        };
+                        *self.require_bundle_or_intent_map_mut(receiver_id)? = new_map;
                         self.last_return_value = receiver_id;
                         self.last_return_string = None;
                         Ok(receiver_id)
@@ -6825,8 +7424,16 @@ impl DalvikVmState {
                     "<init>" => {
                         if !arg_values.is_empty() {
                             let receiver_id = arg_values[0];
+                            let initial_map = if arg_values.len() >= 2 && arg_values[1] != 0 {
+                                match &self.get_object(arg_values[1])?.payload {
+                                    ObjectPayload::Bundle(m) => m.clone(),
+                                    _ => BTreeMap::new(),
+                                }
+                            } else {
+                                BTreeMap::new()
+                            };
                             if let Ok(obj) = self.get_object_mut(receiver_id) {
-                                obj.payload = ObjectPayload::Bundle(BTreeMap::new());
+                                obj.payload = ObjectPayload::Bundle(initial_map);
                             }
                         }
                         self.last_return_value = 0;
@@ -6838,22 +7445,20 @@ impl DalvikVmState {
                             return Err(DalvikVmError::InvalidBytecode);
                         }
                         let receiver_id = arg_values[0];
-                        let key_shadow = if arg_registers.len() > 1 && arg_registers[1] < self.string_registers.len() {
-                            self.string_registers[arg_registers[1]].as_deref()
+                        let key = self
+                            .resolve_arg_string(dex, arg_registers, arg_values, 1)
+                            .unwrap_or_default();
+                        if let Some(val) = self.resolve_arg_string(dex, arg_registers, arg_values, 2)
+                        {
+                            self.bundle_insert_value(receiver_id, key, BundleValue::String(val))?;
+                        } else if arg_values[2] == 0 {
+                            self.bundle_insert_value(receiver_id, key, BundleValue::Parcelable(0))?;
                         } else {
-                            None
-                        };
-                        let key = self.resolve_string_arg(dex, arg_values[1], key_shadow).unwrap_or_default();
-                        let val_shadow = if arg_registers.len() > 2 && arg_registers[2] < self.string_registers.len() {
-                            self.string_registers[arg_registers[2]].as_deref()
-                        } else {
-                            None
-                        };
-                        let val = self.resolve_string_arg(dex, arg_values[2], val_shadow).unwrap_or_default();
-                        if let Ok(obj) = self.get_object_mut(receiver_id) {
-                            if let ObjectPayload::Bundle(map) = &mut obj.payload {
-                                map.insert(key, BundleValue::String(val));
-                            }
+                            self.bundle_insert_value(
+                                receiver_id,
+                                key,
+                                BundleValue::String(String::new()),
+                            )?;
                         }
                         self.last_return_value = 0;
                         self.last_return_string = None;
@@ -6864,24 +7469,15 @@ impl DalvikVmState {
                             return Err(DalvikVmError::InvalidBytecode);
                         }
                         let receiver_id = arg_values[0];
-                        let key_shadow = if arg_registers.len() > 1 && arg_registers[1] < self.string_registers.len() {
-                            self.string_registers[arg_registers[1]].as_deref()
-                        } else {
-                            None
-                        };
-                        let key = self.resolve_string_arg(dex, arg_values[1], key_shadow).unwrap_or_default();
-                        let val = if let Ok(obj) = self.get_object(receiver_id) {
-                            match &obj.payload {
-                                ObjectPayload::Bundle(map) => {
-                                    match map.get(&key) {
-                                        Some(BundleValue::String(s)) => Some(s.clone()),
-                                        _ => None,
-                                    }
-                                }
-                                _ => None,
+                        let key = self
+                            .resolve_arg_string(dex, arg_registers, arg_values, 1)
+                            .unwrap_or_default();
+                        let val = match self.bundle_get_value(receiver_id, &key)? {
+                            Some(BundleValue::String(s)) => Some(s),
+                            _ if arg_values.len() >= 3 => {
+                                self.resolve_arg_string(dex, arg_registers, arg_values, 2)
                             }
-                        } else {
-                            None
+                            _ => None,
                         };
                         match val {
                             Some(s) => {
@@ -6902,18 +7498,11 @@ impl DalvikVmState {
                             return Err(DalvikVmError::InvalidBytecode);
                         }
                         let receiver_id = arg_values[0];
-                        let key_shadow = if arg_registers.len() > 1 && arg_registers[1] < self.string_registers.len() {
-                            self.string_registers[arg_registers[1]].as_deref()
-                        } else {
-                            None
-                        };
-                        let key = self.resolve_string_arg(dex, arg_values[1], key_shadow).unwrap_or_default();
+                        let key = self
+                            .resolve_arg_string(dex, arg_registers, arg_values, 1)
+                            .unwrap_or_default();
                         let val = arg_values[2] as i32;
-                        if let Ok(obj) = self.get_object_mut(receiver_id) {
-                            if let ObjectPayload::Bundle(map) = &mut obj.payload {
-                                map.insert(key, BundleValue::Int(val));
-                            }
-                        }
+                        self.bundle_insert_value(receiver_id, key, BundleValue::Int(val))?;
                         self.last_return_value = 0;
                         self.last_return_string = None;
                         Ok(0)
@@ -6923,43 +7512,312 @@ impl DalvikVmState {
                             return Err(DalvikVmError::InvalidBytecode);
                         }
                         let receiver_id = arg_values[0];
-                        let key_shadow = if arg_registers.len() > 1 && arg_registers[1] < self.string_registers.len() {
-                            self.string_registers[arg_registers[1]].as_deref()
-                        } else {
-                            None
-                        };
-                        let key = self.resolve_string_arg(dex, arg_values[1], key_shadow).unwrap_or_default();
+                        let key = self
+                            .resolve_arg_string(dex, arg_registers, arg_values, 1)
+                            .unwrap_or_default();
                         let default_val = arg_values.get(2).copied().unwrap_or(0);
-                        let val = if let Ok(obj) = self.get_object(receiver_id) {
-                            match &obj.payload {
-                                ObjectPayload::Bundle(map) => {
-                                    match map.get(&key) {
-                                        Some(BundleValue::Int(v)) => *v as u32,
-                                        _ => default_val,
-                                    }
-                                }
-                                _ => default_val,
-                            }
-                        } else {
-                            default_val
+                        let val = match self.bundle_get_value(receiver_id, &key)? {
+                            Some(BundleValue::Int(v)) => v as u32,
+                            _ => default_val,
                         };
                         self.last_return_value = val;
                         self.last_return_string = None;
                         Ok(val)
+                    }
+                    "putBoolean" => {
+                        if arg_values.len() < 3 {
+                            return Err(DalvikVmError::InvalidBytecode);
+                        }
+                        let receiver_id = arg_values[0];
+                        let key = self
+                            .resolve_arg_string(dex, arg_registers, arg_values, 1)
+                            .unwrap_or_default();
+                        let val = arg_values[2] != 0;
+                        self.bundle_insert_value(receiver_id, key, BundleValue::Boolean(val))?;
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "getBoolean" => {
+                        if arg_values.len() < 2 {
+                            return Err(DalvikVmError::InvalidBytecode);
+                        }
+                        let receiver_id = arg_values[0];
+                        let key = self
+                            .resolve_arg_string(dex, arg_registers, arg_values, 1)
+                            .unwrap_or_default();
+                        let default_val = arg_values.get(2).copied().unwrap_or(0) != 0;
+                        let b = match self.bundle_get_value(receiver_id, &key)? {
+                            Some(BundleValue::Boolean(v)) => v,
+                            _ => default_val,
+                        };
+                        let res = if b { 1 } else { 0 };
+                        self.last_return_value = res;
+                        self.last_return_string = None;
+                        Ok(res)
+                    }
+                    "putLong" => {
+                        if arg_values.len() < 4 {
+                            return Err(DalvikVmError::InvalidBytecode);
+                        }
+                        let receiver_id = arg_values[0];
+                        let key = self
+                            .resolve_arg_string(dex, arg_registers, arg_values, 1)
+                            .unwrap_or_default();
+                        let lo = arg_values[2] as u64;
+                        let hi = arg_values[3] as u64;
+                        let val = ((hi << 32) | lo) as i64;
+                        self.bundle_insert_value(receiver_id, key, BundleValue::Long(val))?;
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "getLong" => {
+                        if arg_values.len() < 2 {
+                            return Err(DalvikVmError::InvalidBytecode);
+                        }
+                        let receiver_id = arg_values[0];
+                        let key = self
+                            .resolve_arg_string(dex, arg_registers, arg_values, 1)
+                            .unwrap_or_default();
+                        let def_lo = arg_values.get(2).copied().unwrap_or(0) as u64;
+                        let def_hi = arg_values.get(3).copied().unwrap_or(0) as u64;
+                        let default_val = ((def_hi << 32) | def_lo) as i64;
+                        let val = match self.bundle_get_value(receiver_id, &key)? {
+                            Some(BundleValue::Long(v)) => v,
+                            _ => default_val,
+                        };
+                        let lo = (val as u64 & 0xFFFF_FFFF) as u32;
+                        let hi = ((val as u64 >> 32) & 0xFFFF_FFFF) as u32;
+                        self.last_return_value = lo;
+                        self.last_return_wide_hi = hi;
+                        self.last_return_string = None;
+                        Ok(lo)
+                    }
+                    "putFloat" => {
+                        if arg_values.len() < 3 {
+                            return Err(DalvikVmError::InvalidBytecode);
+                        }
+                        let receiver_id = arg_values[0];
+                        let key = self
+                            .resolve_arg_string(dex, arg_registers, arg_values, 1)
+                            .unwrap_or_default();
+                        let bits = arg_values[2];
+                        self.bundle_insert_value(receiver_id, key, BundleValue::Float(bits))?;
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "getFloat" => {
+                        if arg_values.len() < 2 {
+                            return Err(DalvikVmError::InvalidBytecode);
+                        }
+                        let receiver_id = arg_values[0];
+                        let key = self
+                            .resolve_arg_string(dex, arg_registers, arg_values, 1)
+                            .unwrap_or_default();
+                        let default_val = arg_values.get(2).copied().unwrap_or(0);
+                        let val = match self.bundle_get_value(receiver_id, &key)? {
+                            Some(BundleValue::Float(bits)) => bits,
+                            _ => default_val,
+                        };
+                        self.last_return_value = val;
+                        self.last_return_string = None;
+                        Ok(val)
+                    }
+                    "putStringArrayList" => {
+                        if arg_values.len() < 3 {
+                            return Err(DalvikVmError::InvalidBytecode);
+                        }
+                        let receiver_id = arg_values[0];
+                        let key = self
+                            .resolve_arg_string(dex, arg_registers, arg_values, 1)
+                            .unwrap_or_default();
+                        let list_id = arg_values[2];
+                        if list_id == 0 {
+                            self.bundle_insert_value(receiver_id, key, BundleValue::Parcelable(0))?;
+                        } else {
+                            let strings = self.extract_string_array_list(list_id)?;
+                            self.bundle_insert_value(
+                                receiver_id,
+                                key,
+                                BundleValue::StringArrayList(strings),
+                            )?;
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "getStringArrayList" => {
+                        if arg_values.len() < 2 {
+                            return Err(DalvikVmError::InvalidBytecode);
+                        }
+                        let receiver_id = arg_values[0];
+                        let key = self
+                            .resolve_arg_string(dex, arg_registers, arg_values, 1)
+                            .unwrap_or_default();
+                        let val = self.bundle_get_value(receiver_id, &key)?;
+                        let list_id = self.resolve_bundle_string_array_list(val)?;
+                        self.last_return_value = list_id;
+                        self.last_return_string = None;
+                        Ok(list_id)
+                    }
+                    "putParcelable" => {
+                        if arg_values.len() < 3 {
+                            return Err(DalvikVmError::InvalidBytecode);
+                        }
+                        let receiver_id = arg_values[0];
+                        let key = self
+                            .resolve_arg_string(dex, arg_registers, arg_values, 1)
+                            .unwrap_or_default();
+                        let obj_id = arg_values[2];
+                        if obj_id != 0 {
+                            self.get_object(obj_id)?;
+                        }
+                        self.bundle_insert_value(
+                            receiver_id,
+                            key,
+                            BundleValue::Parcelable(obj_id),
+                        )?;
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "getParcelable" => {
+                        if arg_values.len() < 2 {
+                            return Err(DalvikVmError::InvalidBytecode);
+                        }
+                        let receiver_id = arg_values[0];
+                        let key = self
+                            .resolve_arg_string(dex, arg_registers, arg_values, 1)
+                            .unwrap_or_default();
+                        let val = self.bundle_get_value(receiver_id, &key)?;
+                        let obj_id = self.resolve_bundle_parcelable(val)?;
+                        self.last_return_value = obj_id;
+                        self.last_return_string = None;
+                        Ok(obj_id)
+                    }
+                    "putSerializable" => {
+                        if arg_values.len() < 3 {
+                            return Err(DalvikVmError::InvalidBytecode);
+                        }
+                        let receiver_id = arg_values[0];
+                        let key = self
+                            .resolve_arg_string(dex, arg_registers, arg_values, 1)
+                            .unwrap_or_default();
+                        let obj_id = arg_values[2];
+                        if obj_id != 0 {
+                            self.get_object(obj_id)?;
+                        }
+                        self.bundle_insert_value(
+                            receiver_id,
+                            key,
+                            BundleValue::Serializable(obj_id),
+                        )?;
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "getSerializable" => {
+                        if arg_values.len() < 2 {
+                            return Err(DalvikVmError::InvalidBytecode);
+                        }
+                        let receiver_id = arg_values[0];
+                        let key = self
+                            .resolve_arg_string(dex, arg_registers, arg_values, 1)
+                            .unwrap_or_default();
+                        let val = self.bundle_get_value(receiver_id, &key)?;
+                        let obj_id = self.resolve_bundle_serializable(val)?;
+                        self.last_return_value = obj_id;
+                        self.last_return_string = self.get_string_payload(obj_id);
+                        Ok(obj_id)
+                    }
+                    "putBundle" => {
+                        if arg_values.len() < 3 {
+                            return Err(DalvikVmError::InvalidBytecode);
+                        }
+                        let receiver_id = arg_values[0];
+                        let key = self
+                            .resolve_arg_string(dex, arg_registers, arg_values, 1)
+                            .unwrap_or_default();
+                        let sub_id = arg_values[2];
+                        if sub_id == 0 {
+                            self.bundle_insert_value(receiver_id, key, BundleValue::Parcelable(0))?;
+                        } else {
+                            let sub_map = match &self.get_object(sub_id)?.payload {
+                                ObjectPayload::Bundle(m) => m.clone(),
+                                _ => return Err(DalvikVmError::InvalidBytecode),
+                            };
+                            self.bundle_insert_value(
+                                receiver_id,
+                                key,
+                                BundleValue::Bundle(sub_map),
+                            )?;
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "getBundle" => {
+                        if arg_values.len() < 2 {
+                            return Err(DalvikVmError::InvalidBytecode);
+                        }
+                        let receiver_id = arg_values[0];
+                        let key = self
+                            .resolve_arg_string(dex, arg_registers, arg_values, 1)
+                            .unwrap_or_default();
+                        let val = self.bundle_get_value(receiver_id, &key)?;
+                        let b_id = self.resolve_bundle_subbundle(val)?;
+                        self.last_return_value = b_id;
+                        self.last_return_string = None;
+                        Ok(b_id)
+                    }
+                    "containsKey" => {
+                        if arg_values.len() < 2 {
+                            return Err(DalvikVmError::InvalidBytecode);
+                        }
+                        let receiver_id = arg_values[0];
+                        let key = self
+                            .resolve_arg_string(dex, arg_registers, arg_values, 1)
+                            .unwrap_or_default();
+                        let res = if self.bundle_contains_key(receiver_id, &key)? { 1 } else { 0 };
+                        self.last_return_value = res;
+                        self.last_return_string = None;
+                        Ok(res)
+                    }
+                    "remove" => {
+                        if arg_values.len() < 2 {
+                            return Err(DalvikVmError::InvalidBytecode);
+                        }
+                        let receiver_id = arg_values[0];
+                        let key = self
+                            .resolve_arg_string(dex, arg_registers, arg_values, 1)
+                            .unwrap_or_default();
+                        self.bundle_remove_value(receiver_id, &key)?;
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "isEmpty" => {
+                        if arg_values.is_empty() {
+                            return Err(DalvikVmError::InvalidBytecode);
+                        }
+                        let receiver_id = arg_values[0];
+                        let res = if self.require_bundle_or_intent_map(receiver_id)?.is_empty() {
+                            1
+                        } else {
+                            0
+                        };
+                        self.last_return_value = res;
+                        self.last_return_string = None;
+                        Ok(res)
                     }
                     "size" => {
                         if arg_values.is_empty() {
                             return Err(DalvikVmError::InvalidBytecode);
                         }
                         let receiver_id = arg_values[0];
-                        let len = if let Ok(obj) = self.get_object(receiver_id) {
-                            match &obj.payload {
-                                ObjectPayload::Bundle(map) => map.len() as u32,
-                                _ => 0,
-                            }
-                        } else {
-                            0
-                        };
+                        let len = self.require_bundle_or_intent_map(receiver_id)?.len() as u32;
                         self.last_return_value = len;
                         self.last_return_string = None;
                         Ok(len)
@@ -6969,11 +7827,7 @@ impl DalvikVmState {
                             return Err(DalvikVmError::InvalidBytecode);
                         }
                         let receiver_id = arg_values[0];
-                        if let Ok(obj) = self.get_object_mut(receiver_id) {
-                            if let ObjectPayload::Bundle(map) = &mut obj.payload {
-                                map.clear();
-                            }
-                        }
+                        self.require_bundle_or_intent_map_mut(receiver_id)?.clear();
                         self.last_return_value = 0;
                         self.last_return_string = None;
                         Ok(0)
@@ -7378,7 +8232,10 @@ impl DalvikVmState {
                                     }
                                     bid
                                 }
-                                BundleValue::Bundle(_) => 0,
+                                BundleValue::Bundle(_)
+                                | BundleValue::StringArrayList(_)
+                                | BundleValue::Parcelable(_)
+                                | BundleValue::Serializable(_) => 0,
                             };
                             converted.insert(k, val_id);
                         }
@@ -8674,6 +9531,162 @@ impl DalvikVmState {
                     self.last_return_string = None;
                     Ok(res)
                 }
+                "join" => {
+                    const MAX_TEXTUTILS_JOIN_BYTES: usize = 256 * 1024;
+                    if arg_values.len() < 2 {
+                        return Err(DalvikVmError::InvalidBytecode);
+                    }
+                    let delimiter = self
+                        .resolve_arg_string(dex, arg_registers, arg_values, 0)
+                        .unwrap_or_else(|| String::from("null"));
+                    let tokens_id = arg_values[1];
+                    if tokens_id == 0 {
+                        return Err(self.throw_npe(Some("Null tokens in TextUtils.join")));
+                    }
+                    let item_ids: Vec<u32> = {
+                        let obj = self.get_object(tokens_id)?;
+                        if let ObjectPayload::ArrayList(items) = &obj.payload {
+                            items.clone()
+                        } else if let Some(elems) = &obj.array_elements {
+                            elems.clone()
+                        } else {
+                            return Err(DalvikVmError::InvalidBytecode);
+                        }
+                    };
+                    let mut out = String::new();
+                    for (idx, item_id) in item_ids.into_iter().enumerate() {
+                        if idx > 0 {
+                            if out.len().saturating_add(delimiter.len()) > MAX_TEXTUTILS_JOIN_BYTES {
+                                return Err(DalvikVmError::ObjectHeapLimitExceeded);
+                            }
+                            out.push_str(&delimiter);
+                        }
+                        let part = self.stringify_vm_object(item_id);
+                        if out.len().saturating_add(part.len()) > MAX_TEXTUTILS_JOIN_BYTES {
+                            return Err(DalvikVmError::ObjectHeapLimitExceeded);
+                        }
+                        out.push_str(&part);
+                    }
+                    let id = self.allocate_string(&out)?;
+                    self.last_return_value = id;
+                    self.last_return_string = Some(out);
+                    Ok(id)
+                }
+                _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+            },
+            "android/util/Log" => match method_name {
+                "v" | "d" | "i" | "w" | "e" => {
+                    if arg_values.len() < 2 {
+                        return Err(DalvikVmError::InvalidBytecode);
+                    }
+                    const MAX_VM_LOG_ENTRIES: usize = 64;
+                    const MAX_VM_LOG_LINE_BYTES: usize = 512;
+                    let level = match method_name {
+                        "v" => "V",
+                        "d" => "D",
+                        "i" => "I",
+                        "w" => "W",
+                        "e" => "E",
+                        _ => "I",
+                    };
+                    let tag = self
+                        .resolve_arg_string(dex, arg_registers, arg_values, 0)
+                        .unwrap_or_default();
+                    let msg = self
+                        .resolve_arg_string(dex, arg_registers, arg_values, 1)
+                        .unwrap_or_default();
+                    let formatted = if tag.is_empty() {
+                        alloc::format!("[ANDROID][LOG][{}] {}", level, msg)
+                    } else {
+                        alloc::format!("[ANDROID][LOG][{}] {}: {}", level, tag, msg)
+                    };
+                    let mut line = String::new();
+                    for ch in formatted.chars() {
+                        if line.len().saturating_add(ch.len_utf8()) > MAX_VM_LOG_LINE_BYTES {
+                            break;
+                        }
+                        line.push(ch);
+                    }
+                    if self.captured_logs.len() >= MAX_VM_LOG_ENTRIES {
+                        self.captured_logs.remove(0);
+                    }
+                    let written = line.len() as u32;
+                    self.captured_logs.push(line);
+                    self.last_return_value = written;
+                    self.last_return_string = None;
+                    Ok(written)
+                }
+                _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+            },
+            "android/util/Base64" => match method_name {
+                "encode" | "encodeToString" => {
+                    if arg_values.len() < 2 {
+                        return Err(DalvikVmError::InvalidBytecode);
+                    }
+                    let raw = self.extract_byte_array(arg_values[0])?;
+                    let (slice, flags) = if arg_values.len() >= 4 {
+                        let off = arg_values[1] as i32;
+                        let len = arg_values[2] as i32;
+                        if off < 0 || len < 0 || (off as usize).saturating_add(len as usize) > raw.len() {
+                            return Err(self.throw_oob(Some("Base64.encode slice out of bounds")));
+                        }
+                        let start = off as usize;
+                        (&raw[start..start + len as usize], arg_values[3])
+                    } else {
+                        (raw.as_slice(), arg_values[1])
+                    };
+                    let encoded = android_base64_encode(slice, flags);
+                    if method_name == "encodeToString" {
+                        let id = self.allocate_string(&encoded)?;
+                        self.last_return_value = id;
+                        self.last_return_string = Some(encoded);
+                        Ok(id)
+                    } else {
+                        let arr_id = self.allocate_byte_array(encoded.as_bytes())?;
+                        self.last_return_value = arr_id;
+                        self.last_return_string = None;
+                        Ok(arr_id)
+                    }
+                }
+                "decode" => {
+                    const MAX_BASE64_INPUT_BYTES: usize = 256 * 1024;
+                    if arg_values.len() < 2 {
+                        return Err(DalvikVmError::InvalidBytecode);
+                    }
+                    let arg0 = arg_values[0];
+                    if arg0 == 0 {
+                        return Err(self.throw_npe(Some("Null input in Base64.decode")));
+                    }
+                    let (raw_bytes, flags) = if let Some(s) = self.resolve_arg_string(dex, arg_registers, arg_values, 0) {
+                        if s.len() > MAX_BASE64_INPUT_BYTES {
+                            return Err(self.throw_exception(
+                                "Ljava/lang/IllegalArgumentException;",
+                                Some("Base64 input exceeds maximum bounded size"),
+                            ));
+                        }
+                        (s.into_bytes(), arg_values[1])
+                    } else {
+                        let bytes = self.extract_byte_array(arg0)?;
+                        if arg_values.len() >= 4 {
+                            let off = arg_values[1] as i32;
+                            let len = arg_values[2] as i32;
+                            if off < 0 || len < 0 || (off as usize).saturating_add(len as usize) > bytes.len() {
+                                return Err(self.throw_oob(Some("Base64.decode slice out of bounds")));
+                            }
+                            let start = off as usize;
+                            (bytes[start..start + len as usize].to_vec(), arg_values[3])
+                        } else {
+                            (bytes, arg_values[1])
+                        }
+                    };
+                    let decoded = android_base64_decode(&raw_bytes, flags).map_err(|msg| {
+                        self.throw_exception("Ljava/lang/IllegalArgumentException;", Some(msg))
+                    })?;
+                    let arr_id = self.allocate_byte_array(&decoded)?;
+                    self.last_return_value = arr_id;
+                    self.last_return_string = None;
+                    Ok(arr_id)
+                }
                 _ => Err(DalvikVmError::UnsupportedFrameworkApi),
             },
             "org/json/JSONObject" => {
@@ -9547,6 +10560,31 @@ impl DalvikVmState {
                             Ok(0)
                         }
                     }
+                    "getErrorStream" => {
+                        let err_body = match &self.get_object(receiver_id)?.payload {
+                            ObjectPayload::HttpConnection(c) if c.response_code.unwrap_or(0) >= 400 => {
+                                Some(c.response_body.clone())
+                            }
+                            _ => None,
+                        };
+                        if let Some(body) = err_body {
+                            let is_id = self.allocate_object("Ljava/io/ByteArrayInputStream;")?;
+                            if let Ok(obj) = self.get_object_mut(is_id) {
+                                obj.payload = ObjectPayload::ByteArrayInputStream {
+                                    data: body,
+                                    offset: 0,
+                                    closed: false,
+                                };
+                            }
+                            self.last_return_value = is_id;
+                            self.last_return_string = None;
+                            Ok(is_id)
+                        } else {
+                            self.last_return_value = 0;
+                            self.last_return_string = None;
+                            Ok(0)
+                        }
+                    }
                     "disconnect" => {
                         if let Ok(obj) = self.get_object_mut(receiver_id) {
                             if let ObjectPayload::HttpConnection(c) = &mut obj.payload {
@@ -9708,6 +10746,214 @@ impl DalvikVmState {
                                 }
                             }
                         }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+                }
+            }
+            "android/app/Notification$Builder"
+            | "androidx/core/app/NotificationCompat$Builder" => {
+                let receiver_id = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
+                if receiver_id == 0 {
+                    return Err(self.throw_npe(Some("Null receiver in Notification.Builder")));
+                }
+                match method_name {
+                    "<init>" => {
+                        if arg_values.len() >= 3 && arg_values[2] != 0 {
+                            let ch = self.resolve_view_string_arg(dex, arg_registers, arg_values, 2);
+                            let ch_id = self.allocate_string(&ch)?;
+                            if let Ok(obj) = self.get_object_mut(receiver_id) {
+                                obj.set_field(FIELD_NOTIF_CHANNEL_OBJ, ch_id);
+                            }
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "setContentTitle" => {
+                        let s = self.resolve_view_string_arg(dex, arg_registers, arg_values, 1);
+                        let sid = self.allocate_string(&s)?;
+                        if let Ok(obj) = self.get_object_mut(receiver_id) {
+                            obj.set_field(FIELD_NOTIF_TITLE_OBJ, sid);
+                        }
+                        self.last_return_value = receiver_id;
+                        self.last_return_string = None;
+                        Ok(receiver_id)
+                    }
+                    "setContentText" => {
+                        let s = self.resolve_view_string_arg(dex, arg_registers, arg_values, 1);
+                        let sid = self.allocate_string(&s)?;
+                        if let Ok(obj) = self.get_object_mut(receiver_id) {
+                            obj.set_field(FIELD_NOTIF_TEXT_OBJ, sid);
+                        }
+                        self.last_return_value = receiver_id;
+                        self.last_return_string = None;
+                        Ok(receiver_id)
+                    }
+                    "setChannelId" => {
+                        let s = self.resolve_view_string_arg(dex, arg_registers, arg_values, 1);
+                        let sid = self.allocate_string(&s)?;
+                        if let Ok(obj) = self.get_object_mut(receiver_id) {
+                            obj.set_field(FIELD_NOTIF_CHANNEL_OBJ, sid);
+                        }
+                        self.last_return_value = receiver_id;
+                        self.last_return_string = None;
+                        Ok(receiver_id)
+                    }
+                    "setSmallIcon" => {
+                        let icon = arg_values.get(1).copied().unwrap_or(0);
+                        if let Ok(obj) = self.get_object_mut(receiver_id) {
+                            obj.set_field(FIELD_NOTIF_ICON, icon);
+                        }
+                        self.last_return_value = receiver_id;
+                        self.last_return_string = None;
+                        Ok(receiver_id)
+                    }
+                    "setOngoing" => {
+                        let ongoing = u32::from(arg_values.get(1).copied().unwrap_or(0) != 0);
+                        if let Ok(obj) = self.get_object_mut(receiver_id) {
+                            obj.set_field(FIELD_NOTIF_ONGOING, ongoing);
+                        }
+                        self.last_return_value = receiver_id;
+                        self.last_return_string = None;
+                        Ok(receiver_id)
+                    }
+                    "setAutoCancel" | "setPriority" => {
+                        self.last_return_value = receiver_id;
+                        self.last_return_string = None;
+                        Ok(receiver_id)
+                    }
+                    "build" | "getNotification" => {
+                        let (title, text, ch, icon, ongoing) = {
+                            let b = self.get_object(receiver_id)?;
+                            (
+                                b.get_field(FIELD_NOTIF_TITLE_OBJ),
+                                b.get_field(FIELD_NOTIF_TEXT_OBJ),
+                                b.get_field(FIELD_NOTIF_CHANNEL_OBJ),
+                                b.get_field(FIELD_NOTIF_ICON),
+                                b.get_field(FIELD_NOTIF_ONGOING),
+                            )
+                        };
+                        let notif_id = self.allocate_object("Landroid/app/Notification;")?;
+                        if let Ok(n) = self.get_object_mut(notif_id) {
+                            n.set_field(FIELD_NOTIF_TITLE_OBJ, title);
+                            n.set_field(FIELD_NOTIF_TEXT_OBJ, text);
+                            n.set_field(FIELD_NOTIF_CHANNEL_OBJ, ch);
+                            n.set_field(FIELD_NOTIF_ICON, icon);
+                            n.set_field(FIELD_NOTIF_ONGOING, ongoing);
+                        }
+                        self.last_return_value = notif_id;
+                        self.last_return_string = None;
+                        Ok(notif_id)
+                    }
+                    _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+                }
+            }
+            "android/app/NotificationChannel" => {
+                let receiver_id = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
+                match method_name {
+                    "<init>" => {
+                        let ch = self.resolve_view_string_arg(dex, arg_registers, arg_values, 1);
+                        let sid = self.allocate_string(&ch)?;
+                        if let Ok(obj) = self.get_object_mut(receiver_id) {
+                            obj.set_field(FIELD_NOTIF_CHANNEL_OBJ, sid);
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+                }
+            }
+            "android/app/NotificationManager" => {
+                let receiver_id = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
+                if receiver_id == 0 {
+                    return Err(self.throw_npe(Some("Null receiver in NotificationManager")));
+                }
+                match method_name {
+                    "createNotificationChannel" => {
+                        let ch_obj = arg_values.get(1).copied().unwrap_or(0);
+                        if ch_obj == 0 {
+                            return Err(self.throw_npe(Some("Null NotificationChannel")));
+                        }
+                        let ch_str_id = self.get_object(ch_obj)?.get_field(FIELD_NOTIF_CHANNEL_OBJ);
+                        if let Some(ch_id) = self.get_string_payload(ch_str_id) {
+                            if !ch_id.is_empty() && self.notification_channels.len() < 64 {
+                                self.notification_channels.insert(ch_id);
+                            }
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "notify" => {
+                        if !self.granted_permissions.contains("android.permission.POST_NOTIFICATIONS") {
+                            return Err(self.throw_exception(
+                                "Ljava/lang/SecurityException;",
+                                Some("android.permission.POST_NOTIFICATIONS"),
+                            ));
+                        }
+                        let (tag, id, notif_obj_id) = if arg_values.len() >= 4 {
+                            (
+                                Some(self.resolve_view_string_arg(dex, arg_registers, arg_values, 1)),
+                                arg_values[2] as i32,
+                                arg_values[3],
+                            )
+                        } else {
+                            (
+                                None,
+                                arg_values.get(1).copied().unwrap_or(0) as i32,
+                                arg_values.get(2).copied().unwrap_or(0),
+                            )
+                        };
+                        if notif_obj_id == 0 {
+                            return Err(self.throw_npe(Some("Null Notification in NotificationManager.notify")));
+                        }
+                        let (title_id, text_id, ch_id, small_icon, ongoing) = {
+                            let n = self.get_object(notif_obj_id)?;
+                            (
+                                n.get_field(FIELD_NOTIF_TITLE_OBJ),
+                                n.get_field(FIELD_NOTIF_TEXT_OBJ),
+                                n.get_field(FIELD_NOTIF_CHANNEL_OBJ),
+                                n.get_field(FIELD_NOTIF_ICON),
+                                n.get_field(FIELD_NOTIF_ONGOING) != 0,
+                            )
+                        };
+                        let posted = PostedNotification {
+                            id,
+                            tag: tag.clone(),
+                            channel_id: self.get_string_payload(ch_id).unwrap_or_default(),
+                            title: self.get_string_payload(title_id).unwrap_or_default(),
+                            text: self.get_string_payload(text_id).unwrap_or_default(),
+                            small_icon,
+                            ongoing,
+                        };
+                        if let Some(existing) = self.posted_notifications.iter_mut().find(|n| n.id == id && n.tag == tag) {
+                            *existing = posted;
+                        } else if self.posted_notifications.len() < 64 {
+                            self.posted_notifications.push(posted);
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "cancel" => {
+                        if arg_values.len() >= 3 {
+                            let tag = self.resolve_view_string_arg(dex, arg_registers, arg_values, 1);
+                            let id = arg_values[2] as i32;
+                            self.posted_notifications.retain(|n| !(n.id == id && n.tag.as_deref() == Some(tag.as_str())));
+                        } else {
+                            let id = arg_values.get(1).copied().unwrap_or(0) as i32;
+                            self.posted_notifications.retain(|n| !(n.id == id && n.tag.is_none()));
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "cancelAll" => {
+                        self.posted_notifications.clear();
                         self.last_return_value = 0;
                         self.last_return_string = None;
                         Ok(0)
@@ -11217,7 +12463,8 @@ impl DalvikVmState {
         let arg_vals: Vec<u32> = arg_registers.iter().map(|&r| self.registers[r]).collect();
 
         let invoke_res = if is_framework {
-            self.dispatch_framework_method_with_host(
+            self.current_invoke_proto = Some(target_proto.clone());
+            let res = self.dispatch_framework_method_with_host(
                 dex,
                 &target_class,
                 &target_method,
@@ -11228,7 +12475,9 @@ impl DalvikVmState {
             .map(|value| {
                 self.last_return_value = value;
                 value
-            })
+            });
+            self.current_invoke_proto = None;
+            res
         } else {
             let (dex_slot, resolved_class, resolved_method, reg_sz, ins_sz) = match self
                 .resolve_invoke_target(
@@ -13974,6 +15223,335 @@ mod tests {
     }
 
     #[test]
+    fn test_vm_bundle_and_intent_parcelable_serializable_arraylist_extras_positive() {
+        let dex_bytes = create_test_dex("Lorg/interos/Test;", "onCreate", "test");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+        let mut vm = DalvikVmState::new();
+
+        // Bundle: boolean, long (64-bit), float, StringArrayList, Parcelable, Serializable, nested Bundle
+        let b_id = vm.allocate_object("Landroid/os/Bundle;").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/os/Bundle;", "<init>", &[0], &[b_id]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/os/Bundle;", "isEmpty", &[0], &[b_id]), Ok(1));
+
+        let k_bool = vm.allocate_string("flag").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/os/Bundle;", "putBoolean", &[0, 1, 2], &[b_id, k_bool, 1]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/os/Bundle;", "getBoolean", &[0, 1, 2], &[b_id, k_bool, 0]), Ok(1));
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/os/Bundle;", "containsKey", &[0, 1], &[b_id, k_bool]), Ok(1));
+
+        let k_long = vm.allocate_string("ts").unwrap();
+        let long_val: i64 = 0x1234_5678_9ABC_DEF0_u64 as i64;
+        let lo = (long_val as u64 & 0xFFFF_FFFF) as u32;
+        let hi = ((long_val as u64 >> 32) & 0xFFFF_FFFF) as u32;
+        vm.dispatch_framework_method(&dex, "Landroid/os/Bundle;", "putLong", &[0, 1, 2, 3], &[b_id, k_long, lo, hi]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/os/Bundle;", "getLong", &[0, 1, 2, 3], &[b_id, k_long, 0, 0]), Ok(lo));
+        assert_eq!(vm.last_return_wide_hi, hi);
+
+        let k_float = vm.allocate_string("ratio").unwrap();
+        let f_bits = 3.5f32.to_bits();
+        vm.dispatch_framework_method(&dex, "Landroid/os/Bundle;", "putFloat", &[0, 1, 2], &[b_id, k_float, f_bits]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/os/Bundle;", "getFloat", &[0, 1, 2], &[b_id, k_float, 0]), Ok(f_bits));
+
+        // StringArrayList
+        let list_id = vm.allocate_object("Ljava/util/ArrayList;").unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/util/ArrayList;", "<init>", &[0], &[list_id]).unwrap();
+        let s_a = vm.allocate_string("alpha").unwrap();
+        let s_b = vm.allocate_string("beta").unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/util/ArrayList;", "add", &[0, 1], &[list_id, s_a]).unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/util/ArrayList;", "add", &[0, 1], &[list_id, s_b]).unwrap();
+        let k_list = vm.allocate_string("tags").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/os/Bundle;", "putStringArrayList", &[0, 1, 2], &[b_id, k_list, list_id]).unwrap();
+        let got_list = vm.dispatch_framework_method(&dex, "Landroid/os/Bundle;", "getStringArrayList", &[0, 1], &[b_id, k_list]).unwrap();
+        assert_ne!(got_list, 0);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Ljava/util/ArrayList;", "size", &[0], &[got_list]), Ok(2));
+        let item1 = vm.dispatch_framework_method(&dex, "Ljava/util/ArrayList;", "get", &[0, 1], &[got_list, 1]).unwrap();
+        assert_eq!(vm.get_string_payload(item1).as_deref(), Some("beta"));
+
+        // Parcelable (ComponentName) and Serializable (HashMap)
+        let cn_id = vm.allocate_object("Landroid/content/ComponentName;").unwrap();
+        let pkg_s = vm.allocate_string("com.example.app").unwrap();
+        let cls_s = vm.allocate_string("com.example.app.DetailActivity").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/content/ComponentName;", "<init>", &[0, 1, 2], &[cn_id, pkg_s, cls_s]).unwrap();
+        let k_parc = vm.allocate_string("comp").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/os/Bundle;", "putParcelable", &[0, 1, 2], &[b_id, k_parc, cn_id]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/os/Bundle;", "getParcelable", &[0, 1], &[b_id, k_parc]), Ok(cn_id));
+
+        let map_id = vm.allocate_object("Ljava/util/HashMap;").unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/util/HashMap;", "<init>", &[0], &[map_id]).unwrap();
+        let k_ser = vm.allocate_string("payload_map").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/os/Bundle;", "putSerializable", &[0, 1, 2], &[b_id, k_ser, map_id]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/os/Bundle;", "getSerializable", &[0, 1], &[b_id, k_ser]), Ok(map_id));
+
+        // Nested Bundle & copy constructor
+        let sub_id = vm.allocate_object("Landroid/os/Bundle;").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/os/Bundle;", "<init>", &[0], &[sub_id]).unwrap();
+        let k_sub_inner = vm.allocate_string("inner").unwrap();
+        let v_sub_inner = vm.allocate_string("ok").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/os/Bundle;", "putString", &[0, 1, 2], &[sub_id, k_sub_inner, v_sub_inner]).unwrap();
+        let k_sub = vm.allocate_string("nested").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/os/Bundle;", "putBundle", &[0, 1, 2], &[b_id, k_sub, sub_id]).unwrap();
+        let got_sub = vm.dispatch_framework_method(&dex, "Landroid/os/Bundle;", "getBundle", &[0, 1], &[b_id, k_sub]).unwrap();
+        let got_inner = vm.dispatch_framework_method(&dex, "Landroid/os/Bundle;", "getString", &[0, 1], &[got_sub, k_sub_inner]).unwrap();
+        assert_eq!(vm.get_string_payload(got_inner).as_deref(), Some("ok"));
+
+        // Bundle copy constructor & remove
+        let copy_id = vm.allocate_object("Landroid/os/Bundle;").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/os/Bundle;", "<init>", &[0, 1], &[copy_id, b_id]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/os/Bundle;", "containsKey", &[0, 1], &[copy_id, k_bool]), Ok(1));
+        vm.dispatch_framework_method(&dex, "Landroid/os/Bundle;", "remove", &[0, 1], &[copy_id, k_bool]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/os/Bundle;", "containsKey", &[0, 1], &[copy_id, k_bool]), Ok(0));
+
+        // Intent: putExtras(b_id), typed getters, putStringArrayListExtra, hasExtra, removeExtra
+        let intent_id = vm.allocate_object("Landroid/content/Intent;").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/content/Intent;", "<init>", &[0], &[intent_id]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/content/Intent;", "putExtras", &[0, 1], &[intent_id, b_id]).unwrap();
+
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/content/Intent;", "hasExtra", &[0, 1], &[intent_id, k_bool]), Ok(1));
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/content/Intent;", "getBooleanExtra", &[0, 1, 2], &[intent_id, k_bool, 0]), Ok(1));
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/content/Intent;", "getLongExtra", &[0, 1, 2, 3], &[intent_id, k_long, 0, 0]), Ok(lo));
+        assert_eq!(vm.last_return_wide_hi, hi);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/content/Intent;", "getFloatExtra", &[0, 1, 2], &[intent_id, k_float, 0]), Ok(f_bits));
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/content/Intent;", "getParcelableExtra", &[0, 1], &[intent_id, k_parc]), Ok(cn_id));
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/content/Intent;", "getSerializableExtra", &[0, 1], &[intent_id, k_ser]), Ok(map_id));
+        let intent_sub = vm.dispatch_framework_method(&dex, "Landroid/content/Intent;", "getBundleExtra", &[0, 1], &[intent_id, k_sub]).unwrap();
+        let intent_inner = vm.dispatch_framework_method(&dex, "Landroid/os/Bundle;", "getString", &[0, 1], &[intent_sub, k_sub_inner]).unwrap();
+        assert_eq!(vm.get_string_payload(intent_inner).as_deref(), Some("ok"));
+
+        // putStringArrayListExtra / getStringArrayListExtra & removeExtra
+        let k_extra_list = vm.allocate_string("recipients").unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/content/Intent;", "putStringArrayListExtra", &[0, 1, 2], &[intent_id, k_extra_list, list_id]),
+            Ok(intent_id)
+        );
+        let got_intent_list = vm.dispatch_framework_method(&dex, "Landroid/content/Intent;", "getStringArrayListExtra", &[0, 1], &[intent_id, k_extra_list]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Ljava/util/ArrayList;", "size", &[0], &[got_intent_list]), Ok(2));
+
+        vm.dispatch_framework_method(&dex, "Landroid/content/Intent;", "removeExtra", &[0, 1], &[intent_id, k_extra_list]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/content/Intent;", "hasExtra", &[0, 1], &[intent_id, k_extra_list]), Ok(0));
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/content/Intent;", "getStringArrayListExtra", &[0, 1], &[intent_id, k_extra_list]), Ok(0));
+
+        // GC preserves Parcelable and Serializable referenced by a live Intent
+        vm.registers[0] = intent_id;
+        vm.gc_mark_and_sweep();
+        assert!(vm.get_object(cn_id).is_ok());
+        assert!(vm.get_object(map_id).is_ok());
+    }
+
+    #[test]
+    fn test_vm_bundle_and_intent_extras_negative_and_type_mismatch() {
+        let dex_bytes = create_test_dex("Lorg/interos/Test;", "onCreate", "test");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+        let mut vm = DalvikVmState::new();
+
+        let k_str = vm.allocate_string("k_str").unwrap();
+        let v_str = vm.allocate_string("hello").unwrap();
+        let k_missing = vm.allocate_string("missing").unwrap();
+        let def_str = vm.allocate_string("fallback").unwrap();
+
+        // 1. Null receiver fails closed on Bundle and Intent
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/os/Bundle;", "putString", &[0, 1, 2], &[0, k_str, v_str]),
+            Err(DalvikVmError::NullPointerDereference)
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/os/Bundle;", "containsKey", &[0, 1], &[0, k_str]),
+            Err(DalvikVmError::NullPointerDereference)
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/content/Intent;", "hasExtra", &[0, 1], &[0, k_str]),
+            Err(DalvikVmError::NullPointerDereference)
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/content/Intent;", "removeExtra", &[0, 1], &[0, k_str]),
+            Err(DalvikVmError::NullPointerDereference)
+        );
+
+        // 2. Type mismatches return defaults/null without fabricating values
+        let b_id = vm.allocate_object("Landroid/os/Bundle;").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/os/Bundle;", "<init>", &[0], &[b_id]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/os/Bundle;", "putString", &[0, 1, 2], &[b_id, k_str, v_str]).unwrap();
+
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/os/Bundle;", "getInt", &[0, 1, 2], &[b_id, k_str, 42]), Ok(42));
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/os/Bundle;", "getBoolean", &[0, 1, 2], &[b_id, k_str, 1]), Ok(1));
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/os/Bundle;", "getFloat", &[0, 1, 2], &[b_id, k_str, 99]), Ok(99));
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/os/Bundle;", "getStringArrayList", &[0, 1], &[b_id, k_str]), Ok(0));
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/os/Bundle;", "getParcelable", &[0, 1], &[b_id, k_str]), Ok(0));
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/os/Bundle;", "getBundle", &[0, 1], &[b_id, k_str]), Ok(0));
+
+        // getString(missing, defaultValue) returns defaultValue
+        let got_def = vm.dispatch_framework_method(&dex, "Landroid/os/Bundle;", "getString", &[0, 1, 2], &[b_id, k_missing, def_str]).unwrap();
+        assert_eq!(vm.get_string_payload(got_def).as_deref(), Some("fallback"));
+
+        // 3. Invalid / dangling object handles fail closed
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/os/Bundle;", "putParcelable", &[0, 1, 2], &[b_id, k_str, 0xDEAD]),
+            Err(DalvikVmError::NullPointerDereference)
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/os/Bundle;", "putSerializable", &[0, 1, 2], &[b_id, k_str, 0xDEAD]),
+            Err(DalvikVmError::NullPointerDereference)
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/os/Bundle;", "putBundle", &[0, 1, 2], &[b_id, k_str, v_str]),
+            Err(DalvikVmError::InvalidBytecode)
+        );
+
+        // 4. Non-String element inside ArrayList passed to putStringArrayListExtra fails closed
+        let bad_list = vm.allocate_object("Ljava/util/ArrayList;").unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/util/ArrayList;", "<init>", &[0], &[bad_list]).unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/util/ArrayList;", "add", &[0, 1], &[bad_list, b_id]).unwrap();
+        let intent_id = vm.allocate_object("Landroid/content/Intent;").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/content/Intent;", "<init>", &[0], &[intent_id]).unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/content/Intent;", "putStringArrayListExtra", &[0, 1, 2], &[intent_id, k_str, bad_list]),
+            Err(DalvikVmError::InvalidBytecode)
+        );
+
+        // 5. Wrong receiver type fails closed
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/os/Bundle;", "size", &[0], &[bad_list]),
+            Err(DalvikVmError::InvalidBytecode)
+        );
+    }
+
+    #[test]
+    fn test_vm_text_utils_base64_and_log_positive() {
+        let dex_bytes = create_test_dex("Lorg/interos/Test;", "onCreate", "test");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+        let mut vm = DalvikVmState::new();
+
+        // 1. TextUtils.join with ArrayList and String[]
+        let delim = vm.allocate_string(", ").unwrap();
+        let list_id = vm.allocate_object("Ljava/util/ArrayList;").unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/util/ArrayList;", "<init>", &[0], &[list_id]).unwrap();
+        let s1 = vm.allocate_string("one").unwrap();
+        let s2 = vm.allocate_string("two").unwrap();
+        let s3 = vm.allocate_string("three").unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/util/ArrayList;", "add", &[0, 1], &[list_id, s1]).unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/util/ArrayList;", "add", &[0, 1], &[list_id, s2]).unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/util/ArrayList;", "add", &[0, 1], &[list_id, s3]).unwrap();
+
+        let joined_id = vm.dispatch_framework_method(&dex, "Landroid/text/TextUtils;", "join", &[0, 1], &[delim, list_id]).unwrap();
+        assert_eq!(vm.get_string_payload(joined_id).as_deref(), Some("one, two, three"));
+
+        let arr_id = vm.allocate_array("[Ljava/lang/String;", 2).unwrap();
+        vm.set_array_element(arr_id, 0, s1).unwrap();
+        vm.set_array_element(arr_id, 1, s3).unwrap();
+        let dash = vm.allocate_string("-").unwrap();
+        let joined_arr = vm.dispatch_framework_method(&dex, "Landroid/text/TextUtils;", "join", &[0, 1], &[dash, arr_id]).unwrap();
+        assert_eq!(vm.get_string_payload(joined_arr).as_deref(), Some("one-three"));
+
+        // 2. Base64 encode, encodeToString, decode across DEFAULT(0), NO_WRAP(2), URL_SAFE(8)
+        let raw_bytes: &[u8] = &[0xFB, 0xEF, 0xFF, b'A', b'B'];
+        let in_arr = vm.allocate_array("[B", raw_bytes.len()).unwrap();
+        for (i, &b) in raw_bytes.iter().enumerate() {
+            vm.set_array_element(in_arr, i, b as u32).unwrap();
+        }
+
+        // DEFAULT (0) wraps & appends '\n'
+        let b64_def = vm.dispatch_framework_method(&dex, "Landroid/util/Base64;", "encodeToString", &[0, 1], &[in_arr, 0]).unwrap();
+        assert_eq!(vm.get_string_payload(b64_def).as_deref(), Some("++//QUI=\n"));
+
+        // NO_WRAP (2) omits trailing '\n'
+        let b64_nowrap = vm.dispatch_framework_method(&dex, "Landroid/util/Base64;", "encodeToString", &[0, 1], &[in_arr, 2]).unwrap();
+        assert_eq!(vm.get_string_payload(b64_nowrap).as_deref(), Some("++//QUI="));
+
+        // URL_SAFE | NO_WRAP (10) uses '-' and '_'
+        let b64_url = vm.dispatch_framework_method(&dex, "Landroid/util/Base64;", "encodeToString", &[0, 1], &[in_arr, 10]).unwrap();
+        assert_eq!(vm.get_string_payload(b64_url).as_deref(), Some("--__QUI="));
+
+        // encode(byte[], flags) -> byte[] and decode(byte[], flags) -> byte[]
+        let enc_bytes_id = vm.dispatch_framework_method(&dex, "Landroid/util/Base64;", "encode", &[0, 1], &[in_arr, 2]).unwrap();
+        let dec_from_bytes = vm.dispatch_framework_method(&dex, "Landroid/util/Base64;", "decode", &[0, 1], &[enc_bytes_id, 2]).unwrap();
+        let dec_elems = vm.get_object(dec_from_bytes).unwrap().array_elements.as_ref().unwrap();
+        let dec_u8: Vec<u8> = dec_elems.iter().map(|&v| v as u8).collect();
+        assert_eq!(dec_u8.as_slice(), raw_bytes);
+
+        // decode(String, URL_SAFE) -> byte[]
+        let dec_from_url = vm.dispatch_framework_method(&dex, "Landroid/util/Base64;", "decode", &[0, 1], &[b64_url, 8]).unwrap();
+        let dec_url_elems = vm.get_object(dec_from_url).unwrap().array_elements.as_ref().unwrap();
+        let dec_url_u8: Vec<u8> = dec_url_elems.iter().map(|&v| v as u8).collect();
+        assert_eq!(dec_url_u8.as_slice(), raw_bytes);
+
+        // 4-arg slice encodeToString(byte[], offset, len, flags)
+        let b64_slice = vm.dispatch_framework_method(&dex, "Landroid/util/Base64;", "encodeToString", &[0, 1, 2, 3], &[in_arr, 3, 2, 2]).unwrap();
+        assert_eq!(vm.get_string_payload(b64_slice).as_deref(), Some("QUI="));
+
+        // 3. Log.v / d / i / w / e wired into bounded VM captured_logs
+        let tag = vm.allocate_string("AuthMgr").unwrap();
+        let msg = vm.allocate_string("token refreshed").unwrap();
+        for lvl in ["v", "d", "i", "w", "e"] {
+            let written = vm.dispatch_framework_method(&dex, "Landroid/util/Log;", lvl, &[0, 1], &[tag, msg]).unwrap();
+            assert!(written > 0);
+        }
+        assert_eq!(vm.captured_logs.len(), 5);
+        assert_eq!(vm.captured_logs[0], "[ANDROID][LOG][V] AuthMgr: token refreshed");
+        assert_eq!(vm.captured_logs[4], "[ANDROID][LOG][E] AuthMgr: token refreshed");
+    }
+
+    #[test]
+    fn test_vm_text_utils_base64_and_log_negative_and_bounds() {
+        let dex_bytes = create_test_dex("Lorg/interos/Test;", "onCreate", "test");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+        let mut vm = DalvikVmState::new();
+
+        // 1. TextUtils.join with null tokens throws NullPointerException
+        let delim = vm.allocate_string(",").unwrap();
+        assert!(matches!(
+            vm.dispatch_framework_method(&dex, "Landroid/text/TextUtils;", "join", &[0, 1], &[delim, 0]),
+            Err(DalvikVmError::UnhandledException(_))
+        ));
+
+        // 2. Base64.decode on invalid base64 throws IllegalArgumentException
+        let bad_b64 = vm.allocate_string("not!valid!base64===").unwrap();
+        let err_bad = vm.dispatch_framework_method(&dex, "Landroid/util/Base64;", "decode", &[0, 1], &[bad_b64, 0]);
+        match err_bad {
+            Err(DalvikVmError::UnhandledException(ex_id)) => {
+                assert_eq!(vm.get_object(ex_id).unwrap().class_descriptor, "Ljava/lang/IllegalArgumentException;");
+            }
+            other => panic!("expected IllegalArgumentException, got {:?}", other),
+        }
+
+        // URL_SAFE characters rejected when URL_SAFE flag is not set
+        let url_only = vm.allocate_string("--_8QUI=").unwrap();
+        assert!(matches!(
+            vm.dispatch_framework_method(&dex, "Landroid/util/Base64;", "decode", &[0, 1], &[url_only, 0]),
+            Err(DalvikVmError::UnhandledException(_))
+        ));
+
+        // Base64 null input throws NPE, out-of-bounds slice throws IndexOutOfBoundsException
+        assert!(matches!(
+            vm.dispatch_framework_method(&dex, "Landroid/util/Base64;", "decode", &[0, 1], &[0, 0]),
+            Err(DalvikVmError::UnhandledException(_))
+        ));
+        let small_arr = vm.allocate_array("[B", 2).unwrap();
+        assert!(matches!(
+            vm.dispatch_framework_method(&dex, "Landroid/util/Base64;", "encodeToString", &[0, 1, 2, 3], &[small_arr, 1, 5, 2]),
+            Err(DalvikVmError::UnhandledException(_))
+        ));
+
+        // Base64 bounded input limit (> 256 KiB) rejected with IllegalArgumentException
+        let huge_str = vm.allocate_string(&"A".repeat(256 * 1024 + 4)).unwrap();
+        match vm.dispatch_framework_method(&dex, "Landroid/util/Base64;", "decode", &[0, 1], &[huge_str, 0]) {
+            Err(DalvikVmError::UnhandledException(ex_id)) => {
+                assert_eq!(vm.get_object(ex_id).unwrap().class_descriptor, "Ljava/lang/IllegalArgumentException;");
+            }
+            other => panic!("expected IllegalArgumentException for oversized input, got {:?}", other),
+        }
+
+        // 3. Log bounds: max 64 entries and max 512 bytes per line; < 2 args fails closed
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/util/Log;", "d", &[0], &[delim]),
+            Err(DalvikVmError::InvalidBytecode)
+        );
+        let long_msg = vm.allocate_string(&"x".repeat(1024)).unwrap();
+        for _ in 0..80 {
+            vm.dispatch_framework_method(&dex, "Landroid/util/Log;", "i", &[0, 1], &[delim, long_msg]).unwrap();
+        }
+        assert_eq!(vm.captured_logs.len(), 64);
+        assert!(vm.captured_logs.iter().all(|l| l.len() <= 512));
+    }
+
+    #[test]
     fn test_vm_stateful_string_and_stringbuilder_utf16() {
         let dex_bytes = create_test_dex("Lorg/interos/Test;", "onCreate", "test");
         let dex = DexPackage::parse(&dex_bytes).unwrap();
@@ -16631,6 +18209,78 @@ mod tests {
         let removed_0 = vm.dispatch_framework_method(&dex, "Lorg/json/JSONArray;", "remove", &[0, 1], &[ja, 0]).unwrap();
         assert_eq!(vm.get_string_payload(removed_0).as_deref(), Some("x"));
         assert_eq!(vm.dispatch_framework_method(&dex, "Lorg/json/JSONArray;", "length", &[0], &[ja]).unwrap(), 1);
+    }
+
+    #[test]
+    fn http_error_stream_and_notification_manager_enforce_permissions() {
+        struct ErrorHttpTransport;
+        impl HttpTransport for ErrorHttpTransport {
+            fn execute(&mut self, _req: &HttpRequest) -> Result<HttpResponse, DalvikVmError> {
+                Ok(HttpResponse {
+                    status_code: 404,
+                    headers: BTreeMap::new(),
+                    body: b"not-found".to_vec(),
+                })
+            }
+        }
+
+        let dex_bytes = create_test_dex("Lorg/interos/Main;", "onCreate", "ok");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+
+        // 1. HttpURLConnection.getErrorStream returns error body on HTTP >= 400
+        let mut vm = DalvikVmState::new();
+        vm.granted_permissions.insert(String::from("android.permission.INTERNET"));
+        vm.set_http_transport(alloc::boxed::Box::new(ErrorHttpTransport));
+        let url_id = vm.allocate_object("Ljava/net/URL;").unwrap();
+        let url_s = vm.allocate_string("https://example.com/missing").unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/net/URL;", "<init>", &[0, 1], &[url_id, url_s]).unwrap();
+        let conn = vm.dispatch_framework_method(&dex, "Ljava/net/URL;", "openConnection", &[0], &[url_id]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Ljava/net/HttpURLConnection;", "getResponseCode", &[0], &[conn]).unwrap(), 404);
+        let es = vm.dispatch_framework_method(&dex, "Ljava/net/HttpURLConnection;", "getErrorStream", &[0], &[conn]).unwrap();
+        assert_ne!(es, 0);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Ljava/io/ByteArrayInputStream;", "read", &[0], &[es]).unwrap(), b'n' as u32);
+        vm.dispatch_framework_method(&dex, "Ljava/net/HttpURLConnection;", "disconnect", &[0], &[conn]).unwrap();
+
+        // 2. NotificationManager + Notification.Builder: denied without POST_NOTIFICATIONS, succeeds with permission
+        let ctx = vm.allocate_object("Landroid/content/Context;").unwrap();
+        let svc_name = vm.allocate_string("notification").unwrap();
+        let nm = vm.dispatch_framework_method(&dex, "Landroid/content/Context;", "getSystemService", &[0, 1], &[ctx, svc_name]).unwrap();
+
+        let ch = vm.allocate_object("Landroid/app/NotificationChannel;").unwrap();
+        let ch_id_s = vm.allocate_string("alerts").unwrap();
+        let ch_name_s = vm.allocate_string("Alerts").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/app/NotificationChannel;", "<init>", &[0, 1, 2, 3], &[ch, ch_id_s, ch_name_s, 3]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/app/NotificationManager;", "createNotificationChannel", &[0, 1], &[nm, ch]).unwrap();
+        assert!(vm.notification_channels.contains("alerts"));
+
+        let b = vm.allocate_object("Landroid/app/Notification$Builder;").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/app/Notification$Builder;", "<init>", &[0, 1, 2], &[b, ctx, ch_id_s]).unwrap();
+        let title_s = vm.allocate_string("Sync Complete").unwrap();
+        let body_s = vm.allocate_string("3 items updated").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/app/Notification$Builder;", "setContentTitle", &[0, 1], &[b, title_s]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/app/Notification$Builder;", "setContentText", &[0, 1], &[b, body_s]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/app/Notification$Builder;", "setSmallIcon", &[0, 1], &[b, 101]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/app/Notification$Builder;", "setOngoing", &[0, 1], &[b, 1]).unwrap();
+        let notif = vm.dispatch_framework_method(&dex, "Landroid/app/Notification$Builder;", "build", &[0], &[b]).unwrap();
+
+        // Security denial: missing POST_NOTIFICATIONS
+        assert!(matches!(
+            vm.dispatch_framework_method(&dex, "Landroid/app/NotificationManager;", "notify", &[0, 1, 2], &[nm, 7, notif]),
+            Err(DalvikVmError::UnhandledException(_))
+        ));
+        assert!(vm.posted_notifications.is_empty());
+
+        // Grant POST_NOTIFICATIONS -> notify succeeds, cancel removes
+        vm.granted_permissions.insert(String::from("android.permission.POST_NOTIFICATIONS"));
+        vm.dispatch_framework_method(&dex, "Landroid/app/NotificationManager;", "notify", &[0, 1, 2], &[nm, 7, notif]).unwrap();
+        assert_eq!(vm.posted_notifications.len(), 1);
+        assert_eq!(vm.posted_notifications[0].title, "Sync Complete");
+        assert_eq!(vm.posted_notifications[0].text, "3 items updated");
+        assert_eq!(vm.posted_notifications[0].channel_id, "alerts");
+        assert!(vm.posted_notifications[0].ongoing);
+
+        vm.dispatch_framework_method(&dex, "Landroid/app/NotificationManager;", "cancel", &[0, 1], &[nm, 7]).unwrap();
+        assert!(vm.posted_notifications.is_empty());
     }
 }
 
