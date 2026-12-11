@@ -7,6 +7,7 @@
 //! Implements strict pointer validation ensuring user pointers cannot access kernel
 //! memory or MMIO ranges.
 
+use crate::capability::{CapabilityTable, CapabilityType, Rights};
 use crate::trap::TrapFrame;
 use crate::println;
 use crate::task::SCHEDULER;
@@ -63,7 +64,7 @@ pub const SYS_APP_FOREGROUND: usize = 117;
 pub const SYS_APP_RESTART: usize = 122;
 pub const SYS_FS_SYNC: usize = 125;
 pub const SYS_FS_UNLINK: usize = 133;
-pub const SYS_FS_MKDIR: usize = 135;
+pub const SYS_FS_MKDIR: usize = 161;
 pub const SYS_FS_READ_AT: usize = 164;
 /// Cross-architecture MMU memory lending/transfer syscall numbers.
 /// Hardware MMU page table lending is currently implemented for x86_64;
@@ -147,6 +148,132 @@ fn read_user_string<'a>(addr: usize, len: usize, buf: &'a mut [u8]) -> Result<&'
     }
     copy_from_user(&mut buf[..len], addr, len)?;
     core::str::from_utf8(&buf[..len]).map_err(|_| -22)
+}
+
+const PACKAGE_LIST_LINES: &str = concat!(
+    "org.interos.settings|settings|/apps/settings.elf\n",
+    "org.interos.calculator|calculator|/apps/calculator.elf\n",
+    "org.interos.file_manager|file_manager|/apps/files.elf\n",
+    "org.interos.calendar|calendar|/apps/calendar.elf\n",
+    "org.interos.music|music_player|/apps/music.elf\n",
+    "org.interos.vault|vault|/apps/vault.elf\n",
+    "org.interos.notes|notes|/apps/notes.elf\n",
+    "org.interos.gallery|gallery|/apps/gallery.elf\n",
+    "org.interos.dialer|dialer|/apps/dialer.elf\n",
+    "org.interos.camera|camera|/apps/camera.elf\n",
+    "org.interos.messages|messages|/apps/messages.elf\n",
+    "org.interos.browser|browser|/apps/browser.elf\n",
+    "org.interos.agentmanager|agentmanager|/apps/agentmanager.elf\n",
+    "org.interos.video_player|video_player|/apps/video.elf\n"
+);
+
+const PACKAGE_REGISTRY_LINES: &str = concat!(
+    "org.interos.settings|settings|1.0.0|active|/apps/settings.elf|Settings|SET|System\n",
+    "org.interos.calculator|calculator|1.0.0|active|/apps/calculator.elf|Calculator|CALC|Utility\n",
+    "org.interos.file_manager|file_manager|1.0.0|active|/apps/files.elf|Files|FILE|Utility\n",
+    "org.interos.calendar|calendar|1.0.0|active|/apps/calendar.elf|Calendar|DATE|Personal\n",
+    "org.interos.music|music_player|1.0.0|active|/apps/music.elf|Music|PLAY|Media\n",
+    "org.interos.vault|vault|1.0.0|active|/apps/vault.elf|Vault|SECR|Security\n",
+    "org.interos.notes|notes|1.0.0|active|/apps/notes.elf|Notes|NOTE|Personal\n",
+    "org.interos.gallery|gallery|1.0.0|active|/apps/gallery.elf|Gallery|PICS|Media\n",
+    "org.interos.dialer|dialer|1.0.0|active|/apps/dialer.elf|Phone|CALL|Communication\n",
+    "org.interos.camera|camera|1.0.0|active|/apps/camera.elf|Camera|CAM|Media\n",
+    "org.interos.messages|messages|1.0.0|active|/apps/messages.elf|Messages|SMS|Communication\n",
+    "org.interos.browser|browser|1.0.0|active|/apps/browser.elf|Browser|WEB|Utility\n",
+    "org.interos.agentmanager|agentmanager|1.0.0|active|/apps/agentmanager.elf|Agents|AI|System\n",
+    "org.interos.video_player|video_player|1.0.0|active|/apps/video.elf|Video|VID|Media\n"
+);
+
+fn has_system_supervisor_cap(caps: &CapabilityTable) -> bool {
+    caps.check(CapabilityType::SystemResource, Rights::ADMIN).is_ok()
+        || caps.check(CapabilityType::SystemResource, Rights::WRITE).is_ok()
+}
+
+fn is_sensitive_settings_key(key: &str) -> bool {
+    key.starts_with("credential.")
+        || key.starts_with("auth.pin")
+        || key.starts_with("auth.password")
+        || key.starts_with("auth.master")
+        || key.starts_with("vault.master")
+        || key.starts_with("keystore.secret")
+        || key.starts_with("secret.")
+}
+
+fn authorize_settings_get(caps: &CapabilityTable, key: &str) -> Result<(), i64> {
+    let has_read = caps.check(CapabilityType::FileSystemRead, Rights::READ).is_ok()
+        || caps.check(CapabilityType::FileSystemWrite, Rights::READ).is_ok();
+    if !has_read {
+        return Err(-13);
+    }
+    if is_sensitive_settings_key(key) && !has_system_supervisor_cap(caps) {
+        return Err(-13);
+    }
+    Ok(())
+}
+
+fn authorize_settings_set(caps: &CapabilityTable, key: &str) -> Result<(), i64> {
+    if caps.check(CapabilityType::FileSystemWrite, Rights::WRITE).is_err() {
+        return Err(-13);
+    }
+    if is_sensitive_settings_key(key) && !has_system_supervisor_cap(caps) {
+        return Err(-13);
+    }
+    Ok(())
+}
+
+fn authorize_storage_query(caps: &CapabilityTable) -> Result<(), i64> {
+    if caps.check(CapabilityType::StorageBlockRead, Rights::READ).is_ok()
+        || caps.check(CapabilityType::FileSystemRead, Rights::READ).is_ok()
+    {
+        Ok(())
+    } else {
+        Err(-13)
+    }
+}
+
+fn resolve_storage_query_result(caps: &CapabilityTable, capacity_bytes: Option<u64>) -> i64 {
+    if let Err(err) = authorize_storage_query(caps) {
+        return err;
+    }
+    match capacity_bytes {
+        Some(bytes) if bytes > 0 && bytes <= i64::MAX as u64 => bytes as i64,
+        _ => -5, // -EIO: no bound block device volume measured
+    }
+}
+
+fn authorize_package_query(caps: &CapabilityTable) -> Result<(), i64> {
+    if caps.check(CapabilityType::FileSystemRead, Rights::READ).is_ok() {
+        Ok(())
+    } else {
+        Err(-13)
+    }
+}
+
+fn authorize_background_target(caps: &CapabilityTable, caller_pid: u32, raw_target: usize) -> Result<u32, i64> {
+    let target = if raw_target != 0 {
+        u32::try_from(raw_target).map_err(|_| -22i64)?
+    } else {
+        caller_pid
+    };
+    if target != caller_pid && !has_system_supervisor_cap(caps) {
+        return Err(-13);
+    }
+    Ok(target)
+}
+
+fn copy_static_catalogue(caps: &CapabilityTable, addr: usize, len: usize, data: &str) -> i64 {
+    if let Err(err) = authorize_package_query(caps) {
+        return err;
+    }
+    if len == 0 || len > 4096 {
+        return -22;
+    }
+    let bytes = data.as_bytes();
+    let to_copy = bytes.len().min(len);
+    match copy_to_user(addr, &bytes[..to_copy]) {
+        Ok(()) => to_copy as i64,
+        Err(err) => err,
+    }
 }
 
 fn get_caller_identity_and_caps() -> Result<(u32, crate::capability::CapabilityTable), i64> {
@@ -1032,6 +1159,34 @@ pub fn dispatch_syscall(tf: &mut TrapFrame) {
                                     let _ = caps.mint(crate::capability::CapabilityType::EventPoll, crate::capability::Rights::READ, None);
                                     let _ = caps.mint(crate::capability::CapabilityType::InputDevice, crate::capability::Rights::READ, None);
                                     let _ = caps.mint(crate::capability::CapabilityType::TimerTickRead, crate::capability::Rights::READ, None);
+                                    let _ = caps.mint(crate::capability::CapabilityType::FileSystemRead, crate::capability::Rights::READ, None);
+                                    if matches!(
+                                        user_img.name,
+                                        "settings"
+                                            | "dialer"
+                                            | "vault"
+                                            | "browser"
+                                            | "messages"
+                                            | "calendar"
+                                            | "music"
+                                            | "music_player"
+                                            | "file_manager"
+                                            | "gallery"
+                                            | "notes"
+                                            | "agentmanager"
+                                            | "agent_manager"
+                                            | "video_player"
+                                            | "webview_demo"
+                                            | "launcher"
+                                    ) {
+                                        let _ = caps.mint(crate::capability::CapabilityType::FileSystemWrite, crate::capability::Rights::WRITE, None);
+                                    }
+                                    if matches!(user_img.name, "launcher" | "compositor" | "settings") {
+                                        let _ = caps.mint(crate::capability::CapabilityType::SystemResource, crate::capability::Rights::WRITE, None);
+                                    }
+                                    if matches!(user_img.name, "browser" | "calendar" | "messages" | "vault") {
+                                        let _ = caps.mint(crate::capability::CapabilityType::CryptoEntropyRead, crate::capability::Rights::READ, None);
+                                    }
                                     let tid = sched.spawn_user_process(caller_pid, user_img.name, loaded.entry_point, loaded.stack_top, Some(loaded.address_space), caps);
                                     drop(sched);
                                     println!("[SPAWN] RISC-V Userspace process '{}' spawned (PID {})", user_img.name, tid);
@@ -1059,11 +1214,12 @@ pub fn dispatch_syscall(tf: &mut TrapFrame) {
             let service_id = a0 as u8;
             let addr = a1;
             let len = a2;
+            let peer_pid = _a3 as u32;
             if addr == 0 || len < 12 {
                 -22
             } else {
                 let mut buf = [0u8; 12];
-                if !crate::services::query_record(service_id, &mut buf) {
+                if !crate::services::query_record_for_peer(service_id, peer_pid, &mut buf) {
                     -22
                 } else {
                     match copy_to_user(addr, &buf) {
@@ -1075,43 +1231,38 @@ pub fn dispatch_syscall(tf: &mut TrapFrame) {
         }
 
         SYS_SERVICE_HEARTBEAT => {
-            let caller_pid = match get_caller_identity_and_caps() {
-                Ok((pid, _)) => pid,
-                Err(_) => crate::task::INVALID_PID,
-            };
-            if caller_pid == crate::task::INVALID_PID || caller_pid == 0 {
-                -13
-            } else {
-                let gen = if a1 != 0 { a1 as u32 } else { 1 };
-                match crate::services::heartbeat(caller_pid, gen) {
-                    Ok(()) => 0,
-                    Err(()) => -13,
+            match get_caller_identity_and_caps() {
+                Err(_) => -13,
+                Ok((caller_pid, caps)) => {
+                    let res = if a1 != 0 {
+                        crate::services::heartbeat(caller_pid, a1 as u32)
+                    } else {
+                        let is_supervisor = has_system_supervisor_cap(&caps);
+                        crate::services::heartbeat_for_service(a0 as u8, caller_pid, is_supervisor)
+                    };
+                    match res {
+                        Ok(()) => 0,
+                        Err(()) => -13,
+                    }
                 }
             }
         }
-        SYS_PACKAGE_LIST => 14,
-        SYS_PACKAGE_REGISTRY => {
-            let (addr, len) = if a0 < 0x1000 && a2 > 0 { (a1, a2) } else { (a0, a1) };
-            let s = concat!(
-                "org.interos.settings|settings|1.0.0|active|/apps/settings.elf|Settings|SET|System\n",
-                "org.interos.calculator|calculator|1.0.0|active|/apps/calculator.elf|Calculator|CALC|Utility\n",
-                "org.interos.file_manager|file_manager|1.0.0|active|/apps/files.elf|Files|FILE|Utility\n",
-                "org.interos.calendar|calendar|1.0.0|active|/apps/calendar.elf|Calendar|DATE|Personal\n",
-                "org.interos.music|music_player|1.0.0|active|/apps/music.elf|Music|PLAY|Media\n",
-                "org.interos.vault|vault|1.0.0|active|/apps/vault.elf|Vault|SECR|Security\n",
-                "org.interos.notes|notes|1.0.0|active|/apps/notes.elf|Notes|NOTE|Personal\n",
-                "org.interos.gallery|gallery|1.0.0|active|/apps/gallery.elf|Gallery|PICS|Media\n",
-                "org.interos.dialer|dialer|1.0.0|active|/apps/dialer.elf|Phone|CALL|Communication\n",
-                "org.interos.camera|camera|1.0.0|active|/apps/camera.elf|Camera|CAM|Media\n",
-                "org.interos.messages|messages|1.0.0|active|/apps/messages.elf|Messages|SMS|Communication\n",
-                "org.interos.browser|browser|1.0.0|active|/apps/browser.elf|Browser|WEB|Utility\n",
-                "org.interos.agentmanager|agentmanager|1.0.0|active|/apps/agentmanager.elf|Agents|AI|System\n",
-                "org.interos.video_player|video_player|1.0.0|active|/apps/video.elf|Video|VID|Media\n"
-            ).as_bytes();
-            let to_copy = s.len().min(len);
-            match copy_to_user(addr, &s[..to_copy]) {
-                Ok(()) => to_copy as i64,
+        SYS_PACKAGE_LIST => {
+            match get_caller_identity_and_caps() {
                 Err(err) => err,
+                Ok((_caller_pid, caps)) => {
+                    let (addr, len) = if a0 < 0x1000 && a2 > 0 { (a1, a2) } else { (a0, a1) };
+                    copy_static_catalogue(&caps, addr, len, PACKAGE_LIST_LINES)
+                }
+            }
+        }
+        SYS_PACKAGE_REGISTRY => {
+            match get_caller_identity_and_caps() {
+                Err(err) => err,
+                Ok((_caller_pid, caps)) => {
+                    let (addr, len) = if a0 < 0x1000 && a2 > 0 { (a1, a2) } else { (a0, a1) };
+                    copy_static_catalogue(&caps, addr, len, PACKAGE_REGISTRY_LINES)
+                }
             }
         }
         SYS_USER_GET_CURRENT => 1,
@@ -1183,64 +1334,114 @@ pub fn dispatch_syscall(tf: &mut TrapFrame) {
             }
         }
         SYS_SETTINGS_GET => {
-            let (_cap_slot, key_ptr, key_len, out_len, out_ptr) = if a0 < 0x1000 {
-                (a0, a1, a2 as usize, a3 as usize, a4)
-            } else {
-                (0, a0, a1 as usize, a2 as usize, a3)
-            };
-            if key_len == 0 || key_len > 96 || out_len > 512 {
-                -22
-            } else {
-                let mut key_buf = [0u8; 96];
-                if copy_from_user(&mut key_buf[..key_len], key_ptr, key_len).is_err() {
-                    -14
-                } else if let Ok(key) = core::str::from_utf8(&key_buf[..key_len]) {
-                    let mut out = [0u8; 512];
-                    let mut store = crate::settings::SETTINGS.lock();
-                    store.init_defaults();
-                    let n = store.get(key, &mut out[..out_len]);
-                    if n > 0 && copy_to_user(out_ptr, &out[..n]).is_err() {
-                        -14
+            match get_caller_identity_and_caps() {
+                Err(err) => err,
+                Ok((_caller_pid, caps)) => {
+                    let (_cap_slot, key_ptr, key_len, out_len, out_ptr) = if a0 < 0x1000 {
+                        (a0, a1, a2 as usize, a3 as usize, a4)
                     } else {
-                        n as i64
+                        (0, a0, a1 as usize, a2 as usize, a3)
+                    };
+                    if key_len == 0 || key_len > 96 || out_len > 512 {
+                        -22
+                    } else {
+                        let mut key_buf = [0u8; 96];
+                        if copy_from_user(&mut key_buf[..key_len], key_ptr, key_len).is_err() {
+                            -14
+                        } else if let Ok(key) = core::str::from_utf8(&key_buf[..key_len]) {
+                            if let Err(err) = authorize_settings_get(&caps, key) {
+                                err
+                            } else if out_len > 0 && validate_user_range(out_ptr, out_len, true).is_err() {
+                                -14
+                            } else {
+                                let mut out = [0u8; 512];
+                                let mut store = crate::settings::SETTINGS.lock();
+                                store.init_defaults();
+                                let n = store.get(key, &mut out[..out_len]);
+                                if n > 0 && copy_to_user(out_ptr, &out[..n]).is_err() {
+                                    -14
+                                } else {
+                                    n as i64
+                                }
+                            }
+                        } else {
+                            -22
+                        }
                     }
-                } else {
-                    -22
                 }
             }
         }
         SYS_SETTINGS_SET => {
-            let (_cap_slot, key_ptr, key_len, val_ptr, val_len) = if a0 < 0x1000 {
-                (a0, a1, a2 as usize, a3, a4 as usize)
-            } else {
-                (0, a0, a1 as usize, a2, a3 as usize)
-            };
-            if key_len == 0 || key_len > 96 || val_len > 512 {
-                -22
-            } else {
-                let mut key_buf = [0u8; 96];
-                let mut val_buf = [0u8; 512];
-                if copy_from_user(&mut key_buf[..key_len], key_ptr, key_len).is_err() {
-                    -14
-                } else if copy_from_user(&mut val_buf[..val_len], val_ptr, val_len).is_err() {
-                    -14
-                } else if let Ok(key) = core::str::from_utf8(&key_buf[..key_len]) {
-                    let mut store = crate::settings::SETTINGS.lock();
-                    store.init_defaults();
-                    if store.set(key, &val_buf[..val_len]).is_err() {
-                        -28
+            match get_caller_identity_and_caps() {
+                Err(err) => err,
+                Ok((_caller_pid, caps)) => {
+                    let (_cap_slot, key_ptr, key_len, val_ptr, val_len) = if a0 < 0x1000 {
+                        (a0, a1, a2 as usize, a3, a4 as usize)
                     } else {
-                        0
+                        (0, a0, a1 as usize, a2, a3 as usize)
+                    };
+                    if key_len == 0 || key_len > 96 || val_len > 512 {
+                        -22
+                    } else {
+                        let mut key_buf = [0u8; 96];
+                        let mut val_buf = [0u8; 512];
+                        if copy_from_user(&mut key_buf[..key_len], key_ptr, key_len).is_err() {
+                            -14
+                        } else if copy_from_user(&mut val_buf[..val_len], val_ptr, val_len).is_err() {
+                            -14
+                        } else if let Ok(key) = core::str::from_utf8(&key_buf[..key_len]) {
+                            if let Err(err) = authorize_settings_set(&caps, key) {
+                                err
+                            } else {
+                                let mut store = crate::settings::SETTINGS.lock();
+                                store.init_defaults();
+                                if store.set(key, &val_buf[..val_len]).is_err() {
+                                    -28
+                                } else {
+                                    0
+                                }
+                            }
+                        } else {
+                            -22
+                        }
                     }
-                } else {
-                    -22
                 }
             }
         }
         SYS_STORAGE_QUERY => {
-            64 * 1024 * 1024
+            match get_caller_identity_and_caps() {
+                Err(err) => err,
+                Ok((_caller_pid, caps)) => {
+                    resolve_storage_query_result(&caps, crate::storage::bound_device_capacity_bytes())
+                }
+            }
         }
-        SYS_APP_RESTART | SYS_APP_BACKGROUND | SYS_APP_FOREGROUND | 121 => 0,
+        SYS_APP_BACKGROUND => {
+            match get_caller_identity_and_caps() {
+                Err(err) => err,
+                Ok((caller_pid, caps)) => match authorize_background_target(&caps, caller_pid, a0) {
+                    Ok(target) => {
+                        let _ = crate::display::SURFACE_MANAGER
+                            .lock()
+                            .set_surfaces_visibility_for_task(target, false);
+                        0
+                    }
+                    Err(err) => err,
+                },
+            }
+        }
+        SYS_APP_FOREGROUND => {
+            match get_caller_identity_and_caps() {
+                Err(err) => err,
+                Ok((caller_pid, _caps)) => {
+                    let _ = crate::display::SURFACE_MANAGER
+                        .lock()
+                        .raise_surfaces_for_task(caller_pid);
+                    0
+                }
+            }
+        }
+        SYS_APP_RESTART | 121 => 0,
         SYS_POWER_GOVERNOR | SYS_POWER_SET_PROFILE => -38,
         SYS_BATTERY_QUERY | SYS_THERMAL_QUERY => -38,
         SYS_GET_RANDOM => {
@@ -1794,4 +1995,60 @@ pub fn dispatch_syscall(tf: &mut TrapFrame) {
     };
 
     tf.regs[10] = res as usize;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mkdir_syscall_number_matches_sdk_abi() {
+        assert_eq!(SYS_FS_MKDIR, 161);
+    }
+
+    #[test]
+    fn settings_gates_enforce_capabilities_and_sensitive_keys() {
+        let empty = CapabilityTable::new();
+        assert_eq!(authorize_settings_get(&empty, "system.theme"), Err(-13));
+        assert_eq!(authorize_settings_set(&empty, "system.theme"), Err(-13));
+
+        let mut reader = CapabilityTable::new();
+        let _ = reader.mint(CapabilityType::FileSystemRead, Rights::READ, None);
+        assert_eq!(authorize_settings_get(&reader, "system.theme"), Ok(()));
+        assert_eq!(authorize_settings_get(&reader, "auth.pin.hash"), Err(-13));
+        assert_eq!(authorize_settings_set(&reader, "system.theme"), Err(-13));
+
+        let mut writer = CapabilityTable::new();
+        let _ = writer.mint(CapabilityType::FileSystemWrite, Rights::WRITE, None);
+        assert_eq!(authorize_settings_set(&writer, "system.theme"), Ok(()));
+        assert_eq!(authorize_settings_set(&writer, "credential.token"), Err(-13));
+        assert_eq!(authorize_settings_get(&writer, "system.theme"), Err(-13));
+
+        let _ = writer.mint(CapabilityType::SystemResource, Rights::WRITE, None);
+        assert_eq!(authorize_settings_set(&writer, "credential.token"), Ok(()));
+    }
+
+    #[test]
+    fn storage_query_requires_capability_and_never_fabricates_volume() {
+        let empty = CapabilityTable::new();
+        assert_eq!(resolve_storage_query_result(&empty, Some(4096)), -13);
+
+        let mut caps = CapabilityTable::new();
+        let _ = caps.mint(CapabilityType::FileSystemRead, Rights::READ, None);
+        assert_eq!(resolve_storage_query_result(&caps, None), -5);
+        assert_eq!(resolve_storage_query_result(&caps, Some(0)), -5);
+        assert_eq!(resolve_storage_query_result(&caps, Some(64 * 1024 * 1024)), 64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn background_cross_task_requires_supervisor_capability() {
+        let mut plain = CapabilityTable::new();
+        let _ = plain.mint(CapabilityType::DisplayServer, Rights::WRITE, None);
+        assert_eq!(authorize_background_target(&plain, 10, 0), Ok(10));
+        assert_eq!(authorize_background_target(&plain, 10, 10), Ok(10));
+        assert_eq!(authorize_background_target(&plain, 10, 11), Err(-13));
+
+        let _ = plain.mint(CapabilityType::SystemResource, Rights::WRITE, None);
+        assert_eq!(authorize_background_target(&plain, 10, 11), Ok(11));
+    }
 }

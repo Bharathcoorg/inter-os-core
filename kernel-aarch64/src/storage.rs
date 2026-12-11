@@ -15,7 +15,7 @@
 //! that used to exist only in the x86 kernel run here. The adapter is at the
 //! bottom of this file.
 
-use core::sync::atomic::{compiler_fence, Ordering};
+use core::sync::atomic::{compiler_fence, AtomicU64, Ordering};
 
 use interos_kernel_core::storage::{BlockDevice, BlockDeviceError, SECTOR_SIZE};
 
@@ -363,6 +363,19 @@ impl interos_kernel_core::storage::boot_guard::ImageExtentSource for Aarch64Imag
 
 pub static AARCH64_IMAGE_EXTENT: Aarch64ImageExtent = Aarch64ImageExtent;
 
+static BOUND_CAPACITY_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the measured byte capacity of the block device bound to the journal,
+/// or `None` when no device is bound or it reports zero sectors.
+pub fn bound_device_capacity_bytes() -> Option<u64> {
+    let bytes = BOUND_CAPACITY_BYTES.load(Ordering::Acquire);
+    if bytes > 0 {
+        Some(bytes)
+    } else {
+        None
+    }
+}
+
 /// The SDHCI controller bound to the shared core's journal.
 ///
 /// WHY a static: the journal takes the device as a `&'static mut` and holds it
@@ -448,11 +461,17 @@ pub fn bind_journal_device() {
         }
         let sectors = bound.sector_count();
         match interos_kernel_core::storage::persistent::bind_block_device(bound) {
-            Ok(()) => crate::kprintln!(
-                "[OK] kernel-core journal: virtio-blk bound at MMIO {:#x}, {} sectors.",
-                mmio,
-                sectors
-            ),
+            Ok(()) => {
+                if sectors > 0 {
+                    let bytes = (sectors as u64).saturating_mul(SECTOR_SIZE as u64);
+                    BOUND_CAPACITY_BYTES.store(bytes, Ordering::Release);
+                }
+                crate::kprintln!(
+                    "[OK] kernel-core journal: virtio-blk bound at MMIO {:#x}, {} sectors.",
+                    mmio,
+                    sectors
+                );
+            }
             Err(reason) => crate::kprintln!("[WARN] kernel-core journal: {}", reason),
         }
         return;
@@ -467,10 +486,16 @@ pub fn bind_journal_device() {
     // away for `'static`, so it cannot be borrowed again afterwards.
     let sectors = device.sector_count();
     match interos_kernel_core::storage::persistent::bind_block_device(device) {
-        Ok(()) => crate::kprintln!(
-            "[OK] kernel-core journal: block device bound, {} sectors.",
-            sectors
-        ),
+        Ok(()) => {
+            if sectors > 0 {
+                let bytes = (sectors as u64).saturating_mul(SECTOR_SIZE as u64);
+                BOUND_CAPACITY_BYTES.store(bytes, Ordering::Release);
+            }
+            crate::kprintln!(
+                "[OK] kernel-core journal: block device bound, {} sectors.",
+                sectors
+            );
+        }
         Err(reason) => crate::kprintln!("[WARN] kernel-core journal: {}", reason),
     }
 }
@@ -573,5 +598,10 @@ mod tests {
         // fabricate a generation. Mirrors the RISC-V kernel's host test.
         let result = journal_selftest();
         assert!(result.is_err(), "an unbound journal must refuse, not succeed");
+    }
+
+    #[test]
+    fn bound_device_capacity_is_none_when_unbound() {
+        assert_eq!(bound_device_capacity_bytes(), None);
     }
 }

@@ -225,6 +225,37 @@ impl SurfaceManager {
             .max_by_key(|s| s.z_order)
             .map(|s| s.owner_task)
     }
+
+    pub fn set_surfaces_visibility_for_task(&mut self, owner_task: u32, visible: bool) -> usize {
+        let mut updated = 0;
+        for s in self.surfaces.iter_mut() {
+            if s.owner_task == owner_task && s.visible != visible {
+                s.visible = visible;
+                updated += 1;
+            }
+        }
+        if updated > 0 {
+            let _ = self.flip();
+        }
+        updated
+    }
+
+    pub fn raise_surfaces_for_task(&mut self, owner_task: u32) -> usize {
+        let max_z = self.surfaces.iter().map(|s| s.z_order).max().unwrap_or(0);
+        let mut raised = 0;
+        for s in self.surfaces.iter_mut() {
+            if s.owner_task == owner_task {
+                s.visible = true;
+                s.z_order = max_z.saturating_add(1).saturating_add(raised as u32);
+                raised += 1;
+            }
+        }
+        if raised > 0 {
+            self.surfaces.sort_by_key(|s| s.z_order);
+            let _ = self.flip();
+        }
+        raised
+    }
 }
 
 pub static SURFACE_MANAGER: Mutex<SurfaceManager> = Mutex::new(SurfaceManager::new());
@@ -273,4 +304,26 @@ pub fn init_bochs_display(bar0_paddr: usize, bar2_paddr: usize) {
     fb.clear(16, 21, 32);
     register_framebuffer(fb);
     crate::println!("[OK] Display: Bochs PCI display bound @ 0x{:08X} (720x1440 32bpp ARGB scanout).", bar0_paddr);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn background_and_foreground_update_surface_visibility_and_focus() {
+        let mut sm = SurfaceManager::new();
+        let _s1 = sm.create_surface(10, 32, 32, 1).unwrap();
+        let _s2 = sm.create_surface(20, 32, 32, 2).unwrap();
+        assert_eq!(sm.top_visible_owner(), Some(20));
+
+        assert_eq!(sm.set_surfaces_visibility_for_task(20, false), 1);
+        assert_eq!(sm.top_visible_owner(), Some(10));
+
+        assert_eq!(sm.raise_surfaces_for_task(20), 1);
+        assert_eq!(sm.top_visible_owner(), Some(20));
+
+        assert_eq!(sm.raise_surfaces_for_task(10), 1);
+        assert_eq!(sm.top_visible_owner(), Some(10));
+    }
 }

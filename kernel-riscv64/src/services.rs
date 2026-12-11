@@ -212,7 +212,8 @@ pub fn service_state(id: u8) -> Option<ServiceState> {
 }
 
 /// Writes the 12-byte discovery ABI record for `id` into `out` from live `SERVICES` state.
-pub fn query_record(id: u8, out: &mut [u8; 12]) -> bool {
+/// When `peer_pid` is non-zero and matches the registered task PID for `id`, `out[11]` is set to `1`.
+pub fn query_record_for_peer(id: u8, peer_pid: u32, out: &mut [u8; 12]) -> bool {
     for svc in &SERVICES {
         if svc.id as u8 == id {
             out[0] = svc.id as u8;
@@ -222,11 +223,21 @@ pub fn query_record(id: u8, out: &mut [u8; 12]) -> bool {
             out[4..6].copy_from_slice(&1u16.to_le_bytes());
             out[6..10].copy_from_slice(&svc.generation.load(Ordering::Acquire).to_le_bytes());
             out[10] = 1;
-            out[11] = 0;
+            let live_pid = svc.pid.load(Ordering::Acquire);
+            out[11] = if peer_pid != 0 && live_pid == peer_pid {
+                1
+            } else {
+                0
+            };
             return true;
         }
     }
     false
+}
+
+/// Writes the 12-byte discovery ABI record for `id` into `out` from live `SERVICES` state.
+pub fn query_record(id: u8, out: &mut [u8; 12]) -> bool {
+    query_record_for_peer(id, 0, out)
 }
 
 pub static SERVICE_LIFECYCLE_LOCK: spin::Mutex<()> = spin::Mutex::new(());
@@ -320,12 +331,15 @@ fn start_internal(id: u8) -> Result<u32, ()> {
             }
             let _ = caps.mint(crate::capability::CapabilityType::EventPoll, crate::capability::Rights::READ, None);
             let _ = caps.mint(crate::capability::CapabilityType::InputDevice, crate::capability::Rights::READ, None);
-            if id == 3 {
-                // storaged needs filesystem capabilities for storage management and auditing
+            if id == 3 || id == 10 {
+                // storaged and launcher need read/write filesystem and settings access
                 let _ = caps.mint(crate::capability::CapabilityType::FileSystemWrite, crate::capability::Rights::WRITE, None);
                 let _ = caps.mint(crate::capability::CapabilityType::FileSystemRead, crate::capability::Rights::READ, None);
+            } else if id == 9 {
+                // compositor reads filesystem assets
+                let _ = caps.mint(crate::capability::CapabilityType::FileSystemRead, crate::capability::Rights::READ, None);
             }
-            if id == 10 || id == 3 { // launcher and storaged
+            if id == 9 || id == 10 || id == 3 { // compositor, launcher, and storaged
                 let _ = caps.mint(crate::capability::CapabilityType::TimerTickRead, crate::capability::Rights::READ, None);
             }
             let tid = sched.spawn_service_process(svc.id as u8, next_gen, img.name, loaded.entry_point, loaded.stack_top, Some(loaded.address_space), caps);
@@ -398,6 +412,34 @@ pub fn stop(id: u8) -> Result<(), ()> {
     Err(())
 }
 
+#[inline]
+fn read_hardware_ticks() -> u64 {
+    #[cfg(target_arch = "riscv64")]
+    {
+        let ticks: u64;
+        unsafe {
+            core::arch::asm!("rdtime {0}", out(reg) ticks);
+        }
+        ticks
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        0
+    }
+}
+
+fn record_heartbeat_on_entry(svc: &ServiceEntry, ticks: u64) -> Result<(), ()> {
+    let cur_state = svc.state.load(Ordering::Acquire);
+    if cur_state != ServiceState::Running as u8 && cur_state != ServiceState::Degraded as u8 {
+        return Err(());
+    }
+    svc.last_heartbeat.store(ticks, Ordering::Release);
+    if cur_state == ServiceState::Degraded as u8 {
+        svc.state.store(ServiceState::Running as u8, Ordering::Release);
+    }
+    Ok(())
+}
+
 /// Publishes a heartbeat for a registered service, validating both caller PID and incarnation generation.
 /// Rejects unvalidated calls (generation == 0) or incarnation mismatches to prevent zombie heartbeats.
 pub fn heartbeat(caller_pid: u32, generation: u32) -> Result<(), ()> {
@@ -407,26 +449,34 @@ pub fn heartbeat(caller_pid: u32, generation: u32) -> Result<(), ()> {
     if caller_pid == 0 || caller_pid == crate::task::INVALID_PID || generation == 0 {
         return Err(());
     }
-    let ticks: u64;
-    unsafe {
-        core::arch::asm!("rdtime {0}", out(reg) ticks);
-    }
+    let ticks = read_hardware_ticks();
     for svc in &SERVICES {
         if svc.pid.load(Ordering::Acquire) == caller_pid {
-            let cur_state = svc.state.load(Ordering::Acquire);
-            if cur_state != ServiceState::Running as u8 && cur_state != ServiceState::Degraded as u8 {
-                return Err(());
-            }
             let actual_gen = svc.generation.load(Ordering::Acquire);
             if actual_gen != generation {
                 crate::println!("[SERVICE] Heartbeat rejected: generation mismatch for PID {} (expected {}, service has {})", caller_pid, generation, actual_gen);
                 return Err(());
             }
-            svc.last_heartbeat.store(ticks, Ordering::Release);
-            if cur_state == ServiceState::Degraded as u8 {
-                svc.state.store(ServiceState::Running as u8, Ordering::Release);
+            return record_heartbeat_on_entry(svc, ticks);
+        }
+    }
+    Err(())
+}
+
+/// Publishes a heartbeat for `service_id` from its currently bound worker task
+/// or an authorized supervisor, matching the SDK `service_heartbeat(service_id)` ABI.
+pub fn heartbeat_for_service(service_id: u8, caller_pid: u32, is_supervisor: bool) -> Result<(), ()> {
+    let _lifecycle = SERVICE_LIFECYCLE_LOCK.try_lock().ok_or(())?;
+    if caller_pid == 0 || caller_pid == crate::task::INVALID_PID {
+        return Err(());
+    }
+    let ticks = read_hardware_ticks();
+    for svc in &SERVICES {
+        if svc.id as u8 == service_id {
+            if !is_supervisor && svc.pid.load(Ordering::Acquire) != caller_pid {
+                return Err(());
             }
-            return Ok(());
+            return record_heartbeat_on_entry(svc, ticks);
         }
     }
     Err(())
@@ -752,5 +802,38 @@ mod tests {
             generation: 1,
         };
         assert!(!zero_token.verify_live());
+    }
+
+    #[test]
+    fn query_record_for_peer_marks_matching_pid_only() {
+        let _lock = SERVICE_LIFECYCLE_LOCK.lock();
+        let entry = &SERVICES[0];
+        let prev_pid = entry.pid.swap(42, Ordering::AcqRel);
+        let mut rec = [0u8; 12];
+        assert!(query_record_for_peer(entry.id as u8, 42, &mut rec));
+        assert_eq!(rec[0], entry.id as u8);
+        assert_eq!(rec[11], 1);
+
+        assert!(query_record_for_peer(entry.id as u8, 99, &mut rec));
+        assert_eq!(rec[11], 0);
+
+        assert!(query_record_for_peer(entry.id as u8, 0, &mut rec));
+        assert_eq!(rec[11], 0);
+        entry.pid.store(prev_pid, Ordering::Release);
+    }
+
+    #[test]
+    fn heartbeat_for_service_rejects_unowned_worker_and_accepts_owner_or_supervisor() {
+        let _lock = SERVICE_LIFECYCLE_LOCK.lock();
+        let entry = &SERVICES[0];
+        let prev_pid = entry.pid.swap(77, Ordering::AcqRel);
+        let prev_state = entry.state.swap(ServiceState::Running as u8, Ordering::AcqRel);
+
+        assert!(heartbeat_for_service(entry.id as u8, 88, false).is_err());
+        assert!(heartbeat_for_service(entry.id as u8, 77, false).is_ok());
+        assert!(heartbeat_for_service(entry.id as u8, 88, true).is_ok());
+
+        entry.pid.store(prev_pid, Ordering::Release);
+        entry.state.store(prev_state, Ordering::Release);
     }
 }

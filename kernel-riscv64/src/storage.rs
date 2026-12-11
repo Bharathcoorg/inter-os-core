@@ -21,6 +21,7 @@
 //! or a queue the device refuses all end in an unbound journal, whose reads
 //! then report `Unavailable` — never an empty-but-successful device.
 
+use core::sync::atomic::{AtomicU64, Ordering};
 use interos_kernel_core::storage::boot_guard::{ImageExtent, ImageExtentSource};
 use interos_kernel_core::storage::virtio_blk::VirtioMmioBlockDevice;
 use interos_kernel_core::storage::{BlockDevice, BlockDeviceError, SECTOR_SIZE};
@@ -34,47 +35,90 @@ const VIRTIO_MMIO_STRIDE: usize = 0x1000;
 const VIRTIO_MMIO_COUNT: usize = 8;
 
 static mut BOUND_DEVICE: Option<VirtioMmioBlockDevice> = None;
+static BOUND_CAPACITY_BYTES: AtomicU64 = AtomicU64::new(0);
 
-/// Probes every virtio-mmio transport on the `virt` memory map and binds the
-/// first block device it finds to the shared core's journal.
+/// Returns the measured byte capacity of the bound virtio-blk device, or `None`
+/// when no block device is bound or it reports zero sectors.
+pub fn bound_device_capacity_bytes() -> Option<u64> {
+    let bytes = BOUND_CAPACITY_BYTES.load(Ordering::Acquire);
+    if bytes > 0 {
+        Some(bytes)
+    } else {
+        None
+    }
+}
+
+fn try_bind_virtio_mmio(mmio: usize) -> bool {
+    let Some(device) = VirtioMmioBlockDevice::probe(mmio) else {
+        return false;
+    };
+    // The device moves here, from probe's stack frame into the static.
+    // Queue registers and DRIVER_OK are only programmed after the move,
+    // by `activate`, so the transport never sees a pre-move PFN.
+    let bound: &'static mut VirtioMmioBlockDevice = unsafe {
+        let slot = &mut *core::ptr::addr_of_mut!(BOUND_DEVICE);
+        slot.insert(device)
+    };
+    if !bound.activate() {
+        unsafe {
+            (&mut *core::ptr::addr_of_mut!(BOUND_DEVICE)).take();
+        }
+        crate::println!(
+            "[STORAGE] virtio-blk at MMIO {:#x} refused activation; kept scanning.",
+            mmio
+        );
+        return false;
+    }
+    let sectors = bound.sector_count();
+    crate::println!(
+        "[STORAGE] virtio-blk bound at MMIO {:#x}: {} sectors ({} MiB).",
+        mmio,
+        sectors,
+        sectors as u64 * SECTOR_SIZE as u64 / (1024 * 1024)
+    );
+    match interos_kernel_core::storage::persistent::bind_block_device(bound) {
+        Ok(()) => {
+            if sectors > 0 {
+                let bytes = (sectors as u64).saturating_mul(SECTOR_SIZE as u64);
+                BOUND_CAPACITY_BYTES.store(bytes, Ordering::Release);
+            }
+        }
+        Err(reason) => {
+            crate::println!("[STORAGE] journal refused the device: {}", reason);
+        }
+    }
+    true
+}
+
+/// Probes FDT-discovered `virtio,mmio` transports (or the documented QEMU `virt`
+/// window when no FDT transports were enumerated) and binds the first block
+/// device it finds to the shared core's journal.
 ///
 /// Runs once, on the primordial hart, before anything else can reach the
 /// journal. With no device present this leaves the journal unbound, which is
 /// the honest answer: reads report `Unavailable`, and nothing pretends a
 /// device exists.
 pub fn bind_journal_device() {
+    let info = crate::fdt::board_info();
+    let fdt_slots = info.virtio_mmio_candidates();
+    if info.from_fdt && !fdt_slots.is_empty() {
+        for &mmio in fdt_slots {
+            if let Ok(addr) = usize::try_from(mmio) {
+                if try_bind_virtio_mmio(addr) {
+                    return;
+                }
+            }
+        }
+        crate::println!(
+            "[STORAGE] no virtio-blk transport answered across {} FDT virtio,mmio node(s) — journal unbound.",
+            fdt_slots.len()
+        );
+        return;
+    }
+
     for i in 0..VIRTIO_MMIO_COUNT {
         let mmio = VIRTIO_MMIO_BASE + i * VIRTIO_MMIO_STRIDE;
-        // SAFETY: identity-mapped device MMIO on the QEMU virt board, 4096
-        // bytes per transport; the probe writes only virtio registers.
-        // (`probe` itself is a safe fn taking a raw address.)
-        if let Some(device) = VirtioMmioBlockDevice::probe(mmio) {
-            // The device moves here, from probe's stack frame into the static.
-            // Queue registers and DRIVER_OK are only programmed after the move,
-            // by `activate`, so the transport never sees a pre-move PFN.
-            let bound: &'static mut VirtioMmioBlockDevice = unsafe {
-                let slot = &mut *core::ptr::addr_of_mut!(BOUND_DEVICE);
-                slot.insert(device)
-            };
-            if !bound.activate() {
-                unsafe {
-                    (&mut *core::ptr::addr_of_mut!(BOUND_DEVICE)).take();
-                }
-                crate::println!(
-                    "[STORAGE] virtio-blk at MMIO {:#x} refused activation; kept scanning.",
-                    mmio
-                );
-                continue;
-            }
-            crate::println!(
-                "[STORAGE] virtio-blk bound at MMIO {:#x}: {} sectors ({} MiB).",
-                mmio,
-                bound.sector_count(),
-                bound.sector_count() as u64 * SECTOR_SIZE as u64 / (1024 * 1024)
-            );
-            if let Err(reason) = interos_kernel_core::storage::persistent::bind_block_device(bound) {
-                crate::println!("[STORAGE] journal refused the device: {}", reason);
-            }
+        if try_bind_virtio_mmio(mmio) {
             return;
         }
     }
@@ -257,5 +301,10 @@ mod tests {
         // fabricate a generation.
         let result = journal_selftest();
         assert!(result.is_err(), "an unbound journal must refuse, not succeed");
+    }
+
+    #[test]
+    fn bound_device_capacity_is_none_when_unbound() {
+        assert_eq!(bound_device_capacity_bytes(), None);
     }
 }

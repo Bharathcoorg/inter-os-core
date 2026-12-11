@@ -16,6 +16,8 @@ pub use interos_fdt::{
     FDT_MAGIC, FDT_NOP, FDT_PROP,
 };
 
+pub const MAX_FDT_VIRTIO_MMIO: usize = 16;
+
 /// Discovered board topology. Populated from the DTB when present; otherwise
 /// the documented QEMU `virt` defaults are reported with `from_fdt == false`.
 #[derive(Debug, Clone, Copy)]
@@ -26,6 +28,8 @@ pub struct BoardInfo {
     pub plic_base: u64,
     pub clint_base: u64,
     pub timebase_freq: u64,
+    pub virtio_mmio_bases: [u64; MAX_FDT_VIRTIO_MMIO],
+    pub virtio_mmio_count: usize,
     pub from_fdt: bool,
 }
 
@@ -39,8 +43,14 @@ impl BoardInfo {
             plic_base: 0x0c00_0000,
             clint_base: 0x0200_0000,
             timebase_freq: 10_000_000,
+            virtio_mmio_bases: [0; MAX_FDT_VIRTIO_MMIO],
+            virtio_mmio_count: 0,
             from_fdt: false,
         }
+    }
+
+    pub fn virtio_mmio_candidates(&self) -> &[u64] {
+        &self.virtio_mmio_bases[..self.virtio_mmio_count.min(MAX_FDT_VIRTIO_MMIO)]
     }
 }
 
@@ -79,6 +89,18 @@ pub fn init_from_fdt(parser: &FdtParser) -> BoardInfo {
                     info.clint_base = base;
                 }
             }
+            if node.is_compatible("virtio,mmio") && info.virtio_mmio_count < MAX_FDT_VIRTIO_MMIO {
+                if let Some((base, _)) = node
+                    .get_prop("reg")
+                    .and_then(|r| r.reg_pairs(ac, sc).into_iter().next())
+                {
+                    if base != 0 && !info.virtio_mmio_bases[..info.virtio_mmio_count].contains(&base)
+                    {
+                        info.virtio_mmio_bases[info.virtio_mmio_count] = base;
+                        info.virtio_mmio_count += 1;
+                    }
+                }
+            }
             if node.depth == 0 || node.name == "/" {
                 if let Some(freq) = node.get_prop("timebase-frequency").and_then(|p| p.as_u32()) {
                     if freq != 0 {
@@ -109,5 +131,12 @@ mod tests {
             FdtParser::from_slice(&junk),
             Err(FdtError::InvalidMagic)
         ));
+    }
+
+    #[test]
+    fn virt_default_has_empty_fdt_virtio_list() {
+        let info = BoardInfo::virt_default();
+        assert!(!info.from_fdt);
+        assert!(info.virtio_mmio_candidates().is_empty());
     }
 }
