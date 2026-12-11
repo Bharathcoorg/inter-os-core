@@ -5001,16 +5001,36 @@ pub fn execute_named_callback(
     step_budget: usize,
     name: &[u8],
 ) -> Result<bool, JsError> {
+    execute_named_callback_with_policy(script, dom, step_budget, name, None, None)
+        .map(|(dom_mutated, _)| dom_mutated)
+}
+
+/// Runs a named callback with optional storage and an explicit fetch policy,
+/// returning `(dom_mutated, storage_mutated)`.
+pub fn execute_named_callback_with_policy(
+    script: &[u8],
+    dom: &mut Dom,
+    step_budget: usize,
+    name: &[u8],
+    storage: Option<(&mut crate::WebStorage, &[u8])>,
+    fetch_policy: Option<JsFetchPolicy>,
+) -> Result<(bool, bool), JsError> {
     let lexer = Lexer::new(script);
     let mut parser = Parser::new(lexer)?;
     let root = parser.parse_program()?;
-    let mut runtime = JsRuntime::new(dom, step_budget);
+    let mut runtime = match storage {
+        Some((store, origin)) => JsRuntime::with_storage(dom, step_budget, store, origin),
+        None => JsRuntime::new(dom, step_budget),
+    };
+    if let Some(policy) = fetch_policy {
+        runtime = runtime.with_fetch_policy(policy);
+    }
     runtime.eval_declarations(&parser, root)?;
     let Some(handler) = runtime.function_by_name(name) else {
         return Err(JsError::ReferenceError);
     };
     runtime.invoke_function(&parser, handler, &[])?;
-    Ok(runtime.dom_mutated())
+    Ok((runtime.dom_mutated(), runtime.storage_mutated()))
 }
 
 /// Runs a script with the page's storage attached, then dispatches `event`.

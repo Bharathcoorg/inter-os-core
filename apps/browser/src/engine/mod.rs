@@ -202,6 +202,35 @@ pub fn run_named_callback(dom: &mut Dom, name: &[u8]) -> Result<bool, crate::js:
     )
 }
 
+/// Runs the page's named timer callback with storage and CSP fetch policy attached.
+/// Returns `(dom_mutated, storage_mutated)`.
+pub fn run_named_callback_with_storage_and_csp(
+    dom: &mut Dom,
+    name: &[u8],
+    storage: &mut crate::WebStorage,
+    origin: &[u8],
+    csp: Option<crate::http::CspPolicy>,
+) -> Result<(bool, bool), crate::js::JsError> {
+    let mut buf = [0u8; SCRIPT_BUF_BYTES];
+    let len = collect_page_scripts(dom, &mut buf);
+    if len == 0 {
+        return Err(crate::js::JsError::ReferenceError);
+    }
+    let fetch_policy = if !origin.is_empty() || csp.is_some() {
+        Some(crate::js::JsFetchPolicy::new(origin, csp))
+    } else {
+        None
+    };
+    crate::js::execute_named_callback_with_policy(
+        &buf[..len],
+        dom,
+        crate::js::DEFAULT_STEP_BUDGET,
+        name,
+        Some((storage, origin)),
+        fetch_policy,
+    )
+}
+
 fn run_page_scripts_inner(
     dom: &mut Dom,
     mut storage: Option<&mut crate::WebStorage>,
@@ -382,6 +411,16 @@ impl NativeFlowEngine {
             .allows_image_url(&self.current_url[..self.current_url_len], image_url)
     }
 
+    pub fn allows_script_url(&self, script_url: &[u8]) -> bool {
+        self.csp
+            .allows_script_url(&self.current_url[..self.current_url_len], script_url)
+    }
+
+    pub fn allows_connect_url(&self, target_url: &[u8]) -> bool {
+        self.csp
+            .allows_connect_url(&self.current_url[..self.current_url_len], target_url)
+    }
+
     pub fn load_html_with_csp(
         &mut self,
         html: &str,
@@ -460,14 +499,19 @@ impl NativeFlowEngine {
             &self.current_url[..self.current_url_len],
             &mut origin,
         );
-        match crate::js::execute_script_with_mutations_and_storage(
+        let fetch_policy = Some(crate::js::JsFetchPolicy::new(
+            &origin[..origin_len],
+            Some(self.csp),
+        ));
+        match crate::js::execute_script_with_storage_status_and_policy(
             &buf[..n],
             &mut self.dom,
             crate::js::DEFAULT_STEP_BUDGET,
             &mut self.storage,
             &origin[..origin_len],
+            fetch_policy,
         ) {
-            Ok((_, mutated)) => {
+            Ok((_, mutated, _)) => {
                 self.script_report.mutated |= mutated;
                 mutated
             }
@@ -1535,6 +1579,104 @@ btn.addEventListener('click', handleTap);\
         assert!(
             max_w_device <= 688 && max_w_device >= 600,
             "width=device-width must lay out near 688px, got {max_w_device}"
+        );
+    }
+
+    #[test]
+    fn e2e_page_scripts_use_math_json_classlist_query_selector_and_csp() {
+        let html = "<html><head>\
+<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self'; script-src 'unsafe-inline' https://scripts.test; style-src 'self'; img-src https://cdn.test; connect-src 'self'\">\
+</head><body>\
+<p id=\"out\" class=\"init\">WAIT</p>\
+<script>\
+var out = document.querySelector('#out');\
+out.classList.add('ready');\
+out.classList.remove('init');\
+var n = Math.max(parseInt('42px'), Math.abs(-10), parseFloat('7.5'));\
+if (!isNaN(n) && isNaN(parseInt('bad', 99))) {\
+  fetch('https://app.test/api');\
+  out.textContent = JSON.stringify([n, 2]);\
+}\
+</script>\
+</body></html>";
+        let mut engine = NativeFlowEngine::new(720, 1234);
+        assert!(engine.load_html(html, Some("https://app.test/home")).is_ok());
+
+        assert_eq!(engine.script_report().last_error, None);
+        assert!(engine.script_report().mutated);
+        let has_json = engine.layout().runs[..engine.layout().run_count]
+            .iter()
+            .any(|r| r.bytes(engine.dom()).windows(6).any(|w| w == b"[42,2]"));
+        assert!(has_json, "page script must render JSON.stringify([42,2])");
+
+        // CSP resource helpers: allowed vs denied.
+        assert!(engine.allows_script_url(b"https://scripts.test/app.js"));
+        assert!(!engine.allows_script_url(b"https://evil.test/app.js"));
+        assert!(engine.allows_style_url(b"https://app.test/site.css"));
+        assert!(!engine.allows_style_url(b"https://evil.test/site.css"));
+        assert!(engine.allows_image_url(b"https://cdn.test/logo.png"));
+        assert!(!engine.allows_image_url(b"https://app.test/logo.png"));
+        assert!(engine.allows_connect_url(b"https://app.test/api"));
+        assert!(!engine.allows_connect_url(b"https://evil.test/api"));
+    }
+
+    #[test]
+    fn e2e_onclick_and_timer_callback_enforce_csp_connect_src() {
+        let html = "<html><head>\
+<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self'; script-src 'unsafe-inline'; connect-src 'none'\">\
+</head><body>\
+<button id=\"go\" onclick=\"fetch('https://app.test/api'); document.getElementById('out').textContent = 'MUTATED';\">Go</button>\
+<p id=\"out\">SAFE</p>\
+<script>function onTick() { fetch('https://app.test/api'); }</script>\
+</body></html>";
+        let mut engine = NativeFlowEngine::new(720, 1234);
+        assert!(engine.load_html(html, Some("https://app.test/home")).is_ok());
+        assert_eq!(engine.script_report().last_error, None);
+
+        // Tap button: onclick fetch() must be blocked by connect-src 'none'.
+        let btn = engine.layout().fields[..engine.layout().field_count]
+            .iter()
+            .find(|f| f.kind == crate::layout::FieldKind::Button)
+            .expect("button exists");
+        engine.handle_touch(
+            (btn.x as u32) + (btn.w as u32) / 2,
+            (btn.y as u32) + (btn.h as u32) / 2,
+            1,
+        );
+        assert_eq!(
+            engine.script_report().last_error,
+            Some(crate::js::JsError::SecurityError)
+        );
+        let has_mutated = engine.layout().runs[..engine.layout().run_count]
+            .iter()
+            .any(|r| r.bytes(engine.dom()).windows(7).any(|w| w == b"MUTATED"));
+        assert!(!has_mutated, "blocked onclick fetch must halt before DOM mutation");
+
+        // Timer callback runner: blocked under connect-src 'none', allowed under connect-src 'self'.
+        let mut dom = Dom::new();
+        dom.parse(b"<html><body><script>function onTick() { fetch('https://app.test/api'); }</script></body></html>");
+        let mut storage = crate::WebStorage::new();
+        let csp_block = crate::http::CspPolicy::parse(b"connect-src 'none'");
+        assert_eq!(
+            run_named_callback_with_storage_and_csp(
+                &mut dom,
+                b"onTick",
+                &mut storage,
+                b"https://app.test/home",
+                Some(csp_block),
+            ),
+            Err(crate::js::JsError::SecurityError)
+        );
+        let csp_allow = crate::http::CspPolicy::parse(b"connect-src 'self'");
+        assert_eq!(
+            run_named_callback_with_storage_and_csp(
+                &mut dom,
+                b"onTick",
+                &mut storage,
+                b"https://app.test/home",
+                Some(csp_allow),
+            ),
+            Ok((false, false))
         );
     }
 }

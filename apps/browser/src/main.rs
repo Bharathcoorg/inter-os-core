@@ -471,7 +471,7 @@ fn schedule_timers(timers: &[browser::js::ScheduledTimer], count: usize, now_tic
 /// WHY the callback is entered through the page's own program: the run that
 /// scheduled the timer is over, and that run's function arena is gone with
 /// it. The page's program is where the function still exists.
-fn fire_due_timers(now_ticks: u64) -> usize {
+fn fire_due_timers(now_ticks: u64, csp: &browser::http::CspPolicy) -> usize {
     let mut fired = 0usize;
     loop {
         let mut due = None;
@@ -501,8 +501,20 @@ fn fire_due_timers(now_ticks: u64) -> usize {
             queue[used - 1] = PendingTimer::EMPTY;
         }
         let dom = unsafe { &mut *core::ptr::addr_of_mut!(PAGE_DOM) };
-        match browser::engine::run_named_callback(dom, &entry.function[..entry.function_len as usize]) {
-            Ok(_) => fired += 1,
+        let storage = unsafe { &mut *core::ptr::addr_of_mut!(WEB_STORAGE) };
+        match browser::engine::run_named_callback_with_storage_and_csp(
+            dom,
+            &entry.function[..entry.function_len as usize],
+            storage,
+            page_origin(),
+            Some(*csp),
+        ) {
+            Ok((_, storage_mutated)) => {
+                if storage_mutated {
+                    persist_web_storage();
+                }
+                fired += 1;
+            }
             Err(err) => {
                 BrowserApp::log_js_error(err);
             }
@@ -14287,7 +14299,7 @@ pub extern "C" fn _start() -> ! {
                     if let Ok(now) = std::get_ticks() {
                         if browser.status == PageStatus::Loaded
                             && browser.html_view && browser.csp.allows_inline_script()
-                            && fire_due_timers(now) > 0
+                            && fire_due_timers(now, &browser.csp) > 0
                         {
                             browser.relayout_page();
                             if surface > 0 {
