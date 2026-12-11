@@ -99,11 +99,15 @@ use dialer::chrome;
 use interos_std::design::color;
 use dialer::ModemCallState;
 use dialer::{
-    dtmf_enabled, parse_audio_documents, put_decimal, recents_scroll_extents, set_dtmf_enabled,
-    RingtoneChoice, SettingsRow,
-    CONTACT_ROW_H as LIB_CONTACT_ROW_H, CONTACTS_LIST_Y0 as LIB_CONTACTS_LIST_Y0,
-    CONTACTS_VIEWPORT_Y1 as LIB_CONTACTS_VIEWPORT_Y1, RECENTS_ROW_H as LIB_RECENTS_ROW_H,
-    RECENTS_VIEWPORT_Y1 as LIB_RECENTS_VIEWPORT_Y1, RECENTS_Y0 as LIB_RECENTS_Y0,
+    decode_recents_blob, dtmf_enabled, encode_recents_blob, escape_store_blob,
+    is_valid_dial_input, list_row_at, parse_audio_documents, put_decimal,
+    recents_scroll_extents, scrolled_row_y, set_dtmf_enabled, unescape_store_blob,
+    ContactRecord, PersistedCallOutcome, PersistedCallRecord, RingtoneChoice, SettingsRow,
+    CONTACT_NAME_MAX, CONTACT_NUM_MAX, CONTACT_RECORD_BYTES, CONTACT_ROW_H as LIB_CONTACT_ROW_H,
+    CONTACTS_LIST_Y0 as LIB_CONTACTS_LIST_Y0, CONTACTS_VIEWPORT_Y1 as LIB_CONTACTS_VIEWPORT_Y1,
+    MAX_CONTACTS, RECENTS_BLOB_BYTES, RECENTS_ROW_H as LIB_RECENTS_ROW_H,
+    RECENTS_STORE_KEY, RECENTS_VIEWPORT_Y1 as LIB_RECENTS_VIEWPORT_Y1, RECENTS_Y0 as LIB_RECENTS_Y0,
+    STORE_BLOB_BYTES, STORE_VERSION,
 };
 
 /// The platform's corner radii, under the short names the renderer uses.
@@ -207,6 +211,30 @@ impl CallOutcome {
         match self {
             CallOutcome::Connected => b"The platform reports no call duration",
             _ => b"",
+        }
+    }
+
+    fn to_persisted(self) -> PersistedCallOutcome {
+        match self {
+            CallOutcome::Idle => PersistedCallOutcome::Idle,
+            CallOutcome::Dialing => PersistedCallOutcome::Dialing,
+            CallOutcome::Connected => PersistedCallOutcome::Connected,
+            CallOutcome::Ended => PersistedCallOutcome::Ended,
+            CallOutcome::Unconfirmed => PersistedCallOutcome::Unconfirmed,
+            CallOutcome::Refused => PersistedCallOutcome::Refused,
+            CallOutcome::EmergencyRefused => PersistedCallOutcome::EmergencyRefused,
+        }
+    }
+
+    fn from_persisted(p: PersistedCallOutcome) -> Self {
+        match p {
+            PersistedCallOutcome::Idle => CallOutcome::Idle,
+            PersistedCallOutcome::Dialing => CallOutcome::Dialing,
+            PersistedCallOutcome::Connected => CallOutcome::Connected,
+            PersistedCallOutcome::Ended => CallOutcome::Ended,
+            PersistedCallOutcome::Unconfirmed => CallOutcome::Unconfirmed,
+            PersistedCallOutcome::Refused => CallOutcome::Refused,
+            PersistedCallOutcome::EmergencyRefused => CallOutcome::EmergencyRefused,
         }
     }
 }
@@ -462,38 +490,6 @@ pub static CONTACTS_BOOK: [Contact; 0] = [];
 // Contact store: bounded fixed-size records in the platform's settings store
 // -----------------------------------------------------------------------------
 
-/// Longest contact name the record holds.
-///
-/// WHY 16 bytes: the whole store has to fit one settings value, and the kernel
-/// refuses a value longer than 512 bytes, so the record width is what bounds the
-/// capacity. 16 printable characters covers the names a phone contact list
-/// actually carries while leaving room for a real number.
-const CONTACT_NAME_MAX: usize = 16;
-
-/// Longest phone number the record holds.
-///
-/// WHY 16 bytes: the E.164 international number format is at most 15 digits, so
-/// 16 holds a full number plus the leading `+`.
-const CONTACT_NUM_MAX: usize = 16;
-
-/// Bounded number of contacts the store holds.
-///
-/// WHY 8: a record is `CONTACT_RECORD_BYTES` wide, the settings value cap is 512
-/// bytes, and the contacts list only has room for eight 66px rows on a 1440px
-/// surface, so 12 is what both the storage cap and the screen allow. The store
-/// reports that it is full instead of dropping a contact on the floor.
-///
-/// Binary escaping for 0x0A: settings store rejects values with 0x0A ('\n').
-/// With `escape_store_blob`, any 0x0A (or 0xFE) byte is escaped so the < 10
-/// contact count ceiling is completely lifted.
-pub const MAX_CONTACTS: usize = 12;
-
-/// Writes the decimal form of `value` into `line` at `n`, returning the new
-/// length.
-///
-/// WHY this exists: the notice band used to write a count as a single
-/// digit byte, `b'0' + count`, which printed a colon for ten and a wrong
-/// number for anything above nine.
 fn put_u16(line: &mut [u8], n: usize, value: u16) -> usize {
     if value == 0 {
         if n < line.len() {
@@ -521,115 +517,11 @@ fn put_u16(line: &mut [u8], n: usize, value: u16) -> usize {
     out
 }
 
-/// Copies `src` into `out` and returns how many bytes were written.
-///
-/// WHY this exists: the app has no allocator, so every piece of text it shows
-/// is copied into a fixed buffer, and the copy has to say how much of it it
-/// used.
 pub fn copy_bytes(out: &mut [u8], src: &[u8]) -> usize {
     let n = core::cmp::min(out.len(), src.len());
     out[..n].copy_from_slice(&src[..n]);
     n
 }
-
-pub const ESCAPE_BYTE: u8 = 0xFE;
-pub const ESCAPED_NEWLINE: u8 = 0x8A;
-pub const ESCAPED_ESCAPE: u8 = 0xEE;
-
-/// Escapes any 0x0A ('\n') or 0xFE bytes in a raw store blob so the serialized
-/// settings value never contains a newline.
-pub fn escape_store_blob(raw: &[u8], out: &mut [u8]) -> Result<usize, ()> {
-    let mut pos = 0usize;
-    for &b in raw {
-        if b == b'\n' {
-            if pos + 2 > out.len() {
-                return Err(());
-            }
-            out[pos] = ESCAPE_BYTE;
-            out[pos + 1] = ESCAPED_NEWLINE;
-            pos += 2;
-        } else if b == ESCAPE_BYTE {
-            if pos + 2 > out.len() {
-                return Err(());
-            }
-            out[pos] = ESCAPE_BYTE;
-            out[pos + 1] = ESCAPED_ESCAPE;
-            pos += 2;
-        } else {
-            if pos + 1 > out.len() {
-                return Err(());
-            }
-            out[pos] = b;
-            pos += 1;
-        }
-    }
-    Ok(pos)
-}
-
-/// Unescapes a store blob read from the settings store. Handles both escaped
-/// modern payloads and legacy unescaped blobs transparently.
-pub fn unescape_store_blob(encoded: &[u8], out: &mut [u8]) -> Result<usize, ()> {
-    let mut in_pos = 0usize;
-    let mut out_pos = 0usize;
-    while in_pos < encoded.len() {
-        let b = encoded[in_pos];
-        if b == ESCAPE_BYTE {
-            in_pos += 1;
-            if in_pos >= encoded.len() {
-                return Err(());
-            }
-            match encoded[in_pos] {
-                ESCAPED_NEWLINE => {
-                    if out_pos >= out.len() {
-                        return Err(());
-                    }
-                    out[out_pos] = b'\n';
-                    out_pos += 1;
-                }
-                ESCAPED_ESCAPE => {
-                    if out_pos >= out.len() {
-                        return Err(());
-                    }
-                    out[out_pos] = ESCAPE_BYTE;
-                    out_pos += 1;
-                }
-                _ => return Err(()),
-            }
-            in_pos += 1;
-        } else {
-            if out_pos >= out.len() {
-                return Err(());
-            }
-            out[out_pos] = b;
-            out_pos += 1;
-            in_pos += 1;
-        }
-    }
-    Ok(out_pos)
-}
-
-/// Record width, pinned: 1 id + 1 flags + `CONTACT_NAME_MAX` name bytes
-/// (0x00-padded) + `CONTACT_NUM_MAX` number bytes (0x00-padded) = 36 bytes.
-///
-/// WHY the width is written out rather than derived: `#![no_std]` with no
-/// allocator means the store is a fixed byte array, so this encoding is the
-/// store's on-storage contract. Changing any field width orphans every contact
-/// already saved.
-///
-/// WHY the strings are 0x00-padded instead of length-prefixed: a length byte can
-/// itself be 10, which is exactly the 0x0A the settings store refuses. Padding
-/// with 0x00 and taking the length from the first zero keeps every byte in the
-/// record in the set {0x00, printable ASCII, `+`, `*`, `#`, id 1..=8, flags 0|1},
-/// none of which is 0x0A.
-const CONTACT_RECORD_BYTES: usize = 1 + 1 + CONTACT_NAME_MAX + CONTACT_NUM_MAX;
-
-/// Blob width: 1 version byte + 1 count byte + `MAX_CONTACTS` records
-/// = 290 bytes, inside both the kernel's 512-byte value cap and the
-/// `settings_get` output cap of 512 bytes.
-const STORE_BLOB_BYTES: usize = 2 + MAX_CONTACTS * CONTACT_RECORD_BYTES;
-
-/// Store format version. A blob that does not start with this byte is not ours.
-const STORE_VERSION: u8 = 1;
 
 /// Settings key the whole contact store is written under.
 const STORE_KEY: &str = "dialer.contacts.v1";
@@ -641,132 +533,10 @@ const STORE_KEY: &str = "dialer.contacts.v1";
 /// `FileSystemWrite` capability, which is slot 7.
 
 /// Byte cost of the whole feature, stated once so it can be re-checked:
-/// 8 contacts x 36 bytes = 288 bytes of RAM for the records, plus a 290-byte
+/// 12 contacts x 34 bytes = 408 bytes of RAM for the records, plus a 410-byte
 /// staging buffer that exists only for the duration of one save. No heap, no
 /// allocator, no `Vec`, no `String`.
 pub const CONTACT_STORE_RAM_BYTES: usize = MAX_CONTACTS * CONTACT_RECORD_BYTES;
-
-/// One user-created contact, exactly as it is stored.
-///
-/// WHY `[u8; N]` arrays and not `&'static str`: the old `Contact` held borrowed
-/// static strings, which can only ever describe a compile-time constant. A
-/// contact the user types at runtime needs owned, bounded storage, and a
-/// `#![no_std]` binary with no allocator gets that from fixed arrays.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct ContactRecord {
-    /// 1..=MAX_CONTACTS. Never 0, and never 10 (see `MAX_CONTACTS`).
-    id: u8,
-    /// Bit 0 = starred. The values are 0 and 1 only.
-    flags: u8,
-    /// Printable ASCII, 0x00-padded to `CONTACT_NAME_MAX`.
-    name: [u8; CONTACT_NAME_MAX],
-    /// Digits and `+*#`, 0x00-padded to `CONTACT_NUM_MAX`.
-    number: [u8; CONTACT_NUM_MAX],
-}
-
-impl ContactRecord {
-    const EMPTY: ContactRecord = ContactRecord {
-        id: 0,
-        flags: 0,
-        name: [0; CONTACT_NAME_MAX],
-        number: [0; CONTACT_NUM_MAX],
-    };
-
-    const FLAG_FAVOURITE: u8 = 1 << 0;
-
-    fn from_parts(id: u8, name: &[u8], number: &[u8], favourite: bool) -> Self {
-        let mut rec = ContactRecord::EMPTY;
-        rec.id = id;
-        rec.set_favourite(favourite);
-        let n = name.len().min(CONTACT_NAME_MAX);
-        rec.name[..n].copy_from_slice(&name[..n]);
-        let m = number.len().min(CONTACT_NUM_MAX);
-        rec.number[..m].copy_from_slice(&number[..m]);
-        rec
-    }
-
-    /// True when the record holds a name and a number the store can hand back.
-    ///
-    /// WHY the byte sets are enforced here and not only at the editor: this is
-    /// the one function that reads bytes back out of storage, so it is the one
-    /// place a malformed or foreign blob can be rejected. Without it a corrupt
-    /// value would surface as a contact nobody typed.
-    fn valid(&self) -> bool {
-        (1..=MAX_CONTACTS as u8).contains(&self.id)
-            && self.flags & !Self::FLAG_FAVOURITE == 0
-            && self.name_bytes().iter().all(|b| (0x20..=0x7E).contains(b))
-            && self
-                .number
-                .iter()
-                .take(self.number_len())
-                .all(|b| b.is_ascii_digit() || *b == b'+' || *b == b'*' || *b == b'#')
-    }
-
-    /// Name length, taken as the offset of the first 0x00 pad byte.
-    fn name_len(&self) -> usize {
-        self.name.iter().position(|&b| b == 0).unwrap_or(CONTACT_NAME_MAX)
-    }
-
-    fn number_len(&self) -> usize {
-        self.number
-            .iter()
-            .position(|&b| b == 0)
-            .unwrap_or(CONTACT_NUM_MAX)
-    }
-
-    fn name_bytes(&self) -> &[u8] {
-        &self.name[..self.name_len()]
-    }
-
-    fn number_bytes(&self) -> &[u8] {
-        &self.number[..self.number_len()]
-    }
-
-    fn is_favourite(&self) -> bool {
-        self.flags & Self::FLAG_FAVOURITE != 0
-    }
-
-    fn set_favourite(&mut self, on: bool) {
-        self.flags = (self.flags & !Self::FLAG_FAVOURITE) | (on as u8) * Self::FLAG_FAVOURITE;
-    }
-
-    /// First letter of the name, upper-cased, for the list avatar. Falls back to
-    /// `#` for a name that starts with something that has no upper case.
-    fn initial(&self) -> u8 {
-        let b = self.name_bytes().first().copied().unwrap_or(b'#');
-        if b.is_ascii_lowercase() {
-            b - 32
-        } else {
-            b
-        }
-    }
-
-    fn encode(&self, out: &mut [u8]) {
-        out[0] = self.id;
-        out[1] = self.flags;
-        out[2..2 + CONTACT_NAME_MAX].copy_from_slice(&self.name);
-        out[2 + CONTACT_NAME_MAX..2 + CONTACT_NAME_MAX + CONTACT_NUM_MAX].copy_from_slice(&self.number);
-    }
-
-    /// Decodes one record, rejecting anything the store could not have written.
-    fn decode(bytes: &[u8]) -> Option<ContactRecord> {
-        if bytes.len() < CONTACT_RECORD_BYTES {
-            return None;
-        }
-        let mut rec = ContactRecord::EMPTY;
-        rec.id = bytes[0];
-        rec.flags = bytes[1];
-        rec.name.copy_from_slice(&bytes[2..2 + CONTACT_NAME_MAX]);
-        let num_at = 2 + CONTACT_NAME_MAX;
-        rec.number
-            .copy_from_slice(&bytes[num_at..num_at + CONTACT_NUM_MAX]);
-        if rec.valid() {
-            Some(rec)
-        } else {
-            None
-        }
-    }
-}
 
 /// What the store's last contact with the platform storage actually did.
 ///
@@ -1785,13 +1555,75 @@ impl DialerApp {
         match std::settings_get("dialer.handoff.number.v1", &mut buf) {
             Ok(n) if n > 0 => {
                 let n = n.min(self.active_number.len()).min(buf.len());
+                self.active_number = [0u8; 32];
                 self.active_number[..n].copy_from_slice(&buf[..n]);
                 self.active_len = n;
+                self.outcome = CallOutcome::Idle;
                 self.section = DialerSection::Keypad;
                 let _ = std::settings_set("dialer.handoff.number.v1", &[]);
                 std::log("[DIALER APP] Number handed off from another app; populated on keypad.").ok();
             }
             _ => {}
+        }
+    }
+
+    /// Loads persisted call history records from the settings store.
+    fn load_recents(&mut self) {
+        let mut encoded = [0u8; RECENTS_BLOB_BYTES + 32];
+        let Ok(n) = std::settings_get(RECENTS_STORE_KEY, &mut encoded) else {
+            return;
+        };
+        if n == 0 || n > encoded.len() {
+            return;
+        }
+        let mut persisted = [PersistedCallRecord::EMPTY; RECENTS_CAP];
+        match decode_recents_blob(&encoded[..n], &mut persisted) {
+            Ok(count) => {
+                self.recents_len = count.min(RECENTS_CAP);
+                for i in 0..self.recents_len {
+                    let p = &persisted[i];
+                    let outcome = CallOutcome::from_persisted(p.outcome);
+                    let len = (p.len as usize).min(32);
+                    let mut rec = CallRecord {
+                        number: [0u8; 32],
+                        len,
+                        accepted: !matches!(
+                            outcome,
+                            CallOutcome::Refused | CallOutcome::EmergencyRefused
+                        ),
+                        emergency: p.emergency,
+                        outcome,
+                    };
+                    rec.number[..len].copy_from_slice(&p.number[..len]);
+                    self.recents[i] = rec;
+                }
+            }
+            Err(_) => {
+                std::log("[DIALER APP] Stored recents failed validation; starting with empty call history.").ok();
+            }
+        }
+    }
+
+    /// Persists the current recents ledger into the settings store.
+    fn persist_recents(&self) {
+        let mut persisted = [PersistedCallRecord::EMPTY; RECENTS_CAP];
+        let mut count = 0usize;
+        for i in 0..self.recents_len.min(RECENTS_CAP) {
+            let rec = &self.recents[i];
+            if let Some(p) = PersistedCallRecord::from_parts(
+                &rec.number[..rec.len],
+                rec.emergency,
+                rec.outcome.to_persisted(),
+            ) {
+                persisted[count] = p;
+                count += 1;
+            }
+        }
+        let mut encoded = [0u8; RECENTS_BLOB_BYTES + 32];
+        if let Ok(enc_len) = encode_recents_blob(&persisted[..count], &mut encoded) {
+            if let Err(code) = std::settings_set(RECENTS_STORE_KEY, &encoded[..enc_len]) {
+                log_with_code("[DIALER APP] Settings store refused call history write, code", code);
+            }
         }
     }
 
@@ -1826,6 +1658,7 @@ impl DialerApp {
             }
         }
         self.recents[0] = entry;
+        self.persist_recents();
         // WHY the scroll is recomputed: the ledger grew, so the list is
         // taller than its window and the thumb has to say so.
         self.refresh_scrolls();
@@ -2193,12 +2026,14 @@ impl DialerApp {
         // chose. The emergency path is reached only through the SOS disc, so a
         // contact dial can never present itself as an emergency call.
         let _ = self.dial_internal(number, false);
-        if self.outcome == CallOutcome::EmergencyRefused {
-            std::log("[DIALER APP] The telephony service refused this call; the outcome is shown under the number.",
-            )
-            .ok();
-        } else {
-            std::log("[DIALER APP] The telephony service accepted the call request.").ok();
+        match self.outcome {
+            CallOutcome::Refused | CallOutcome::EmergencyRefused => {
+                std::log("[DIALER APP] The telephony service refused this call; the outcome is shown under the number.")
+                    .ok();
+            }
+            _ => {
+                std::log("[DIALER APP] The telephony service accepted the call request.").ok();
+            }
         }
     }
 
@@ -4363,14 +4198,20 @@ fn recents_pixel(x: usize, y: usize, dialer: &DialerApp) -> u32 {
         return THEME.surface;
     }
 
+    if !(RECENTS_Y0..RECENTS_VIEWPORT_Y1).contains(&y) {
+        return THEME.surface;
+    }
+
     let offset = dialer.recents_scroll.offset;
     for i in 0..dialer.recents_len {
         let row_y = RECENTS_Y0 + i * RECENTS_ROW_H;
         // The row's place in the scrolled list, and whether it is on screen.
-        let scrolled_y = row_y.saturating_sub(offset);
-        if y < scrolled_y || y >= scrolled_y + RECENTS_ROW_H {
+        let scrolled_y_i = scrolled_row_y(row_y, offset);
+        let y_i = y as isize;
+        if y_i < scrolled_y_i || y_i >= scrolled_y_i + RECENTS_ROW_H as isize {
             continue;
         }
+        let scrolled_y = scrolled_y_i.max(0) as usize;
         let rec = &dialer.recents[i];
         // Text first, plate second: returning the plate colour before the runs
         // were tested would paint every row's number out of existence.
@@ -4388,23 +4229,55 @@ fn recents_pixel(x: usize, y: usize, dialer: &DialerApp) -> u32 {
                 THEME.surface_container,
             )
         };
-        // Number, scale 1: run_rows(1) = 27 rows at row_y + 8.
-        let mut nbuf = [0u8; 32];
-        let nn = fit_run(&rec.number[..rec.len], 1, DISPLAY_W - 96, &mut nbuf);
+        // Contact name (when matched and not emergency) or raw number, scale 1.
+        let mut label_raw = [0u8; 40];
+        let label_len = if !rec.emergency {
+            if let Some(cidx) = dialer.contacts.match_by_number_prefix(&rec.number[..rec.len]) {
+                if let Some(c) = dialer.contacts.record(cidx) {
+                    if c.number_bytes() == &rec.number[..rec.len] {
+                        let mut pos = copy_bytes(&mut label_raw, c.name_bytes());
+                        if pos + 2 < label_raw.len() {
+                            label_raw[pos] = b' ';
+                            label_raw[pos + 1] = b'(';
+                            pos += 2;
+                            pos += copy_bytes(&mut label_raw[pos..], &rec.number[..rec.len]);
+                            if pos < label_raw.len() {
+                                label_raw[pos] = b')';
+                                pos += 1;
+                            }
+                        }
+                        pos
+                    } else {
+                        copy_bytes(&mut label_raw, &rec.number[..rec.len])
+                    }
+                } else {
+                    copy_bytes(&mut label_raw, &rec.number[..rec.len])
+                }
+            } else {
+                copy_bytes(&mut label_raw, &rec.number[..rec.len])
+            }
+        } else {
+            copy_bytes(&mut label_raw, &rec.number[..rec.len])
+        };
+        let mut nbuf = [0u8; 40];
+        let nn = fit_run(&label_raw[..label_len], 1, DISPLAY_W - 96, &mut nbuf);
         let nx = DISPLAY_X0 + 24;
-        if let Some(c) = test_text_bold(
-            x,
-            y,
-            nx,
-            scrolled_y + 14,
-            1,
-            &nbuf[..nn],DISPLAY_W - 96, 
-            ink,
-            row_fill,
-        ) {
-            return c;
+        if scrolled_y_i >= 0 {
+            if let Some(c) = test_text_bold(
+                x,
+                y,
+                nx,
+                scrolled_y + 14,
+                1,
+                &nbuf[..nn],
+                DISPLAY_W - 96,
+                ink,
+                row_fill,
+            ) {
+                return c;
+            }
         }
-        // Outcome, scale 1: run_rows(1) = 27 rows at row_y + 56.
+        // Outcome, scale 1: run_rows(1) = 27 rows at row_y + 46.
         let out: &[u8] = if rec.emergency {
             if rec.accepted {
                 b"Emergency - accepted by telephony"
@@ -4421,14 +4294,12 @@ fn recents_pixel(x: usize, y: usize, dialer: &DialerApp) -> u32 {
             }
         };
         let ox = DISPLAY_X0 + 24;
-        if let Some(c) = test_text(x, y, ox, scrolled_y + 46, 1, out,DISPLAY_W - 96,  sub_ink, row_fill) {
-            return c;
+        if scrolled_y_i >= 0 {
+            if let Some(c) = test_text(x, y, ox, scrolled_y + 46, 1, out, DISPLAY_W - 96, sub_ink, row_fill) {
+                return c;
+            }
         }
         // Row plate and divider, in the platform's list-row treatment.
-        //
-        // WHY the platform's treatment: the row's fill, its corner radius and
-        // its divider are the platform's, so a row in this app looks like a row
-        // in the file manager or the gallery.
         let style = components::list_row_style(&THEME, false);
         let plate_fill = if rec.emergency { row_fill } else { style.fill };
         if x >= DISPLAY_X0 && x < DISPLAY_X1 {
@@ -4630,66 +4501,72 @@ fn ringtone_picker_pixel(x: usize, y: usize, dialer: &DialerApp) -> u32 {
         }
         return THEME.surface;
     }
-    for i in 0..dialer.ringtone_choice_count {
-        let row_y = RINGTONE_ROW_Y0 + i * RINGTONE_ROW_H;
-        let scrolled_y = row_y.saturating_sub(offset);
-        if y < scrolled_y || y >= scrolled_y + RINGTONE_ROW_H {
-            continue;
-        }
-        let style = components::list_row_style(&THEME, false);
-        if std::design::primitives::draw_rounded_rect(
-            x,
-            y,
-            std::design::primitives::Rect::new(DISPLAY_X0, scrolled_y, DISPLAY_W, RINGTONE_ROW_H),
-            style.radius,
-            style.fill,
-            None,
-            0,
-        )
-        .is_none()
-        {
-            return THEME.surface;
-        }
-        if y == scrolled_y + RINGTONE_ROW_H - 1 && x >= DISPLAY_X0 && x < DISPLAY_X1 {
-            return style.divider;
-        }
-        let choice = &dialer.ringtone_choices[i];
-        let name = &choice.name[..choice.name_len];
-        let mut nbuf = [0u8; 64];
-        let nn = fit_run(name, 1, RINGTONE_TEXT_MAX_W, &mut nbuf);
-        let ndisp = if nn > 0 { &nbuf[..nn] } else { name };
-        if let Some(c) = test_text(
-            x,
-            y,
-            DISPLAY_X0 + style.pad,
-            scrolled_y + 8,
-            1,
-            ndisp,
-            RINGTONE_TEXT_MAX_W,
-            THEME.on_surface,
-            style.fill,
-        ) {
-            return c;
-        }
-        let path = &choice.path[..choice.path_len];
-        let mut pbuf = [0u8; 64];
-        let n = fit_run(path, 1, RINGTONE_TEXT_MAX_W, &mut pbuf);
-        if n > 0 {
-            if let Some(c) = test_text(
+    if (RINGTONE_ROW_Y0..RINGTONE_VIEWPORT_Y1).contains(&y) {
+        for i in 0..dialer.ringtone_choice_count {
+            let row_y = RINGTONE_ROW_Y0 + i * RINGTONE_ROW_H;
+            let scrolled_y_i = scrolled_row_y(row_y, offset);
+            let y_i = y as isize;
+            if y_i < scrolled_y_i || y_i >= scrolled_y_i + RINGTONE_ROW_H as isize {
+                continue;
+            }
+            let scrolled_y = scrolled_y_i.max(0) as usize;
+            let style = components::list_row_style(&THEME, false);
+            if std::design::primitives::draw_rounded_rect(
                 x,
                 y,
-                DISPLAY_X0 + style.pad,
-                scrolled_y + 34,
-                1,
-                &pbuf[..n],
-                RINGTONE_TEXT_MAX_W,
-                THEME.on_surface_variant,
+                std::design::primitives::Rect::new(DISPLAY_X0, scrolled_y, DISPLAY_W, RINGTONE_ROW_H),
+                style.radius,
                 style.fill,
-            ) {
-                return c;
+                None,
+                0,
+            )
+            .is_none()
+            {
+                return THEME.surface;
             }
+            if y == scrolled_y + RINGTONE_ROW_H - 1 && x >= DISPLAY_X0 && x < DISPLAY_X1 {
+                return style.divider;
+            }
+            let choice = &dialer.ringtone_choices[i];
+            let name = &choice.name[..choice.name_len];
+            let mut nbuf = [0u8; 64];
+            let nn = fit_run(name, 1, RINGTONE_TEXT_MAX_W, &mut nbuf);
+            let ndisp = if nn > 0 { &nbuf[..nn] } else { name };
+            if scrolled_y_i >= 0 {
+                if let Some(c) = test_text(
+                    x,
+                    y,
+                    DISPLAY_X0 + style.pad,
+                    scrolled_y + 8,
+                    1,
+                    ndisp,
+                    RINGTONE_TEXT_MAX_W,
+                    THEME.on_surface,
+                    style.fill,
+                ) {
+                    return c;
+                }
+                let path = &choice.path[..choice.path_len];
+                let mut pbuf = [0u8; 64];
+                let n = fit_run(path, 1, RINGTONE_TEXT_MAX_W, &mut pbuf);
+                if n > 0 {
+                    if let Some(c) = test_text(
+                        x,
+                        y,
+                        DISPLAY_X0 + style.pad,
+                        scrolled_y + 34,
+                        1,
+                        &pbuf[..n],
+                        RINGTONE_TEXT_MAX_W,
+                        THEME.on_surface_variant,
+                        style.fill,
+                    ) {
+                        return c;
+                    }
+                }
+            }
+            return style.fill;
         }
-        return style.fill;
     }
 
     // The row that leaves the picker.
@@ -5045,12 +4922,14 @@ fn contacts_list_pixel(x: usize, y: usize, dialer: &DialerApp) -> u32 {
             continue;
         }
         // The row's place on screen, once the list is scrolled.
-        let scrolled_y = cursor.saturating_sub(offset);
-        if !(scrolled_y..scrolled_y + row_h).contains(&y) {
+        let scrolled_y_i = scrolled_row_y(cursor, offset);
+        let y_i = y as isize;
+        if y_i < scrolled_y_i || y_i >= scrolled_y_i + row_h as isize {
             cursor += row_h;
             row += 1;
             continue;
         }
+        let scrolled_y = scrolled_y_i.max(0) as usize;
         let selected = dialer.contact_sel == Some(sel);
         // The platform's list-row treatment: the fill, the corner radius and the
         // divider are the platform's, so a row here looks like a row anywhere
@@ -5096,7 +4975,7 @@ fn contacts_list_pixel(x: usize, y: usize, dialer: &DialerApp) -> u32 {
             let tx = DISPLAY_X0 + 68;
             let mut nbuf = [0u8; CONTACT_NAME_MAX];
             let nn = fit_run(rec.name_bytes(), 1, DISPLAY_W - 150, &mut nbuf);
-            if nn > 0 {
+            if nn > 0 && scrolled_y_i >= 0 {
                 if let Some(t) =
                     test_text(x, y, tx, scrolled_y + CONTACT_LINE1_DY, 1, &nbuf[..nn],DISPLAY_W - 150,  THEME.on_surface, style.fill)
                 {
@@ -5105,7 +4984,7 @@ fn contacts_list_pixel(x: usize, y: usize, dialer: &DialerApp) -> u32 {
             }
             let mut ubuf = [0u8; CONTACT_NUM_MAX];
             let un = fit_run(rec.number_bytes(), 1, DISPLAY_W - 150, &mut ubuf);
-            if un > 0 {
+            if un > 0 && scrolled_y_i >= 0 {
                 if let Some(t) = test_text(
                     x,
                     y,
@@ -5125,10 +5004,6 @@ fn contacts_list_pixel(x: usize, y: usize, dialer: &DialerApp) -> u32 {
             let sdx = x as i32 - STAR_CX as i32;
             let sdy = y as i32 - (scrolled_y + row_h / 2) as i32;
             if sdx * sdx + sdy * sdy <= STAR_R * STAR_R {
-                // WHY a star and not a disc: this control toggles a favourite,
-                // and an unstarred contact used to be a plain grey circle that
-                // read as decoration. A filled star means starred; an outlined
-                // one is the same shape waiting to be filled.
                 let on_star = (sdy <= 0 && sdx.abs() <= 12 + sdy.abs() / 2)
                     || (sdy > 0 && sdx.abs() <= 12 - sdy.abs());
                 if on_star {
@@ -5145,12 +5020,6 @@ fn contacts_list_pixel(x: usize, y: usize, dialer: &DialerApp) -> u32 {
             }
             return style.fill;
         }
-
-
-    // Notice band under the list.
-    if (notice_y0()..notice_y1()).contains(&y) {
-        return contacts_notice_pixel(x, y, dialer);
-    }
 
     // The scroll indicator, drawn beside the list it belongs to. Its window is
     // the list down to the row the notice band starts on, which is the row the
@@ -5590,6 +5459,9 @@ fn get_dialer_pixel(x: usize, y: usize, dialer: &DialerApp, display: &DisplayPla
                 if (LIST_Y0..contacts_viewport_y1()).contains(&y) {
                     return contacts_list_pixel(x, y, dialer);
                 }
+                if (notice_y0()..notice_y1()).contains(&y) {
+                    return contacts_notice_pixel(x, y, dialer);
+                }
                 contacts_action_pixel(x, y, dialer)
             }
         };
@@ -5827,22 +5699,25 @@ fn handle_tap(dialer: &mut DialerApp, px: u32, py: u32) -> Tap<'static> {
     if dialer.section == DialerSection::Recents {
         // The ledger scrolls, so the row under the tap is the one at the
         // scrolled position, not the one at the unshifted position.
-        let offset = dialer.recents_scroll.offset;
-        if y >= RECENTS_Y0 && y < RECENTS_VIEWPORT_Y1 && chrome::card_columns(x) {
-            let content_y = y + offset;
-            if content_y >= RECENTS_Y0 {
-                let row_idx = (content_y - RECENTS_Y0) / RECENTS_ROW_H;
-                if row_idx < dialer.recents_len {
-                    let rec = &dialer.recents[row_idx];
-                    dialer.active_number = [0u8; 32];
-                    let n = rec.len.min(32);
-                    dialer.active_number[..n].copy_from_slice(&rec.number[..n]);
-                    dialer.active_len = n;
-                    dialer.section = DialerSection::Keypad;
-                    std::log("[DIALER APP] Loaded number from recents.").ok();
-                    let _ = std::audio_haptic_click();
-                    return Tap::Redraw(Dirty::All);
-                }
+        if chrome::card_columns(x) {
+            if let Some(row_idx) = list_row_at(
+                y,
+                RECENTS_Y0,
+                RECENTS_VIEWPORT_Y1,
+                RECENTS_ROW_H,
+                dialer.recents_scroll.offset,
+                dialer.recents_len,
+            ) {
+                let rec = &dialer.recents[row_idx];
+                dialer.active_number = [0u8; 32];
+                let n = rec.len.min(32);
+                dialer.active_number[..n].copy_from_slice(&rec.number[..n]);
+                dialer.active_len = n;
+                dialer.outcome = CallOutcome::Idle;
+                dialer.section = DialerSection::Keypad;
+                std::log("[DIALER APP] Loaded number from recents.").ok();
+                let _ = std::audio_haptic_click();
+                return Tap::Redraw(Dirty::All);
             }
         }
         return Tap::None;
@@ -6000,20 +5875,18 @@ fn handle_ringtone_picker_tap(dialer: &mut DialerApp, x: usize, y: usize) -> Tap
         dialer.refresh_settings_values();
         return Tap::Redraw(Dirty::All);
     }
-    if y < RINGTONE_ROW_Y0 || y >= RINGTONE_VIEWPORT_Y1 {
-        return Tap::None;
-    }
     // The list scrolls, so the row under the tap is the one at the scrolled
     // position.
-    let offset = dialer.ringtone_scroll.offset;
-    let content_y = y + offset;
-    if content_y < RINGTONE_ROW_Y0 {
+    let Some(index) = list_row_at(
+        y,
+        RINGTONE_ROW_Y0,
+        RINGTONE_VIEWPORT_Y1,
+        RINGTONE_ROW_H,
+        dialer.ringtone_scroll.offset,
+        dialer.ringtone_choice_count,
+    ) else {
         return Tap::None;
-    }
-    let index = (content_y - RINGTONE_ROW_Y0) / RINGTONE_ROW_H;
-    if index >= dialer.ringtone_choice_count {
-        return Tap::None;
-    }
+    };
     let choice = dialer.ringtone_choices[index];
     let path = &choice.path[..choice.path_len];
     match dialer.set_ringtone(path) {
@@ -6224,8 +6097,10 @@ fn handle_contacts_tap(dialer: &mut DialerApp, x: usize, y: usize) -> Tap<'stati
     if (LIST_Y0..contacts_viewport_y1()).contains(&y) && x >= DISPLAY_X0 && x < DISPLAY_X1 {
         let total = dialer.contacts.len() + dialer.contacts.unsaved_len();
         // The list scrolls, so the row under the tap is the one at the scrolled
-        // position, and the star moves with it.
+        // position, and the star moves with it. Uses `contact_row_h()` so hit
+        // targets stay aligned with the rendered row height at all text sizes.
         let offset = dialer.contacts_scroll.offset;
+        let row_h = contact_row_h();
         let mut row = 0usize;
         let mut cursor = LIST_Y0;
         while row < total {
@@ -6249,13 +6124,16 @@ fn handle_contacts_tap(dialer: &mut DialerApp, x: usize, y: usize) -> Tap<'stati
                 row += 1;
                 continue;
             }
-            let scrolled_y = cursor.saturating_sub(offset);
-            if y < scrolled_y || y >= scrolled_y + CONTACT_ROW_H {
-                cursor += CONTACT_ROW_H;
+            let scrolled_y_i = scrolled_row_y(cursor, offset);
+            let y_i = y as isize;
+            if y_i < scrolled_y_i || y_i >= scrolled_y_i + row_h as isize {
+                cursor += row_h;
                 row += 1;
                 continue;
             }
-            if in_circle(x, y, STAR_CX, scrolled_y + CONTACT_ROW_H / 2, STAR_R) {
+            if scrolled_y_i >= 0
+                && in_circle(x, y, STAR_CX, scrolled_y_i as usize + row_h / 2, STAR_R)
+            {
                 dialer.contact_sel = Some(sel);
                 dialer.toggle_selected_favourite();
                 dialer.refresh_scrolls();
@@ -6343,6 +6221,33 @@ fn handle_dialer_key(dialer: &mut DialerApp, key: std::InputKeyEvent) -> Tap<'st
             std::log("[DIALER APP] Section switched by keyboard.").ok();
             Tap::Redraw(Dirty::All)
         }
+        input_key_code::ARROW_UP
+        | input_key_code::ARROW_DOWN
+        | input_key_code::PAGE_UP
+        | input_key_code::PAGE_DOWN => {
+            let step = match key.code {
+                input_key_code::ARROW_UP => 96i32,
+                input_key_code::ARROW_DOWN => -96i32,
+                input_key_code::PAGE_UP => 288i32,
+                _ => -288i32,
+            };
+            let target_y = match dialer.section {
+                DialerSection::Recents => RECENTS_Y0,
+                DialerSection::Contacts => LIST_Y0,
+                DialerSection::Settings => RINGTONE_ROW_Y0,
+                DialerSection::Keypad => return Tap::None,
+            };
+            if dialer.apply_scroll(DISPLAY_X0, target_y, step) {
+                Tap::Redraw(Dirty::All)
+            } else {
+                Tap::None
+            }
+        }
+        // Leading '+' for international numbers when entry is empty and idle.
+        code @ 43u32 if dialer.state == CallState::Idle && dialer.active_len == 0 => {
+            dialer.input_digit(code as u8 as char);
+            Tap::Redraw(Dirty::Display)
+        }
         // Dial pad keys only. The keypad's own sublabel letters (ABC, DEF, ...)
         // are not part of the number entry, so accepting them would let the
         // display hold something no telephony service could be asked to dial.
@@ -6381,10 +6286,32 @@ fn handle_appmcp_request(dialer: &mut DialerApp, raw: &[u8], sender: u64, msg_ty
             let num_bytes = req.payload();
             if let Ok(num_str) = core::str::from_utf8(num_bytes) {
                 let trimmed = num_str.trim();
-                if !trimmed.is_empty() {
-                    let _ = dialer.dial_internal(trimmed, false);
-                    let resp = std::appmcp::AppMcpResponse::success(req.tool_id, req.token)
-                        .with_payload(b"status:dialing");
+                if !trimmed.is_empty()
+                    && trimmed.len() <= dialer.active_number.len()
+                    && is_valid_dial_input(trimmed.as_bytes())
+                {
+                    dialer.active_number = [0u8; 32];
+                    let n = trimmed.len();
+                    dialer.active_number[..n].copy_from_slice(trimmed.as_bytes());
+                    dialer.active_len = n;
+                    let resp = match dialer.dial_internal(trimmed, false) {
+                        Ok(()) => {
+                            let status_payload: &[u8] = match dialer.outcome {
+                                CallOutcome::Connected => b"status:connected",
+                                CallOutcome::Ended => b"status:ended",
+                                CallOutcome::Dialing => b"status:dialing",
+                                _ => b"status:unconfirmed",
+                            };
+                            std::appmcp::AppMcpResponse::success(req.tool_id, req.token)
+                                .with_payload(status_payload)
+                        }
+                        Err(_) => std::appmcp::AppMcpResponse::error(
+                            std::appmcp::APPMCP_STATUS_UNAVAILABLE,
+                            req.tool_id,
+                            req.token,
+                        )
+                        .with_payload(b"status:refused"),
+                    };
                     let _ = std::ipc_send(sender, std::appmcp::APPMCP_MSG_RESPONSE, &resp.to_bytes());
                     return true;
                 }
@@ -6581,6 +6508,7 @@ pub extern "C" fn _start() -> ! {
     // first frame: the first frame the user sees has to show the real state of
     // the lists and the real value of every setting, not a default that is
     // corrected a moment later.
+    dialer.load_recents();
     dialer.refresh_scrolls();
     dialer.refresh_settings_values();
     dialer.take_handoff_number();
@@ -6671,17 +6599,39 @@ pub extern "C" fn _start() -> ! {
 
             if (events & std::EVENT_MODEM_URC) != 0 {
                 // WHY: the previous code logged an inbound tower alert and called
-                // it a call for any MODEM_URC bit. The URC vector was never read,
-                // no call setup message was decoded, and no baseband is attached,
-                // so no inbound call occurred. Report the event only.
+                // it a call for any MODEM_URC bit. Only re-read the modem's real
+                // call state if a call attempt is currently in progress.
                 if dialer.modem_present {
-                    std::log("[DIALER APP] Baseband URC signalled; no call setup message was decoded from it.",
-                    )
-                    .ok();
+                    if dialer.state != CallState::Idle {
+                        let modem = query_modem_call_state();
+                        let prev_outcome = dialer.outcome;
+                        let prev_state = dialer.state;
+                        match modem {
+                            ModemCallState::Connected => {
+                                dialer.state = CallState::ActiveCall;
+                                dialer.outcome = CallOutcome::Connected;
+                            }
+                            ModemCallState::Ended | ModemCallState::Idle => {
+                                dialer.state = CallState::Idle;
+                                dialer.outcome = CallOutcome::Ended;
+                            }
+                            ModemCallState::Dialing => {
+                                dialer.state = CallState::Dialing;
+                                dialer.outcome = CallOutcome::Dialing;
+                            }
+                            ModemCallState::Other => {}
+                        }
+                        if dialer.state != prev_state || dialer.outcome != prev_outcome {
+                            render_dialer_band(surface, &dialer, DISPLAY_Y0, DISPLAY_Y1);
+                            render_dialer_band(surface, &dialer, ACTION_Y0, ACTION_Y1);
+                            let _ = std::surface_flip();
+                        }
+                    }
+                    std::log("[DIALER APP] Baseband URC signalled; no call setup message was decoded from it.")
+                        .ok();
                 } else {
-                    std::log("[DIALER APP] Modem URC event raised with no attached baseband; no call was received.",
-                    )
-                    .ok();
+                    std::log("[DIALER APP] Modem URC event raised with no attached baseband; no call was received.")
+                        .ok();
                 }
             }
 

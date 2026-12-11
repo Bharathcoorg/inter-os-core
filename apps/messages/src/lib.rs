@@ -562,9 +562,43 @@ pub fn contains_ci(haystack: &[u8], needle: &[u8]) -> bool {
     false
 }
 
-/// Whether a thread matches a search query.
+/// Whether a thread matches a search query by peer handle.
 pub fn thread_matches(tr: &ThreadRecord, query: &[u8]) -> bool {
     contains_ci(tr.peer(), query)
+}
+
+/// Whether a thread matches a search query by peer handle, resolved contact name,
+/// or latest non-hidden message text.
+///
+/// WHY `hidden_preview` gates snippet matching: when a user hides previews for
+/// a thread, matching against the hidden body text would leak private message
+/// content through search filtering.
+pub fn thread_matches_with_context(
+    tr: &ThreadRecord,
+    contact_name: Option<&[u8]>,
+    last_msg: Option<&[u8]>,
+    hidden_preview: bool,
+    query: &[u8],
+) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    if contains_ci(tr.peer(), query) {
+        return true;
+    }
+    if let Some(name) = contact_name {
+        if contains_ci(name, query) {
+            return true;
+        }
+    }
+    if !hidden_preview {
+        if let Some(body) = last_msg {
+            if contains_ci(body, query) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// The index of the `n`th thread that matches `query`.
@@ -1098,6 +1132,24 @@ mod tests {
             filtered_thread_index(&ledger.threads, ledger.thread_count, b"2222", 1),
             None
         );
+    }
+
+    #[test]
+    fn context_search_matches_contact_names_and_respects_hidden_previews() {
+        let mut ledger = ThreadLedger::new();
+        let tid = ledger.create_or_get_thread(b"+15550100").unwrap();
+        ledger.post_message(tid, MessageDirection::Outgoing, b"Secret passcode 42");
+        let tr = ledger.get_thread(tid).unwrap();
+        let body = ledger.latest_message(tid).map(|m| m.text());
+
+        // Matches raw number and resolved contact name.
+        assert!(thread_matches_with_context(tr, Some(b"Alice"), body, false, b"alice"));
+        assert!(thread_matches_with_context(tr, Some(b"Alice"), body, true, b"ALICE"));
+        assert!(thread_matches_with_context(tr, None, body, true, b"0100"));
+
+        // Matches message body only when previews are visible.
+        assert!(thread_matches_with_context(tr, Some(b"Alice"), body, false, b"passcode"));
+        assert!(!thread_matches_with_context(tr, Some(b"Alice"), body, true, b"passcode"));
     }
 
     #[test]

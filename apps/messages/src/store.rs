@@ -620,32 +620,23 @@ fn contains_ci(haystack: &[u8], needle: &[u8]) -> bool {
     if needle.len() > haystack.len() {
         return false;
     }
-    let mut q = [0u8; SEARCH_CAP];
-    q[..needle.len()].copy_from_slice(needle);
-    lower(&mut q[..needle.len()]);
-    let mut win = [0u8; RECIP_MAX];
-    let mut i = 0usize;
-    while i + needle.len() <= haystack.len() {
-        win[..needle.len()].copy_from_slice(&haystack[i..i + needle.len()]);
-        lower(&mut win[..needle.len()]);
-        if win[..needle.len()] == q[..needle.len()] {
+    for i in 0..=(haystack.len() - needle.len()) {
+        let mut matched = true;
+        for j in 0..needle.len() {
+            if haystack[i + j].to_ascii_lowercase() != needle[j].to_ascii_lowercase() {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
             return true;
         }
-        i += 1;
     }
     false
 }
 
 /// Must match the app's search editor width so the query buffer is sized right.
 const SEARCH_CAP: usize = 48;
-
-fn lower(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        if b.is_ascii_uppercase() {
-            *b = b.wrapping_add(32);
-        }
-    }
-}
 
 /// Does this record satisfy the user's search query?
 fn record_matches(r: &ThreadRecord, query: &[u8]) -> bool {
@@ -699,5 +690,18 @@ mod tests {
         for i in 0..MAX_THREADS {
             assert_eq!(store.get(i).map(|r| r.id), Some((i + 1) as u32));
         }
+    }
+
+    #[test]
+    fn search_matches_recipient_and_snippet_case_insensitively() {
+        let mut rec = ThreadRecord::new(1, b"+15550199", 2);
+        rec.msg_count = 1;
+        rec.recent[0][..16].copy_from_slice(b"Lunch at 12:30PM");
+        rec.recent_len[0] = 16;
+
+        assert!(record_matches(&rec, b"0199"));
+        assert!(record_matches(&rec, b"LUNCH"));
+        assert!(record_matches(&rec, b"12:30pm"));
+        assert!(!record_matches(&rec, b"dinner"));
     }
 }

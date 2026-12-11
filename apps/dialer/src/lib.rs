@@ -13,9 +13,9 @@ pub mod theme;
 /// The rectangles the dialer paints its controls in and answers taps in.
 pub mod chrome;
 
-pub const CONTACT_NAME_MAX: usize = 18;
+pub const CONTACT_NAME_MAX: usize = 16;
 pub const CONTACT_NUM_MAX: usize = 16;
-pub const CONTACT_RECORD_BYTES: usize = 1 + 1 + CONTACT_NAME_MAX + CONTACT_NUM_MAX; // 36 bytes
+pub const CONTACT_RECORD_BYTES: usize = 1 + 1 + CONTACT_NAME_MAX + CONTACT_NUM_MAX; // 34 bytes
 
 /// Maximum durable contacts. Previously capped at 8 due to unescaped 0x0A ('\n')
 /// values in the length/id fields failing settings storage checks.
@@ -221,6 +221,15 @@ impl ContactRecord {
         self.flags = (self.flags & !Self::FLAG_FAVOURITE) | (on as u8) * Self::FLAG_FAVOURITE;
     }
 
+    pub fn initial(&self) -> u8 {
+        let b = self.name_bytes().first().copied().unwrap_or(b'#');
+        if b.is_ascii_lowercase() {
+            b - 32
+        } else {
+            b
+        }
+    }
+
     pub fn encode(&self, out: &mut [u8]) {
         out[0] = self.id;
         out[1] = self.flags;
@@ -315,6 +324,175 @@ impl CallLogEntry {
         entry.call_type = call_type;
         entry.timestamp_epoch_secs = timestamp;
         entry
+    }
+}
+
+/// Settings key for persisted call history entries.
+pub const RECENTS_STORE_KEY: &str = "dialer.recents.v1";
+pub const RECENTS_STORE_VERSION: u8 = 1;
+pub const RECENTS_NUM_MAX: usize = 24;
+pub const MAX_PERSISTED_RECENTS: usize = 16;
+pub const RECENTS_RECORD_BYTES: usize = 1 + 1 + RECENTS_NUM_MAX; // 26 bytes
+pub const RECENTS_BLOB_BYTES: usize = 2 + MAX_PERSISTED_RECENTS * RECENTS_RECORD_BYTES; // 418 bytes
+
+/// Outcome tag persisted with each call attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PersistedCallOutcome {
+    Idle = 0,
+    Dialing = 1,
+    Connected = 2,
+    Ended = 3,
+    Unconfirmed = 4,
+    Refused = 5,
+    EmergencyRefused = 6,
+}
+
+impl PersistedCallOutcome {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Idle),
+            1 => Some(Self::Dialing),
+            2 => Some(Self::Connected),
+            3 => Some(Self::Ended),
+            4 => Some(Self::Unconfirmed),
+            5 => Some(Self::Refused),
+            6 => Some(Self::EmergencyRefused),
+            _ => None,
+        }
+    }
+}
+
+/// Persisted entry for the dialer's recent-calls ledger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PersistedCallRecord {
+    pub number: [u8; RECENTS_NUM_MAX],
+    pub len: u8,
+    pub emergency: bool,
+    pub outcome: PersistedCallOutcome,
+}
+
+impl PersistedCallRecord {
+    pub const EMPTY: Self = Self {
+        number: [0; RECENTS_NUM_MAX],
+        len: 0,
+        emergency: false,
+        outcome: PersistedCallOutcome::Idle,
+    };
+
+    pub fn from_parts(number: &[u8], emergency: bool, outcome: PersistedCallOutcome) -> Option<Self> {
+        if number.is_empty() || !is_valid_dial_input(number) {
+            return None;
+        }
+        let mut rec = Self::EMPTY;
+        let n = number.len().min(RECENTS_NUM_MAX);
+        rec.number[..n].copy_from_slice(&number[..n]);
+        rec.len = n as u8;
+        rec.emergency = emergency;
+        rec.outcome = outcome;
+        Some(rec)
+    }
+
+    pub fn number_bytes(&self) -> &[u8] {
+        &self.number[..(self.len as usize).min(RECENTS_NUM_MAX)]
+    }
+}
+
+/// Validates that `bytes` contains only printable dial characters.
+pub fn is_valid_dial_input(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+        && bytes.iter().all(|&b| {
+            b.is_ascii_digit() || matches!(b, b'+' | b'*' | b'#' | b'-' | b'(' | b')' | b' ')
+        })
+}
+
+/// Encodes `records[..count]` into an escaped settings-safe blob.
+pub fn encode_recents_blob(records: &[PersistedCallRecord], out: &mut [u8]) -> Result<usize, ()> {
+    let count = records.len().min(MAX_PERSISTED_RECENTS);
+    let mut raw = [0u8; RECENTS_BLOB_BYTES];
+    raw[0] = RECENTS_STORE_VERSION;
+    raw[1] = count as u8;
+    for (i, rec) in records.iter().take(count).enumerate() {
+        let len = (rec.len as usize).min(RECENTS_NUM_MAX);
+        if len == 0 || !is_valid_dial_input(&rec.number[..len]) {
+            return Err(());
+        }
+        let off = 2 + i * RECENTS_RECORD_BYTES;
+        raw[off] = len as u8;
+        raw[off + 1] = ((rec.emergency as u8) << 4) | (rec.outcome as u8 & 0x0F);
+        raw[off + 2..off + 2 + len].copy_from_slice(&rec.number[..len]);
+    }
+    let raw_len = 2 + count * RECENTS_RECORD_BYTES;
+    escape_store_blob(&raw[..raw_len], out)
+}
+
+/// Decodes an escaped settings blob into `out`, returning the number of valid records.
+pub fn decode_recents_blob(encoded: &[u8], out: &mut [PersistedCallRecord]) -> Result<usize, ()> {
+    let mut raw = [0u8; RECENTS_BLOB_BYTES];
+    let raw_len = unescape_store_blob(encoded, &mut raw)?;
+    if raw_len < 2 || raw[0] != RECENTS_STORE_VERSION {
+        return Err(());
+    }
+    let count = raw[1] as usize;
+    if count > MAX_PERSISTED_RECENTS || count > out.len() {
+        return Err(());
+    }
+    if raw_len != 2 + count * RECENTS_RECORD_BYTES {
+        return Err(());
+    }
+    for i in 0..count {
+        let off = 2 + i * RECENTS_RECORD_BYTES;
+        let len = raw[off] as usize;
+        if len == 0 || len > RECENTS_NUM_MAX {
+            return Err(());
+        }
+        let flags = raw[off + 1];
+        if (flags & !0x1F) != 0 {
+            return Err(());
+        }
+        let emergency = (flags & 0x10) != 0;
+        let outcome = PersistedCallOutcome::from_u8(flags & 0x0F).ok_or(())?;
+        let mut rec = PersistedCallRecord::EMPTY;
+        rec.len = len as u8;
+        rec.emergency = emergency;
+        rec.outcome = outcome;
+        rec.number[..len].copy_from_slice(&raw[off + 2..off + 2 + len]);
+        if !is_valid_dial_input(&rec.number[..len]) {
+            return Err(());
+        }
+        out[i] = rec;
+    }
+    Ok(count)
+}
+
+/// Signed screen-space top coordinate for a row starting at `content_y` under `scroll_offset`.
+#[inline]
+pub const fn scrolled_row_y(content_y: usize, scroll_offset: usize) -> isize {
+    content_y as isize - scroll_offset as isize
+}
+
+/// Resolves which row index in a uniform scrolling list sits at screen `y`.
+#[inline]
+pub const fn list_row_at(
+    y: usize,
+    list_y0: usize,
+    viewport_y1: usize,
+    row_h: usize,
+    scroll_offset: usize,
+    count: usize,
+) -> Option<usize> {
+    if row_h == 0 || y < list_y0 || y >= viewport_y1 {
+        return None;
+    }
+    let content_y = y + scroll_offset;
+    if content_y < list_y0 {
+        return None;
+    }
+    let idx = (content_y - list_y0) / row_h;
+    if idx < count {
+        Some(idx)
+    } else {
+        None
     }
 }
 
@@ -1180,5 +1358,73 @@ mod tests {
         assert!(chrome::card_columns(chrome::DISPLAY_X0));
         assert!(chrome::card_columns(chrome::DISPLAY_X1 - 1));
         assert!(!chrome::card_columns(chrome::DISPLAY_X1));
+    }
+
+    #[test]
+    fn contact_record_width_matches_shared_store_format() {
+        assert_eq!(CONTACT_NAME_MAX, 16);
+        assert_eq!(CONTACT_NUM_MAX, 16);
+        assert_eq!(CONTACT_RECORD_BYTES, 34);
+        assert_eq!(STORE_BLOB_BYTES, 2 + 12 * 34);
+        assert!(STORE_BLOB_BYTES + 32 <= 512);
+    }
+
+    #[test]
+    fn recents_blob_roundtrips_with_newline_count_and_len_10() {
+        let mut records = [PersistedCallRecord::EMPTY; MAX_PERSISTED_RECENTS];
+        for i in 0..10 {
+            let num = if i == 0 { b"911".as_slice() } else { b"+155501001".as_slice() }; // 10 bytes = 0x0A!
+            records[i] = PersistedCallRecord::from_parts(
+                num,
+                i == 0,
+                if i == 0 {
+                    PersistedCallOutcome::EmergencyRefused
+                } else {
+                    PersistedCallOutcome::Refused
+                },
+            )
+            .unwrap();
+        }
+        let mut encoded = [0u8; RECENTS_BLOB_BYTES + 32];
+        let enc_len = encode_recents_blob(&records[..10], &mut encoded).expect("encode recents");
+        assert!(!encoded[..enc_len].contains(&b'\n'));
+        assert!(enc_len <= 512);
+
+        let mut decoded = [PersistedCallRecord::EMPTY; MAX_PERSISTED_RECENTS];
+        let dec_count = decode_recents_blob(&encoded[..enc_len], &mut decoded).expect("decode recents");
+        assert_eq!(dec_count, 10);
+        assert!(decoded[0].emergency);
+        assert_eq!(decoded[0].outcome, PersistedCallOutcome::EmergencyRefused);
+        assert_eq!(decoded[0].number_bytes(), b"911");
+        assert_eq!(decoded[9].number_bytes(), b"+155501001");
+        assert_eq!(decoded[9].outcome, PersistedCallOutcome::Refused);
+    }
+
+    #[test]
+    fn recents_blob_rejects_corrupt_or_invalid_payloads() {
+        let mut out = [PersistedCallRecord::EMPTY; MAX_PERSISTED_RECENTS];
+        assert!(decode_recents_blob(&[0xFF, 0x00], &mut out).is_err());
+        let mut bad = [0u8; 2 + RECENTS_RECORD_BYTES];
+        bad[0] = RECENTS_STORE_VERSION;
+        bad[1] = 1;
+        bad[2] = 3; // len
+        bad[3] = 0; // outcome
+        bad[4..7].copy_from_slice(b"abc"); // invalid dial chars
+        assert!(decode_recents_blob(&bad, &mut out).is_err());
+    }
+
+    #[test]
+    fn list_row_at_tracks_scroll_offset_and_viewport_bounds() {
+        // Above or below the viewport must never hit a row, even when scrolled.
+        assert_eq!(list_row_at(RECENTS_Y0 - 1, RECENTS_Y0, RECENTS_VIEWPORT_Y1, RECENTS_ROW_H, 50, 10), None);
+        assert_eq!(list_row_at(RECENTS_VIEWPORT_Y1, RECENTS_Y0, RECENTS_VIEWPORT_Y1, RECENTS_ROW_H, 0, 10), None);
+        // Unscrolled row 0 and row 1.
+        assert_eq!(list_row_at(RECENTS_Y0, RECENTS_Y0, RECENTS_VIEWPORT_Y1, RECENTS_ROW_H, 0, 10), Some(0));
+        assert_eq!(list_row_at(RECENTS_Y0 + RECENTS_ROW_H, RECENTS_Y0, RECENTS_VIEWPORT_Y1, RECENTS_ROW_H, 0, 10), Some(1));
+        // Scrolled past row 0 by a full row (and beyond list_y0 in large lists).
+        assert_eq!(list_row_at(RECENTS_Y0, RECENTS_Y0, RECENTS_VIEWPORT_Y1, RECENTS_ROW_H, RECENTS_ROW_H, 10), Some(1));
+        assert_eq!(list_row_at(RECENTS_Y0, RECENTS_Y0, RECENTS_VIEWPORT_Y1, RECENTS_ROW_H, 5 * RECENTS_ROW_H, 10), Some(5));
+        // Signed row position must not clamp to 0 when offset > content_y.
+        assert_eq!(scrolled_row_y(410, 600), -190);
     }
 }

@@ -77,6 +77,9 @@ pub enum ViewMode {
 /// the two apps share.
 const HANDOFF_KEY: &str = "dialer.handoff.recipient.v1";
 
+/// IPC message type sent by Dialer when handing off a recipient directly.
+const HANDOFF_MSG_TYPE: u32 = 0x4449_414C;
+
 impl MessagesApp {
     /// Takes a recipient handed over by the dialer, if there is one.
     ///
@@ -236,6 +239,9 @@ pub struct MessagesApp {
     /// a system call per pixel. The cache is refreshed when the ledger
     /// changes and when the user changes the setting.
     pub hidden_previews: [bool; messages::MAX_THREADS],
+    /// Cached contacts loaded from Dialer's shared `dialer.contacts.v1` store.
+    pub saved_contacts: [messages::contacts::SavedContact; messages::contacts::MAX_SAVED_CONTACTS],
+    pub saved_contacts_count: usize,
     /// The screen the recipient picker was opened from.
     pub picker_return: ViewMode,
 }
@@ -274,8 +280,16 @@ impl MessagesApp {
             notice: [0; NOTICE_CAP],
             notice_len: 0,
             hidden_previews: [false; messages::MAX_THREADS],
+            saved_contacts: [messages::contacts::SavedContact::EMPTY; messages::contacts::MAX_SAVED_CONTACTS],
+            saved_contacts_count: 0,
             picker_return: ViewMode::ThreadList,
         }
+    }
+
+    /// Refreshes the cached shared contacts from `dialer.contacts.v1`.
+    pub fn refresh_contacts(&mut self) {
+        self.saved_contacts = [messages::contacts::SavedContact::EMPTY; messages::contacts::MAX_SAVED_CONTACTS];
+        self.saved_contacts_count = messages::contacts::load_saved_contacts(&mut self.saved_contacts);
     }
 
     /// The ledger index of the thread with `tid`.
@@ -439,6 +453,24 @@ impl MessagesApp {
         }
     }
 
+    /// Whether ledger thread `idx` matches the current search query by peer
+    /// handle, resolved contact name, or non-hidden latest message text.
+    fn thread_row_matches(&self, idx: usize, query: &[u8]) -> bool {
+        if idx >= self.ledger.thread_count {
+            return false;
+        }
+        let tr = &self.ledger.threads[idx];
+        let contact_name = messages::contacts::find_contact_by_number(
+            &self.saved_contacts,
+            self.saved_contacts_count,
+            tr.peer(),
+        )
+        .map(|c| c.name());
+        let last_msg = self.ledger.latest_message(tr.id).map(|m| m.text());
+        let hidden = self.hidden_previews.get(idx).copied().unwrap_or(false);
+        messages::thread_matches_with_context(tr, contact_name, last_msg, hidden, query)
+    }
+
     /// Number of threads in the ledger that match the current search query.
     pub fn match_count(&self) -> usize {
         let q = &self.search[..self.search_len];
@@ -447,7 +479,7 @@ impl MessagesApp {
         }
         let mut count = 0;
         for i in 0..self.ledger.thread_count {
-            if thread_matches(&self.ledger.threads[i], q) {
+            if self.thread_row_matches(i, q) {
                 count += 1;
             }
         }
@@ -461,26 +493,49 @@ impl MessagesApp {
     /// row under the finger is the `n`th match and not the `n`th thread. The
     /// two are the same only when nothing is filtered.
     pub fn filtered_index(&self, n: usize) -> Option<usize> {
-        messages::filtered_thread_index(
-            &self.ledger.threads,
-            self.ledger.thread_count,
-            &self.search[..self.search_len],
-            n,
-        )
+        let q = &self.search[..self.search_len];
+        if q.is_empty() {
+            return if n < self.ledger.thread_count { Some(n) } else { None };
+        }
+        let mut seen = 0usize;
+        for i in 0..self.ledger.thread_count {
+            if self.thread_row_matches(i, q) {
+                if seen == n {
+                    return Some(i);
+                }
+                seen += 1;
+            }
+        }
+        None
     }
 
     /// Synchronizes threads from persistent ThreadStore into ThreadLedger on startup.
     pub fn sync_store_to_ledger(&mut self) {
+        self.ledger = ThreadLedger::EMPTY;
         for i in 0..self.store.len() {
             if let Some(r) = self.store.get(i) {
                 if let Some(tid) = self.ledger.create_or_get_thread(r.recipient()) {
-                    let snip = r.last_snippet();
-                    if !snip.is_empty() {
+                    let status = if is_dialable(r.recipient()) {
+                        DeliveryStatus::RefusedNoTransport
+                    } else {
+                        DeliveryStatus::LocalOnly
+                    };
+                    let older = r.recent(1);
+                    if !older.is_empty() {
                         self.ledger.post_message_with_status(
                             tid,
                             MessageDirection::Outgoing,
-                            snip,
-                            DeliveryStatus::RefusedNoTransport,
+                            older,
+                            status,
+                        );
+                    }
+                    let newest = r.recent(0);
+                    if !newest.is_empty() {
+                        self.ledger.post_message_with_status(
+                            tid,
+                            MessageDirection::Outgoing,
+                            newest,
+                            status,
                         );
                     }
                 }
@@ -2375,8 +2430,8 @@ fn build_picker_lines(app: &MessagesApp, out: &mut [PickerLine; RECIP_ROWS]) -> 
             true,
         );
     }
-    let mut saved = [messages::contacts::SavedContact::EMPTY; messages::contacts::MAX_SAVED_CONTACTS];
-    let saved_count = messages::contacts::load_saved_contacts(&mut saved);
+    let saved = &app.saved_contacts;
+    let saved_count = app.saved_contacts_count;
     for i in 0..saved_count {
         if n >= RECIP_ROWS {
             break;
@@ -2647,8 +2702,8 @@ fn build_frame(messages: &MessagesApp) -> Frame {
     let detail_count = build_detail_lines(messages, &mut detail);
     let mut picker = [PickerLine::EMPTY; RECIP_ROWS];
     let picker_count = build_picker_lines(messages, &mut picker);
-    let mut contacts = [messages::contacts::SavedContact::EMPTY; messages::contacts::MAX_SAVED_CONTACTS];
-    let contacts_count = messages::contacts::load_saved_contacts(&mut contacts);
+    let contacts = messages.saved_contacts;
+    let contacts_count = messages.saved_contacts_count;
     let pill = build_pill(messages);
     let mut title = [0u8; TITLE_CAP];
     let title_len = fit_run(
@@ -2717,10 +2772,6 @@ fn build_frame(messages: &MessagesApp) -> Frame {
 /// the app actually knows.
 fn avatar_color(_peer: &[u8]) -> u32 {
     THEME.muted // Slate
-}
-
-fn thread_matches(tr: &messages::ThreadRecord, query: &[u8]) -> bool {
-    messages::thread_matches(tr, query)
 }
 
 /// Master pixel scanout pipeline (zero heap allocations).
@@ -4573,6 +4624,7 @@ fn handle_tap_inner(app: &mut MessagesApp, px: u32, py: u32) -> Tap<'static> {
                     // The recipient row is the one that opens the picker,
                     // and every other row is a fact about the thread.
                     if detail[row].label == b"Recipient" {
+                        app.refresh_contacts();
                         app.picker_return = ViewMode::Details;
                         app.view_mode = ViewMode::Recipients;
                         return Tap::Redraw(Dirty::All);
@@ -4646,6 +4698,7 @@ fn handle_tap_inner(app: &mut MessagesApp, px: u32, py: u32) -> Tap<'static> {
     // conversation.
     if in_rect(pick_control(app), x, y) && compose_controls_shown(app) {
         if app.view_mode == ViewMode::ThreadList {
+            app.refresh_contacts();
             app.picker_return = ViewMode::ThreadList;
             app.view_mode = ViewMode::Recipients;
         } else {
@@ -4738,6 +4791,7 @@ fn handle_tap_inner(app: &mut MessagesApp, px: u32, py: u32) -> Tap<'static> {
                 app.search = [0; SEARCH_CAP];
                 app.search_len = 0;
                 app.search_select_all = false;
+                app.sync_list_extent();
                 let _ = std::audio_haptic_click();
                 std::log("[MESSAGES APP] Search cleared.").ok();
                 return Tap::Redraw(Dirty::All);
@@ -4784,10 +4838,20 @@ fn handle_tap_inner(app: &mut MessagesApp, px: u32, py: u32) -> Tap<'static> {
                             && coff < 68;
                         if ddx.abs() <= reach && ddy.abs() <= reach && !on_unread_pill {
                             let tid = tr.id;
+                            let mut peer_buf = [0u8; RECIP_CAP];
+                            let plen = tr.peer().len().min(peer_buf.len());
+                            peer_buf[..plen].copy_from_slice(&tr.peer()[..plen]);
                             app.ledger.remove_thread(tid);
-                            app.store.remove(ledger_idx);
+                            if let Some(store_idx) = app.store.find(&peer_buf[..plen]) {
+                                app.store.remove(store_idx);
+                            }
+                            if app.active_thread_id == Some(tid) {
+                                app.active_thread_id = None;
+                                app.published_path_len = 0;
+                            }
                             app.refresh_privacy();
                             app.sync_list_extent();
+                            app.sync_convo_extent();
                             std::log("[MESSAGES APP] Thread deleted.").ok();
                             return Tap::Redraw(Dirty::All);
                         }
@@ -4852,17 +4916,54 @@ fn handle_messages_key(app: &mut MessagesApp, key: std::InputKeyEvent) -> Dirty 
     }
 
     if !app.keyboard.is_visible() {
-        return Dirty::None;
+        return match key.code {
+            input_key_code::ARROW_UP
+            | input_key_code::ARROW_DOWN
+            | input_key_code::PAGE_UP
+            | input_key_code::PAGE_DOWN => {
+                let step = match key.code {
+                    input_key_code::ARROW_UP => 96i32,
+                    input_key_code::ARROW_DOWN => -96i32,
+                    input_key_code::PAGE_UP => 288i32,
+                    _ => -288i32,
+                };
+                match app.view_mode {
+                    ViewMode::ThreadList => {
+                        app.list_scroll.apply_drag(step);
+                        Dirty::All
+                    }
+                    ViewMode::Conversation => {
+                        app.convo_scroll.apply_drag(step);
+                        Dirty::All
+                    }
+                    _ => Dirty::None,
+                }
+            }
+            input_key_code::TAB => match app.view_mode {
+                ViewMode::ThreadList => {
+                    focus_search(app);
+                    Dirty::All
+                }
+                ViewMode::Conversation => {
+                    focus_compose(app);
+                    Dirty::All
+                }
+                _ => Dirty::None,
+            },
+            _ => Dirty::None,
+        };
     }
 
     if app.keyboard.is_focused(Field::Recipient) {
         return match key.code {
             input_key_code::BACKSPACE => edit_recipient(app, None),
-            input_key_code::ENTER => {
+            input_key_code::ENTER | input_key_code::TAB => {
                 focus_compose(app);
                 Dirty::All
             }
-            code if (32..=126).contains(&code) && app.recip_len < RECIP_CAP => {
+            code if (32..=126).contains(&code)
+                && (app.recip_len < RECIP_CAP || app.recip_select_all) =>
+            {
                 edit_recipient(app, Some(code as u8))
             }
             _ => Dirty::None,
@@ -4880,8 +4981,18 @@ fn handle_messages_key(app: &mut MessagesApp, key: std::InputKeyEvent) -> Dirty 
                 }
                 Dirty::Compose
             }
+            input_key_code::TAB => {
+                if app.view_mode == ViewMode::ThreadList {
+                    focus_search(app);
+                } else {
+                    focus_recipient(app);
+                }
+                Dirty::All
+            }
             input_key_code::ENTER => send_composed(app),
-            code if (32..=126).contains(&code) && app.compose_len < COMPOSE_CAP => {
+            code if (32..=126).contains(&code)
+                && (app.compose_len < COMPOSE_CAP || app.compose_select_all) =>
+            {
                 if app.compose_select_all {
                     app.compose_len = 0;
                     app.compose_select_all = false;
@@ -4897,7 +5008,17 @@ fn handle_messages_key(app: &mut MessagesApp, key: std::InputKeyEvent) -> Dirty 
     // Search field
     match key.code {
         input_key_code::BACKSPACE => edit_search(app, None),
-        code if (32..=126).contains(&code) && app.search_len < SEARCH_CAP => {
+        input_key_code::ENTER => {
+            dismiss_keyboard(app);
+            Dirty::All
+        }
+        input_key_code::TAB => {
+            focus_recipient(app);
+            Dirty::All
+        }
+        code if (32..=126).contains(&code)
+            && (app.search_len < SEARCH_CAP || app.search_select_all) =>
+        {
             edit_search(app, Some(code as u8))
         }
         _ => Dirty::None,
@@ -4912,8 +5033,10 @@ fn edit_search(app: &mut MessagesApp, push: Option<u8>) -> Dirty {
                 app.search_len = 0;
                 app.search_select_all = false;
             }
-            app.search[app.search_len] = b;
-            app.search_len += 1;
+            if app.search_len < SEARCH_CAP {
+                app.search[app.search_len] = b;
+                app.search_len += 1;
+            }
         }
         None => {
             if app.search_select_all {
@@ -5017,17 +5140,41 @@ fn handle_appmcp_request(app: &mut MessagesApp, raw: &[u8], sender: u64, msg_typ
                 let _ = std::ipc_send(sender, std::appmcp::APPMCP_MSG_RESPONSE, &resp.to_bytes());
                 return true;
             }
+            let transport_outcome = attempt_transport(recip, body);
+            let delivery_status = match transport_outcome {
+                TransportOutcome::Accepted => DeliveryStatus::Sent,
+                TransportOutcome::Refused(_) => DeliveryStatus::RefusedNoTransport,
+                TransportOutcome::NotDialable => DeliveryStatus::LocalOnly,
+            };
             if app.store.append(recip, body) {
-                app.sync_store_to_ledger();
+                if let Some(tid) = app.ledger.create_or_get_thread(recip) {
+                    app.ledger.post_message_with_status(
+                        tid,
+                        MessageDirection::Outgoing,
+                        body,
+                        delivery_status,
+                    );
+                }
+                app.total_sent = app.total_sent.saturating_add(1);
+                app.header_status = HeaderStatus::SealedLocally;
+                app.refresh_privacy();
+                app.sync_list_extent();
+                app.sync_convo_extent();
+                let payload: &[u8] = match transport_outcome {
+                    TransportOutcome::Accepted => b"Sent via telephony",
+                    TransportOutcome::Refused(_) => b"Saved locally; no transport",
+                    TransportOutcome::NotDialable => b"Saved locally",
+                };
                 let resp = std::appmcp::AppMcpResponse::success(req.tool_id, req.token)
-                    .with_payload(b"SMS saved to thread");
+                    .with_payload(payload);
                 let _ = std::ipc_send(sender, std::appmcp::APPMCP_MSG_RESPONSE, &resp.to_bytes());
             } else {
-                let resp = std::appmcp::AppMcpResponse::error(
-                    std::appmcp::APPMCP_STATUS_STORAGE_FULL,
-                    req.tool_id,
-                    req.token,
-                );
+                let status = match app.store.state {
+                    store::StoreState::Full => std::appmcp::APPMCP_STATUS_STORAGE_FULL,
+                    _ => std::appmcp::APPMCP_STATUS_INTERNAL_ERROR,
+                };
+                app.header_status = HeaderStatus::StoreRefused;
+                let resp = std::appmcp::AppMcpResponse::error(status, req.tool_id, req.token);
                 let _ = std::ipc_send(sender, std::appmcp::APPMCP_MSG_RESPONSE, &resp.to_bytes());
             }
             true
@@ -5039,7 +5186,7 @@ fn handle_appmcp_request(app: &mut MessagesApp, raw: &[u8], sender: u64, msg_typ
                 summary[pos] = b;
                 pos += 1;
             }
-            pos += format_u32_str(app.store.len() as u32, &mut summary[pos..]);
+            pos += format_u32_str(app.ledger.thread_count as u32, &mut summary[pos..]);
             let resp = std::appmcp::AppMcpResponse::success(req.tool_id, req.token)
                 .with_payload(&summary[..pos]);
             let _ = std::ipc_send(sender, std::appmcp::APPMCP_MSG_RESPONSE, &resp.to_bytes());
@@ -5056,8 +5203,15 @@ fn handle_appmcp_request(app: &mut MessagesApp, raw: &[u8], sender: u64, msg_typ
                 let _ = std::ipc_send(sender, std::appmcp::APPMCP_MSG_RESPONSE, &resp.to_bytes());
                 return true;
             }
-            let thread_opt = app.store.find(recip).and_then(|idx| app.store.get(idx));
-            if let Some(thread) = thread_opt {
+            let ledger_text = (0..app.ledger.thread_count)
+                .find(|&i| app.ledger.threads[i].peer() == recip)
+                .and_then(|i| app.ledger.latest_message(app.ledger.threads[i].id))
+                .map(|m| m.text());
+            if let Some(text) = ledger_text {
+                let resp = std::appmcp::AppMcpResponse::success(req.tool_id, req.token)
+                    .with_payload(text);
+                let _ = std::ipc_send(sender, std::appmcp::APPMCP_MSG_RESPONSE, &resp.to_bytes());
+            } else if let Some(thread) = app.store.find(recip).and_then(|idx| app.store.get(idx)) {
                 let snippet = thread.last_snippet();
                 let resp = std::appmcp::AppMcpResponse::success(req.tool_id, req.token)
                     .with_payload(snippet);
@@ -5083,22 +5237,42 @@ fn handle_appmcp_request(app: &mut MessagesApp, raw: &[u8], sender: u64, msg_typ
                 let _ = std::ipc_send(sender, std::appmcp::APPMCP_MSG_RESPONSE, &resp.to_bytes());
                 return true;
             }
-            if let Some(idx) = app.store.find(recip) {
-                if app.store.remove(idx) {
-                    app.sync_store_to_ledger();
-                    let resp = std::appmcp::AppMcpResponse::success(req.tool_id, req.token);
-                    let _ = std::ipc_send(sender, std::appmcp::APPMCP_MSG_RESPONSE, &resp.to_bytes());
-                } else {
-                    let resp = std::appmcp::AppMcpResponse::error(
-                        std::appmcp::APPMCP_STATUS_INTERNAL_ERROR,
-                        req.tool_id,
-                        req.token,
-                    );
-                    let _ = std::ipc_send(sender, std::appmcp::APPMCP_MSG_RESPONSE, &resp.to_bytes());
+            let ledger_tid = (0..app.ledger.thread_count)
+                .find(|&i| app.ledger.threads[i].peer() == recip)
+                .map(|i| app.ledger.threads[i].id);
+            let store_idx = app.store.find(recip);
+            if store_idx.is_none() && ledger_tid.is_none() {
+                let resp = std::appmcp::AppMcpResponse::error(
+                    std::appmcp::APPMCP_STATUS_NOT_FOUND,
+                    req.tool_id,
+                    req.token,
+                );
+                let _ = std::ipc_send(sender, std::appmcp::APPMCP_MSG_RESPONSE, &resp.to_bytes());
+                return true;
+            }
+            let store_ok = match store_idx {
+                Some(idx) => app.store.remove(idx),
+                None => true,
+            };
+            if store_ok {
+                if let Some(tid) = ledger_tid {
+                    app.ledger.remove_thread(tid);
+                    if app.active_thread_id == Some(tid) {
+                        app.active_thread_id = None;
+                        app.published_path_len = 0;
+                        if app.view_mode == ViewMode::Conversation || app.view_mode == ViewMode::Details {
+                            app.view_mode = ViewMode::ThreadList;
+                        }
+                    }
                 }
+                app.refresh_privacy();
+                app.sync_list_extent();
+                app.sync_convo_extent();
+                let resp = std::appmcp::AppMcpResponse::success(req.tool_id, req.token);
+                let _ = std::ipc_send(sender, std::appmcp::APPMCP_MSG_RESPONSE, &resp.to_bytes());
             } else {
                 let resp = std::appmcp::AppMcpResponse::error(
-                    std::appmcp::APPMCP_STATUS_INVALID_ARGUMENTS,
+                    std::appmcp::APPMCP_STATUS_INTERNAL_ERROR,
                     req.tool_id,
                     req.token,
                 );
@@ -5150,6 +5324,7 @@ pub extern "C" fn _start() -> ! {
     // Load persisted threads and synchronize to ThreadLedger
     messages.store = store::ThreadStore::load();
     messages.sync_store_to_ledger();
+    messages.refresh_contacts();
 
     // The per-thread privacy settings, and the scroll extents that follow
     // from what the ledger now holds.
@@ -5442,7 +5617,7 @@ pub extern "C" fn _start() -> ! {
                 }
                 if events & std::EVENT_IPC_MSG != 0 {
                     let mut rx = [0u8; 64];
-                    if let Ok((sender, msg_type, len)) = std::ipc::receive_any(&mut rx) {
+                    while let Ok((sender, msg_type, len)) = std::ipc::receive_any(&mut rx) {
                         if handle_appmcp_request(&mut messages, &rx[..len], sender, msg_type) {
                             if surface > 0 {
                                 messages.sync_list_extent();
@@ -5450,6 +5625,21 @@ pub extern "C" fn _start() -> ! {
                                 render_messages_ui(surface, &messages);
                                 let _ = std::surface_flip();
                             }
+                        } else if msg_type == HANDOFF_MSG_TYPE && len > 0 {
+                            let n = len.min(messages.recip.len());
+                            messages.recip = [0; RECIP_CAP];
+                            messages.recip[..n].copy_from_slice(&rx[..n]);
+                            messages.recip_len = n;
+                            messages.handoff = [0; RECIP_CAP];
+                            messages.handoff[..n].copy_from_slice(&rx[..n]);
+                            messages.handoff_len = n;
+                            focus_recipient(&mut messages);
+                            if surface > 0 {
+                                render_messages_ui(surface, &messages);
+                                let _ = std::surface_flip();
+                            }
+                            std::log("[MESSAGES APP] Recipient handed off via IPC; focused recipient field.")
+                                .ok();
                         } else {
                             std::log("[MESSAGES APP] IPC message received (non-AppMCP).").ok();
                         }
