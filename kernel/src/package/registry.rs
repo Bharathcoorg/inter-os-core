@@ -100,11 +100,12 @@ fn encode_protection_level(level: interos_pqc::ProtectionLevel) -> u8 {
     }
 }
 
-fn decode_protection_level(byte: u8) -> interos_pqc::ProtectionLevel {
+fn decode_protection_level(byte: u8) -> Option<interos_pqc::ProtectionLevel> {
     match byte {
-        1 => interos_pqc::ProtectionLevel::PostQuantumOnly,
-        2 => interos_pqc::ProtectionLevel::Hybrid,
-        _ => interos_pqc::ProtectionLevel::ClassicalOnly,
+        0 => Some(interos_pqc::ProtectionLevel::ClassicalOnly),
+        1 => Some(interos_pqc::ProtectionLevel::PostQuantumOnly),
+        2 => Some(interos_pqc::ProtectionLevel::Hybrid),
+        _ => None,
     }
 }
 
@@ -306,13 +307,17 @@ impl PackageRegistry {
         let count = buf[4] as usize;
         if count > MAX_ENTRIES { return false; }
         let (mut next_android_uid, mut next_principal_id, restored_min_protection, mut pos) = if is_v5 {
+            let min_prot = match decode_protection_level(buf[17]) {
+                Some(p) => p,
+                None => return false,
+            };
             (
                 u32::from_le_bytes([buf[5], buf[6], buf[7], buf[8]]),
                 u64::from_le_bytes([
                     buf[9], buf[10], buf[11], buf[12],
                     buf[13], buf[14], buf[15], buf[16],
                 ]),
-                Some(decode_protection_level(buf[17])),
+                Some(min_prot),
                 18usize,
             )
         } else if is_v3 || is_v4 {
@@ -399,7 +404,10 @@ impl PackageRegistry {
                 ]);
                 pos += 8;
                 let prot = if is_v4 || is_v5 {
-                    let p = decode_protection_level(buf[pos]);
+                    let p = match decode_protection_level(buf[pos]) {
+                        Some(p) => p,
+                        None => return false,
+                    };
                     pos += 1;
                     p
                 } else {
@@ -1822,5 +1830,21 @@ mod tests {
         // launch_allowed refuses it once minimum_protection is Hybrid.
         restored.insert_active_for_test("com.example.legacy_active", (1, 0, 0));
         assert!(!restored.launch_allowed("com.example.legacy_active", (1, 0, 0)));
+
+        // Corrupted/unknown protection byte in PRG5 header or entry record must fail closed,
+        // never silently weakening the policy to ClassicalOnly.
+        let mut bad_hdr = buf[..len].to_vec();
+        bad_hdr[17] = 99;
+        let mut bad_reg = PackageRegistry::new();
+        bad_reg.set_minimum_protection(interos_pqc::ProtectionLevel::Hybrid);
+        assert!(!bad_reg.restore_from_image(&bad_hdr));
+        assert_eq!(bad_reg.minimum_protection(), interos_pqc::ProtectionLevel::Hybrid);
+
+        let mut bad_entry = buf[..len].to_vec();
+        // First record starts at offset 18; protection byte is the last byte of RECORD_SIZE_V4.
+        bad_entry[18 + RECORD_SIZE_V4 - 1] = 0xFF;
+        let mut bad_reg2 = PackageRegistry::new();
+        assert!(!bad_reg2.restore_from_image(&bad_entry));
+        assert_eq!(bad_reg2.entries.len(), 0);
     }
 }
