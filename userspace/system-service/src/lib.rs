@@ -6955,13 +6955,21 @@ pub fn invalidate_resident_tokenizer_cache() {
     }
 }
 
-struct ResidentKvState {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct KvCacheOwner {
     model_handle: u64,
+    user_id: u32,
+    principal_id: u64,
+    task_id: u64,
+}
+
+struct ResidentKvState {
+    owner: Option<KvCacheOwner>,
     cache: Option<inference::KvCache>,
 }
 
 static RESIDENT_KV_CACHE: TicketSpinLock<ResidentKvState> = TicketSpinLock::new(ResidentKvState {
-    model_handle: 0,
+    owner: None,
     cache: None,
 });
 
@@ -6971,33 +6979,75 @@ pub fn invalidate_resident_kv_cache() {
     if let Some(mut cache) = guard.cache.take() {
         cache.reset_zeroing();
     }
-    guard.model_handle = 0;
+    guard.owner = None;
 }
 
 /// Zeroes and drops any cached key/value state bound to `model_handle`.
 pub fn invalidate_resident_kv_cache_for(model_handle: u64) {
     let mut guard = RESIDENT_KV_CACHE.lock();
-    if guard.model_handle == model_handle {
+    if guard.owner.map(|o| o.model_handle) == Some(model_handle) {
         if let Some(mut cache) = guard.cache.take() {
             cache.reset_zeroing();
         }
-        guard.model_handle = 0;
+        guard.owner = None;
     }
 }
 
+/// Zeroes and drops any cached key/value state bound to `user_id`.
+pub fn invalidate_resident_kv_cache_for_user(user_id: u32) {
+    let mut guard = RESIDENT_KV_CACHE.lock();
+    if guard.owner.map(|o| o.user_id) == Some(user_id) {
+        if let Some(mut cache) = guard.cache.take() {
+            cache.reset_zeroing();
+        }
+        guard.owner = None;
+    }
+}
+
+/// Zeroes and drops any cached key/value state bound to `task_id`.
+pub fn invalidate_resident_kv_cache_for_task(task_id: u64) {
+    let mut guard = RESIDENT_KV_CACHE.lock();
+    if guard.owner.map(|o| o.task_id) == Some(task_id) {
+        if let Some(mut cache) = guard.cache.take() {
+            cache.reset_zeroing();
+        }
+        guard.owner = None;
+    }
+}
+
+fn resolve_kv_cache_owner(model_handle: u64, sender_task_id: u64) -> Option<KvCacheOwner> {
+    let id = match std::task_identity_query(sender_task_id) {
+        Ok(id) => id,
+        Err(_) => {
+            invalidate_resident_kv_cache();
+            return None;
+        }
+    };
+    if !bound_user_unlocked(id.user_id) {
+        invalidate_resident_kv_cache();
+        return None;
+    }
+    Some(KvCacheOwner {
+        model_handle,
+        user_id: id.user_id,
+        principal_id: id.principal_id,
+        task_id: sender_task_id,
+    })
+}
+
 fn take_or_alloc_resident_kv_cache(
-    model_handle: u64,
+    owner: Option<KvCacheOwner>,
+    unlocked: bool,
     config: &inference::ModelConfig,
 ) -> Result<(inference::KvCache, bool), weights::LoadError> {
     let existing = {
         let mut guard = RESIDENT_KV_CACHE.lock();
         let taken = guard.cache.take();
-        let prev_handle = guard.model_handle;
-        guard.model_handle = 0;
-        (prev_handle, taken)
+        let prev_owner = guard.owner.take();
+        (prev_owner, taken)
     };
-    if let (prev_handle, Some(mut cache)) = existing {
-        if prev_handle == model_handle && cache.matches_config(config) {
+    if let (Some(prev_owner), Some(mut cache)) = existing {
+        if unlocked && owner == Some(prev_owner) && cache.matches_config(config) {
             return Ok((cache, true));
         }
         cache.reset_zeroing();
@@ -7005,12 +7055,26 @@ fn take_or_alloc_resident_kv_cache(
     Ok((inference::KvCache::new(config)?, false))
 }
 
-fn store_resident_kv_cache(model_handle: u64, cache: inference::KvCache) {
+fn store_resident_kv_cache(
+    owner: Option<KvCacheOwner>,
+    unlocked: bool,
+    mut cache: inference::KvCache,
+) {
+    if !unlocked {
+        cache.reset_zeroing();
+        invalidate_resident_kv_cache();
+        return;
+    }
+    let Some(owner) = owner else {
+        cache.reset_zeroing();
+        invalidate_resident_kv_cache();
+        return;
+    };
     let mut guard = RESIDENT_KV_CACHE.lock();
     if let Some(mut old) = guard.cache.take() {
         old.reset_zeroing();
     }
-    guard.model_handle = model_handle;
+    guard.owner = Some(owner);
     guard.cache = Some(cache);
 }
 
@@ -8229,7 +8293,9 @@ fn run_installed_generation(
     let run_started_ms = std::get_ticks().unwrap_or(0);
     let mut first_token_ms: Option<u64> = None;
     let params = inference::SamplingParams::from_temperature(temperature);
-    let ran = match take_or_alloc_resident_kv_cache(model_handle, &config) {
+    let kv_owner = resolve_kv_cache_owner(model_handle, sender_task_id);
+    let kv_unlocked_before = kv_owner.map(|o| bound_user_unlocked(o.user_id)).unwrap_or(false);
+    let ran = match take_or_alloc_resident_kv_cache(kv_owner, kv_unlocked_before, &config) {
         Err(err) => Err(err),
         Ok((mut kv_cache, _reused)) => {
             let res = weights::run_generative_model_with_kv_cache_sampled(
@@ -8272,10 +8338,14 @@ fn run_installed_generation(
                     true
                 },
             );
-            if res.is_ok() {
-                store_resident_kv_cache(model_handle, kv_cache);
+            let kv_unlocked_after = kv_owner.map(|o| bound_user_unlocked(o.user_id)).unwrap_or(false);
+            if res.is_ok() && kv_unlocked_after {
+                store_resident_kv_cache(kv_owner, kv_unlocked_after, kv_cache);
             } else {
                 kv_cache.reset_zeroing();
+                if !kv_unlocked_after {
+                    invalidate_resident_kv_cache();
+                }
             }
             res
         }
@@ -13153,33 +13223,98 @@ mod acr_component_ipc_tests {
     fn test_resident_kv_cache_reuse_and_invalidation() {
         invalidate_resident_kv_cache();
         let cfg = inference::ModelConfig::default_test_config();
+        let owner_a = Some(KvCacheOwner {
+            model_handle: 101,
+            user_id: 0,
+            principal_id: 10,
+            task_id: 21,
+        });
 
-        let (mut kv1, reused1) = take_or_alloc_resident_kv_cache(101, &cfg).expect("cold alloc");
+        let (mut kv1, reused1) = take_or_alloc_resident_kv_cache(owner_a, true, &cfg).expect("cold alloc");
         assert!(!reused1);
         kv1.record_token(0, 7);
         kv1.record_token(1, 9);
-        store_resident_kv_cache(101, kv1);
+        store_resident_kv_cache(owner_a, true, kv1);
 
-        let (kv2, reused2) = take_or_alloc_resident_kv_cache(101, &cfg).expect("warm reuse");
+        // Same owner + unlocked + same model_handle -> warm reuse.
+        let (kv2, reused2) = take_or_alloc_resident_kv_cache(owner_a, true, &cfg).expect("warm reuse");
         assert!(reused2);
         assert_eq!(kv2.cached_tokens(), &[7, 9]);
-        store_resident_kv_cache(101, kv2);
+        store_resident_kv_cache(owner_a, true, kv2);
 
-        // Switching model_handle invalidates and re-allocates a fresh cache.
-        let (kv3, reused3) = take_or_alloc_resident_kv_cache(202, &cfg).expect("switch alloc");
-        assert!(!reused3);
-        assert!(kv3.cached_tokens().is_empty());
-        store_resident_kv_cache(202, kv3);
+        // Adversarial 1: Cross-user switch (user_id 0 -> 1) must refuse reuse and zero.
+        let owner_other_user = Some(KvCacheOwner {
+            model_handle: 101,
+            user_id: 1,
+            principal_id: 10,
+            task_id: 21,
+        });
+        let (kv_u, reused_u) = take_or_alloc_resident_kv_cache(owner_other_user, true, &cfg).expect("other user");
+        assert!(!reused_u);
+        assert!(kv_u.cached_tokens().is_empty());
 
-        // Explicit invalidation for another handle preserves 202; matching handle clears it.
-        invalidate_resident_kv_cache_for(101);
-        let (kv4, reused4) = take_or_alloc_resident_kv_cache(202, &cfg).expect("unrelated preserved");
-        assert!(reused4);
-        store_resident_kv_cache(202, kv4);
+        // Adversarial 2: Cross-principal / cross-app (principal_id 10 -> 11) must refuse reuse.
+        let mut kv_seed = kv_u;
+        kv_seed.record_token(0, 5);
+        store_resident_kv_cache(owner_a, true, kv_seed);
+        let owner_other_principal = Some(KvCacheOwner {
+            model_handle: 101,
+            user_id: 0,
+            principal_id: 11,
+            task_id: 21,
+        });
+        let (kv_p, reused_p) = take_or_alloc_resident_kv_cache(owner_other_principal, true, &cfg).expect("other principal");
+        assert!(!reused_p);
+        assert!(kv_p.cached_tokens().is_empty());
 
-        invalidate_resident_kv_cache_for(202);
-        let (_kv5, reused5) = take_or_alloc_resident_kv_cache(202, &cfg).expect("cleared after unload");
-        assert!(!reused5);
+        // Adversarial 3: Cross-task (task_id 21 -> 22) must refuse reuse.
+        let mut kv_seed2 = kv_p;
+        kv_seed2.record_token(0, 6);
+        store_resident_kv_cache(owner_a, true, kv_seed2);
+        let owner_other_task = Some(KvCacheOwner {
+            model_handle: 101,
+            user_id: 0,
+            principal_id: 10,
+            task_id: 22,
+        });
+        let (kv_t, reused_t) = take_or_alloc_resident_kv_cache(owner_other_task, true, &cfg).expect("other task");
+        assert!(!reused_t);
+        assert!(kv_t.cached_tokens().is_empty());
+
+        // Adversarial 4: Device lock (unlocked = false) must deny reuse and refuse storing.
+        let mut kv_seed3 = kv_t;
+        kv_seed3.record_token(0, 8);
+        store_resident_kv_cache(owner_a, true, kv_seed3);
+        let (kv_locked, reused_locked) = take_or_alloc_resident_kv_cache(owner_a, false, &cfg).expect("locked");
+        assert!(!reused_locked);
+        assert!(kv_locked.cached_tokens().is_empty());
+        store_resident_kv_cache(owner_a, false, kv_locked);
+        let (_kv_after_lock, reused_after_lock) = take_or_alloc_resident_kv_cache(owner_a, true, &cfg).expect("after lock");
+        assert!(!reused_after_lock);
+
+        // Adversarial 5: Unauthenticated caller (None) cannot store or reuse.
+        let mut kv_anon = take_or_alloc_resident_kv_cache(None, true, &cfg).expect("anon").0;
+        kv_anon.record_token(0, 3);
+        store_resident_kv_cache(None, true, kv_anon);
+        let (_kv_anon2, reused_anon) = take_or_alloc_resident_kv_cache(None, true, &cfg).expect("anon2");
+        assert!(!reused_anon);
+
+        // User/task/model invalidation helpers clear matching owner only.
+        let owner_b = Some(KvCacheOwner {
+            model_handle: 202,
+            user_id: 2,
+            principal_id: 30,
+            task_id: 40,
+        });
+        let kv_b = take_or_alloc_resident_kv_cache(owner_b, true, &cfg).expect("owner_b").0;
+        store_resident_kv_cache(owner_b, true, kv_b);
+        invalidate_resident_kv_cache_for_user(0);
+        let (kv_b2, reused_b2) = take_or_alloc_resident_kv_cache(owner_b, true, &cfg).expect("b preserved");
+        assert!(reused_b2);
+        store_resident_kv_cache(owner_b, true, kv_b2);
+        invalidate_resident_kv_cache_for_task(40);
+        let (_kv_b3, reused_b3) = take_or_alloc_resident_kv_cache(owner_b, true, &cfg).expect("b cleared");
+        assert!(!reused_b3);
         invalidate_resident_kv_cache();
     }
 }
