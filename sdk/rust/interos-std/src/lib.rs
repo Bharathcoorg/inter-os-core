@@ -318,6 +318,12 @@ pub enum SyscallNumber {
     OtaRollbackSlot = 180,
     /// Derives a caller-scoped 32-byte off-disk virtual-device trust root when provisioned.
     DeviceTrustRoot = 181,
+    /// AC'97 PCM capture (microphone input). Authorised by
+    /// `CapabilityType::AudioCapture` (`Rights::READ | Rights::INVOKE`).
+    AudioCaptureOpen = 182,
+    AudioCaptureRead = 183,
+    AudioCaptureStatus = 184,
+    AudioCaptureClose = 185,
 }
 
 // -----------------------------------------------------------------------------
@@ -1537,6 +1543,127 @@ pub fn audio_stream_status(cap_handle: u64) -> Result<AudioStreamStatus, i64> {
 /// Stops the controller and drops the PCM stream.
 pub fn audio_stream_close(cap_handle: u64) -> Result<(), i64> {
     let ret = unsafe { syscall1(SyscallNumber::AudioStreamClose, cap_handle) };
+    if ret >= 0 { Ok(()) } else { Err(ret) }
+}
+
+/// Packed format word meaning "the capture controller's native format": 48 kHz,
+/// stereo, 16-bit.
+pub const AUDIO_CAPTURE_FORMAT_NATIVE: u64 = 0;
+
+/// Size of the status record written by [`audio_capture_status`].
+pub const AUDIO_CAPTURE_STATUS_BYTES: usize = 40;
+
+/// Honest snapshot of the PCM capture (microphone input) path.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AudioCaptureStatus {
+    pub device_present: bool,
+    pub device_running: bool,
+    pub stream_open: bool,
+    pub frames_captured: u64,
+    pub frames_read: u64,
+    pub queued_frames: u64,
+    pub overruns: u32,
+    pub capacity_frames: u32,
+    pub sample_rate: u32,
+}
+
+/// Decodes a 40-byte [`AudioCaptureStatus`] record returned by the kernel.
+pub fn decode_audio_capture_status(record: &[u8]) -> Result<AudioCaptureStatus, i64> {
+    if record.len() < AUDIO_CAPTURE_STATUS_BYTES {
+        return Err(-3);
+    }
+    let read_u32 = |at: usize| {
+        let mut bytes = [0u8; 4];
+        bytes.copy_from_slice(&record[at..at + 4]);
+        u32::from_le_bytes(bytes)
+    };
+    let read_u64 = |at: usize| {
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&record[at..at + 8]);
+        u64::from_le_bytes(bytes)
+    };
+    let flags = read_u32(28);
+    Ok(AudioCaptureStatus {
+        device_present: flags & (1 << 0) != 0,
+        device_running: flags & (1 << 1) != 0,
+        stream_open: flags & (1 << 2) != 0,
+        frames_captured: read_u64(0),
+        frames_read: read_u64(8),
+        queued_frames: read_u64(16),
+        overruns: read_u32(24),
+        capacity_frames: read_u32(32),
+        sample_rate: read_u32(36),
+    })
+}
+
+/// Opens the AC'97 PCM capture stream and returns its id.
+///
+/// `cap_handle` must be an explicit generation-counted `AudioCapture` handle
+/// with `Rights::READ | Rights::INVOKE` from
+/// [`capability_handle`]`(cap_type::AUDIO_CAPTURE, 0)`. Fails closed with `-1`
+/// (`PermissionDenied`) if `cap_handle == 0` or `-32` (`Unavailable`) if no
+/// capture hardware is present.
+pub fn audio_capture_open(cap_handle: u64, format: u64) -> Result<u32, i64> {
+    if cap_handle == 0 {
+        return Err(-1);
+    }
+    let ret = unsafe { syscall2(SyscallNumber::AudioCaptureOpen, cap_handle, format) };
+    if ret >= 0 { Ok(ret as u32) } else { Err(ret) }
+}
+
+/// Reads captured 16-bit stereo PCM frames into `out_pcm`.
+///
+/// The slice length must be non-empty and a whole number of 4-byte frames.
+/// Returns the number of real bytes read (which may be `0` when no new frames
+/// have completed DMA yet). Fails closed when hardware is absent or capability
+/// is denied.
+pub fn audio_capture_read(cap_handle: u64, out_pcm: &mut [u8]) -> Result<usize, i64> {
+    if cap_handle == 0 {
+        return Err(-1);
+    }
+    if out_pcm.is_empty() || out_pcm.len() % 4 != 0 {
+        return Err(-3);
+    }
+    let ret = unsafe {
+        syscall3(
+            SyscallNumber::AudioCaptureRead,
+            cap_handle,
+            out_pcm.as_mut_ptr() as u64,
+            out_pcm.len() as u64,
+        )
+    };
+    if ret >= 0 { Ok(ret as usize) } else { Err(ret) }
+}
+
+/// Polls the capture controller and returns the measured capture state.
+pub fn audio_capture_status(cap_handle: u64) -> Result<AudioCaptureStatus, i64> {
+    if cap_handle == 0 {
+        return Err(-1);
+    }
+    let mut record = [0u8; AUDIO_CAPTURE_STATUS_BYTES];
+    let ret = unsafe {
+        syscall3(
+            SyscallNumber::AudioCaptureStatus,
+            cap_handle,
+            record.as_mut_ptr() as u64,
+            record.len() as u64,
+        )
+    };
+    if ret < 0 {
+        return Err(ret);
+    }
+    if ret as usize != AUDIO_CAPTURE_STATUS_BYTES {
+        return Err(-3);
+    }
+    decode_audio_capture_status(&record)
+}
+
+/// Stops the capture controller and drops the PCM capture ring.
+pub fn audio_capture_close(cap_handle: u64) -> Result<(), i64> {
+    if cap_handle == 0 {
+        return Err(-1);
+    }
+    let ret = unsafe { syscall1(SyscallNumber::AudioCaptureClose, cap_handle) };
     if ret >= 0 { Ok(()) } else { Err(ret) }
 }
 

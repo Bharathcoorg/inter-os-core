@@ -302,6 +302,7 @@ pub struct PcmStream {
     frames_written: u64,
     frames_consumed: u64,
     underruns: u32,
+    overruns: u32,
     playback_started: bool,
 }
 
@@ -329,6 +330,7 @@ impl PcmStream {
             frames_written: 0,
             frames_consumed: 0,
             underruns: 0,
+            overruns: 0,
             playback_started: false,
         })
     }
@@ -359,6 +361,10 @@ impl PcmStream {
 
     pub fn underruns(&self) -> u32 {
         self.underruns
+    }
+
+    pub fn overruns(&self) -> u32 {
+        self.overruns
     }
 
     /// Whether at least one frame has been handed to the device. An underrun
@@ -444,6 +450,11 @@ impl PcmStream {
         }
         self.underruns = self.underruns.saturating_add(1);
         true
+    }
+
+    /// Records one capture ring overrun when captured DMA frames could not fit.
+    pub fn record_overrun(&mut self) {
+        self.overruns = self.overruns.saturating_add(1);
     }
 }
 

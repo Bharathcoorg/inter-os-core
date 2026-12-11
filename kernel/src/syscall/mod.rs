@@ -366,6 +366,12 @@ pub enum SyscallNumber {
     OtaRollbackSlot = 180,
     /// Derives a caller-scoped 32-byte off-disk virtual-device trust root when provisioned.
     DeviceTrustRoot = 181,
+    /// AC'97 PCM capture (microphone input). Authorised by
+    /// `CapabilityType::AudioCapture` (`Rights::READ | Rights::INVOKE`).
+    AudioCaptureOpen = 182,
+    AudioCaptureRead = 183,
+    AudioCaptureStatus = 184,
+    AudioCaptureClose = 185,
 }
 
 /// Kernel-authenticated task security identity descriptor.
@@ -2215,6 +2221,34 @@ pub extern "C" fn sys_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
                 Err(e) => e as i64,
             }
         }
+        182 => {
+            // AudioCaptureOpen: a1 = AudioCapture CapHandle, a2 = packed format
+            // (0 = 48 kHz stereo 16-bit). Returns the capture stream id (always 1).
+            match sys_audio_capture_open(a1, a2) {
+                Ok(id) => id as i64,
+                Err(e) => e as i64,
+            }
+        }
+        183 => {
+            // AudioCaptureRead: a1 = AudioCapture CapHandle, a2 = out PCM ptr,
+            // a3 = out byte length.
+            match sys_audio_capture_read(a1, a2, a3 as usize) {
+                Ok(bytes) => bytes as i64,
+                Err(e) => e as i64,
+            }
+        }
+        184 => {
+            // AudioCaptureStatus: a1 = AudioCapture CapHandle, a2 = out ptr,
+            // a3 = out length (>= 40).
+            match sys_audio_capture_status(a1, a2, a3 as usize) {
+                Ok(bytes) => bytes as i64,
+                Err(e) => e as i64,
+            }
+        }
+        185 => match sys_audio_capture_close(a1) {
+            Ok(()) => 0,
+            Err(e) => e as i64,
+        },
         10 => {
             // FsWrite: a1 = cap_slot, a2 = fd, a3 = buf_ptr, a4 = buf_len
             //
@@ -6440,6 +6474,172 @@ pub fn sys_audio_stream_close(cap_handle: u64) -> Result<(), SyscallResult> {
         return Err(SyscallResult::Unavailable);
     }
     audio.close_pcm_stream();
+    Ok(())
+}
+
+/// Size of the `AudioCaptureStatus` record returned to userspace.
+///
+/// Layout, all little-endian: frames_captured u64 (0..8), frames_read u64
+/// (8..16), queued_frames u64 (16..24), overruns u32 (24..28), flags u32
+/// (28..32; bit 0 device present, bit 1 device running, bit 2 stream open),
+/// capacity_frames u32 (32..36), sample_rate u32 (36..40).
+pub const AUDIO_CAPTURE_STATUS_BYTES: usize = 40;
+
+/// Requires the caller's task to hold `AudioCapture` through the given explicit,
+/// generation-counted handle with `Rights::READ | Rights::INVOKE`.
+fn require_audio_capture(cap_handle: u64) -> Result<(), SyscallResult> {
+    let handle = CapHandle(cap_handle);
+    if handle == CapHandle::NONE {
+        return Err(SyscallResult::PermissionDenied);
+    }
+    let sched = SCHEDULER.lock();
+    let current = sched
+        .current_task()
+        .ok_or(SyscallResult::PermissionDenied)?;
+    current
+        .cap_table
+        .verify_handle(
+            handle,
+            CapabilityType::AudioCapture,
+            Rights::READ | Rights::INVOKE,
+        )
+        .map(|_| ())
+        .map_err(|_| SyscallResult::PermissionDenied)
+}
+
+/// Opens the AC'97 PCM-in (microphone) capture stream.
+///
+/// Requires an `AudioCapture` handle with `Rights::READ | Rights::INVOKE`.
+/// Fails closed with [`SyscallResult::Unavailable`] when no capture hardware
+/// is present or initialized.
+pub fn sys_audio_capture_open(cap_handle: u64, packed_format: u64) -> Result<u32, SyscallResult> {
+    require_audio_capture(cap_handle)?;
+    let format = decode_audio_stream_format(packed_format)?;
+    let mut audio = AUDIO_MANAGER.lock();
+    if !audio.capture_device_present() {
+        return Err(SyscallResult::Unavailable);
+    }
+    audio
+        .open_capture_stream(format)
+        .map_err(map_audio_stream_error)?;
+    Ok(1)
+}
+
+/// Reads captured 16-bit stereo PCM frames from the bounded capture ring into
+/// userspace without fabricating samples when hardware or frames are absent.
+///
+/// Requires an `AudioCapture` handle with `Rights::READ | Rights::INVOKE`.
+pub fn sys_audio_capture_read(
+    cap_handle: u64,
+    user_ptr: u64,
+    byte_len: usize,
+) -> Result<usize, SyscallResult> {
+    require_audio_capture(cap_handle)?;
+    if byte_len == 0
+        || byte_len > MAX_AUDIO_STREAM_WRITE_BYTES
+        || byte_len % AC97_FRAME_BYTES != 0
+    {
+        return Err(SyscallResult::InvalidArguments);
+    }
+    {
+        let audio = AUDIO_MANAGER.lock();
+        if !audio.capture_device_present() {
+            return Err(SyscallResult::Unavailable);
+        }
+        if audio.capture_stream.is_none() {
+            return Err(SyscallResult::NotReady);
+        }
+    }
+    validate_user_buffer(user_ptr, byte_len).map_err(|_| SyscallResult::InvalidArguments)?;
+
+    let mut bounce = [0u8; 1024];
+    let mut copied_total = 0usize;
+    let mut offset = 0usize;
+    while offset < byte_len {
+        let chunk = (byte_len - offset).min(bounce.len());
+        let read_bytes = {
+            let mut audio = AUDIO_MANAGER.lock();
+            match audio.read_capture_stream(&mut bounce[..chunk]) {
+                Ok(n) => n,
+                Err(error) => {
+                    if copied_total == 0 {
+                        return Err(map_audio_stream_error(error));
+                    }
+                    break;
+                }
+            }
+        };
+        if read_bytes == 0 {
+            break;
+        }
+        let address = user_ptr
+            .checked_add(offset as u64)
+            .ok_or(SyscallResult::InvalidArguments)?;
+        if copy_to_user(address, &bounce[..read_bytes]).is_err() {
+            if copied_total == 0 {
+                return Err(SyscallResult::InvalidArguments);
+            }
+            break;
+        }
+        copied_total += read_bytes;
+        offset += read_bytes;
+        if read_bytes < chunk {
+            break;
+        }
+    }
+    Ok(copied_total)
+}
+
+/// Polls the AC'97 PCM-in capture channel and writes the honest status record.
+///
+/// Requires an `AudioCapture` handle with `Rights::READ | Rights::INVOKE`.
+pub fn sys_audio_capture_status(
+    cap_handle: u64,
+    out_ptr: u64,
+    out_len: usize,
+) -> Result<usize, SyscallResult> {
+    require_audio_capture(cap_handle)?;
+    if out_len < AUDIO_CAPTURE_STATUS_BYTES {
+        return Err(SyscallResult::InvalidArguments);
+    }
+    validate_user_buffer(out_ptr, AUDIO_CAPTURE_STATUS_BYTES)
+        .map_err(|_| SyscallResult::InvalidArguments)?;
+    let status = {
+        let mut audio = AUDIO_MANAGER.lock();
+        audio.poll_capture_stream().map_err(map_audio_stream_error)?
+    };
+    let mut record = [0u8; AUDIO_CAPTURE_STATUS_BYTES];
+    record[0..8].copy_from_slice(&status.frames_captured.to_le_bytes());
+    record[8..16].copy_from_slice(&status.frames_read.to_le_bytes());
+    record[16..24].copy_from_slice(&status.queued_frames.to_le_bytes());
+    record[24..28].copy_from_slice(&status.overruns.to_le_bytes());
+    let mut flags = 0u32;
+    if status.device_present {
+        flags |= 1 << 0;
+    }
+    if status.device_running {
+        flags |= 1 << 1;
+    }
+    if status.stream_open {
+        flags |= 1 << 2;
+    }
+    record[28..32].copy_from_slice(&flags.to_le_bytes());
+    record[32..36].copy_from_slice(&status.capacity_frames.to_le_bytes());
+    record[36..40].copy_from_slice(&status.sample_rate.to_le_bytes());
+    copy_to_user(out_ptr, &record).map_err(|_| SyscallResult::InvalidArguments)?;
+    Ok(AUDIO_CAPTURE_STATUS_BYTES)
+}
+
+/// Stops AC'97 PCM-in capture and drops the capture ring.
+///
+/// Requires an `AudioCapture` handle with `Rights::READ | Rights::INVOKE`.
+pub fn sys_audio_capture_close(cap_handle: u64) -> Result<(), SyscallResult> {
+    require_audio_capture(cap_handle)?;
+    let mut audio = AUDIO_MANAGER.lock();
+    if !audio.capture_device_present() {
+        return Err(SyscallResult::Unavailable);
+    }
+    audio.close_capture_stream();
     Ok(())
 }
 
@@ -11524,6 +11724,115 @@ fn browser_clock_monotonic_increments() {
         assert!(
             text.contains(other_name),
             "a privileged cross-task query must see the target's records"
+        );
+    }
+
+    #[test]
+    fn audio_capture_syscalls_enforce_capability_and_fail_closed_when_absent() {
+        let _lock = crate::task::process::PROCESS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        // 1. Task with no AudioCapture capability, and task with AudioStream only,
+        //    or AudioCapture missing INVOKE or READ, must all be denied.
+        let mut caps = crate::capability::CapabilityTable::new_for_task(TaskId(0), 8);
+        let stream_handle = caps
+            .insert_handle(crate::capability::Capability {
+                id: crate::capability::CapabilityId(9182),
+                cap_type: CapabilityType::AudioStream,
+                rights: Rights::READ | Rights::WRITE | Rights::INVOKE,
+                object_id: 0,
+            })
+            .unwrap();
+        let read_only_cap = caps
+            .insert_handle(crate::capability::Capability {
+                id: crate::capability::CapabilityId(9183),
+                cap_type: CapabilityType::AudioCapture,
+                rights: Rights::READ,
+                object_id: 0,
+            })
+            .unwrap();
+        let invoke_only_cap = caps
+            .insert_handle(crate::capability::Capability {
+                id: crate::capability::CapabilityId(9184),
+                cap_type: CapabilityType::AudioCapture,
+                rights: Rights::INVOKE,
+                object_id: 0,
+            })
+            .unwrap();
+        let valid_cap = caps
+            .insert_handle(crate::capability::Capability {
+                id: crate::capability::CapabilityId(9185),
+                cap_type: CapabilityType::AudioCapture,
+                rights: Rights::READ | Rights::INVOKE,
+                object_id: 0,
+            })
+            .unwrap();
+        let mut guard = TestTaskCapGuard::new_with_caps(caps);
+
+        for bad_handle in [0u64, stream_handle.0, read_only_cap.0, invoke_only_cap.0] {
+            assert_eq!(
+                sys_dispatch(182, bad_handle, 0, 0, 0, 0),
+                SyscallResult::PermissionDenied as i64
+            );
+            assert_eq!(
+                sys_dispatch(183, bad_handle, 0x4000, 64, 0, 0),
+                SyscallResult::PermissionDenied as i64
+            );
+            assert_eq!(
+                sys_dispatch(184, bad_handle, 0x4000, AUDIO_CAPTURE_STATUS_BYTES as u64, 0, 0),
+                SyscallResult::PermissionDenied as i64
+            );
+            assert_eq!(
+                sys_dispatch(185, bad_handle, 0, 0, 0, 0),
+                SyscallResult::PermissionDenied as i64
+            );
+        }
+
+        // 2. Authorized handle (`AudioCapture` with `READ | INVOKE`) fails closed
+        //    with `Unavailable` (-32) when no AC'97 capture hardware is present.
+        assert_eq!(
+            sys_dispatch(182, valid_cap.0, 0, 0, 0, 0),
+            SyscallResult::Unavailable as i64
+        );
+        assert_eq!(
+            sys_dispatch(183, valid_cap.0, 0x4000, 64, 0, 0),
+            SyscallResult::Unavailable as i64
+        );
+        assert_eq!(
+            sys_dispatch(184, valid_cap.0, 0x4000, AUDIO_CAPTURE_STATUS_BYTES as u64, 0, 0),
+            SyscallResult::Unavailable as i64
+        );
+        assert_eq!(
+            sys_dispatch(185, valid_cap.0, 0, 0, 0, 0),
+            SyscallResult::Unavailable as i64
+        );
+
+        // Invalid read sizes / status sizes are rejected cleanly.
+        assert_eq!(
+            sys_dispatch(183, valid_cap.0, 0x4000, 3, 0, 0),
+            SyscallResult::InvalidArguments as i64
+        );
+        assert_eq!(
+            sys_dispatch(184, valid_cap.0, 0x4000, 8, 0, 0),
+            SyscallResult::InvalidArguments as i64
+        );
+
+        // 3. Revoking the grant immediately blocks subsequent syscalls (no replay).
+        let mut revoked_caps = crate::capability::CapabilityTable::new_for_task(TaskId(0), 4);
+        let h = revoked_caps
+            .insert_handle(crate::capability::Capability {
+                id: crate::capability::CapabilityId(9186),
+                cap_type: CapabilityType::AudioCapture,
+                rights: Rights::READ | Rights::INVOKE,
+                object_id: 0,
+            })
+            .unwrap();
+        revoked_caps.revoke_handle(h).unwrap();
+        guard.set_caps(revoked_caps);
+        assert_eq!(
+            sys_dispatch(182, h.0, 0, 0, 0, 0),
+            SyscallResult::PermissionDenied as i64
         );
     }
 }

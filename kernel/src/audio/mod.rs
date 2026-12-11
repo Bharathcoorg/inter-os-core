@@ -43,7 +43,8 @@ pub use speaker::Speaker;
 // preemption for its whole lifetime.
 use crate::sync::Mutex;
 use crate::drivers::audio::{
-    Ac97Controller, Ac97Error, Ac97Status, PortAc97Io, AC97_SAMPLE_RATE_HZ,
+    Ac97CaptureStatus, Ac97Controller, Ac97Error, Ac97Io, Ac97Status, PortAc97Io,
+    AC97_FRAME_BYTES, AC97_SAMPLE_RATE_HZ,
 };
 use crate::drivers::audio::{PciAudioController, PciAudioDevice};
 use crate::serial_println;
@@ -79,6 +80,20 @@ pub struct AudioStreamStatus {
     /// queue length; the AC'97 status register exposes no separate FIFO-error
     /// counter here.
     pub underruns: u32,
+    pub capacity_frames: u32,
+    pub sample_rate: u32,
+}
+
+/// Userspace-facing snapshot of the PCM capture (microphone input) path.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AudioCaptureStatus {
+    pub device_present: bool,
+    pub device_running: bool,
+    pub stream_open: bool,
+    pub frames_captured: u64,
+    pub frames_read: u64,
+    pub queued_frames: u64,
+    pub overruns: u32,
     pub capacity_frames: u32,
     pub sample_rate: u32,
 }
@@ -127,6 +142,8 @@ pub struct AudioManager {
     pub ac97: Option<Ac97Controller<PortAc97Io>>,
     /// The single bounded PCM output stream, when one is open.
     pub pcm_stream: Option<PcmStream>,
+    /// The single bounded PCM capture (input) stream, when one is open.
+    pub capture_stream: Option<PcmStream>,
 }
 
 impl AudioManager {
@@ -143,6 +160,7 @@ impl AudioManager {
             underruns: 0,
             ac97: None,
             pcm_stream: None,
+            capture_stream: None,
         }
     }
 
@@ -238,6 +256,118 @@ impl AudioManager {
             driver.stop();
         }
         self.pcm_stream = None;
+    }
+
+    /// Whether a real AC'97 controller with PCM-in capture hardware is ready.
+    pub fn capture_device_present(&self) -> bool {
+        self.ac97.as_ref().is_some_and(|driver| driver.is_capture_ready())
+    }
+
+    pub fn open_capture_stream(&mut self, format: PcmFormat) -> Result<(), AudioStreamError> {
+        Self::open_capture_stream_with(self.ac97.as_mut(), &mut self.capture_stream, format)
+    }
+
+    pub fn read_capture_stream(&mut self, out: &mut [u8]) -> Result<usize, AudioStreamError> {
+        Self::read_capture_stream_with(self.ac97.as_mut(), &mut self.capture_stream, out)
+    }
+
+    pub fn poll_capture_stream(&mut self) -> Result<AudioCaptureStatus, AudioStreamError> {
+        Self::poll_capture_stream_with(self.ac97.as_mut(), &mut self.capture_stream)
+    }
+
+    pub fn close_capture_stream(&mut self) {
+        Self::close_capture_stream_with(self.ac97.as_mut(), &mut self.capture_stream);
+    }
+
+    fn open_capture_stream_with<I: Ac97Io>(
+        driver_opt: Option<&mut Ac97Controller<I>>,
+        capture_stream: &mut Option<PcmStream>,
+        format: PcmFormat,
+    ) -> Result<(), AudioStreamError> {
+        let driver = driver_opt.ok_or(AudioStreamError::Unavailable)?;
+        if !driver.is_capture_ready() {
+            return Err(AudioStreamError::Unavailable);
+        }
+        if format.sample_rate != PcmSampleRate::Hz48000
+            || format.channels != PcmChannels::Stereo
+            || format.bits_per_sample != 16
+        {
+            return Err(AudioStreamError::InvalidFormat);
+        }
+        driver.stop_capture();
+        *capture_stream = None;
+        let stream = PcmStream::new(format, PCM_STREAM_DEFAULT_FRAMES)
+            .map_err(|_| AudioStreamError::InvalidFormat)?;
+        driver.start_capture().map_err(|err| match err {
+            Ac97Error::Unavailable => AudioStreamError::Unavailable,
+            _ => AudioStreamError::DeviceFault,
+        })?;
+        *capture_stream = Some(stream);
+        Ok(())
+    }
+
+    fn read_capture_stream_with<I: Ac97Io>(
+        driver_opt: Option<&mut Ac97Controller<I>>,
+        capture_stream: &mut Option<PcmStream>,
+        out: &mut [u8],
+    ) -> Result<usize, AudioStreamError> {
+        let driver = driver_opt.ok_or(AudioStreamError::Unavailable)?;
+        if !driver.is_capture_ready() {
+            return Err(AudioStreamError::Unavailable);
+        }
+        let stream = capture_stream.as_mut().ok_or(AudioStreamError::NotOpen)?;
+        if out.is_empty() || out.len() % AC97_FRAME_BYTES != 0 {
+            return Err(AudioStreamError::InvalidFormat);
+        }
+        driver.drain_capture(stream).map_err(|err| match err {
+            Ac97Error::Unavailable => AudioStreamError::Unavailable,
+            _ => AudioStreamError::DeviceFault,
+        })?;
+        let max_frames = out.len() / AC97_FRAME_BYTES;
+        let frames = stream.read_into(out, max_frames);
+        Ok(frames * AC97_FRAME_BYTES)
+    }
+
+    fn poll_capture_stream_with<I: Ac97Io>(
+        driver_opt: Option<&mut Ac97Controller<I>>,
+        capture_stream: &mut Option<PcmStream>,
+    ) -> Result<AudioCaptureStatus, AudioStreamError> {
+        let driver = driver_opt.ok_or(AudioStreamError::Unavailable)?;
+        if !driver.is_capture_ready() {
+            return Err(AudioStreamError::Unavailable);
+        }
+        if let Some(stream) = capture_stream.as_mut() {
+            driver.drain_capture(stream).map_err(|err| match err {
+                Ac97Error::Unavailable => AudioStreamError::Unavailable,
+                _ => AudioStreamError::DeviceFault,
+            })?;
+        }
+        let hw = driver.capture_status();
+        Ok(Self::capture_status_from(hw, capture_stream.as_ref()))
+    }
+
+    fn capture_status_from(hw: Ac97CaptureStatus, stream: Option<&PcmStream>) -> AudioCaptureStatus {
+        AudioCaptureStatus {
+            device_present: hw.present,
+            device_running: hw.running,
+            stream_open: stream.is_some(),
+            frames_captured: hw.frames_captured,
+            frames_read: stream.map_or(0, |s| s.frames_consumed()),
+            queued_frames: stream.map_or(0, |s| s.queued_frames() as u64),
+            overruns: hw.overruns.max(stream.map_or(0, |s| s.overruns())),
+            capacity_frames: stream.map_or(0, |s| s.capacity_frames() as u32),
+            sample_rate: stream.map_or(AC97_SAMPLE_RATE_HZ, |s| s.format().sample_rate as u32),
+        }
+    }
+
+    fn close_capture_stream_with<I: Ac97Io>(
+        driver_opt: Option<&mut Ac97Controller<I>>,
+        capture_stream: &mut Option<PcmStream>,
+    ) {
+        if let Some(driver) = driver_opt {
+            driver.stop_capture();
+        }
+        *capture_stream = None;
     }
 
     pub fn configure_stream(&mut self, frames: usize) -> Result<(), &'static str> {
@@ -372,9 +502,14 @@ pub fn init() {
                 AC97_SAMPLE_RATE_HZ,
             );
             let hw_volume = driver.get_master_volume();
+            let cap_ready = driver.is_capture_ready();
             let mut mgr = AUDIO_MANAGER.lock();
             mgr.ac97 = Some(driver);
             mgr.volume_percent = Some(hw_volume);
+            serial_println!(
+                "[AUDIO] AC'97 PCM capture (mic-in) {}",
+                if cap_ready { "initialized." } else { "unavailable on codec." }
+            );
         }
         Err(Ac97Error::Unavailable) => {
             serial_println!(
@@ -460,5 +595,106 @@ mod tests {
         assert!(audio.configure_stream(480).is_ok());
         assert!(audio.start_stream().is_ok());
         assert_eq!(audio.volume_percent, None);
+    }
+
+    #[test]
+    fn capture_fails_closed_when_hardware_is_absent() {
+        let mut audio = AudioManager::new();
+        assert!(!audio.capture_device_present());
+
+        let native = PcmFormat {
+            sample_rate: PcmSampleRate::Hz48000,
+            channels: PcmChannels::Stereo,
+            bits_per_sample: 16,
+        };
+        assert_eq!(audio.open_capture_stream(native), Err(AudioStreamError::Unavailable));
+        assert!(audio.capture_stream.is_none());
+
+        let mut buf = [0xA5u8; 64];
+        assert_eq!(audio.read_capture_stream(&mut buf), Err(AudioStreamError::Unavailable));
+        assert!(buf.iter().all(|&b| b == 0xA5), "absent hardware must never touch or fabricate samples");
+        assert_eq!(audio.poll_capture_stream(), Err(AudioStreamError::Unavailable));
+        audio.close_capture_stream();
+        assert!(audio.capture_stream.is_none());
+    }
+
+    #[test]
+    fn capture_pipeline_enforces_format_and_delivers_only_real_dma_samples() {
+        use crate::drivers::audio::test_support::{MockAc97Io, NABM, NAM};
+        use crate::drivers::audio::{AC97_CHUNK_BYTES, AC97_CHUNK_FRAMES};
+
+        let mut controller = Ac97Controller::new_for_test(MockAc97Io::codec(), NAM, NABM)
+            .expect("controller must initialize");
+        let mut capture_stream: Option<PcmStream> = None;
+
+        // Reading before opening fails closed with NotOpen.
+        let mut out = [0u8; 64];
+        assert_eq!(
+            AudioManager::read_capture_stream_with(Some(&mut controller), &mut capture_stream, &mut out),
+            Err(AudioStreamError::NotOpen)
+        );
+
+        // Non-native formats are rejected rather than silently resampled.
+        assert_eq!(
+            AudioManager::open_capture_stream_with(
+                Some(&mut controller),
+                &mut capture_stream,
+                PcmFormat::VOICE_QUALITY
+            ),
+            Err(AudioStreamError::InvalidFormat)
+        );
+        assert!(capture_stream.is_none());
+
+        let native = PcmFormat {
+            sample_rate: PcmSampleRate::Hz48000,
+            channels: PcmChannels::Stereo,
+            bits_per_sample: 16,
+        };
+        AudioManager::open_capture_stream_with(Some(&mut controller), &mut capture_stream, native)
+            .expect("native 48kHz stereo capture open");
+
+        // Status before any completed DMA descriptors reports 0 frames and running=true.
+        let status0 = AudioManager::poll_capture_stream_with(Some(&mut controller), &mut capture_stream)
+            .expect("status");
+        assert!(status0.device_present);
+        assert!(status0.device_running);
+        assert!(status0.stream_open);
+        assert_eq!(status0.frames_captured, 0);
+        assert_eq!(status0.queued_frames, 0);
+
+        // Reading with no completed descriptors returns 0 bytes (never fabricates).
+        assert_eq!(
+            AudioManager::read_capture_stream_with(Some(&mut controller), &mut capture_stream, &mut out)
+                .unwrap(),
+            0
+        );
+
+        // Simulate AC'97 hardware writing one descriptor of real PCM samples and advancing CIV=1.
+        let mut dma_chunk = [0u8; AC97_CHUNK_BYTES];
+        dma_chunk[0..8].copy_from_slice(&[0x01, 0x02, 0x03, 0x04, 0xFE, 0xFF, 0x7F, 0x00]);
+        controller.write_test_capture_chunk(0, &dma_chunk);
+        controller.io_mut().set_pi_civ(1);
+
+        let read_bytes = AudioManager::read_capture_stream_with(
+            Some(&mut controller),
+            &mut capture_stream,
+            &mut out,
+        )
+        .expect("read captured PCM");
+        assert_eq!(read_bytes, out.len());
+        assert_eq!(&out[0..8], &[0x01, 0x02, 0x03, 0x04, 0xFE, 0xFF, 0x7F, 0x00]);
+
+        let status1 = AudioManager::poll_capture_stream_with(Some(&mut controller), &mut capture_stream)
+            .expect("status after read");
+        assert_eq!(status1.frames_captured, AC97_CHUNK_FRAMES as u64);
+        assert_eq!(status1.frames_read, (out.len() / AC97_FRAME_BYTES) as u64);
+        assert_eq!(
+            status1.queued_frames,
+            (AC97_CHUNK_FRAMES - out.len() / AC97_FRAME_BYTES) as u64
+        );
+
+        AudioManager::close_capture_stream_with(Some(&mut controller), &mut capture_stream);
+        assert!(capture_stream.is_none());
+        assert!(!controller.is_capture_running());
     }
 }

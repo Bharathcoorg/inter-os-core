@@ -319,18 +319,18 @@ does not mint them to that application.
 
 | SDK entry point | Capability checked by the kernel | Evidence |
 | --- | --- | --- |
-| `settings_get` | `fs.read`, `fs.write` | `apps/dialer/src/lib.rs:620` |
-| `settings_set` | `fs.write` | `apps/dialer/src/lib.rs:628` |
-| `log` | `serial.output` | `apps/dialer/src/main.rs:267` |
-| `ipc_send` | `ai.inference`, `ipc.send`, `search.service` | `apps/dialer/src/main.rs:323` |
-| `app_launch` | `process.spawn`, `system.control` | `apps/dialer/src/main.rs:349` |
-| `audio_stream_open` | `audio.stream` | `apps/dialer/src/main.rs:1452` |
-| `audio_stream_write` | `audio.stream` | `apps/dialer/src/main.rs:1459` |
-| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/dialer/src/main.rs:6596` |
-| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/dialer/src/main.rs:6617` |
-| `event_poll` | `event.poll` | `apps/dialer/src/main.rs:6626` |
-| `input_event_poll` | `event.poll` | `apps/dialer/src/main.rs:6698` |
-| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/dialer/src/main.rs:6706` |
+| `settings_get` | `fs.read`, `fs.write` | `apps/dialer/src/lib.rs:798` |
+| `settings_set` | `fs.write` | `apps/dialer/src/lib.rs:806` |
+| `log` | `serial.output` | `apps/dialer/src/main.rs:295` |
+| `ipc_send` | `ai.inference`, `ipc.send`, `search.service` | `apps/dialer/src/main.rs:351` |
+| `app_launch` | `process.spawn`, `system.control` | `apps/dialer/src/main.rs:377` |
+| `audio_stream_open` | `audio.stream` | `apps/dialer/src/main.rs:1253` |
+| `audio_stream_write` | `audio.stream` | `apps/dialer/src/main.rs:1263` |
+| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/dialer/src/main.rs:6524` |
+| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/dialer/src/main.rs:6627` |
+| `event_poll` | `event.poll` | `apps/dialer/src/main.rs:6554` |
+| `input_event_poll` | `event.poll` | `apps/dialer/src/main.rs:6648` |
+| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/dialer/src/main.rs:6689` |
 
 **Declared but not exercised**: none
 
@@ -435,15 +435,15 @@ does not mint them to that application.
 | `settings_get` | `fs.read`, `fs.write` | `apps/messages/src/contacts.rs:141` |
 | `settings_set` | `fs.write` | `apps/messages/src/contacts.rs:195` |
 | `app_launch` | `process.spawn`, `system.control` | `apps/messages/src/contacts.rs:198` |
-| `log` | `serial.output` | `apps/messages/src/main.rs:109` |
-| `get_random` | `crypto.entropy` | `apps/messages/src/main.rs:384` |
-| `vault_encrypt_sector` | `storage.raw_block` | `apps/messages/src/main.rs:396` |
-| `ipc_send` | `ai.inference`, `ipc.send`, `search.service` | `apps/messages/src/main.rs:5004` |
-| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/messages/src/main.rs:5178` |
-| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/messages/src/main.rs:5236` |
-| `event_poll` | `event.poll` | `apps/messages/src/main.rs:5269` |
-| `input_event_poll` | `event.poll` | `apps/messages/src/main.rs:5298` |
-| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/messages/src/main.rs:5364` |
+| `log` | `serial.output` | `apps/messages/src/main.rs:112` |
+| `get_random` | `crypto.entropy` | `apps/messages/src/main.rs:398` |
+| `vault_encrypt_sector` | `storage.raw_block` | `apps/messages/src/main.rs:410` |
+| `ipc_send` | `ai.inference`, `ipc.send`, `search.service` | `apps/messages/src/main.rs:5127` |
+| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/messages/src/main.rs:5353` |
+| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/messages/src/main.rs:5411` |
+| `event_poll` | `event.poll` | `apps/messages/src/main.rs:5444` |
+| `input_event_poll` | `event.poll` | `apps/messages/src/main.rs:5473` |
+| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/messages/src/main.rs:5539` |
 
 **Declared but not exercised**: none
 

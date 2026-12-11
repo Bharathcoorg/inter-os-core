@@ -731,6 +731,63 @@ pub fn send_voice_tts_request(req: &VoiceTtsRequest) -> Result<(), i64> {
     crate::ipc_send(SERVICE_VOICE_TASK_ID, MSG_TYPE_VOICE_TTS, &wire[..len])
 }
 
+/// Kernel syscall error codes returned by `AudioCapture*` syscalls.
+pub const SYSCALL_PERMISSION_DENIED: i64 = -1;
+pub const SYSCALL_INVALID_ARGUMENTS: i64 = -3;
+pub const SYSCALL_ENODEV: i64 = -19;
+pub const SYSCALL_NOT_READY: i64 = -30;
+pub const SYSCALL_UNAVAILABLE: i64 = -32;
+
+/// Maps a raw `AudioCapture*` syscall return code onto the audio IPC status space.
+/// Absent hardware (`-32` / `-19` `-ENODEV`) and unready streams (`-30`) fail closed
+/// as [`STATUS_UNAVAILABLE`].
+pub const fn map_capture_syscall_error(ret: i64) -> u32 {
+    match ret {
+        SYSCALL_PERMISSION_DENIED => STATUS_PERMISSION_DENIED,
+        SYSCALL_INVALID_ARGUMENTS | -31 => STATUS_INVALID_ARGUMENTS,
+        SYSCALL_UNAVAILABLE | SYSCALL_ENODEV | SYSCALL_NOT_READY => STATUS_UNAVAILABLE,
+        _ => STATUS_ERROR,
+    }
+}
+
+/// Opens the kernel AC'97 PCM-in capture stream using an explicit `AudioCapture` handle.
+/// Fails closed on a zero handle before issuing a syscall.
+pub fn kernel_audio_capture_open(cap_handle: u64) -> Result<u32, u32> {
+    if !verify_explicit_handle(cap_handle) {
+        return Err(STATUS_PERMISSION_DENIED);
+    }
+    crate::audio_capture_open(cap_handle, crate::AUDIO_CAPTURE_FORMAT_NATIVE)
+        .map_err(map_capture_syscall_error)
+}
+
+/// Reads captured 16-bit stereo 48 kHz PCM bytes using an explicit `AudioCapture` handle.
+/// Fails closed on a zero handle or non-frame-aligned output slice.
+pub fn kernel_audio_capture_read(cap_handle: u64, out_pcm: &mut [u8]) -> Result<usize, u32> {
+    if !verify_explicit_handle(cap_handle) {
+        return Err(STATUS_PERMISSION_DENIED);
+    }
+    if out_pcm.is_empty() || out_pcm.len() % 4 != 0 {
+        return Err(STATUS_INVALID_ARGUMENTS);
+    }
+    crate::audio_capture_read(cap_handle, out_pcm).map_err(map_capture_syscall_error)
+}
+
+/// Queries the kernel AC'97 capture status using an explicit `AudioCapture` handle.
+pub fn kernel_audio_capture_status(cap_handle: u64) -> Result<crate::AudioCaptureStatus, u32> {
+    if !verify_explicit_handle(cap_handle) {
+        return Err(STATUS_PERMISSION_DENIED);
+    }
+    crate::audio_capture_status(cap_handle).map_err(map_capture_syscall_error)
+}
+
+/// Closes the kernel AC'97 capture stream using an explicit `AudioCapture` handle.
+pub fn kernel_audio_capture_close(cap_handle: u64) -> Result<(), u32> {
+    if !verify_explicit_handle(cap_handle) {
+        return Err(STATUS_PERMISSION_DENIED);
+    }
+    crate::audio_capture_close(cap_handle).map_err(map_capture_syscall_error)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -984,5 +1041,68 @@ mod tests {
             validate_voice_tts_request(&tts_synth_only, true, false),
             Ok(())
         );
+    }
+
+    #[test]
+    fn kernel_audio_capture_syscalls_and_guards_fail_closed() {
+        assert_eq!(crate::SyscallNumber::AudioCaptureOpen as u64, 182);
+        assert_eq!(crate::SyscallNumber::AudioCaptureRead as u64, 183);
+        assert_eq!(crate::SyscallNumber::AudioCaptureStatus as u64, 184);
+        assert_eq!(crate::SyscallNumber::AudioCaptureClose as u64, 185);
+        assert_eq!(crate::cap_type::AUDIO_CAPTURE, 35);
+
+        // Zero CapHandle must fail closed locally before any syscall.
+        let mut pcm = [0xAAu8; 32];
+        assert_eq!(kernel_audio_capture_open(0), Err(STATUS_PERMISSION_DENIED));
+        assert_eq!(kernel_audio_capture_read(0, &mut pcm), Err(STATUS_PERMISSION_DENIED));
+        assert!(pcm.iter().all(|&b| b == 0xAA), "denied capture must not modify buffer");
+        assert_eq!(kernel_audio_capture_status(0), Err(STATUS_PERMISSION_DENIED));
+        assert_eq!(kernel_audio_capture_close(0), Err(STATUS_PERMISSION_DENIED));
+
+        assert_eq!(crate::audio_capture_open(0, crate::AUDIO_CAPTURE_FORMAT_NATIVE), Err(-1));
+        assert_eq!(crate::audio_capture_read(0, &mut pcm), Err(-1));
+        assert_eq!(crate::audio_capture_status(0), Err(-1));
+        assert_eq!(crate::audio_capture_close(0), Err(-1));
+
+        // Unaligned / empty read buffers are rejected before issuing a syscall.
+        let valid_handle = 0x0001_0000_0023;
+        assert_eq!(kernel_audio_capture_read(valid_handle, &mut []), Err(STATUS_INVALID_ARGUMENTS));
+        assert_eq!(
+            kernel_audio_capture_read(valid_handle, &mut [0u8; 6]),
+            Err(STATUS_INVALID_ARGUMENTS)
+        );
+
+        // Syscall error mapping for capability denial and absent hardware.
+        assert_eq!(map_capture_syscall_error(SYSCALL_PERMISSION_DENIED), STATUS_PERMISSION_DENIED);
+        assert_eq!(map_capture_syscall_error(SYSCALL_UNAVAILABLE), STATUS_UNAVAILABLE);
+        assert_eq!(map_capture_syscall_error(SYSCALL_ENODEV), STATUS_UNAVAILABLE);
+        assert_eq!(map_capture_syscall_error(SYSCALL_NOT_READY), STATUS_UNAVAILABLE);
+        assert_eq!(map_capture_syscall_error(SYSCALL_INVALID_ARGUMENTS), STATUS_INVALID_ARGUMENTS);
+    }
+
+    #[test]
+    fn audio_capture_status_record_decodes_authorized_and_absent_states() {
+        let mut record = [0u8; crate::AUDIO_CAPTURE_STATUS_BYTES];
+        record[0..8].copy_from_slice(&2048u64.to_le_bytes()); // frames_captured
+        record[8..16].copy_from_slice(&512u64.to_le_bytes()); // frames_read
+        record[16..24].copy_from_slice(&1536u64.to_le_bytes()); // queued_frames
+        record[24..28].copy_from_slice(&1u32.to_le_bytes()); // overruns
+        record[28..32].copy_from_slice(&0b111u32.to_le_bytes()); // present | running | open
+        record[32..36].copy_from_slice(&16_384u32.to_le_bytes()); // capacity_frames
+        record[36..40].copy_from_slice(&48_000u32.to_le_bytes()); // sample_rate
+
+        let decoded = crate::decode_audio_capture_status(&record).expect("valid status record");
+        assert!(decoded.device_present);
+        assert!(decoded.device_running);
+        assert!(decoded.stream_open);
+        assert_eq!(decoded.frames_captured, 2048);
+        assert_eq!(decoded.frames_read, 512);
+        assert_eq!(decoded.queued_frames, 1536);
+        assert_eq!(decoded.overruns, 1);
+        assert_eq!(decoded.capacity_frames, 16_384);
+        assert_eq!(decoded.sample_rate, 48_000);
+
+        // Short records fail closed.
+        assert_eq!(crate::decode_audio_capture_status(&record[..39]), Err(-3));
     }
 }
