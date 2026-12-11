@@ -3056,6 +3056,15 @@ impl DalvikVmState {
         self.secondary_dexes = dexes.into_iter().map(Arc::new).collect();
     }
 
+    pub(crate) fn dex_arcs(&self) -> Vec<Arc<DexPackage>> {
+        let mut out = Vec::with_capacity(1 + self.secondary_dexes.len());
+        if let Some(primary) = &self.primary_dex {
+            out.push(Arc::clone(primary));
+        }
+        out.extend(self.secondary_dexes.iter().cloned());
+        out
+    }
+
     /// Invokes a method by locating the DEX package in `dexes` that defines it.
     pub fn invoke_method_in_dexes(
         &mut self,
@@ -3813,7 +3822,7 @@ impl DalvikVmState {
         self.objects.iter().find(|o| o.id == id).ok_or(DalvikVmError::NullPointerDereference)
     }
 
-    fn get_object_mut(&mut self, id: u32) -> Result<&mut DalvikObject, DalvikVmError> {
+    pub(crate) fn get_object_mut(&mut self, id: u32) -> Result<&mut DalvikObject, DalvikVmError> {
         self.objects.iter_mut().find(|o| o.id == id).ok_or(DalvikVmError::NullPointerDereference)
     }
 
@@ -15665,16 +15674,38 @@ impl DalvikVmState {
         host: Option<&mut (dyn ComponentHost + 'h)>,
         args: &[u32],
     ) -> Result<u32, DalvikVmError> {
+        self.invoke_method_with_host_proto_and_args(dex, class_name, method_name, None, host, args)
+    }
+
+    /// Invokes a specific method (optionally disambiguated by `proto_shorty`)
+    /// with an optional [`ComponentHost`] and explicit Dalvik parameter registers (`p0..pN`).
+    pub fn invoke_method_with_host_proto_and_args<'h>(
+        &mut self,
+        dex: &DexPackage,
+        class_name: &str,
+        method_name: &str,
+        proto_shorty: Option<&str>,
+        host: Option<&mut (dyn ComponentHost + 'h)>,
+        args: &[u32],
+    ) -> Result<u32, DalvikVmError> {
         if self.call_depth >= 32 {
             return Err(DalvikVmError::ExecutionStepLimit);
         }
         if method_name != "<clinit>" {
             self.ensure_class_initialized(dex, class_name)?;
         }
-        let method_meta = dex
-            .methods
-            .iter()
-            .find(|m| m.class_name == class_name && m.method_name == method_name)
+        let method_meta = proto_shorty
+            .filter(|p| !p.is_empty())
+            .and_then(|p| {
+                dex.methods
+                    .iter()
+                    .find(|m| m.class_name == class_name && m.method_name == method_name && m.proto_shorty == p)
+            })
+            .or_else(|| {
+                dex.methods
+                    .iter()
+                    .find(|m| m.class_name == class_name && m.method_name == method_name)
+            })
             .map(|m| (m.registers_size as usize, m.ins_size as usize));
         let initial_size = method_meta.map(|(r, _)| r).unwrap_or(32).max(32).min(MAX_REGISTERS_LIMIT);
         let saved_regs = if self.call_depth == 0 {
@@ -15693,7 +15724,7 @@ impl DalvikVmState {
         if !args.is_empty() {
             let (regs_sz, ins_sz) = method_meta.unwrap_or((initial_size, args.len()));
             let param_start = regs_sz.saturating_sub(ins_sz);
-            for (idx, &val) in args.iter().enumerate() {
+            for (idx, &val) in args.iter().take(ins_sz).enumerate() {
                 let reg_idx = param_start + idx;
                 if reg_idx < self.registers.len() {
                     self.registers[reg_idx] = val;
@@ -15701,7 +15732,7 @@ impl DalvikVmState {
             }
         }
         self.call_depth += 1;
-        let result = self.invoke_method_inner_with_proto(dex, class_name, method_name, None, None, host);
+        let result = self.invoke_method_inner_with_proto(dex, class_name, method_name, proto_shorty, None, host);
         self.call_depth -= 1;
         if let Some((regs, strs)) = saved_regs {
             self.registers = regs;

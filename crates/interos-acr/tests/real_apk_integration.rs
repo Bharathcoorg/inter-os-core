@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 Bharath B R <https://github.com/Bharathcoorg>
 
-use interos_acr::manager::{run_manifest_activity_lifecycle, AcrManager};
+use interos_acr::manager::{run_manifest_activity_lifecycle, AcrAppInstance, AcrManager};
 use interos_acr::runtime::DalvikVmState;
 use interos_android_format::apk::ApkPackage;
 use interos_android_format::dex::DexPackage;
@@ -182,5 +182,60 @@ fn fossify_file_manager_real_apk_parse_attestation_resources_and_framework_apis(
             }
         }
         eprintln!("fossify_file_manager launcher lifecycle probe result: {:?}", err);
+    }
+
+    // 4. Drive SplashActivity through a real AcrManager ComponentHost so
+    //    Context.startActivity dispatches MainActivity inside the same app domain.
+    if let Ok(act) = interos_acr::manager::resolve_manifest_activity_reporting(
+        &apk,
+        &all_dexes,
+        "org.fossify.filemanager",
+        None,
+    ) {
+        let mut host_manager = AcrManager::new();
+        let probe_pid = 2001u32;
+        let mut app = AcrAppInstance::new_with_uid(
+            probe_pid,
+            probe_pid as u64,
+            10200,
+            &apk.manifest.package_name,
+            apk.manifest.target_sdk.max(34),
+            9002,
+            64 * 1024 * 1024,
+            apk.classes_dex.clone(),
+        );
+        let primary_copy = DexPackage::parse(&apk.classes_dex).unwrap();
+        let secondary_copies: Vec<DexPackage> = apk
+            .secondary_dex
+            .iter()
+            .filter_map(|extra| DexPackage::parse(extra).ok())
+            .collect();
+        let vm_primary = DexPackage::parse(&apk.classes_dex).unwrap();
+        let vm_secondary: Vec<DexPackage> = apk
+            .secondary_dex
+            .iter()
+            .filter_map(|extra| DexPackage::parse(extra).ok())
+            .collect();
+        app.parsed_dex = Some(primary_copy);
+        app.secondary_dex = secondary_copies;
+        app.resource_table = Some(table.clone());
+        app.vm.set_resource_table(table.clone());
+        app.vm.set_primary_dex(vm_primary);
+        app.vm.set_secondary_dexes(vm_secondary);
+        app.declared_activities = apk.manifest.activities.clone();
+        app.declared_components = apk.manifest.declared_components();
+        app.bind_storage_context();
+        host_manager.apps.insert(probe_pid, app);
+        host_manager.active_pid = Some(probe_pid);
+
+        let managed_res = host_manager.run_managed_activity_lifecycle(probe_pid, &act.class_name);
+        let probe_app = host_manager.apps.get(&probe_pid).unwrap();
+        eprintln!(
+            "fossify managed_lifecycle class={} result={:?} trace={:?} diag={:?}",
+            act.class_name,
+            managed_res,
+            probe_app.vm.last_exception_trace(),
+            probe_app.vm.last_unsupported_api()
+        );
     }
 }

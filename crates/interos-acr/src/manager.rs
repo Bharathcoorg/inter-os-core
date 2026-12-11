@@ -9,6 +9,7 @@
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use interos_android_format::apk::{is_valid_package_name, AcrAuditStatus, ApkPackage, ZipArchive};
 use interos_android_format::dex::DexPackage;
@@ -606,9 +607,38 @@ pub fn run_activity_lifecycle_steps<D: DexCollection>(
     dexes: &D,
     activity_class: &str,
 ) -> Result<ActivityLifecycleOutcome, AcrError> {
-    let all_dexes = dexes.dex_files();
+    let refs: Vec<&DexPackage> = dexes.dex_files().iter().collect();
+    run_activity_lifecycle_steps_with_host(vm, &refs, activity_class, None)
+}
+
+fn run_activity_lifecycle_steps_with_host<'h>(
+    vm: &mut DalvikVmState,
+    all_dexes: &[&DexPackage],
+    activity_class: &str,
+    mut host: Option<&mut (dyn ComponentHost + 'h)>,
+) -> Result<ActivityLifecycleOutcome, AcrError> {
     if !all_dexes.iter().any(|dex| dex_defines_class(dex, activity_class)) {
         return Err(AcrError::ActivityClassNotFound);
+    }
+
+    let act_id = vm
+        .allocate_object(activity_class)
+        .map_err(|_| AcrError::MethodExecutionFailed)?;
+
+    if let Some((init_dex, init_shorty, init_ins)) =
+        find_activity_init_method(all_dexes, activity_class)
+    {
+        let init_args = if init_ins >= 1 { &[act_id][..] } else { &[] };
+        let shorty_opt = (!init_shorty.is_empty()).then_some(init_shorty.as_str());
+        vm.invoke_method_with_host_proto_and_args(
+            init_dex,
+            activity_class,
+            "<init>",
+            shorty_opt,
+            host.as_deref_mut(),
+            init_args,
+        )
+        .map_err(|_| AcrError::MethodExecutionFailed)?;
     }
 
     let mut state = ActivityLifecycleState::Uninitialized;
@@ -618,27 +648,36 @@ pub fn run_activity_lifecycle_steps<D: DexCollection>(
         all_dexes,
         activity_class,
         "onCreate",
+        Some("VL"),
+        act_id,
         true,
         ActivityLifecycleState::Created,
         &mut state,
+        host.as_deref_mut(),
     )?;
     let on_start = run_lifecycle_step_with_hierarchy(
         vm,
         all_dexes,
         activity_class,
         "onStart",
+        Some("V"),
+        act_id,
         false,
         ActivityLifecycleState::Started,
         &mut state,
+        host.as_deref_mut(),
     )?;
     let on_resume = run_lifecycle_step_with_hierarchy(
         vm,
         all_dexes,
         activity_class,
         "onResume",
+        Some("V"),
+        act_id,
         false,
         ActivityLifecycleState::Resumed,
         &mut state,
+        host,
     )?;
 
     Ok(ActivityLifecycleOutcome {
@@ -649,23 +688,50 @@ pub fn run_activity_lifecycle_steps<D: DexCollection>(
     })
 }
 
+fn find_activity_init_method<'a>(
+    dexes: &[&'a DexPackage],
+    activity_class: &str,
+) -> Option<(&'a DexPackage, String, usize)> {
+    for &dex in dexes {
+        if let Some(m) = dex.methods.iter().find(|m| {
+            m.class_name == activity_class
+                && m.method_name == "<init>"
+                && (m.proto_shorty == "V" || m.ins_size <= 1)
+        }) {
+            return Some((dex, m.proto_shorty.clone(), m.ins_size as usize));
+        }
+    }
+    None
+}
+
 fn resolve_lifecycle_method<'a>(
-    dexes: &'a [DexPackage],
+    dexes: &[&'a DexPackage],
     start_class: &str,
     method: &str,
-) -> Option<(&'a DexPackage, String)> {
+    preferred_shorty: Option<&str>,
+) -> Option<(&'a DexPackage, String, String, usize)> {
     let mut current = String::from(start_class);
     let mut visited: Vec<String> = Vec::new();
     for _ in 0..16 {
         if visited.iter().any(|c| c == &current) {
             break;
         }
-        if let Some(dex) = dexes.iter().find(|d| {
-            d.methods
-                .iter()
-                .any(|m| m.class_name == current && m.method_name == method)
-        }) {
-            return Some((dex, current));
+        for &dex in dexes {
+            let preferred = preferred_shorty.and_then(|shorty| {
+                dex.methods.iter().find(|m| {
+                    m.class_name == current
+                        && m.method_name == method
+                        && m.proto_shorty == shorty
+                })
+            });
+            let found = preferred.or_else(|| {
+                dex.methods
+                    .iter()
+                    .find(|m| m.class_name == current && m.method_name == method)
+            });
+            if let Some(m) = found {
+                return Some((dex, current, m.proto_shorty.clone(), m.ins_size as usize));
+            }
         }
         visited.push(current.clone());
         let next_super = dexes
@@ -681,19 +747,38 @@ fn resolve_lifecycle_method<'a>(
     None
 }
 
-fn run_lifecycle_step_with_hierarchy(
+fn run_lifecycle_step_with_hierarchy<'h>(
     vm: &mut DalvikVmState,
-    dexes: &[DexPackage],
+    dexes: &[&DexPackage],
     activity_class: &str,
     method: &str,
+    preferred_shorty: Option<&str>,
+    act_id: u32,
     required: bool,
     state_after_step: ActivityLifecycleState,
     state: &mut ActivityLifecycleState,
+    host: Option<&mut (dyn ComponentHost + 'h)>,
 ) -> Result<LifecycleStepOutcome, AcrError> {
-    match resolve_lifecycle_method(dexes, activity_class, method) {
-        Some((dex, target_class)) => {
+    match resolve_lifecycle_method(dexes, activity_class, method, preferred_shorty) {
+        Some((dex, target_class, shorty, ins_sz)) => {
+            let args_buf = [act_id, 0];
+            let args: &[u32] = if ins_sz == 0 {
+                &[]
+            } else if method == "onCreate" && ins_sz >= 2 {
+                &args_buf[..2]
+            } else {
+                &args_buf[..1]
+            };
+            let shorty_opt = (!shorty.is_empty()).then_some(shorty.as_str());
             finish_lifecycle_step(
-                vm.invoke_method(dex, &target_class, method),
+                vm.invoke_method_with_host_proto_and_args(
+                    dex,
+                    &target_class,
+                    method,
+                    shorty_opt,
+                    host,
+                    args,
+                ),
                 required,
                 state_after_step,
                 state,
@@ -1083,8 +1168,6 @@ impl AcrManager {
             &parsed_dexes,
             &profile.package_name,
         )?;
-        let lifecycle = run_activity_lifecycle_steps(&mut vm, &parsed_dexes, &main_activity_class)?;
-        let activity_state = lifecycle.state;
 
         let mut instance = AcrAppInstance::new_with_uid(
             pid,
@@ -1099,9 +1182,6 @@ impl AcrManager {
         instance.vm = vm;
         instance.vm.pid = pid;
         instance.resource_table = resource_table;
-        if instance.root_view.is_none() {
-            instance.root_view = instance.vm.content_view();
-        }
         // WHY the primary DEX is kept apart from the secondary ones: the
         // instance's own `classes.dex` is the one the audit bound, and the
         // secondary files are the rest of the application.
@@ -1112,7 +1192,6 @@ impl AcrManager {
         };
         instance.parsed_dex = primary_dex;
         instance.secondary_dex = parsed_dexes;
-        instance.activity_state = activity_state;
         // WHY the VM is told what the audit granted and which directory the
         // application owns: both come from the platform's own audit of the
         // manifest, never from the application. The VM refuses a service the
@@ -1123,8 +1202,15 @@ impl AcrManager {
         instance.declared_activities = apk.manifest.activities.clone();
         instance.declared_components = apk.manifest.declared_components();
 
+        let prev_active_pid = self.active_pid;
         self.apps.insert(pid, instance);
         self.active_pid = Some(pid);
+
+        if let Err(err) = self.run_managed_activity_lifecycle(pid, &main_activity_class) {
+            self.apps.remove(&pid);
+            self.active_pid = prev_active_pid;
+            return Err(err);
+        }
         Ok(pid)
     }
 
@@ -1305,30 +1391,28 @@ impl AcrManager {
         pid: u32,
         activity_class: &str,
     ) -> Result<ActivityLifecycleOutcome, AcrError> {
-        let dex = {
-            let app = self.apps.get(&pid).ok_or(AcrError::AppNotFound)?;
-            let source = find_component_dex(
-                &app.parsed_dex, &app.secondary_dex, activity_class, Some("onCreate"),
-            ).map_err(|_| AcrError::ActivityClassNotFound)?;
-            DexPackage::parse(&source.raw).map_err(|_| AcrError::DexParseFailed)?
+        let (mut vm, dex_arcs) = {
+            let app = self.apps.get_mut(&pid).ok_or(AcrError::AppNotFound)?;
+            let dex_arcs = collect_app_dex_arcs(&app.vm, &app.parsed_dex, &app.secondary_dex)?;
+            let vm = core::mem::replace(&mut app.vm, DalvikVmState::new());
+            (vm, dex_arcs)
         };
-        let mut state = ActivityLifecycleState::Uninitialized;
-        let on_create = finish_lifecycle_step(
-            self.invoke_app_method(pid, &dex, activity_class, "onCreate"),
-            true, ActivityLifecycleState::Created, &mut state,
-        )?;
-        let on_start = finish_lifecycle_step(
-            self.invoke_app_method(pid, &dex, activity_class, "onStart"),
-            false, ActivityLifecycleState::Started, &mut state,
-        )?;
-        let on_resume = finish_lifecycle_step(
-            self.invoke_app_method(pid, &dex, activity_class, "onResume"),
-            false, ActivityLifecycleState::Resumed, &mut state,
-        )?;
-        let app = self.apps.get_mut(&pid).ok_or(AcrError::AppNotFound)?;
-        app.activity_state = state;
-        app.refresh_content_view();
-        Ok(ActivityLifecycleOutcome { state, on_create, on_start, on_resume })
+        vm.pid = pid;
+        let dex_refs: Vec<&DexPackage> = dex_arcs.iter().map(|a| a.as_ref()).collect();
+        let result = run_activity_lifecycle_steps_with_host(
+            &mut vm,
+            &dex_refs,
+            activity_class,
+            Some(self),
+        );
+        if let Some(app) = self.apps.get_mut(&pid) {
+            app.vm = vm;
+            if let Ok(outcome) = &result {
+                app.activity_state = outcome.state;
+                app.refresh_content_view();
+            }
+        }
+        result
     }
 
     /// Drives a Choreographer vsync tick and Looper message processing for an application.
@@ -2433,43 +2517,26 @@ impl ComponentHost for AcrManager {
             .map_err(acr_error_to_host_error)?;
 
         if target_pid == caller_pid {
-            let dex = {
+            let dex_arcs = {
                 let app = self.apps.get(&target_pid).ok_or(HostComponentError::AppNotFound)?;
-                let source = find_component_dex(
-                    &app.parsed_dex,
-                    &app.secondary_dex,
-                    &resolved.class_name,
-                    Some("onCreate"),
-                )
-                .map_err(acr_error_to_host_error)?;
-                DexPackage::parse(&source.raw).map_err(|_| HostComponentError::ExecutionFailed)?
+                collect_app_dex_arcs(caller_vm, &app.parsed_dex, &app.secondary_dex)
+                    .map_err(acr_error_to_host_error)?
             };
+            let dex_refs: Vec<&DexPackage> = dex_arcs.iter().map(|a| a.as_ref()).collect();
             caller_vm.activity_result_code = 0;
             caller_vm.activity_result_data = None;
-            let mut state = ActivityLifecycleState::Uninitialized;
-            finish_lifecycle_step(
-                caller_vm.invoke_method(&dex, &resolved.class_name, "onCreate"),
-                true,
-                ActivityLifecycleState::Created,
-                &mut state,
-            )
-            .map_err(acr_error_to_host_error)?;
-            finish_lifecycle_step(
-                caller_vm.invoke_method(&dex, &resolved.class_name, "onStart"),
-                false,
-                ActivityLifecycleState::Started,
-                &mut state,
-            )
-            .map_err(acr_error_to_host_error)?;
-            finish_lifecycle_step(
-                caller_vm.invoke_method(&dex, &resolved.class_name, "onResume"),
-                false,
-                ActivityLifecycleState::Resumed,
-                &mut state,
+            let outcome = run_activity_lifecycle_steps_with_host(
+                caller_vm,
+                &dex_refs,
+                &resolved.class_name,
+                Some(self),
             )
             .map_err(acr_error_to_host_error)?;
             if let Some(app) = self.apps.get_mut(&target_pid) {
-                app.activity_state = state;
+                app.activity_state = outcome.state;
+                if let Some(view) = caller_vm.content_view() {
+                    app.root_view = Some(view);
+                }
             }
             if request_code.is_some() {
                 let data = caller_vm.activity_result_data.take();
@@ -2821,6 +2888,22 @@ fn authorize_component_caller(
             Ok(())
         }
     }
+}
+
+fn collect_app_dex_arcs(
+    vm: &DalvikVmState,
+    parsed_dex: &Option<DexPackage>,
+    secondary_dex: &[DexPackage],
+) -> Result<Vec<Arc<DexPackage>>, AcrError> {
+    let vm_dexes = vm.dex_arcs();
+    if !vm_dexes.is_empty() {
+        return Ok(vm_dexes);
+    }
+    parsed_dex
+        .iter()
+        .chain(secondary_dex.iter())
+        .map(|d| DexPackage::parse(&d.raw).map(Arc::new).map_err(|_| AcrError::DexParseFailed))
+        .collect()
 }
 
 fn find_component_dex<'a>(
@@ -5743,8 +5826,12 @@ mod tests {
             let c_sc = vm.allocate_string("score").unwrap();
             let c_nm = vm.allocate_string("name").unwrap();
             let v_nm = vm.allocate_string(name).unwrap();
+            let v_sc = vm.allocate_object("Ljava/lang/Integer;").unwrap();
+            if let Ok(obj) = vm.get_object_mut(v_sc) {
+                obj.payload = crate::runtime::ObjectPayload::BoxedInteger(*score as i32);
+            }
             vm.dispatch_framework_method(&dex, "Landroid/content/ContentValues;", "put", &[0, 1, 2], &[cv, c_id, idx as u32]).unwrap();
-            vm.dispatch_framework_method(&dex, "Landroid/content/ContentValues;", "put", &[0, 1, 2], &[cv, c_sc, *score]).unwrap();
+            vm.dispatch_framework_method(&dex, "Landroid/content/ContentValues;", "put", &[0, 1, 2], &[cv, c_sc, v_sc]).unwrap();
             vm.dispatch_framework_method(&dex, "Landroid/content/ContentValues;", "put", &[0, 1, 2], &[cv, c_nm, v_nm]).unwrap();
             let tbl = vm.allocate_string("items").unwrap();
             vm.dispatch_framework_method(&dex, "Landroid/database/sqlite/SQLiteDatabase;", "insert", &[0, 1, 2, 3], &[db_id, tbl, 0, cv]).unwrap();
