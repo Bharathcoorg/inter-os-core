@@ -2739,6 +2739,32 @@ pub fn run_generative_model_with_kv_cache<S: PositionRead>(
     max_new_tokens: usize,
     temperature: f32,
     is_cancelled: &impl Fn() -> bool,
+    on_token: impl FnMut(u32, RunMeasurement) -> bool,
+) -> Result<usize, LoadError> {
+    let params = inference::SamplingParams::from_temperature(temperature);
+    run_generative_model_with_kv_cache_sampled(
+        reader,
+        config,
+        prompt_tokens,
+        kv_cache,
+        max_new_tokens,
+        &params,
+        is_cancelled,
+        on_token,
+    )
+}
+
+/// Streamed generative execution reusing any matching prefix in `kv_cache`
+/// with configurable [`inference::SamplingParams`] (temperature, Top-K/Top-P,
+/// and bounded repetition-penalty window).
+pub fn run_generative_model_with_kv_cache_sampled<S: PositionRead>(
+    reader: &mut WeightReader<S>,
+    config: &ModelConfig,
+    prompt_tokens: &[u32],
+    kv_cache: &mut KvCache,
+    max_new_tokens: usize,
+    params: &inference::SamplingParams,
+    is_cancelled: &impl Fn() -> bool,
     mut on_token: impl FnMut(u32, RunMeasurement) -> bool,
 ) -> Result<usize, LoadError> {
     let head_source = reader
@@ -2749,6 +2775,11 @@ pub fn run_generative_model_with_kv_cache<S: PositionRead>(
     }
     if !kv_cache.matches_config(config) {
         return Err(InferenceError::BufferTooSmall.into());
+    }
+    for &tok in prompt_tokens {
+        if tok as usize >= config.vocab_size {
+            return Err(InferenceError::TokenOutOfVocabulary(tok, config.vocab_size).into());
+        }
     }
     config.check_scratch_budget()?;
 
@@ -2835,7 +2866,7 @@ pub fn run_generative_model_with_kv_cache<S: PositionRead>(
     if reuse_len == prefill_len && reuse_len > 0 {
         reuse_len -= 1;
     }
-    kv_cache.truncate(reuse_len);
+    kv_cache.truncate_to(reuse_len);
     for pos in reuse_len..prefill_len {
         if is_cancelled() {
             return Err(InferenceError::Cancelled.into());
@@ -2866,7 +2897,17 @@ pub fn run_generative_model_with_kv_cache<S: PositionRead>(
     #[cfg(not(test))]
     let _ = interos_std::log("[aid] transformer: the pre-fill has finished.");
 
-    let mut next_token = inference::sample_token(&scratch.logits[..config.vocab_size], temperature);
+    const MAX_RECENT_WINDOW: usize = 64;
+    let mut recent = [0u32; MAX_RECENT_WINDOW];
+    let seed_start = prefill_len.saturating_sub(MAX_RECENT_WINDOW);
+    let mut recent_len = prefill_len - seed_start;
+    recent[..recent_len].copy_from_slice(&prompt_tokens[seed_start..prefill_len]);
+
+    let mut next_token = inference::sample_next_token(
+        &mut scratch.logits[..config.vocab_size],
+        &recent[..recent_len],
+        params,
+    );
     let mut generated_count = 0usize;
     let mut cur_pos = prefill_len;
     while generated_count < max_new_tokens && cur_pos < config.seq_len {
@@ -2885,6 +2926,13 @@ pub fn run_generative_model_with_kv_cache<S: PositionRead>(
         if !keep_going || next_token == crate::tokenizer::TOKEN_EOS {
             break;
         }
+        if recent_len < MAX_RECENT_WINDOW {
+            recent[recent_len] = next_token;
+            recent_len += 1;
+        } else {
+            recent.copy_within(1..MAX_RECENT_WINDOW, 0);
+            recent[MAX_RECENT_WINDOW - 1] = next_token;
+        }
         let per_layer = match per_layer.as_mut() {
             Some((model, buffers)) => Some((&*model, &mut *buffers)),
             None => None,
@@ -2896,7 +2944,11 @@ pub fn run_generative_model_with_kv_cache<S: PositionRead>(
         )?;
         kv_cache.record_token(cur_pos, next_token);
         cur_pos += 1;
-        next_token = inference::sample_token(&scratch.logits[..config.vocab_size], temperature);
+        next_token = inference::sample_next_token(
+            &mut scratch.logits[..config.vocab_size],
+            &recent[..recent_len],
+            params,
+        );
     }
     Ok(generated_count)
 }
@@ -5406,5 +5458,75 @@ pub mod tests {
             warm_reads < cold_reads,
             "warm prefix reuse should read fewer bytes ({warm_reads}) than cold ({cold_reads})"
         );
+    }
+
+    #[test]
+    fn run_generative_model_with_kv_cache_sampled_applies_params_and_rejects_bad_vocab() {
+        let path = "../../target/verify/models/gemma-tiny-f32.gguf";
+        if !rust_std::path::Path::new(path).exists() {
+            return;
+        }
+        let (table, prefix, _prefix_bytes) = walk_the_installed_table(path)
+            .expect("descriptor table of gemma-tiny-f32.gguf must walk");
+        let mut info_stream = crate::gguf::GgufStream::from_slice(&prefix);
+        let info = crate::gguf::read_model_info_stream(&mut info_stream)
+            .expect("read_model_info_stream on gemma-tiny-f32");
+        let config = ModelConfig::from_gguf(&info).expect("config from gemma-tiny-f32");
+
+        let make_reader = || {
+            let file = rust_std::fs::File::open(path).expect("open gemma-tiny-f32.gguf");
+            WeightReader::new(table.clone(), BoundedFileSource { file, requests: 0, widest: 0 })
+        };
+
+        let mut cache = KvCache::new(&config).expect("KvCache");
+        let prompt = [1u32, 5u32];
+        let params = inference::SamplingParams {
+            temperature: 0.7,
+            top_k: 4,
+            top_p: 0.9,
+            repetition_penalty: 1.2,
+            ..inference::SamplingParams::from_temperature(0.7)
+        };
+        let mut reader = make_reader();
+        let mut sampled_tokens = Vec::new();
+        let generated = run_generative_model_with_kv_cache_sampled(
+            &mut reader,
+            &config,
+            &prompt,
+            &mut cache,
+            2,
+            &params,
+            &|| false,
+            |tok, _| {
+                sampled_tokens.push(tok);
+                true
+            },
+        )
+        .expect("sampled streamed generation succeeds");
+        assert_eq!(generated, 2);
+        assert_eq!(sampled_tokens.len(), 2);
+        let saved_len = cache.len;
+        let saved_tokens = cache.cached_tokens().to_vec();
+
+        // Negative: out-of-vocab prompt token fails before mutating kv_cache.
+        let mut reader2 = make_reader();
+        let bad_prompt = [1u32, config.vocab_size as u32];
+        let err = run_generative_model_with_kv_cache_sampled(
+            &mut reader2,
+            &config,
+            &bad_prompt,
+            &mut cache,
+            1,
+            &params,
+            &|| false,
+            |_, _| true,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            LoadError::Graph(InferenceError::TokenOutOfVocabulary(_, _))
+        ));
+        assert_eq!(cache.len, saved_len);
+        assert_eq!(cache.cached_tokens(), saved_tokens.as_slice());
     }
 }

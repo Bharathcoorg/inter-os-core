@@ -2697,8 +2697,39 @@ fn build_search_corpus(index: &mut rag::RagIndex) -> (usize, usize) {
             chunks += added;
         }
     }
+    let _ = index.deduplicate_chunks();
 
     (documents, chunks)
+}
+
+/// Incrementally upserts a single document into a bound neural `RagIndex`:
+/// removes stale chunks for `path`, evicts the oldest indexed document(s) if
+/// capacity is exhausted, ingests up to `max_chunks`, and deduplicates.
+pub fn upsert_search_document_neural(
+    index: &mut rag::RagIndex,
+    path: &[u8],
+    content: &[u8],
+    max_chunks: usize,
+    embed: &mut impl FnMut(&[u8]) -> Option<[i8; rag::RAG_VECTOR_DIM]>,
+) -> usize {
+    if path.is_empty()
+        || content.is_empty()
+        || max_chunks == 0
+        || rag::is_path_excluded(path)
+        || index.vector_space != rag::VectorSpace::NeuralGemmaQ7
+        || !index.identity.is_bound()
+    {
+        return 0;
+    }
+    let _ = index.remove_document(path);
+    while index.remaining_capacity() == 0 {
+        if index.evict_oldest_document() == 0 {
+            break;
+        }
+    }
+    let added = index.ingest_document_neural_bounded(path, content, max_chunks, embed);
+    let _ = index.deduplicate_chunks();
+    added
 }
 
 /// Writes a retrieval reply -- the response header, then each hit with its path
@@ -2878,6 +2909,85 @@ pub fn extract_voice_asr_features(
     )
     .ok()?;
     Some((vad_start, vad_end, frames))
+}
+
+/// Runs Ring-3 voice activity detection and incremental Whisper 80-bin log-mel
+/// streaming (`WhisperFrameStreamer::push_samples` + `flush`) on 16 kHz PCM16
+/// audio without heap allocation.
+pub fn extract_voice_asr_features_streamed(
+    pcm16: &[i16],
+    norm_buf: &mut [f32],
+    mel_frames_out: &mut [[f32; inference::speech::WHISPER_N_MELS]],
+) -> Option<(usize, usize, usize)> {
+    if mel_frames_out.is_empty() {
+        return None;
+    }
+    let n = inference::speech::pcm16_to_f32_normalized(pcm16, norm_buf);
+    let (vad_start, vad_end) = inference::speech::detect_voice_activity(
+        &norm_buf[..n],
+        inference::speech::WHISPER_HOP_LENGTH,
+        inference::speech::WHISPER_HOP_LENGTH / 2,
+        0.03,
+        2,
+    )?;
+    let mut streamer = inference::speech::WhisperFrameStreamer::new();
+    let mut written = 0usize;
+    streamer.push_samples(&norm_buf[vad_start..vad_end], |mel| {
+        if written < mel_frames_out.len() {
+            mel_frames_out[written] = *mel;
+            written += 1;
+        }
+    });
+    if written < mel_frames_out.len() && streamer.buffered_samples() > 0 {
+        streamer.flush(|mel| {
+            if written < mel_frames_out.len() {
+                mel_frames_out[written] = *mel;
+                written += 1;
+            }
+        });
+    }
+    if written == 0 {
+        None
+    } else {
+        Some((vad_start, vad_end, written))
+    }
+}
+
+/// Synthesizes Kokoro 24 kHz PCM16 audio incrementally via
+/// [`inference::speech::KokoroStreamSynthesizer`] without requiring caller-side
+/// float/norm scratch buffers.
+pub fn synthesize_kokoro_tts_streamed(
+    magnitudes: &[[f32; inference::speech::KOKORO_ISTFT_FREQS]],
+    phases: &[[f32; inference::speech::KOKORO_ISTFT_FREQS]],
+    pcm16_out: &mut [i16],
+) -> Result<usize, inference::InferenceError> {
+    if magnitudes.len() != phases.len() {
+        return Err(inference::InferenceError::BufferTooSmall);
+    }
+    if magnitudes.is_empty() {
+        return Ok(0);
+    }
+    let total_samples = (magnitudes.len() - 1)
+        .checked_mul(inference::speech::KOKORO_ISTFT_HOP)
+        .and_then(|v| v.checked_add(inference::speech::KOKORO_ISTFT_N_FFT))
+        .ok_or(inference::InferenceError::BufferTooSmall)?;
+    if pcm16_out.len() < total_samples {
+        return Err(inference::InferenceError::BufferTooSmall);
+    }
+
+    let mut synth = inference::speech::KokoroStreamSynthesizer::new();
+    let mut offset = 0usize;
+    for (mag, phase) in magnitudes.iter().zip(phases.iter()) {
+        let mut hop_out = [0i16; inference::speech::KOKORO_ISTFT_HOP];
+        let n = synth.push_frame(mag, phase, &mut hop_out);
+        pcm16_out[offset..offset + n].copy_from_slice(&hop_out[..n]);
+        offset += n;
+    }
+    let mut tail_out = [0i16; inference::speech::KOKORO_ISTFT_N_FFT - inference::speech::KOKORO_ISTFT_HOP];
+    let tail_n = synth.flush(&mut tail_out);
+    pcm16_out[offset..offset + tail_n].copy_from_slice(&tail_out[..tail_n]);
+    offset += tail_n;
+    Ok(offset)
 }
 
 /// Synthesizes Kokoro 24 kHz PCM16 audio from STFT magnitude/phase spectra
@@ -12884,6 +12994,99 @@ mod acr_component_ipc_tests {
         .expect("tts synthesis succeeds");
         assert_eq!(written, 45);
         assert!(pcm16[..written].iter().any(|&s| s.abs() > 1000));
+    }
+
+    #[test]
+    fn test_streamed_speech_asr_and_kokoro_tts_lifecycle() {
+        let silence = [0i16; 640];
+        let mut norm_buf = [0.0f32; 1024];
+        let mut mel_frames = [[0.0f32; inference::speech::WHISPER_N_MELS]; 8];
+        assert!(extract_voice_asr_features_streamed(&silence, &mut norm_buf, &mut mel_frames).is_none());
+
+        // Short voiced segment (<400 samples) still emits 1 flushed finite mel frame.
+        let mut short_pcm = [0i16; 640];
+        for (i, slot) in short_pcm[160..440].iter_mut().enumerate() {
+            let s = inference::f32_sin(2.0 * core::f32::consts::PI * 800.0 * (i as f32) / 16_000.0);
+            *slot = (s * 16384.0) as i16;
+        }
+        let (_, _, frames) =
+            extract_voice_asr_features_streamed(&short_pcm, &mut norm_buf, &mut mel_frames)
+                .expect("streamed VAD + flush emits frame");
+        assert!(frames >= 1);
+        assert!(mel_frames[0].iter().all(|v| v.is_finite()));
+
+        // Streamed Kokoro TTS matches batch synthesis length and rejects mismatched/short outputs.
+        let mut mags = [[0.0f32; inference::speech::KOKORO_ISTFT_FREQS]; 6];
+        let mut phases = [[0.0f32; inference::speech::KOKORO_ISTFT_FREQS]; 6];
+        for frame_idx in 0..6 {
+            mags[frame_idx][2] = 2.5;
+            phases[frame_idx][2] = (frame_idx as f32) * core::f32::consts::PI;
+        }
+        let mut pcm_streamed = [0i16; 64];
+        let written = synthesize_kokoro_tts_streamed(&mags, &phases, &mut pcm_streamed)
+            .expect("streamed tts succeeds");
+        assert_eq!(written, 45);
+        assert!(pcm_streamed[..written].iter().any(|&s| s.abs() > 1000));
+
+        assert!(matches!(
+            synthesize_kokoro_tts_streamed(&mags, &phases[..5], &mut pcm_streamed),
+            Err(inference::InferenceError::BufferTooSmall)
+        ));
+        assert!(matches!(
+            synthesize_kokoro_tts_streamed(&mags, &phases, &mut pcm_streamed[..10]),
+            Err(inference::InferenceError::BufferTooSmall)
+        ));
+    }
+
+    #[test]
+    fn test_upsert_search_document_neural_replaces_evicts_and_compacts() {
+        let mut index = rag::RagIndex::new(true);
+        let mut embed = |text: &[u8]| -> Option<[i8; rag::RAG_VECTOR_DIM]> {
+            let mut v = [0i8; rag::RAG_VECTOR_DIM];
+            v[0] = (text.first().copied().unwrap_or(1) % 100) as i8 + 1;
+            Some(v)
+        };
+
+        // Negative: unbound neural index rejects upsert.
+        assert_eq!(
+            upsert_search_document_neural(&mut index, b"/storage/notes/a.txt", b"hello", 2, &mut embed),
+            0
+        );
+
+        assert!(index.bind_neural_artifact([0x44u8; 32], 1, 1024, 10));
+        // Negative: excluded path is refused.
+        assert_eq!(
+            upsert_search_document_neural(&mut index, b"/vault/secret.txt", b"secret", 2, &mut embed),
+            0
+        );
+
+        // Fill index to capacity across 48 distinct documents.
+        for i in 0..rag::MAX_RAG_CHUNKS {
+            let path = alloc::format!("/storage/notes/doc_{i}.txt");
+            let added = upsert_search_document_neural(
+                &mut index,
+                path.as_bytes(),
+                b"initial content",
+                1,
+                &mut embed,
+            );
+            assert_eq!(added, 1);
+        }
+        assert_eq!(index.count, rag::MAX_RAG_CHUNKS);
+        assert_eq!(index.remaining_capacity(), 0);
+
+        // Upsert at full capacity evicts oldest document (doc_0.txt) and inserts new doc.
+        let added_new = upsert_search_document_neural(
+            &mut index,
+            b"/storage/notes/latest.txt",
+            b"brand new content",
+            1,
+            &mut embed,
+        );
+        assert_eq!(added_new, 1);
+        assert_eq!(index.count, rag::MAX_RAG_CHUNKS);
+        assert!(!index.has_document(b"/storage/notes/doc_0.txt"));
+        assert!(index.has_document(b"/storage/notes/latest.txt"));
     }
 }
 

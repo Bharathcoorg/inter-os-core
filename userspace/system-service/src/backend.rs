@@ -1237,6 +1237,9 @@ impl NativeGgufBackend {
     }
 
     fn clear_kv_cache(&mut self) {
+        if let Some(cache) = self.kv_cache.as_mut() {
+            cache.reset_zeroing();
+        }
         self.kv_cache = None;
         self.kv_sha256 = [0u8; 32];
         self.kv_session_id = 0;
@@ -1552,13 +1555,14 @@ impl InferenceBackend for NativeGgufBackend {
         }
         let kv_cache = self.kv_cache.as_mut().ok_or(BackendError::InsufficientResources)?;
 
-        let ran = crate::weights::run_generative_model_with_kv_cache(
+        let sampling = crate::inference::SamplingParams::from_temperature(temperature);
+        let ran = crate::weights::run_generative_model_with_kv_cache_sampled(
             &mut reader,
             &config,
             tokens,
             kv_cache,
             max_new_tokens,
-            temperature,
+            &sampling,
             &is_cancelled,
             |token_id, _measurement| {
                 if let Ok(tok) = crate::get_or_build_resident_tokenizer(source_path) {
