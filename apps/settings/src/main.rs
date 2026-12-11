@@ -34,13 +34,15 @@ use interos_std as std;
 use settings::theme::{spacing, THEME};
 use settings::{
     UserTextScale,
-    display_caption, handler_caption, json_i64, json_str, parse_battery_payload,
-    parse_hardware_availability, parse_sensor_payload, parse_thermal_payload, stacked_height,
-    stacked_row_rect, syscall_status_name, text_scale_notice_for,
-    write_refusal_status, NOTICE_INNER_W, BatteryTelemetry,
-    DispatchOutcome, DocumentSlot, HardwareAvailability, OrbState, QueryOutcome,
-    SensorTelemetry, SystemUpdateState, TextScaleWrite, ThermalTelemetry, UpdateBadgeTone,
-    UpdatePhase, UpdateSlot,
+    companion_next_mode, decode_companion_response, display_caption, handler_caption, json_i64,
+    json_str, parse_battery_payload, parse_hardware_availability, parse_sensor_payload,
+    parse_thermal_payload, stacked_height, stacked_row_rect, syscall_status_name,
+    text_scale_notice_for, wipe_secret, write_refusal_status, CompanionStatus, NOTICE_INNER_W,
+    BatteryTelemetry, DispatchOutcome, DocumentSlot, HardwareAvailability, OrbState, QueryOutcome,
+    ScreenLockAction, ScreenLockFlow, ScreenLockMode, ScreenLockWrite, SensorTelemetry,
+    SystemUpdateState, TextScaleWrite, ThermalTelemetry, UpdateBadgeTone, UpdatePhase,
+    UpdateSlot, SL_ERR_LOCKOUT, SL_ERR_MISMATCH, SL_ERR_NONE, SL_ERR_NOT_CURRENT, SL_ERR_REFUSED,
+    SL_ERR_SHORT,
 };
 
 use interos_std::design::accessibility::DynamicType;
@@ -180,67 +182,6 @@ pub enum WallpaperSource {
     /// than default.
     Unread,
 }
-
-/// Which step of the screen-lock flow the panel is on.
-///
-/// WHY a PIN is set from Settings and not at boot: this shell no longer forces
-/// first-boot credential setup, so an owner with no lock gets a plain lock
-/// screen they swipe past. Adding, changing and removing a PIN are all owner
-/// decisions, so all three live in this panel and share one keypad.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScreenLockMode {
-    /// The overview: status, and the action the current lock state allows.
-    Idle,
-    /// Collecting the PIN currently set, before a change or a removal.
-    EnterCurrent,
-    /// Collecting the replacement PIN.
-    EnterNew,
-    /// Re-collecting the replacement PIN to confirm it.
-    ConfirmNew,
-}
-
-/// What the collected credentials are for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScreenLockAction {
-    /// No PIN exists: establishing the first one needs no current credential.
-    Establish,
-    /// A PIN exists: replace it. The kernel verifies the current one.
-    Change,
-    /// A PIN exists: remove it. The kernel verifies the current one.
-    Remove,
-}
-
-/// Outcome of the last credential write, reported from what the account layer
-/// actually returned.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScreenLockWrite {
-    /// No write attempted since the panel opened.
-    Unattempted,
-    /// The account layer established a PIN; it is now required to unlock.
-    Established,
-    /// The account layer replaced the PIN.
-    Changed,
-    /// The account layer removed the PIN; the lock screen no longer demands one.
-    Removed,
-    /// The account layer refused the write and nothing changed.
-    Refused,
-}
-
-/// What the panel is complaining about, or nothing.
-///
-/// WHY these are numbers and not a rendered string decided at the write site:
-/// the message is chosen where it is drawn, from the state, so a step that
-/// fails and a write that the kernel rejects cannot drift into one sentence
-/// that claims the wrong outcome.
-pub const SL_ERR_NONE: u8 = 0;
-/// Fewer than four digits were submitted.
-pub const SL_ERR_SHORT: u8 = 1;
-/// The two new-PIN entries did not match.
-pub const SL_ERR_MISMATCH: u8 = 2;
-/// The account layer refused the change.
-pub const SL_ERR_REFUSED: u8 = 3;
-/// The PIN typed as the current one was not accepted.
-pub const SL_ERR_NOT_CURRENT: u8 = 4;
 
 /// Reads one wallpaper key out of the settings store and resolves it.
 ///
@@ -440,23 +381,8 @@ pub power_profile: Option<PowerProfile>,
     pub system_update: SystemUpdateState,
     /// True if the last `ota.command` write was refused by the settings store.
     pub system_update_command_refused: bool,
-    /// Which step of the credential flow is in progress.
-    pub screen_lock_mode: ScreenLockMode,
-    /// What the collected credentials are for.
-    pub screen_lock_action: ScreenLockAction,
-    /// Digits typed on the visible step.
-    pub screen_lock_buf: [u8; 8],
-    pub screen_lock_len: usize,
-    /// The PIN recorded by the first step, awaited by the confirmation step.
-    pub screen_lock_pending: [u8; 8],
-    pub screen_lock_pending_len: usize,
-    /// The current PIN collected before a change or a removal.
-    pub screen_lock_current: [u8; 8],
-    pub screen_lock_current_len: usize,
-    /// What the panel is complaining about, or `SL_ERR_NONE`.
-    pub screen_lock_error: u8,
-    /// Outcome of the last credential write.
-    pub screen_lock_write: ScreenLockWrite,
+    /// Screen-lock PIN entry, confirmation, and zeroized buffer state.
+    pub screen_lock: ScreenLockFlow,
     /// The lock state the account layer reported, read when the panel opened and
     /// after every write. `None` means the query was refused, which the panel
     /// says out loud rather than presenting as "no PIN set".
@@ -509,7 +435,7 @@ pub power_profile: Option<PowerProfile>,
     pub agent_consent_request_id: Option<u64>,
     pub agent_consent_task_id: Option<u64>,
     pub agent_consent_state: AgentConsentState,
-    pub companion_learning_mode: u8,
+    pub companion_status: CompanionStatus,
 }
 
 /// Dynamic permission consent state queried from kernel Permission Manager.
@@ -670,16 +596,7 @@ impl SettingsApp {
             system_update_open: false,
             system_update: SystemUpdateState::new_unavailable(),
             system_update_command_refused: false,
-            screen_lock_mode: ScreenLockMode::Idle,
-            screen_lock_action: ScreenLockAction::Establish,
-            screen_lock_buf: [0; 8],
-            screen_lock_len: 0,
-            screen_lock_pending: [0; 8],
-            screen_lock_pending_len: 0,
-            screen_lock_current: [0; 8],
-            screen_lock_current_len: 0,
-            screen_lock_error: SL_ERR_NONE,
-            screen_lock_write: ScreenLockWrite::Unattempted,
+            screen_lock: ScreenLockFlow::new(),
             // WHY None: the account layer has not been asked yet, and "no PIN is
             // set" is a reading, not an absence of reading.
             screen_lock_reported: None,
@@ -714,7 +631,7 @@ impl SettingsApp {
             agent_consent_request_id: None,
             agent_consent_task_id: None,
             agent_consent_state: AgentConsentState::None,
-            companion_learning_mode: 0,
+            companion_status: CompanionStatus::Unknown,
         }
     }
 
@@ -729,56 +646,82 @@ impl SettingsApp {
     }
 
     /// Cycles companion learning mode (Off -> Explicit only -> Adaptive -> Custom) and persists over IPC.
-    /// The UI state is authoritatively updated only upon receiving an ACK from agentd.
+    /// The UI state is authoritatively updated only upon receiving a `STATUS_SUCCESS` ACK from agentd.
     pub fn cycle_companion_learning_mode(&mut self) {
-        let target_mode = (self.companion_learning_mode + 1) % 4;
+        let target_mode = companion_next_mode(self.companion_status);
+        let prev_budget = match self.companion_status {
+            CompanionStatus::Reported { budget_kb, .. } => budget_kb,
+            _ => 0,
+        };
         let payload = [2u8, target_mode];
         if std::ipc_send(
             interos_std::ai::SERVICE_AGENT_TASK_ID,
             interos_std::ai::MSG_TYPE_COMPANION_QUERY,
             &payload,
-        ).is_ok() {
+        )
+        .is_ok()
+        {
             let mut rx_buf = [0u8; 64];
             for _ in 0..10 {
                 if let Ok((sender, msg_type, len)) = std::ipc::receive_any(&mut rx_buf) {
-                    if sender == interos_std::ai::SERVICE_AGENT_TASK_ID
-                        && msg_type == interos_std::ai::MSG_TYPE_COMPANION_QUERY
-                    {
-                        let hdr_len = core::mem::size_of::<interos_std::ai::AiInferenceResponse>();
-                        if len >= hdr_len + 1 {
-                            let resp = &rx_buf[hdr_len..len];
-                            self.companion_learning_mode = resp[0];
-                            break;
+                    if let Some(status) = decode_companion_response(
+                        sender,
+                        msg_type,
+                        &rx_buf[..len],
+                        prev_budget,
+                    ) {
+                        self.companion_status = status;
+                        if matches!(status, CompanionStatus::Reported { .. }) {
+                            std::log("[SETTINGS APP] Companion learning mode updated.").ok();
+                        } else {
+                            std::log("[SETTINGS APP] Companion learning mode change refused by agentd.").ok();
                         }
+                        return;
                     }
+                    let _ = handle_appmcp_request(self, &rx_buf[..len], sender, msg_type);
                 }
                 std::yield_now();
             }
+            self.companion_status = CompanionStatus::Unknown;
+            std::log("[SETTINGS APP] Companion learning mode update timed out waiting for agentd.").ok();
+        } else {
+            self.companion_status = CompanionStatus::Unknown;
+            std::log("[SETTINGS APP] Companion service unreachable; learning mode unchanged.").ok();
         }
-        std::log("[SETTINGS APP] Companion learning mode updated.").ok();
     }
 
     /// Queries live acknowledged companion state from agentd over IPC.
     pub fn refresh_companion_state(&mut self) {
+        let prev_budget = match self.companion_status {
+            CompanionStatus::Reported { budget_kb, .. } => budget_kb,
+            _ => 0,
+        };
         let payload = [5u8];
         if std::ipc_send(
             interos_std::ai::SERVICE_AGENT_TASK_ID,
             interos_std::ai::MSG_TYPE_COMPANION_QUERY,
             &payload,
-        ).is_ok() {
+        )
+        .is_ok()
+        {
             let mut rx_buf = [0u8; 64];
-            if let Ok((sender, msg_type, len)) = std::ipc::receive_any(&mut rx_buf) {
-                if sender == interos_std::ai::SERVICE_AGENT_TASK_ID
-                    && msg_type == interos_std::ai::MSG_TYPE_COMPANION_QUERY
-                {
-                    let hdr_len = core::mem::size_of::<interos_std::ai::AiInferenceResponse>();
-                    if len >= hdr_len + 1 {
-                        let resp = &rx_buf[hdr_len..len];
-                        self.companion_learning_mode = resp[0];
+            for _ in 0..10 {
+                if let Ok((sender, msg_type, len)) = std::ipc::receive_any(&mut rx_buf) {
+                    if let Some(status) = decode_companion_response(
+                        sender,
+                        msg_type,
+                        &rx_buf[..len],
+                        prev_budget,
+                    ) {
+                        self.companion_status = status;
+                        return;
                     }
+                    let _ = handle_appmcp_request(self, &rx_buf[..len], sender, msg_type);
                 }
+                std::yield_now();
             }
         }
+        self.companion_status = CompanionStatus::Unknown;
     }
 
     /// Toggles or grants/revokes agent task capability based on current consent state.
@@ -787,15 +730,21 @@ impl SettingsApp {
         match self.agent_consent_state {
             AgentConsentState::Pending => {
                 if let Some(req_id) = self.agent_consent_request_id {
-                    let _ = std::consent_resolve(req_id, 1);
-                    std::log("[SETTINGS APP] Consent request GRANTED by user.").ok();
+                    if std::consent_resolve(req_id, 1).is_ok() {
+                        std::log("[SETTINGS APP] Consent request GRANTED by user.").ok();
+                    } else {
+                        std::log("[SETTINGS APP] Consent grant refused by the kernel.").ok();
+                    }
                     self.refresh_agent_consent();
                 }
             }
             AgentConsentState::Granted => {
                 let tid = self.agent_consent_task_id.unwrap_or(0);
-                let _ = std::revoke_permission(tid, std::SensitivePermission::AgentTask);
-                std::log("[SETTINGS APP] Consent REVOKED by user.").ok();
+                if std::revoke_permission(tid, std::SensitivePermission::AgentTask).is_ok() {
+                    std::log("[SETTINGS APP] Consent REVOKED by user.").ok();
+                } else {
+                    std::log("[SETTINGS APP] Consent revocation refused by the kernel.").ok();
+                }
                 self.refresh_agent_consent();
             }
             AgentConsentState::None => {}
@@ -1679,16 +1628,7 @@ impl SettingsApp {
     /// Opens the panel and reads the account layer's answer.
     pub fn open_screen_lock(&mut self) {
         self.screen_lock_open = true;
-        self.screen_lock_mode = ScreenLockMode::Idle;
-        self.screen_lock_action = ScreenLockAction::Establish;
-        self.screen_lock_buf = [0; 8];
-        self.screen_lock_len = 0;
-        self.screen_lock_pending = [0; 8];
-        self.screen_lock_pending_len = 0;
-        self.screen_lock_current = [0; 8];
-        self.screen_lock_current_len = 0;
-        self.screen_lock_error = SL_ERR_NONE;
-        self.screen_lock_write = ScreenLockWrite::Unattempted;
+        self.screen_lock.open();
         self.refresh_screen_lock();
     }
 
@@ -1699,28 +1639,19 @@ impl SettingsApp {
         self.screen_lock_has_credential = std::user_has_credential(uid).ok();
     }
 
-    /// Clears the typed entry and returns the panel to its overview.
+    /// Clears the typed entry without erasing an active step error.
     pub fn screen_lock_reset_entry(&mut self) {
-        self.screen_lock_buf = [0; 8];
-        self.screen_lock_len = 0;
-        self.screen_lock_error = SL_ERR_NONE;
+        self.screen_lock.clear_buf_preserve_error();
     }
 
     /// Appends one digit to the entry in progress.
     pub fn screen_lock_push(&mut self, digit: u8) {
-        if self.screen_lock_len < 8 {
-            self.screen_lock_buf[self.screen_lock_len] = digit;
-            self.screen_lock_len += 1;
-            self.screen_lock_error = SL_ERR_NONE;
-        }
+        self.screen_lock.push(digit);
     }
 
-    /// Deletes the last digit of the entry in progress.
+    /// Deletes the last digit of the entry in progress and wipes the removed byte.
     pub fn screen_lock_pop(&mut self) {
-        if self.screen_lock_len > 0 {
-            self.screen_lock_len -= 1;
-            self.screen_lock_error = SL_ERR_NONE;
-        }
+        self.screen_lock.pop();
     }
 
     /// Submits the typed entry and advances the flow, calling the account layer
@@ -1731,148 +1662,106 @@ impl SettingsApp {
     /// their own phone.
     pub fn screen_lock_submit(&mut self) {
         let uid = std::user_get_current();
-        let len = self.screen_lock_len;
+        let len = self.screen_lock.len;
         if len < SL_MIN_DIGITS {
-            self.screen_lock_error = SL_ERR_SHORT;
+            self.screen_lock.error = SL_ERR_SHORT;
             return;
         }
-        match self.screen_lock_mode {
+        match self.screen_lock.mode {
             ScreenLockMode::EnterCurrent => {
-                let current = self.screen_lock_buf;
+                let mut current = self.screen_lock.buf;
                 let current_len = len;
-                if self.screen_lock_action == ScreenLockAction::Remove {
-                    match std::user_clear_credential(uid, &current[..current_len]) {
-                        Ok(()) => {
-                            self.screen_lock_write = ScreenLockWrite::Removed;
-                            self.screen_lock_mode = ScreenLockMode::Idle;
-                            self.screen_lock_error = SL_ERR_NONE;
-                            std::log("[SETTINGS APP] Screen lock removed; the account layer reports it credential-less.",
-                            )
+                if self.screen_lock.action == ScreenLockAction::Remove {
+                    let ok = std::user_clear_credential(uid, &current[..current_len]).is_ok();
+                    wipe_secret(&mut current);
+                    let lockout = if ok {
+                        false
+                    } else {
+                        std::user_get_lock_state(uid) == Ok(std::UserLockState::Lockout)
+                    };
+                    self.screen_lock.apply_remove_result(ok, lockout);
+                    if ok {
+                        std::log("[SETTINGS APP] Screen lock removed; the account layer reports it credential-less.")
                             .ok();
-                        }
-                        Err(_) => {
-                            // WHY the current PIN is named as the suspect rather
-                            // than "write failed": the kernel only refuses this
-                            // call for an unverified credential, and the panel
-                            // should not tell the user their storage broke.
-                            self.screen_lock_write = ScreenLockWrite::Refused;
-                            self.screen_lock_error = SL_ERR_NOT_CURRENT;
-                            std::log("[SETTINGS APP:SECURITY] Credential removal refused: the current PIN did not verify.",
-                            )
+                    } else {
+                        std::log("[SETTINGS APP:SECURITY] Credential removal refused: the current PIN did not verify.")
                             .ok();
-                        }
                     }
-                    self.screen_lock_reset_entry();
                     self.refresh_screen_lock();
                     return;
                 }
-                // Change: the current PIN is kept for the account layer to verify
-                // when the replacement is written.
-                self.screen_lock_current = current;
-                self.screen_lock_current_len = current_len;
-                self.screen_lock_reset_entry();
-                self.screen_lock_mode = ScreenLockMode::EnterNew;
-                std::log("[SETTINGS APP] Current PIN accepted; enter the replacement.").ok();
+                let verified = std::user_unlock(uid, &current[..current_len]).is_ok();
+                wipe_secret(&mut current);
+                let lockout = if verified {
+                    false
+                } else {
+                    std::user_get_lock_state(uid) == Ok(std::UserLockState::Lockout)
+                };
+                self.screen_lock.apply_current_verify_for_change(verified, lockout);
+                if verified {
+                    std::log("[SETTINGS APP] Current PIN verified; enter the replacement.").ok();
+                } else {
+                    std::log("[SETTINGS APP:SECURITY] Current PIN verification refused; enter the current PIN.")
+                        .ok();
+                }
+                self.refresh_screen_lock();
             }
             ScreenLockMode::EnterNew => {
-                self.screen_lock_pending = self.screen_lock_buf;
-                self.screen_lock_pending_len = len;
-                self.screen_lock_reset_entry();
-                self.screen_lock_mode = ScreenLockMode::ConfirmNew;
+                self.screen_lock.stage_new_pin();
                 std::log("[SETTINGS APP] New PIN recorded; confirm it.").ok();
             }
             ScreenLockMode::ConfirmNew => {
-                let pending_len = self.screen_lock_pending_len;
-                if len != pending_len || self.screen_lock_buf[..len] != self.screen_lock_pending[..pending_len] {
-                    self.screen_lock_error = SL_ERR_MISMATCH;
-                    self.screen_lock_pending = [0; 8];
-                    self.screen_lock_pending_len = 0;
-                    self.screen_lock_reset_entry();
-                    self.screen_lock_mode = ScreenLockMode::EnterNew;
-                    std::log("[SETTINGS APP:SECURITY] The two new-PIN entries did not match; nothing was written.",
-                    )
-                    .ok();
+                if !self.screen_lock.check_confirm_matches() {
+                    std::log("[SETTINGS APP:SECURITY] The two new-PIN entries did not match; nothing was written.")
+                        .ok();
                     return;
                 }
-                let new_pin = self.screen_lock_buf;
-                let current = self.screen_lock_current;
-                let current_len = self.screen_lock_current_len;
-                let old: Option<&[u8]> = if self.screen_lock_action == ScreenLockAction::Establish {
+                let mut new_pin = self.screen_lock.buf;
+                let mut current = self.screen_lock.current;
+                let current_len = self.screen_lock.current_len;
+                let old: Option<&[u8]> = if self.screen_lock.action == ScreenLockAction::Establish {
                     None
                 } else {
                     Some(&current[..current_len])
                 };
-                match std::user_change_credential(uid, &new_pin[..len], old) {
-                    Ok(()) => {
-                        self.screen_lock_write = match self.screen_lock_action {
-                            ScreenLockAction::Establish => ScreenLockWrite::Established,
-                            _ => ScreenLockWrite::Changed,
-                        };
-                        self.screen_lock_mode = ScreenLockMode::Idle;
-                        self.screen_lock_error = SL_ERR_NONE;
-                        std::log("[SETTINGS APP:SECURITY] Credential written and persisted by the account layer.",
-                        )
+                let ok = std::user_change_credential(uid, &new_pin[..len], old).is_ok();
+                wipe_secret(&mut new_pin);
+                wipe_secret(&mut current);
+                self.screen_lock.apply_change_result(ok);
+                if ok {
+                    std::log("[SETTINGS APP:SECURITY] Credential written and persisted by the account layer.")
                         .ok();
-                    }
-                    Err(_) => {
-                        self.screen_lock_write = ScreenLockWrite::Refused;
-                        self.screen_lock_error = SL_ERR_REFUSED;
-                        std::log("[SETTINGS APP:SECURITY] Credential change refused by the account layer; nothing was written.",
-                        )
+                } else {
+                    std::log("[SETTINGS APP:SECURITY] Credential change refused by the account layer; nothing was written.")
                         .ok();
-                    }
                 }
-                self.screen_lock_pending = [0; 8];
-                self.screen_lock_pending_len = 0;
-                self.screen_lock_current = [0; 8];
-                self.screen_lock_current_len = 0;
-                self.screen_lock_reset_entry();
                 self.refresh_screen_lock();
             }
             ScreenLockMode::Idle => {
-                self.screen_lock_error = SL_ERR_NONE;
+                self.screen_lock.error = SL_ERR_NONE;
             }
         }
     }
 
     /// Starts a flow from the overview, given the action its button represents.
     pub fn screen_lock_begin(&mut self, action: ScreenLockAction) {
-        self.screen_lock_action = action;
-        self.screen_lock_buf = [0; 8];
-        self.screen_lock_len = 0;
-        self.screen_lock_pending = [0; 8];
-        self.screen_lock_pending_len = 0;
-        self.screen_lock_current = [0; 8];
-        self.screen_lock_current_len = 0;
-        self.screen_lock_error = SL_ERR_NONE;
-        self.screen_lock_mode = match action {
-            ScreenLockAction::Establish => ScreenLockMode::EnterNew,
-            _ => ScreenLockMode::EnterCurrent,
-        };
+        self.screen_lock.begin(action);
         std::log(match action {
-                ScreenLockAction::Establish => "[SETTINGS APP] Enter a new PIN to set a screen lock.\n",
-                ScreenLockAction::Change => "[SETTINGS APP] Enter the current PIN to change it.\n",
-                ScreenLockAction::Remove => "[SETTINGS APP] Enter the current PIN to remove the screen lock.\n",
-            },
-        )
+            ScreenLockAction::Establish => "[SETTINGS APP] Enter a new PIN to set a screen lock.\n",
+            ScreenLockAction::Change => "[SETTINGS APP] Enter the current PIN to change it.\n",
+            ScreenLockAction::Remove => "[SETTINGS APP] Enter the current PIN to remove the screen lock.\n",
+        })
         .ok();
     }
 
     /// Leaves any step in progress, returning to the overview without writing.
     pub fn screen_lock_cancel_step(&mut self) -> bool {
-        if self.screen_lock_mode == ScreenLockMode::Idle {
-            return false;
+        if self.screen_lock.cancel_step() {
+            std::log("[SETTINGS APP] Screen lock entry cancelled; nothing was written.").ok();
+            true
+        } else {
+            false
         }
-        self.screen_lock_mode = ScreenLockMode::Idle;
-        self.screen_lock_buf = [0; 8];
-        self.screen_lock_len = 0;
-        self.screen_lock_pending = [0; 8];
-        self.screen_lock_pending_len = 0;
-        self.screen_lock_current = [0; 8];
-        self.screen_lock_current_len = 0;
-        self.screen_lock_error = SL_ERR_NONE;
-        std::log("[SETTINGS APP] Screen lock entry cancelled; nothing was written.").ok();
-        true
     }
 
     /// Writes the pending selection to the selected targets.
@@ -2015,11 +1904,47 @@ impl SettingsApp {
     /// and the result would open the landing grid instead of the section its
     /// label names -- a destination that opens something other than what it
     /// says.
+    /// Refreshes the authoritative live state backing `section` when entered.
+    pub fn refresh_section(&mut self, section: Section) {
+        match section {
+            Section::Device => {
+                self.refresh_hardware_inventory();
+                self.refresh_display_settings();
+                self.refresh_thermals_and_sensors();
+            }
+            Section::Network => {
+                self.refresh_wireless();
+                self.refresh_hardware_inventory();
+            }
+            Section::Personal => {
+                self.refresh_personal();
+                self.refresh_wallpaper_values();
+            }
+            Section::Apps => {
+                self.refresh_apps_storage();
+            }
+            Section::Power => {
+                self.refresh_power();
+                self.refresh_thermals_and_sensors();
+            }
+            Section::Security => {
+                self.refresh_screen_lock();
+                self.refresh_agent_consent();
+                self.refresh_companion_state();
+            }
+            Section::System => {
+                self.refresh_platform();
+                self.display_about_device();
+            }
+        }
+    }
+
     pub fn open_requested_section(&mut self) -> bool {
         let Some(section) = read_section_intent() else {
             return false;
         };
         self.current_section = Some(section);
+        self.refresh_section(section);
         true
     }
 
@@ -2048,7 +1973,7 @@ impl SettingsApp {
             None => false,
         };
         if is_document {
-            if target == WallpaperTarget::Home
+            if target != WallpaperTarget::Lock
                 && std::settings_set("ui.wallpaper.home.document", payload.as_bytes()).is_err()
             {
                 std::log("[SETTINGS APP] The settings store refused the wallpaper document write; no wallpaper was changed.")
@@ -2077,7 +2002,7 @@ impl SettingsApp {
                 .ok();
             return;
         };
-        if target == WallpaperTarget::Home
+        if target != WallpaperTarget::Lock
             && std::settings_set("ui.wallpaper.home", scene.key).is_err()
         {
             std::log("[SETTINGS APP] The settings store refused the wallpaper write; no wallpaper was changed.")
@@ -2092,8 +2017,14 @@ impl SettingsApp {
             return;
         }
         self.wallpaper_write = WallpaperWrite::Applied(target);
-        self.wallpaper_home = Some(scene);
-        self.wallpaper_lock = Some(scene);
+        self.wallpaper_home = match target {
+            WallpaperTarget::Lock => self.wallpaper_home,
+            _ => Some(scene),
+        };
+        self.wallpaper_lock = match target {
+            WallpaperTarget::Home => self.wallpaper_lock,
+            _ => Some(scene),
+        };
         std::log("[SETTINGS APP] Wallpaper written to the settings store.").ok();
     }
 
@@ -5933,9 +5864,9 @@ fn row_pixel(
                     y,
                     cy,
                     b"Camera & Location Privacy",
-                    b"Hardware sensors isolated",
+                    b"No sensor privacy status query is exposed",
                     THEME.on_surface_variant,
-                    b"SECURED",
+                    b"NOT REPORTED",
                     THEME.on_surface_variant,
                     RowBoxes::user(),
                 ) {
@@ -5943,19 +5874,66 @@ fn row_pixel(
                 }
             }
             _ => {
-                let (detail, badge, ink): (&[u8], &[u8], u32) = match app.companion_learning_mode {
-                    0 => (b"Companion: Off | Budget: 64KB (Tap to cycle)", b"OFF", THEME.on_surface_variant),
-                    1 => (b"Companion: Explicit only | Budget: 64KB (Tap)", b"EXPLICIT", THEME.primary),
-                    2 => (b"Companion: Adaptive | Budget: 64KB (Tap)", b"ADAPTIVE", SUCCESS_LABEL),
-                    _ => (b"Companion: Custom | Budget: 64KB (Tap to cycle)", b"CUSTOM", THEME.primary),
-                };
+                let mut cbuf = [0u8; 64];
+                let (detail, detail_ink, badge, ink): (&[u8], u32, &[u8], u32) =
+                    match app.companion_status {
+                        CompanionStatus::Unknown => (
+                            b"Companion service did not answer",
+                            THEME.on_surface_variant,
+                            b"UNAVAILABLE",
+                            THEME.on_surface_variant,
+                        ),
+                        CompanionStatus::Refused { locked: true } => (
+                            b"Locked while device is locked",
+                            THEME.on_surface_variant,
+                            b"LOCKED",
+                            THEME.on_surface_variant,
+                        ),
+                        CompanionStatus::Refused { locked: false } => (
+                            b"Companion request refused by service",
+                            THEME.on_surface_variant,
+                            b"REFUSED",
+                            THEME.on_surface_variant,
+                        ),
+                        CompanionStatus::Reported {
+                            mode,
+                            budget_kb,
+                            locked,
+                            ..
+                        } => {
+                            if locked {
+                                (
+                                    b"Locked while device is locked",
+                                    THEME.on_surface_variant,
+                                    b"LOCKED",
+                                    THEME.on_surface_variant,
+                                )
+                            } else {
+                                let (prefix, badge, ink): (&[u8], &[u8], u32) = match mode {
+                                    0 => (b"Companion: Off", b"OFF", THEME.on_surface_variant),
+                                    1 => (b"Companion: Explicit only", b"EXPLICIT", THEME.primary),
+                                    2 => (b"Companion: Adaptive", b"ADAPTIVE", SUCCESS_LABEL),
+                                    _ => (b"Companion: Custom", b"CUSTOM", THEME.primary),
+                                };
+                                let mut n = push_suffix(&mut cbuf, 0, prefix);
+                                if budget_kb > 0 {
+                                    n = push_suffix(&mut cbuf, n, b" | Budget: ");
+                                    n += write_decimal(budget_kb, &mut cbuf[n..]);
+                                    n = push_suffix(&mut cbuf, n, b"KB (Tap)");
+                                } else {
+                                    n = push_suffix(&mut cbuf, n, b" (Tap to cycle)");
+                                }
+                                (&cbuf[..n], THEME.on_surface, badge, ink)
+                            }
+                        }
+                    };
                 if let Some(c) = row_head(
                     x,
                     y,
                     cy,
                     b"Local AI Companion Memory",
                     detail,
-                    THEME.on_surface,
+                    detail_ink,
                     badge,
                     ink,
                     RowBoxes::user(),
@@ -7197,9 +7175,9 @@ fn sl_state_line(app: &SettingsApp) -> (&'static [u8], &'static [u8], u32, &'sta
 
 /// The prompt for the step in progress, or an empty run on the overview.
 fn sl_prompt(app: &SettingsApp) -> &'static [u8] {
-    match app.screen_lock_mode {
+    match app.screen_lock.mode {
         ScreenLockMode::Idle => b"",
-        ScreenLockMode::EnterCurrent => match app.screen_lock_action {
+        ScreenLockMode::EnterCurrent => match app.screen_lock.action {
             ScreenLockAction::Change => b"Enter the current PIN",
             ScreenLockAction::Remove => b"Enter the current PIN to remove it",
             ScreenLockAction::Establish => b"Enter the current PIN",
@@ -7211,18 +7189,19 @@ fn sl_prompt(app: &SettingsApp) -> &'static [u8] {
 
 /// The complaint line for the current error, or an empty run.
 fn sl_error_line(app: &SettingsApp) -> &'static [u8] {
-    match app.screen_lock_error {
+    match app.screen_lock.error {
         SL_ERR_SHORT => b"At least 4 digits are required",
         SL_ERR_MISMATCH => b"The two entries did not match; nothing was written",
         SL_ERR_REFUSED => b"The account layer refused the change; nothing was written",
         SL_ERR_NOT_CURRENT => b"That is not the current PIN",
+        SL_ERR_LOCKOUT => b"Too many wrong attempts; wait before trying again",
         _ => b"",
     }
 }
 
 /// The outcome line for the last credential write.
 fn sl_write_line(app: &SettingsApp) -> &'static [u8] {
-    match app.screen_lock_write {
+    match app.screen_lock.write {
         ScreenLockWrite::Unattempted => {
             b"Changes are written by the account layer and kept across reboots"
         }
@@ -7337,7 +7316,7 @@ fn screen_lock_pixel(x: usize, y: usize, app: &SettingsApp) -> u32 {
     }
 
     // Step prompt and the typed-entry dots, only while a step is in progress.
-    if app.screen_lock_mode != ScreenLockMode::Idle {
+    if app.screen_lock.mode != ScreenLockMode::Idle {
         // WHY the prompt is the H3 rung: it is the panel's body text for the step
         // in progress, one rank below the panel's own title. Display made the
         // prompt compete with the title it belongs to.
@@ -7390,7 +7369,7 @@ fn screen_lock_pixel(x: usize, y: usize, app: &SettingsApp) -> u32 {
         let gap = SL_DOT_GAP;
         let total = 8 * dot + 7 * gap;
         let dx0 = (CONTENT_W - total) / 2;
-        let filled = app.screen_lock_len;
+        let filled = app.screen_lock.len;
         for i in 0..8usize {
             let cx0 = CONTENT_X + dx0 + i * (dot + gap);
             let cy0 = SL_DOTS_Y;
@@ -7413,7 +7392,7 @@ fn screen_lock_pixel(x: usize, y: usize, app: &SettingsApp) -> u32 {
     }
 
     // Keypad: only rendered when a PIN entry or change step is active.
-    if app.screen_lock_mode != ScreenLockMode::Idle && y >= SL_KEYS_Y && y < SL_KEYS_BOTTOM {
+    if app.screen_lock.mode != ScreenLockMode::Idle && y >= SL_KEYS_Y && y < SL_KEYS_BOTTOM {
         for row in 0..4usize {
             for col in 0..3usize {
                 let (kx, ky) = sl_key_origin(row, col);
@@ -7651,7 +7630,7 @@ fn screen_lock_at(px: u32, py: u32, app: &SettingsApp) -> Option<ScreenLockHit> 
     // WHY the keypad only answers mid-flow: on the overview there is nothing to
     // type, and a dead keypad that still reacts would look like a screen waiting
     // for a PIN it was never asked for.
-    if app.screen_lock_mode != ScreenLockMode::Idle && y >= SL_KEYS_Y {
+    if app.screen_lock.mode != ScreenLockMode::Idle && y >= SL_KEYS_Y {
         for row in 0..4usize {
             for col in 0..3usize {
                 let (kx, ky) = sl_key_origin(row, col);
@@ -8312,8 +8291,8 @@ fn font_scale_segment_at(px: u32, py: u32, offset: usize) -> Option<usize> {
     None
 }
 
-fn profile_segment_at(px: u32, py: u32) -> Option<usize> {
-    let (cy, _) = detail_row_rect(Section::Power, 1);
+fn profile_segment_at(px: u32, py: u32, offset: usize) -> Option<usize> {
+    let (cy, _) = detail_row_rect_scrolled(Section::Power, 1, offset);
     let dy = RowBoxes::user().seg_dy();
     for i in 0..3 {
         let sx = CONTENT_X + ROW_PAD + i * (SEG_W + SEG_GAP);
@@ -8344,6 +8323,7 @@ fn handle_tap(
             std::log("[SETTINGS APP] System Update surface dismissed.").ok();
         } else if settings.screen_lock_open {
             if !settings.screen_lock_cancel_step() {
+                settings.screen_lock.wipe_all();
                 settings.screen_lock_open = false;
                 std::log("[SETTINGS APP] Screen lock panel dismissed.",
                 )
@@ -8362,6 +8342,7 @@ fn handle_tap(
             )
             .ok();
         } else {
+            settings.screen_lock.wipe_all();
             std::log(
                 "[SETTINGS APP] Back control pressed at root. Exiting to launcher.",
             )
@@ -8372,6 +8353,7 @@ fn handle_tap(
             std::exit_with_code(0);
         }
     } else if HOME_HIT.contains(input.x as usize, input.y as usize) {
+        settings.screen_lock.wipe_all();
         std::log("[SETTINGS APP] Home gesture pressed. Exiting to launcher.",
         )
         .ok();
@@ -8380,8 +8362,10 @@ fn handle_tap(
         }
         std::exit_with_code(0);
     } else if settings.sensors_open {
-        // Any tap on Sensors surface refreshes live sensor telemetry
+        // Any tap on Sensors surface refreshes live sensor, battery, and key probes
         settings.refresh_thermals_and_sensors();
+        settings.refresh_power();
+        settings.audit_security();
     } else if settings.system_update_open {
         match system_update_at(input.x, input.y, settings) {
             Some(SystemUpdateHit::Check) => settings.check_for_system_update(),
@@ -8419,12 +8403,15 @@ fn handle_tap(
                 }
             }
             Some(ScreenLockHit::Submit) => {
-                let was_typing = settings.screen_lock_mode
-                    != ScreenLockMode::Idle;
+                let was_typing = settings.screen_lock.mode != ScreenLockMode::Idle;
+                let prev_write = settings.screen_lock.write;
                 settings.screen_lock_submit();
-                let still_typing =
-                    settings.screen_lock_mode != ScreenLockMode::Idle;
-                if surface > 0 && was_typing && still_typing {
+                let still_typing = settings.screen_lock.mode != ScreenLockMode::Idle;
+                if surface > 0
+                    && was_typing
+                    && still_typing
+                    && settings.screen_lock.write == prev_write
+                {
                     render_settings_band(
                         surface,
                         settings,
@@ -8547,6 +8534,8 @@ fn handle_tap(
                     ) {
                         settings.sensors_open = true;
                         settings.refresh_thermals_and_sensors();
+                        settings.refresh_power();
+                        settings.audit_security();
                         settings.reset_scroll();
                         std::log("[SETTINGS APP] Sensors & Diagnostics sub-page opened.",
                         )
@@ -8555,7 +8544,7 @@ fn handle_tap(
                 }
             }
             Section::Power => {
-                if let Some(i) = profile_segment_at(input.x, input.y) {
+                if let Some(i) = profile_segment_at(input.x, input.y, settings.scroll.offset) {
                     let profile = match i {
                         0 => PowerProfile::Performance,
                         1 => PowerProfile::Balanced,
@@ -8645,13 +8634,7 @@ fn handle_tap(
         }
     } else if let Some(section) = landing_card_at(input.x, input.y) {
         settings.current_section = Some(section);
-        if section == Section::System {
-            settings.display_about_device();
-        }
-        if section == Section::Security {
-            settings.refresh_agent_consent();
-            settings.refresh_companion_state();
-        }
+        settings.refresh_section(section);
         settings.refresh_wallpaper_values();
         settings.reset_scroll();
         std::log("[SETTINGS APP] System Space category opened; tab switched.",
@@ -8700,7 +8683,24 @@ fn handle_appmcp_request(_settings: &mut SettingsApp, raw: &[u8], sender: u64, m
     match req.tool_id {
         std::appmcp::TOOL_ID_SETTINGS_GET => {
             let key_bytes = req.payload();
-            let key = core::str::from_utf8(key_bytes).unwrap_or("");
+            let Ok(key) = core::str::from_utf8(key_bytes) else {
+                let resp = std::appmcp::AppMcpResponse::error(
+                    std::appmcp::APPMCP_STATUS_INVALID_ARGUMENTS,
+                    req.tool_id,
+                    req.token,
+                );
+                let _ = std::ipc_send(sender, std::appmcp::APPMCP_MSG_RESPONSE, &resp.to_bytes());
+                return true;
+            };
+            if key.is_empty() {
+                let resp = std::appmcp::AppMcpResponse::error(
+                    std::appmcp::APPMCP_STATUS_INVALID_ARGUMENTS,
+                    req.tool_id,
+                    req.token,
+                );
+                let _ = std::ipc_send(sender, std::appmcp::APPMCP_MSG_RESPONSE, &resp.to_bytes());
+                return true;
+            }
             let mut buf = [0u8; 32];
             match std::settings_get(key, &mut buf) {
                 Ok(n) => {
@@ -8729,7 +8729,24 @@ fn handle_appmcp_request(_settings: &mut SettingsApp, raw: &[u8], sender: u64, m
                 }
             }
             if let Some(i) = delim {
-                let key = core::str::from_utf8(&payload[..i]).unwrap_or("");
+                let Ok(key) = core::str::from_utf8(&payload[..i]) else {
+                    let resp = std::appmcp::AppMcpResponse::error(
+                        std::appmcp::APPMCP_STATUS_INVALID_ARGUMENTS,
+                        req.tool_id,
+                        req.token,
+                    );
+                    let _ = std::ipc_send(sender, std::appmcp::APPMCP_MSG_RESPONSE, &resp.to_bytes());
+                    return true;
+                };
+                if key.is_empty() {
+                    let resp = std::appmcp::AppMcpResponse::error(
+                        std::appmcp::APPMCP_STATUS_INVALID_ARGUMENTS,
+                        req.tool_id,
+                        req.token,
+                    );
+                    let _ = std::ipc_send(sender, std::appmcp::APPMCP_MSG_RESPONSE, &resp.to_bytes());
+                    return true;
+                }
                 let val = if i + 1 < payload.len() { &payload[i + 1..] } else { b"" };
                 // WHY the status is read from the refusal and not fixed at
                 // "storage full": a refused write is the device saying no --
@@ -8832,6 +8849,8 @@ pub extern "C" fn _start() -> ! {
     // 6. Audit Security & Hardware Keystore (Security detail)
     settings.audit_security();
     settings.refresh_screen_lock();
+    settings.refresh_agent_consent();
+    settings.refresh_companion_state();
 
     // 7. Query About Device & Hardware RTC (System detail)
     // WHY before the About read: the landing card's version line and the
@@ -8913,9 +8932,7 @@ pub extern "C" fn _start() -> ! {
                         if settings.pending_section_at == 0 || now >= settings.pending_section_at {
                             settings.pending_section = None;
                             settings.current_section = Some(section);
-                            if section == Section::Power {
-                                settings.refresh_power();
-                            }
+                            settings.refresh_section(section);
                             settings.reset_scroll();
                             std::log("[SETTINGS APP] Vitality orb opened Power & Battery.").ok();
                             if surface > 0 {
@@ -8935,8 +8952,17 @@ pub extern "C" fn _start() -> ! {
                     // A card tap navigated while the orb's open was pending.
                     settings.pending_section = None;
                     if settings.current_section == Some(Section::Security) && (settings.frame_count % 8) == 0 {
+                        let prev_consent = settings.agent_consent_state;
+                        let prev_companion = settings.companion_status;
                         settings.refresh_agent_consent();
                         settings.refresh_companion_state();
+                        if surface > 0
+                            && (settings.agent_consent_state != prev_consent
+                                || settings.companion_status != prev_companion)
+                        {
+                            render_settings_ui(surface, &settings);
+                            let _ = std::surface_flip();
+                        }
                     }
                 }
                 if settings.system_update_open
@@ -8984,6 +9010,7 @@ pub extern "C" fn _start() -> ! {
                             }
                             continue;
                         }
+                        settings.screen_lock.wipe_all();
                         std::log("[SETTINGS APP] Navigation gesture recognized. Exiting to launcher.",
                         )
                         .ok();

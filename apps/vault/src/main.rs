@@ -42,9 +42,9 @@ use interos_std as std;
 use interos_std::design::{components, outline_text};
 use vault::theme::{spacing, type_scale, THEME};
 use vault::{
-    fletcher32, hex_decode, hex_encode, hit_test_pin_disc, key_material_row, pin_unlocks,
-    wipe_secret, BackupState, EntropyProbe, IdentityState, KeyProbe, VaultSectorType, PIN_COLS,
-    PIN_DISC_RADIUS, PIN_ROWS,
+    fletcher32, hex_decode, hex_encode, hit_test_pin_disc, key_material_row, pin_submit_ready,
+    pin_unlocks, wipe_secret, BackupState, EntropyProbe, IdentityState, KeyProbe,
+    VaultSectorType, PIN_COLS, PIN_DISC_RADIUS, PIN_ROWS,
 };
 
 const W: usize = 720;
@@ -93,6 +93,7 @@ pub struct VaultApp {
     pub pin_buf: [u8; 8],
     pub pin_len: usize,
     pub pin_error: bool,
+    pub pin_lockout: bool,
     pub clock: [u8; 5],
     pub clock_ok: bool,
 }
@@ -170,6 +171,7 @@ impl VaultApp {
             pin_buf: [0u8; 8],
             pin_len: 0,
             pin_error: false,
+            pin_lockout: false,
             clock: [b' '; 5],
             clock_ok: false,
         }
@@ -209,6 +211,7 @@ impl VaultApp {
             Ok(_) => KeyProbe::Short,
             Err(e) => KeyProbe::Refused(e),
         };
+        wipe_secret(&mut key0);
 
         let mut key1 = [0u8; 32];
         self.key_probe[1] = match std::keystore_derive(STORAGE_KEY_SLOT, &mut key1) {
@@ -221,6 +224,7 @@ impl VaultApp {
             Ok(_) => KeyProbe::Short,
             Err(e) => KeyProbe::Refused(e),
         };
+        wipe_secret(&mut key1);
 
         if !self.keys_derived() {
             std::log("[VAULT APP] Hardware keystore did not export raw key material to Ring 3; no key is claimed.",
@@ -874,12 +878,16 @@ fn pin_modal_pixel(x: usize, y: usize, vault: &VaultApp) -> u32 {
         if let Some(c) = caption_pixel(x, y, MARGIN + PAD, PROMPT_Y + 18, b"CREDENTIAL VAULT ACCESS", INNER_W) {
             return c;
         }
-        let (verdict, ink): (&[u8], u32) = if vault.pin_error {
+        let (verdict, ink): (&[u8], u32) = if vault.pin_lockout {
+            (b"TRY LATER", THEME.error)
+        } else if vault.pin_error {
             (b"WRONG PIN", THEME.error)
         } else {
             (b"PIN REQUIRED", THEME.primary)
         };
-        let desc: &[u8] = if vault.pin_error {
+        let desc: &[u8] = if vault.pin_lockout {
+            b"Too many wrong tries; wait before trying again"
+        } else if vault.pin_error {
             b"Incorrect PIN. Please re-enter code."
         } else {
             b"Enter the 4-8 digit PIN you set."
@@ -1774,13 +1782,16 @@ pub fn status_band() -> (usize, usize) {
     (0, STATUS_BAR_HEIGHT)
 }
 
-fn refresh_clock(vault: &mut VaultApp) {
+fn refresh_clock(vault: &mut VaultApp) -> bool {
+    let prev_clock = vault.clock;
+    let prev_ok = vault.clock_ok;
     if let Some(now) = std::rtc::Reading::now() {
         vault.clock = now.clock_text();
         vault.clock_ok = true;
     } else {
         vault.clock_ok = false;
     }
+    vault.clock != prev_clock || vault.clock_ok != prev_ok
 }
 
 #[inline(never)]
@@ -2348,6 +2359,7 @@ fn handle_vault_touch(vault: &mut VaultApp, x: u32, y: u32) -> Tap {
             vault.pin_modal_open = false;
             clear_pin(vault);
             vault.pin_error = false;
+            vault.pin_lockout = false;
             status(vault, b"PIN authentication cancelled");
             return Tap::Redraw(Dirty::All);
         }
@@ -2367,6 +2379,7 @@ fn handle_vault_touch(vault: &mut VaultApp, x: u32, y: u32) -> Tap {
                         vault.pin_buf[vault.pin_len] = key;
                         vault.pin_len += 1;
                         vault.pin_error = false;
+                        vault.pin_lockout = false;
                     }
                     std::audio_haptic_click().ok();
                     if vault.pin_len == 4 {
@@ -2386,6 +2399,7 @@ fn handle_vault_touch(vault: &mut VaultApp, x: u32, y: u32) -> Tap {
                             vault.pin_modal_open = false;
                             vault.show_credentials = true;
                             vault.pin_error = false;
+                            vault.pin_lockout = false;
                             status(vault, b"identity authenticated: vault unlocked");
                             std::log("[VAULT] Sovereign identity authenticated. Vault unlocked.").ok();
                         }
@@ -2395,6 +2409,7 @@ fn handle_vault_touch(vault: &mut VaultApp, x: u32, y: u32) -> Tap {
                 b'C' => {
                     clear_pin(vault);
                     vault.pin_error = false;
+                    vault.pin_lockout = false;
                     status(vault, b"PIN cleared");
                     std::audio_haptic_click().ok();
                     return Tap::Redraw(Dirty::All);
@@ -2405,6 +2420,7 @@ fn handle_vault_touch(vault: &mut VaultApp, x: u32, y: u32) -> Tap {
                         wipe_secret(&mut vault.pin_buf[vault.pin_len..]);
                     }
                     vault.pin_error = false;
+                    vault.pin_lockout = false;
                     status(vault, b"PIN digit deleted");
                     std::audio_haptic_click().ok();
                     return Tap::Redraw(Dirty::All);
@@ -2414,6 +2430,9 @@ fn handle_vault_touch(vault: &mut VaultApp, x: u32, y: u32) -> Tap {
         }
 
         if in_round(x, y, MARGIN, UNLOCK_BTN_Y, CARD_W, UNLOCK_BTN_H, 14) {
+            if !pin_submit_ready(vault.pin_len) {
+                return Tap::None;
+            }
             let entered_pin = &vault.pin_buf[..vault.pin_len];
             let unlock_ok = pin_unlocks(
                 std::user_unlock(0, entered_pin).is_ok(),
@@ -2426,10 +2445,13 @@ fn handle_vault_touch(vault: &mut VaultApp, x: u32, y: u32) -> Tap {
                 vault.pin_modal_open = false;
                 vault.show_credentials = true;
                 vault.pin_error = false;
+                vault.pin_lockout = false;
                 status(vault, b"identity authenticated: vault unlocked");
                 std::log("[VAULT] Sovereign identity authenticated. Vault unlocked.").ok();
             } else {
                 vault.pin_error = true;
+                vault.pin_lockout =
+                    std::user_get_lock_state(0) == Ok(std::UserLockState::Lockout);
                 status(vault, b"authentication failed: invalid PIN");
                 std::log("[VAULT] Sovereign authentication failed: invalid PIN.").ok();
             }
@@ -2466,6 +2488,8 @@ fn handle_vault_touch(vault: &mut VaultApp, x: u32, y: u32) -> Tap {
             vault.pin_modal_open = true;
             clear_pin(vault);
             vault.pin_error = false;
+            vault.pin_lockout =
+                std::user_get_lock_state(0) == Ok(std::UserLockState::Lockout);
         }
         std::audio_haptic_click().ok();
         return Tap::Redraw(Dirty::All);
@@ -2671,10 +2695,14 @@ pub extern "C" fn _start() -> ! {
             let _ = std::surface_flip();
         }
         if let Ok(events) = std::event_poll(std::EVENT_TOUCH_INPUT | std::EVENT_TIMER_TICK, 100) {
-            // WHY there is no flip on the timer tick: the app repaints only
-            // the rows an input dirtied, and publishing a frame it did not
-            // write tells the platform's compositor to re-present someone
-            // else's picture. A frame is published by the task that finished
+            if (events & std::EVENT_TIMER_TICK) != 0 && refresh_clock(&mut vault) {
+                render_vault_band(surface, &vault, 0, STATUS_BAR_HEIGHT);
+                let _ = std::surface_flip();
+            }
+            // WHY there is no flip on an unchanged timer tick: the app repaints only
+            // the rows an input or clock minute actually dirtied, and publishing a
+            // frame it did not write tells the platform's compositor to re-present
+            // someone else's picture. A frame is published by the task that finished
             // writing it, and by nobody else.
             if (events & std::EVENT_TOUCH_INPUT) != 0 {
                 let mut input = std::InputEvent {
@@ -2704,6 +2732,7 @@ pub extern "C" fn _start() -> ! {
                             || input.kind == 8
                             || input.kind == 10)
                     {
+                        clear_pin(&mut vault);
                         std::log("[VAULT APP] Navigation gesture recognized. Returning to launcher.",
                         )
                         .ok();
@@ -2717,6 +2746,7 @@ pub extern "C" fn _start() -> ! {
                     if std::input_event_is_tap(input.kind) {
                         match handle_vault_touch(&mut vault, input.x, input.y) {
                             Tap::Leave(msg) => {
+                                clear_pin(&mut vault);
                                 std::log(msg).ok();
                                 release_surface();
                                 std::exit_with_code(0);

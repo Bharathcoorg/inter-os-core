@@ -260,6 +260,18 @@ pub fn hit_test_pin_disc(x: usize, y: usize) -> Option<u8> {
 /// The shortest PIN the pad accepts.
 pub const PIN_MIN_LEN: usize = 4;
 
+/// The longest PIN the pad accepts.
+pub const PIN_MAX_LEN: usize = 8;
+
+/// Whether the UNLOCK action is enabled for the current entry length.
+///
+/// Tapping the disabled button before 4 digits must not invoke `user_unlock`
+/// (which would accept an empty secret on credential-less accounts or burn
+/// failed attempts on PIN-protected accounts).
+pub const fn pin_submit_ready(pin_len: usize) -> bool {
+    pin_len >= PIN_MIN_LEN && pin_len <= PIN_MAX_LEN
+}
+
 /// Whether a PIN attempt may open the credential list.
 ///
 /// `verified` is the platform's own answer to `user_unlock` for the entered
@@ -1066,6 +1078,23 @@ mod tests {
     fn wiping_an_empty_buffer_is_harmless() {
         let mut empty: [u8; 0] = [];
         wipe_secret(&mut empty);
+    }
+
+    #[test]
+    fn pin_submit_requires_four_to_eight_digits() {
+        for len in 0..PIN_MIN_LEN {
+            assert!(
+                !pin_submit_ready(len),
+                "unlock button accepted too-short PIN length {len}"
+            );
+        }
+        for len in PIN_MIN_LEN..=PIN_MAX_LEN {
+            assert!(
+                pin_submit_ready(len),
+                "unlock button rejected valid PIN length {len}"
+            );
+        }
+        assert!(!pin_submit_ready(PIN_MAX_LEN + 1));
     }
 }
 

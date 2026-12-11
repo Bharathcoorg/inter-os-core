@@ -315,14 +315,16 @@ impl PinBuffer {
     pub fn pop(&mut self) -> Option<u8> {
         if self.len > 0 {
             self.len -= 1;
-            Some(self.digits[self.len])
+            let digit = self.digits[self.len];
+            wipe_secret(&mut self.digits[self.len..]);
+            Some(digit)
         } else {
             None
         }
     }
 
     pub fn reset(&mut self) {
-        self.digits = [0; PIN_MAX_DIGITS];
+        wipe_secret(&mut self.digits);
         self.len = 0;
     }
 
@@ -678,7 +680,7 @@ pub fn json_i64(buf: &[u8], key: &[u8]) -> Option<i64> {
     if digits == 0 {
         return None;
     }
-    Some(if negative { -v } else { v })
+    Some(if negative { v.saturating_neg() } else { v })
 }
 
 /// Parses a quoted string value for `key` into `out`.
@@ -1568,6 +1570,309 @@ fn append_u8_decimal(out: &mut [u8], offset: usize, val: u8) -> usize {
         len += 1;
     }
     append_bytes(out, offset, &tmp[..len])
+}
+
+/// Overwrites a secret buffer with volatile zero writes so the bytes do not
+/// linger in process memory after use.
+pub fn wipe_secret(buf: &mut [u8]) {
+    for byte in buf.iter_mut() {
+        unsafe {
+            core::ptr::write_volatile(byte, 0);
+        }
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    core::hint::black_box(buf.as_mut_ptr());
+}
+
+/// Authoritative status of the local AI companion memory setting as reported
+/// by `agentd` over IPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompanionStatus {
+    /// Service did not reply or has not been queried yet.
+    Unknown,
+    /// Service replied with `STATUS_SUCCESS` and a valid learning mode.
+    Reported {
+        mode: u8,
+        budget_kb: u32,
+        locked: bool,
+        private_session: bool,
+    },
+    /// Service replied with a non-zero status (e.g. `DEVICE_LOCKED`,
+    /// `UNAUTHORIZED_CALLER`, `MEMORY_UNAVAILABLE`).
+    Refused { locked: bool },
+}
+
+/// Decodes an IPC response from `agentd` (`MSG_TYPE_COMPANION_QUERY`),
+/// verifying `AiInferenceResponse.status == STATUS_SUCCESS` before trusting
+/// any payload byte.
+pub fn decode_companion_response(
+    sender: u64,
+    msg_type: u32,
+    raw: &[u8],
+    prev_budget_kb: u32,
+) -> Option<CompanionStatus> {
+    if sender != std::ai::SERVICE_AGENT_TASK_ID
+        || msg_type != std::ai::MSG_TYPE_COMPANION_QUERY
+    {
+        return None;
+    }
+    let hdr_len = core::mem::size_of::<std::ai::AiInferenceResponse>();
+    if raw.len() < hdr_len {
+        return None;
+    }
+    let status = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let payload = &raw[hdr_len..];
+    if status != std::ai::STATUS_SUCCESS {
+        return Some(CompanionStatus::Refused {
+            locked: payload == b"DEVICE_LOCKED",
+        });
+    }
+    let &mode = payload.first()?;
+    if mode > 3 {
+        return None;
+    }
+    if payload.len() >= 15 {
+        let private_session = payload[1] != 0;
+        let locked = payload[2] != 0;
+        let budget_bytes = u32::from_le_bytes([payload[11], payload[12], payload[13], payload[14]]);
+        Some(CompanionStatus::Reported {
+            mode,
+            budget_kb: budget_bytes / 1024,
+            locked,
+            private_session,
+        })
+    } else {
+        Some(CompanionStatus::Reported {
+            mode,
+            budget_kb: prev_budget_kb,
+            locked: false,
+            private_session: false,
+        })
+    }
+}
+
+/// Next learning mode to request when tapping the Companion Memory row.
+pub const fn companion_next_mode(status: CompanionStatus) -> u8 {
+    match status {
+        CompanionStatus::Reported { mode, .. } => (mode + 1) % 4,
+        _ => 1,
+    }
+}
+
+/// Which step of the screen-lock flow the panel is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenLockMode {
+    /// The overview: status, and the action the current lock state allows.
+    Idle,
+    /// Collecting the PIN currently set, before a change or a removal.
+    EnterCurrent,
+    /// Collecting the replacement PIN.
+    EnterNew,
+    /// Re-collecting the replacement PIN to confirm it.
+    ConfirmNew,
+}
+
+/// What the collected credentials are for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenLockAction {
+    /// No PIN exists: establishing the first one needs no current credential.
+    Establish,
+    /// A PIN exists: replace it. The kernel verifies the current one.
+    Change,
+    /// A PIN exists: remove it. The kernel verifies the current one.
+    Remove,
+}
+
+/// Outcome of the last credential write, reported from what the account layer
+/// actually returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenLockWrite {
+    /// No write attempted since the panel opened.
+    Unattempted,
+    /// The account layer established a PIN; it is now required to unlock.
+    Established,
+    /// The account layer replaced the PIN.
+    Changed,
+    /// The account layer removed the PIN; the lock screen no longer demands one.
+    Removed,
+    /// The account layer refused the write and nothing changed.
+    Refused,
+}
+
+/// No screen-lock input error.
+pub const SL_ERR_NONE: u8 = 0;
+/// Fewer than four digits were submitted.
+pub const SL_ERR_SHORT: u8 = 1;
+/// The two new-PIN entries did not match.
+pub const SL_ERR_MISMATCH: u8 = 2;
+/// The account layer refused the change.
+pub const SL_ERR_REFUSED: u8 = 3;
+/// The PIN typed as the current one was not accepted.
+pub const SL_ERR_NOT_CURRENT: u8 = 4;
+/// The account is temporarily locked out after too many failed attempts.
+pub const SL_ERR_LOCKOUT: u8 = 5;
+
+/// Pure state machine for screen-lock PIN entry, confirmation, and zeroization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScreenLockFlow {
+    pub mode: ScreenLockMode,
+    pub action: ScreenLockAction,
+    pub buf: [u8; PIN_MAX_DIGITS],
+    pub len: usize,
+    pub pending: [u8; PIN_MAX_DIGITS],
+    pub pending_len: usize,
+    pub current: [u8; PIN_MAX_DIGITS],
+    pub current_len: usize,
+    pub error: u8,
+    pub write: ScreenLockWrite,
+}
+
+impl ScreenLockFlow {
+    pub const fn new() -> Self {
+        Self {
+            mode: ScreenLockMode::Idle,
+            action: ScreenLockAction::Establish,
+            buf: [0; PIN_MAX_DIGITS],
+            len: 0,
+            pending: [0; PIN_MAX_DIGITS],
+            pending_len: 0,
+            current: [0; PIN_MAX_DIGITS],
+            current_len: 0,
+            error: SL_ERR_NONE,
+            write: ScreenLockWrite::Unattempted,
+        }
+    }
+
+    pub fn open(&mut self) {
+        self.wipe_all();
+        self.mode = ScreenLockMode::Idle;
+        self.action = ScreenLockAction::Establish;
+        self.error = SL_ERR_NONE;
+        self.write = ScreenLockWrite::Unattempted;
+    }
+
+    pub fn clear_buf_preserve_error(&mut self) {
+        wipe_secret(&mut self.buf);
+        self.len = 0;
+    }
+
+    pub fn wipe_all(&mut self) {
+        wipe_secret(&mut self.buf);
+        self.len = 0;
+        wipe_secret(&mut self.pending);
+        self.pending_len = 0;
+        wipe_secret(&mut self.current);
+        self.current_len = 0;
+    }
+
+    pub fn push(&mut self, digit: u8) {
+        if self.len < PIN_MAX_DIGITS {
+            self.buf[self.len] = digit;
+            self.len += 1;
+            self.error = SL_ERR_NONE;
+        }
+    }
+
+    pub fn pop(&mut self) {
+        if self.len > 0 {
+            self.len -= 1;
+            wipe_secret(&mut self.buf[self.len..]);
+            self.error = SL_ERR_NONE;
+        }
+    }
+
+    pub fn begin(&mut self, action: ScreenLockAction) {
+        self.wipe_all();
+        self.action = action;
+        self.error = SL_ERR_NONE;
+        self.mode = match action {
+            ScreenLockAction::Establish => ScreenLockMode::EnterNew,
+            ScreenLockAction::Change | ScreenLockAction::Remove => ScreenLockMode::EnterCurrent,
+        };
+    }
+
+    pub fn cancel_step(&mut self) -> bool {
+        if self.mode == ScreenLockMode::Idle {
+            return false;
+        }
+        self.wipe_all();
+        self.mode = ScreenLockMode::Idle;
+        self.error = SL_ERR_NONE;
+        true
+    }
+
+    /// Records the outcome of verifying the current PIN before moving to `EnterNew`.
+    pub fn apply_current_verify_for_change(&mut self, ok: bool, lockout: bool) {
+        if ok {
+            let len = self.len;
+            self.current = self.buf;
+            self.current_len = len;
+            self.clear_buf_preserve_error();
+            self.error = SL_ERR_NONE;
+            self.mode = ScreenLockMode::EnterNew;
+        } else {
+            self.write = ScreenLockWrite::Refused;
+            self.error = if lockout { SL_ERR_LOCKOUT } else { SL_ERR_NOT_CURRENT };
+            self.clear_buf_preserve_error();
+        }
+    }
+
+    /// Records the outcome of `user_clear_credential`.
+    pub fn apply_remove_result(&mut self, ok: bool, lockout: bool) {
+        if ok {
+            self.write = ScreenLockWrite::Removed;
+            self.mode = ScreenLockMode::Idle;
+            self.error = SL_ERR_NONE;
+        } else {
+            self.write = ScreenLockWrite::Refused;
+            self.error = if lockout { SL_ERR_LOCKOUT } else { SL_ERR_NOT_CURRENT };
+        }
+        self.clear_buf_preserve_error();
+    }
+
+    /// Records the first new-PIN entry and advances to `ConfirmNew`.
+    pub fn stage_new_pin(&mut self) {
+        let len = self.len;
+        self.pending = self.buf;
+        self.pending_len = len;
+        self.clear_buf_preserve_error();
+        self.error = SL_ERR_NONE;
+        self.mode = ScreenLockMode::ConfirmNew;
+    }
+
+    /// Checks whether `ConfirmNew` matches the staged `pending` PIN.
+    /// On mismatch, preserves `SL_ERR_MISMATCH`, wipes `pending` and `buf`,
+    /// and returns to `EnterNew`.
+    pub fn check_confirm_matches(&mut self) -> bool {
+        let len = self.len;
+        let pending_len = self.pending_len;
+        if len != pending_len || self.buf[..len] != self.pending[..pending_len] {
+            self.error = SL_ERR_MISMATCH;
+            wipe_secret(&mut self.pending);
+            self.pending_len = 0;
+            self.clear_buf_preserve_error();
+            self.mode = ScreenLockMode::EnterNew;
+            return false;
+        }
+        true
+    }
+
+    /// Records the outcome of `user_change_credential`.
+    /// On refusal, returns cleanly to `Idle` instead of wedging in `ConfirmNew`.
+    pub fn apply_change_result(&mut self, ok: bool) {
+        if ok {
+            self.write = match self.action {
+                ScreenLockAction::Establish => ScreenLockWrite::Established,
+                _ => ScreenLockWrite::Changed,
+            };
+            self.error = SL_ERR_NONE;
+        } else {
+            self.write = ScreenLockWrite::Refused;
+            self.error = SL_ERR_REFUSED;
+        }
+        self.mode = ScreenLockMode::Idle;
+        self.wipe_all();
+    }
 }
 
 #[cfg(test)]
@@ -2557,5 +2862,211 @@ mod tests {
         );
         let sn = st.format_slot_summary(&mut summary);
         assert_eq!(&summary[..sn], b"Trial boot unconfirmed (attempts left: 2)");
+    }
+
+    fn build_companion_wire(status: u32, payload: &[u8]) -> ([u8; 64], usize) {
+        let hdr_len = core::mem::size_of::<std::ai::AiInferenceResponse>();
+        let mut raw = [0u8; 64];
+        raw[0..4].copy_from_slice(&status.to_le_bytes());
+        raw[4..8].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        raw[16..24].copy_from_slice(&(hdr_len as u64).to_le_bytes());
+        let n = payload.len().min(raw.len() - hdr_len);
+        raw[hdr_len..hdr_len + n].copy_from_slice(&payload[..n]);
+        (raw, hdr_len + n)
+    }
+
+    #[test]
+    fn companion_response_rejects_non_zero_status_and_untrusted_sender() {
+        let (locked_raw, len) = build_companion_wire(4, b"DEVICE_LOCKED");
+        assert_eq!(
+            decode_companion_response(
+                std::ai::SERVICE_AGENT_TASK_ID,
+                std::ai::MSG_TYPE_COMPANION_QUERY,
+                &locked_raw[..len],
+                64,
+            ),
+            Some(CompanionStatus::Refused { locked: true })
+        );
+
+        let (unauth_raw, ulen) = build_companion_wire(3, b"UNAUTHORIZED_CALLER");
+        assert_eq!(
+            decode_companion_response(
+                std::ai::SERVICE_AGENT_TASK_ID,
+                std::ai::MSG_TYPE_COMPANION_QUERY,
+                &unauth_raw[..ulen],
+                64,
+            ),
+            Some(CompanionStatus::Refused { locked: false })
+        );
+
+        // Wrong sender or message type is ignored.
+        assert_eq!(
+            decode_companion_response(
+                1234,
+                std::ai::MSG_TYPE_COMPANION_QUERY,
+                &unauth_raw[..ulen],
+                64,
+            ),
+            None
+        );
+        assert_eq!(
+            decode_companion_response(
+                std::ai::SERVICE_AGENT_TASK_ID,
+                std::ai::MSG_TYPE_SEARCH,
+                &unauth_raw[..ulen],
+                64,
+            ),
+            None
+        );
+
+        // Out-of-range learning mode byte fails closed.
+        let (bad_mode, blen) = build_companion_wire(std::ai::STATUS_SUCCESS, &[9u8]);
+        assert_eq!(
+            decode_companion_response(
+                std::ai::SERVICE_AGENT_TASK_ID,
+                std::ai::MSG_TYPE_COMPANION_QUERY,
+                &bad_mode[..blen],
+                64,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn companion_response_decodes_query_state_and_mode_ack() {
+        let mut query_payload = [0u8; 15];
+        query_payload[0] = 2; // Adaptive
+        query_payload[1] = 1; // private_session
+        query_payload[2] = 0; // not locked
+        query_payload[11..15].copy_from_slice(&(64u32 * 1024).to_le_bytes());
+
+        let (raw, len) = build_companion_wire(std::ai::STATUS_SUCCESS, &query_payload);
+        let st = decode_companion_response(
+            std::ai::SERVICE_AGENT_TASK_ID,
+            std::ai::MSG_TYPE_COMPANION_QUERY,
+            &raw[..len],
+            0,
+        )
+        .expect("valid query response");
+        assert_eq!(
+            st,
+            CompanionStatus::Reported {
+                mode: 2,
+                budget_kb: 64,
+                locked: false,
+                private_session: true,
+            }
+        );
+        assert_eq!(companion_next_mode(st), 3);
+
+        // 1-byte mode-set ACK preserves previously reported budget.
+        let (ack_raw, alen) = build_companion_wire(std::ai::STATUS_SUCCESS, &[3u8]);
+        let ack = decode_companion_response(
+            std::ai::SERVICE_AGENT_TASK_ID,
+            std::ai::MSG_TYPE_COMPANION_QUERY,
+            &ack_raw[..alen],
+            64,
+        )
+        .expect("valid mode ACK");
+        assert_eq!(
+            ack,
+            CompanionStatus::Reported {
+                mode: 3,
+                budget_kb: 64,
+                locked: false,
+                private_session: false,
+            }
+        );
+        assert_eq!(companion_next_mode(ack), 0);
+        assert_eq!(companion_next_mode(CompanionStatus::Unknown), 1);
+    }
+
+    #[test]
+    fn screen_lock_flow_preserves_errors_wipes_secrets_and_never_wedges() {
+        let mut flow = ScreenLockFlow::new();
+        flow.open();
+        flow.begin(ScreenLockAction::Remove);
+        for d in *b"1234" {
+            flow.push(d);
+        }
+        flow.pop();
+        // Pop must wipe the removed byte.
+        assert_eq!(flow.len, 3);
+        assert_eq!(flow.buf[3], 0);
+        flow.push(b'9');
+        flow.apply_remove_result(false, false);
+        assert_eq!(flow.mode, ScreenLockMode::EnterCurrent);
+        assert_eq!(flow.error, SL_ERR_NOT_CURRENT);
+        assert_eq!(flow.write, ScreenLockWrite::Refused);
+        assert_eq!(flow.buf, [0u8; 8]);
+
+        flow.apply_remove_result(false, true);
+        assert_eq!(flow.error, SL_ERR_LOCKOUT);
+
+        // Change flow: wrong current PIN fails immediately at EnterCurrent.
+        flow.begin(ScreenLockAction::Change);
+        for d in *b"0000" {
+            flow.push(d);
+        }
+        flow.apply_current_verify_for_change(false, false);
+        assert_eq!(flow.mode, ScreenLockMode::EnterCurrent);
+        assert_eq!(flow.error, SL_ERR_NOT_CURRENT);
+        assert_eq!(flow.buf, [0u8; 8]);
+
+        // Valid current PIN moves to EnterNew, then ConfirmNew mismatch preserves SL_ERR_MISMATCH.
+        for d in *b"1234" {
+            flow.push(d);
+        }
+        flow.apply_current_verify_for_change(true, false);
+        assert_eq!(flow.mode, ScreenLockMode::EnterNew);
+        for d in *b"5678" {
+            flow.push(d);
+        }
+        flow.stage_new_pin();
+        assert_eq!(flow.mode, ScreenLockMode::ConfirmNew);
+        for d in *b"5679" {
+            flow.push(d);
+        }
+        assert!(!flow.check_confirm_matches());
+        assert_eq!(flow.mode, ScreenLockMode::EnterNew);
+        assert_eq!(flow.error, SL_ERR_MISMATCH);
+        assert_eq!(flow.pending, [0u8; 8]);
+        assert_eq!(flow.buf, [0u8; 8]);
+
+        // Confirm matching new PIN, but account layer refuses write -> returns to Idle (not wedged!) and wipes all buffers.
+        for d in *b"5678" {
+            flow.push(d);
+        }
+        flow.stage_new_pin();
+        for d in *b"5678" {
+            flow.push(d);
+        }
+        assert!(flow.check_confirm_matches());
+        flow.apply_change_result(false);
+        assert_eq!(flow.mode, ScreenLockMode::Idle);
+        assert_eq!(flow.write, ScreenLockWrite::Refused);
+        assert_eq!(flow.error, SL_ERR_REFUSED);
+        assert_eq!(flow.buf, [0u8; 8]);
+        assert_eq!(flow.pending, [0u8; 8]);
+        assert_eq!(flow.current, [0u8; 8]);
+
+        // Cancel wipes everything in flight.
+        flow.begin(ScreenLockAction::Establish);
+        for d in *b"4321" {
+            flow.push(d);
+        }
+        flow.stage_new_pin();
+        assert!(flow.cancel_step());
+        assert_eq!(flow.mode, ScreenLockMode::Idle);
+        assert_eq!(flow.pending, [0u8; 8]);
+        assert_eq!(flow.buf, [0u8; 8]);
+    }
+
+    #[test]
+    fn security_section_makes_no_unverified_sensor_isolation_claim() {
+        let main = include_str!("main.rs");
+        assert!(!main.contains("Hardware sensors isolated"));
+        assert!(!main.contains("b\"SECURED\""));
+        assert!(main.contains("b\"No sensor privacy status query is exposed\""));
     }
 }

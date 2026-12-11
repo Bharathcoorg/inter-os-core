@@ -152,21 +152,21 @@ does not mint them to that application.
 
 | SDK entry point | Capability checked by the kernel | Evidence |
 | --- | --- | --- |
-| `service_list` | `system.control` | `apps/agent_manager/src/lib.rs:2170` |
-| `ipc_send` | `ai.inference`, `ipc.send`, `search.service` | `apps/agent_manager/src/lib.rs:2796` |
-| `settings_get` | `fs.read`, `fs.write` | `apps/agent_manager/src/lib.rs:2853` |
-| `rtc_get_time` | `rtc.read` | `apps/agent_manager/src/lib.rs:2926` |
-| `storage_query` | `fs.read`, `storage.raw_block` | `apps/agent_manager/src/lib.rs:2938` |
-| `shm_pipe_receive` | `shm.consumer` | `apps/agent_manager/src/main.rs:904` |
-| `log` | `serial.output` | `apps/agent_manager/src/main.rs:1468` |
-| `package_install` | `fs.read`, `fs.write` | `apps/agent_manager/src/main.rs:1653` |
-| `get_ticks` | `timer.tick` | `apps/agent_manager/src/main.rs:1731` |
-| `event_poll` | `event.poll` | `apps/agent_manager/src/main.rs:1761` |
-| `package_uninstall` | `fs.write` | `apps/agent_manager/src/main.rs:2164` |
-| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/agent_manager/src/main.rs:6074` |
-| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/agent_manager/src/main.rs:6087` |
-| `input_event_poll` | `event.poll` | `apps/agent_manager/src/main.rs:6118` |
-| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/agent_manager/src/main.rs:6166` |
+| `service_list` | `system.control` | `apps/agent_manager/src/lib.rs:2172` |
+| `ipc_send` | `ai.inference`, `ipc.send`, `search.service` | `apps/agent_manager/src/lib.rs:2798` |
+| `settings_get` | `fs.read`, `fs.write` | `apps/agent_manager/src/lib.rs:2855` |
+| `rtc_get_time` | `rtc.read` | `apps/agent_manager/src/lib.rs:2928` |
+| `storage_query` | `fs.read`, `storage.raw_block` | `apps/agent_manager/src/lib.rs:2940` |
+| `shm_pipe_receive` | `shm.consumer` | `apps/agent_manager/src/main.rs:916` |
+| `log` | `serial.output` | `apps/agent_manager/src/main.rs:1512` |
+| `package_install` | `fs.read`, `fs.write` | `apps/agent_manager/src/main.rs:1697` |
+| `get_ticks` | `timer.tick` | `apps/agent_manager/src/main.rs:1775` |
+| `event_poll` | `event.poll` | `apps/agent_manager/src/main.rs:1805` |
+| `package_uninstall` | `fs.write` | `apps/agent_manager/src/main.rs:2506` |
+| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/agent_manager/src/main.rs:6521` |
+| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/agent_manager/src/main.rs:6534` |
+| `input_event_poll` | `event.poll` | `apps/agent_manager/src/main.rs:6565` |
+| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/agent_manager/src/main.rs:6613` |
 
 **Declared but not exercised**: `CAP_CONTENT_INDEX`
 
@@ -191,14 +191,14 @@ does not mint them to that application.
 | `net_socket` | `network.socket` | `apps/browser/src/main.rs:2816` |
 | `settings_get` | `fs.read`, `fs.write` | `apps/browser/src/main.rs:2970` |
 | `settings_set` | `fs.write` | `apps/browser/src/main.rs:3027` |
-| `log` | `serial.output` | `apps/browser/src/main.rs:4066` |
-| `dns_resolve` | `network.receive`, `network.send`, `network.socket` | `apps/browser/src/main.rs:4280` |
-| `app_launch` | `process.spawn`, `system.control` | `apps/browser/src/main.rs:13464` |
-| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/browser/src/main.rs:14101` |
-| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/browser/src/main.rs:14111` |
-| `event_poll` | `event.poll` | `apps/browser/src/main.rs:14146` |
-| `input_event_poll` | `event.poll` | `apps/browser/src/main.rs:14158` |
-| `net_recvfrom` | `network.receive` | `apps/browser/src/main.rs:14270` |
+| `log` | `serial.output` | `apps/browser/src/main.rs:4069` |
+| `dns_resolve` | `network.receive`, `network.send`, `network.socket` | `apps/browser/src/main.rs:4253` |
+| `app_launch` | `process.spawn`, `system.control` | `apps/browser/src/main.rs:13615` |
+| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/browser/src/main.rs:14235` |
+| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/browser/src/main.rs:14245` |
+| `event_poll` | `event.poll` | `apps/browser/src/main.rs:14280` |
+| `input_event_poll` | `event.poll` | `apps/browser/src/main.rs:14292` |
+| `net_recvfrom` | `network.receive` | `apps/browser/src/main.rs:14404` |
 
 **Declared but not exercised**: `CAP_CONTENT_INDEX`, `CAP_CONTENT_INTENT`
 
@@ -516,19 +516,19 @@ does not mint them to that application.
 
 | SDK entry point | Capability checked by the kernel | Evidence |
 | --- | --- | --- |
-| `settings_get` | `fs.read`, `fs.write` | `apps/settings/src/main.rs:262` |
-| `ipc_send` | `ai.inference`, `ipc.send`, `search.service` | `apps/settings/src/main.rs:736` |
-| `log` | `serial.output` | `apps/settings/src/main.rs:758` |
-| `storage_query` | `fs.read`, `storage.raw_block` | `apps/settings/src/main.rs:1205` |
-| `settings_set` | `fs.write` | `apps/settings/src/main.rs:1274` |
-| `rtc_get_time` | `rtc.read` | `apps/settings/src/main.rs:1356` |
-| `get_ticks` | `timer.tick` | `apps/settings/src/main.rs:1425` |
-| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/settings/src/main.rs:8370` |
-| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/settings/src/main.rs:8404` |
-| `app_launch` | `process.spawn`, `system.control` | `apps/settings/src/main.rs:8470` |
-| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/settings/src/main.rs:8787` |
-| `event_poll` | `event.poll` | `apps/settings/src/main.rs:8888` |
-| `input_event_poll` | `event.poll` | `apps/settings/src/main.rs:8966` |
+| `settings_get` | `fs.read`, `fs.write` | `apps/settings/src/main.rs:203` |
+| `ipc_send` | `ai.inference`, `ipc.send`, `search.service` | `apps/settings/src/main.rs:700` |
+| `log` | `serial.output` | `apps/settings/src/main.rs:746` |
+| `storage_query` | `fs.read`, `storage.raw_block` | `apps/settings/src/main.rs:1154` |
+| `settings_set` | `fs.write` | `apps/settings/src/main.rs:1223` |
+| `rtc_get_time` | `rtc.read` | `apps/settings/src/main.rs:1305` |
+| `get_ticks` | `timer.tick` | `apps/settings/src/main.rs:1374` |
+| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/settings/src/main.rs:8361` |
+| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/settings/src/main.rs:8401` |
+| `app_launch` | `process.spawn`, `system.control` | `apps/settings/src/main.rs:8457` |
+| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/settings/src/main.rs:8804` |
+| `event_poll` | `event.poll` | `apps/settings/src/main.rs:8907` |
+| `input_event_poll` | `event.poll` | `apps/settings/src/main.rs:8992` |
 
 **Declared but not exercised**: `CAP_CONTENT_INDEX`
 
@@ -546,17 +546,17 @@ does not mint them to that application.
 
 | SDK entry point | Capability checked by the kernel | Evidence |
 | --- | --- | --- |
-| `log` | `serial.output` | `apps/vault/src/main.rs:204` |
-| `devfs_read` | `fs.read`, `fs.write` | `apps/vault/src/main.rs:237` |
-| `vault_encrypt_sector` | `storage.raw_block` | `apps/vault/src/main.rs:306` |
-| `vault_decrypt_sector` | `storage.raw_block` | `apps/vault/src/main.rs:310` |
-| `settings_set` | `fs.write` | `apps/vault/src/main.rs:404` |
-| `settings_get` | `fs.read`, `fs.write` | `apps/vault/src/main.rs:412` |
-| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/vault/src/main.rs:2574` |
-| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/vault/src/main.rs:2620` |
-| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/vault/src/main.rs:2642` |
-| `event_poll` | `event.poll` | `apps/vault/src/main.rs:2673` |
-| `input_event_poll` | `event.poll` | `apps/vault/src/main.rs:2689` |
+| `log` | `serial.output` | `apps/vault/src/main.rs:206` |
+| `devfs_read` | `fs.read`, `fs.write` | `apps/vault/src/main.rs:241` |
+| `vault_encrypt_sector` | `storage.raw_block` | `apps/vault/src/main.rs:310` |
+| `vault_decrypt_sector` | `storage.raw_block` | `apps/vault/src/main.rs:314` |
+| `settings_set` | `fs.write` | `apps/vault/src/main.rs:408` |
+| `settings_get` | `fs.read`, `fs.write` | `apps/vault/src/main.rs:416` |
+| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/vault/src/main.rs:2598` |
+| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/vault/src/main.rs:2644` |
+| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/vault/src/main.rs:2666` |
+| `event_poll` | `event.poll` | `apps/vault/src/main.rs:2697` |
+| `input_event_poll` | `event.poll` | `apps/vault/src/main.rs:2717` |
 
 **Declared but not exercised**: none
 
@@ -601,12 +601,12 @@ does not mint them to that application.
 
 | SDK entry point | Capability checked by the kernel | Evidence |
 | --- | --- | --- |
-| `log` | `serial.output` | `apps/webview_demo/src/main.rs:49` |
-| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/webview_demo/src/main.rs:51` |
-| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/webview_demo/src/main.rs:63` |
-| `event_poll` | `event.poll` | `apps/webview_demo/src/main.rs:85` |
-| `input_event_poll` | `event.poll` | `apps/webview_demo/src/main.rs:91` |
-| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/webview_demo/src/main.rs:98` |
+| `log` | `serial.output` | `apps/webview_demo/src/main.rs:48` |
+| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/webview_demo/src/main.rs:64` |
+| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/webview_demo/src/main.rs:76` |
+| `event_poll` | `event.poll` | `apps/webview_demo/src/main.rs:103` |
+| `input_event_poll` | `event.poll` | `apps/webview_demo/src/main.rs:110` |
+| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/webview_demo/src/main.rs:49` |
 
 **Declared but not exercised**: `CAP_FILESYSTEM_READ`
 
