@@ -709,6 +709,109 @@ pub fn remove_catalogue_model(model_id: &[u8]) -> bool {
     }
 }
 
+/// Evaluates whether parsed GGUF metadata describes a valid, streamed-executable
+/// Gemma 4 generative model under the given address-space and scratch budgets.
+fn is_streamed_gemma4_executable_against(
+    info: &gguf::GgufModelInfo,
+    address_budget: usize,
+    scratch_budget: usize,
+) -> bool {
+    if info.architecture() != Some("gemma4") {
+        return false;
+    }
+    match inference::ModelConfig::streamed_from_gguf_against(
+        info,
+        address_budget,
+        scratch_budget,
+    ) {
+        Ok(cfg) => cfg.is_streamed_generative_ready() && cfg.tied_output_head,
+        Err(_) => false,
+    }
+}
+
+/// Evaluates whether parsed GGUF metadata describes a valid, streamed-executable
+/// Gemma 4 generative model against the device's dynamic budgets.
+fn is_streamed_gemma4_executable(info: &gguf::GgufModelInfo) -> bool {
+    is_streamed_gemma4_executable_against(
+        info,
+        inference::dynamic_user_address_space_budget(),
+        inference::dynamic_scratch_byte_budget(),
+    )
+}
+
+/// Validates a GGUF artifact at `path` for streamed Gemma 4 generative execution
+/// without heap allocation (safe in `storaged` as well as `aid`).
+fn verify_streamed_gguf_artifact_at(path: &str) -> bool {
+    let Ok(fd) = std::fs_open(path, std::FS_READ) else {
+        return false;
+    };
+    let hdr_ok = {
+        let mut stream = gguf::GgufStream::buffered_from_file(fd);
+        matches!(
+            gguf::GgufHeader::parse_stream(&mut stream),
+            Ok(hdr) if hdr.version <= 3 && hdr.tensor_count > 0
+        )
+    };
+    if !hdr_ok {
+        let _ = std::fs_close(fd);
+        return false;
+    }
+    let mut info = {
+        let mut stream = gguf::GgufStream::buffered_from_file(fd);
+        match gguf::read_model_info_stream(&mut stream) {
+            Ok(info) => info,
+            Err(_) => {
+                let _ = std::fs_close(fd);
+                return false;
+            }
+        }
+    };
+    if info.file_type.is_none() {
+        let mut stream = gguf::GgufStream::buffered_from_file(fd);
+        if let Ok(identity) = gguf::read_model_identity_stream(&mut stream) {
+            info.merge_identity(&identity);
+        }
+    }
+    let _ = std::fs_close(fd);
+    is_streamed_gemma4_executable(&info)
+}
+
+/// Promotes catalogued `gemma4` generative entries marked `artifact-only` in the
+/// static catalogue to `ADMISSION_ADMITTED` when the on-device artifact is
+/// present/installed and passes streamed execution admission.
+fn reconcile_streamed_registry_admissions_with<F>(
+    entries: &mut [catalogue::ModelEntry],
+    count: usize,
+    mut probe_streamed: F,
+) -> bool
+where
+    F: FnMut(&str) -> bool,
+{
+    let mut promoted = false;
+    for entry in entries.iter_mut().take(count) {
+        if entry.admission != catalogue::ADMISSION_ARTIFACT_ONLY
+            || entry.role != catalogue::ROLE_GENERATIVE_TEXT
+            || entry.architecture_str() != "gemma4"
+            || (entry.state != catalogue::STATE_INSTALLED
+                && entry.state != catalogue::STATE_PRESENT)
+        {
+            continue;
+        }
+        let path = entry.device_path_str();
+        if path.is_empty() {
+            continue;
+        }
+        if probe_streamed(path) {
+            entry.admission = catalogue::ADMISSION_ADMITTED;
+            if entry.state == catalogue::STATE_INSTALLED {
+                entry.refusal_reason_len = 0;
+            }
+            promoted = true;
+        }
+    }
+    promoted
+}
+
 /// Writes the device's model registry record and says what it found.
 ///
 /// WHY the record names every catalogue entry and not only the installed
@@ -720,6 +823,26 @@ pub fn publish_model_registry() {
     if count == 0 {
         let _ = std::log("[storaged] the model registry could not be written; the catalogue was not read.");
         return;
+    }
+    if reconcile_streamed_registry_admissions_with(
+        &mut entries,
+        count,
+        verify_streamed_gguf_artifact_at,
+    ) {
+        let mut buf = [0u8; catalogue::MAX_STATE_BYTES];
+        let len = catalogue::render_state(&entries, count, &mut buf);
+        if len > 0 {
+            if let Ok(fd) = std::fs_open(catalogue::PATH_REGISTRY_STATE, std::FS_WRITE) {
+                let written = std::fs_write(fd, &buf[..len]).unwrap_or(0);
+                let _ = std::fs_fsync(fd);
+                let _ = std::fs_close(fd);
+                if written == len {
+                    let _ = std::log(
+                        "[storaged] promoted streamed-executable gemma4 model entry to admitted.",
+                    );
+                }
+            }
+        }
     }
     // WHY the bytes are not hashed here: the kernel keeps no digest for a
     // payload whose bytes live on the device, so settling the state means
@@ -3760,6 +3883,7 @@ pub fn run_agent() -> ! {
                             emit_agent_ack(sender_task_id, msg_type, 0, b"LOCK_ACK", &mut tx_buf);
                         } else {
                             if lock_notice && rx_buf[1] == 0 && bound_user_unlocked(uid) {
+                                notify_auth_state_invalidated();
                                 explicit_lock = false;
                                 last_recovery_attempt = None;
                             }
@@ -3912,8 +4036,8 @@ fn handle_agent_ipc(
                 1 => {
                     let locked = payload.get(1).copied().unwrap_or(0) != 0;
                     state.set_locked(locked);
+                    notify_auth_state_invalidated();
                     if locked {
-                        notify_auth_state_invalidated();
                         state.generation = state.generation.saturating_add(1);
                         tool_registry.expire_session_grants();
                         tool_registry.clear_invocation_grants();
@@ -5156,12 +5280,14 @@ pub fn run_ai() -> ! {
             let active_uid = std::user_get_current();
             let lock_state = std::user_get_lock_state(active_uid).ok();
             observe_auth_state_snapshot(active_uid, lock_state);
+            prune_exited_kv_cache_owner();
         }
 
         // WHY the probe is re-run here: an install puts a file in the namespace
         // this probe reads, and a probe only taken at startup keeps answering
         // "no weights" about a model the service itself just installed.
         if MODEL_NAMESPACE_CHANGED.swap(false, core::sync::atomic::Ordering::Relaxed) {
+            GENERATIVE_STREAMED_READY.store(false, core::sync::atomic::Ordering::SeqCst);
             invalidate_resident_model_cache();
             probed_models = gguf::probe_all_models();
             let _ = std::log("[aid] re-probed the model namespace after an install.");
@@ -5921,6 +6047,13 @@ static ACTIVE_LEDGER_SESSION_ID: core::sync::atomic::AtomicU64 = core::sync::ato
 /// from its own counter, so the two ids are unrelated numbers that happen to
 /// be live at the same time.
 static ACTIVE_BACKEND_SESSION_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static GENERATIVE_STREAMED_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Returns whether the inference service has validated and loaded a
+/// streamed-executable generative model in the current session.
+pub fn is_generative_streamed_ready() -> bool {
+    GENERATIVE_STREAMED_READY.load(core::sync::atomic::Ordering::SeqCst)
+}
 
 /// Strict FIFO fair spinlock using ticket-based synchronization.
 /// Guarantees that threads acquire the lock in arrival order and eliminates starvation.
@@ -6077,6 +6210,7 @@ pub fn unload_model_resources(model_handle: u64) -> usize {
 /// ledger holds the accounting for them, and a model unloaded on one side
 /// alone leaves the other side charging for bytes nobody holds.
 fn unload_model_everywhere(model_handle: u64) -> bool {
+    GENERATIVE_STREAMED_READY.store(false, core::sync::atomic::Ordering::SeqCst);
     let unloaded = {
         let mut backend = NATIVE_GGUF_BACKEND.lock();
         backend.unload_active_model(model_handle)
@@ -6187,6 +6321,7 @@ pub fn reset_provisioned_models() {
 }
 
 pub fn reap_process(task_id: u64) {
+    invalidate_resident_kv_cache_for_task(task_id);
     with_broker_ledger(|ledger| {
         let _ = ledger.reap_owner(task_id);
     });
@@ -7172,54 +7307,118 @@ struct KvCacheOwner {
 struct ResidentKvState {
     owner: Option<KvCacheOwner>,
     cache: Option<inference::KvCache>,
+    active_owner: Option<KvCacheOwner>,
 }
 
 static RESIDENT_KV_CACHE: TicketSpinLock<ResidentKvState> = TicketSpinLock::new(ResidentKvState {
     owner: None,
     cache: None,
+    active_owner: None,
 });
+
+/// Returns whether `owner`'s task still exists under the exact same
+/// `(user_id, principal_id)` security identity.
+fn owner_task_is_live(owner: KvCacheOwner) -> bool {
+    match std::task_identity_query(owner.task_id) {
+        Ok(id) => id.user_id == owner.user_id && id.principal_id == owner.principal_id,
+        Err(_) => false,
+    }
+}
+
+/// Checks if an idle cached KV owner has exited or changed identity, and
+/// reaps/invalidates it if so.
+fn prune_exited_kv_cache_owner() {
+    let cached_owner = {
+        let guard = RESIDENT_KV_CACHE.lock();
+        guard.owner
+    };
+    if let Some(owner) = cached_owner {
+        if !owner_task_is_live(owner) {
+            reap_process(owner.task_id);
+        }
+    }
+}
+
+fn cancel_active_generation_session() {
+    let active_sess = ACTIVE_SESSION_ID.load(core::sync::atomic::Ordering::SeqCst);
+    if active_sess != 0 {
+        ACTIVE_SESSION_CANCELLED.store(active_sess, core::sync::atomic::Ordering::SeqCst);
+    }
+}
 
 /// Zeroes and drops any cached key/value state held across generation turns.
 pub fn invalidate_resident_kv_cache() {
     advance_auth_epoch();
+    cancel_active_generation_session();
     let mut guard = RESIDENT_KV_CACHE.lock();
     if let Some(mut cache) = guard.cache.take() {
         cache.reset_zeroing();
     }
     guard.owner = None;
+    guard.active_owner = None;
 }
 
 /// Zeroes and drops any cached key/value state bound to `model_handle`.
 pub fn invalidate_resident_kv_cache_for(model_handle: u64) {
     let mut guard = RESIDENT_KV_CACHE.lock();
-    if guard.owner.map(|o| o.model_handle) == Some(model_handle) {
-        if let Some(mut cache) = guard.cache.take() {
-            cache.reset_zeroing();
+    let owner_matches = guard.owner.map(|o| o.model_handle) == Some(model_handle);
+    let active_matches = guard.active_owner.map(|o| o.model_handle) == Some(model_handle);
+    if owner_matches || active_matches {
+        advance_auth_epoch();
+        if active_matches {
+            cancel_active_generation_session();
+            guard.active_owner = None;
         }
-        guard.owner = None;
+        if owner_matches {
+            if let Some(mut cache) = guard.cache.take() {
+                cache.reset_zeroing();
+            }
+            guard.owner = None;
+        }
     }
 }
 
 /// Zeroes and drops any cached key/value state bound to `user_id`.
 pub fn invalidate_resident_kv_cache_for_user(user_id: u32) {
     let mut guard = RESIDENT_KV_CACHE.lock();
-    if guard.owner.map(|o| o.user_id) == Some(user_id) {
+    let owner_matches = guard.owner.map(|o| o.user_id) == Some(user_id);
+    let active_matches = guard.active_owner.map(|o| o.user_id) == Some(user_id);
+    if owner_matches || active_matches {
         advance_auth_epoch();
-        if let Some(mut cache) = guard.cache.take() {
-            cache.reset_zeroing();
+        if active_matches {
+            cancel_active_generation_session();
+            guard.active_owner = None;
         }
-        guard.owner = None;
+        if owner_matches {
+            if let Some(mut cache) = guard.cache.take() {
+                cache.reset_zeroing();
+            }
+            guard.owner = None;
+        }
     }
 }
 
 /// Zeroes and drops any cached key/value state bound to `task_id`.
 pub fn invalidate_resident_kv_cache_for_task(task_id: u64) {
     let mut guard = RESIDENT_KV_CACHE.lock();
-    if guard.owner.map(|o| o.task_id) == Some(task_id) {
-        if let Some(mut cache) = guard.cache.take() {
-            cache.reset_zeroing();
+    let owner_matches = guard.owner.map(|o| o.task_id) == Some(task_id);
+    let active_matches = guard.active_owner.map(|o| o.task_id) == Some(task_id);
+    let gen_task_matches =
+        task_id != 0 && ACTIVE_GENERATION_TASK.load(core::sync::atomic::Ordering::SeqCst) == task_id;
+    if owner_matches || active_matches || gen_task_matches {
+        advance_auth_epoch();
+        if active_matches || gen_task_matches {
+            cancel_active_generation_session();
         }
-        guard.owner = None;
+        if active_matches {
+            guard.active_owner = None;
+        }
+        if owner_matches {
+            if let Some(mut cache) = guard.cache.take() {
+                cache.reset_zeroing();
+            }
+            guard.owner = None;
+        }
     }
 }
 
@@ -7259,6 +7458,10 @@ fn take_or_alloc_resident_kv_cache(
         let mut guard = RESIDENT_KV_CACHE.lock();
         let taken = guard.cache.take();
         let prev_owner = guard.owner.take();
+        guard.active_owner = match owner {
+            Some(o) if unlocked && o.auth_epoch == current_auth_epoch() => Some(o),
+            _ => None,
+        };
         (prev_owner, taken)
     };
     if let (Some(prev_owner), Some(mut cache)) = existing {
@@ -7272,6 +7475,16 @@ fn take_or_alloc_resident_kv_cache(
         cache.reset_zeroing();
     }
     Ok((inference::KvCache::new(config)?, false))
+}
+
+fn clear_active_kv_owner_if_matching(owner: Option<KvCacheOwner>) {
+    let Some(owner) = owner else {
+        return;
+    };
+    let mut guard = RESIDENT_KV_CACHE.lock();
+    if guard.active_owner == Some(owner) {
+        guard.active_owner = None;
+    }
 }
 
 fn store_resident_kv_cache(
@@ -7295,6 +7508,9 @@ fn store_resident_kv_cache(
         return;
     }
     let mut guard = RESIDENT_KV_CACHE.lock();
+    if guard.active_owner == Some(owner) {
+        guard.active_owner = None;
+    }
     if owner.auth_epoch != current_auth_epoch() {
         cache.reset_zeroing();
         if let Some(mut old) = guard.cache.take() {
@@ -7342,6 +7558,7 @@ impl ActiveGenerationAuth {
         mut kv_cache: inference::KvCache,
         generated_bytes: &mut alloc::vec::Vec<u8>,
     ) -> bool {
+        clear_active_kv_owner_if_matching(self.owner);
         if res_ok && self.is_valid(unlocked_now) {
             store_resident_kv_cache(self.owner, true, kv_cache);
             if self.is_valid(unlocked_now) {
@@ -7369,6 +7586,7 @@ fn format_redacted_token_log(token_index: usize, byte_len: usize) -> alloc::stri
 }
 
 pub fn invalidate_resident_model_cache() {
+    GENERATIVE_STREAMED_READY.store(false, core::sync::atomic::Ordering::SeqCst);
     invalidate_resident_tokenizer_cache();
     invalidate_resident_kv_cache();
     unsafe {
@@ -7947,6 +8165,11 @@ fn run_installed_generation(
     session_id: u64,
     tx_buf: &mut [u8; 1024],
 ) -> bool {
+    {
+        let active_uid = std::user_get_current();
+        let lock_state = std::user_get_lock_state(active_uid).ok();
+        let _ = observe_auth_state_snapshot(active_uid, lock_state);
+    }
     let captured_auth_epoch = current_auth_epoch();
     // WHY the route announces itself: a request that reaches the service and
     // then produces no answer at all looks the same as a request that never
@@ -8253,6 +8476,7 @@ fn run_installed_generation(
     let (model_handle, model_loaded_here) = match load {
         ModelLoad::Ready { handle, loaded_here } => (handle, loaded_here),
         ModelLoad::Changed { handle } => {
+            GENERATIVE_STREAMED_READY.store(false, core::sync::atomic::Ordering::SeqCst);
             // The model is gone from the backend, so the ledger's reservation for
             // it goes with it: the bytes it charged for are no longer held.
             unload_model_resources(handle);
@@ -8266,6 +8490,7 @@ fn run_installed_generation(
             return true;
         }
         ModelLoad::Unsupported => {
+            GENERATIVE_STREAMED_READY.store(false, core::sync::atomic::Ordering::SeqCst);
             let _ = std::fs_close(fd);
             reply_with_answer(
                 sender_task_id,
@@ -8420,6 +8645,7 @@ fn run_installed_generation(
             // sessions, so a cancel that names the ledger's id would ask the
             // backend to cancel a session it never created.
             ACTIVE_BACKEND_SESSION_ID.store(sid, core::sync::atomic::Ordering::SeqCst);
+            GENERATIVE_STREAMED_READY.store(true, core::sync::atomic::Ordering::SeqCst);
         }
         Err(_) => {
             let _ = std::fs_close(fd);
@@ -8523,14 +8749,25 @@ fn run_installed_generation(
     let kv_owner = resolve_kv_cache_owner(model_handle, sender_task_id);
     let active_auth = ActiveGenerationAuth::new(kv_owner, captured_auth_epoch);
     let auth_revoked = core::cell::Cell::new(false);
+    struct ActiveGenerationOwnerGuard(Option<KvCacheOwner>);
+    impl Drop for ActiveGenerationOwnerGuard {
+        fn drop(&mut self) {
+            clear_active_kv_owner_if_matching(self.0);
+        }
+    }
+    let _active_owner_guard = ActiveGenerationOwnerGuard(kv_owner);
     let is_cancelled = || {
         let unlocked_now = active_auth
             .owner
-            .map(|o| bound_user_unlocked(o.user_id))
+            .map(|o| bound_user_unlocked(o.user_id) && owner_task_is_live(o))
             .unwrap_or(false);
         if !active_auth.is_valid(unlocked_now) {
             auth_revoked.set(true);
-            invalidate_resident_kv_cache();
+            if let Some(o) = active_auth.owner {
+                invalidate_resident_kv_cache_for_task(o.task_id);
+            } else {
+                invalidate_resident_kv_cache();
+            }
             return true;
         }
         if ACTIVE_SESSION_CANCELLED.load(core::sync::atomic::Ordering::SeqCst) == session_id
@@ -8602,17 +8839,19 @@ fn run_installed_generation(
     let eot_id = tokenizer.eot_id();
     let kv_unlocked_before = active_auth
         .owner
-        .map(|o| bound_user_unlocked(o.user_id))
+        .map(|o| bound_user_unlocked(o.user_id) && owner_task_is_live(o))
         .unwrap_or(false);
     if !active_auth.is_valid(kv_unlocked_before) {
         let _ = std::fs_close(fd);
         invalidate_resident_kv_cache();
-        reply_with_answer(
-            sender_task_id,
-            std::ai::STATUS_UNAVAILABLE,
-            b"Generation refused: user session locked or revoked before execution.",
-            tx_buf,
-        );
+        if active_auth.owner.map(owner_task_is_live).unwrap_or(false) {
+            reply_with_answer(
+                sender_task_id,
+                std::ai::STATUS_UNAVAILABLE,
+                b"Generation refused: user session locked or revoked before execution.",
+                tx_buf,
+            );
+        }
         return true;
     }
     let mut delivery_authorized = false;
@@ -8660,7 +8899,7 @@ fn run_installed_generation(
             );
             let kv_unlocked_after = active_auth
                 .owner
-                .map(|o| bound_user_unlocked(o.user_id))
+                .map(|o| bound_user_unlocked(o.user_id) && owner_task_is_live(o))
                 .unwrap_or(false);
             delivery_authorized = active_auth.finish_kv_and_authorize_delivery(
                 res.is_ok(),
@@ -8694,9 +8933,10 @@ fn run_installed_generation(
 
     match ran {
         Ok(count) if count > 0 => {
+            let task_live_deliver = active_auth.owner.map(owner_task_is_live).unwrap_or(false);
             let unlocked_deliver = active_auth
                 .owner
-                .map(|o| bound_user_unlocked(o.user_id))
+                .map(|o| bound_user_unlocked(o.user_id) && task_live_deliver)
                 .unwrap_or(false);
             if !delivery_authorized
                 || !active_auth.is_valid(unlocked_deliver)
@@ -8704,12 +8944,16 @@ fn run_installed_generation(
             {
                 generated_bytes.fill(0);
                 invalidate_resident_kv_cache();
-                reply_with_answer(
-                    sender_task_id,
-                    std::ai::STATUS_UNAVAILABLE,
-                    b"Generation refused: user session locked or revoked before delivery.",
-                    tx_buf,
-                );
+                if task_live_deliver {
+                    reply_with_answer(
+                        sender_task_id,
+                        std::ai::STATUS_UNAVAILABLE,
+                        b"Generation refused: user session locked or revoked before delivery.",
+                        tx_buf,
+                    );
+                } else {
+                    let _ = std::log("[aid] generation aborted: caller task exited before delivery.");
+                }
             } else if generated_bytes.is_empty() {
                 let mut scratch = [0u8; NOTICE_WINDOW_BYTES];
                 let mut notice = Notice::new(&mut scratch);
@@ -8724,19 +8968,22 @@ fn run_installed_generation(
             true
         }
         Ok(_) => {
+            let task_live_deliver = active_auth.owner.map(owner_task_is_live).unwrap_or(false);
             let unlocked_deliver = active_auth
                 .owner
-                .map(|o| bound_user_unlocked(o.user_id))
+                .map(|o| bound_user_unlocked(o.user_id) && task_live_deliver)
                 .unwrap_or(false);
             if !delivery_authorized || !active_auth.is_valid(unlocked_deliver) {
                 generated_bytes.fill(0);
                 invalidate_resident_kv_cache();
-                reply_with_answer(
-                    sender_task_id,
-                    std::ai::STATUS_UNAVAILABLE,
-                    b"Generation refused: user session locked or revoked before delivery.",
-                    tx_buf,
-                );
+                if task_live_deliver {
+                    reply_with_answer(
+                        sender_task_id,
+                        std::ai::STATUS_UNAVAILABLE,
+                        b"Generation refused: user session locked or revoked before delivery.",
+                        tx_buf,
+                    );
+                }
             } else {
                 // WHY this is an arm of its own: a run that finished without a token
                 // is not a run that could not read the weights, and answering it with
@@ -8750,19 +8997,24 @@ fn run_installed_generation(
             true
         }
         Err(weights::LoadError::Graph(crate::inference::InferenceError::Cancelled)) => {
+            let task_live_now = active_auth.owner.map(owner_task_is_live).unwrap_or(false);
             let unlocked_now = active_auth
                 .owner
-                .map(|o| bound_user_unlocked(o.user_id))
+                .map(|o| bound_user_unlocked(o.user_id) && task_live_now)
                 .unwrap_or(false);
             if auth_revoked.get() || !active_auth.is_valid(unlocked_now) {
                 generated_bytes.fill(0);
                 invalidate_resident_kv_cache();
-                reply_with_answer(
-                    sender_task_id,
-                    std::ai::STATUS_UNAVAILABLE,
-                    b"Generation refused: user session locked or revoked during execution.",
-                    tx_buf,
-                );
+                if task_live_now {
+                    reply_with_answer(
+                        sender_task_id,
+                        std::ai::STATUS_UNAVAILABLE,
+                        b"Generation refused: user session locked or revoked during execution.",
+                        tx_buf,
+                    );
+                } else {
+                    let _ = std::log("[aid] generation aborted: caller task exited during execution.");
+                }
             } else {
                 let _ = std::log("[aid] generation cancelled; resources reclaimed.");
             }
@@ -9121,8 +9373,14 @@ pub fn handle_ipc_inference_query(
         // does not hold would answer with a model the caller cannot run.
         let mut entries = [catalogue::ModelEntry::EMPTY; catalogue::MAX_MODELS];
         let count = catalogue::load_and_observe(&mut entries);
+        let _ = reconcile_streamed_registry_admissions_with(
+            &mut entries,
+            count,
+            verify_streamed_gguf_artifact_at,
+        );
         if let Some(entry) = entries[..count].iter().find(|entry| {
             entry.role as u32 == requested_role
+                && entry.admission == catalogue::ADMISSION_ADMITTED
                 && (entry.state == catalogue::STATE_INSTALLED
                     || entry.state == catalogue::STATE_PRESENT)
         }) {
@@ -9257,8 +9515,18 @@ pub fn handle_ipc_inference_query(
                                     let mut info = info;
                                     if let Some((_, cached)) = get_resident_model_cache(path) {
                                         info.merge_identity(&cached.identity());
+                                    } else if info.file_type.is_none() {
+                                        if let Ok(id_fd) = std::fs_open(path, std::FS_READ) {
+                                            let mut id_stream = gguf::GgufStream::buffered_from_file(id_fd);
+                                            if let Ok(identity) = gguf::read_model_identity_stream(&mut id_stream) {
+                                                info.merge_identity(&identity);
+                                            }
+                                            let _ = std::fs_close(id_fd);
+                                        }
                                     }
-                                    let gap = match inference::ModelConfig::from_gguf(&info) {
+                                    let gap = match inference::ModelConfig::from_gguf(&info)
+                                        .or_else(|_| inference::ModelConfig::streamed_from_gguf(&info))
+                                    {
                                         Ok(_) => ModelGap::Configured,
                                         Err(inference::InferenceError::ModelDeclaration(
                                             key,
@@ -9894,7 +10162,7 @@ pub fn handle_ipc_inference_query(
 mod tests {
     use super::*;
     extern crate std as rust_std;
-    static TEST_CANCEL_LOCK: rust_std::sync::Mutex<()> = rust_std::sync::Mutex::new(());
+    pub(super) static TEST_CANCEL_LOCK: rust_std::sync::Mutex<()> = rust_std::sync::Mutex::new(());
 
     #[test]
     fn test_the_corpus_budget_is_shared_out_among_the_text_documents() {
@@ -13848,6 +14116,193 @@ mod acr_component_ipc_tests {
         assert!(!active3.finish_kv_and_authorize_delivery(true, true, kv_run3, &mut generated3));
         assert!(generated3.iter().all(|&b| b == 0));
 
+        invalidate_resident_kv_cache();
+    }
+
+    #[test]
+    fn test_gemma4_e2b_streamed_admission_promotes_valid_registry_entries_and_blocks_invalid() {
+        let mut gemma4_info = gguf::GgufModelInfo::empty();
+        gemma4_info.architecture[..6].copy_from_slice(b"gemma4");
+        gemma4_info.architecture_reading = gguf::StringReading::Read(6);
+        gemma4_info.hidden_dim = Some(1536);
+        gemma4_info.num_layers = Some(35);
+        gemma4_info.num_heads = Some(8);
+        gemma4_info.num_kv_heads = Some(1);
+        gemma4_info.head_dim = Some(512);
+        gemma4_info.head_dim_swa = Some(256);
+        gemma4_info.value_length = Some(512);
+        gemma4_info.value_length_swa = Some(256);
+        gemma4_info.shared_kv_layers = Some(20);
+        gemma4_info.sliding_window = Some(512);
+        gemma4_info.embedding_length_per_layer_input = Some(256);
+        gemma4_info.final_logit_softcapping = Some(30.0);
+        gemma4_info.vocab_size = Some(262_144);
+        gemma4_info.context_length = Some(131_072);
+        for i in 0..35 {
+            gemma4_info.ffn_per_layer.values[i] = if i < 15 { 6144 } else { 12288 };
+            gemma4_info.sliding_window_pattern.values[i] = (i % 5) != 4;
+        }
+        gemma4_info.ffn_per_layer.len = 35;
+        gemma4_info.sliding_window_pattern.len = 35;
+
+        // Post-vocab identity supplies general.file_type = 2 (Q4_0) as in Gemma 4 E2B.
+        let mut post_vocab_identity = gguf::GgufFileIdentity::empty();
+        post_vocab_identity.file_type = Some(2);
+        gemma4_info.merge_identity(&post_vocab_identity);
+
+        let address_budget_2gb =
+            inference::compute_dynamic_address_space_budget(2 * 1024 * 1024 * 1024);
+        assert!(is_streamed_gemma4_executable_against(
+            &gemma4_info,
+            address_budget_2gb,
+            inference::SCRATCH_BYTE_BUDGET,
+        ));
+
+        // Invalid/non-gemma4 or unwalkable metadata must never be admitted.
+        let mut wrong_arch = gemma4_info;
+        wrong_arch.architecture[..6].copy_from_slice(b"gemma2");
+        assert!(!is_streamed_gemma4_executable_against(
+            &wrong_arch,
+            address_budget_2gb,
+            inference::SCRATCH_BYTE_BUDGET,
+        ));
+        let mut unwalkable = gemma4_info;
+        unwalkable.attention_causal = Some(false);
+        assert!(!is_streamed_gemma4_executable_against(
+            &unwalkable,
+            address_budget_2gb,
+            inference::SCRATCH_BYTE_BUDGET,
+        ));
+
+        let catalogue_json = br#"{"version":1,"models":[
+            {"id":"gemma-4-e2b-it-qat-mobile-q2k","display_name":"Gemma 4 E2B","format":"gguf","architecture":"gemma4",
+             "digest":"0a5bbc20f91f92da96ab4870fa71b356c45b8500a7b8b9c3e0eb48359b72da28",
+             "size_bytes":2186186784,"role":"generative-text","device_path":"/data/models/gemma4-mobile-lite.gguf",
+             "admission":"artifact-only","refusal_reason":"no verified token yet"},
+            {"id":"gemma-4-e2b-mtp-drafter","display_name":"Gemma 4 E2B MTP","format":"gguf","architecture":"gemma4-assistant",
+             "digest":"586f2460b909008640981ec34060aa864e03c144fbabfb3173c4335087e4aae0",
+             "size_bytes":59235648,"role":"planning","device_path":"/storage/models/gemma-4-e2b-mtp-drafter.gguf",
+             "admission":"artifact-only","refusal_reason":"drafter only"}]}"#;
+        let mut entries = [catalogue::ModelEntry::EMPTY; catalogue::MAX_MODELS];
+        let count = catalogue::parse(catalogue_json, &mut entries);
+        assert_eq!(count, 2);
+
+        // Absent E2B artifact stays artifact-only even if streamed check would pass.
+        entries[0].state = catalogue::STATE_ABSENT;
+        entries[1].state = catalogue::STATE_INSTALLED;
+        assert!(!reconcile_streamed_registry_admissions_with(
+            &mut entries,
+            count,
+            |_| true,
+        ));
+        assert_eq!(entries[0].admission, catalogue::ADMISSION_ARTIFACT_ONLY);
+        assert_eq!(entries[1].admission, catalogue::ADMISSION_ARTIFACT_ONLY);
+
+        // Installed/present E2B artifact whose GGUF fails streamed admission stays artifact-only.
+        entries[0].state = catalogue::STATE_INSTALLED;
+        assert!(!reconcile_streamed_registry_admissions_with(
+            &mut entries,
+            count,
+            |_| false,
+        ));
+        assert_eq!(entries[0].admission, catalogue::ADMISSION_ARTIFACT_ONLY);
+
+        // Installed valid E2B artifact is promoted to ADMISSION_ADMITTED, while drafter stays artifact-only.
+        assert!(reconcile_streamed_registry_admissions_with(
+            &mut entries,
+            count,
+            |path| {
+                path == "/data/models/gemma4-mobile-lite.gguf"
+                    && is_streamed_gemma4_executable_against(
+                        &gemma4_info,
+                        address_budget_2gb,
+                        inference::SCRATCH_BYTE_BUDGET,
+                    )
+            },
+        ));
+        assert_eq!(entries[0].admission, catalogue::ADMISSION_ADMITTED);
+        assert_eq!(entries[0].refusal_reason_len, 0);
+        assert_eq!(entries[1].admission, catalogue::ADMISSION_ARTIFACT_ONLY);
+
+        let mut rendered = [0u8; catalogue::MAX_STATE_BYTES];
+        let rendered_len = catalogue::render_state(&entries, count, &mut rendered);
+        let text = core::str::from_utf8(&rendered[..rendered_len]).unwrap();
+        assert!(text.contains("gemma-4-e2b-it-qat-mobile-q2k\tinstalled\tadmitted\t2186186784"));
+        assert!(text.contains("gemma-4-e2b-mtp-drafter\tinstalled\tartifact-only\t59235648"));
+    }
+
+    #[test]
+    fn test_auth_epoch_invalidation_on_task_exit_and_user_revocation_mid_generation() {
+        let _lock = TEST_AUTH_KV_LOCK.lock().unwrap();
+        let _cancel_lock = crate::tests::TEST_CANCEL_LOCK.lock().unwrap();
+        invalidate_resident_kv_cache();
+        reset_broker_ledger(100 * 1024 * 1024, 0, 20 * 1024 * 1024);
+        let cfg = inference::ModelConfig::default_test_config();
+
+        let start_epoch = observe_auth_state_snapshot(1000, Some(std::UserLockState::Unlocked));
+        let owner = KvCacheOwner {
+            model_handle: 801,
+            user_id: 1000,
+            principal_id: 55,
+            task_id: 4242,
+            auth_epoch: start_epoch,
+        };
+        let active_sid = 77_001u64;
+        ACTIVE_SESSION_ID.store(active_sid, core::sync::atomic::Ordering::SeqCst);
+        ACTIVE_GENERATION_TASK.store(4242, core::sync::atomic::Ordering::SeqCst);
+        ACTIVE_SESSION_CANCELLED.store(0, core::sync::atomic::Ordering::SeqCst);
+
+        let active = ActiveGenerationAuth::new(Some(owner), start_epoch);
+        let (mut kv_run, _) =
+            take_or_alloc_resident_kv_cache(Some(owner), true, &cfg).expect("in-flight alloc");
+        kv_run.record_token(0, 17);
+        let mut generated = alloc::vec::Vec::from(b"private task output".as_slice());
+
+        // Mid-generation task exit -> reap_process(4242) must bump AUTH_EPOCH, cancel session,
+        // clear active_owner, and block KV republish / output delivery.
+        reap_process(4242);
+        assert!(current_auth_epoch() > start_epoch);
+        assert_eq!(
+            ACTIVE_SESSION_CANCELLED.load(core::sync::atomic::Ordering::SeqCst),
+            active_sid
+        );
+        assert!(!active.is_valid(true));
+        assert!(!active.finish_kv_and_authorize_delivery(true, true, kv_run, &mut generated));
+        assert!(generated.iter().all(|&b| b == 0));
+
+        // Fresh generation by another task for user 1000 gets a cold KV cache.
+        let epoch2 = current_auth_epoch();
+        let owner2 = KvCacheOwner {
+            model_handle: 801,
+            user_id: 1000,
+            principal_id: 55,
+            task_id: 4243,
+            auth_epoch: epoch2,
+        };
+        ACTIVE_SESSION_ID.store(77_002, core::sync::atomic::Ordering::SeqCst);
+        ACTIVE_GENERATION_TASK.store(4243, core::sync::atomic::Ordering::SeqCst);
+        ACTIVE_SESSION_CANCELLED.store(0, core::sync::atomic::Ordering::SeqCst);
+        let active2 = ActiveGenerationAuth::new(Some(owner2), epoch2);
+        let (mut kv_run2, reused2) =
+            take_or_alloc_resident_kv_cache(Some(owner2), true, &cfg).expect("cold after exit");
+        assert!(!reused2);
+        kv_run2.record_token(0, 29);
+        let mut generated2 = alloc::vec::Vec::from(b"account switch output".as_slice());
+
+        // Mid-generation user revocation / account switch while KV cache was taken in-flight!
+        invalidate_resident_kv_cache_for_user(1000);
+        assert!(current_auth_epoch() > epoch2);
+        assert_eq!(
+            ACTIVE_SESSION_CANCELLED.load(core::sync::atomic::Ordering::SeqCst),
+            77_002
+        );
+        assert!(!active2.is_valid(true));
+        assert!(!active2.finish_kv_and_authorize_delivery(true, true, kv_run2, &mut generated2));
+        assert!(generated2.iter().all(|&b| b == 0));
+
+        ACTIVE_SESSION_ID.store(0, core::sync::atomic::Ordering::SeqCst);
+        ACTIVE_GENERATION_TASK.store(0, core::sync::atomic::Ordering::SeqCst);
+        ACTIVE_SESSION_CANCELLED.store(0, core::sync::atomic::Ordering::SeqCst);
         invalidate_resident_kv_cache();
     }
 

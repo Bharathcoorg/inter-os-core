@@ -3375,6 +3375,9 @@ impl ModelConfig {
         scratch_budget: usize,
     ) -> Result<Self, InferenceError> {
         let mut config = Self::geometry_from_gguf(info)?;
+        if let Some((key, stated, limit)) = config.unwalkable_graph_declaration() {
+            return Err(InferenceError::ModelDeclaration(key, stated, limit));
+        }
         config.check_attention_shape()?;
         // Validate declared file_type is a priced quantization before sizing.
         let _ = config.resident_weight_bytes()?;
@@ -3388,6 +3391,12 @@ impl ModelConfig {
         }
         config.check_scratch_against(scratch_budget)?;
         Ok(config)
+    }
+
+    /// Returns whether this configuration describes a walkable generative graph
+    /// (non-pooling) ready for streamed execution.
+    pub fn is_streamed_generative_ready(&self) -> bool {
+        self.unwalkable_graph_declaration().is_none() && self.pooling_type.is_none()
     }
 
     /// The geometry the file declares, before any budget is applied to it.
@@ -11310,5 +11319,19 @@ mod numerical_regressions {
                 .saturating_add(streamed.scratch_bytes())
                 <= SCRATCH_BYTE_BUDGET
         );
+        assert!(streamed.is_streamed_generative_ready());
+        assert!(streamed.tied_output_head);
+
+        // Unwalkable graph declarations are refused by streamed admission as well.
+        let mut unwalkable = info;
+        unwalkable.attention_causal = Some(false);
+        assert!(matches!(
+            ModelConfig::streamed_from_gguf_against(
+                &unwalkable,
+                address_budget_2gb,
+                SCRATCH_BYTE_BUDGET,
+            ),
+            Err(InferenceError::ModelDeclaration("<arch>.attention.causal", Some(0), 1))
+        ));
     }
 }
