@@ -801,21 +801,15 @@ impl RagIndex {
         Ok(invalidated)
     }
 
-    /// Removes all indexed chunks whose `source_path` starts with `prefix`,
-    /// compacting remaining chunks in order and zeroing vacated slots.
-    pub fn remove_documents_under_prefix(&mut self, prefix: &[u8]) -> usize {
-        if prefix.is_empty() || self.count == 0 {
-            return 0;
-        }
-        let prefix_len = prefix.len().min(MAX_DOC_PATH_LEN);
-        let prefix = &prefix[..prefix_len];
+    /// Compacts `self.chunks` in place, removing every entry for which
+    /// `should_remove` returns `true` and zeroing vacated slots.
+    fn compact_removing(&mut self, mut should_remove: impl FnMut(&RagChunk) -> bool) -> usize {
         let old_count = self.count.min(MAX_RAG_CHUNKS);
         let mut write_idx = 0usize;
         let mut removed = 0usize;
 
         for read_idx in 0..old_count {
-            let len = self.chunks[read_idx].source_path_len as usize;
-            if len >= prefix_len && &self.chunks[read_idx].source_path[..prefix_len] == prefix {
+            if should_remove(&self.chunks[read_idx]) {
                 removed += 1;
             } else {
                 if write_idx != read_idx {
@@ -830,6 +824,20 @@ impl RagIndex {
         }
         self.count = write_idx;
         removed
+    }
+
+    /// Removes all indexed chunks whose `source_path` starts with `prefix`,
+    /// compacting remaining chunks in order and zeroing vacated slots.
+    pub fn remove_documents_under_prefix(&mut self, prefix: &[u8]) -> usize {
+        if prefix.is_empty() || self.count == 0 {
+            return 0;
+        }
+        let prefix_len = prefix.len().min(MAX_DOC_PATH_LEN);
+        let prefix = &prefix[..prefix_len];
+        self.compact_removing(|chunk| {
+            let len = chunk.source_path_len as usize;
+            len >= prefix_len && &chunk.source_path[..prefix_len] == prefix
+        })
     }
 
     /// Returns the number of indexed chunks currently belonging to `path`.
@@ -860,27 +868,10 @@ impl RagIndex {
         }
         let target_len = path.len().min(MAX_DOC_PATH_LEN);
         let target = &path[..target_len];
-        let old_count = self.count.min(MAX_RAG_CHUNKS);
-        let mut write_idx = 0usize;
-        let mut removed = 0usize;
-
-        for read_idx in 0..old_count {
-            let len = self.chunks[read_idx].source_path_len as usize;
-            if len == target_len && &self.chunks[read_idx].source_path[..len] == target {
-                removed += 1;
-            } else {
-                if write_idx != read_idx {
-                    self.chunks[write_idx] = self.chunks[read_idx];
-                }
-                write_idx += 1;
-            }
-        }
-
-        for i in write_idx..old_count {
-            self.chunks[i] = RagChunk::default();
-        }
-        self.count = write_idx;
-        removed
+        self.compact_removing(|chunk| {
+            let len = chunk.source_path_len as usize;
+            len == target_len && &chunk.source_path[..len] == target
+        })
     }
 
     /// Atomically replaces any existing chunks for `path` and ingests `content`
@@ -947,6 +938,52 @@ impl RagIndex {
         self.chunks[self.count] = chunk;
         self.count += 1;
         true
+    }
+
+    /// Inserts `chunk` or updates an existing chunk sharing the same `id` and
+    /// `source_path` in place without consuming an extra slot.
+    ///
+    /// Returns `Ok(true)` if inserted, `Ok(false)` if updated in place, or
+    /// `Err(())` on vector-space mismatch, invalid field lengths, or full index.
+    pub fn upsert_chunk(&mut self, chunk: RagChunk) -> Result<bool, ()> {
+        if chunk.vector_space != self.vector_space
+            || chunk.source_path_len as usize > MAX_DOC_PATH_LEN
+            || chunk.text_len as usize > MAX_CHUNK_TEXT_LEN
+            || chunk.end_offset < chunk.start_offset
+        {
+            return Err(());
+        }
+        let path_len = chunk.source_path_len as usize;
+        for existing in &mut self.chunks[..self.count.min(MAX_RAG_CHUNKS)] {
+            if existing.id == chunk.id
+                && existing.source_path_len as usize == path_len
+                && existing.source_path[..path_len] == chunk.source_path[..path_len]
+            {
+                *existing = chunk;
+                return Ok(false);
+            }
+        }
+        if self.add_chunk(chunk) {
+            Ok(true)
+        } else {
+            Err(())
+        }
+    }
+
+    /// Removes duplicate chunk IDs in place, keeping the first occurrence and
+    /// zeroing vacated slots. Returns the number of duplicates removed.
+    pub fn deduplicate_chunks(&mut self) -> usize {
+        let mut seen_ids = [0u64; MAX_RAG_CHUNKS];
+        let mut seen_len = 0usize;
+        self.compact_removing(|chunk| {
+            if seen_ids[..seen_len].contains(&chunk.id) {
+                true
+            } else {
+                seen_ids[seen_len] = chunk.id;
+                seen_len += 1;
+                false
+            }
+        })
     }
 
     /// Ingests a document whose chunks are embedded by the caller's own engine.
@@ -3331,5 +3368,43 @@ memory.runtime_overhead=1000000\n";
             index.ensure_space_identity(VectorSpace::NeuralGemmaQ7, model_a),
             Ok(0)
         );
+    }
+
+    #[test]
+    fn test_upsert_chunk_and_deduplicate_chunks_preserve_space_and_bounds() {
+        let mut index = RagIndex::new(false);
+        let mut c1 = RagChunk::default();
+        c1.id = 101;
+        c1.source_path[..10].copy_from_slice(b"/notes/a.t");
+        c1.source_path_len = 10;
+        c1.text[..5].copy_from_slice(b"first");
+        c1.text_len = 5;
+        c1.end_offset = 5;
+
+        assert_eq!(index.upsert_chunk(c1), Ok(true));
+        assert_eq!(index.count, 1);
+
+        // Updating same id + path replaces in place without growing count.
+        c1.text[..6].copy_from_slice(b"second");
+        c1.text_len = 6;
+        c1.end_offset = 6;
+        assert_eq!(index.upsert_chunk(c1), Ok(false));
+        assert_eq!(index.count, 1);
+        assert_eq!(index.chunks[0].text_str(), "second");
+
+        // Negative: mismatched vector space and out-of-bounds text_len are refused.
+        let mut bad_space = c1;
+        bad_space.vector_space = VectorSpace::NeuralGemmaQ7;
+        assert!(index.upsert_chunk(bad_space).is_err());
+        let mut bad_len = c1;
+        bad_len.text_len = (MAX_CHUNK_TEXT_LEN + 1) as u16;
+        assert!(index.upsert_chunk(bad_len).is_err());
+
+        // Appending duplicate via add_chunk is cleaned up by deduplicate_chunks.
+        assert!(index.add_chunk(c1));
+        assert_eq!(index.count, 2);
+        assert_eq!(index.deduplicate_chunks(), 1);
+        assert_eq!(index.count, 1);
+        assert_eq!(index.chunks[1].id, 0);
     }
 }

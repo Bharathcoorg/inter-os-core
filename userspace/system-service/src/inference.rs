@@ -542,14 +542,14 @@ pub fn f32_pow_approx(base: f32, exp: f32) -> f32 {
     if exp == 0.0 {
         return 1.0;
     }
-    // High-precision ln for RoPE bases
-    let ln_base = if (base - 8000.0).abs() < 1.0 {
+    // High-precision ln for exact standard RoPE bases
+    let ln_base = if base == 8000.0 {
         8.98719682f32
-    } else if (base - 10000.0).abs() < 1.0 {
+    } else if base == 10000.0 {
         9.21034037f32
-    } else if (base - 500000.0).abs() < 1.0 {
+    } else if base == 500000.0 {
         13.12236338f32
-    } else if (base - 1000000.0).abs() < 1.0 {
+    } else if base == 1000000.0 {
         13.81551056f32
     } else {
         f32_ln(base)
@@ -593,14 +593,22 @@ pub fn f16_to_f32(h: u16) -> f32 {
 
 /// Dequantizes Q4_0 blocks (32 values per 18 bytes) into an f32 buffer.
 pub fn dequantize_q4_0(raw: &[u8], out: &mut [f32]) -> Result<usize, InferenceError> {
+    if raw.len() % 18 != 0 {
+        return Err(InferenceError::CorruptedWeights);
+    }
     let num_blocks = raw.len() / 18;
-    let num_elements = num_blocks * 32;
+    let num_elements = num_blocks
+        .checked_mul(32)
+        .ok_or(InferenceError::BufferTooSmall)?;
     if out.len() < num_elements {
         return Err(InferenceError::BufferTooSmall);
     }
     for b in 0..num_blocks {
         let blk = &raw[b * 18..(b + 1) * 18];
         let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        if !d.is_finite() {
+            return Err(InferenceError::CorruptedWeights);
+        }
         let qs = &blk[2..18];
         let out_base = b * 32;
         for j in 0..16 {
@@ -616,14 +624,22 @@ pub fn dequantize_q4_0(raw: &[u8], out: &mut [f32]) -> Result<usize, InferenceEr
 
 /// Dequantizes Q8_0 blocks (32 values per 34 bytes) into an f32 buffer.
 pub fn dequantize_q8_0(raw: &[u8], out: &mut [f32]) -> Result<usize, InferenceError> {
+    if raw.len() % 34 != 0 {
+        return Err(InferenceError::CorruptedWeights);
+    }
     let num_blocks = raw.len() / 34;
-    let num_elements = num_blocks * 32;
+    let num_elements = num_blocks
+        .checked_mul(32)
+        .ok_or(InferenceError::BufferTooSmall)?;
     if out.len() < num_elements {
         return Err(InferenceError::BufferTooSmall);
     }
     for b in 0..num_blocks {
         let blk = &raw[b * 34..(b + 1) * 34];
         let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        if !d.is_finite() {
+            return Err(InferenceError::CorruptedWeights);
+        }
         let out_base = b * 32;
         for j in 0..32 {
             let q = blk[2 + j] as i8;
@@ -671,8 +687,13 @@ fn q4_k_scale_min(scales: &[u8], k: usize) -> (u32, u32) {
 /// them this way, and a loop that walked the bytes in order would answer with
 /// the right shapes and the wrong numbers.
 pub fn dequantize_q4_k(raw: &[u8], out: &mut [f32]) -> Result<usize, InferenceError> {
+    if raw.len() % Q4_K_BLOCK_BYTES != 0 {
+        return Err(InferenceError::CorruptedWeights);
+    }
     let num_blocks = raw.len() / Q4_K_BLOCK_BYTES;
-    let num_elements = num_blocks * Q4_K_WEIGHTS;
+    let num_elements = num_blocks
+        .checked_mul(Q4_K_WEIGHTS)
+        .ok_or(InferenceError::BufferTooSmall)?;
     if out.len() < num_elements {
         return Err(InferenceError::BufferTooSmall);
     }
@@ -680,6 +701,9 @@ pub fn dequantize_q4_k(raw: &[u8], out: &mut [f32]) -> Result<usize, InferenceEr
         let blk = &raw[b * Q4_K_BLOCK_BYTES..(b + 1) * Q4_K_BLOCK_BYTES];
         let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
         let dmin = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+        if !d.is_finite() || !dmin.is_finite() {
+            return Err(InferenceError::CorruptedWeights);
+        }
         let scales = &blk[4..16];
         let qs = &blk[16..144];
         let out_base = b * Q4_K_WEIGHTS;
@@ -741,6 +765,9 @@ pub fn dequantize_q5_k(raw: &[u8], out: &mut [f32]) -> Result<usize, InferenceEr
         let blk = &raw[b * Q5_K_BLOCK_BYTES..(b + 1) * Q5_K_BLOCK_BYTES];
         let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
         let dmin = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+        if !d.is_finite() || !dmin.is_finite() {
+            return Err(InferenceError::CorruptedWeights);
+        }
         let scales = &blk[4..16];
         let qh = &blk[16..48];
         let qs = &blk[48..176];
@@ -805,6 +832,9 @@ pub fn dequantize_q6_k(raw: &[u8], out: &mut [f32]) -> Result<usize, InferenceEr
         let qh = &blk[128..192];
         let sc = &blk[192..208];
         let d = f16_to_f32(u16::from_le_bytes([blk[208], blk[209]]));
+        if !d.is_finite() {
+            return Err(InferenceError::CorruptedWeights);
+        }
         let out_base = b * Q6_K_WEIGHTS;
         for half in 0..2 {
             let qlh = &ql[half * 64..half * 64 + 64];
@@ -862,6 +892,9 @@ pub fn dequantize_tq2_0(raw: &[u8], out: &mut [f32]) -> Result<usize, InferenceE
         let blk = &raw[b * TQ2_0_BLOCK_BYTES..(b + 1) * TQ2_0_BLOCK_BYTES];
         let qs = &blk[..64];
         let d = f16_to_f32(u16::from_le_bytes([blk[64], blk[65]]));
+        if !d.is_finite() {
+            return Err(InferenceError::CorruptedWeights);
+        }
         let out_base = b * TQ2_0_WEIGHTS;
         for chunk in 0..2 {
             for plane in 0..4 {
@@ -979,6 +1012,9 @@ pub fn gemv(
                 for b in 0..blocks_per_row {
                     let blk = &row_slice[b * 18..(b + 1) * 18];
                     let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                    if !d.is_finite() {
+                        return Err(InferenceError::CorruptedWeights);
+                    }
                     let qs = &blk[2..18];
                     let x_base = b * 32;
                     let mut b_sum = 0.0f32;
@@ -1021,6 +1057,9 @@ pub fn gemv(
                 for b in 0..blocks_per_row {
                     let blk = &row_slice[b * 34..(b + 1) * 34];
                     let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                    if !d.is_finite() {
+                        return Err(InferenceError::CorruptedWeights);
+                    }
                     let x_base = b * 32;
                     let mut b_sum = 0.0f32;
                     for j in 0..32 {
@@ -1060,6 +1099,9 @@ pub fn gemv(
                     let blk = &row_slice[b * Q4_K_BLOCK_BYTES..(b + 1) * Q4_K_BLOCK_BYTES];
                     let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
                     let dmin = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+                    if !d.is_finite() || !dmin.is_finite() {
+                        return Err(InferenceError::CorruptedWeights);
+                    }
                     let scales = &blk[4..16];
                     let qs = &blk[16..144];
                     // WHY two accumulators per sub-block: the min offsets every
@@ -1114,6 +1156,9 @@ pub fn gemv(
                     let blk = &row_slice[b * Q5_K_BLOCK_BYTES..(b + 1) * Q5_K_BLOCK_BYTES];
                     let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
                     let dmin = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+                    if !d.is_finite() || !dmin.is_finite() {
+                        return Err(InferenceError::CorruptedWeights);
+                    }
                     let scales = &blk[4..16];
                     let qh = &blk[16..48];
                     let qs = &blk[48..176];
@@ -1171,6 +1216,9 @@ pub fn gemv(
                     let qh = &blk[128..192];
                     let sc = &blk[192..208];
                     let d = f16_to_f32(u16::from_le_bytes([blk[208], blk[209]]));
+                    if !d.is_finite() {
+                        return Err(InferenceError::CorruptedWeights);
+                    }
                     let mut block_sum = 0.0f32;
                     for half in 0..2 {
                         let qlh = &ql[half * 64..half * 64 + 64];
@@ -1232,6 +1280,9 @@ pub fn gemv(
                     let blk = &row_slice[b * TQ2_0_BLOCK_BYTES..(b + 1) * TQ2_0_BLOCK_BYTES];
                     let qs = &blk[..64];
                     let d = f16_to_f32(u16::from_le_bytes([blk[64], blk[65]]));
+                    if !d.is_finite() {
+                        return Err(InferenceError::CorruptedWeights);
+                    }
                     let x_base = b * TQ2_0_WEIGHTS;
                     let mut b_sum = 0.0f32;
                     for chunk in 0..2 {
@@ -1258,18 +1309,56 @@ pub fn gemv(
 // Transformer Layer Components (RMSNorm, RoPE, SwiGLU, Attention)
 // -----------------------------------------------------------------------------
 
+/// Computes `1.0 / sqrt(mean(x^2) + eps)` scaled by `max(|x|)` so large
+/// activations (up to `f32::MAX`) never overflow `x^2` and `eps <= 0.0` never
+/// produces `0.0 * inf = NaN`.
+fn rms_inv_scale(x: &[f32], eps: f32) -> f32 {
+    let dim = x.len();
+    if dim == 0 {
+        return 1.0f32;
+    }
+    let mut max_abs = 0.0f32;
+    for &v in x.iter() {
+        if !v.is_finite() {
+            return f32::NAN;
+        }
+        let a = v.abs();
+        if a > max_abs {
+            max_abs = a;
+        }
+    }
+    if max_abs == 0.0 {
+        return 0.0f32;
+    }
+    let safe_eps = if eps.is_finite() && eps > 0.0 {
+        eps as f64
+    } else {
+        1e-6f64
+    };
+    let inv_max = 1.0f32 / max_abs;
+    let mut sum_sq = 0.0f32;
+    for &v in x.iter() {
+        let u = v * inv_max;
+        sum_sq += u * u;
+    }
+    let mean_sq_scaled = sum_sq / (dim as f32);
+    let max_f64 = max_abs as f64;
+    let scaled_eps = (safe_eps / (max_f64 * max_f64)) as f32;
+    let denom = max_abs * f32_sqrt(mean_sq_scaled + scaled_eps);
+    if denom.is_finite() && denom > 0.0 {
+        1.0f32 / denom
+    } else {
+        0.0f32
+    }
+}
+
 /// Root Mean Square Layer Normalization: y_i = (x_i / sqrt(mean(x^2) + eps)) * w_i
 pub fn rms_norm(x: &mut [f32], w: &[f32], eps: f32) {
     let dim = x.len();
     if dim == 0 {
         return;
     }
-    let mut sum_sq = 0.0f32;
-    for &v in x.iter() {
-        sum_sq += v * v;
-    }
-    let mean_sq = sum_sq / (dim as f32);
-    let scale = 1.0f32 / f32_sqrt(mean_sq + eps);
+    let scale = rms_inv_scale(x, eps);
     let w_len = w.len().min(dim);
     for i in 0..w_len {
         x[i] = x[i] * scale * w[i];
@@ -1284,16 +1373,10 @@ pub fn rms_norm(x: &mut [f32], w: &[f32], eps: f32) {
 /// family's value heads are normalised by a plain RMS norm with no weight, and
 /// the reference attention scores the normalised value.
 pub fn rms_norm_plain(x: &mut [f32], eps: f32) {
-    let dim = x.len();
-    if dim == 0 {
+    if x.is_empty() {
         return;
     }
-    let mut sum_sq = 0.0f32;
-    for &v in x.iter() {
-        sum_sq += v * v;
-    }
-    let mean_sq = sum_sq / (dim as f32);
-    let scale = 1.0f32 / f32_sqrt(mean_sq + eps);
+    let scale = rms_inv_scale(x, eps);
     for v in x.iter_mut() {
         *v *= scale;
     }
@@ -1397,6 +1480,10 @@ pub fn apply_rope(
             }
         }
     }
+    if pos == 0 {
+        return Ok(());
+    }
+    const TWO_PI_F64: f64 = 2.0 * core::f64::consts::PI;
     for j in 0..half_dim {
         let exponent = (2 * j) as f32 / (head_dim as f32);
         let freq = 1.0f32 / f32_pow_approx(base, exponent);
@@ -1404,7 +1491,16 @@ pub fn apply_rope(
             Some(factors) => factors[j],
             None => 1.0,
         };
-        let theta = (pos as f32) * freq / scale;
+        let theta_f64 = (pos as f64) * (freq as f64) / (scale as f64);
+        if !theta_f64.is_finite() || theta_f64.abs() > 1.0e15 {
+            return Err(InferenceError::CorruptedWeights);
+        }
+        let theta = if theta_f64.abs() > 1.0e7 {
+            let k = (theta_f64 / TWO_PI_F64) as i64;
+            (theta_f64 - (k as f64) * TWO_PI_F64) as f32
+        } else {
+            theta_f64 as f32
+        };
         let c = f32_cos(theta);
         let s = f32_sin(theta);
         let (i0, i1) = match pairing {
@@ -1471,6 +1567,15 @@ pub fn softcap_logits(logits: &mut [f32], cap: Option<f32>) {
 /// approximation is the documented assumption the host-parity check is written
 /// against -- not a free choice dressed up as the file's own fact.
 pub fn gelu_tanh(x: f32) -> f32 {
+    if x.is_nan() {
+        return f32::NAN;
+    }
+    if x == f32::NEG_INFINITY {
+        return 0.0f32;
+    }
+    if x == f32::INFINITY {
+        return f32::INFINITY;
+    }
     // 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
     let inner = 0.7978845608028654f32 * (x + 0.044715f32 * x * x * x);
     0.5f32 * x * (1.0f32 + f32_tanh(inner))
@@ -1481,6 +1586,10 @@ pub fn swiglu(gate: &[f32], up: &[f32], out: &mut [f32]) {
     let len = gate.len().min(up.len()).min(out.len());
     for i in 0..len {
         let g = gate[i];
+        if g <= -88.0f32 {
+            out[i] = if up[i].is_finite() { 0.0f32 } else { f32::NAN };
+            continue;
+        }
         let sig = 1.0f32 / (1.0f32 + f32_exp(-g));
         let silu = g * sig;
         out[i] = silu * up[i];
@@ -4474,6 +4583,16 @@ fn check_block_inputs(
     scratch: &Scratch,
 ) -> Result<(), InferenceError> {
     config.check_attention_shape()?;
+    if geom.kv_heads == 0
+        || config.num_heads < geom.kv_heads
+        || config.num_heads % geom.kv_heads != 0
+    {
+        return Err(InferenceError::ModelDeclaration(
+            "<arch>.attention.head_count_kv",
+            Some(geom.kv_heads as u32),
+            config.num_heads,
+        ));
+    }
     if geom.span > scratch.q.len()
         || geom.span > scratch.attn_out.len()
         || geom.kv_dim > scratch.k.len()
@@ -4764,7 +4883,9 @@ pub fn run_block_attend(
         config.layer_attention_span_start(block, pos)
     };
     let span_end = span_end.min(kv_cache.seq_len);
-    debug_assert!(span_start < span_end, "the window never excludes the query itself");
+    if span_start >= span_end {
+        return Err(InferenceError::ContextLengthExceeded);
+    }
     for value in attn_out[..span].iter_mut() {
         *value = 0.0f32;
     }
@@ -5879,6 +6000,83 @@ pub mod speech {
         }
     }
 
+    /// Incremental `#![no_std]`, zero-heap-allocation Kokoro 24 kHz iSTFTNet
+    /// streaming synthesizer (`N = 20, hop = 5`).
+    pub struct KokoroStreamSynthesizer {
+        pcm_ring: [f32; KOKORO_ISTFT_N_FFT],
+        norm_ring: [f32; KOKORO_ISTFT_N_FFT],
+        window: [f32; KOKORO_ISTFT_N_FFT],
+        frames_pushed: usize,
+    }
+
+    impl KokoroStreamSynthesizer {
+        /// Initializes a fresh Kokoro streaming synthesizer with a 20-pt Hann window.
+        pub fn new() -> Self {
+            let mut window = [0.0f32; KOKORO_ISTFT_N_FFT];
+            hann_window_20(&mut window);
+            Self {
+                pcm_ring: [0.0f32; KOKORO_ISTFT_N_FFT],
+                norm_ring: [0.0f32; KOKORO_ISTFT_N_FFT],
+                window,
+                frames_pushed: 0,
+            }
+        }
+
+        /// Resets overlap-add state without reallocating.
+        pub fn reset(&mut self) {
+            self.pcm_ring.fill(0.0f32);
+            self.norm_ring.fill(0.0f32);
+            self.frames_pushed = 0;
+        }
+
+        /// Overlap-adds one STFT magnitude/phase frame and emits `KOKORO_ISTFT_HOP`
+        /// (5) normalized PCM16 samples.
+        pub fn push_frame(
+            &mut self,
+            mag: &[f32; KOKORO_ISTFT_FREQS],
+            phase: &[f32; KOKORO_ISTFT_FREQS],
+            pcm16_out: &mut [i16; KOKORO_ISTFT_HOP],
+        ) -> usize {
+            let _ = istft_frame_overlap_add(
+                mag,
+                phase,
+                &self.window,
+                0,
+                &mut self.pcm_ring,
+                &mut self.norm_ring,
+            );
+            self.frames_pushed += 1;
+
+            let mut hop_f32 = [0.0f32; KOKORO_ISTFT_HOP];
+            hop_f32.copy_from_slice(&self.pcm_ring[..KOKORO_ISTFT_HOP]);
+            finalize_istft_audio(&mut hop_f32, &self.norm_ring[..KOKORO_ISTFT_HOP]);
+            let written = f32_to_pcm16(&hop_f32, pcm16_out);
+
+            let tail_len = KOKORO_ISTFT_N_FFT - KOKORO_ISTFT_HOP;
+            self.pcm_ring.copy_within(KOKORO_ISTFT_HOP..KOKORO_ISTFT_N_FFT, 0);
+            self.norm_ring.copy_within(KOKORO_ISTFT_HOP..KOKORO_ISTFT_N_FFT, 0);
+            self.pcm_ring[tail_len..].fill(0.0f32);
+            self.norm_ring[tail_len..].fill(0.0f32);
+            written
+        }
+
+        /// Flushes the remaining `KOKORO_ISTFT_N_FFT - KOKORO_ISTFT_HOP` (15) tail
+        /// samples at the end of an utterance and resets the synthesizer.
+        pub fn flush(
+            &mut self,
+            pcm16_out: &mut [i16; KOKORO_ISTFT_N_FFT - KOKORO_ISTFT_HOP],
+        ) -> usize {
+            if self.frames_pushed == 0 {
+                return 0;
+            }
+            let tail_len = KOKORO_ISTFT_N_FFT - KOKORO_ISTFT_HOP;
+            finalize_istft_audio(&mut self.pcm_ring[..tail_len], &self.norm_ring[..tail_len]);
+            let written = f32_to_pcm16(&self.pcm_ring[..tail_len], pcm16_out);
+            self.reset();
+            written
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -6042,6 +6240,48 @@ pub mod speech {
             frame0.copy_from_slice(&audio[..WHISPER_N_FFT]);
             compute_whisper_log_mel_frame(&frame0, &window, &mut expected0);
             assert_eq!(streamed[0], expected0);
+        }
+
+        #[test]
+        fn kokoro_stream_synthesizer_matches_batch_pcm16_output() {
+            let frames = 8usize;
+            let mut mags = [[0.0f32; KOKORO_ISTFT_FREQS]; 8];
+            let mut phases = [[0.0f32; KOKORO_ISTFT_FREQS]; 8];
+            for frame_idx in 0..frames {
+                mags[frame_idx][2] = 2.5f32;
+                phases[frame_idx][2] = (frame_idx as f32) * PI_F32;
+            }
+
+            let total = (frames - 1) * KOKORO_ISTFT_HOP + KOKORO_ISTFT_N_FFT;
+            let mut batch_f32 = [0.0f32; 64];
+            let mut batch_norm = [0.0f32; 64];
+            let mut batch_pcm = [0i16; 64];
+            let batch_len = synthesize_kokoro_pcm16(
+                &mags,
+                &phases,
+                &mut batch_f32,
+                &mut batch_norm,
+                &mut batch_pcm,
+            )
+            .expect("batch synthesis");
+            assert_eq!(batch_len, total);
+
+            let mut streamer = KokoroStreamSynthesizer::new();
+            let mut stream_pcm = [0i16; 64];
+            let mut offset = 0usize;
+            for frame_idx in 0..frames {
+                let mut hop_out = [0i16; KOKORO_ISTFT_HOP];
+                let n = streamer.push_frame(&mags[frame_idx], &phases[frame_idx], &mut hop_out);
+                stream_pcm[offset..offset + n].copy_from_slice(&hop_out[..n]);
+                offset += n;
+            }
+            let mut tail_out = [0i16; KOKORO_ISTFT_N_FFT - KOKORO_ISTFT_HOP];
+            let tail_n = streamer.flush(&mut tail_out);
+            stream_pcm[offset..offset + tail_n].copy_from_slice(&tail_out[..tail_n]);
+            offset += tail_n;
+
+            assert_eq!(offset, total);
+            assert_eq!(&stream_pcm[..total], &batch_pcm[..total]);
         }
     }
 }
@@ -10438,6 +10678,60 @@ pub mod tests {
         assert!(energy > 1_000_000, "energy was {}", energy);
         assert!(max_s > 4000 && min_s < -4000, "range was {}..{}", min_s, max_s);
     }
+
+    #[test]
+    fn run_block_attend_rejects_invalid_span_and_per_layer_gqa_head_mismatch() {
+        let fixture = LittleModel::new();
+        let mut config = LittleModel::config();
+        let layer = fixture.layer();
+        let (mut scratch, mut kv_cache) = fit(&config);
+
+        // span_end == 0 must return ContextLengthExceeded rather than panicking.
+        let err = run_block_attend(0, &layer, None, None, 0, 0, &config, &mut kv_cache, &mut scratch)
+            .unwrap_err();
+        assert_eq!(err, InferenceError::ContextLengthExceeded);
+
+        // Per-layer kv_heads > num_heads must return ModelDeclaration instead of dividing by zero.
+        let mut bad_counts = [0u32; crate::gguf::MAX_PER_LAYER_GEOMETRY];
+        bad_counts[0] = (config.num_heads + 1) as u32;
+        config.kv_heads_per_layer = crate::gguf::PerLayerCounts {
+            values: bad_counts,
+            len: 1,
+        };
+        let err = run_block_attend(0, &layer, None, None, 0, 1, &config, &mut kv_cache, &mut scratch)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            InferenceError::ModelDeclaration(
+                "<arch>.attention.head_count_kv",
+                Some((config.num_heads + 1) as u32),
+                config.num_heads,
+            )
+        );
+    }
+
+    #[test]
+    fn rms_norm_and_activations_handle_zero_eps_large_values_and_neg_inf() {
+        // Zero vector with eps = 0.0 must remain finite zeros, not NaN.
+        let mut z = [0.0f32; 4];
+        rms_norm(&mut z, &[1.0; 4], 0.0);
+        assert_eq!(z, [0.0; 4]);
+        rms_norm_plain(&mut z, -1.0);
+        assert_eq!(z, [0.0; 4]);
+
+        // Large activations (> 1e20, whose square overflows f32) must normalize cleanly.
+        let mut large = [1e22f32, -1e22f32, 0.0, 0.0];
+        rms_norm_plain(&mut large, 1e-5);
+        assert!(large.iter().all(|v| v.is_finite()));
+        assert!((large[0] - core::f32::consts::SQRT_2).abs() < 1e-3);
+
+        // -inf in gelu_tanh and swiglu must evaluate to 0.0, not NaN.
+        assert_eq!(gelu_tanh(f32::NEG_INFINITY), 0.0);
+        assert_eq!(gelu_tanh(f32::INFINITY), f32::INFINITY);
+        let mut out = [0.0f32; 2];
+        swiglu(&[f32::NEG_INFINITY, 0.0], &[3.0, 2.0], &mut out);
+        assert_eq!(out, [0.0, 0.0]);
+    }
 }
 
 
@@ -10488,5 +10782,110 @@ mod numerical_regressions {
         };
         assert_eq!(sample_next_token(&mut logits, &[0], &penalized), 1);
         assert!((logits[0] - 2.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rope_and_pow_handle_exact_bases_zero_pos_and_large_theta() {
+        // Non-integer bases near 8000 must not snap to ln(8000).
+        let exact = f32_pow_approx(8000.0, 0.5);
+        let shifted = f32_pow_approx(8000.5, 0.5);
+        assert!(shifted > exact, "8000.5^0.5 ({shifted}) must exceed 8000^0.5 ({exact})");
+
+        // pos == 0 is an identity rotation even if base underflows freq to inf,
+        // while still rejecting invalid rotation factors.
+        let mut vec_pos0 = [1.0f32, -2.0, 3.0, 4.0];
+        apply_rope(&mut vec_pos0, 0, 4, 1e-38, RopePairing::SplitHalf, None)
+            .expect("pos == 0 should not evaluate 0 * inf = NaN");
+        assert_eq!(vec_pos0, [1.0, -2.0, 3.0, 4.0]);
+        assert!(
+            apply_rope(&mut vec_pos0, 0, 4, 10000.0, RopePairing::SplitHalf, Some(&[0.0, 1.0]))
+                .is_err(),
+            "invalid factors must still fail at pos == 0"
+        );
+
+        // Large theta (> 1e7) stays finite and norm-preserving via f64 2*pi reduction.
+        let mut large_theta = [3.0f32, -1.5, 4.0, 2.0];
+        let norm_before: f32 = large_theta.iter().map(|v| v * v).sum();
+        apply_rope(
+            &mut large_theta,
+            100_000,
+            4,
+            10000.0,
+            RopePairing::SplitHalf,
+            Some(&[0.005, 1.0]),
+        )
+        .expect("large finite theta should reduce mod 2*pi");
+        assert!(large_theta.iter().all(|v| v.is_finite()));
+        let norm_after: f32 = large_theta.iter().map(|v| v * v).sum();
+        assert!((norm_after - norm_before).abs() < 1e-3);
+
+        // Unrepresentable theta (> 1e15 or inf) fails closed instead of writing NaN.
+        let mut overflow = [1.0f32, 2.0, 3.0, 4.0];
+        assert!(
+            apply_rope(&mut overflow, 1, 4, 1e-38, RopePairing::SplitHalf, None).is_err()
+        );
+    }
+
+    #[test]
+    fn dequant_and_gemv_reject_nonfinite_scales_and_partial_blocks_and_softmax_edge_rows() {
+        // Empty input slices succeed with 0 elements.
+        let mut empty_out = [0.0f32; 0];
+        assert_eq!(dequantize_q4_0(&[], &mut empty_out).unwrap(), 0);
+        assert_eq!(dequantize_q8_0(&[], &mut empty_out).unwrap(), 0);
+        assert_eq!(dequantize_q4_k(&[], &mut empty_out).unwrap(), 0);
+        assert_eq!(dequantize_q5_k(&[], &mut empty_out).unwrap(), 0);
+        assert_eq!(dequantize_q6_k(&[], &mut empty_out).unwrap(), 0);
+        assert_eq!(dequantize_tq2_0(&[], &mut empty_out).unwrap(), 0);
+
+        // Unaligned / trailing partial blocks fail closed as CorruptedWeights.
+        let mut out_buf = [0.0f32; 256];
+        let partial = [0u8; 17];
+        assert_eq!(dequantize_q4_0(&partial, &mut out_buf), Err(InferenceError::CorruptedWeights));
+        assert_eq!(dequantize_q8_0(&[0u8; 33], &mut out_buf), Err(InferenceError::CorruptedWeights));
+        assert_eq!(dequantize_q4_k(&[0u8; 143], &mut out_buf), Err(InferenceError::CorruptedWeights));
+        assert_eq!(dequantize_q5_k(&[0u8; 175], &mut out_buf), Err(InferenceError::CorruptedWeights));
+        assert_eq!(dequantize_q6_k(&[0u8; 209], &mut out_buf), Err(InferenceError::CorruptedWeights));
+        assert_eq!(dequantize_tq2_0(&[0u8; 65], &mut out_buf), Err(InferenceError::CorruptedWeights));
+
+        // Non-finite f16 block scale/min (0x7c00 = +inf, 0x7e00 = NaN, 0xfc00 = -inf) fail closed.
+        let x256 = [1.0f32; 256];
+        let mut y1 = [0.0f32; 1];
+
+        let mut q4_0_nan = [0u8; 18];
+        q4_0_nan[0..2].copy_from_slice(&0x7e00u16.to_le_bytes());
+        assert_eq!(dequantize_q4_0(&q4_0_nan, &mut out_buf), Err(InferenceError::CorruptedWeights));
+        assert_eq!(gemv(&q4_0_nan, 2, &x256[..32], &mut y1, 1, 32), Err(InferenceError::CorruptedWeights));
+
+        let mut q5_k_inf = [0u8; Q5_K_BLOCK_BYTES];
+        q5_k_inf[0..2].copy_from_slice(&0x3c00u16.to_le_bytes()); // d = 1.0
+        q5_k_inf[2..4].copy_from_slice(&0xfc00u16.to_le_bytes()); // dmin = -inf
+        assert_eq!(dequantize_q5_k(&q5_k_inf, &mut out_buf), Err(InferenceError::CorruptedWeights));
+        assert_eq!(gemv(&q5_k_inf, 13, &x256, &mut y1, 1, 256), Err(InferenceError::CorruptedWeights));
+
+        let mut q6_k_inf = [0u8; Q6_K_BLOCK_BYTES];
+        q6_k_inf[208..210].copy_from_slice(&0x7c00u16.to_le_bytes()); // d = +inf
+        assert_eq!(dequantize_q6_k(&q6_k_inf, &mut out_buf), Err(InferenceError::CorruptedWeights));
+        assert_eq!(gemv(&q6_k_inf, 14, &x256, &mut y1, 1, 256), Err(InferenceError::CorruptedWeights));
+
+        let mut tq2_0_nan = [0u8; TQ2_0_BLOCK_BYTES];
+        tq2_0_nan[64..66].copy_from_slice(&0x7e00u16.to_le_bytes()); // d = NaN
+        assert_eq!(dequantize_tq2_0(&tq2_0_nan, &mut out_buf), Err(InferenceError::CorruptedWeights));
+        assert_eq!(gemv(&tq2_0_nan, 35, &x256, &mut y1, 1, 256), Err(InferenceError::CorruptedWeights));
+
+        // Softmax edge rows: empty, all -inf, all NaN, and mixed +inf / NaN.
+        let mut empty_logits: [f32; 0] = [];
+        softmax(&mut empty_logits);
+
+        let mut all_neg_inf = [f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+        softmax(&mut all_neg_inf);
+        assert_eq!(all_neg_inf, [0.0, 0.0, 0.0]);
+
+        let mut all_nan = [f32::NAN, f32::NAN];
+        softmax(&mut all_nan);
+        assert_eq!(all_nan, [0.0, 0.0]);
+
+        let mut mixed_inf = [f32::INFINITY, f32::NAN, f32::INFINITY, -10.0];
+        softmax(&mut mixed_inf);
+        assert_eq!(mixed_inf, [0.5, 0.0, 0.5, 0.0]);
     }
 }
