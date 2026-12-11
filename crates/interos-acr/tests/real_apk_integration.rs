@@ -142,16 +142,35 @@ fn fossify_file_manager_real_apk_parse_attestation_resources_and_framework_apis(
             let act_id = vm.allocate_object(&act.class_name).unwrap_or(0);
             if let Some(init_dex) = all_dexes.iter().find(|d| d.methods.iter().any(|m| m.class_name == act.class_name && m.method_name == "<init>")) {
                 let init_res = vm.invoke_method_with_args(init_dex, &act.class_name, "<init>", &[act_id]);
-                eprintln!("fossify <init> class={} result={:?} diag={:?}", act.class_name, init_res, vm.last_unsupported_api());
+                let init_ex = if let Err(interos_acr::runtime::DalvikVmError::UnhandledException(ex_id)) = init_res {
+                    vm.describe_exception(ex_id)
+                } else {
+                    None
+                };
+                eprintln!(
+                    "fossify <init> class={} result={:?} ex={:?} trace={:?} diag={:?}",
+                    act.class_name,
+                    init_res,
+                    init_ex,
+                    vm.last_exception_trace(),
+                    vm.last_unsupported_api()
+                );
             }
             let mut cur = act.class_name.clone();
             for _ in 0..16 {
                 if let Some(d) = all_dexes.iter().find(|d| d.methods.iter().any(|m| m.class_name == cur && m.method_name == "onCreate")) {
                     let vm_err = vm.invoke_method_with_args(d, &cur, "onCreate", &[act_id, 0]);
+                    let create_ex = if let Err(interos_acr::runtime::DalvikVmError::UnhandledException(ex_id)) = vm_err {
+                        vm.describe_exception(ex_id)
+                    } else {
+                        None
+                    };
                     eprintln!(
-                        "fossify onCreate class={} result={:?} diag={:?}",
+                        "fossify onCreate class={} result={:?} ex={:?} trace={:?} diag={:?}",
                         cur,
                         vm_err,
+                        create_ex,
+                        vm.last_exception_trace(),
                         vm.last_unsupported_api()
                     );
                     break;
