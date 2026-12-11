@@ -4,6 +4,7 @@
 #![no_std]
 #![no_main]
 
+#[cfg(not(test))]
 use core::panic::PanicInfo;
 use interos_std as std;
 
@@ -43,7 +44,28 @@ const POWER_TRANSITION_TICKS: u64 = 220;
 /// their eyes reached it.
 const VOLUME_HUD_TICKS: u64 = 1_500;
 const CHUNK: usize = 32768;
+const CHUNK_ROWS: usize = CHUNK / W;
 static mut CHUNK_BUF: [u32; CHUNK] = [0; CHUNK];
+
+/// Target frame interval during active animations/transitions (60 FPS -> ~16 ms).
+const ANIM_FRAME_TICKS: u64 = 16;
+/// Poll timeout while a child app, volume HUD deadline, or pending search retrieval is active.
+const INTERACTIVE_POLL_TICKS: u32 = 50;
+/// Power-efficient idle poll timeout when no animation/HUD/child/search work is pending.
+/// Remains well under `HEARTBEAT_TIMEOUT_TICKS` (500 ticks) so watchdog heartbeats stay fresh.
+const IDLE_POLL_TICKS: u32 = 100;
+/// Periodic refresh intervals in kernel ticks (1 kHz).
+const FAST_REFRESH_INTERVAL_TICKS: u64 = 250;
+const FOREGROUND_CAPTURE_INTERVAL_TICKS: u64 = 1_000;
+const RECENTS_REFRESH_INTERVAL_TICKS: u64 = 2_000;
+
+const _: () = {
+    assert!(W > 0 && H > 0);
+    assert!(CHUNK_ROWS > 0 && CHUNK_ROWS * W <= CHUNK);
+    assert!(ANIM_FRAME_TICKS == 16);
+    assert!(INTERACTIVE_POLL_TICKS > 0 && INTERACTIVE_POLL_TICKS < 500);
+    assert!(IDLE_POLL_TICKS >= INTERACTIVE_POLL_TICKS && IDLE_POLL_TICKS < 500);
+};
 
 // The two decisions a frame is made of, in one place so they cannot be made
 // twice. See `launcher::present` for why they are library types.
@@ -66,6 +88,181 @@ static mut PRESENT_GATE: PresentGate = PresentGate::new();
 /// band paths, which a full paint has already been through by then.
 static mut PAINTED_VIEW: PaintedView<ViewMode> = PaintedView::new(ViewMode::BootScreen);
 
+/// Fast 64-bit FNV-1a / splitmix row digest over a 720-pixel scanline.
+///
+/// Computed in userspace with zero heap allocations so `render_band` can skip
+/// `surface_write_display` for unchanged rows inside a dirty band.
+#[inline]
+fn hash_row(pixels: &[u32]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &px in pixels {
+        h ^= px as u64;
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    h ^ (h >> 32)
+}
+
+/// Per-row damage cache for the primary shell surface.
+///
+/// WHY a row hash table instead of a second 4.1 MB shadow framebuffer: 1,440
+/// `u64` digests + `bool` flags fit in ~13 KB of static `.bss`, require zero
+/// heap, and let `render_band` coalesce only genuinely modified row runs into
+/// `surface_write_display` while preserving a full first-frame write so the
+/// kernel latches `frame_complete = true`.
+struct RowDamageCache {
+    hashes: [u64; H],
+    valid: [bool; H],
+    has_full_frame: bool,
+}
+
+impl RowDamageCache {
+    const fn new() -> Self {
+        Self {
+            hashes: [0; H],
+            valid: [false; H],
+            has_full_frame: false,
+        }
+    }
+
+    #[inline]
+    fn is_row_clean(&self, y: usize, hash: u64) -> bool {
+        self.has_full_frame && y < H && self.valid[y] && self.hashes[y] == hash
+    }
+
+    fn mark_rows_written(&mut self, start_y: usize, hashes: &[u64]) {
+        for (idx, &h) in hashes.iter().enumerate() {
+            let y = start_y + idx;
+            if y < H {
+                self.hashes[y] = h;
+                self.valid[y] = true;
+            }
+        }
+    }
+
+    fn note_full_frame_if_complete(&mut self) {
+        if !self.has_full_frame && self.valid.iter().all(|&v| v) {
+            self.has_full_frame = true;
+        }
+    }
+
+    #[allow(dead_code)]
+    fn invalidate_all(&mut self) {
+        self.valid.fill(false);
+        self.has_full_frame = false;
+    }
+}
+
+static mut ROW_DAMAGE_CACHE: RowDamageCache = RowDamageCache::new();
+static mut PANEL_OBSCURED: bool = false;
+
+/// Adaptive frame-pacing and poll-timeout controller for the shell event loop.
+///
+/// Targets smooth 60 FPS (~16 ms) cadence during active animations/transitions,
+/// responsive 50 ms polling when a foreground child, volume HUD deadline, or
+/// search retrieval is active, and 100 ms idle polling otherwise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FramePacer {
+    next_frame_tick: u64,
+    armed: bool,
+    last_power_progress: Option<u16>,
+    last_hud_volume: Option<u8>,
+    last_fast_refresh_tick: Option<u64>,
+    last_capture_tick: Option<u64>,
+    last_recents_tick: Option<u64>,
+}
+
+impl FramePacer {
+    const fn new() -> Self {
+        Self {
+            next_frame_tick: 0,
+            armed: false,
+            last_power_progress: None,
+            last_hud_volume: None,
+            last_fast_refresh_tick: None,
+            last_capture_tick: None,
+            last_recents_tick: None,
+        }
+    }
+
+    #[inline]
+    fn is_animating_view(view: ViewMode) -> bool {
+        matches!(view, ViewMode::BootScreen | ViewMode::PowerTransition)
+    }
+
+    fn next_poll_timeout_ticks(
+        &self,
+        view: ViewMode,
+        has_active_child: bool,
+        volume_hud_until: u64,
+        search_busy: bool,
+        now: Option<u64>,
+    ) -> u32 {
+        if Self::is_animating_view(view) {
+            if let (true, Some(now_t)) = (self.armed, now) {
+                let rem = self.next_frame_tick.saturating_sub(now_t);
+                return rem.clamp(1, ANIM_FRAME_TICKS) as u32;
+            }
+            return ANIM_FRAME_TICKS as u32;
+        }
+        if volume_hud_until != 0 {
+            if let Some(now_t) = now {
+                let rem = volume_hud_until.saturating_sub(now_t);
+                return rem.clamp(1, INTERACTIVE_POLL_TICKS as u64) as u32;
+            }
+            return INTERACTIVE_POLL_TICKS;
+        }
+        if has_active_child || search_busy {
+            return INTERACTIVE_POLL_TICKS;
+        }
+        IDLE_POLL_TICKS
+    }
+
+    fn on_animation_frame_presented(&mut self, now: Option<u64>) {
+        if let Some(now_t) = now {
+            if self.armed && now_t >= self.next_frame_tick {
+                // Keep phase aligned unless we fell more than one frame behind.
+                let next = self.next_frame_tick.saturating_add(ANIM_FRAME_TICKS);
+                self.next_frame_tick = if next > now_t {
+                    next
+                } else {
+                    now_t.saturating_add(ANIM_FRAME_TICKS)
+                };
+            } else {
+                self.next_frame_tick = now_t.saturating_add(ANIM_FRAME_TICKS);
+            }
+            self.armed = true;
+        }
+    }
+
+    fn reset_animation(&mut self) {
+        self.armed = false;
+        self.last_power_progress = None;
+    }
+
+    fn interval_elapsed(
+        slot: &mut Option<u64>,
+        now: Option<u64>,
+        interval_ticks: u64,
+        fallback_match: bool,
+    ) -> bool {
+        match (now, *slot) {
+            (Some(now_t), Some(prev)) => {
+                if now_t.saturating_sub(prev) >= interval_ticks {
+                    *slot = Some(now_t);
+                    true
+                } else {
+                    false
+                }
+            }
+            (Some(now_t), None) => {
+                *slot = Some(now_t);
+                true
+            }
+            (None, _) => fallback_match,
+        }
+    }
+}
+
 /// The present gate for the beat now running.
 ///
 /// WHY a raw pointer instead of borrowing the static directly: Rust 2024 rejects
@@ -84,6 +281,23 @@ fn present_gate() -> &'static mut PresentGate {
 #[inline(always)]
 fn painted_view() -> &'static mut PaintedView<ViewMode> {
     unsafe { &mut *core::ptr::addr_of_mut!(PAINTED_VIEW) }
+}
+
+#[inline(always)]
+fn row_damage_cache() -> &'static mut RowDamageCache {
+    unsafe { &mut *core::ptr::addr_of_mut!(ROW_DAMAGE_CACHE) }
+}
+
+#[inline(always)]
+fn set_panel_obscured(obscured: bool) {
+    unsafe {
+        *core::ptr::addr_of_mut!(PANEL_OBSCURED) = obscured;
+    }
+}
+
+#[inline(always)]
+fn is_panel_obscured() -> bool {
+    unsafe { *core::ptr::addr_of_mut!(PANEL_OBSCURED) }
 }
 
 // -----------------------------------------------------------------------------
@@ -155,23 +369,47 @@ fn test_text(
     None
 }
 
+/// Cached check of whether `TIMER_TICK_READ` capability exists, avoiding a
+/// `cap_lookup` syscall on every `current_ticks` / `current_ticks_opt` call.
+static TIMER_CAP_STATE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
 #[inline]
 fn timer_tick_slot() -> Option<usize> {
-    std::cap_lookup(std::cap_type::TIMER_TICK_READ, 0).ok()
+    let state = TIMER_CAP_STATE.load(core::sync::atomic::Ordering::Relaxed);
+    if state == 1 {
+        return Some(0);
+    }
+    if state == 2 {
+        return None;
+    }
+    match std::cap_lookup(std::cap_type::TIMER_TICK_READ, 0) {
+        Ok(slot) => {
+            TIMER_CAP_STATE.store(1, core::sync::atomic::Ordering::Relaxed);
+            Some(slot)
+        }
+        Err(_) => {
+            TIMER_CAP_STATE.store(2, core::sync::atomic::Ordering::Relaxed);
+            None
+        }
+    }
 }
-
-
-
-
 
 #[inline]
 fn current_ticks() -> u64 {
-    timer_tick_slot().and_then(|_| std::get_ticks().ok()).unwrap_or(0)
+    if timer_tick_slot().is_some() {
+        std::get_ticks().unwrap_or(0)
+    } else {
+        0
+    }
 }
 
 #[inline]
 fn current_ticks_opt() -> Option<u64> {
-    timer_tick_slot().and_then(|_| std::get_ticks().ok())
+    if timer_tick_slot().is_some() {
+        std::get_ticks().ok()
+    } else {
+        None
+    }
 }
 
 #[inline]
@@ -1434,7 +1672,8 @@ fn refresh_open_shade(surface: u32, state: &mut LauncherState) {
         );
     }
     std::log(line.as_str()).ok();
-    render_view(surface, &state);
+    let band = screens::notifications::filter_band();
+    present_dirty(surface, &state, Dirty::Band(band.0, (band.1 + 48).min(H)));
 }
 
 /// Opens the notifications shade from a gesture: re-reads the store, then paints.
@@ -1460,7 +1699,8 @@ fn open_notifications_shade(surface: u32, state: &mut LauncherState, origin: &st
         );
     }
     std::log(line.as_str()).ok();
-    render_view(surface, &state);
+    let band = screens::notifications::filter_band();
+    present_dirty(surface, &state, Dirty::Band(band.0, (band.1 + 48).min(H)));
 }
 
 /// Small stack buffer for formatting a log line without an allocator.
@@ -2783,9 +3023,6 @@ fn render_band(surface: u32, state: &LauncherState, min_y: usize, max_y: usize) 
         (0, H)
     };
     let draw = screen_renderer(view);
-    let start_offset = min_y * W;
-    let end_offset = max_y * W;
-    let mut offset = start_offset;
     // WHY these three counters: a frame that takes seconds cannot be reasoned
     // about as one number. The three things a repaint does -- call the pixel
     // function, hand the result to the kernel, and tell the kernel we are still
@@ -2796,32 +3033,66 @@ fn render_band(surface: u32, state: &LauncherState, min_y: usize, max_y: usize) 
     let mut write_ticks = 0u64;
     let mut beat_ticks = 0u64;
     let mut written = 0usize;
-    while offset < end_offset {
-        let t_beat = current_ticks_opt();
-        let _ = std::service_heartbeat(10);
-        beat_ticks += tick_delta(t_beat, current_ticks_opt());
-        let count = (end_offset - offset).min(CHUNK);
-        let mut x = offset % W;
-        let mut y = offset / W;
-        let t_draw = current_ticks_opt();
-        unsafe {
-            for i in 0..count {
-                CHUNK_BUF[i] = draw(x, y, state);
-                x += 1;
-                if x == W {
-                    x = 0;
-                    y += 1;
+
+    let row_cache = row_damage_cache();
+    let mut run_start_y = min_y;
+    let mut run_rows = 0usize;
+    let mut pending_hashes = [0u64; CHUNK_ROWS];
+    let mut t_cursor = current_ticks_opt();
+
+    for y in min_y..=max_y {
+        if y < max_y {
+            if (y - min_y) % CHUNK_ROWS == 0 {
+                let t_beat_start = t_cursor;
+                let _ = std::service_heartbeat(10);
+                t_cursor = current_ticks_opt();
+                beat_ticks += tick_delta(t_beat_start, t_cursor);
+            }
+
+            let t_draw_start = t_cursor;
+            let row_base = run_rows * W;
+            let row_hash = unsafe {
+                for x in 0..W {
+                    CHUNK_BUF[row_base + x] = draw(x, y, state);
                 }
+                hash_row(&CHUNK_BUF[row_base..row_base + W])
+            };
+            t_cursor = current_ticks_opt();
+            draw_ticks += tick_delta(t_draw_start, t_cursor);
+
+            if !row_cache.is_row_clean(y, row_hash) {
+                if run_rows == 0 {
+                    run_start_y = y;
+                }
+                pending_hashes[run_rows] = row_hash;
+                run_rows += 1;
+                if run_rows < CHUNK_ROWS {
+                    continue;
+                }
+            } else if run_rows == 0 {
+                continue;
             }
         }
-        let t_write = current_ticks_opt();
-        draw_ticks += tick_delta(t_draw, t_write);
-        let before = present_gate().pixels();
-        surface_write_display(surface, offset, unsafe { &CHUNK_BUF[..count] });
-        let after = present_gate().pixels();
-        written += after - before;
-        write_ticks += tick_delta(t_write, current_ticks_opt());
-        offset += count;
+
+        if run_rows > 0 {
+            let t_write_start = t_cursor;
+            let count = run_rows * W;
+            let offset = run_start_y * W;
+            let before = present_gate().pixels();
+            surface_write_display(surface, offset, unsafe { &CHUNK_BUF[..count] });
+            let after = present_gate().pixels();
+            let accepted = after - before;
+            written += accepted;
+            if accepted == count {
+                row_cache.mark_rows_written(run_start_y, &pending_hashes[..run_rows]);
+            }
+            t_cursor = current_ticks_opt();
+            write_ticks += tick_delta(t_write_start, t_cursor);
+            run_rows = 0;
+        }
+    }
+    if min_y == 0 && max_y == H {
+        row_cache.note_full_frame_if_complete();
     }
     // WHY the count is the gate's and not `W * H`: this line used to print the
     // panel's area for every frame, so a 60-row band and a whole-surface repaint
@@ -3003,6 +3274,14 @@ fn volume_hud_pixel(x: usize, y: usize, volume: u8) -> u32 {
     (alpha << 24) | ((luma as u32) << 16) | (((luma * 12 / 10) as u32) << 8) | ((luma * 16 / 10) as u32)
 }
 
+fn render_volume_hud_cached(surface: u32, volume: u8, last_rendered: &mut Option<u8>) {
+    if *last_rendered == Some(volume) {
+        return;
+    }
+    render_volume_hud(surface, volume);
+    *last_rendered = Some(volume);
+}
+
 fn render_volume_hud(surface: u32, volume: u8) {
     const HUD_W: usize = 520;
     const HUD_H: usize = 160;
@@ -3027,6 +3306,9 @@ fn render_volume_hud(surface: u32, volume: u8) {
 /// Steps the mixer's master volume by one notch through the audio service and
 /// redraws whatever actually displays the level.
 ///
+/// Returns `true` if the reported volume level changed (so the caller only
+/// repaints `Dirty::ShadeLevel` when the value actually moved).
+///
 /// WHY the reading is taken from the reply and not from the request: the kernel
 /// answers with the level the AC'97 register holds after the write, which is the
 /// number this surface is allowed to print. Drawing the requested value would let
@@ -3035,7 +3317,15 @@ fn render_volume_hud(surface: u32, volume: u8) {
 /// WHY it refuses before it has ever read a level: with no known level there is
 /// nothing to step *from*, and asking for `0 + 10` would put a number on the
 /// screen that came from the panel rather than from the device.
-fn step_master_volume(state: &mut LauncherState, hud_surface: Option<u32>, ticks: u64, up: bool) {
+fn step_master_volume(
+    state: &mut LauncherState,
+    hud_surface: Option<u32>,
+    pacer: &mut FramePacer,
+    ticks: u64,
+    up: bool,
+) -> bool {
+    let prev_valid = state.volume_state_valid;
+    let prev_volume = state.last_volume_percent;
     if !state.volume_state_valid {
         match std::audio_query_volume() {
             Ok(volume) if volume <= 100 => {
@@ -3044,7 +3334,7 @@ fn step_master_volume(state: &mut LauncherState, hud_surface: Option<u32>, ticks
             }
             _ => {
                 let _ = std::log("[LAUNCHER] Quick Controls volume step refused: the audio service reports no level.").ok();
-                return;
+                return false;
             }
         }
     }
@@ -3055,10 +3345,12 @@ fn step_master_volume(state: &mut LauncherState, hud_surface: Option<u32>, ticks
     };
     match std::audio_set_volume(requested) {
         Ok(volume) if volume <= 100 => {
-            state.last_volume_percent = volume as u8;
+            let new_vol = volume as u8;
+            let changed = !prev_valid || prev_volume != new_vol;
+            state.last_volume_percent = new_vol;
             state.volume_hud_until = ticks.saturating_add(VOLUME_HUD_TICKS);
             if let Some(id) = hud_surface {
-                render_volume_hud(id, state.last_volume_percent);
+                render_volume_hud_cached(id, state.last_volume_percent, &mut pacer.last_hud_volume);
                 let _ = std::window_set_geometry(id, 100, 220, 100, true);
             }
             let mut line = LineBuf::<96>::new();
@@ -3071,13 +3363,16 @@ fn step_master_volume(state: &mut LauncherState, hud_surface: Option<u32>, ticks
                 );
             }
             std::log(line.as_str()).ok();
+            changed
         }
         Ok(_) => {
             state.volume_state_valid = false;
             let _ = std::log("[LAUNCHER] Audio service returned an out-of-range level; volume reading hidden.").ok();
+            prev_valid
         }
         Err(_) => {
             let _ = std::log("[LAUNCHER] Quick Controls volume step refused by the audio service.").ok();
+            false
         }
     }
 }
@@ -3231,11 +3526,42 @@ impl Dirty {
     /// the whole surface would repaint rows that provably cannot have moved.
     /// The union of the two extents is neither.
     fn widen(self, other: Dirty) -> Dirty {
+        if self == Dirty::None {
+            return other;
+        }
+        if other == Dirty::None || self == other {
+            return self;
+        }
         match (self.rows(), other.rows()) {
-            (Some((a0, a1)), Some((b0, b1))) => Dirty::Band(a0.min(b0), a1.max(b1)),
+            (Some((a0, a1)), Some((b0, b1))) => {
+                if a0 >= a1 {
+                    other
+                } else if b0 >= b1 {
+                    self
+                } else {
+                    Dirty::Band(a0.min(b0), a1.max(b1))
+                }
+            }
             // One of them names the whole surface, so the frame must too.
             _ => Dirty::All,
         }
+    }
+}
+
+/// Invalidates per-screen cached frame plans for banded repaints, including
+/// widened `Dirty::Band` extents.
+fn invalidate_view_cache_for_dirty(view: ViewMode, dirty: Dirty) {
+    if dirty == Dirty::None || dirty == Dirty::NavBar || dirty == Dirty::All {
+        return;
+    }
+    match view {
+        ViewMode::ActivitySpace => screens::activity::invalidate_activity_frame(),
+        ViewMode::AppDrawer => screens::app_drawer::invalidate_app_drawer_frame(),
+        ViewMode::HomeScreen => screens::home::invalidate_paint_cache(),
+        ViewMode::QuickControls => screens::quick_controls::invalidate_frame_cache(),
+        ViewMode::Notifications => screens::notifications::invalidate_events_frame(),
+        ViewMode::LiveWidgets => screens::live_widgets::invalidate_widgets_cache(),
+        _ => {}
     }
 }
 
@@ -3253,33 +3579,6 @@ fn present_dirty(surface: u32, state: &LauncherState, dirty: Dirty) {
     if dirty == Dirty::None {
         return;
     }
-    if dirty == Dirty::ActivityCards {
-        screens::activity::invalidate_activity_frame();
-    }
-    if dirty == Dirty::DrawerChips
-        || dirty == Dirty::DrawerPages
-        || dirty == Dirty::DrawerQuery
-        || dirty == Dirty::DrawerFilter
-    {
-        screens::app_drawer::invalidate_app_drawer_frame();
-    }
-    if dirty == Dirty::HomeCard || dirty == Dirty::HomeDeck {
-        screens::home::invalidate_paint_cache();
-    }
-    if dirty == Dirty::ShadeLevel {
-        screens::quick_controls::invalidate_frame_cache();
-    }
-    if dirty == Dirty::EventsFilter {
-        // WHY here and not at the call sites: the feed frame is a per-frame cache
-        // that `get_notifications_color` only rebuilds when it is handed `(0, 0)`,
-        // which a band never is. Both inputs that present this band -- picking a
-        // filter pill and dismissing a card -- change the frame, so the clear
-        // belongs to the band, the same way the drawer's and the shade's do.
-        screens::notifications::invalidate_events_frame();
-    }
-    if dirty == Dirty::WidgetsReadings {
-        screens::live_widgets::invalidate_widgets_cache();
-    }
     if dirty == Dirty::All {
         // WHY nothing presents here: `render_view` owns the whole-surface path and
         // flips once, with this beat's writes behind it. The flip that used to sit
@@ -3289,6 +3588,7 @@ fn present_dirty(surface: u32, state: &LauncherState, dirty: Dirty) {
         render_view(surface, state);
         return;
     }
+    invalidate_view_cache_for_dirty(state.current_view, dirty);
     let (y0, y1) = dirty.rows().unwrap_or((0, H));
     if y0 >= y1 {
         return;
@@ -3426,7 +3726,16 @@ fn render_view(surface: u32, state: &LauncherState) {
     // `render_band`.
     painted_view().paint_full(state.current_view);
     let frame_start = current_ticks_opt();
+    let px_before = present_gate().pixels();
     render_band(surface, state, 0, H);
+    let px_written = present_gate().pixels().saturating_sub(px_before);
+    if px_written == 0 && is_panel_obscured() {
+        // Returning from a child app whose window covered the panel: the
+        // launcher's own surface still holds the exact target pixels, so ask
+        // the compositor to re-present without rewriting 1,036,800 pixels.
+        present_gate().force_next();
+    }
+    set_panel_obscured(false);
     surface_flip_display();
     log_view_rendered(state);
     log_frame_ticks(tick_delta(frame_start, current_ticks_opt()));
@@ -3590,19 +3899,30 @@ pub extern "C" fn _start() -> ! {
     std::log("[LAUNCHER] Step 5: Initial presentation complete.").ok();
 
     let mut refresh_ticks: u64 = 0;
+    let mut pacer = FramePacer::new();
 
     loop {
-        // WHY 25 ms and not longer: this timeout is the input-latency floor
-        // for every tap on the lock screen and home grid (a tap that lands
-        // just after a poll waits out the whole quantum before the launcher
-        // even sees it). 25 ms keeps the worst case under a frame at 60 Hz;
-        // the loop still HLTs between wakes, so idle power is unchanged.
+        let now_ticks = current_ticks_opt();
+        let search_busy = state.current_view == ViewMode::Search
+            && (state.ai_pending
+                || (state.search_query_len > 0
+                    && !frame_answers_query(&state, &state.search_query[..state.search_query_len])));
+        let poll_timeout = pacer.next_poll_timeout_ticks(
+            state.current_view,
+            state.active_child.is_some(),
+            state.volume_hud_until,
+            search_busy,
+            now_ticks,
+        );
         let events = match std::event_poll(
             std::EVENT_TOUCH_INPUT | std::EVENT_TIMER_TICK,
-            25,
+            poll_timeout,
         ) {
             Ok(ev) => ev,
-            Err(_) => continue,
+            Err(_) => {
+                std::yield_now();
+                continue;
+            }
         };
         {
             let _ = std::service_heartbeat(10);
@@ -3683,6 +4003,7 @@ pub extern "C" fn _start() -> ! {
                         std::log("[LAUNCHER] Foreground application exited and was reaped.",
                         )
                         .ok();
+                        set_panel_obscured(true);
                         render_view(surface, &state);
                     }
                     Err(code) if code != -30 && code != -1 => {
@@ -3715,13 +4036,16 @@ pub extern "C" fn _start() -> ! {
                         std::log("[LAUNCHER] Foreground application no longer running; cleared active child.",
                         )
                         .ok();
+                        set_panel_obscured(true);
                         render_view(surface, &state);
                     }
                     _ => {}
                 }
             }
 
-            // Consume normalized touch input pipeline
+            // Consume normalized touch input pipeline, coalescing rapid
+            // same-view edits (typing in Search/AppDrawer, PIN digits) into a
+            // single rank + banded present per wake batch.
             let mut input = std::InputEvent {
                 kind: 0,
                 x: 0,
@@ -3730,6 +4054,8 @@ pub extern "C" fn _start() -> ! {
                 dy: 0,
                 scale_milli: 1000,
             };
+            let mut pending_dirty = Dirty::None;
+            let mut pending_search_rank = false;
             while std::input_event_poll(&mut input).is_ok()
             {
                     let mut log_line = LineBuf::<128>::new();
@@ -3761,6 +4087,7 @@ pub extern "C" fn _start() -> ! {
                         if !matches!(state.current_view, ViewMode::LockScreen | ViewMode::PinEntry) {
                             if let Some(child_id) = state.active_child.take() {
                                 state.current_view = ViewMode::HomeScreen;
+                                set_panel_obscured(true);
                                 render_view(surface, &state);
                                 std::log("[LAUNCHER] Home pressed; dismissed active child app.").ok();
                                 let _ = std::app_stop(child_id);
@@ -3843,6 +4170,7 @@ pub extern "C" fn _start() -> ! {
                         }
                         if let Some(child_id) = state.active_child.take() {
                             state.current_view = ViewMode::HomeScreen;
+                            set_panel_obscured(true);
                             render_view(surface, &state);
                             std::log("[LAUNCHER] Back/Home pressed; dismissed active child app.").ok();
                             let _ = std::app_stop(child_id);
@@ -3976,7 +4304,7 @@ pub extern "C" fn _start() -> ! {
                                     if recorded && had_error {
                                         dirty = dirty.widen(Dirty::PinEntryStatus);
                                     }
-                                    present_dirty(surface, &state, dirty);
+                                    pending_dirty = pending_dirty.widen(dirty);
                                     continue;
                                 }
 
@@ -3999,11 +4327,12 @@ pub extern "C" fn _start() -> ! {
                                     if had_error {
                                         dirty = dirty.widen(Dirty::PinEntryStatus);
                                     }
-                                    present_dirty(surface, &state, dirty);
+                                    pending_dirty = pending_dirty.widen(dirty);
                                     continue;
                                 }
 
                                 if x >= 130 && x < 430 && y >= 1036 && y < 1126 {
+                                    pending_dirty = Dirty::None;
                                     let uid = std::user_get_current();
                                     let len = state.pin_len as usize;
                                     if len < 4 {
@@ -4395,17 +4724,19 @@ pub extern "C" fn _start() -> ! {
                                             action,
                                             screens::quick_controls::QuickControlAction::VolumeUp
                                         );
-                                        step_master_volume(
+                                        if step_master_volume(
                                             &mut state,
                                             volume_surface,
+                                            &mut pacer,
                                             current_ticks(),
                                             up,
-                                        );
-                                        // WHY only the volume row moves: a step
-                                        // changes that row's reading and nothing
-                                        // else on the shade, and the rest of the
-                                        // surface is the same pixels either way.
-                                        present_dirty(surface, &state, Dirty::ShadeLevel);
+                                        ) {
+                                            // WHY only the volume row moves: a step
+                                            // changes that row's reading and nothing
+                                            // else on the shade, and the rest of the
+                                            // surface is the same pixels either way.
+                                            present_dirty(surface, &state, Dirty::ShadeLevel);
+                                        }
                                         break;
                                     }
                                     screens::quick_controls::QuickControlAction::LockScreen => {
@@ -4997,18 +5328,24 @@ pub extern "C" fn _start() -> ! {
                                         if state.search_query_len > 0 {
                                             state.search_query_len -= 1;
                                             state.app_drawer_page = 0;
-                                            present_dirty(surface, &state, Dirty::DrawerQuery);
+                                            pending_dirty = pending_dirty.widen(Dirty::DrawerQuery);
                                         }
                                     } else if key.code == std::input_key_code::ESCAPE {
                                         if state.search_query_len > 0 {
                                             state.search_query_len = 0;
                                             state.app_drawer_page = 0;
-                                            present_dirty(surface, &state, Dirty::DrawerQuery);
+                                            pending_dirty = pending_dirty.widen(Dirty::DrawerQuery);
                                         } else {
+                                            pending_dirty = Dirty::None;
                                             state.current_view = ViewMode::HomeScreen;
                                             render_view(surface, &state);
+                                            break;
                                         }
                                     } else if key.code == std::input_key_code::ENTER || key.code == 13 || key.code == 10 {
+                                        if pending_dirty != Dirty::None {
+                                            present_dirty(surface, &state, pending_dirty);
+                                            pending_dirty = Dirty::None;
+                                        }
                                         let mut filtered = [0usize; 32];
                                         let count = screens::app_drawer::filtered_indices(&state, state.app_drawer_tab, &mut filtered);
                                         if count > 0 {
@@ -5023,16 +5360,21 @@ pub extern "C" fn _start() -> ! {
                                                 }
                                             }
                                         }
+                                        break;
                                     } else if (32..=126).contains(&key.code) {
                                         if state.search_query_len < 32 {
                                             state.search_query[state.search_query_len] = key.code as u8;
                                             state.search_query_len += 1;
                                             state.app_drawer_page = 0;
-                                            present_dirty(surface, &state, Dirty::DrawerQuery);
+                                            pending_dirty = pending_dirty.widen(Dirty::DrawerQuery);
                                         }
                                     }
                                 }
-                                break;
+                                continue;
+                            }
+                            if pending_dirty != Dirty::None {
+                                present_dirty(surface, &state, pending_dirty);
+                                pending_dirty = Dirty::None;
                             }
 
                             // 1. Gesture navigation and real registry pagination.
@@ -5487,30 +5829,41 @@ pub extern "C" fn _start() -> ! {
                                                 state.command_mode_explicit = false;
                                                 state.command_mode = launcher::search::CommandMode::Find;
                                             }
-                                            rank_search_results(&mut state);
-                                            present_dirty(surface, &state, Dirty::SearchQuery);
+                                            pending_search_rank = true;
+                                            pending_dirty = pending_dirty.widen(Dirty::SearchQuery);
                                         }
                                     } else if key.code == std::input_key_code::ESCAPE {
                                         if state.search_query_len > 0 {
                                             state.search_query_len = 0;
                                             state.command_mode_explicit = false;
                                             state.command_mode = launcher::search::CommandMode::Find;
-                                            rank_search_results(&mut state);
-                                            present_dirty(surface, &state, Dirty::SearchQuery);
+                                            pending_search_rank = true;
+                                            pending_dirty = pending_dirty.widen(Dirty::SearchQuery);
                                         } else {
+                                            pending_search_rank = false;
+                                            pending_dirty = Dirty::None;
                                             state.current_view = ViewMode::HomeScreen;
                                             render_view(surface, &state);
+                                            break;
                                         }
                                     } else if (32..=126).contains(&key.code)
                                         && state.search_query_len < state.search_query.len()
                                     {
                                         state.search_query[state.search_query_len] = key.code as u8;
                                         state.search_query_len += 1;
-                                        rank_search_results(&mut state);
-                                        present_dirty(surface, &state, Dirty::SearchQuery);
+                                        pending_search_rank = true;
+                                        pending_dirty = pending_dirty.widen(Dirty::SearchQuery);
                                     }
                                 }
-                                break;
+                                continue;
+                            }
+                            if pending_search_rank {
+                                rank_search_results(&mut state);
+                                pending_search_rank = false;
+                            }
+                            if pending_dirty != Dirty::None {
+                                present_dirty(surface, &state, pending_dirty);
+                                pending_dirty = Dirty::None;
                             }
 
                             // 1. A tap on a result opens it.
@@ -6107,6 +6460,12 @@ pub extern "C" fn _start() -> ! {
                         }
                     }
                 }
+            if pending_search_rank {
+                rank_search_results(&mut state);
+            }
+            if pending_dirty != Dirty::None {
+                present_dirty(surface, &state, pending_dirty);
+            }
 
             // WHY this is polled and not delivered: the kernel's account layer
             // records a lock from the side button, from Settings and from its
@@ -6192,12 +6551,19 @@ pub extern "C" fn _start() -> ! {
                     }
                 }
                 if state.current_view == ViewMode::PowerTransition {
-                    let now = current_ticks_opt().unwrap_or(state.power_transition_started_ticks);
+                    let now_opt = current_ticks_opt();
+                    let now = now_opt.unwrap_or(state.power_transition_started_ticks);
                     let elapsed = now.saturating_sub(state.power_transition_started_ticks);
-                    state.power_transition_progress = ((elapsed.min(POWER_TRANSITION_TICKS) * 1000) / POWER_TRANSITION_TICKS) as u16;
-                    render_band(surface, &state, H / 2 - 130, (H / 2 + 220).min(H));
-                    surface_flip_display();
-                    if elapsed >= POWER_TRANSITION_TICKS {
+                    let next_progress = ((elapsed.min(POWER_TRANSITION_TICKS) * 1000) / POWER_TRANSITION_TICKS) as u16;
+                    if elapsed < POWER_TRANSITION_TICKS && pacer.last_power_progress != Some(next_progress) {
+                        state.power_transition_progress = next_progress;
+                        pacer.last_power_progress = Some(next_progress);
+                        render_band(surface, &state, H / 2 - 130, (H / 2 + 220).min(H));
+                        surface_flip_display();
+                        pacer.on_animation_frame_presented(now_opt);
+                    } else if elapsed >= POWER_TRANSITION_TICKS {
+                        state.power_transition_progress = 1000;
+                        pacer.reset_animation();
                         // Kernel power ABI: action 0 restarts (POWER.reset) and
                         // action 1 shuts down (POWER.shutdown); every other
                         // action passes through unchanged. The cards only record
@@ -6216,13 +6582,26 @@ pub extern "C" fn _start() -> ! {
                                 render_view(surface, &state);
                             }
                         }
+                    } else {
+                        pacer.on_animation_frame_presented(now_opt);
                     }
                     continue;
                 }
                 if state.current_view == ViewMode::BootScreen {
-                    let elapsed = current_ticks_opt().unwrap_or(state.boot_started_ticks).saturating_sub(state.boot_started_ticks);
+                    let now_opt = current_ticks_opt();
+                    let elapsed = now_opt.unwrap_or(state.boot_started_ticks).saturating_sub(state.boot_started_ticks);
                     let boot_ticks = screens::boot::BOOT_TICKS;
                     let next_progress = ((elapsed.min(boot_ticks) * 1000) / boot_ticks) as u16;
+                    let first_frame = state.boot_frame == 0;
+                    if elapsed >= boot_ticks && !first_frame {
+                        // Skip rendering a throwaway boot band when boot is already complete.
+                        pacer.reset_animation();
+                        state.current_view = ViewMode::LockScreen;
+                        state.boot_progress = 1000;
+                        render_view(surface, &state);
+                        std::log("[LAUNCHER] Boot presentation complete; lock screen is now guest-owned.").ok();
+                        continue;
+                    }
                     // WHY the first boot frame paints the whole surface: the
                     // aura and the void are full-screen, and a band-only first
                     // frame left everything above the emblem at whatever the
@@ -6231,7 +6610,6 @@ pub extern "C" fn _start() -> ! {
                     // inside rows BAND_TOP..BAND_TOP+BAND_ROWS, and the present
                     // path skips unchanged rows, so a per-tick band repaint
                     // costs a fraction of a full-surface repaint under TCG.
-                    let first_frame = state.boot_frame == 0;
                     state.boot_frame = state.boot_frame.wrapping_add(1);
                     if next_progress != state.boot_progress {
                         state.boot_progress = next_progress;
@@ -6247,17 +6625,9 @@ pub extern "C" fn _start() -> ! {
                         );
                         surface_flip_display();
                     }
+                    pacer.on_animation_frame_presented(now_opt);
                     if elapsed >= boot_ticks {
-                        // WHY boot never demands a credential now: an owner who
-                        // has not set a lock gets the plain lock screen, and the
-                        // account layer already unlocks a credential-less owner
-                        // on the swipe gesture - `UserManager::unlock` succeeds
-                        // when `credential.is_none()`. Forcing first-boot PIN
-                        // setup made every device pass through a screen it could
-                        // not skip, and put PIN entry, rather than Settings,
-                        // where a lock is configured. A PIN set from
-                        // Settings > Security is still demanded on every later
-                        // unlock and still survives a reboot.
+                        pacer.reset_animation();
                         state.current_view = ViewMode::LockScreen;
                         state.boot_progress = 1000;
                         render_view(surface, &state);
@@ -6265,13 +6635,39 @@ pub extern "C" fn _start() -> ! {
                     }
                     continue;
                 }
+                pacer.reset_animation();
+
+                let tick_now = current_ticks_opt();
+                let fast_due = FramePacer::interval_elapsed(
+                    &mut pacer.last_fast_refresh_tick,
+                    tick_now,
+                    FAST_REFRESH_INTERVAL_TICKS,
+                    refresh_ticks % 10 == 0,
+                );
+                let capture_due = FramePacer::interval_elapsed(
+                    &mut pacer.last_capture_tick,
+                    tick_now,
+                    FOREGROUND_CAPTURE_INTERVAL_TICKS,
+                    refresh_ticks % 50 == 0,
+                );
+                let recents_due = FramePacer::interval_elapsed(
+                    &mut pacer.last_recents_tick,
+                    tick_now,
+                    RECENTS_REFRESH_INTERVAL_TICKS,
+                    refresh_ticks % 100 == 0,
+                );
+
                 let old_clock = state.clock_time;
                 refresh_clock(&mut state);
-                if old_clock != state.clock_time || refresh_ticks % 10 == 0 {
+                if old_clock != state.clock_time || fast_due {
                     refresh_schedule(&mut state);
                 }
-                refresh_notifications(&mut state);
-                refresh_open_shade(surface, &mut state);
+                if state.current_view == ViewMode::Notifications
+                    || (fast_due && matches!(state.current_view, ViewMode::HomeScreen | ViewMode::LiveWidgets))
+                {
+                    refresh_notifications(&mut state);
+                    refresh_open_shade(surface, &mut state);
+                }
                 // The retrieval answer, when it lands, re-ranks the search.
                 //
                 // WHY this is on the tick and not only on a keystroke: the
@@ -6288,7 +6684,7 @@ pub extern "C" fn _start() -> ! {
                     rank_search_results(&mut state);
                     present_dirty(surface, &state, Dirty::SearchQuery);
                 }
-                if refresh_ticks % 10 == 0 {
+                if fast_due {
                     if let Ok(volume) = std::audio_query_volume() {
                         let volume_now = volume.min(100) as u8;
                         if !state.volume_state_valid {
@@ -6298,14 +6694,12 @@ pub extern "C" fn _start() -> ! {
                             state.last_volume_percent = volume_now;
                             state.volume_hud_until = current_ticks().saturating_add(VOLUME_HUD_TICKS);
                             if let Some(id) = volume_surface {
-                                render_volume_hud(id, volume_now);
+                                render_volume_hud_cached(id, volume_now, &mut pacer.last_hud_volume);
                                 let _ = std::window_set_geometry(id, 100, 220, 100, true);
                                 surface_flip_display();
                             }
                         }
                     }
-                }
-                if refresh_ticks % 10 == 0 {
                     let previous_count = state.app_count;
                     refresh_package_catalog(&mut state);
                     refresh_runtime_recents(&mut state);
@@ -6326,7 +6720,7 @@ pub extern "C" fn _start() -> ! {
                 // keeps changing what it is showing. A preview captured once
                 // and never refreshed is a photograph, and the switcher is
                 // where somebody looks to see what their apps are doing.
-                if state.current_view == ViewMode::ActivitySpace && refresh_ticks % 100 == 0 {
+                if state.current_view == ViewMode::ActivitySpace && recents_due {
                     refresh_recents_cards(&mut state);
                     screens::activity::refresh_previews(&mut state);
                     present_dirty(surface, &state, Dirty::ActivityCards);
@@ -6339,7 +6733,7 @@ pub extern "C" fn _start() -> ! {
                 // of an app at all is to take it while that app is still
                 // drawing. The picture is the app's own pixels, read through
                 // the platform's capture capability.
-                if refresh_ticks % 50 == 0 {
+                if capture_due {
                     capture_foreground(&mut state);
                 }
                 // The dashboard's numbers are readings, so the screen that shows
@@ -6350,7 +6744,7 @@ pub extern "C" fn _start() -> ! {
                 // entry happened to see is a photograph of the device rather than
                 // a report from it.
                 if state.current_view == ViewMode::LiveWidgets
-                    && refresh_ticks % 10 == 0
+                    && fast_due
                     && refresh_system_readings(&mut state)
                 {
                     present_dirty(surface, &state, Dirty::WidgetsReadings);
@@ -6372,14 +6766,12 @@ pub extern "C" fn _start() -> ! {
                     // screens freezes for as long as a person is typing.
                     render_band(surface, &state, 0, 48);
                     surface_flip_display();
-                }
- else if state.current_view == ViewMode::LockScreen && state.clock_time != old_clock {
+                } else if state.current_view == ViewMode::LockScreen && state.clock_time != old_clock {
                     render_band(surface, &state, 0, 360);
                     surface_flip_display();
                 }
             }
-            }
-        std::yield_now();
+        }
     }
 }
 
@@ -6454,5 +6846,90 @@ fn panic(info: &PanicInfo) -> ! {
     std::log(line.as_str()).ok();
     loop {
         std::yield_now();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dirty_widen_preserves_identity_and_ignores_none() {
+        assert_eq!(Dirty::None.widen(Dirty::NavBar), Dirty::NavBar);
+        assert_eq!(Dirty::NavBar.widen(Dirty::None), Dirty::NavBar);
+        assert_eq!(Dirty::HomeCard.widen(Dirty::HomeCard), Dirty::HomeCard);
+        assert_eq!(Dirty::HomeCard.widen(Dirty::All), Dirty::All);
+        assert_eq!(Dirty::All.widen(Dirty::HomeCard), Dirty::All);
+
+        let nav = Dirty::NavBar.rows().unwrap();
+        let card = Dirty::HomeCard.rows().unwrap();
+        assert_eq!(
+            Dirty::HomeCard.widen(Dirty::NavBar),
+            Dirty::Band(card.0.min(nav.0), card.1.max(nav.1))
+        );
+    }
+
+    #[test]
+    fn row_damage_cache_tracks_full_frame_and_detects_single_pixel_change() {
+        let mut cache = RowDamageCache::new();
+        let mut row = [0xFF11_2233u32; W];
+        let h0 = hash_row(&row);
+
+        // Before a full frame has been latched, rows are never skipped.
+        assert!(!cache.is_row_clean(10, h0));
+        for y in 0..H {
+            cache.mark_rows_written(y, &[h0]);
+        }
+        cache.note_full_frame_if_complete();
+        assert!(cache.is_row_clean(10, h0));
+
+        row[W / 2] ^= 1;
+        let h1 = hash_row(&row);
+        assert_ne!(h0, h1);
+        assert!(!cache.is_row_clean(10, h1));
+
+        cache.invalidate_all();
+        assert!(!cache.is_row_clean(10, h0));
+    }
+
+    #[test]
+    fn frame_pacer_targets_16ms_in_animations_and_100ms_when_idle() {
+        let mut pacer = FramePacer::new();
+
+        // Idle home screen backs off to IDLE_POLL_TICKS (100 ms).
+        assert_eq!(
+            pacer.next_poll_timeout_ticks(ViewMode::HomeScreen, false, 0, false, Some(1_000)),
+            IDLE_POLL_TICKS
+        );
+
+        // Active child / search / volume HUD tighten timeout to <= 50 ms.
+        assert_eq!(
+            pacer.next_poll_timeout_ticks(ViewMode::HomeScreen, true, 0, false, Some(1_000)),
+            INTERACTIVE_POLL_TICKS
+        );
+        assert_eq!(
+            pacer.next_poll_timeout_ticks(ViewMode::HomeScreen, false, 1_012, false, Some(1_000)),
+            12
+        );
+        assert_eq!(
+            pacer.next_poll_timeout_ticks(ViewMode::Search, false, 0, true, Some(1_000)),
+            INTERACTIVE_POLL_TICKS
+        );
+
+        // Boot/Power animations target 16 ms (~60 FPS) deadline pacing.
+        assert_eq!(
+            pacer.next_poll_timeout_ticks(ViewMode::BootScreen, false, 0, false, Some(1_000)),
+            ANIM_FRAME_TICKS as u32
+        );
+        pacer.on_animation_frame_presented(Some(1_000));
+        assert_eq!(
+            pacer.next_poll_timeout_ticks(ViewMode::BootScreen, false, 0, false, Some(1_005)),
+            11
+        );
+        // Never returns 0 so EVENT_TIMER_TICK remains armed even under TCG lag.
+        assert_eq!(
+            pacer.next_poll_timeout_ticks(ViewMode::PowerTransition, false, 0, false, Some(1_025)),
+            1
+        );
     }
 }

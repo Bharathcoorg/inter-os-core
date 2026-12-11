@@ -298,12 +298,10 @@ does not mint them to that application.
 
 | SDK entry point | Capability checked by the kernel | Evidence |
 | --- | --- | --- |
-| `log` | `serial.output` | `apps/compositor/src/main.rs:107` |
-| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/compositor/src/main.rs:124` |
-| `get_ticks` | `timer.tick` | `apps/compositor/src/main.rs:135` |
-| `window_list` | `framebuffer.direct` | `apps/compositor/src/main.rs:141` |
-| `service_list` | `system.control` | `apps/compositor/src/main.rs:144` |
-| `event_poll` | `event.poll` | `apps/compositor/src/main.rs:162` |
+| `log` | `serial.output` | `apps/compositor/src/main.rs:204` |
+| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/compositor/src/main.rs:221` |
+| `get_ticks` | `timer.tick` | `apps/compositor/src/main.rs:226` |
+| `event_poll` | `event.poll` | `apps/compositor/src/main.rs:250` |
 
 **Declared but not exercised**: none
 
@@ -402,19 +400,19 @@ does not mint them to that application.
 
 | SDK entry point | Capability checked by the kernel | Evidence |
 | --- | --- | --- |
-| `get_ticks` | `timer.tick` | `apps/launcher/src/main.rs:169` |
-| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/launcher/src/main.rs:197` |
-| `settings_get` | `fs.read`, `fs.write` | `apps/launcher/src/main.rs:779` |
-| `log` | `serial.output` | `apps/launcher/src/main.rs:914` |
-| `storage_query` | `fs.read`, `storage.raw_block` | `apps/launcher/src/main.rs:1264` |
-| `service_list` | `system.control` | `apps/launcher/src/main.rs:1590` |
-| `app_launch` | `process.spawn`, `system.control` | `apps/launcher/src/main.rs:2241` |
-| `settings_set` | `fs.write` | `apps/launcher/src/main.rs:2255` |
-| `window_list` | `framebuffer.direct` | `apps/launcher/src/main.rs:2322` |
-| `window_set_geometry` | `framebuffer.direct`, `surface.create` | `apps/launcher/src/main.rs:3062` |
-| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/launcher/src/main.rs:3523` |
-| `event_poll` | `event.poll` | `apps/launcher/src/main.rs:3600` |
-| `input_event_poll` | `event.poll` | `apps/launcher/src/main.rs:3682` |
+| `get_ticks` | `timer.tick` | `apps/launcher/src/main.rs:400` |
+| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/launcher/src/main.rs:435` |
+| `settings_get` | `fs.read`, `fs.write` | `apps/launcher/src/main.rs:1017` |
+| `log` | `serial.output` | `apps/launcher/src/main.rs:1152` |
+| `storage_query` | `fs.read`, `storage.raw_block` | `apps/launcher/src/main.rs:1502` |
+| `service_list` | `system.control` | `apps/launcher/src/main.rs:1830` |
+| `app_launch` | `process.spawn`, `system.control` | `apps/launcher/src/main.rs:2481` |
+| `settings_set` | `fs.write` | `apps/launcher/src/main.rs:2495` |
+| `window_list` | `framebuffer.direct` | `apps/launcher/src/main.rs:2562` |
+| `window_set_geometry` | `framebuffer.direct`, `surface.create` | `apps/launcher/src/main.rs:3354` |
+| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/launcher/src/main.rs:3832` |
+| `event_poll` | `event.poll` | `apps/launcher/src/main.rs:3917` |
+| `input_event_poll` | `event.poll` | `apps/launcher/src/main.rs:4002` |
 | `ipc_send` | `ai.inference`, `ipc.send`, `search.service` | `apps/launcher/src/search.rs:679` |
 | `shm_pipe_receive` | `shm.consumer` | `apps/launcher/src/search.rs:709` |
 
