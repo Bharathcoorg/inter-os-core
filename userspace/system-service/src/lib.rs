@@ -5928,6 +5928,7 @@ fn unload_model_everywhere(model_handle: u64) -> bool {
         backend.unload_active_model(model_handle)
     };
     unload_model_resources(model_handle);
+    invalidate_resident_kv_cache_for(model_handle);
     unloaded
 }
 
@@ -6954,8 +6955,68 @@ pub fn invalidate_resident_tokenizer_cache() {
     }
 }
 
+struct ResidentKvState {
+    model_handle: u64,
+    cache: Option<inference::KvCache>,
+}
+
+static RESIDENT_KV_CACHE: TicketSpinLock<ResidentKvState> = TicketSpinLock::new(ResidentKvState {
+    model_handle: 0,
+    cache: None,
+});
+
+/// Zeroes and drops any cached key/value state held across generation turns.
+pub fn invalidate_resident_kv_cache() {
+    let mut guard = RESIDENT_KV_CACHE.lock();
+    if let Some(mut cache) = guard.cache.take() {
+        cache.reset_zeroing();
+    }
+    guard.model_handle = 0;
+}
+
+/// Zeroes and drops any cached key/value state bound to `model_handle`.
+pub fn invalidate_resident_kv_cache_for(model_handle: u64) {
+    let mut guard = RESIDENT_KV_CACHE.lock();
+    if guard.model_handle == model_handle {
+        if let Some(mut cache) = guard.cache.take() {
+            cache.reset_zeroing();
+        }
+        guard.model_handle = 0;
+    }
+}
+
+fn take_or_alloc_resident_kv_cache(
+    model_handle: u64,
+    config: &inference::ModelConfig,
+) -> Result<(inference::KvCache, bool), weights::LoadError> {
+    let existing = {
+        let mut guard = RESIDENT_KV_CACHE.lock();
+        let taken = guard.cache.take();
+        let prev_handle = guard.model_handle;
+        guard.model_handle = 0;
+        (prev_handle, taken)
+    };
+    if let (prev_handle, Some(mut cache)) = existing {
+        if prev_handle == model_handle && cache.matches_config(config) {
+            return Ok((cache, true));
+        }
+        cache.reset_zeroing();
+    }
+    Ok((inference::KvCache::new(config)?, false))
+}
+
+fn store_resident_kv_cache(model_handle: u64, cache: inference::KvCache) {
+    let mut guard = RESIDENT_KV_CACHE.lock();
+    if let Some(mut old) = guard.cache.take() {
+        old.reset_zeroing();
+    }
+    guard.model_handle = model_handle;
+    guard.cache = Some(cache);
+}
+
 pub fn invalidate_resident_model_cache() {
     invalidate_resident_tokenizer_cache();
+    invalidate_resident_kv_cache();
     unsafe {
         let state = &mut *RESIDENT_EMBEDDING_CACHE.state.get();
         state.cache.initialized = false;
@@ -8167,59 +8228,58 @@ fn run_installed_generation(
     // footprint.
     let run_started_ms = std::get_ticks().unwrap_or(0);
     let mut first_token_ms: Option<u64> = None;
-    let ran = weights::run_generative_model(
-        &mut reader,
-        &config,
-        tokens,
-        max_new_tokens,
-        temperature,
-        &is_cancelled,
-        |token_id, measurement| {
-            if let Ok(tokenizer) = get_or_build_resident_tokenizer(path) {
-                let n = tokenizer.decode_token(token_id, &mut decode_buf);
-                if n > 0 {
-                    generated_bytes.extend_from_slice(&decode_buf[..n]);
-                    tokens_decoded += 1;
-                    if first_token_ms.is_none() {
-                        first_token_ms = Some(std::get_ticks().unwrap_or(run_started_ms));
+    let params = inference::SamplingParams::from_temperature(temperature);
+    let ran = match take_or_alloc_resident_kv_cache(model_handle, &config) {
+        Err(err) => Err(err),
+        Ok((mut kv_cache, _reused)) => {
+            let res = weights::run_generative_model_with_kv_cache_sampled(
+                &mut reader,
+                &config,
+                tokens,
+                &mut kv_cache,
+                max_new_tokens,
+                &params,
+                &is_cancelled,
+                |token_id, measurement| {
+                    if let Ok(tokenizer) = get_or_build_resident_tokenizer(path) {
+                        let n = tokenizer.decode_token(token_id, &mut decode_buf);
+                        if n > 0 {
+                            generated_bytes.extend_from_slice(&decode_buf[..n]);
+                            tokens_decoded += 1;
+                            if first_token_ms.is_none() {
+                                first_token_ms = Some(std::get_ticks().unwrap_or(run_started_ms));
+                            }
+                            let _ = std::log(&alloc::format!(
+                                "[aid] transformer: token {} is generated: {}",
+                                tokens_decoded,
+                                alloc::string::String::from_utf8_lossy(&decode_buf[..n])
+                            ));
+                            let measured_at_ms = std::get_ticks().unwrap_or(run_started_ms);
+                            let _ = std::log(&alloc::format!(
+                                "[aid] device measurement: token {} of the run so far; first token after {} ms; the run has taken {} ms; {} bytes read across {} tensor(s); the widest block slot held {} bytes; the session reserved {} bytes of key/value cache.",
+                                tokens_decoded,
+                                first_token_ms
+                                    .map(|at| at.saturating_sub(run_started_ms))
+                                    .unwrap_or(0),
+                                measured_at_ms.saturating_sub(run_started_ms),
+                                measurement.bytes_read,
+                                measurement.tensors_read,
+                                measurement.peak_slot_bytes,
+                                config.kv_cache_bytes(),
+                            ));
+                        }
                     }
-                    // WHY each token is announced as it is produced: on a phone
-                    // the model's own bytes cost minutes per token, and a
-                    // console that reports only the first token leaves the run
-                    // unreadable while it is still going. The line carries the
-                    // text the file's own vocabulary decoded, so what the
-                    // device produced can be read off the device.
-                    let _ = std::log(&alloc::format!(
-                        "[aid] transformer: token {} is generated: {}",
-                        tokens_decoded,
-                        alloc::string::String::from_utf8_lossy(&decode_buf[..n])
-                    ));
-                    // WHY the measurement is announced with every token and not
-                    // only at the end of the run: a run on this device takes
-                    // minutes per token, and a run that cannot be stopped
-                    // (because the person cannot reach the screen while the
-                    // device is busy) would otherwise never report what it
-                    // cost. The numbers are this reader's own counters -- the
-                    // bytes this device read from its own storage -- and the
-                    // line says how far the run had got when they were taken.
-                    let measured_at_ms = std::get_ticks().unwrap_or(run_started_ms);
-                    let _ = std::log(&alloc::format!(
-                        "[aid] device measurement: token {} of the run so far; first token after {} ms; the run has taken {} ms; {} bytes read across {} tensor(s); the widest block slot held {} bytes; the session reserved {} bytes of key/value cache.",
-                        tokens_decoded,
-                        first_token_ms
-                            .map(|at| at.saturating_sub(run_started_ms))
-                            .unwrap_or(0),
-                        measured_at_ms.saturating_sub(run_started_ms),
-                        measurement.bytes_read,
-                        measurement.tensors_read,
-                        measurement.peak_slot_bytes,
-                        config.kv_cache_bytes(),
-                    ));
-                }
+                    true
+                },
+            );
+            if res.is_ok() {
+                store_resident_kv_cache(model_handle, kv_cache);
+            } else {
+                kv_cache.reset_zeroing();
             }
-            true
-        },
-    );
+            res
+        }
+    };
     let _ = std::fs_close(fd);
 
     // WHY the measurement is printed even when the run failed: a run that read
@@ -13087,6 +13147,40 @@ mod acr_component_ipc_tests {
         assert_eq!(index.count, rag::MAX_RAG_CHUNKS);
         assert!(!index.has_document(b"/storage/notes/doc_0.txt"));
         assert!(index.has_document(b"/storage/notes/latest.txt"));
+    }
+
+    #[test]
+    fn test_resident_kv_cache_reuse_and_invalidation() {
+        invalidate_resident_kv_cache();
+        let cfg = inference::ModelConfig::default_test_config();
+
+        let (mut kv1, reused1) = take_or_alloc_resident_kv_cache(101, &cfg).expect("cold alloc");
+        assert!(!reused1);
+        kv1.record_token(0, 7);
+        kv1.record_token(1, 9);
+        store_resident_kv_cache(101, kv1);
+
+        let (kv2, reused2) = take_or_alloc_resident_kv_cache(101, &cfg).expect("warm reuse");
+        assert!(reused2);
+        assert_eq!(kv2.cached_tokens(), &[7, 9]);
+        store_resident_kv_cache(101, kv2);
+
+        // Switching model_handle invalidates and re-allocates a fresh cache.
+        let (kv3, reused3) = take_or_alloc_resident_kv_cache(202, &cfg).expect("switch alloc");
+        assert!(!reused3);
+        assert!(kv3.cached_tokens().is_empty());
+        store_resident_kv_cache(202, kv3);
+
+        // Explicit invalidation for another handle preserves 202; matching handle clears it.
+        invalidate_resident_kv_cache_for(101);
+        let (kv4, reused4) = take_or_alloc_resident_kv_cache(202, &cfg).expect("unrelated preserved");
+        assert!(reused4);
+        store_resident_kv_cache(202, kv4);
+
+        invalidate_resident_kv_cache_for(202);
+        let (_kv5, reused5) = take_or_alloc_resident_kv_cache(202, &cfg).expect("cleared after unload");
+        assert!(!reused5);
+        invalidate_resident_kv_cache();
     }
 }
 
