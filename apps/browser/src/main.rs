@@ -3653,6 +3653,8 @@ pub struct BrowserApp {
     pub html_view: bool,
     /// The form control the keyboard is editing, or [`NO_FIELD`].
     pub field_focus: u8,
+    /// True when the currently focused form field has been edited since focus.
+    field_dirty: bool,
     /// How many bytes of [`FORM_BODY`] the next navigation sends.
     ///
     /// WHY it is cleared when read: a POST belongs to one navigation, and
@@ -3920,6 +3922,7 @@ impl BrowserApp {
             doc_line_count: 0,
             html_view: false,
             field_focus: NO_FIELD,
+            field_dirty: false,
             form_post_len: 0,
             images: [PlacedImage::EMPTY; images::MAX_INLINE_IMAGES],
             image_count: 0,
@@ -4224,6 +4227,78 @@ impl BrowserApp {
     /// colours, so it is unescaped and parsed rather than refused.
     ///
     /// Returns how many rules the file contributed.
+    fn fetch_subresource_hop(
+        &mut self,
+        url: &[u8],
+        max_bytes: usize,
+    ) -> Result<FetchOutcome, images::ImageRefusal> {
+        let sub_is_https =
+            url.len() >= 8 && url[..8].eq_ignore_ascii_case(b"https://");
+        let subresource_via_gateway = !(self.document_tls_verified && sub_is_https);
+        if subresource_via_gateway && images::mixed_content_block(self.document_tls_verified, true) {
+            return Err(images::ImageRefusal::InsecureSubresource);
+        }
+        if !subresource_via_gateway {
+            let _ = images::mixed_content_block(self.document_tls_verified, false);
+            let Some(sub_parsed) = browser::parse_network_uri(url) else {
+                return Err(images::ImageRefusal::BadHeader);
+            };
+            let Ok(host_str) = core::str::from_utf8(sub_parsed.host) else {
+                return Err(images::ImageRefusal::BadHeader);
+            };
+            set_current_server_name(sub_parsed.host);
+            let ip = if let Some(ip) = parse_ipv4(sub_parsed.host) {
+                ip
+            } else {
+                match std::dns_resolve(host_str) {
+                    Ok(ip) => ip,
+                    Err(_) => return Err(images::ImageRefusal::FetchFailed { code: -1 }),
+                }
+            };
+            let dst_port = if sub_parsed.port != 0 { sub_parsed.port } else { 443 };
+            let mut request = [0u8; 1024];
+            let request_len = browser::format_http_get(sub_parsed.host, sub_parsed.path, &mut request);
+            if request_len == 0 || request_len > request.len() {
+                return Err(images::ImageRefusal::SourceTooLong);
+            }
+            let host: Option<&'static str> = unsafe {
+                if TLS_HOSTNAME_REFUSED {
+                    None
+                } else {
+                    let buf = &*core::ptr::addr_of!(TLS_HOSTNAME_BUF);
+                    core::str::from_utf8(&buf[..TLS_HOSTNAME_LEN]).ok()
+                }
+            };
+            let Some(valid_host) = host else {
+                return Err(images::ImageRefusal::BadHeader);
+            };
+            let local_port = self.take_local_port();
+            Ok(fetch_over_tls(
+                ip,
+                dst_port,
+                local_port,
+                valid_host,
+                &request[..request_len],
+                max_bytes,
+            ))
+        } else {
+            let mut request = [0u8; 1024];
+            let request_len = browser::format_proxy_request(url, &mut request);
+            if request_len + 128 > request.len() {
+                return Err(images::ImageRefusal::SourceTooLong);
+            }
+            let local_port = self.take_local_port();
+            Ok(fetch_over_tcp(
+                [10, 0, 2, 2],
+                4300,
+                local_port,
+                &request[..request_len],
+                max_bytes,
+                false,
+            ))
+        }
+    }
+
     fn fetch_stylesheet(
         &mut self,
         dom: &mut layout::Dom,
@@ -4251,100 +4326,102 @@ impl BrowserApp {
             return 0;
         }
 
-        // If the document is TLS verified and the subresource is HTTPS, fetch
-        // directly via TLS without routing plaintext through the gateway.
-        let sub_is_https = url[..len].starts_with(b"https://");
-        let subresource_via_gateway = !(self.document_tls_verified && sub_is_https);
-        if subresource_via_gateway {
-            if images::mixed_content_block(self.document_tls_verified, true) {
-                self.log_stylesheet_blocked_as_insecure();
+        let mut hop_buf = [0u8; browser::http::MAX_URL_BYTES];
+        let mut hop_len = len.min(hop_buf.len());
+        hop_buf[..hop_len].copy_from_slice(&url[..hop_len]);
+        let mut tracker = browser::http::RedirectTracker::new();
+        tracker.start(&hop_buf[..hop_len]);
+
+        let outcome = loop {
+            let hop_outcome = match self.fetch_subresource_hop(&hop_buf[..hop_len], STYLESHEET_WINDOW_BYTES) {
+                Ok(out) => out,
+                Err(images::ImageRefusal::InsecureSubresource) => {
+                    self.log_stylesheet_blocked_as_insecure();
+                    return 0;
+                }
+                Err(_) => {
+                    self.log_stylesheet_failed(-1);
+                    return 0;
+                }
+            };
+            if hop_outcome.bytes == 0 {
+                self.log_stylesheet_failed(-(hop_outcome.error as i32));
                 return 0;
             }
-        } else {
-            let _ = images::mixed_content_block(self.document_tls_verified, false);
-        }
-
-        let outcome = if !subresource_via_gateway {
-            let Some(sub_parsed) = browser::parse_network_uri(&url[..len]) else {
+            let buffer = unsafe { &*core::ptr::addr_of!(RESPONSE_BUF) };
+            let reply = &buffer[..hop_outcome.bytes];
+            let Some(response) = browser::parse_http_response(reply) else {
                 self.log_stylesheet_failed(-1);
                 return 0;
             };
-            let Ok(host_str) = core::str::from_utf8(sub_parsed.host) else {
-                self.log_stylesheet_failed(-1);
+            let is_envelope = browser::is_browser_envelope(reply);
+            if is_envelope && browser::proxy_reports_failure(reply) {
+                self.log_stylesheet_failed(response.status_code as i32);
                 return 0;
-            };
-            set_current_server_name(sub_parsed.host);
-            let ip = if let Some(ip) = parse_ipv4(sub_parsed.host) {
-                ip
+            }
+            let upstream_status = if is_envelope {
+                browser::http::proxy_status(reply).unwrap_or(0)
             } else {
-                match std::dns_resolve(host_str) {
-                    Ok(ip) => ip,
+                response.status_code
+            };
+            if browser::http::status_is_redirect(upstream_status) {
+                let mut loc_buf = [0u8; browser::http::MAX_URL_BYTES];
+                let location: &[u8] = if is_envelope {
+                    let n = envelope_field(reply, b"location", &mut loc_buf);
+                    &loc_buf[..n]
+                } else {
+                    match browser::http::find_header(reply, b"location") {
+                        Some(loc) => loc,
+                        None => {
+                            self.log_stylesheet_failed(upstream_status as i32);
+                            return 0;
+                        }
+                    }
+                };
+                let mut next = [0u8; browser::http::MAX_URL_BYTES];
+                match browser::http::prepare_subresource_redirect_hop(
+                    self.current_url(),
+                    &hop_buf[..hop_len],
+                    location,
+                    upstream_status,
+                    browser::http::SubresourceKind::Style,
+                    &self.csp,
+                    self.document_tls_verified,
+                    &mut tracker,
+                    &mut next,
+                ) {
+                    Ok(plan) => {
+                        hop_buf[..plan.next_len].copy_from_slice(&next[..plan.next_len]);
+                        hop_len = plan.next_len;
+                        continue;
+                    }
+                    Err(browser::http::SubresourceRedirectRejection::CspBlocked) => {
+                        std::log("[BROWSER APP] Linked stylesheet redirect blocked by Content-Security-Policy.").ok();
+                        return 0;
+                    }
+                    Err(browser::http::SubresourceRedirectRejection::MixedContent) => {
+                        self.log_stylesheet_blocked_as_insecure();
+                        return 0;
+                    }
                     Err(_) => {
-                        self.log_stylesheet_failed(-1);
+                        self.log_stylesheet_failed(upstream_status as i32);
                         return 0;
                     }
                 }
-            };
-            let dst_port = if sub_parsed.port != 0 { sub_parsed.port } else { 443 };
-            let mut request = [0u8; 1024];
-            let request_len = browser::format_http_get(sub_parsed.host, sub_parsed.path, &mut request);
-            if request_len == 0 || request_len > request.len() {
-                self.log_stylesheet_failed(-1);
+            }
+            if upstream_status != 200 {
+                self.log_stylesheet_failed(upstream_status as i32);
                 return 0;
             }
-            let host: Option<&'static str> = unsafe {
-                if TLS_HOSTNAME_REFUSED {
-                    None
-                } else {
-                    let buf = &*core::ptr::addr_of!(TLS_HOSTNAME_BUF);
-                    core::str::from_utf8(&buf[..TLS_HOSTNAME_LEN]).ok()
-                }
-            };
-            let Some(valid_host) = host else {
-                self.log_stylesheet_failed(-1);
-                return 0;
-            };
-            let local_port = self.take_local_port();
-            fetch_over_tls(
-                ip,
-                dst_port,
-                local_port,
-                valid_host,
-                &request[..request_len],
-                STYLESHEET_WINDOW_BYTES,
-            )
-        } else {
-            let mut request = [0u8; 1024];
-            let request_len = browser::format_proxy_request(&url[..len], &mut request);
-            if request_len + 128 > request.len() {
-                return 0;
-            }
-            let local_port = self.take_local_port();
-            fetch_over_tcp(
-                [10, 0, 2, 2],
-                4300,
-                local_port,
-                &request[..request_len],
-                STYLESHEET_WINDOW_BYTES,
-                false,
-            )
+            break hop_outcome;
         };
+
         let buffer = unsafe { &*core::ptr::addr_of!(RESPONSE_BUF) };
         let reply = &buffer[..outcome.bytes];
-        if outcome.bytes == 0 {
-            self.log_stylesheet_failed(-(outcome.error as i32));
-            return 0;
-        }
         let Some(response) = browser::parse_http_response(reply) else {
             self.log_stylesheet_failed(-1);
             return 0;
         };
-        // The gateway answers a failed upstream fetch with an HTTP 200 whose
-        // body is its own JSON envelope. That is a refusal, not a stylesheet.
-        if response.status_code != 200 || browser::proxy_reports_failure(reply) {
-            self.log_stylesheet_failed(response.status_code as i32);
-            return 0;
-        }
         // A stylesheet that came through the gateway arrives as the text
         // inside that envelope, with its newlines and quotes still escaped
         // for JSON. Unescaped is what the rule parser reads. The style buffer
@@ -4586,27 +4663,32 @@ impl BrowserApp {
                 0,
             );
         }
-        // If the document is TLS verified and the subresource is HTTPS, fetch
-        // directly via TLS without routing plaintext through the gateway.
-        let sub_is_https = url.starts_with(b"https://");
-        let subresource_via_gateway = !(self.document_tls_verified && sub_is_https);
-        if subresource_via_gateway {
-            if images::mixed_content_block(self.document_tls_verified, true) {
+        let mut hop_buf = [0u8; browser::http::MAX_URL_BYTES];
+        let mut hop_len = url.len().min(hop_buf.len());
+        hop_buf[..hop_len].copy_from_slice(&url[..hop_len]);
+        let mut tracker = browser::http::RedirectTracker::new();
+        tracker.start(&hop_buf[..hop_len]);
+
+        let outcome = loop {
+            let hop_outcome = match self.fetch_subresource_hop(&hop_buf[..hop_len], MAX_RESPONSE_BYTES) {
+                Ok(out) => out,
+                Err(refusal) => {
+                    return (images::ImageStatus::Refused(refusal), None, 0, 0);
+                }
+            };
+            if hop_outcome.bytes == 0 {
                 return (
-                    images::ImageStatus::Refused(images::ImageRefusal::InsecureSubresource),
+                    images::ImageStatus::Refused(images::ImageRefusal::FetchFailed {
+                        code: hop_outcome.error as i32,
+                    }),
                     None,
                     0,
                     0,
                 );
             }
-        } else {
-            let _ = images::mixed_content_block(self.document_tls_verified, false);
-        }
-        let outcome = if !subresource_via_gateway {
-            let Some(sub_parsed) = browser::parse_network_uri(url) else {
-                return (images::ImageStatus::Refused(images::ImageRefusal::BadHeader), None, 0, 0);
-            };
-            let Ok(host_str) = core::str::from_utf8(sub_parsed.host) else {
+            let buffer = unsafe { &*core::ptr::addr_of!(RESPONSE_BUF) };
+            let raw = &buffer[..hop_outcome.bytes];
+            let Some(response) = browser::parse_http_response(raw) else {
                 return (
                     images::ImageStatus::Refused(images::ImageRefusal::BadHeader),
                     None,
@@ -4614,89 +4696,96 @@ impl BrowserApp {
                     0,
                 );
             };
-            set_current_server_name(sub_parsed.host);
-            let ip = if let Some(ip) = parse_ipv4(sub_parsed.host) {
-                ip
+            let is_envelope = browser::is_browser_envelope(raw);
+            if is_envelope && browser::proxy_reports_failure(raw) {
+                return (
+                    images::ImageStatus::Refused(images::ImageRefusal::FetchFailed { code: -5 }),
+                    None,
+                    0,
+                    0,
+                );
+            }
+            let upstream_status = if is_envelope {
+                browser::http::proxy_status(raw).unwrap_or(response.status_code)
             } else {
-                match std::dns_resolve(host_str) {
-                    Ok(ip) => ip,
+                response.status_code
+            };
+            if browser::http::status_is_redirect(upstream_status) {
+                let mut loc_buf = [0u8; browser::http::MAX_URL_BYTES];
+                let location: &[u8] = if is_envelope {
+                    let n = envelope_field(raw, b"location", &mut loc_buf);
+                    &loc_buf[..n]
+                } else {
+                    match browser::http::find_header(raw, b"location") {
+                        Some(loc) => loc,
+                        None => {
+                            return (
+                                images::ImageStatus::Refused(images::ImageRefusal::BadHeader),
+                                None,
+                                0,
+                                0,
+                            );
+                        }
+                    }
+                };
+                let mut next = [0u8; browser::http::MAX_URL_BYTES];
+                match browser::http::prepare_subresource_redirect_hop(
+                    self.current_url(),
+                    &hop_buf[..hop_len],
+                    location,
+                    upstream_status,
+                    browser::http::SubresourceKind::Image,
+                    &self.csp,
+                    self.document_tls_verified,
+                    &mut tracker,
+                    &mut next,
+                ) {
+                    Ok(plan) => {
+                        hop_buf[..plan.next_len].copy_from_slice(&next[..plan.next_len]);
+                        hop_len = plan.next_len;
+                        continue;
+                    }
+                    Err(browser::http::SubresourceRedirectRejection::CspBlocked) => {
+                        std::log("[BROWSER APP] Inline image redirect blocked by Content-Security-Policy.").ok();
+                        return (
+                            images::ImageStatus::Refused(images::ImageRefusal::UnsupportedSource),
+                            None,
+                            0,
+                            0,
+                        );
+                    }
+                    Err(browser::http::SubresourceRedirectRejection::MixedContent) => {
+                        return (
+                            images::ImageStatus::Refused(images::ImageRefusal::InsecureSubresource),
+                            None,
+                            0,
+                            0,
+                        );
+                    }
                     Err(_) => {
                         return (
-                            images::ImageStatus::Refused(images::ImageRefusal::FetchFailed { code: -1 }),
+                            images::ImageStatus::Refused(images::ImageRefusal::FetchFailed {
+                                code: upstream_status as i32,
+                            }),
                             None,
                             0,
                             0,
                         );
                     }
                 }
-            };
-            let dst_port = if sub_parsed.port != 0 { sub_parsed.port } else { 443 };
-            let mut request = [0u8; 1024];
-            let request_len = browser::format_http_get(sub_parsed.host, sub_parsed.path, &mut request);
-            if request_len == 0 || request_len > request.len() {
+            }
+            if upstream_status != 200 {
                 return (
-                    images::ImageStatus::Refused(images::ImageRefusal::SourceTooLong),
+                    images::ImageStatus::Refused(images::ImageRefusal::FetchFailed {
+                        code: upstream_status as i32,
+                    }),
                     None,
                     0,
                     0,
                 );
             }
-            let host: Option<&'static str> = unsafe {
-                if TLS_HOSTNAME_REFUSED {
-                    None
-                } else {
-                    let buf = &*core::ptr::addr_of!(TLS_HOSTNAME_BUF);
-                    core::str::from_utf8(&buf[..TLS_HOSTNAME_LEN]).ok()
-                }
-            };
-            let Some(valid_host) = host else {
-                return (
-                    images::ImageStatus::Refused(images::ImageRefusal::BadHeader),
-                    None,
-                    0,
-                    0,
-                );
-            };
-            let local_port = self.take_local_port();
-            fetch_over_tls(
-                ip,
-                dst_port,
-                local_port,
-                valid_host,
-                &request[..request_len],
-                MAX_RESPONSE_BYTES,
-            )
-        } else {
-            let mut request = [0u8; 1024];
-            let request_len = browser::format_proxy_request(url, &mut request);
-            if request_len + 128 > request.len() {
-                return (
-                    images::ImageStatus::Refused(images::ImageRefusal::SourceTooLong),
-                    None,
-                    0,
-                    0,
-                );
-            }
-            let local_port = self.take_local_port();
-            fetch_over_tcp(
-                [10, 0, 2, 2],
-                4300,
-                local_port,
-                &request[..request_len],
-                MAX_RESPONSE_BYTES,
-                false,
-            )
+            break hop_outcome;
         };
-        if outcome.bytes == 0 {
-            return (
-                images::ImageStatus::Refused(images::ImageRefusal::FetchFailed {
-                    code: outcome.error as i32,
-                }),
-                None,
-                0,
-                0,
-            );
-        }
         let buffer = unsafe { &*core::ptr::addr_of!(RESPONSE_BUF) };
         let raw = &buffer[..outcome.bytes];
         let Some(response) = browser::parse_http_response(raw) else {
@@ -4707,16 +4796,6 @@ impl BrowserApp {
                 0,
             );
         };
-        if response.status_code != 200 {
-            return (
-                images::ImageStatus::Refused(images::ImageRefusal::FetchFailed {
-                    code: response.status_code as i32,
-                }),
-                None,
-                0,
-                0,
-            );
-        }
         // A body the gateway or the transport had to cut is refused, not
         // decoded: half a PNG is not a picture.
         //
@@ -5100,6 +5179,7 @@ impl BrowserApp {
         // belongs to the reader.
         self.html_view = false;
         self.field_focus = NO_FIELD;
+        self.field_dirty = false;
     }
 
     /// Parses markup into the HTML view.
@@ -5118,14 +5198,14 @@ impl BrowserApp {
         self.image_count = 0;
         self.image_arena_used = 0;
         self.field_focus = NO_FIELD;
+        self.field_dirty = false;
         self.listeners.clear();
 
         let dom = unsafe { &mut *core::ptr::addr_of_mut!(PAGE_DOM) };
         dom.parse(source);
         let mut policy = self.response_csp;
-        let meta_csp = dom.meta().csp_header();
-        if !meta_csp.is_empty() {
-            policy.merge(&browser::http::CspPolicy::parse(meta_csp));
+        if let Some(meta_csp) = dom.meta_csp_policy() {
+            policy.merge(&meta_csp);
         }
         self.csp = policy;
         // The tab is renamed to what the page calls itself.
@@ -5612,6 +5692,7 @@ impl BrowserApp {
         self.address_focused = false;
         self.select_all = false;
         self.field_focus = index as u8;
+        self.field_dirty = false;
         // A field under the keyboard cannot be seen while it is typed
         // into, so the document moves until the control's bottom edge is
         // above the accessory bar.
@@ -5631,8 +5712,50 @@ impl BrowserApp {
 
     fn blur_field(&mut self) {
         if self.field_focus != NO_FIELD {
+            let index = self.field_focus as usize;
+            let was_dirty = self.field_dirty;
             self.field_focus = NO_FIELD;
+            self.field_dirty = false;
+            if was_dirty {
+                self.sync_field_to_dom(index);
+                let field_node = {
+                    let out = unsafe { &*core::ptr::addr_of!(PAGE_LAYOUT) };
+                    if index < out.field_count {
+                        out.fields[index].node
+                    } else {
+                        layout::NO_NODE
+                    }
+                };
+                if field_node != layout::NO_NODE {
+                    let attr_mutated =
+                        self.run_attr_script(field_node, b"onchange", "field onchange");
+                    let (listener_mutated, _) =
+                        self.dispatch_persisted_event(field_node, b"change");
+                    if attr_mutated || listener_mutated {
+                        self.relayout_page();
+                    }
+                }
+            }
             let _ = std::audio_haptic_click();
+        }
+    }
+
+    fn notify_field_input(&mut self, index: usize) {
+        self.sync_field_to_dom(index);
+        let field_node = {
+            let out = unsafe { &*core::ptr::addr_of!(PAGE_LAYOUT) };
+            if index < out.field_count {
+                out.fields[index].node
+            } else {
+                layout::NO_NODE
+            }
+        };
+        if field_node != layout::NO_NODE {
+            let attr_mutated = self.run_attr_script(field_node, b"oninput", "field oninput");
+            let (listener_mutated, _) = self.dispatch_persisted_event(field_node, b"input");
+            if attr_mutated || listener_mutated {
+                self.relayout_page();
+            }
         }
     }
 
@@ -5648,6 +5771,7 @@ impl BrowserApp {
                 (*core::ptr::addr_of_mut!(FIELD_TEXT))[index][len] = byte;
             }
             lens[index] = (len + 1) as u8;
+            self.field_dirty = true;
         }
     }
 
@@ -5657,14 +5781,19 @@ impl BrowserApp {
             return;
         }
         let lens = unsafe { &mut *core::ptr::addr_of_mut!(FIELD_TEXT_LEN) };
-        lens[index] = lens[index].saturating_sub(1);
+        if lens[index] > 0 {
+            lens[index] -= 1;
+            self.field_dirty = true;
+        }
     }
 
     fn field_clear(&mut self) {
         let index = self.field_focus as usize;
         if index < layout::MAX_FIELDS {
-            unsafe {
-                (*core::ptr::addr_of_mut!(FIELD_TEXT_LEN))[index] = 0;
+            let lens = unsafe { &mut *core::ptr::addr_of_mut!(FIELD_TEXT_LEN) };
+            if lens[index] > 0 {
+                lens[index] = 0;
+                self.field_dirty = true;
             }
         }
     }
@@ -7515,7 +7644,9 @@ impl BrowserApp {
             // as text first would replace every non-ASCII byte, so the saved
             // file would no longer be the file the origin sent.
             if let Some(resp) = browser::parse_http_response(rx_slice) {
-                if browser::content_type_is_binary(resp.content_type) {
+                if browser::content_type_is_binary(resp.content_type)
+                    && !browser::http::status_is_redirect(resp.status_code)
+                {
                     // WHY the status is checked before the bytes are weighed:
                     // an error answer arrives with a body of its own, and a
                     // browser that saves whatever arrived stores the error
@@ -7611,7 +7742,22 @@ impl BrowserApp {
                     csp_len = envelope_field(rx_slice, b"content-security-policy", &mut csp_text);
                 }
                 if csp_len > 0 {
-                    self.response_csp = browser::http::CspPolicy::parse(&csp_text[..csp_len]);
+                    let mut policy = browser::http::CspPolicy::UNRESTRICTED;
+                    let mut seen = false;
+                    for line in csp_text[..csp_len].split(|&b| b == b'\n') {
+                        let trimmed = line.trim_ascii();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let parsed_csp = browser::http::CspPolicy::parse(trimmed);
+                        if !seen {
+                            policy = parsed_csp;
+                            seen = true;
+                        } else {
+                            policy.merge(&parsed_csp);
+                        }
+                    }
+                    self.response_csp = policy;
                 } else {
                     self.response_csp = browser::http::CspPolicy::UNRESTRICTED;
                 }
@@ -7824,12 +7970,7 @@ impl BrowserApp {
             if cookie_changed {
                 persist_cookie_jar(jar);
             }
-            if let Some(csp_header) = browser::http::find_header(rx_slice, b"content-security-policy")
-            {
-                self.response_csp = browser::http::CspPolicy::parse(csp_header);
-            } else {
-                self.response_csp = browser::http::CspPolicy::UNRESTRICTED;
-            }
+            self.response_csp = browser::http::CspPolicy::parse_from_http_response(rx_slice);
             if resp.status_code == 304 {
                 if let Some(entry) = cache.lookup(&hop_buf[..hop_len]) {
                     let html = unsafe { &mut *core::ptr::addr_of_mut!(HTML_BUF) };
@@ -10186,8 +10327,13 @@ fn html_page_pixel(x: usize, y: usize, app: &BrowserApp, _f: &Frame) -> u32 {
                     }
 
                     if is_focused {
+                        let masked_caret = [b'*'; FIELD_TEXT_MAX];
                         let val_for_caret = if len > 0 {
-                            &field_text[index][..len]
+                            if field.input == layout::InputType::Password {
+                                &masked_caret[..len.min(FIELD_TEXT_MAX)]
+                            } else {
+                                &field_text[index][..len]
+                            }
                         } else {
                             b""
                         };
@@ -13096,7 +13242,9 @@ fn handle_tap(app: &mut BrowserApp, px: u32, py: u32) -> Tap<'static> {
             // Clear button
             if chrome::FIELD_CLEAR.contains(x, y) {
                 let _ = std::audio_haptic_click();
+                let idx = app.field_focus as usize;
                 app.field_clear();
+                app.notify_field_input(idx);
                 return Tap::Redraw;
             }
             // Done button
@@ -13111,6 +13259,7 @@ fn handle_tap(app: &mut BrowserApp, px: u32, py: u32) -> Tap<'static> {
         if y >= KB_Y0 && y < KB_Y1 {
             if let Some(ch) = get_soft_keyboard_char(x, y, app.kb_shift, app.kb_symbols) {
                 let _ = std::audio_haptic_click();
+                let idx = app.field_focus as usize;
                 match ch {
                     0xFF => {
                         app.kb_shift = !app.kb_shift;
@@ -13120,18 +13269,20 @@ fn handle_tap(app: &mut BrowserApp, px: u32, py: u32) -> Tap<'static> {
                     }
                     8 => {
                         app.field_backspace();
+                        app.notify_field_input(idx);
                     }
                     b'\n' => {
                         let out = unsafe { &*core::ptr::addr_of!(PAGE_LAYOUT) };
-                        let idx = app.field_focus as usize;
                         if idx < out.field_count && out.fields[idx].kind == layout::FieldKind::Textarea {
                             app.field_push(b'\n');
+                            app.notify_field_input(idx);
                         } else {
                             app.submit_form(idx);
                         }
                     }
                     c => {
                         app.field_push(c);
+                        app.notify_field_input(idx);
                     }
                 }
                 return Tap::Redraw;
@@ -13898,6 +14049,7 @@ fn handle_browser_key(app: &mut BrowserApp, key: std::InputKeyEvent) -> Dirty {
                 let idx = app.field_focus as usize;
                 if idx < out.field_count && out.fields[idx].kind == layout::FieldKind::Textarea {
                     app.field_push(b'\n');
+                    app.notify_field_input(idx);
                 } else {
                     app.submit_form(idx);
                 }
@@ -13910,47 +14062,13 @@ fn handle_browser_key(app: &mut BrowserApp, key: std::InputKeyEvent) -> Dirty {
             input_key_code::BACKSPACE => {
                 let idx = app.field_focus as usize;
                 app.field_backspace();
-                app.sync_field_to_dom(idx);
-                let field_node = {
-                    let out = unsafe { &*core::ptr::addr_of!(PAGE_LAYOUT) };
-                    if idx < out.field_count {
-                        out.fields[idx].node
-                    } else {
-                        layout::NO_NODE
-                    }
-                };
-                if field_node != layout::NO_NODE {
-                    let attr_mutated =
-                        app.run_attr_script(field_node, b"oninput", "field oninput");
-                    let (listener_mutated, _) =
-                        app.dispatch_persisted_event(field_node, b"input");
-                    if attr_mutated || listener_mutated {
-                        app.relayout_page();
-                    }
-                }
+                app.notify_field_input(idx);
                 return Dirty::All;
             }
             code if (32..=126).contains(&code) => {
                 let idx = app.field_focus as usize;
                 app.field_push(code as u8);
-                app.sync_field_to_dom(idx);
-                let field_node = {
-                    let out = unsafe { &*core::ptr::addr_of!(PAGE_LAYOUT) };
-                    if idx < out.field_count {
-                        out.fields[idx].node
-                    } else {
-                        layout::NO_NODE
-                    }
-                };
-                if field_node != layout::NO_NODE {
-                    let attr_mutated =
-                        app.run_attr_script(field_node, b"oninput", "field oninput");
-                    let (listener_mutated, _) =
-                        app.dispatch_persisted_event(field_node, b"input");
-                    if attr_mutated || listener_mutated {
-                        app.relayout_page();
-                    }
-                }
+                app.notify_field_input(idx);
                 return Dirty::All;
             }
             _ => return Dirty::None,
@@ -13976,6 +14094,22 @@ fn handle_browser_key(app: &mut BrowserApp, key: std::InputKeyEvent) -> Dirty {
             if key.code == input_key_code::ARROW_RIGHT {
                 app.go_forward();
                 return Dirty::All;
+            }
+            if app.status == PageStatus::Loaded {
+                let step = match key.code {
+                    input_key_code::ARROW_DOWN => Some(-80),
+                    input_key_code::ARROW_UP => Some(80),
+                    input_key_code::PAGE_DOWN => Some(-(READER_VIEWPORT_H as i32 / 2)),
+                    input_key_code::PAGE_UP => Some(READER_VIEWPORT_H as i32 / 2),
+                    _ => None,
+                };
+                if let Some(dy) = step {
+                    let prev = app.scroll.offset;
+                    app.scroll.apply_drag(dy);
+                    if app.scroll.offset != prev {
+                        return Dirty::All;
+                    }
+                }
             }
         }
         return Dirty::None;
@@ -14270,13 +14404,8 @@ pub extern "C" fn _start() -> ! {
                             if let Ok(n) = std::net_recvfrom(sock_id, &mut rx_buf) {
                                 if n > 0 {
                                     if let Some(http_resp) = browser::parse_http_response(&rx_buf[..n]) {
-                                        browser.response_csp = match browser::http::find_header(
-                                            &rx_buf[..n],
-                                            b"content-security-policy",
-                                        ) {
-                                            Some(h) => browser::http::CspPolicy::parse(h),
-                                            None => browser::http::CspPolicy::UNRESTRICTED,
-                                        };
+                                        browser.response_csp =
+                                            browser::http::CspPolicy::parse_from_http_response(&rx_buf[..n]);
                                         let mut loaded = false;
                                         if !http_resp.body.is_empty() {
                                             loaded = browser.load_html_document(http_resp.body);

@@ -95,6 +95,128 @@ impl JsFetchPolicy {
             include_credentials,
         )
     }
+
+    /// Evaluates a redirect hop for a script-initiated `fetch()` request.
+    ///
+    /// Enforces:
+    /// - CORS on cross-origin redirect responses before following `Location`
+    /// - Redirect safety (`prepare_redirect_hop`: unsafe schemes, HTTPS->HTTP downgrade, loops, hop limit)
+    /// - CSP `connect-src` / `default-src` against the resolved redirect target
+    /// - Cross-origin tainting across multi-hop redirect chains (`a.test -> b.test -> a.test`)
+    pub fn check_redirect_hop(
+        &self,
+        current_hop_url: &[u8],
+        location: &[u8],
+        status: u16,
+        method: crate::http::HttpMethod,
+        redirect_response: Option<&[u8]>,
+        include_credentials: bool,
+        state: &mut JsFetchRedirectState,
+        next_out: &mut [u8; crate::http::MAX_URL_BYTES],
+    ) -> Result<(crate::http::RedirectHopPlan, JsFetchDecision), JsFetchDecision> {
+        evaluate_script_fetch_redirect(
+            self.page_url(),
+            current_hop_url,
+            location,
+            status,
+            method,
+            self.csp.as_ref(),
+            redirect_response,
+            include_credentials,
+            state,
+            next_out,
+        )
+    }
+}
+
+/// Tracks redirect hop history and cross-origin tainting for one `fetch()` call.
+#[derive(Clone, Copy)]
+pub struct JsFetchRedirectState {
+    pub tracker: crate::http::RedirectTracker,
+    pub cross_origin_tainted: bool,
+}
+
+impl JsFetchRedirectState {
+    pub fn new(initial_url: &[u8]) -> Self {
+        let mut tracker = crate::http::RedirectTracker::new();
+        tracker.start(initial_url);
+        Self {
+            tracker,
+            cross_origin_tainted: false,
+        }
+    }
+}
+
+/// Evaluates a script-initiated `fetch()` redirect hop under Same-Origin,
+/// CSP `connect-src`, CORS, downgrade, and redirect-tainting policies.
+pub fn evaluate_script_fetch_redirect(
+    page_url: &[u8],
+    current_hop_url: &[u8],
+    location: &[u8],
+    status: u16,
+    method: crate::http::HttpMethod,
+    csp: Option<&crate::http::CspPolicy>,
+    redirect_response: Option<&[u8]>,
+    include_credentials: bool,
+    state: &mut JsFetchRedirectState,
+    next_out: &mut [u8; crate::http::MAX_URL_BYTES],
+) -> Result<(crate::http::RedirectHopPlan, JsFetchDecision), JsFetchDecision> {
+    if crate::http::Origin::parse(page_url).is_none()
+        || crate::http::Origin::parse(current_hop_url).is_none()
+    {
+        return Err(JsFetchDecision::DenyInvalidOrigin);
+    }
+
+    let current_is_same_origin = crate::http::is_same_origin(page_url, current_hop_url);
+    if !current_is_same_origin {
+        state.cross_origin_tainted = true;
+        let Some(resp) = redirect_response else {
+            return Err(JsFetchDecision::RequireCorsCheck);
+        };
+        let report = crate::http::validate_cors_response(
+            page_url,
+            current_hop_url,
+            resp,
+            include_credentials,
+        );
+        if !report.is_allowed() {
+            return Err(JsFetchDecision::DenyCors(report.outcome));
+        }
+    }
+
+    let plan = crate::http::prepare_redirect_hop(
+        current_hop_url,
+        location,
+        status,
+        method,
+        &mut state.tracker,
+        next_out,
+    )
+    .map_err(|_| JsFetchDecision::DenyInvalidOrigin)?;
+
+    let next_url = &next_out[..plan.next_len];
+    if crate::http::Origin::parse(next_url).is_none() {
+        return Err(JsFetchDecision::DenyInvalidOrigin);
+    }
+
+    if let Some(policy) = csp {
+        if !policy.allows_connect_url(page_url, next_url) {
+            return Err(JsFetchDecision::DenyCspConnectSrc);
+        }
+    }
+
+    if !crate::http::is_same_origin(page_url, next_url) {
+        state.cross_origin_tainted = true;
+        return Ok((plan, JsFetchDecision::RequireCorsCheck));
+    }
+
+    if state.cross_origin_tainted {
+        // A redirect chain that crossed origins cannot regain Same-Origin privilege
+        // by bouncing back to `page_url`: require CORS verification on the target.
+        return Ok((plan, JsFetchDecision::RequireCorsCheck));
+    }
+
+    Ok((plan, JsFetchDecision::AllowSameOrigin))
 }
 
 fn trim_ascii_bytes(raw: &[u8]) -> &[u8] {
@@ -6139,6 +6261,103 @@ mod tests {
             .with_fetch_policy(JsFetchPolicy::new(b"https://app.test/home", None));
         assert_eq!(rt_scheme.eval_program(&parser_scheme, root_scheme), Err(JsError::SecurityError));
         assert_eq!(rt_scheme.last_fetch_decision(), Some(JsFetchDecision::DenyInvalidOrigin));
+    }
+
+    #[test]
+    fn js_fetch_redirect_enforces_csp_cors_downgrade_and_cross_origin_tainting() {
+        let page = b"https://app.test/home";
+        let csp = crate::http::CspPolicy::parse(
+            b"connect-src 'self' https://api.test",
+        );
+        let policy = JsFetchPolicy::new(page, Some(csp));
+        let mut next = [0u8; crate::http::MAX_URL_BYTES];
+
+        // 1. Same-origin redirect remains AllowSameOrigin.
+        let mut same_state = JsFetchRedirectState::new(b"https://app.test/v1");
+        let (plan, decision) = policy
+            .check_redirect_hop(
+                b"https://app.test/v1",
+                b"/v2",
+                302,
+                crate::http::HttpMethod::Get,
+                None,
+                false,
+                &mut same_state,
+                &mut next,
+            )
+            .expect("same-origin redirect allowed");
+        assert_eq!(&next[..plan.next_len], b"https://app.test/v2");
+        assert_eq!(decision, JsFetchDecision::AllowSameOrigin);
+        assert!(!same_state.cross_origin_tainted);
+
+        // 2. Redirect to host disallowed by CSP connect-src is blocked.
+        let mut csp_state = JsFetchRedirectState::new(b"https://app.test/v1");
+        assert_eq!(
+            policy.check_redirect_hop(
+                b"https://app.test/v1",
+                b"https://evil.test/leak",
+                302,
+                crate::http::HttpMethod::Get,
+                None,
+                false,
+                &mut csp_state,
+                &mut next,
+            ),
+            Err(JsFetchDecision::DenyCspConnectSrc)
+        );
+
+        // 3. Cross-origin redirect response missing ACAO fails closed before following Location.
+        let mut no_cors_state = JsFetchRedirectState::new(b"https://api.test/start");
+        let no_acao_resp = b"HTTP/1.1 302 Found\r\nLocation: https://app.test/secret\r\n\r\n";
+        assert_eq!(
+            policy.check_redirect_hop(
+                b"https://api.test/start",
+                b"https://app.test/secret",
+                302,
+                crate::http::HttpMethod::Get,
+                Some(no_acao_resp),
+                false,
+                &mut no_cors_state,
+                &mut next,
+            ),
+            Err(JsFetchDecision::DenyCors(
+                crate::http::CorsOutcome::MissingAllowOrigin
+            ))
+        );
+
+        // 4. Cross-origin redirect with valid ACAO taint-marks chain even when bouncing back to page origin.
+        let mut tainted_state = JsFetchRedirectState::new(b"https://api.test/start");
+        let ok_resp = b"HTTP/1.1 302 Found\r\nAccess-Control-Allow-Origin: https://app.test\r\nLocation: https://app.test/secret\r\n\r\n";
+        let (_, bounce_decision) = policy
+            .check_redirect_hop(
+                b"https://api.test/start",
+                b"https://app.test/secret",
+                302,
+                crate::http::HttpMethod::Get,
+                Some(ok_resp),
+                false,
+                &mut tainted_state,
+                &mut next,
+            )
+            .expect("CORS-allowed redirect computes tainted decision");
+        assert!(tainted_state.cross_origin_tainted);
+        assert_eq!(bounce_decision, JsFetchDecision::RequireCorsCheck);
+
+        // 5. HTTPS -> HTTP downgrade redirect is refused.
+        let mut dg_state = JsFetchRedirectState::new(b"https://app.test/v1");
+        assert_eq!(
+            policy.check_redirect_hop(
+                b"https://app.test/v1",
+                b"http://app.test/v1",
+                302,
+                crate::http::HttpMethod::Get,
+                None,
+                false,
+                &mut dg_state,
+                &mut next,
+            ),
+            Err(JsFetchDecision::DenyInvalidOrigin)
+        );
     }
 
     #[test]

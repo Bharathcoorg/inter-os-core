@@ -43,6 +43,19 @@ fn render_demo(surface: u32, page: &InterWebView) {
     }
 }
 
+fn unwind_or_exit(surface: u32, app: &mut WebViewDemoApp) -> bool {
+    if app.at_first_screen() {
+        std::log("[WEBVIEW_DEMO] Back control pressed. Exiting to launcher.").ok();
+        std::surface_destroy(surface).ok();
+        std::exit_with_code(0);
+    }
+    if app.show_first_screen().is_ok() {
+        std::log("[WEBVIEW_DEMO] Back control returned to the demo document.").ok();
+        return true;
+    }
+    false
+}
+
 #[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
@@ -82,26 +95,97 @@ pub extern "C" fn _start() -> ! {
             std::surface_flip().ok();
         }
 
-        let events = match std::event_poll(std::EVENT_TOUCH_INPUT | std::EVENT_TIMER_TICK, 100) {
+        let poll_timeout = if app.webview.scroll().is_flinging() {
+            4
+        } else {
+            100
+        };
+        let events = match std::event_poll(std::EVENT_TOUCH_INPUT | std::EVENT_TIMER_TICK, poll_timeout) {
             Ok(ev) => ev,
             Err(_) => break,
         };
 
         if events & std::EVENT_TOUCH_INPUT != 0 {
+            let mut dirty = false;
             while std::input_event_poll(&mut input).is_ok() {
+                if let Some(key) = input.key_event() {
+                    if !key.pressed {
+                        continue;
+                    }
+                    app.webview.scroll_mut().stop_fling();
+                    match key.code {
+                        std::input_key_code::ESCAPE | std::input_key_code::ARROW_LEFT => {
+                            if unwind_or_exit(surface, &mut app) {
+                                dirty = true;
+                            }
+                        }
+                        std::input_key_code::ARROW_DOWN => {
+                            let prev = app.webview.scroll().offset;
+                            app.webview.scroll_mut().apply_drag(-80);
+                            if app.webview.scroll().offset != prev {
+                                dirty = true;
+                            }
+                        }
+                        std::input_key_code::ARROW_UP => {
+                            let prev = app.webview.scroll().offset;
+                            app.webview.scroll_mut().apply_drag(80);
+                            if app.webview.scroll().offset != prev {
+                                dirty = true;
+                            }
+                        }
+                        std::input_key_code::PAGE_DOWN => {
+                            let step = -((app.webview.h as i32) / 2).max(1);
+                            let prev = app.webview.scroll().offset;
+                            app.webview.scroll_mut().apply_drag(step);
+                            if app.webview.scroll().offset != prev {
+                                dirty = true;
+                            }
+                        }
+                        std::input_key_code::PAGE_UP => {
+                            let step = ((app.webview.h as i32) / 2).max(1);
+                            let prev = app.webview.scroll().offset;
+                            app.webview.scroll_mut().apply_drag(step);
+                            if app.webview.scroll().offset != prev {
+                                dirty = true;
+                            }
+                        }
+                        std::input_key_code::ENTER => {
+                            let toggled = if app.at_first_screen() {
+                                app.load_fed_fixture().is_ok()
+                            } else {
+                                app.show_first_screen().is_ok()
+                            };
+                            if toggled {
+                                dirty = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+
+                if input.kind == 7 && home_band::contains(input.x as usize, input.y as usize) {
+                    app.webview.scroll_mut().stop_fling();
+                    std::log("[WEBVIEW_DEMO] Home gesture pressed. Exiting to launcher.").ok();
+                    std::surface_destroy(surface).ok();
+                    std::exit_with_code(0);
+                }
+
+                if input.kind == 6 {
+                    app.webview.scroll_mut().stop_fling();
+                    if unwind_or_exit(surface, &mut app) {
+                        dirty = true;
+                    }
+                    continue;
+                }
+
                 if webview_demo::is_tap(input.kind) && back_button::contains(input.x as usize, input.y as usize) {
                     // WHY answered before the controller and before the gesture
                     // exit: a tap where the control is painted is the control's,
                     // and the document underneath it cannot claim the point.
-                    if app.at_first_screen() {
-                        std::log("[WEBVIEW_DEMO] Back control pressed. Exiting to launcher.").ok();
-                        std::surface_destroy(surface).ok();
-                        std::exit_with_code(0);
-                    }
-                    if app.show_first_screen().is_ok() {
-                        std::log("[WEBVIEW_DEMO] Back control returned to the demo document.").ok();
-                        render_demo(surface, &app.webview);
-                        std::surface_flip().ok();
+                    app.webview.scroll_mut().stop_fling();
+                    if unwind_or_exit(surface, &mut app) {
+                        dirty = true;
                     }
                     continue;
                 }
@@ -109,6 +193,7 @@ pub extern "C" fn _start() -> ! {
                 if webview_demo::is_tap(input.kind) && home_band::contains(input.x as usize, input.y as usize) {
                     // The pill painted at the foot of the panel: go home, rather
                     // than unwind the document the way the back control does.
+                    app.webview.scroll_mut().stop_fling();
                     std::log("[WEBVIEW_DEMO] Home gesture pressed. Exiting to launcher.").ok();
                     std::surface_destroy(surface).ok();
                     std::exit_with_code(0);
@@ -122,10 +207,24 @@ pub extern "C" fn _start() -> ! {
                 // "the back gesture" and closed the app. A reader who scrolled
                 // this page was thrown out of the demo, and a reader who did not
                 // could never reach its last lines.
+                let over_doc = app.over_document(input.x as usize, input.y as usize);
                 if app.handle_document_input(&input) {
-                    render_demo(surface, &app.webview);
-                    std::surface_flip().ok();
+                    if over_doc && input.kind == webview_demo::KERNEL_FLING && input.dy != 0 {
+                        app.webview.scroll_mut().start_fling(input.dy);
+                    }
+                    dirty = true;
                 }
+            }
+            if dirty {
+                render_demo(surface, &app.webview);
+                std::surface_flip().ok();
+            }
+        }
+
+        if events & std::EVENT_TIMER_TICK != 0 && app.webview.scroll().is_flinging() {
+            if app.webview.scroll_mut().step_fling() {
+                render_demo(surface, &app.webview);
+                std::surface_flip().ok();
             }
         }
     }

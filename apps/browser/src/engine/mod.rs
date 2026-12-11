@@ -367,6 +367,15 @@ pub struct NativeFlowEngine {
     listeners: crate::js::PersistedListeners,
     /// Active Content-Security-Policy for the loaded document.
     csp: crate::http::CspPolicy,
+    /// Focused text/textarea DOM node, if any.
+    focused_field: Option<NodeId>,
+    /// True if the focused field's value changed since focus.
+    focused_dirty: bool,
+    /// Initial markup `value` strings captured at load for `<input type="reset">`.
+    initial_field_values: [crate::layout::StrRef; crate::layout::MAX_FIELDS],
+    /// Initial markup `checked` flags captured at load for `<input type="reset">`.
+    initial_field_checked: [bool; crate::layout::MAX_FIELDS],
+    initial_field_count: usize,
     title: [u8; 64],
     title_len: usize,
     status: EngineStatus,
@@ -386,6 +395,11 @@ impl NativeFlowEngine {
             storage: crate::WebStorage::new(),
             listeners: crate::js::PersistedListeners::new(),
             csp: crate::http::CspPolicy::UNRESTRICTED,
+            focused_field: None,
+            focused_dirty: false,
+            initial_field_values: [crate::layout::StrRef::EMPTY; crate::layout::MAX_FIELDS],
+            initial_field_checked: [false; crate::layout::MAX_FIELDS],
+            initial_field_count: 0,
             title: [0u8; 64],
             title_len: 0,
             status: EngineStatus::Ready,
@@ -649,6 +663,283 @@ impl NativeFlowEngine {
         }
     }
 
+    pub fn option_value_of(&self, opt_node: NodeId) -> &[u8] {
+        self.option_value(opt_node)
+    }
+
+    pub fn focused_field(&self) -> Option<NodeId> {
+        self.focused_field
+    }
+
+    /// Blurs the currently focused input/textarea, firing `onchange` if edited.
+    pub fn blur_input(&mut self) {
+        let Some(node) = self.focused_field.take() else {
+            self.focused_dirty = false;
+            return;
+        };
+        let was_dirty = self.focused_dirty;
+        self.focused_dirty = false;
+        if was_dirty {
+            let attr_mutated = self.run_node_attr_script(node, b"onchange");
+            let (listener_mutated, _) = self.dispatch_persisted_event(node, b"change");
+            if attr_mutated || listener_mutated {
+                self.relayout();
+            }
+        }
+    }
+
+    /// Appends one character (`32..=126`, or `\n` for `<textarea>`) to the focused field.
+    pub fn input_byte(&mut self, byte: u8) -> bool {
+        let Some(node) = self.focused_field else {
+            return false;
+        };
+        let Some(field) = self.layout.fields[..self.layout.field_count]
+            .iter()
+            .copied()
+            .find(|f| f.node == node)
+        else {
+            return false;
+        };
+        let allowed = (32..=126).contains(&byte)
+            || (byte == b'\n' && field.kind == crate::layout::FieldKind::Textarea);
+        if !allowed {
+            return false;
+        }
+        let mut buf = [0u8; 64];
+        let cur = self.dom.attr(node, b"value").unwrap_or(b"");
+        if cur.len() >= buf.len() {
+            return false;
+        }
+        buf[..cur.len()].copy_from_slice(cur);
+        buf[cur.len()] = byte;
+        if !self.dom.set_attr(node, b"value", &buf[..cur.len() + 1]) {
+            return false;
+        }
+        self.focused_dirty = true;
+        let _ = self.run_node_attr_script(node, b"oninput");
+        let _ = self.dispatch_persisted_event(node, b"input");
+        self.relayout();
+        true
+    }
+
+    /// Deletes the trailing byte from the focused input/textarea field.
+    pub fn backspace_input(&mut self) -> bool {
+        let Some(node) = self.focused_field else {
+            return false;
+        };
+        let mut buf = [0u8; 64];
+        let cur = self.dom.attr(node, b"value").unwrap_or(b"");
+        if cur.is_empty() {
+            return false;
+        }
+        let n = (cur.len() - 1).min(buf.len());
+        buf[..n].copy_from_slice(&cur[..n]);
+        if !self.dom.set_attr(node, b"value", &buf[..n]) {
+            return false;
+        }
+        self.focused_dirty = true;
+        let _ = self.run_node_attr_script(node, b"oninput");
+        let _ = self.dispatch_persisted_event(node, b"input");
+        self.relayout();
+        true
+    }
+
+    /// Clears the focused input/textarea field value.
+    pub fn clear_focused_input(&mut self) -> bool {
+        let Some(node) = self.focused_field else {
+            return false;
+        };
+        if self.dom.attr(node, b"value").unwrap_or(b"").is_empty() {
+            return false;
+        }
+        if !self.dom.set_attr(node, b"value", b"") {
+            return false;
+        }
+        self.focused_dirty = true;
+        let _ = self.run_node_attr_script(node, b"oninput");
+        let _ = self.dispatch_persisted_event(node, b"input");
+        self.relayout();
+        true
+    }
+
+    fn nearest_form(&self, mut node: NodeId) -> Option<NodeId> {
+        while node != NO_NODE {
+            if self.dom.node(node).is_element() && self.dom.tag(node) == b"form" {
+                return Some(node);
+            }
+            node = self.dom.parent(node)?;
+        }
+        None
+    }
+
+    fn reset_form_fields(&mut self, form: Option<NodeId>) {
+        let limit = self.layout.field_count.min(self.initial_field_count);
+        for index in 0..limit {
+            let field = self.layout.fields[index];
+            if field.node == NO_NODE || self.nearest_form(field.node) != form {
+                continue;
+            }
+            if field.kind == crate::layout::FieldKind::Input
+                && matches!(
+                    field.input,
+                    crate::layout::InputType::Checkbox | crate::layout::InputType::Radio
+                )
+            {
+                if self.initial_field_checked[index] {
+                    let _ = self.dom.set_attr(field.node, b"checked", b"checked");
+                } else {
+                    let _ = self.dom.remove_attr(field.node, b"checked");
+                }
+            } else {
+                let mut buf = [0u8; 64];
+                let init = self.initial_field_values[index].get(&self.dom);
+                let n = init.len().min(buf.len());
+                buf[..n].copy_from_slice(&init[..n]);
+                let _ = self.dom.set_attr(field.node, b"value", &buf[..n]);
+            }
+        }
+        self.focused_dirty = false;
+        self.relayout();
+    }
+
+    fn submit_form_field(&mut self, trigger: usize) -> EngineAction {
+        if trigger >= self.layout.field_count {
+            return EngineAction::None;
+        }
+        let field = self.layout.fields[trigger];
+        if field.kind == crate::layout::FieldKind::Button
+            && self
+                .dom
+                .attr(field.node, b"type")
+                .is_some_and(|t| t.eq_ignore_ascii_case(b"button"))
+        {
+            return EngineAction::None;
+        }
+        let is_reset = field.input == crate::layout::InputType::Reset
+            || (field.kind == crate::layout::FieldKind::Button
+                && self
+                    .dom
+                    .attr(field.node, b"type")
+                    .is_some_and(|t| t.eq_ignore_ascii_case(b"reset")));
+        if is_reset {
+            let form = self.nearest_form(field.node);
+            self.reset_form_fields(form);
+            return EngineAction::None;
+        }
+        let Some(form) = self.nearest_form(field.node) else {
+            return EngineAction::None;
+        };
+        let onsubmit_mutated = self.run_node_attr_script(form, b"onsubmit");
+        let (submit_listener_mutated, submit_prevented) =
+            self.dispatch_persisted_event(form, b"submit");
+        if onsubmit_mutated || submit_listener_mutated {
+            self.relayout();
+        }
+        if submit_prevented {
+            return EngineAction::None;
+        }
+
+        let is_post = self
+            .dom
+            .attr(form, b"method")
+            .is_some_and(|m| m.eq_ignore_ascii_case(b"post"));
+        if is_post {
+            return EngineAction::None;
+        }
+
+        let active_trigger = (0..self.layout.field_count)
+            .find(|&i| self.layout.fields[i].node == field.node)
+            .unwrap_or(trigger);
+
+        let mut pairs: [(&[u8], &[u8]); crate::layout::MAX_FIELDS] =
+            [(&b""[..], &b""[..]); crate::layout::MAX_FIELDS];
+        let mut count = 0usize;
+        for index in 0..self.layout.field_count {
+            if count >= pairs.len() {
+                break;
+            }
+            let control = self.layout.fields[index];
+            if control.name.is_empty() || self.nearest_form(control.node) != Some(form) {
+                continue;
+            }
+            if control.kind == crate::layout::FieldKind::Button && index != active_trigger {
+                continue;
+            }
+            match control.input {
+                crate::layout::InputType::Checkbox | crate::layout::InputType::Radio => {
+                    if !control.checked {
+                        continue;
+                    }
+                }
+                crate::layout::InputType::Submit | crate::layout::InputType::Reset => {
+                    if index != active_trigger {
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            let mut value = self.dom.attr(control.node, b"value").unwrap_or(b"");
+            if value.is_empty()
+                && (control.input == crate::layout::InputType::Checkbox
+                    || control.input == crate::layout::InputType::Radio)
+            {
+                value = b"on";
+            }
+            pairs[count] = (control.name.get(&self.dom), value);
+            count += 1;
+        }
+        for nid in 0..self.dom.node_count() {
+            if count >= pairs.len() {
+                break;
+            }
+            let node = nid as NodeId;
+            if !self.dom.node(node).is_element() || self.dom.tag(node) != b"input" {
+                continue;
+            }
+            if !self
+                .dom
+                .attr(node, b"type")
+                .is_some_and(|t| t.eq_ignore_ascii_case(b"hidden"))
+            {
+                continue;
+            }
+            let name = self.dom.attr(node, b"name").unwrap_or(b"");
+            if name.is_empty() || self.nearest_form(node) != Some(form) {
+                continue;
+            }
+            pairs[count] = (name, self.dom.attr(node, b"value").unwrap_or(b""));
+            count += 1;
+        }
+
+        let action = self.dom.attr(form, b"action").unwrap_or(b"");
+        let mut base_url = [0u8; crate::http::MAX_URL_BYTES];
+        let base_len = if action.is_empty() {
+            let n = self.current_url_len.min(base_url.len());
+            base_url[..n].copy_from_slice(&self.current_url[..n]);
+            n
+        } else {
+            let Some(n) = crate::http::resolve_url(
+                &self.current_url[..self.current_url_len],
+                action,
+                &mut base_url,
+            ) else {
+                return EngineAction::None;
+            };
+            n
+        };
+        if base_len == 0 {
+            return EngineAction::None;
+        }
+
+        let mut nav_buf = [0u8; 256];
+        let Some(nav_len) =
+            crate::http::form_urlencode_url(&base_url[..base_len], &pairs[..count], &mut nav_buf)
+        else {
+            return EngineAction::None;
+        };
+        EngineAction::Navigate(nav_buf, nav_len)
+    }
+
     fn option_value(&self, opt_node: NodeId) -> &[u8] {
         if let Some(val) = self.dom.attr(opt_node, b"value") {
             return val;
@@ -697,13 +988,15 @@ impl NativeFlowEngine {
 
         self.dom = Dom::new();
         self.listeners.clear();
+        self.focused_field = None;
+        self.focused_dirty = false;
+        self.initial_field_count = 0;
         if reset_csp {
             self.csp = crate::http::CspPolicy::UNRESTRICTED;
         }
         self.dom.parse(html.as_bytes());
-        let meta_csp = self.dom.meta().csp_header();
-        if !meta_csp.is_empty() {
-            self.csp.merge(&crate::http::CspPolicy::parse(meta_csp));
+        if let Some(meta_csp) = self.dom.meta_csp_policy() {
+            self.csp.merge(&meta_csp);
         }
         let mut origin = [0u8; crate::MAX_STORAGE_ORIGIN_LEN];
         let origin_len = crate::origin_of(
@@ -724,6 +1017,11 @@ impl NativeFlowEngine {
 
         self.scroll_y = 0;
         self.relayout();
+        self.initial_field_count = self.layout.field_count.min(crate::layout::MAX_FIELDS);
+        for i in 0..self.initial_field_count {
+            self.initial_field_values[i] = self.layout.fields[i].value;
+            self.initial_field_checked[i] = self.layout.fields[i].checked;
+        }
         self.status = EngineStatus::Ready;
         Ok(())
     }
@@ -800,6 +1098,9 @@ impl BrowserEngine for NativeFlowEngine {
         self.dom = Dom::new();
         self.layout = TextLayout::new();
         self.listeners.clear();
+        self.focused_field = None;
+        self.focused_dirty = false;
+        self.initial_field_count = 0;
         self.csp = crate::http::CspPolicy::UNRESTRICTED;
         self.title_len = 0;
         self.script_report = ScriptRunReport::default();
@@ -953,24 +1254,26 @@ impl BrowserEngine for NativeFlowEngine {
                 return 0xFFF8FAFC;
             }
             let bg_col = 0xFFF8FAFC;
+            let is_focused = self.focused_field == Some(field.node);
             let val = field.value.get(&self.dom);
             let (display_bytes, fg_col): (&[u8], u32) = if !val.is_empty() {
                 (val, 0xFF1E293B)
             } else {
                 (field.placeholder.get(&self.dom), 0xFF64748B)
             };
+            let mut masked = [b'*'; 64];
+            let shown_value: &[u8] = if field.input == crate::layout::InputType::Password && !val.is_empty() {
+                let n = val.len().min(masked.len());
+                &masked[..n]
+            } else {
+                let _ = &mut masked;
+                val
+            };
+            let lh = interos_std::font::line_height(1);
+            let tx = fx + 8;
+            let ty = fy + fh.saturating_sub(lh) / 2;
             if !display_bytes.is_empty() && !on_border {
-                let mut masked = [b'*'; 64];
-                let shown: &[u8] = if field.input == crate::layout::InputType::Password && !val.is_empty() {
-                    let n = val.len().min(masked.len());
-                    &masked[..n]
-                } else {
-                    let _ = &mut masked;
-                    display_bytes
-                };
-                let lh = interos_std::font::line_height(1);
-                let tx = fx + 8;
-                let ty = fy + fh.saturating_sub(lh) / 2;
+                let shown: &[u8] = if !val.is_empty() { shown_value } else { display_bytes };
                 if let Some(px) = interos_std::font::test_glyph_aa(
                     x,
                     doc_y_u,
@@ -985,7 +1288,14 @@ impl BrowserEngine for NativeFlowEngine {
                     return px;
                 }
             }
-            return if on_border { 0xFF94A3B8 } else { bg_col };
+            if is_focused && !on_border {
+                let caret_x = tx + interos_std::font::measure(shown_value, 1) as usize;
+                if x >= caret_x && x < caret_x + 2 && doc_y_u >= ty && doc_y_u < ty + lh {
+                    return 0xFF2563EB;
+                }
+            }
+            let border_col = if is_focused { 0xFF2563EB } else { 0xFF94A3B8 };
+            return if on_border { border_col } else { bg_col };
         }
 
         // 3. Check rect items (backgrounds, borders)
@@ -1009,6 +1319,7 @@ impl BrowserEngine for NativeFlowEngine {
 
         // Hit-test links
         if let Some(link_id) = self.layout.link_at(x as usize, doc_y as usize) {
+            self.blur_input();
             let mut prevented = false;
             for nid in 0..self.dom.node_count() as NodeId {
                 if self.dom.node(nid).link == link_id {
@@ -1045,6 +1356,7 @@ impl BrowserEngine for NativeFlowEngine {
                     self.relayout();
                 }
                 if field.kind == crate::layout::FieldKind::Select {
+                    self.blur_input();
                     self.cycle_select_field(field_idx);
                     let change_attr = self.run_node_attr_script(field.node, b"onchange");
                     let (change_listener, _) = self.dispatch_persisted_event(field.node, b"change");
@@ -1058,10 +1370,11 @@ impl BrowserEngine for NativeFlowEngine {
                         crate::layout::InputType::Checkbox | crate::layout::InputType::Radio
                     )
                 {
+                    self.blur_input();
                     self.toggle_check_field(field_idx);
                     let change_attr = self.run_node_attr_script(field.node, b"onchange");
                     let (change_listener, _) = self.dispatch_persisted_event(field.node, b"change");
-                    if change_attr || change_listener {
+                    if change_attr || listener_mutated || change_listener {
                         self.relayout();
                     }
                     return EngineAction::None;
@@ -1073,12 +1386,19 @@ impl BrowserEngine for NativeFlowEngine {
                             crate::layout::InputType::Submit | crate::layout::InputType::Reset
                         ))
                 {
-                    return EngineAction::None;
+                    self.blur_input();
+                    return self.submit_form_field(field_idx);
+                }
+                if self.focused_field != Some(field.node) {
+                    self.blur_input();
+                    self.focused_field = Some(field.node);
+                    self.focused_dirty = false;
                 }
                 return EngineAction::FocusInput(field.node as u32);
             }
         }
 
+        self.blur_input();
         let root = self.dom.root();
         let (listener_mutated, _) = self.dispatch_persisted_event(root, b"click");
         if listener_mutated {
@@ -1928,5 +2248,87 @@ sel.addEventListener('change', function() { st.textContent = 'SEL_' + sel.value;
         assert!(engine.layout().runs[..engine.layout().run_count]
             .iter()
             .any(|r| r.bytes(engine.dom()).windows(7).any(|w| w == b"SEL_two")));
+    }
+
+    #[test]
+    fn native_flow_engine_supports_text_input_reset_and_get_form_submission() {
+        let html = "<html><head>\
+<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self' https://cdn.test; script-src 'self' 'unsafe-inline'\">\
+<meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'unsafe-inline' 'self'\">\
+</head><body>\
+<form id=\"f\" action=\"/search\" method=\"get\">\
+<input id=\"q\" name=\"q\" type=\"text\" value=\"hi\">\
+<input id=\"pw\" name=\"pw\" type=\"password\" value=\"\">\
+<input id=\"go\" type=\"submit\" value=\"Go\">\
+<input id=\"rst\" type=\"reset\" value=\"Reset\">\
+</form>\
+<p id=\"log\">READY</p>\
+<script>\
+var q = document.getElementById('q');\
+var log = document.getElementById('log');\
+q.addEventListener('input', function() { log.textContent = 'IN_' + q.value; });\
+q.addEventListener('change', function() { log.textContent = 'CH_' + q.value; });\
+</script></body></html>";
+        let mut engine = NativeFlowEngine::new(720, 1234);
+        assert!(engine.load_html(html, Some("https://app.test/page")).is_ok());
+        assert_eq!(engine.script_report().last_error, None);
+
+        // Multi-meta CSP merges without widening.
+        assert!(!engine.allows_script_url(b"https://cdn.test/x.js"));
+        assert!(engine.allows_script_url(b"https://app.test/x.js"));
+
+        // Focus text input -> returns FocusInput and accepts typed bytes + backspace.
+        let q = engine.layout().fields[0];
+        let action = engine.handle_touch(
+            (q.x as u32) + (q.w as u32) / 2,
+            (q.y as u32) + (q.h as u32) / 2,
+            1,
+        );
+        assert_eq!(action, EngineAction::FocusInput(q.node as u32));
+        assert_eq!(engine.focused_field(), Some(q.node));
+        assert!(engine.input_byte(b'!'));
+        assert!(engine.input_byte(b'?'));
+        assert!(engine.backspace_input());
+        assert!(engine.layout().runs[..engine.layout().run_count]
+            .iter()
+            .any(|r| r.bytes(engine.dom()).windows(6).any(|w| w == b"IN_hi!")));
+
+        // Focus password field -> blurs `q` (firing 'change') and renders focus border.
+        let pw = engine.layout().fields[1];
+        engine.handle_touch(
+            (pw.x as u32) + (pw.w as u32) / 2,
+            (pw.y as u32) + (pw.h as u32) / 2,
+            1,
+        );
+        assert!(engine.layout().runs[..engine.layout().run_count]
+            .iter()
+            .any(|r| r.bytes(engine.dom()).windows(6).any(|w| w == b"CH_hi!")));
+        assert_eq!(engine.render_pixel(pw.x as usize, pw.y as usize), 0xFF2563EB);
+
+        // Submit form -> encodes GET query and yields EngineAction::Navigate.
+        let go = engine.layout().fields[2];
+        let submit_action = engine.handle_touch(
+            (go.x as u32) + (go.w as u32) / 2,
+            (go.y as u32) + (go.h as u32) / 2,
+            1,
+        );
+        match submit_action {
+            EngineAction::Navigate(buf, len) => {
+                assert_eq!(&buf[..len], b"https://app.test/search?q=hi%21&pw=");
+            }
+            other => panic!("expected Navigate on GET form submit, got {other:?}"),
+        }
+
+        // Tap Reset -> restores `q` back to initial value `"hi"`.
+        let rst = engine.layout().fields[3];
+        assert_eq!(
+            engine.handle_touch(
+                (rst.x as u32) + (rst.w as u32) / 2,
+                (rst.y as u32) + (rst.h as u32) / 2,
+                1,
+            ),
+            EngineAction::None
+        );
+        assert_eq!(engine.dom().attr(q.node, b"value"), Some(&b"hi"[..]));
     }
 }

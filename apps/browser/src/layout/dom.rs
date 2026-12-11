@@ -413,6 +413,9 @@ pub struct DocMeta {
     /// Raw `<meta http-equiv="Content-Security-Policy" content="...">`.
     pub csp: [u8; 256],
     pub csp_len: usize,
+    /// Additional `<meta http-equiv="Content-Security-Policy">` policies beyond the first.
+    pub csp_extra: [StrRef; 4],
+    pub csp_extra_count: u8,
 }
 
 impl DocMeta {
@@ -426,6 +429,8 @@ impl DocMeta {
         viewport: ViewportMeta::EMPTY,
         csp: [0; 256],
         csp_len: 0,
+        csp_extra: [StrRef::EMPTY; 4],
+        csp_extra_count: 0,
     };
 
     pub fn csp_header(&self) -> &[u8] {
@@ -658,6 +663,24 @@ impl Dom {
     /// What the document said about itself.
     pub fn meta(&self) -> &DocMeta {
         &self.meta
+    }
+
+    /// Parses and intersects all `<meta http-equiv="Content-Security-Policy">`
+    /// policies declared in `<head>`, returning `None` if none were present.
+    pub fn meta_csp_policy(&self) -> Option<crate::http::CspPolicy> {
+        let first = self.meta.csp_header();
+        if first.is_empty() {
+            return None;
+        }
+        let mut policy = crate::http::CspPolicy::parse(first);
+        let extra_count = (self.meta.csp_extra_count as usize).min(self.meta.csp_extra.len());
+        for i in 0..extra_count {
+            let raw = self.meta.csp_extra[i].get(self);
+            if !raw.is_empty() {
+                policy.merge(&crate::http::CspPolicy::parse(raw));
+            }
+        }
+        Some(policy)
     }
 
     /// The stylesheets the document linked, in the order it linked them.
@@ -1485,11 +1508,19 @@ impl Dom {
             }
             if http_equiv_len > 0
                 && http_equiv[..http_equiv_len].eq_ignore_ascii_case(b"Content-Security-Policy")
-                && self.meta.csp_len == 0
             {
-                let copy_len = content.len().min(self.meta.csp.len());
-                self.meta.csp[..copy_len].copy_from_slice(&content[..copy_len]);
-                self.meta.csp_len = copy_len;
+                if self.meta.csp_len == 0 {
+                    let copy_len = content.len().min(self.meta.csp.len());
+                    self.meta.csp[..copy_len].copy_from_slice(&content[..copy_len]);
+                    self.meta.csp_len = copy_len;
+                } else {
+                    let count = self.meta.csp_extra_count as usize;
+                    if count < self.meta.csp_extra.len() {
+                        let stored = self.intern(content);
+                        self.meta.csp_extra[count] = stored;
+                        self.meta.csp_extra_count = (count + 1) as u8;
+                    }
+                }
             }
         } else if href_len > 0 {
             let rel = &rel[..rel_len];
@@ -2865,5 +2896,25 @@ mod tests {
             meta.csp_header(),
             b"default-src 'self'; img-src https:"
         );
+    }
+
+    #[test]
+    fn dom_merges_multiple_meta_csp_tags() {
+        let mut dom = Dom::new();
+        dom.parse(
+            br#"<!doctype html>
+            <html><head>
+            <meta http-equiv="Content-Security-Policy" content="default-src 'self' https://cdn.test https://img.test; script-src 'self' 'unsafe-inline'">
+            <meta http-equiv="Content-Security-Policy" content="script-src 'self'; img-src https://img.test">
+            </head><body><p>Hello</p></body></html>"#,
+        );
+        let policy = dom.meta_csp_policy().expect("meta CSP policy present");
+        let page = b"https://app.test/";
+        assert!(!policy.allows_inline_script());
+        assert!(policy.allows_script_url(page, b"https://app.test/app.js"));
+        assert!(!policy.allows_script_url(page, b"https://cdn.test/app.js"));
+        assert!(policy.allows_image_url(page, b"https://img.test/a.png"));
+        assert!(!policy.allows_image_url(page, b"https://app.test/a.png"));
+        assert!(!policy.allows_image_url(page, b"https://cdn.test/a.png"));
     }
 }

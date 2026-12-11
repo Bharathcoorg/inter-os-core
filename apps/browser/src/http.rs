@@ -737,6 +737,18 @@ pub enum RedirectRejection {
     Tracker(RedirectFault),
 }
 
+fn starts_with_ignore_case(haystack: &[u8], prefix: &[u8]) -> bool {
+    haystack.len() >= prefix.len() && haystack[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+fn has_unsafe_redirect_scheme(url: &[u8]) -> bool {
+    starts_with_ignore_case(url, b"file:")
+        || starts_with_ignore_case(url, b"interos:")
+        || starts_with_ignore_case(url, b"javascript:")
+        || starts_with_ignore_case(url, b"data:")
+        || starts_with_ignore_case(url, b"about:")
+}
+
 /// Validates and plans the next HTTP redirect hop under Same-Origin, scheme,
 /// downgrade, and loop/hop-limit policies.
 ///
@@ -752,15 +764,11 @@ pub fn prepare_redirect_hop(
     tracker: &mut RedirectTracker,
     next_out: &mut [u8; MAX_URL_BYTES],
 ) -> Result<RedirectHopPlan, RedirectRejection> {
+    let location = trim_ascii(location);
     if location.is_empty() {
         return Err(RedirectRejection::InvalidLocation);
     }
-    if location.starts_with(b"file:")
-        || location.starts_with(b"interos:")
-        || location.starts_with(b"javascript:")
-        || location.starts_with(b"data:")
-        || location.starts_with(b"about:")
-    {
+    if has_unsafe_redirect_scheme(location) {
         return Err(RedirectRejection::UnsafeTargetScheme);
     }
     let next_len =
@@ -768,17 +776,14 @@ pub fn prepare_redirect_hop(
     let next_url = &next_out[..next_len];
 
     // Reject local, script, or non-network redirect targets.
-    if next_url.starts_with(b"file:")
-        || next_url.starts_with(b"interos:")
-        || next_url.starts_with(b"javascript:")
-        || next_url.starts_with(b"data:")
-        || next_url.starts_with(b"about:")
-    {
+    if has_unsafe_redirect_scheme(next_url) {
         return Err(RedirectRejection::UnsafeTargetScheme);
     }
 
     // Refuse HTTPS -> HTTP protocol downgrade on redirect.
-    if current_url.starts_with(b"https://") && next_url.starts_with(b"http://") {
+    if starts_with_ignore_case(current_url, b"https://")
+        && starts_with_ignore_case(next_url, b"http://")
+    {
         return Err(RedirectRejection::InsecureDowngrade);
     }
 
@@ -799,6 +804,64 @@ pub fn prepare_redirect_hop(
         strip_cross_origin_credentials: cross_origin,
         keep_post_body,
     })
+}
+
+/// Subresource category used for CSP directive enforcement across redirect hops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubresourceKind {
+    Style,
+    Image,
+    Script,
+    Connect,
+}
+
+/// Rejection reason for a subresource HTTP redirect hop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubresourceRedirectRejection {
+    Redirect(RedirectRejection),
+    CspBlocked,
+    MixedContent,
+}
+
+/// Validates a subresource redirect hop against redirect safety, the page's
+/// active [`CspPolicy`], and HTTPS mixed-content constraints.
+pub fn prepare_subresource_redirect_hop(
+    page_url: &[u8],
+    current_hop_url: &[u8],
+    location: &[u8],
+    status: u16,
+    kind: SubresourceKind,
+    csp: &CspPolicy,
+    document_tls_verified: bool,
+    tracker: &mut RedirectTracker,
+    next_out: &mut [u8; MAX_URL_BYTES],
+) -> Result<RedirectHopPlan, SubresourceRedirectRejection> {
+    let plan = prepare_redirect_hop(
+        current_hop_url,
+        location,
+        status,
+        HttpMethod::Get,
+        tracker,
+        next_out,
+    )
+    .map_err(SubresourceRedirectRejection::Redirect)?;
+    let next_url = &next_out[..plan.next_len];
+
+    if document_tls_verified && !starts_with_ignore_case(next_url, b"https://") {
+        return Err(SubresourceRedirectRejection::MixedContent);
+    }
+
+    let csp_allowed = match kind {
+        SubresourceKind::Style => csp.allows_style_url(page_url, next_url),
+        SubresourceKind::Image => csp.allows_image_url(page_url, next_url),
+        SubresourceKind::Script => csp.allows_script_url(page_url, next_url),
+        SubresourceKind::Connect => csp.allows_connect_url(page_url, next_url),
+    };
+    if !csp_allowed {
+        return Err(SubresourceRedirectRejection::CspBlocked);
+    }
+
+    Ok(plan)
 }
 
 /// Builds the truthful reader page shown when redirects stop.
@@ -3724,6 +3787,28 @@ impl CspPolicy {
                 }
             }
         }
+        policy
+    }
+
+    /// Parses and intersects all `Content-Security-Policy` headers in a raw
+    /// HTTP response (per CSP, multiple policy headers tighten the effective
+    /// policy rather than overwriting or ignoring subsequent headers).
+    pub fn parse_from_http_response(raw_response: &[u8]) -> Self {
+        let mut policy = Self::UNRESTRICTED;
+        let mut seen = false;
+        for_each_header_value(raw_response, b"Content-Security-Policy", |header| {
+            let trimmed = trim_csp_ascii(header);
+            if trimmed.is_empty() {
+                return;
+            }
+            let parsed = Self::parse(trimmed);
+            if !seen {
+                policy = parsed;
+                seen = true;
+            } else {
+                policy.merge(&parsed);
+            }
+        });
         policy
     }
 
@@ -6683,5 +6768,114 @@ mod tests {
             validate_cors_preflight(req, target, b"PUT", wildcard_methods, false).outcome,
             CorsOutcome::Allowed
         );
+    }
+
+    #[test]
+    fn prepare_redirect_hop_blocks_case_insensitive_downgrade_and_unsafe_schemes() {
+        let mut tracker = RedirectTracker::new();
+        tracker.start(b"https://app.example.com/start");
+        let mut next = [0u8; MAX_URL_BYTES];
+
+        assert_eq!(
+            prepare_redirect_hop(
+                b"https://app.example.com/start",
+                b"JAVASCRIPT:alert(1)",
+                302,
+                HttpMethod::Get,
+                &mut tracker,
+                &mut next,
+            ),
+            Err(RedirectRejection::UnsafeTargetScheme)
+        );
+        assert_eq!(
+            prepare_redirect_hop(
+                b"https://app.example.com/start",
+                b"HTTP://app.example.com/plain",
+                302,
+                HttpMethod::Get,
+                &mut tracker,
+                &mut next,
+            ),
+            Err(RedirectRejection::InsecureDowngrade)
+        );
+    }
+
+    #[test]
+    fn subresource_redirect_hop_enforces_csp_and_mixed_content() {
+        let page = b"https://app.example.com/home";
+        let csp = CspPolicy::parse(
+            b"default-src 'self'; style-src 'self' https://cdn.example.com; img-src https://img.example.com",
+        );
+        let mut next = [0u8; MAX_URL_BYTES];
+
+        // Allowed style redirect from 'self' to permitted CDN.
+        let mut tracker = RedirectTracker::new();
+        tracker.start(b"https://app.example.com/site.css");
+        let plan = prepare_subresource_redirect_hop(
+            page,
+            b"https://app.example.com/site.css",
+            b"https://cdn.example.com/v2/site.css",
+            302,
+            SubresourceKind::Style,
+            &csp,
+            true,
+            &mut tracker,
+            &mut next,
+        )
+        .expect("CSP-permitted HTTPS redirect succeeds");
+        assert_eq!(
+            &next[..plan.next_len],
+            b"https://cdn.example.com/v2/site.css"
+        );
+
+        // Denied style redirect to host outside style-src.
+        assert_eq!(
+            prepare_subresource_redirect_hop(
+                page,
+                b"https://cdn.example.com/v2/site.css",
+                b"https://evil.example.com/trap.css",
+                302,
+                SubresourceKind::Style,
+                &csp,
+                true,
+                &mut tracker,
+                &mut next,
+            ),
+            Err(SubresourceRedirectRejection::CspBlocked)
+        );
+
+        // Denied image redirect from HTTP page to HTTP target when TLS-verified flag is set (mixed content).
+        let mut img_tracker = RedirectTracker::new();
+        img_tracker.start(b"https://img.example.com/pic.png");
+        assert_eq!(
+            prepare_subresource_redirect_hop(
+                page,
+                b"http://img.example.com/pic.png",
+                b"http://img.example.com/other.png",
+                302,
+                SubresourceKind::Image,
+                &csp,
+                true,
+                &mut img_tracker,
+                &mut next,
+            ),
+            Err(SubresourceRedirectRejection::MixedContent)
+        );
+    }
+
+    #[test]
+    fn parse_from_http_response_merges_multiple_csp_headers() {
+        let raw = b"HTTP/1.1 200 OK\r\n\
+Content-Security-Policy: default-src 'self' https://cdn.example.com https://img.example.com; script-src 'self' 'unsafe-inline'\r\n\
+Content-Security-Policy: script-src 'self'; img-src https://img.example.com\r\n\
+\r\n";
+        let policy = CspPolicy::parse_from_http_response(raw);
+        let page = b"https://app.example.com/";
+        assert!(!policy.allows_inline_script(), "second header must tighten away 'unsafe-inline'");
+        assert!(policy.allows_script_url(page, b"https://app.example.com/app.js"));
+        assert!(!policy.allows_script_url(page, b"https://cdn.example.com/app.js"));
+        assert!(policy.allows_image_url(page, b"https://img.example.com/a.png"));
+        assert!(!policy.allows_image_url(page, b"https://app.example.com/a.png"));
+        assert!(!policy.allows_image_url(page, b"https://cdn.example.com/a.png"));
     }
 }
