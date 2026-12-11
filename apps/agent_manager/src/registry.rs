@@ -229,6 +229,16 @@ impl ModelLifecycleStage {
             _ => "ASK",
         }
     }
+
+    /// Whether this stage represents a resident, loaded model.
+    pub const fn is_resident(self) -> bool {
+        matches!(self, Self::Ready)
+    }
+
+    /// Whether this stage represents a problem or refusal state.
+    pub const fn is_problem(self) -> bool {
+        matches!(self, Self::Mismatched | Self::Refused)
+    }
 }
 
 /// Speech modality supported by on-device voice models.
@@ -273,6 +283,16 @@ impl SpeechPipelineStatus {
             ModelLifecycleStage::Mismatched => Self::Mismatched,
         }
     }
+
+    /// Whether this speech pipeline's model is loaded and resident.
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Ready)
+    }
+
+    /// Whether this speech pipeline's artifact is present or verified on disk.
+    pub const fn is_on_device(self) -> bool {
+        matches!(self, Self::Ready | Self::InstalledNotLoaded | Self::DownloadedNotVerified)
+    }
 }
 
 /// Combined ASR (Whisper) and TTS (Kokoro) readiness derived from the registry.
@@ -303,6 +323,12 @@ pub struct ProviderReadinessReport {
     pub kind: ProviderExecutionKind,
     pub ready: bool,
     pub label: &'static str,
+}
+
+impl ProviderReadinessReport {
+    pub const fn is_usable(self) -> bool {
+        self.ready
+    }
 }
 
 /// Evaluates provider readiness without conflating local native weights with
@@ -417,6 +443,19 @@ impl ModelRegistry {
         }
         let model = &self.models[index];
         ModelLifecycleStage::from_observed(model.state, model.admission, self.residency[index])
+    }
+
+    /// Finds the lifecycle stage matching a provider/model identifier prefix or substring.
+    pub fn stage_for_provider(&self, provider_id: &str) -> Option<ModelLifecycleStage> {
+        let idx = (0..self.count).find(|&i| {
+            let id = self.models[i].id_str();
+            id == provider_id
+                || (provider_id == "embeddinggemma2" && contains_ascii_ci_bytes(id.as_bytes(), b"embedding"))
+                || (provider_id == "local-generative" && !contains_ascii_ci_bytes(id.as_bytes(), b"embedding")
+                    && !contains_ascii_ci_bytes(id.as_bytes(), b"whisper")
+                    && !contains_ascii_ci_bytes(id.as_bytes(), b"kokoro"))
+        })?;
+        Some(self.stage_at(idx))
     }
 
     /// Updates residency/state from a completed platform verb answer.
@@ -649,6 +688,53 @@ fn parse_u64(text: &[u8]) -> Option<u64> {
     Some(value)
 }
 
+fn contains_ascii_ci_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| {
+        w.iter()
+            .zip(needle.iter())
+            .all(|(a, b)| a.to_ascii_lowercase() == b.to_ascii_lowercase())
+    })
+}
+
+/// Parses serialized `ModelRegistryDefaults` (`MRDF`) bytes, returning unselected defaults
+/// and `false` when the buffer is empty, malformed, or truncated.
+pub fn parse_model_role_defaults(
+    bytes: &[u8],
+) -> (interos_std::companion::ModelRegistryDefaults, bool) {
+    let mut defaults = interos_std::companion::ModelRegistryDefaults::new();
+    if defaults.deserialize(bytes).is_ok() {
+        (defaults, true)
+    } else {
+        (interos_std::companion::ModelRegistryDefaults::new(), false)
+    }
+}
+
+/// Reads the platform's persisted model role defaults (`/data/ai/model_defaults.bin`).
+///
+/// Returns `(defaults, true)` only when `FILE_SYSTEM_READ` is held and the file
+/// deserializes cleanly; otherwise fails closed to unselected defaults and `false`.
+pub fn load_model_role_defaults() -> (interos_std::companion::ModelRegistryDefaults, bool) {
+    if interos_std::cap_lookup(interos_std::cap_type::FILE_SYSTEM_READ, 0).is_err() {
+        return (interos_std::companion::ModelRegistryDefaults::new(), false);
+    }
+    let Ok(fd) = interos_std::fs_open(
+        interos_std::companion::PATH_MODEL_DEFAULTS,
+        interos_std::FS_READ,
+    ) else {
+        return (interos_std::companion::ModelRegistryDefaults::new(), false);
+    };
+    let mut buf = [0u8; 256];
+    let read_res = interos_std::fs_read(fd, &mut buf);
+    let _ = interos_std::fs_close(fd);
+    match read_res {
+        Ok(n) if n > 0 => parse_model_role_defaults(&buf[..n.min(buf.len())]),
+        _ => (interos_std::companion::ModelRegistryDefaults::new(), false),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -824,5 +910,76 @@ mod tests {
         );
         assert!(byok_ready.ready);
         assert_eq!(byok_ready.label, "BYOK READY");
+    }
+
+    #[test]
+    fn parse_model_role_defaults_accepts_valid_mrdf_and_rejects_corrupt_bytes() {
+        let provisioned = interos_std::companion::ModelRegistryDefaults::with_provisioned();
+        let mut wire = [0u8; 256];
+        let len = provisioned.serialize(&mut wire).expect("serialize mrdf");
+        let (parsed, ok) = parse_model_role_defaults(&wire[..len]);
+        assert!(ok);
+        assert_eq!(
+            parsed
+                .get_binding(interos_std::companion::ModelRole::TextEmbedding)
+                .map(|b| b.model_id_str()),
+            Some("embeddinggemma-256")
+        );
+
+        let (bad, bad_ok) = parse_model_role_defaults(b"NOPE");
+        assert!(!bad_ok);
+        assert!(bad
+            .get_binding(interos_std::companion::ModelRole::TextGeneration)
+            .is_none());
+    }
+
+    #[test]
+    fn stage_for_provider_tracks_residency_without_false_positives() {
+        let raw = b"interos-model-registry\t1\n\
+            embeddinggemma-300m\tinstalled\tadmitted\t1024\t1111\t/data/models/embed.gguf\t\n\
+            qwen-0.5b\tinstalled\tadmitted\t2048\t2222\t/data/models/qwen.gguf\t\n";
+        let mut reg = ModelRegistry::parse(raw);
+        assert_eq!(
+            reg.stage_for_provider("embeddinggemma2"),
+            Some(ModelLifecycleStage::Installed)
+        );
+        assert_eq!(
+            reg.stage_for_provider("local-generative"),
+            Some(ModelLifecycleStage::Installed)
+        );
+        reg.apply_verb_outcome(crate::model_client::Verb::Load, Some("qwen-0.5b"), true);
+        assert_eq!(
+            reg.stage_for_provider("local-generative"),
+            Some(ModelLifecycleStage::Ready)
+        );
+        assert_eq!(
+            reg.stage_for_provider("embeddinggemma2"),
+            Some(ModelLifecycleStage::Installed)
+        );
+    }
+
+    #[test]
+    fn failed_verb_outcome_preserves_state_and_non_installed_refresh_clears_residency() {
+        let raw = b"interos-model-registry\t1\n\
+            alpha\tinstalled\tadmitted\t1024\t1111\t/data/models/alpha.gguf\t\n";
+        let mut reg = ModelRegistry::parse(raw);
+
+        // Failed Load must NOT mark the model as Ready.
+        reg.apply_verb_outcome(crate::model_client::Verb::Load, Some("alpha"), false);
+        assert_eq!(reg.stage_at(0), ModelLifecycleStage::Installed);
+
+        // Successful Load followed by failed Unload keeps Ready.
+        reg.apply_verb_outcome(crate::model_client::Verb::Load, Some("alpha"), true);
+        assert_eq!(reg.stage_at(0), ModelLifecycleStage::Ready);
+        reg.apply_verb_outcome(crate::model_client::Verb::Unload, Some("alpha"), false);
+        assert_eq!(reg.stage_at(0), ModelLifecycleStage::Ready);
+
+        // Refreshing when device reports Mismatched must drop Ready residency.
+        let mismatched = ModelRegistry::parse(
+            b"interos-model-registry\t1\n\
+            alpha\tmismatched\tadmitted\t1024\t1111\t/data/models/alpha.gguf\tbad hash\n",
+        );
+        reg.refresh_preserving_residency(mismatched);
+        assert_eq!(reg.stage_at(0), ModelLifecycleStage::Mismatched);
     }
 }

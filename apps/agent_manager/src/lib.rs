@@ -26,7 +26,9 @@ pub use interos_std::ai::MatryoshkaDim;
 
 pub mod keyboard;
 pub mod model_client;
+pub mod rag;
 pub mod registry;
+pub mod voice;
 
 /// The vector dimension the agent manager uses when the platform holds none.
 ///
@@ -3062,7 +3064,7 @@ pub struct CapabilityGrant {
 /// capabilities that matter to a supervisor is a property of the role, and
 /// the *grants* are a property of this installation. Mixing the two is how
 /// a list of permissions starts reading like a list of wishes.
-const CAPABILITY_TABLE: [CapabilityGrant; 13] = [
+const CAPABILITY_TABLE: [CapabilityGrant; 18] = [
     CapabilityGrant {
         cap_type: interos_std::cap_type::FRAMEBUFFER_DIRECT,
         name: "Display",
@@ -3139,6 +3141,36 @@ const CAPABILITY_TABLE: [CapabilityGrant; 13] = [
         cap_type: TOOL_CAPABILITY_TYPE,
         name: "Agent task",
         allows: "run the bounded agent tools under the consent the kernel holds",
+        granted: false,
+    },
+    CapabilityGrant {
+        cap_type: interos_std::cap_type::INFERENCE_SERVICE,
+        name: "Inference service",
+        allows: "send inference, embedding and model requests to aid",
+        granted: false,
+    },
+    CapabilityGrant {
+        cap_type: interos_std::cap_type::SEARCH_SERVICE,
+        name: "Search service",
+        allows: "query semantic search and RAG retrieval on searchd",
+        granted: false,
+    },
+    CapabilityGrant {
+        cap_type: interos_std::cap_type::VOICE_SERVICE,
+        name: "Voice service",
+        allows: "invoke Whisper ASR and Kokoro TTS speech pipelines on voiced",
+        granted: false,
+    },
+    CapabilityGrant {
+        cap_type: interos_std::cap_type::AUDIO_CAPTURE,
+        name: "Audio capture",
+        allows: "read microphone PCM16 frames for voice input",
+        granted: false,
+    },
+    CapabilityGrant {
+        cap_type: interos_std::cap_type::AUDIO_STREAM,
+        name: "Audio stream",
+        allows: "open and write PCM audio playback streams",
         granted: false,
     },
 ];

@@ -63,8 +63,20 @@ use agent_manager::{
     REQUEST_HEADER_BYTES, SELF_TEST_DETAIL_MAX, SERVICE_ABI_MAX_ID, SIMILARITY_DEFAULT_Q15,
     TOOL_LABEL_MAX,     keyboard::{AgentKeyboard, KB_Y0, KB_Y1},
     model_client::{self, Verb},
-    registry::{ModelRegistry, RegistryState, RegistryStatus},
+    rag::{RagProbe, RagState},
+    registry::{
+        evaluate_provider_readiness, load_model_role_defaults, ByokCredentialState,
+        ModelLifecycleStage, ModelRegistry, ProviderExecutionKind, RegistryStatus,
+        SpeechPipelineStatus,
+    },
+    voice::{VoiceEndpointState, VoiceProbe},
 };
+
+const MODEL_CANCEL_ACTION: i8 = 48;
+const RUNTIME_VOICE_ASR_ACTION: i8 = 1;
+const RUNTIME_VOICE_TTS_ACTION: i8 = 2;
+const SEARCH_RUN_RAG_ACTION: i8 = 1;
+const SEARCH_REFRESH_CORPUS_ACTION: i8 = 2;
 
 // -----------------------------------------------------------------------------
 // The screen
@@ -1158,6 +1170,10 @@ pub enum Action {
     CancelStream,
     /// Ask the platform to embed the text in the composer.
     ProbeEmbed,
+    /// Probe Whisper ASR status via `voiced`.
+    ProbeVoiceAsr,
+    /// Probe Kokoro TTS status via `voiced`.
+    ProbeVoiceTts,
     /// Empty the conversation and the prompt.
     ClearChat,
     /// Go to the conversation.
@@ -1308,6 +1324,10 @@ pub struct AgentManagerApp {
     /// request waits here until the exchange in flight is over, and then it
     /// goes out with the text the composer holds at that moment.
     pub probe_pending: bool,
+    /// Measured voice/audio service state, capability handles, and ASR/TTS probes.
+    pub voice: VoiceProbe,
+    /// Interactive RAG search & corpus probe against `searchd`.
+    pub rag_probe: RagProbe,
     /// On-screen virtual keyboard for touch prompt typing.
     pub keyboard: AgentKeyboard,
 }
@@ -1339,9 +1359,16 @@ impl AgentManagerApp {
     pub fn new() -> Self {
         let pref_idx = load_saved_provider().unwrap_or(0);
         let authority = ToolAuthority::probe();
+        let device = DeviceState::measure();
+        let voice = VoiceProbe::measure(&device.services);
+        let mut rag_probe = RagProbe::new();
+        rag_probe.refresh_snapshot(
+            &device.services,
+            std::cap_lookup(std::cap_type::SEARCH_SERVICE, 0).is_ok(),
+        );
         let mut app = Self {
             surface: Surface::Models,
-            device: DeviceState::measure(),
+            device,
             registry: ModelRegistry::measure(),
             grants: probe_capability_grants(),
             search: SearchConfiguration::measure(),
@@ -1384,6 +1411,8 @@ impl AgentManagerApp {
             clock_ok: false,
             probe: EmbedProbe::new(),
             probe_pending: false,
+            voice,
+            rag_probe,
             keyboard: AgentKeyboard::new(),
         };
         let _ = agent_manager::restore_transcript(
@@ -1433,11 +1462,26 @@ impl AgentManagerApp {
     /// Re-measures everything the app reports and rebuilds the body.
     pub fn refresh(&mut self) {
         self.device = DeviceState::measure();
-        self.registry = ModelRegistry::measure();
+        self.registry.refresh_preserving_residency(ModelRegistry::measure());
+        if self.registry.count == 0 {
+            self.selected_model = 0;
+        } else if self.selected_model >= self.registry.count {
+            self.selected_model = self.registry.count - 1;
+        }
         self.storage_bytes = std::storage_query().ok();
         self.grants = probe_capability_grants();
         self.search = SearchConfiguration::measure();
         self.diagnostics = RuntimeDiagnostics::measure();
+        self.voice.refresh_snapshot(
+            &self.device.services,
+            std::audio::voice_service_handle().is_ok(),
+            std::audio::audio_capture_handle().is_ok(),
+            std::audio::audio_stream_handle().is_ok(),
+        );
+        self.rag_probe.refresh_snapshot(
+            &self.device.services,
+            std::cap_lookup(std::cap_type::SEARCH_SERVICE, 0).is_ok(),
+        );
         let authority = ToolAuthority::probe();
         self.tool_authority = authority;
         self.agent_tools = [
@@ -1838,6 +1882,7 @@ impl AgentManagerApp {
             self.set_action(b"The platform refused the install.", Tone::Unavailable);
         }
         self.device = DeviceState::measure();
+        self.registry.refresh_preserving_residency(ModelRegistry::measure());
         self.rebuild();
         true
     }
@@ -1877,11 +1922,16 @@ impl AgentManagerApp {
         self.rebuild();
     }
 
-    /// Asks the platform to perform the verb the tapped row carries.
+    /// Asks the platform to perform the verb the tapped row carries, or cancels
+    /// an in-flight wait when that verb is tapped again.
     pub fn run_model_verb(&mut self, index: i8) {
         let Some(verb) = Verb::ALL.get(index as usize).copied() else {
             return;
         };
+        if self.model_verb == Some(verb) {
+            self.cancel_model_verb();
+            return;
+        }
         let mut id_buf = [0u8; std::ai::MODEL_REQUEST_ID_BYTES];
         let id = if verb.names_model() {
             match self.selected_model_id(&mut id_buf) {
@@ -1901,12 +1951,49 @@ impl AgentManagerApp {
         self.request_model_verb(verb, id);
     }
 
+    /// Cancels an in-flight model verb wait and notifies the inference service.
+    pub fn cancel_model_verb(&mut self) {
+        if self.model_verb.is_none() && self.model_deadline == 0 {
+            self.set_action(b"MODEL: no model request is currently waiting.", Tone::Muted);
+            self.rebuild();
+            return;
+        }
+        self.model_verb = None;
+        self.model_deadline = 0;
+        let sent = std::ipc_send(
+            std::ai::SERVICE_INFERENCE_TASK_ID,
+            std::ai::MSG_TYPE_CANCEL,
+            b"CANC",
+        )
+        .is_ok();
+        if sent {
+            self.set_action(
+                b"Model wait cleared; cancellation requested.",
+                Tone::Plain,
+            );
+        } else {
+            self.set_action(
+                b"Model wait cleared; cancel request not sent.",
+                Tone::Unavailable,
+            );
+        }
+        self.rebuild();
+    }
+
     /// Asks the platform to perform one model verb on one model.
     ///
     /// WHY the platform's own verbs and not the app's own file handling: the
     /// model namespace is the platform's, and a file this app moved would be a
     /// file the platform never published.
     pub fn request_model_verb(&mut self, verb: Verb, id: Option<&str>) {
+        if self.model_verb.is_some() {
+            self.set_action(
+                b"MODEL: a request is already waiting; tap WAITING or Cancel first.",
+                Tone::Muted,
+            );
+            self.rebuild();
+            return;
+        }
         let request = match model_client::request(verb, id) {
             Some(request) => request,
             None => {
@@ -1918,6 +2005,13 @@ impl AgentManagerApp {
                 return;
             }
         };
+        self.device.services = ServiceRegistry::measure();
+        let availability = resolve_inference_service(&self.device.services);
+        if !availability.can_be_asked() {
+            self.set_action(availability.reason().as_bytes(), Tone::Unavailable);
+            self.rebuild();
+            return;
+        }
         if model_client::send(verb, id).is_err() {
             self.set_action(
                 b"MODEL: the inference service would not take the request.",
@@ -2079,7 +2173,26 @@ impl AgentManagerApp {
             self.set_action(b"The platform refused the model request.", Tone::Unavailable);
         }
         self.log_model_answer(verb, text);
-        self.registry = ModelRegistry::measure();
+        let fresh = ModelRegistry::measure();
+        self.registry.refresh_preserving_residency(fresh);
+        if let Some(v) = verb {
+            let id_str = self.model_request.id_str();
+            let target_id = if v.names_model() && !id_str.is_empty() {
+                Some(id_str)
+            } else {
+                None
+            };
+            self.registry.apply_verb_outcome(
+                v,
+                target_id,
+                status == std::ai::STATUS_SUCCESS,
+            );
+        }
+        if self.registry.count == 0 {
+            self.selected_model = 0;
+        } else if self.selected_model >= self.registry.count {
+            self.selected_model = self.registry.count - 1;
+        }
         self.rebuild();
         true
     }
@@ -2152,6 +2265,235 @@ impl AgentManagerApp {
             Tone::Unavailable,
         );
         self.rebuild();
+    }
+
+    /// Probes Whisper ASR pipeline status over `interos_std::audio` IPC.
+    pub fn probe_voice_asr(&mut self) {
+        self.device.services = ServiceRegistry::measure();
+        match self.voice.prepare_asr_probe(
+            &self.device.services,
+            std::audio::voice_service_handle(),
+            std::audio::audio_capture_handle(),
+            std::audio::audio_stream_handle(),
+        ) {
+            Err(err_state) => {
+                self.set_action(err_state.detail().as_bytes(), Tone::Unavailable);
+                self.rebuild();
+            }
+            Ok(req) => {
+                let now = std::get_ticks().unwrap_or(0);
+                if std::audio::send_voice_asr_request(&req).is_ok() {
+                    self.voice.mark_asr_sent(req.sequence, now, ANSWER_TIMEOUT_TICKS);
+                    self.set_action(b"Whisper ASR probe sent to voiced.", Tone::Accent);
+                } else {
+                    self.voice.mark_asr_send_failed();
+                    self.set_action(self.voice.asr.detail().as_bytes(), Tone::Unavailable);
+                }
+                self.rebuild();
+            }
+        }
+    }
+
+    /// Probes Kokoro TTS pipeline status over `interos_std::audio` IPC.
+    pub fn probe_voice_tts(&mut self) {
+        self.device.services = ServiceRegistry::measure();
+        match self.voice.prepare_tts_probe(
+            &self.device.services,
+            std::audio::voice_service_handle(),
+            std::audio::audio_capture_handle(),
+            std::audio::audio_stream_handle(),
+        ) {
+            Err(err_state) => {
+                self.set_action(err_state.detail().as_bytes(), Tone::Unavailable);
+                self.rebuild();
+            }
+            Ok(req) => {
+                let now = std::get_ticks().unwrap_or(0);
+                if std::audio::send_voice_tts_request(&req).is_ok() {
+                    self.voice.mark_tts_sent(req.sequence, now, ANSWER_TIMEOUT_TICKS);
+                    self.set_action(b"Kokoro TTS probe sent to voiced.", Tone::Accent);
+                } else {
+                    self.voice.mark_tts_send_failed();
+                    self.set_action(self.voice.tts.detail().as_bytes(), Tone::Unavailable);
+                }
+                self.rebuild();
+            }
+        }
+    }
+
+    /// Polls the mailbox for `voiced` ASR/VAD/TTS replies or expires timed-out waits.
+    pub fn step_voice_reply(&mut self) -> bool {
+        if !self.voice.is_awaiting() {
+            return false;
+        }
+        let now = std::get_ticks().unwrap_or(0);
+        let mut rx = [0u8; 64];
+        for _ in 0..MAILBOX_DRAIN {
+            match std::ipc::receive_any(&mut rx) {
+                Ok((_, std::audio::MSG_TYPE_VOICE_ASR | std::audio::MSG_TYPE_VOICE_VAD, len)) => {
+                    if self.voice.record_asr_reply(&rx[..len], now) {
+                        let tone = voice_endpoint_tone(self.voice.asr);
+                        self.set_action(self.voice.asr.detail().as_bytes(), tone);
+                        self.rebuild();
+                        return true;
+                    }
+                }
+                Ok((_, std::audio::MSG_TYPE_VOICE_TTS, len)) => {
+                    if self.voice.record_tts_reply(&rx[..len], now) {
+                        let tone = voice_endpoint_tone(self.voice.tts);
+                        self.set_action(self.voice.tts.detail().as_bytes(), tone);
+                        self.rebuild();
+                        return true;
+                    }
+                }
+                Ok((_, std::ipc::MSG_INPUT_EVENT, _))
+                | Ok((_, std::ipc::MSG_WINDOW_FOCUSED, _)) => continue,
+                Ok(_) => break,
+                Err(_) => break,
+            }
+        }
+        if self.voice.expire_if_due(now) {
+            self.set_action(b"voiced sent no reply within wait.", Tone::Unavailable);
+            self.rebuild();
+            return true;
+        }
+        let _ = std::event_poll(
+            std::EVENT_IPC_MSG | std::EVENT_TOUCH_INPUT,
+            ANSWER_POLL_TICKS,
+        );
+        false
+    }
+
+    /// Sends a semantic search & RAG query to `searchd` (`SERVICE_SEARCH_TASK_ID`).
+    pub fn run_rag_search(&mut self) {
+        self.device.services = ServiceRegistry::measure();
+        let search_cap = std::cap_lookup(std::cap_type::SEARCH_SERVICE, 0).is_ok();
+        let mut query_buf = [0u8; CHAT_PROMPT_MAX];
+        let (query, from_composer) = if self.chat.prompt_is_empty() {
+            (SEARCH_PROBE_TERM, false)
+        } else {
+            let take = self.chat.prompt_text().len().min(CHAT_PROMPT_MAX);
+            query_buf[..take].copy_from_slice(&self.chat.prompt_text()[..take]);
+            (&query_buf[..take], true)
+        };
+        let mut req_buf = [0u8; MAILBOX_PAYLOAD_MAX];
+        let len = match self.rag_probe.prepare_request(
+            &self.device.services,
+            search_cap,
+            query,
+            from_composer,
+            &self.search,
+            &mut req_buf,
+        ) {
+            Ok(len) => len,
+            Err(reason) => {
+                self.set_action(reason.as_bytes(), Tone::Unavailable);
+                self.rebuild();
+                return;
+            }
+        };
+        self.discard_stale_search_replies();
+        let t0 = std::get_ticks().unwrap_or(0);
+        let sent = std::ipc_send(
+            std::ai::SERVICE_SEARCH_TASK_ID,
+            std::ai::MSG_TYPE_SEARCH,
+            &req_buf[..len],
+        );
+        let t1 = std::get_ticks().unwrap_or(t0);
+        if sent.is_err() {
+            self.rag_probe
+                .mark_unavailable("searchd would not take the retrieval request.");
+            self.set_action(self.rag_probe.reason.as_bytes(), Tone::Unavailable);
+            self.rebuild();
+            return;
+        }
+        self.rag_probe
+            .mark_sent(t0, t1.saturating_sub(t0), ANSWER_TIMEOUT_TICKS);
+        self.set_action(b"RAG search sent to searchd: waiting for reply.", Tone::Accent);
+        self.rebuild();
+    }
+
+    /// Re-reads search configuration and sources, then queries `searchd` so
+    /// corpus state and index status are refreshed from the service.
+    pub fn refresh_rag_corpus(&mut self) {
+        self.search = SearchConfiguration::measure();
+        self.run_rag_search();
+    }
+
+    fn discard_stale_search_replies(&mut self) {
+        let mut rx = [0u8; MAILBOX_PAYLOAD_MAX];
+        for _ in 0..MAILBOX_DRAIN {
+            match std::ipc::receive_any(&mut rx) {
+                Err(_) => break,
+                Ok((_, std::ai::MSG_TYPE_SEARCH, _)) => continue,
+                Ok((_, std::ai::MSG_TYPE_SEARCH_CHUNK, _)) => continue,
+                Ok((_, std::ipc::MSG_INPUT_EVENT, _)) => continue,
+                Ok((_, std::ipc::MSG_WINDOW_FOCUSED, _)) => continue,
+                Ok(_) => break,
+            }
+        }
+    }
+
+    /// Polls for a `MSG_TYPE_SEARCH` or `MSG_TYPE_SEARCH_CHUNK` reply from `searchd`.
+    pub fn step_search_reply(&mut self) -> bool {
+        if !self.rag_probe.is_awaiting() {
+            return false;
+        }
+        let now = std::get_ticks().unwrap_or(0);
+        let mut doc_buf = [0u8; 1024];
+        for _ in 0..MAILBOX_DRAIN {
+            match std::ipc::receive_any(&mut doc_buf) {
+                Ok((_, std::ai::MSG_TYPE_SEARCH, len)) => {
+                    let ok = self.rag_probe.record_reply(&doc_buf[..len], now);
+                    self.set_action(
+                        self.rag_probe.reason.as_bytes(),
+                        if ok && self.rag_probe.hit_count > 0 {
+                            Tone::Good
+                        } else {
+                            Tone::Unavailable
+                        },
+                    );
+                    self.rebuild();
+                    return true;
+                }
+                Ok((_, std::ai::MSG_TYPE_SEARCH_CHUNK, len)) => {
+                    let mut notice_bytes = [0u8; std::ai::AiStreamNotice::WIRE_LEN];
+                    let take = len.min(notice_bytes.len());
+                    notice_bytes[..take].copy_from_slice(&doc_buf[..take]);
+                    let frame_len = streamed_search_frame(&notice_bytes, &mut doc_buf);
+                    let ok = self.rag_probe.record_reply(&doc_buf[..frame_len], now);
+                    self.set_action(
+                        self.rag_probe.reason.as_bytes(),
+                        if ok && self.rag_probe.hit_count > 0 {
+                            Tone::Good
+                        } else {
+                            Tone::Unavailable
+                        },
+                    );
+                    self.rebuild();
+                    return true;
+                }
+                Ok((_, std::ipc::MSG_INPUT_EVENT, _))
+                | Ok((_, std::ipc::MSG_WINDOW_FOCUSED, _)) => continue,
+                Ok((_, std::ai::MSG_TYPE_EMBED, len)) => {
+                    self.take_embedding_reply(&doc_buf[..len]);
+                    continue;
+                }
+                Ok(_) => break,
+                Err(_) => break,
+            }
+        }
+        if now >= self.rag_probe.deadline {
+            self.rag_probe.report_no_reply(now);
+            self.set_action(self.rag_probe.reason.as_bytes(), Tone::Unavailable);
+            self.rebuild();
+            return true;
+        }
+        let _ = std::event_poll(
+            std::EVENT_IPC_MSG | std::EVENT_SHM_READABLE | std::EVENT_TOUCH_INPUT,
+            ANSWER_POLL_TICKS,
+        );
+        false
     }
 
     /// Asks the platform to remove the selected provider's package.
@@ -2691,12 +3033,13 @@ impl AgentManagerApp {
         } else {
             for index in 0..self.registry.count {
                 let model = self.registry.models[index];
+                let stage = self.registry.stage_at(index);
                 // WHY the row is selectable: the verbs below act on one model,
                 // and the row is how the person says which one.
                 self.add_selectable_chip(
                     model.id_str().as_bytes(),
-                    model.state.as_str().as_bytes(),
-                    registry_state_tone(model.state),
+                    stage.as_str().as_bytes(),
+                    lifecycle_stage_tone(stage),
                     model_client::MODEL_ROW_ACTION_BASE + index as i8,
                 );
                 let reason = model.reason_str();
@@ -2712,27 +3055,56 @@ impl AgentManagerApp {
 
         self.begin_card(b"Model management", Tone::Plain);
         let mut id_buf = [0u8; std::ai::MODEL_REQUEST_ID_BYTES];
-        match self.selected_model_id(&mut id_buf) {
+        let selected_stage = match self.selected_model_id(&mut id_buf) {
             Some(len) => {
                 self.add_line(b"Model", &id_buf[..len], Tone::Accent);
-                let state = self.registry.models[self.selected_model].state;
+                let stage = self.registry.stage_at(self.selected_model);
                 self.add_chip(
-                    b"Device state",
-                    state.as_str().as_bytes(),
-                    registry_state_tone(state),
+                    b"Lifecycle stage",
+                    stage.as_str().as_bytes(),
+                    lifecycle_stage_tone(stage),
                 );
+                Some(stage)
             }
-            None => self.add_wide(
-                b"No model is selected: tap a row of the registry above.",
-                Tone::Muted,
-            ),
-        }
+            None => {
+                self.add_wide(
+                    b"No model is selected: tap a row of the registry above.",
+                    Tone::Muted,
+                );
+                None
+            }
+        };
         for (index, verb) in Verb::ALL.iter().enumerate() {
+            let waiting = self.model_verb == Some(*verb);
+            let badge = if waiting {
+                "WAITING"
+            } else if let Some(stage) = selected_stage {
+                stage.verb_badge(*verb)
+            } else {
+                "ASK"
+            };
+            let tone = if waiting {
+                Tone::Accent
+            } else if badge == "DONE" || (selected_stage.is_some_and(|s| s.is_resident()) && *verb == Verb::Load) {
+                Tone::Good
+            } else if badge == "N/A" {
+                Tone::Muted
+            } else {
+                Tone::Plain
+            };
             self.add_selectable_chip(
                 verb.label().as_bytes(),
-                b"ASK",
-                Tone::Plain,
+                badge.as_bytes(),
+                tone,
                 model_client::MODEL_VERB_ACTION_BASE + index as i8,
+            );
+        }
+        if let Some(active_verb) = self.model_verb {
+            self.add_selectable_chip(
+                b"Cancel in-flight request",
+                active_verb.label().as_bytes(),
+                Tone::Unavailable,
+                MODEL_CANCEL_ACTION,
             );
         }
         self.add_wide(
@@ -2815,9 +3187,29 @@ impl AgentManagerApp {
                 },
             );
         }
+        let readiness = evaluate_provider_readiness(
+            ProviderExecutionKind::LocalNative,
+            self.registry.stage_for_provider(selected.id()),
+            ByokCredentialState::Unconfigured,
+            false,
+        );
+        self.add_chip(
+            b"Execution",
+            readiness.label.as_bytes(),
+            if readiness.is_usable() {
+                Tone::Good
+            } else {
+                Tone::Muted
+            },
+        );
 
         self.begin_card(b"Model Role Defaults", Tone::Plain);
-        let defaults = interos_std::companion::ModelRegistryDefaults::new();
+        let (defaults, defaults_loaded) = load_model_role_defaults();
+        self.add_chip(
+            b"Defaults store",
+            if defaults_loaded { b"DEVICE" } else { b"UNSET" },
+            if defaults_loaded { Tone::Good } else { Tone::Muted },
+        );
         for role in interos_std::companion::ModelRole::ALL.iter() {
             let label = if let Some(b) = defaults.get_binding(*role) {
                 if b.model_id_len == 0 || b.model_id_str().is_empty() {
@@ -3058,6 +3450,65 @@ impl AgentManagerApp {
                 Tone::Plain
             },
         );
+
+        let speech = self.registry.speech_readiness();
+        self.begin_card(b"Voice & speech (voiced)", Tone::Plain);
+        self.add_chip(
+            b"Voice service",
+            VoiceProbe::service_label(self.voice.registry_ok, self.voice.voice_service).as_bytes(),
+            self.voice
+                .voice_service
+                .map(service_tone)
+                .unwrap_or(Tone::Unavailable),
+        );
+        self.add_chip(
+            b"Audio service",
+            VoiceProbe::service_label(self.voice.registry_ok, self.voice.audio_service).as_bytes(),
+            self.voice
+                .audio_service
+                .map(service_tone)
+                .unwrap_or(Tone::Unavailable),
+        );
+        self.add_chip(
+            b"VoiceService cap",
+            if self.voice.voice_cap_held {
+                b"GRANTED"
+            } else {
+                b"NOT GRANTED"
+            },
+            if self.voice.voice_cap_held {
+                Tone::Good
+            } else {
+                Tone::Bad
+            },
+        );
+        self.add_chip(
+            b"Whisper ASR model",
+            speech.asr.as_str().as_bytes(),
+            speech_pipeline_tone(speech.asr),
+        );
+        self.add_selectable_chip(
+            b"Probe Whisper ASR",
+            self.voice.asr.chip_label().as_bytes(),
+            voice_endpoint_tone(self.voice.asr),
+            RUNTIME_VOICE_ASR_ACTION,
+        );
+        self.add_chip(
+            b"Kokoro TTS model",
+            speech.tts.as_str().as_bytes(),
+            speech_pipeline_tone(speech.tts),
+        );
+        self.add_selectable_chip(
+            b"Probe Kokoro TTS",
+            self.voice.tts.chip_label().as_bytes(),
+            voice_endpoint_tone(self.voice.tts),
+            RUNTIME_VOICE_TTS_ACTION,
+        );
+        if self.voice.asr != VoiceEndpointState::Idle {
+            self.add_wide(self.voice.asr.detail().as_bytes(), Tone::Muted);
+        } else if self.voice.tts != VoiceEndpointState::Idle {
+            self.add_wide(self.voice.tts.detail().as_bytes(), Tone::Muted);
+        }
     }
 
     /// Builds the search configuration surface.
@@ -3204,130 +3655,82 @@ impl AgentManagerApp {
         );
 
         self.begin_card(b"Document retrieval", Tone::Plain);
-        // WHY the term is printed before the answers: this card asks the
-        // platform one fixed question of its own choosing, and a list of hits
-        // under a heading that does not say what was asked reads as retrieval
-        // over whatever the person in front of the screen had in mind.
-        self.add_line(b"Query sent", SEARCH_PROBE_TERM, Tone::Plain);
-        let _ = std::ipc_send(
-            std::ai::SERVICE_INFERENCE_TASK_ID,
-            std::ai::MSG_TYPE_SEARCH,
-            SEARCH_PROBE_TERM,
+        self.add_chip(
+            b"Search service",
+            self.rag_probe.service_label().as_bytes(),
+            self.rag_probe
+                .search_service
+                .map(service_tone)
+                .unwrap_or(Tone::Unavailable),
         );
-        let mut doc_buf = [0u8; 1024];
-        let mut shown = 0;
-        // WHY the reply is taken by message type: the mailbox also holds the
-        // kernel's copy of every input event dispatched to this window, and the
-        // first message in the queue is not necessarily the one this card asked
-        // for. A touch read as a search reply paints a coordinate as a document.
-        let mut reply_len = 0usize;
-        for _ in 0..MAILBOX_DRAIN {
-            match std::ipc::receive_any(&mut doc_buf) {
-                Ok((_, std::ai::MSG_TYPE_SEARCH, len)) => {
-                    reply_len = len;
-                    break;
-                }
-                Ok((_, std::ai::MSG_TYPE_SEARCH_CHUNK, len)) => {
-                    // WHY the notice is copied before the frame is read: the
-                    // frame lands in the same buffer the mailbox message was
-                    // received into, and the channel is only named inside it.
-                    let mut notice_bytes = [0u8; std::ai::AiStreamNotice::WIRE_LEN];
-                    let take = len.min(notice_bytes.len());
-                    notice_bytes[..take].copy_from_slice(&doc_buf[..take]);
-                    reply_len = streamed_search_frame(&notice_bytes, &mut doc_buf);
-                    break;
-                }
-                Ok((_, std::ipc::MSG_INPUT_EVENT, _))
-                | Ok((_, std::ipc::MSG_WINDOW_FOCUSED, _)) => continue,
-                Ok((_, std::ai::MSG_TYPE_EMBED, len)) => {
-                    // WHY the probe is read here and the drain carries on: this
-                    // card is built while an embedding reply may be the next
-                    // message in the queue, and a drain that stopped at a message
-                    // of another type would lose the reply and the search answer
-                    // with it. Reading it here is what keeps the probe's answer
-                    // from vanishing between the platform sending it and the
-                    // screen being built.
-                    self.take_embedding_reply(&doc_buf[..len]);
-                    continue;
-                }
-                _ => break,
-            }
-        }
-        let n = reply_len;
-        if n > 0 {
-            let resp_hdr_len = core::mem::size_of::<std::ai::AiInferenceResponse>();
-            let hit_hdr_len = core::mem::size_of::<std::ai::AiSearchHit>();
-            if n >= resp_hdr_len + hit_hdr_len {
-                let resp = unsafe {
-                    core::ptr::read_unaligned(doc_buf.as_ptr() as *const std::ai::AiInferenceResponse)
-                };
-                if resp.status == std::ai::STATUS_SUCCESS && resp.output_dim > 0 {
-                    let mut cursor = resp_hdr_len;
-                    let hits_count = resp.output_dim as usize;
-                    for _ in 0..hits_count {
-                        if cursor + hit_hdr_len > n || shown >= 3 {
-                            break;
-                        }
-                        let hit = unsafe {
-                            core::ptr::read_unaligned(doc_buf.as_ptr().add(cursor) as *const std::ai::AiSearchHit)
-                        };
-                        cursor += hit_hdr_len;
-                        let path_len = hit.path_len as usize;
-                        let snip_len = hit.snippet_len as usize;
-                        if cursor + path_len + snip_len > n {
-                            break;
-                        }
-                        let path_bytes = &doc_buf[cursor..cursor + path_len];
-                        cursor += path_len;
-                        let snippet_bytes = &doc_buf[cursor..cursor + snip_len];
-                        cursor += snip_len;
-
-                        let path_or_snippet = if !path_bytes.is_empty() {
-                            path_bytes
-                        } else {
-                            snippet_bytes
-                        };
-                        self.add_line(b"Ranked result", path_or_snippet, Tone::Plain);
-                        self.add_chip(
-                            b"Attribution",
-                            if hit.is_neural != 0 {
-                                b"[Neural RAG]"
-                            } else {
-                                b"[Lexical RAG]"
-                            },
-                            Tone::Good,
-                        );
-                        shown += 1;
-                    }
-                }
-            }
-        }
-        if shown == 0 {
-            // WHY the file listing is gone: this arm used to run `fs_list` on
-            // `/storage` and repaint every name it got back as a `Ranked
-            // result` wearing the service's own `[Lexical RAG]` attribution.
-            // A directory listing is not a ranking: nothing scored those names,
-            // nothing retrieved them for the query above, and the attribution
-            // chip credited them to a retrieval path that had never seen them.
-            // The line now says which of the two things that can actually have
-            // happened -- the service answered with no hits, or it sent nothing
-            // this app could read -- and claims no result for either.
-            let mut line = [0u8; 160];
-            let mut n = 0;
-            if reply_len > 0 {
-                put(
-                    &mut line,
-                    &mut n,
-                    b"The retrieval service answered with no ranked document for the query above.",
-                );
+        self.add_chip(
+            b"SearchService cap",
+            if self.rag_probe.search_cap_held {
+                b"GRANTED"
             } else {
+                b"NOT GRANTED"
+            },
+            if self.rag_probe.search_cap_held {
+                Tone::Good
+            } else {
+                Tone::Bad
+            },
+        );
+        self.add_selectable_chip(
+            b"Run RAG search",
+            self.rag_probe.state.chip_label().as_bytes(),
+            rag_state_tone(self.rag_probe.state),
+            SEARCH_RUN_RAG_ACTION,
+        );
+        self.add_selectable_chip(
+            b"Refresh corpus & config",
+            if self.rag_probe.is_awaiting() {
+                b"WAITING"
+            } else {
+                b"ASK"
+            },
+            if self.rag_probe.is_awaiting() {
+                Tone::Accent
+            } else {
+                Tone::Plain
+            },
+            SEARCH_REFRESH_CORPUS_ACTION,
+        );
+        let rag = self.rag_probe;
+        if rag.query_len > 0 {
+            let mut qbuf = [0u8; 48];
+            let qbytes = rag.query_bytes();
+            let qlen = qbytes.len().min(qbuf.len());
+            qbuf[..qlen].copy_from_slice(&qbytes[..qlen]);
+            self.add_line(b"Query sent", &qbuf[..qlen], Tone::Plain);
+        }
+        if rag.state == RagState::Answered && rag.hit_count > 0 {
+            for idx in 0..rag.hit_count as usize {
+                let hit = rag.hits[idx];
+                self.add_line(b"Ranked result", hit.label_bytes(), Tone::Plain);
+                let mut attr = [0u8; 32];
+                let mut an = 0;
                 put(
-                    &mut line,
-                    &mut n,
-                    b"No retrieval reply reached this app, so it shows no results.",
+                    &mut attr,
+                    &mut an,
+                    if hit.is_neural {
+                        b"[Neural RAG] "
+                    } else {
+                        b"[Lexical RAG] "
+                    },
                 );
+                an += format_u32(hit.confidence_percent as u32, &mut attr[an..]);
+                put(&mut attr, &mut an, b"%");
+                self.add_chip(b"Attribution", &attr[..an], Tone::Good);
             }
-            self.add_wide(&line[..n], Tone::Unavailable);
+        } else {
+            self.add_wide(
+                rag.reason.as_bytes(),
+                match rag.state {
+                    RagState::Idle | RagState::Awaiting => Tone::Muted,
+                    _ => Tone::Unavailable,
+                },
+            );
         }
 
         // WHY the probe is the card this surface ends on: everything above is what
@@ -4387,14 +4790,14 @@ impl AgentManagerApp {
                     enabled: true,
                 },
                 ActionButton {
-                    label: "",
-                    action: Action::Refresh,
-                    enabled: false,
+                    label: "PROBE ASR",
+                    action: Action::ProbeVoiceAsr,
+                    enabled: true,
                 },
                 ActionButton {
-                    label: "",
-                    action: Action::Refresh,
-                    enabled: false,
+                    label: "PROBE TTS",
+                    action: Action::ProbeVoiceTts,
+                    enabled: true,
                 },
             ],
             Surface::Search => [
@@ -4621,18 +5024,46 @@ fn registry_tone(status: agent_manager::registry::RegistryStatus) -> Tone {
     }
 }
 
-/// The tone for one model's registry state.
-///
-/// WHY a mismatched file is unavailable ink and a refused model is muted: the
-/// first is a problem the person can fix by re-importing, and the second is
-/// the platform's own standing decision.
-fn registry_state_tone(state: RegistryState) -> Tone {
+fn lifecycle_stage_tone(stage: ModelLifecycleStage) -> Tone {
+    if stage.is_resident() || stage == ModelLifecycleStage::Installed || stage == ModelLifecycleStage::Verified {
+        Tone::Good
+    } else if stage.is_problem() {
+        Tone::Unavailable
+    } else {
+        Tone::Muted
+    }
+}
+
+fn speech_pipeline_tone(status: SpeechPipelineStatus) -> Tone {
+    if status.is_active() {
+        Tone::Good
+    } else if status.is_on_device() {
+        Tone::Plain
+    } else if matches!(status, SpeechPipelineStatus::Refused | SpeechPipelineStatus::Mismatched) {
+        Tone::Unavailable
+    } else {
+        Tone::Muted
+    }
+}
+
+fn voice_endpoint_tone(state: VoiceEndpointState) -> Tone {
     match state {
-        RegistryState::Installed => Tone::Good,
-        RegistryState::Absent => Tone::Muted,
-        RegistryState::Refused => Tone::Muted,
-        RegistryState::Present => Tone::Muted,
-        RegistryState::Mismatched => Tone::Unavailable,
+        VoiceEndpointState::Idle => Tone::Plain,
+        VoiceEndpointState::Awaiting { .. } => Tone::Accent,
+        VoiceEndpointState::Responded { .. } => Tone::Good,
+        VoiceEndpointState::Denied { .. } => Tone::Bad,
+        VoiceEndpointState::Unavailable { .. }
+        | VoiceEndpointState::NoReply { .. }
+        | VoiceEndpointState::Unreadable { .. } => Tone::Unavailable,
+    }
+}
+
+fn rag_state_tone(state: RagState) -> Tone {
+    match state {
+        RagState::Idle => Tone::Plain,
+        RagState::Awaiting => Tone::Accent,
+        RagState::Answered => Tone::Good,
+        RagState::Unavailable | RagState::NoReply | RagState::Unreadable => Tone::Unavailable,
     }
 }
 
@@ -5928,6 +6359,8 @@ fn handle_tap(app: &mut AgentManagerApp, x: u32, y: u32) -> Tap {
             Action::CancelStream => app.cancel_streaming(),
             Action::Send => app.send_prompt(),
             Action::ProbeEmbed => app.run_embedding_probe(),
+            Action::ProbeVoiceAsr => app.probe_voice_asr(),
+            Action::ProbeVoiceTts => app.probe_voice_tts(),
             Action::ClearChat => app.clear_chat(),
             Action::OpenChat => {
                 app.surface = Surface::Chat;
@@ -5991,10 +6424,12 @@ fn handle_tap(app: &mut AgentManagerApp, x: u32, y: u32) -> Tap {
     if uy >= body_top() && uy < app.body_bottom() {
         if let Some(action) = hit_body(app, ux, uy) {
             if app.surface == Surface::Models {
-                // WHY the ranges are checked in this order: the verb rows sit
+                // WHY the ranges are checked in this order: the cancel row and verb rows sit
                 // above the registry rows and the provider rows sit below both,
                 // so a tap is answered by the range it falls in.
-                if action >= model_client::MODEL_VERB_ACTION_BASE {
+                if action == MODEL_CANCEL_ACTION {
+                    app.cancel_model_verb();
+                } else if action >= model_client::MODEL_VERB_ACTION_BASE {
                     app.run_model_verb(action - model_client::MODEL_VERB_ACTION_BASE);
                 } else if action >= model_client::MODEL_ROW_ACTION_BASE {
                     app.select_registry_model(
@@ -6002,6 +6437,18 @@ fn handle_tap(app: &mut AgentManagerApp, x: u32, y: u32) -> Tap {
                     );
                 } else {
                     app.select_provider(action as usize);
+                }
+            } else if app.surface == Surface::Runtime {
+                match action {
+                    RUNTIME_VOICE_ASR_ACTION => app.probe_voice_asr(),
+                    RUNTIME_VOICE_TTS_ACTION => app.probe_voice_tts(),
+                    _ => {}
+                }
+            } else if app.surface == Surface::Search {
+                match action {
+                    SEARCH_RUN_RAG_ACTION => app.run_rag_search(),
+                    SEARCH_REFRESH_CORPUS_ACTION => app.refresh_rag_corpus(),
+                    _ => {}
                 }
             } else if app.surface == Surface::Test {
                 app.run_single_tool(action as usize);
@@ -6214,6 +6661,14 @@ pub extern "C" fn _start() -> ! {
             // platform's, and an app that painted its card before the reply landed
             // would say "nothing asked yet" while an answer was one poll away.
             if app.step_embedding_reply() {
+                dirty = Dirty::All;
+            }
+        } else if app.rag_probe.is_awaiting() {
+            if app.step_search_reply() {
+                dirty = Dirty::All;
+            }
+        } else if app.voice.is_awaiting() {
+            if app.step_voice_reply() {
                 dirty = Dirty::All;
             }
         } else if !handled {
