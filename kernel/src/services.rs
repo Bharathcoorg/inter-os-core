@@ -2149,5 +2149,71 @@ mod tests {
         assert!(!AI_SERVICES.contains(&ServiceId::Voice));
         assert!(!agents.contains(&ServiceId::Voice));
     }
+
+    #[test]
+    fn voice_capture_and_service_capabilities_are_exclusive_to_voice_service() {
+        let voice = capability_policy(ServiceId::Voice, TaskId(1)).expect("voice policy");
+        let capture = voice
+            .iter()
+            .find(|c| c.cap_type == CapabilityType::AudioCapture)
+            .expect("voiced must hold AudioCapture");
+        assert_eq!(capture.rights, Rights::READ | Rights::INVOKE);
+        assert_eq!(capture.object_id, 0);
+
+        let stream = voice
+            .iter()
+            .find(|c| c.cap_type == CapabilityType::AudioStream)
+            .expect("voiced must hold AudioStream");
+        assert_eq!(stream.rights, Rights::READ | Rights::WRITE);
+        assert_eq!(stream.object_id, 0);
+
+        let svc = voice
+            .iter()
+            .find(|c| c.cap_type == CapabilityType::VoiceService)
+            .expect("voiced must hold VoiceService");
+        assert_eq!(svc.rights, Rights::READ | Rights::WRITE | Rights::INVOKE);
+        assert_eq!(svc.object_id, 0);
+
+        let ipc_send = voice
+            .iter()
+            .find(|c| c.cap_type == CapabilityType::IpcSend)
+            .expect("voiced must hold IpcSend");
+        assert_eq!(ipc_send.rights, Rights::WRITE);
+        assert_eq!(ipc_send.object_id, 0);
+
+        let ipc_recv = voice
+            .iter()
+            .find(|c| c.cap_type == CapabilityType::IpcReceive)
+            .expect("voiced must hold IpcReceive");
+        assert_eq!(ipc_recv.rights, Rights::READ);
+        assert_eq!(ipc_recv.object_id, 0);
+
+        for raw in 0..SERVICE_SLOTS as u8 {
+            let Some(id) = ServiceId::from_u8(raw) else {
+                continue;
+            };
+            if id == ServiceId::Voice {
+                continue;
+            }
+            let Ok(policy) = capability_policy(id, TaskId(1)) else {
+                continue;
+            };
+            assert!(
+                !policy.iter().any(|c| c.cap_type == CapabilityType::AudioCapture),
+                "{:?} must not hold ambient AudioCapture authority",
+                id
+            );
+            assert!(
+                !policy.iter().any(|c| c.cap_type == CapabilityType::VoiceService),
+                "{:?} must not hold VoiceService authority",
+                id
+            );
+        }
+
+        let desc = descriptor(ServiceId::Voice);
+        assert_eq!(desc.restart, RestartPolicy::OnFailure);
+        assert!(!desc.critical);
+        assert!(desc.dependencies.is_empty());
+    }
 }
 

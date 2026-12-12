@@ -19,18 +19,20 @@ use crate::inference::speech::{
 use interos_std as std;
 #[cfg(target_os = "none")]
 use std::audio::{
-    authorize_audio_capture_sender, authorize_audio_stream_sender, authorize_voice_service_sender,
+    audio_capture_handle, authorize_audio_capture_sender, authorize_audio_stream_sender,
+    authorize_voice_service_sender, kernel_audio_capture_close, kernel_audio_capture_open,
+    kernel_audio_capture_read, kernel_audio_capture_status, map_capture_syscall_error,
 };
 use std::audio::{
     validate_audio_capture_request, validate_voice_asr_request, validate_voice_tts_request,
-    AudioCaptureOp, AudioCaptureRequest, AudioCaptureResponse, VoiceAsrRequest, VoiceAsrResponse,
-    VoiceOp, VoiceTtsRequest, VoiceTtsResponse, AC97_NATIVE_SAMPLE_RATE_HZ,
-    AUDIO_CAPTURE_INLINE_MAX_BYTES, KOKORO_SAMPLE_RATE_HZ, MSG_TYPE_AUDIO_CAPTURE,
-    MSG_TYPE_AUDIO_PLAYBACK, MSG_TYPE_VOICE_ASR, MSG_TYPE_VOICE_TTS, MSG_TYPE_VOICE_VAD,
-    NO_SHM_PIPE, SERVICE_VOICE, STATUS_ERROR, STATUS_INVALID_ARGUMENTS, STATUS_PERMISSION_DENIED,
-    STATUS_SUCCESS, STATUS_UNAVAILABLE, STATUS_UNSUPPORTED, VOICE_ASR_INLINE_TEXT_MAX,
-    VOICE_FLAG_CAPTURE_MIC, VOICE_FLAG_FLUSH, VOICE_FLAG_STREAM_TO_AC97, VOICE_FLAG_VAD_REQUIRED,
-    WHISPER_SAMPLE_RATE_HZ,
+    verify_explicit_handle, AudioCaptureOp, AudioCaptureRequest, AudioCaptureResponse,
+    VoiceAsrRequest, VoiceAsrResponse, VoiceOp, VoiceTtsRequest, VoiceTtsResponse,
+    AC97_NATIVE_SAMPLE_RATE_HZ, AUDIO_CAPTURE_INLINE_MAX_BYTES, KOKORO_SAMPLE_RATE_HZ,
+    MSG_TYPE_AUDIO_CAPTURE, MSG_TYPE_AUDIO_PLAYBACK, MSG_TYPE_VOICE_ASR, MSG_TYPE_VOICE_TTS,
+    MSG_TYPE_VOICE_VAD, NO_SHM_PIPE, SERVICE_VOICE, STATUS_ERROR, STATUS_INVALID_ARGUMENTS,
+    STATUS_PERMISSION_DENIED, STATUS_SUCCESS, STATUS_UNAVAILABLE, STATUS_UNSUPPORTED,
+    VOICE_ASR_INLINE_TEXT_MAX, VOICE_FLAG_CAPTURE_MIC, VOICE_FLAG_FLUSH,
+    VOICE_FLAG_STREAM_TO_AC97, VOICE_FLAG_VAD_REQUIRED, WHISPER_SAMPLE_RATE_HZ,
 };
 
 /// Bounded 16 kHz PCM16 scratch buffer capacity (640 samples = 40 ms).
@@ -142,11 +144,259 @@ pub trait VoicePlatform {
     fn on_tts_pcm16_chunk(&mut self, _sample_rate_hz: u32, _pcm16: &[i16]) {}
 }
 
+/// Bounded 48 kHz stereo PCM-in bounce chunk size (1920 frames = 40 ms = 640 samples at 16 kHz).
+const CAPTURE_BOUNCE_FRAMES: usize = 1920;
+const CAPTURE_BOUNCE_BYTES: usize = CAPTURE_BOUNCE_FRAMES * 4;
+
+trait KernelCaptureOps {
+    fn resolve_handle(&self) -> Result<u64, u32>;
+    fn status(&self, service_cap_handle: u64) -> Result<std::AudioCaptureStatus, u32>;
+    fn open(&mut self, service_cap_handle: u64) -> Result<u32, u32>;
+    fn read(&mut self, service_cap_handle: u64, out_pcm: &mut [u8]) -> Result<usize, u32>;
+    fn close(&mut self, service_cap_handle: u64) -> Result<(), u32>;
+}
+
+#[cfg(target_os = "none")]
+struct SyscallCaptureOps;
+
+#[cfg(target_os = "none")]
+impl KernelCaptureOps for SyscallCaptureOps {
+    fn resolve_handle(&self) -> Result<u64, u32> {
+        let handle = audio_capture_handle().map_err(map_capture_syscall_error)?;
+        if !verify_explicit_handle(handle) {
+            return Err(STATUS_PERMISSION_DENIED);
+        }
+        Ok(handle)
+    }
+
+    fn status(&self, service_cap_handle: u64) -> Result<std::AudioCaptureStatus, u32> {
+        kernel_audio_capture_status(service_cap_handle)
+    }
+
+    fn open(&mut self, service_cap_handle: u64) -> Result<u32, u32> {
+        kernel_audio_capture_open(service_cap_handle)
+    }
+
+    fn read(&mut self, service_cap_handle: u64, out_pcm: &mut [u8]) -> Result<usize, u32> {
+        kernel_audio_capture_read(service_cap_handle, out_pcm)
+    }
+
+    fn close(&mut self, service_cap_handle: u64) -> Result<(), u32> {
+        kernel_audio_capture_close(service_cap_handle)
+    }
+}
+
+#[cfg(not(target_os = "none"))]
+struct HostUnavailableCaptureOps;
+
+#[cfg(not(target_os = "none"))]
+impl KernelCaptureOps for HostUnavailableCaptureOps {
+    fn resolve_handle(&self) -> Result<u64, u32> {
+        Err(STATUS_UNAVAILABLE)
+    }
+
+    fn status(&self, _service_cap_handle: u64) -> Result<std::AudioCaptureStatus, u32> {
+        Err(STATUS_UNAVAILABLE)
+    }
+
+    fn open(&mut self, _service_cap_handle: u64) -> Result<u32, u32> {
+        Err(STATUS_UNAVAILABLE)
+    }
+
+    fn read(&mut self, _service_cap_handle: u64, _out_pcm: &mut [u8]) -> Result<usize, u32> {
+        Err(STATUS_UNAVAILABLE)
+    }
+
+    fn close(&mut self, _service_cap_handle: u64) -> Result<(), u32> {
+        Err(STATUS_UNAVAILABLE)
+    }
+}
+
+fn kernel_capture_available_with<O: KernelCaptureOps>(ops: &O) -> bool {
+    let Ok(service_handle) = ops.resolve_handle() else {
+        return false;
+    };
+    match ops.status(service_handle) {
+        Ok(status) => status.device_present,
+        Err(_) => false,
+    }
+}
+
+fn kernel_start_capture_with<O: KernelCaptureOps>(
+    ops: &mut O,
+    cap_handle: u64,
+    sample_rate_hz: u32,
+    channels: u8,
+) -> Result<(), u32> {
+    if !verify_explicit_handle(cap_handle) {
+        return Err(STATUS_PERMISSION_DENIED);
+    }
+    if (channels != 1 && channels != 2) || sample_rate_hz == 0 || sample_rate_hz > 192_000 {
+        return Err(STATUS_INVALID_ARGUMENTS);
+    }
+    let service_handle = ops.resolve_handle()?;
+    let status = ops.status(service_handle)?;
+    if !status.device_present {
+        return Err(STATUS_UNAVAILABLE);
+    }
+    ops.open(service_handle).map(|_| ())
+}
+
+fn kernel_stop_capture_with<O: KernelCaptureOps>(
+    ops: &mut O,
+    cap_handle: u64,
+) -> Result<(), u32> {
+    if !verify_explicit_handle(cap_handle) {
+        return Err(STATUS_PERMISSION_DENIED);
+    }
+    let service_handle = ops.resolve_handle()?;
+    ops.close(service_handle)
+}
+
+fn kernel_read_capture_pcm16_with<O: KernelCaptureOps>(
+    ops: &mut O,
+    cap_handle: u64,
+    sample_rate_hz: u32,
+    channels: u8,
+    out_pcm16: &mut [i16],
+) -> Result<usize, u32> {
+    if !verify_explicit_handle(cap_handle) {
+        return Err(STATUS_PERMISSION_DENIED);
+    }
+    if (channels != 1 && channels != 2) || sample_rate_hz == 0 || sample_rate_hz > 192_000 {
+        return Err(STATUS_INVALID_ARGUMENTS);
+    }
+    let ch = channels as usize;
+    let total_want_out_frames = out_pcm16.len() / ch;
+    if total_want_out_frames == 0 {
+        return Ok(0);
+    }
+    let service_handle = ops.resolve_handle()?;
+    let status = ops.status(service_handle)?;
+    if !status.device_present || !status.stream_open {
+        return Err(STATUS_UNAVAILABLE);
+    }
+
+    let mut raw_buf = [0u8; CAPTURE_BOUNCE_BYTES];
+    let mut written_samples = 0usize;
+    while written_samples / ch < total_want_out_frames {
+        let remaining_out_frames = total_want_out_frames - (written_samples / ch);
+        let want_in_frames = ((remaining_out_frames as u64)
+            .saturating_mul(AC97_NATIVE_SAMPLE_RATE_HZ as u64))
+        .div_ceil(sample_rate_hz as u64)
+        .min(CAPTURE_BOUNCE_FRAMES as u64) as usize;
+        if want_in_frames == 0 {
+            break;
+        }
+        let ask_bytes = want_in_frames * 4;
+        let read_bytes = match ops.read(service_handle, &mut raw_buf[..ask_bytes]) {
+            Ok(n) => n.min(ask_bytes),
+            Err(err) => {
+                if written_samples == 0 {
+                    return Err(err);
+                }
+                break;
+            }
+        };
+        let aligned_bytes = read_bytes - (read_bytes % 4);
+        if aligned_bytes == 0 {
+            break;
+        }
+        let produced = decode_48k_stereo_bytes_to_pcm16(
+            &raw_buf[..aligned_bytes],
+            sample_rate_hz,
+            channels,
+            &mut out_pcm16[written_samples..],
+        );
+        if produced == 0 {
+            break;
+        }
+        written_samples += produced;
+        if read_bytes < ask_bytes {
+            break;
+        }
+    }
+    Ok(written_samples)
+}
+
+#[inline]
+fn read_stereo_frame_i16(raw: &[u8], frame_idx: usize) -> (i16, i16) {
+    let off = frame_idx * 4;
+    let left = i16::from_le_bytes([raw[off], raw[off + 1]]);
+    let right = i16::from_le_bytes([raw[off + 2], raw[off + 3]]);
+    (left, right)
+}
+
+/// Converts captured AC'97 48 kHz stereo PCM16 bytes (`[L_lo, L_hi, R_lo, R_hi]`)
+/// into `out_pcm16` at `(sample_rate_hz, channels)` without heap allocation.
+pub fn decode_48k_stereo_bytes_to_pcm16(
+    raw_48k_stereo: &[u8],
+    sample_rate_hz: u32,
+    channels: u8,
+    out_pcm16: &mut [i16],
+) -> usize {
+    let in_frames = raw_48k_stereo.len() / 4;
+    if in_frames == 0 || sample_rate_hz == 0 || (channels != 1 && channels != 2) {
+        return 0;
+    }
+    let ch = channels as usize;
+    let max_out_frames = out_pcm16.len() / ch;
+    if max_out_frames == 0 {
+        return 0;
+    }
+
+    if sample_rate_hz == AC97_NATIVE_SAMPLE_RATE_HZ {
+        let frames = in_frames.min(max_out_frames);
+        if channels == 2 {
+            for i in 0..frames {
+                let (l, r) = read_stereo_frame_i16(raw_48k_stereo, i);
+                out_pcm16[i * 2] = l;
+                out_pcm16[i * 2 + 1] = r;
+            }
+        } else {
+            for i in 0..frames {
+                let (l, r) = read_stereo_frame_i16(raw_48k_stereo, i);
+                out_pcm16[i] = ((l as i32 + r as i32) / 2) as i16;
+            }
+        }
+        return frames * ch;
+    }
+
+    let expected = ((in_frames as u64) * (sample_rate_hz as u64)) / (AC97_NATIVE_SAMPLE_RATE_HZ as u64);
+    let out_frames = (expected as usize).min(max_out_frames);
+    if out_frames == 0 {
+        return 0;
+    }
+    let ratio = (AC97_NATIVE_SAMPLE_RATE_HZ as f32) / (sample_rate_hz as f32);
+    let max_idx = in_frames - 1;
+    for i in 0..out_frames {
+        let src_pos = (i as f32) * ratio;
+        let idx0 = (src_pos as usize).min(max_idx);
+        let idx1 = (idx0 + 1).min(max_idx);
+        let frac = src_pos - (idx0 as f32);
+        let (l0, r0) = read_stereo_frame_i16(raw_48k_stereo, idx0);
+        let (l1, r1) = read_stereo_frame_i16(raw_48k_stereo, idx1);
+        if channels == 1 {
+            let m0 = (l0 as f32 + r0 as f32) * 0.5f32;
+            let m1 = (l1 as f32 + r1 as f32) * 0.5f32;
+            let interp = m0 * (1.0f32 - frac) + m1 * frac;
+            out_pcm16[i] = interp.clamp(-32768.0f32, 32767.0f32) as i16;
+        } else {
+            let l = (l0 as f32) * (1.0f32 - frac) + (l1 as f32) * frac;
+            let r = (r0 as f32) * (1.0f32 - frac) + (r1 as f32) * frac;
+            out_pcm16[i * 2] = l.clamp(-32768.0f32, 32767.0f32) as i16;
+            out_pcm16[i * 2 + 1] = r.clamp(-32768.0f32, 32767.0f32) as i16;
+        }
+    }
+    out_frames * ch
+}
+
 /// Real kernel-backed `VoicePlatform` for `voiced` on InterOS.
 ///
-/// Respects the Platform Truth Contract: when no microphone capture syscall,
-/// AC'97 device, or provisioned Whisper/Kokoro runtime exists, every operation
-/// fails closed with `STATUS_UNAVAILABLE` and never fabricates audio or text.
+/// Respects the Platform Truth Contract: microphone capture is wired to
+/// `interos_std::audio::kernel_audio_capture_*` using `voiced`'s `AudioCapture`
+/// handle, and missing hardware, denied capabilities, or unprovisioned
+/// Whisper/Kokoro runtimes fail closed honestly without fabricating audio or text.
 pub struct KernelVoicePlatform;
 
 impl VoicePlatform for KernelVoicePlatform {
@@ -202,30 +452,76 @@ impl VoicePlatform for KernelVoicePlatform {
     }
 
     fn capture_available(&self) -> bool {
-        false
+        #[cfg(target_os = "none")]
+        {
+            kernel_capture_available_with(&SyscallCaptureOps)
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            kernel_capture_available_with(&HostUnavailableCaptureOps)
+        }
     }
 
     fn start_capture(
         &mut self,
-        _cap_handle: u64,
-        _sample_rate_hz: u32,
-        _channels: u8,
+        cap_handle: u64,
+        sample_rate_hz: u32,
+        channels: u8,
     ) -> Result<(), u32> {
-        Err(STATUS_UNAVAILABLE)
+        #[cfg(target_os = "none")]
+        {
+            let mut ops = SyscallCaptureOps;
+            kernel_start_capture_with(&mut ops, cap_handle, sample_rate_hz, channels)
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            let mut ops = HostUnavailableCaptureOps;
+            kernel_start_capture_with(&mut ops, cap_handle, sample_rate_hz, channels)
+        }
     }
 
-    fn stop_capture(&mut self, _cap_handle: u64) -> Result<(), u32> {
-        Err(STATUS_UNAVAILABLE)
+    fn stop_capture(&mut self, cap_handle: u64) -> Result<(), u32> {
+        #[cfg(target_os = "none")]
+        {
+            let mut ops = SyscallCaptureOps;
+            kernel_stop_capture_with(&mut ops, cap_handle)
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            let mut ops = HostUnavailableCaptureOps;
+            kernel_stop_capture_with(&mut ops, cap_handle)
+        }
     }
 
     fn read_capture_pcm16(
         &mut self,
-        _cap_handle: u64,
-        _sample_rate_hz: u32,
-        _channels: u8,
-        _out_pcm16: &mut [i16],
+        cap_handle: u64,
+        sample_rate_hz: u32,
+        channels: u8,
+        out_pcm16: &mut [i16],
     ) -> Result<usize, u32> {
-        Err(STATUS_UNAVAILABLE)
+        #[cfg(target_os = "none")]
+        {
+            let mut ops = SyscallCaptureOps;
+            kernel_read_capture_pcm16_with(
+                &mut ops,
+                cap_handle,
+                sample_rate_hz,
+                channels,
+                out_pcm16,
+            )
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            let mut ops = HostUnavailableCaptureOps;
+            kernel_read_capture_pcm16_with(
+                &mut ops,
+                cap_handle,
+                sample_rate_hz,
+                channels,
+                out_pcm16,
+            )
+        }
     }
 
     fn whisper_provisioned(&self) -> bool {
@@ -1731,6 +2027,28 @@ mod tests {
 
         // 5. Real KernelVoicePlatform fails closed on host without executing syscalls.
         let mut kernel_plat = KernelVoicePlatform;
+        assert!(!kernel_plat.capture_available());
+        assert_eq!(
+            kernel_plat.start_capture(0, WHISPER_SAMPLE_RATE_HZ, 1),
+            Err(STATUS_PERMISSION_DENIED)
+        );
+        assert_eq!(
+            kernel_plat.start_capture(capture_cap, WHISPER_SAMPLE_RATE_HZ, 1),
+            Err(STATUS_UNAVAILABLE)
+        );
+        let mut host_pcm = [0x5555i16; 16];
+        assert_eq!(
+            kernel_plat.read_capture_pcm16(0, WHISPER_SAMPLE_RATE_HZ, 1, &mut host_pcm),
+            Err(STATUS_PERMISSION_DENIED)
+        );
+        assert_eq!(
+            kernel_plat.read_capture_pcm16(capture_cap, WHISPER_SAMPLE_RATE_HZ, 1, &mut host_pcm),
+            Err(STATUS_UNAVAILABLE)
+        );
+        assert!(host_pcm.iter().all(|&s| s == 0x5555));
+        assert_eq!(kernel_plat.stop_capture(0), Err(STATUS_PERMISSION_DENIED));
+        assert_eq!(kernel_plat.stop_capture(capture_cap), Err(STATUS_UNAVAILABLE));
+
         let kernel_asr = handle_voice_asr_ipc(
             &mut state,
             &mut kernel_plat,
@@ -1740,5 +2058,510 @@ mod tests {
             &mut tx_buf,
         );
         assert_eq!(kernel_asr.status, STATUS_PERMISSION_DENIED);
+    }
+
+    struct FakeKernelCaptureOps {
+        handle_result: Result<u64, u32>,
+        device_present: bool,
+        stream_open: bool,
+        status_override_err: Option<u32>,
+        open_override_err: Option<u32>,
+        read_override_err: Option<u32>,
+        close_override_err: Option<u32>,
+        dma_48k_stereo: alloc::vec::Vec<u8>,
+        dma_cursor: usize,
+        open_calls: usize,
+        read_calls: usize,
+        close_calls: usize,
+    }
+
+    impl FakeKernelCaptureOps {
+        fn new(service_handle: u64) -> Self {
+            Self {
+                handle_result: Ok(service_handle),
+                device_present: false,
+                stream_open: false,
+                status_override_err: None,
+                open_override_err: None,
+                read_override_err: None,
+                close_override_err: None,
+                dma_48k_stereo: alloc::vec::Vec::new(),
+                dma_cursor: 0,
+                open_calls: 0,
+                read_calls: 0,
+                close_calls: 0,
+            }
+        }
+
+        fn push_48k_stereo_frames(&mut self, frames: &[(i16, i16)]) {
+            for &(l, r) in frames {
+                self.dma_48k_stereo.extend_from_slice(&l.to_le_bytes());
+                self.dma_48k_stereo.extend_from_slice(&r.to_le_bytes());
+            }
+        }
+    }
+
+    impl KernelCaptureOps for FakeKernelCaptureOps {
+        fn resolve_handle(&self) -> Result<u64, u32> {
+            self.handle_result
+        }
+
+        fn status(&self, service_cap_handle: u64) -> Result<std::AudioCaptureStatus, u32> {
+            if service_cap_handle == 0 {
+                return Err(STATUS_PERMISSION_DENIED);
+            }
+            if let Some(err) = self.status_override_err {
+                return Err(err);
+            }
+            if !self.device_present {
+                return Err(STATUS_UNAVAILABLE);
+            }
+            let queued = self.dma_48k_stereo.len().saturating_sub(self.dma_cursor) / 4;
+            Ok(std::AudioCaptureStatus {
+                device_present: self.device_present,
+                device_running: self.stream_open,
+                stream_open: self.stream_open,
+                frames_captured: (self.dma_48k_stereo.len() / 4) as u64,
+                frames_read: (self.dma_cursor / 4) as u64,
+                queued_frames: queued as u64,
+                overruns: 0,
+                capacity_frames: 16_384,
+                sample_rate: AC97_NATIVE_SAMPLE_RATE_HZ,
+            })
+        }
+
+        fn open(&mut self, service_cap_handle: u64) -> Result<u32, u32> {
+            self.open_calls += 1;
+            if service_cap_handle == 0 {
+                return Err(STATUS_PERMISSION_DENIED);
+            }
+            if let Some(err) = self.open_override_err {
+                return Err(err);
+            }
+            if !self.device_present {
+                return Err(STATUS_UNAVAILABLE);
+            }
+            self.stream_open = true;
+            Ok(1)
+        }
+
+        fn read(&mut self, service_cap_handle: u64, out_pcm: &mut [u8]) -> Result<usize, u32> {
+            self.read_calls += 1;
+            if service_cap_handle == 0 {
+                return Err(STATUS_PERMISSION_DENIED);
+            }
+            if let Some(err) = self.read_override_err {
+                return Err(err);
+            }
+            if !self.device_present || !self.stream_open {
+                return Err(STATUS_UNAVAILABLE);
+            }
+            let avail = self.dma_48k_stereo.len().saturating_sub(self.dma_cursor);
+            let n = avail.min(out_pcm.len());
+            let aligned = n - (n % 4);
+            out_pcm[..aligned]
+                .copy_from_slice(&self.dma_48k_stereo[self.dma_cursor..self.dma_cursor + aligned]);
+            self.dma_cursor += aligned;
+            Ok(aligned)
+        }
+
+        fn close(&mut self, service_cap_handle: u64) -> Result<(), u32> {
+            self.close_calls += 1;
+            if service_cap_handle == 0 {
+                return Err(STATUS_PERMISSION_DENIED);
+            }
+            if let Some(err) = self.close_override_err {
+                return Err(err);
+            }
+            if !self.device_present {
+                return Err(STATUS_UNAVAILABLE);
+            }
+            self.stream_open = false;
+            Ok(())
+        }
+    }
+
+    struct WiredKernelCapturePlatform {
+        authorized_capture: Option<(u64, u64)>,
+        ops: FakeKernelCaptureOps,
+        sent: alloc::vec::Vec<SentMessage>,
+    }
+
+    impl VoicePlatform for WiredKernelCapturePlatform {
+        fn authorize_voice_service(&self, _sender_task_id: u64, _cap_handle: u64) -> bool {
+            false
+        }
+
+        fn authorize_audio_capture(&self, sender_task_id: u64, cap_handle: u64) -> bool {
+            cap_handle != 0 && self.authorized_capture == Some((sender_task_id, cap_handle))
+        }
+
+        fn authorize_audio_stream(&self, _sender_task_id: u64, _cap_handle: u64) -> bool {
+            false
+        }
+
+        fn send_ipc(
+            &mut self,
+            target_task_id: u64,
+            msg_type: u32,
+            payload: &[u8],
+        ) -> Result<(), i64> {
+            self.sent.push(SentMessage {
+                target: target_task_id,
+                msg_type,
+                payload: payload.to_vec(),
+            });
+            Ok(())
+        }
+
+        fn capture_available(&self) -> bool {
+            kernel_capture_available_with(&self.ops)
+        }
+
+        fn start_capture(
+            &mut self,
+            cap_handle: u64,
+            sample_rate_hz: u32,
+            channels: u8,
+        ) -> Result<(), u32> {
+            kernel_start_capture_with(&mut self.ops, cap_handle, sample_rate_hz, channels)
+        }
+
+        fn stop_capture(&mut self, cap_handle: u64) -> Result<(), u32> {
+            kernel_stop_capture_with(&mut self.ops, cap_handle)
+        }
+
+        fn read_capture_pcm16(
+            &mut self,
+            cap_handle: u64,
+            sample_rate_hz: u32,
+            channels: u8,
+            out_pcm16: &mut [i16],
+        ) -> Result<usize, u32> {
+            kernel_read_capture_pcm16_with(
+                &mut self.ops,
+                cap_handle,
+                sample_rate_hz,
+                channels,
+                out_pcm16,
+            )
+        }
+
+        fn whisper_provisioned(&self) -> bool {
+            false
+        }
+
+        fn read_asr_input_pcm16(
+            &mut self,
+            _req: &VoiceAsrRequest,
+            _out_pcm16: &mut [i16],
+        ) -> Result<usize, u32> {
+            Err(STATUS_UNAVAILABLE)
+        }
+
+        fn decode_whisper_mels(
+            &mut self,
+            _mel_frames: &[[f32; WHISPER_N_MELS]],
+            _flushed: bool,
+            _text_out: &mut [u8],
+        ) -> Result<usize, u32> {
+            Err(STATUS_UNAVAILABLE)
+        }
+
+        fn kokoro_provisioned(&self) -> bool {
+            false
+        }
+
+        fn generate_kokoro_frame(
+            &mut self,
+            _text: &str,
+            _frame_idx: usize,
+            _total_frames: usize,
+            _mag_out: &mut [f32; KOKORO_ISTFT_FREQS],
+            _phase_out: &mut [f32; KOKORO_ISTFT_FREQS],
+        ) -> Result<bool, u32> {
+            Err(STATUS_UNAVAILABLE)
+        }
+
+        fn write_ac97_pcm16(
+            &mut self,
+            _audio_cap_handle: u64,
+            _sample_rate_hz: u32,
+            _pcm16_mono: &[i16],
+            _f32_src_scratch: &mut [f32],
+            _f32_48k_scratch: &mut [f32],
+            _stereo_48k_bytes: &mut [u8],
+        ) -> Result<usize, u32> {
+            Err(STATUS_UNAVAILABLE)
+        }
+    }
+
+    #[test]
+    fn kernel_capture_status_open_read_close_transitions_and_resampling() {
+        let caller_cap = 0x0001_0000_0077u64;
+        let service_cap = 0x0002_0000_0035u64;
+        let mut ops = FakeKernelCaptureOps::new(service_cap);
+        let mut pcm_out = [0x7F7Fi16; 160];
+
+        // 1. Absent capture hardware fails closed on status/open/read/close.
+        assert!(!kernel_capture_available_with(&ops));
+        assert_eq!(
+            kernel_start_capture_with(&mut ops, caller_cap, WHISPER_SAMPLE_RATE_HZ, 1),
+            Err(STATUS_UNAVAILABLE)
+        );
+        assert_eq!(
+            kernel_read_capture_pcm16_with(
+                &mut ops,
+                caller_cap,
+                WHISPER_SAMPLE_RATE_HZ,
+                1,
+                &mut pcm_out
+            ),
+            Err(STATUS_UNAVAILABLE)
+        );
+        assert!(pcm_out.iter().all(|&s| s == 0x7F7F));
+        assert_eq!(kernel_stop_capture_with(&mut ops, caller_cap), Err(STATUS_UNAVAILABLE));
+
+        // 2. Present hardware reports available, but read before open fails closed.
+        ops.device_present = true;
+        assert!(kernel_capture_available_with(&ops));
+        assert_eq!(
+            kernel_read_capture_pcm16_with(
+                &mut ops,
+                caller_cap,
+                WHISPER_SAMPLE_RATE_HZ,
+                1,
+                &mut pcm_out
+            ),
+            Err(STATUS_UNAVAILABLE)
+        );
+        assert_eq!(ops.read_calls, 0);
+
+        // 3. Open -> empty DMA returns 0 samples honestly (no fabricated audio).
+        assert_eq!(
+            kernel_start_capture_with(&mut ops, caller_cap, WHISPER_SAMPLE_RATE_HZ, 1),
+            Ok(())
+        );
+        assert!(ops.stream_open);
+        assert_eq!(ops.open_calls, 1);
+        assert_eq!(
+            kernel_read_capture_pcm16_with(
+                &mut ops,
+                caller_cap,
+                WHISPER_SAMPLE_RATE_HZ,
+                1,
+                &mut pcm_out
+            ),
+            Ok(0)
+        );
+
+        // 4. Push 48 kHz stereo voiced frames and read back downsampled 16 kHz mono PCM16.
+        let mut frames_48k = alloc::vec::Vec::new();
+        for i in 0..600 {
+            let s = f32_sin(2.0 * core::f32::consts::PI * 1000.0 * (i as f32) / 48_000.0);
+            let sample = (s * 16_000.0) as i16;
+            frames_48k.push((sample, sample));
+        }
+        ops.push_48k_stereo_frames(&frames_48k);
+        let mut mono_16k = [0i16; 200];
+        let n_16k = kernel_read_capture_pcm16_with(
+            &mut ops,
+            caller_cap,
+            WHISPER_SAMPLE_RATE_HZ,
+            1,
+            &mut mono_16k,
+        )
+        .expect("read 16k mono");
+        assert_eq!(n_16k, 200);
+        assert!(mono_16k.iter().any(|&s| s.abs() > 10_000));
+
+        // 5. Native 48 kHz stereo read preserves exact L/R PCM16 values.
+        ops.push_48k_stereo_frames(&[(1234, -5678), (4321, -8765)]);
+        let mut stereo_48k = [0i16; 4];
+        let n_48k = kernel_read_capture_pcm16_with(
+            &mut ops,
+            caller_cap,
+            AC97_NATIVE_SAMPLE_RATE_HZ,
+            2,
+            &mut stereo_48k,
+        )
+        .expect("read 48k stereo");
+        assert_eq!(n_48k, 4);
+        assert_eq!(stereo_48k, [1234, -5678, 4321, -8765]);
+
+        // 6. Close transitions stream_open=false and subsequent reads fail closed.
+        assert_eq!(kernel_stop_capture_with(&mut ops, caller_cap), Ok(()));
+        assert!(!ops.stream_open);
+        assert_eq!(ops.close_calls, 2);
+        assert_eq!(
+            kernel_read_capture_pcm16_with(
+                &mut ops,
+                caller_cap,
+                WHISPER_SAMPLE_RATE_HZ,
+                1,
+                &mut pcm_out
+            ),
+            Err(STATUS_UNAVAILABLE)
+        );
+    }
+
+    #[test]
+    fn kernel_capture_capability_denied_and_ipc_transitions_fail_closed() {
+        let sender = 55u64;
+        let caller_cap = 0x0001_0000_0088u64;
+        let service_cap = 0x0002_0000_0035u64;
+
+        // Zero handle fails closed before touching kernel ops or output buffer.
+        let mut ops = FakeKernelCaptureOps::new(service_cap);
+        ops.device_present = true;
+        ops.stream_open = true;
+        let mut pcm_out = [0x1122i16; 16];
+        assert_eq!(
+            kernel_start_capture_with(&mut ops, 0, WHISPER_SAMPLE_RATE_HZ, 1),
+            Err(STATUS_PERMISSION_DENIED)
+        );
+        assert_eq!(kernel_stop_capture_with(&mut ops, 0), Err(STATUS_PERMISSION_DENIED));
+        assert_eq!(
+            kernel_read_capture_pcm16_with(&mut ops, 0, WHISPER_SAMPLE_RATE_HZ, 1, &mut pcm_out),
+            Err(STATUS_PERMISSION_DENIED)
+        );
+        assert!(pcm_out.iter().all(|&s| s == 0x1122));
+        assert_eq!(ops.open_calls, 0);
+        assert_eq!(ops.read_calls, 0);
+        assert_eq!(ops.close_calls, 0);
+
+        // Invalid channels / rate fail with STATUS_INVALID_ARGUMENTS.
+        assert_eq!(
+            kernel_start_capture_with(&mut ops, caller_cap, WHISPER_SAMPLE_RATE_HZ, 3),
+            Err(STATUS_INVALID_ARGUMENTS)
+        );
+        assert_eq!(
+            kernel_read_capture_pcm16_with(&mut ops, caller_cap, 0, 1, &mut pcm_out),
+            Err(STATUS_INVALID_ARGUMENTS)
+        );
+
+        // Missing/revoked service AudioCapture capability fails closed with PermissionDenied.
+        ops.handle_result = Err(STATUS_PERMISSION_DENIED);
+        assert!(!kernel_capture_available_with(&ops));
+        assert_eq!(
+            kernel_start_capture_with(&mut ops, caller_cap, WHISPER_SAMPLE_RATE_HZ, 1),
+            Err(STATUS_PERMISSION_DENIED)
+        );
+        assert_eq!(
+            kernel_read_capture_pcm16_with(
+                &mut ops,
+                caller_cap,
+                WHISPER_SAMPLE_RATE_HZ,
+                1,
+                &mut pcm_out
+            ),
+            Err(STATUS_PERMISSION_DENIED)
+        );
+        assert_eq!(
+            kernel_stop_capture_with(&mut ops, caller_cap),
+            Err(STATUS_PERMISSION_DENIED)
+        );
+
+        // Kernel syscall PermissionDenied propagates cleanly on open/read/close.
+        ops.handle_result = Ok(service_cap);
+        ops.open_override_err = Some(STATUS_PERMISSION_DENIED);
+        assert_eq!(
+            kernel_start_capture_with(&mut ops, caller_cap, WHISPER_SAMPLE_RATE_HZ, 1),
+            Err(STATUS_PERMISSION_DENIED)
+        );
+        ops.open_override_err = None;
+        ops.read_override_err = Some(STATUS_PERMISSION_DENIED);
+        assert_eq!(
+            kernel_read_capture_pcm16_with(
+                &mut ops,
+                caller_cap,
+                WHISPER_SAMPLE_RATE_HZ,
+                1,
+                &mut pcm_out
+            ),
+            Err(STATUS_PERMISSION_DENIED)
+        );
+        ops.read_override_err = None;
+        ops.close_override_err = Some(STATUS_PERMISSION_DENIED);
+        assert_eq!(
+            kernel_stop_capture_with(&mut ops, caller_cap),
+            Err(STATUS_PERMISSION_DENIED)
+        );
+
+        // End-to-end IPC dispatch over WiredKernelCapturePlatform: Status -> Start -> ReadFrame -> Stop.
+        let mut state = VoiceServiceState::new();
+        let mut platform = WiredKernelCapturePlatform {
+            authorized_capture: Some((sender, caller_cap)),
+            ops: FakeKernelCaptureOps::new(service_cap),
+            sent: alloc::vec::Vec::new(),
+        };
+        let mut tx_buf = [0u8; 256];
+        let mut wire = [0u8; AudioCaptureRequest::WIRE_LEN];
+
+        let status_req = AudioCaptureRequest {
+            cap_handle: caller_cap,
+            op: AudioCaptureOp::Status as u8,
+            channels: 1,
+            bits_per_sample: 16,
+            sample_rate_hz: WHISPER_SAMPLE_RATE_HZ,
+            frame_samples: 0,
+            sequence: 1,
+        };
+        status_req.to_bytes(&mut wire);
+        assert_eq!(
+            handle_audio_capture_ipc(&mut state, &mut platform, sender, &wire, &mut tx_buf).status,
+            STATUS_UNAVAILABLE
+        );
+
+        platform.ops.device_present = true;
+        assert_eq!(
+            handle_audio_capture_ipc(&mut state, &mut platform, sender, &wire, &mut tx_buf).status,
+            STATUS_SUCCESS
+        );
+
+        let start_req = AudioCaptureRequest {
+            op: AudioCaptureOp::Start as u8,
+            sequence: 2,
+            ..status_req
+        };
+        start_req.to_bytes(&mut wire);
+        assert_eq!(
+            handle_audio_capture_ipc(&mut state, &mut platform, sender, &wire, &mut tx_buf).status,
+            STATUS_SUCCESS
+        );
+        assert!(state.capture_active);
+
+        let mut voiced_48k = alloc::vec::Vec::new();
+        for i in 0..600 {
+            let s = f32_sin(2.0 * core::f32::consts::PI * 1000.0 * (i as f32) / 48_000.0);
+            let sample = (s * 16_000.0) as i16;
+            voiced_48k.push((sample, sample));
+        }
+        platform.ops.push_48k_stereo_frames(&voiced_48k);
+        let read_req = AudioCaptureRequest {
+            op: AudioCaptureOp::ReadFrame as u8,
+            frame_samples: 200,
+            sequence: 3,
+            ..status_req
+        };
+        read_req.to_bytes(&mut wire);
+        let read_resp =
+            handle_audio_capture_ipc(&mut state, &mut platform, sender, &wire, &mut tx_buf);
+        assert_eq!(read_resp.status, STATUS_SUCCESS);
+        assert_eq!(read_resp.samples_captured, 200);
+        assert_eq!(read_resp.vad_active, 1);
+
+        let stop_req = AudioCaptureRequest {
+            op: AudioCaptureOp::Stop as u8,
+            sequence: 4,
+            ..status_req
+        };
+        stop_req.to_bytes(&mut wire);
+        assert_eq!(
+            handle_audio_capture_ipc(&mut state, &mut platform, sender, &wire, &mut tx_buf).status,
+            STATUS_SUCCESS
+        );
+        assert!(!state.capture_active);
+        assert!(!platform.ops.stream_open);
     }
 }
