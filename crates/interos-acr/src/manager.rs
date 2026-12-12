@@ -625,6 +625,14 @@ fn run_activity_lifecycle_steps_with_host<'h>(
         .allocate_object(activity_class)
         .map_err(|_| AcrError::MethodExecutionFailed)?;
 
+    if let Some(snap) = vm.pending_launch_intent.take() {
+        if let Ok(launch_intent_id) = vm.allocate_intent_from_snapshot(snap) {
+            if let Ok(act_obj) = vm.get_object_mut(act_id) {
+                act_obj.set_field(0xFFE0, launch_intent_id);
+            }
+        }
+    }
+
     if let Some((init_dex, init_shorty, init_ins)) =
         find_activity_init_method(all_dexes, activity_class)
     {
@@ -1065,6 +1073,27 @@ pub fn extract_apk_style_bags(apk_bytes: &[u8]) -> BTreeMap<u32, crate::runtime:
     BTreeMap::new()
 }
 
+/// Extracts the `<application android:name="...">` class descriptor from an APK's manifest, if any.
+pub fn extract_apk_application_class(apk_bytes: &[u8], package_name: &str) -> Option<String> {
+    let zip = ZipArchive::parse(apk_bytes).ok()?;
+    let manifest_bytes = zip.extract_file("AndroidManifest.xml").ok()?;
+    let doc = interos_android_format::xml::AxmlDocument::parse(&manifest_bytes).ok()?;
+    let root = doc.root.as_ref()?;
+    let app_elem = root.children.iter().find(|c| c.tag == "application")?;
+    let raw_name = app_elem.get_attr_string("name")?.trim();
+    if raw_name.is_empty() {
+        return None;
+    }
+    let dotted = if let Some(rel) = raw_name.strip_prefix('.') {
+        alloc::format!("{}.{}", package_name, rel)
+    } else if raw_name.contains('.') {
+        String::from(raw_name)
+    } else {
+        alloc::format!("{}.{}", package_name, raw_name)
+    };
+    Some(alloc::format!("L{};", dotted.replace('.', "/")))
+}
+
 /// Audits DEX bytecode, delegating to `DexPackage::audit_bytecode` and additionally
 /// verifying standard Dalvik `23x` arithmetic/logic opcodes (`0x90..=0xAF`) that
 /// `DexPackage::audit_bytecode` omits.
@@ -1335,6 +1364,10 @@ impl AcrManager {
         if !style_bags.is_empty() {
             vm.set_style_bags(style_bags);
         }
+        vm.set_application_class_name(extract_apk_application_class(
+            apk_bytes,
+            &profile.package_name,
+        ));
         if let Some(primary) = parsed_dexes.first() {
             let primary_copy = DexPackage::parse(&primary.raw).map_err(|_| AcrError::DexParseFailed)?;
             vm.set_primary_dex(primary_copy);
@@ -1594,12 +1627,16 @@ impl AcrManager {
         };
         vm.pid = pid;
         let dex_refs: Vec<&DexPackage> = dex_arcs.iter().map(|a| a.as_ref()).collect();
-        let result = run_activity_lifecycle_steps_with_host(
-            &mut vm,
-            &dex_refs,
-            activity_class,
-            Some(self),
-        );
+        let app_init_res = vm.ensure_application_initialized(&dex_refs, Some(self));
+        let result = match app_init_res {
+            Ok(_) => run_activity_lifecycle_steps_with_host(
+                &mut vm,
+                &dex_refs,
+                activity_class,
+                Some(self),
+            ),
+            Err(_) => Err(AcrError::MethodExecutionFailed),
+        };
         if let Some(app) = self.apps.get_mut(&pid) {
             app.vm = vm;
             if let Ok(outcome) = &result {
@@ -2746,9 +2783,29 @@ impl ComponentHost for AcrManager {
             return Ok(None);
         }
 
+        if let Some(cross_snap) = caller_vm.pending_launch_intent.take() {
+            if let Some(app) = self.apps.get_mut(&target_pid) {
+                let safe_extras = cross_snap
+                    .extras
+                    .into_iter()
+                    .filter(|(_, v)| {
+                        !matches!(
+                            v,
+                            crate::runtime::BundleValue::Parcelable(_)
+                                | crate::runtime::BundleValue::Serializable(_)
+                        )
+                    })
+                    .collect();
+                app.vm.pending_launch_intent = Some(crate::runtime::IntentSnapshot {
+                    extras: safe_extras,
+                    ..cross_snap
+                });
+            }
+        }
         if let Some(app) = self.apps.get_mut(&target_pid) {
             app.vm.activity_result_code = 0;
             app.vm.activity_result_data = None;
+            app.vm.activity_result_extras.clear();
         }
         self.run_managed_activity_lifecycle(target_pid, &resolved.class_name)
             .map_err(acr_error_to_host_error)?;
@@ -2756,6 +2813,16 @@ impl ComponentHost for AcrManager {
         if request_code.is_some() {
             let app = self.apps.get_mut(&target_pid).ok_or(HostComponentError::AppNotFound)?;
             let data = app.vm.activity_result_data.take();
+            caller_vm.activity_result_extras = core::mem::take(&mut app.vm.activity_result_extras)
+                .into_iter()
+                .filter(|(_, v)| {
+                    !matches!(
+                        v,
+                        crate::runtime::BundleValue::Parcelable(_)
+                            | crate::runtime::BundleValue::Serializable(_)
+                    )
+                })
+                .collect();
             return Ok(Some(HostActivityResult {
                 result_code: app.vm.activity_result_code,
                 data_action: data.as_ref().and_then(|d| d.action.clone()),

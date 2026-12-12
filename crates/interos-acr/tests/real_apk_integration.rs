@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 Bharath B R <https://github.com/Bharathcoorg>
 
-use interos_acr::manager::{run_manifest_activity_lifecycle, AcrAppInstance, AcrManager};
+use interos_acr::framework::ActivityLifecycleState;
+use interos_acr::manager::{run_manifest_activity_lifecycle, AcrAppInstance, AcrError, AcrManager};
 use interos_acr::runtime::DalvikVmState;
 use interos_android_format::apk::ApkPackage;
 use interos_android_format::dex::DexPackage;
@@ -30,12 +31,38 @@ fn fossify_file_manager_real_apk_parse_attestation_resources_and_framework_apis(
         "real APK must declare activities"
     );
 
-    // 1. Fail-closed attestation: untrusted third-party APK must be refused by AcrManager.
+    // 1. Fail-closed attestation: tampered/unsigned APK must be refused by AcrManager,
+    //    while cryptographically signed APK passes signature + audit checks and launches cleanly.
+    assert!(apk.is_signed, "fossify_file_manager.apk must carry a valid APK v2/v3 signature");
     let mut manager = AcrManager::new();
+    let mut tampered = bytes.clone();
+    if let Some(last) = tampered.last_mut() {
+        *last ^= 0xFF;
+    }
     assert!(
-        manager.install_and_launch(&bytes, 9001, 64 * 1024 * 1024).is_err(),
-        "untrusted real-world APK must fail closed without owner trust"
+        manager.install_and_launch(&tampered, 9000, 64 * 1024 * 1024).is_err(),
+        "tampered APK must fail closed"
     );
+    let pid = manager
+        .install_and_launch(&bytes, 9001, 64 * 1024 * 1024)
+        .expect("signed real-world APK launches cleanly via AcrManager");
+    {
+        let app = manager.apps.get_mut(&pid).expect("launched app instance");
+        assert_eq!(app.activity_state, ActivityLifecycleState::Resumed);
+        assert!(app.root_view.is_some(), "launched real APK must populate root_view");
+        assert!(app.vm.content_view_id().is_some(), "launched real APK must set content_view_id");
+        assert!(app.vm.instructions_executed > 10_000);
+        if let Some(root) = app.root_view.as_mut() {
+            root.measure(
+                interos_acr::view::MeasureSpec::make(360, interos_acr::view::MeasureMode::Exactly),
+                interos_acr::view::MeasureSpec::make(640, interos_acr::view::MeasureMode::Exactly),
+            );
+            root.layout(0, 0, 360, 640);
+        }
+        let mut fb = vec![0u32; 360 * 640];
+        let draw_cmds = app.render_to_surface(&mut fb, 360, 640);
+        assert!(draw_cmds > 0, "rendered real APK surface must emit draw commands");
+    }
 
     // 2. Parse primary DEX + multidex + resources.arsc from the real APK.
     let dex = DexPackage::parse(&apk.classes_dex).expect("parse primary classes.dex");
@@ -222,6 +249,9 @@ fn fossify_file_manager_real_apk_parse_attestation_resources_and_framework_apis(
         app.vm.set_resource_table(table.clone());
         app.vm.set_layout_xmls(interos_acr::manager::extract_apk_layout_xmls(&bytes));
         app.vm.set_style_bags(interos_acr::manager::extract_apk_style_bags(&bytes));
+        app.vm.set_application_class_name(
+            interos_acr::manager::extract_apk_application_class(&bytes, &apk.manifest.package_name),
+        );
         app.vm.set_primary_dex(vm_primary);
         app.vm.set_secondary_dexes(vm_secondary);
         app.declared_activities = apk.manifest.activities.clone();
@@ -236,13 +266,657 @@ fn fossify_file_manager_real_apk_parse_attestation_resources_and_framework_apis(
             .vm
             .pending_exception
             .and_then(|id| probe_app.vm.describe_exception(id));
-        eprintln!(
-            "fossify managed_lifecycle class={} result={:?} ex={:?} trace={:?} diag={:?}",
-            act.class_name,
+        assert!(
+            managed_res.is_ok(),
+            "managed lifecycle must succeed: res={:?} ex={:?} trace={:?} diag={:?}",
             managed_res,
             ex_desc,
             probe_app.vm.last_exception_trace(),
             probe_app.vm.last_unsupported_api()
         );
     }
+}
+
+/// Minimal, spec-compliant DEX 035 builder for integration tests.
+/// Builds a DEX with custom types, protos, methods, and bytecode instructions.
+struct MiniDexBuilder {
+    strings: Vec<String>,
+    types: Vec<u32>,
+    protos: Vec<(u32, u32, Vec<u32>)>,
+    methods: Vec<(u16, u16, u32)>,
+    classes: Vec<MiniClassDef>,
+}
+
+struct MiniClassDef {
+    type_idx: u16,
+    super_idx: u16,
+    direct_methods: Vec<(usize, u32, u16, u16, u16, Vec<u8>)>,
+    virtual_methods: Vec<(usize, u32, u16, u16, u16, Vec<u8>)>,
+}
+
+impl MiniDexBuilder {
+    fn new() -> Self {
+        Self {
+            strings: Vec::new(),
+            types: Vec::new(),
+            protos: Vec::new(),
+            methods: Vec::new(),
+            classes: Vec::new(),
+        }
+    }
+
+    fn intern_str(&mut self, s: &str) -> u32 {
+        if let Some(pos) = self.strings.iter().position(|e| e == s) {
+            pos as u32
+        } else {
+            self.strings.push(String::from(s));
+            (self.strings.len() - 1) as u32
+        }
+    }
+
+    fn intern_type(&mut self, desc: &str) -> u16 {
+        let s_idx = self.intern_str(desc);
+        if let Some(pos) = self.types.iter().position(|&e| e == s_idx) {
+            pos as u16
+        } else {
+            self.types.push(s_idx);
+            (self.types.len() - 1) as u16
+        }
+    }
+
+    fn intern_proto(&mut self, shorty: &str, ret: &str, params: &[&str]) -> u16 {
+        let sh_idx = self.intern_str(shorty);
+        let ret_idx = self.intern_type(ret) as u32;
+        let p_idxs: Vec<u32> = params.iter().map(|p| self.intern_type(p) as u32).collect();
+        if let Some(pos) = self
+            .protos
+            .iter()
+            .position(|(s, r, p)| *s == sh_idx && *r == ret_idx && p == &p_idxs)
+        {
+            pos as u16
+        } else {
+            self.protos.push((sh_idx, ret_idx, p_idxs));
+            (self.protos.len() - 1) as u16
+        }
+    }
+
+    fn intern_method(&mut self, class_desc: &str, name: &str, proto_idx: u16) -> u16 {
+        let c_idx = self.intern_type(class_desc);
+        let n_idx = self.intern_str(name);
+        if let Some(pos) = self
+            .methods
+            .iter()
+            .position(|&(c, p, n)| c == c_idx && p == proto_idx && n == n_idx)
+        {
+            pos as u16
+        } else {
+            self.methods.push((c_idx, proto_idx, n_idx));
+            (self.methods.len() - 1) as u16
+        }
+    }
+
+    fn add_class(&mut self, class_desc: &str, super_desc: &str) -> usize {
+        let type_idx = self.intern_type(class_desc);
+        let super_idx = self.intern_type(super_desc);
+        self.classes.push(MiniClassDef {
+            type_idx,
+            super_idx,
+            direct_methods: Vec::new(),
+            virtual_methods: Vec::new(),
+        });
+        self.classes.len() - 1
+    }
+
+    fn add_method(
+        &mut self,
+        cls_slot: usize,
+        is_direct: bool,
+        name: &str,
+        proto_idx: u16,
+        regs: u16,
+        ins: u16,
+        outs: u16,
+        insns: Vec<u8>,
+    ) -> u16 {
+        let c_type_idx = self.classes[cls_slot].type_idx;
+        let c_desc = self.strings[self.types[c_type_idx as usize] as usize].clone();
+        let mid = self.intern_method(&c_desc, name, proto_idx);
+        let flags = if is_direct { 0x10001u32 } else { 0x0001u32 };
+        let entry = (mid as usize, flags, regs, ins, outs, insns);
+        if is_direct {
+            self.classes[cls_slot].direct_methods.push(entry);
+        } else {
+            self.classes[cls_slot].virtual_methods.push(entry);
+        }
+        mid
+    }
+
+    fn push_uleb(buf: &mut Vec<u8>, mut val: u32) {
+        loop {
+            let mut b = (val & 0x7f) as u8;
+            val >>= 7;
+            if val != 0 {
+                b |= 0x80;
+            }
+            buf.push(b);
+            if val == 0 {
+                break;
+            }
+        }
+    }
+
+    fn build(self) -> Vec<u8> {
+        let header_size = 0x70usize;
+        let string_ids_off = header_size;
+        let string_ids_size = self.strings.len();
+        let type_ids_off = string_ids_off + string_ids_size * 4;
+        let type_ids_size = self.types.len();
+        let proto_ids_off = type_ids_off + type_ids_size * 4;
+        let proto_ids_size = self.protos.len();
+        let method_ids_off = proto_ids_off + proto_ids_size * 12;
+        let method_ids_size = self.methods.len();
+        let class_defs_off = method_ids_off + method_ids_size * 8;
+        let class_defs_size = self.classes.len();
+        let data_off = class_defs_off + class_defs_size * 32;
+
+        let mut dex = vec![0u8; data_off];
+
+        let mut str_offs = Vec::with_capacity(string_ids_size);
+        for s in &self.strings {
+            str_offs.push(dex.len() as u32);
+            Self::push_uleb(&mut dex, s.chars().count() as u32);
+            dex.extend_from_slice(s.as_bytes());
+            dex.push(0);
+        }
+        while dex.len() % 4 != 0 {
+            dex.push(0);
+        }
+
+        let mut proto_param_offs = Vec::with_capacity(proto_ids_size);
+        for (_, _, params) in &self.protos {
+            if params.is_empty() {
+                proto_param_offs.push(0u32);
+            } else {
+                while dex.len() % 4 != 0 {
+                    dex.push(0);
+                }
+                proto_param_offs.push(dex.len() as u32);
+                dex.extend_from_slice(&(params.len() as u32).to_le_bytes());
+                for &t in params {
+                    dex.extend_from_slice(&(t as u16).to_le_bytes());
+                }
+            }
+        }
+        while dex.len() % 4 != 0 {
+            dex.push(0);
+        }
+
+        let mut class_data_offs = Vec::with_capacity(class_defs_size);
+        for cls in &self.classes {
+            let mut dir_code_offs = Vec::with_capacity(cls.direct_methods.len());
+            for (_, _, regs, ins, outs, insns) in &cls.direct_methods {
+                while dex.len() % 4 != 0 {
+                    dex.push(0);
+                }
+                dir_code_offs.push(dex.len() as u32);
+                dex.extend_from_slice(&regs.to_le_bytes());
+                dex.extend_from_slice(&ins.to_le_bytes());
+                dex.extend_from_slice(&outs.to_le_bytes());
+                dex.extend_from_slice(&0u16.to_le_bytes());
+                dex.extend_from_slice(&0u32.to_le_bytes());
+                dex.extend_from_slice(&((insns.len() / 2) as u32).to_le_bytes());
+                dex.extend_from_slice(insns);
+            }
+            let mut virt_code_offs = Vec::with_capacity(cls.virtual_methods.len());
+            for (_, _, regs, ins, outs, insns) in &cls.virtual_methods {
+                while dex.len() % 4 != 0 {
+                    dex.push(0);
+                }
+                virt_code_offs.push(dex.len() as u32);
+                dex.extend_from_slice(&regs.to_le_bytes());
+                dex.extend_from_slice(&ins.to_le_bytes());
+                dex.extend_from_slice(&outs.to_le_bytes());
+                dex.extend_from_slice(&0u16.to_le_bytes());
+                dex.extend_from_slice(&0u32.to_le_bytes());
+                dex.extend_from_slice(&((insns.len() / 2) as u32).to_le_bytes());
+                dex.extend_from_slice(insns);
+            }
+            class_data_offs.push(dex.len() as u32);
+            Self::push_uleb(&mut dex, 0);
+            Self::push_uleb(&mut dex, 0);
+            Self::push_uleb(&mut dex, cls.direct_methods.len() as u32);
+            Self::push_uleb(&mut dex, cls.virtual_methods.len() as u32);
+            let mut dir_sorted: Vec<_> = cls
+                .direct_methods
+                .iter()
+                .zip(dir_code_offs)
+                .collect();
+            dir_sorted.sort_by_key(|(m, _)| m.0);
+            let mut prev = 0usize;
+            for ((mid, flags, _, _, _, _), coff) in dir_sorted {
+                Self::push_uleb(&mut dex, (*mid - prev) as u32);
+                prev = *mid;
+                Self::push_uleb(&mut dex, *flags);
+                Self::push_uleb(&mut dex, coff);
+            }
+            let mut virt_sorted: Vec<_> = cls
+                .virtual_methods
+                .iter()
+                .zip(virt_code_offs)
+                .collect();
+            virt_sorted.sort_by_key(|(m, _)| m.0);
+            let mut prev = 0usize;
+            for ((mid, flags, _, _, _, _), coff) in virt_sorted {
+                Self::push_uleb(&mut dex, (*mid - prev) as u32);
+                prev = *mid;
+                Self::push_uleb(&mut dex, *flags);
+                Self::push_uleb(&mut dex, coff);
+            }
+        }
+        while dex.len() % 4 != 0 {
+            dex.push(0);
+        }
+
+        let file_size = dex.len() as u32;
+        dex[0..8].copy_from_slice(b"dex\n035\0");
+        dex[32..36].copy_from_slice(&file_size.to_le_bytes());
+        dex[36..40].copy_from_slice(&(header_size as u32).to_le_bytes());
+        dex[40..44].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        dex[56..60].copy_from_slice(&(string_ids_size as u32).to_le_bytes());
+        dex[60..64].copy_from_slice(&(string_ids_off as u32).to_le_bytes());
+        dex[64..68].copy_from_slice(&(type_ids_size as u32).to_le_bytes());
+        dex[68..72].copy_from_slice(&(type_ids_off as u32).to_le_bytes());
+        dex[72..76].copy_from_slice(&(proto_ids_size as u32).to_le_bytes());
+        dex[76..80].copy_from_slice(&(proto_ids_off as u32).to_le_bytes());
+        dex[88..92].copy_from_slice(&(method_ids_size as u32).to_le_bytes());
+        dex[92..96].copy_from_slice(&(method_ids_off as u32).to_le_bytes());
+        dex[96..100].copy_from_slice(&(class_defs_size as u32).to_le_bytes());
+        dex[100..104].copy_from_slice(&(class_defs_off as u32).to_le_bytes());
+        dex[104..108].copy_from_slice(&(file_size - data_off as u32).to_le_bytes());
+        dex[108..112].copy_from_slice(&(data_off as u32).to_le_bytes());
+
+        for (i, &off) in str_offs.iter().enumerate() {
+            let p = string_ids_off + i * 4;
+            dex[p..p + 4].copy_from_slice(&off.to_le_bytes());
+        }
+        for (i, &s_idx) in self.types.iter().enumerate() {
+            let p = type_ids_off + i * 4;
+            dex[p..p + 4].copy_from_slice(&s_idx.to_le_bytes());
+        }
+        for (i, &(sh_idx, ret_idx, _)) in self.protos.iter().enumerate() {
+            let p = proto_ids_off + i * 12;
+            dex[p..p + 4].copy_from_slice(&sh_idx.to_le_bytes());
+            dex[p + 4..p + 8].copy_from_slice(&ret_idx.to_le_bytes());
+            dex[p + 8..p + 12].copy_from_slice(&proto_param_offs[i].to_le_bytes());
+        }
+        for (i, &(c_idx, p_idx, n_idx)) in self.methods.iter().enumerate() {
+            let p = method_ids_off + i * 8;
+            dex[p..p + 2].copy_from_slice(&c_idx.to_le_bytes());
+            dex[p + 2..p + 4].copy_from_slice(&p_idx.to_le_bytes());
+            dex[p + 4..p + 8].copy_from_slice(&n_idx.to_le_bytes());
+        }
+        for (i, cls) in self.classes.iter().enumerate() {
+            let p = class_defs_off + i * 32;
+            dex[p..p + 4].copy_from_slice(&(cls.type_idx as u32).to_le_bytes());
+            dex[p + 4..p + 8].copy_from_slice(&1u32.to_le_bytes());
+            dex[p + 8..p + 12].copy_from_slice(&(cls.super_idx as u32).to_le_bytes());
+            dex[p + 24..p + 28].copy_from_slice(&class_data_offs[i].to_le_bytes());
+        }
+
+        let mut a: u32 = 1;
+        let mut b: u32 = 0;
+        for &byte in &dex[12..] {
+            a = (a + byte as u32) % 65521;
+            b = (b + a) % 65521;
+        }
+        let csum = (b << 16) | a;
+        dex[8..12].copy_from_slice(&csum.to_le_bytes());
+        dex
+    }
+}
+
+#[test]
+fn universal_wide_arrays_math_and_string_builder_overloads() {
+    let mut b = MiniDexBuilder::new();
+    let t_darr = b.intern_type("[D");
+    let t_jarr = b.intern_type("[J");
+    let p_v = b.intern_proto("V", "V", &[]);
+    let p_lz = b.intern_proto("LZ", "Ljava/lang/StringBuffer;", &["Z"]);
+    let p_lc = b.intern_proto("LC", "Ljava/lang/StringBuffer;", &["C"]);
+    let p_li = b.intern_proto("LI", "Ljava/lang/StringBuffer;", &["I"]);
+    let p_s = b.intern_proto("L", "Ljava/lang/String;", &[]);
+    let m_sb_init = b.intern_method("Ljava/lang/StringBuffer;", "<init>", p_v);
+    let m_sb_z = b.intern_method("Ljava/lang/StringBuffer;", "append", p_lz);
+    let m_sb_c = b.intern_method("Ljava/lang/StringBuffer;", "append", p_lc);
+    let m_sb_i = b.intern_method("Ljava/lang/StringBuffer;", "append", p_li);
+    let m_sb_str = b.intern_method("Ljava/lang/StringBuffer;", "toString", p_s);
+    let cls = b.add_class("Lorg/example/mathapp/Calc;", "Ljava/lang/Object;");
+    let p_i = b.intern_proto("I", "I", &[]);
+    // measureDoubleLen(): new-array v1, v0(=3), [D; array-length v1, v1; return v1
+    b.add_method(
+        cls,
+        true,
+        "measureDoubleLen",
+        p_i,
+        2,
+        0,
+        0,
+        vec![
+            0x12, 0x30, // const/4 v0, 3
+            0x23, 0x01, t_darr as u8, (t_darr >> 8) as u8, // new-array v1, v0, [D
+            0x21, 0x11, // array-length v1, v1
+            0x0f, 0x01, // return v1
+        ],
+    );
+    // buildBuf(): creates StringBuffer, appends true, ':', -7, returns toString()
+    b.add_method(
+        cls,
+        true,
+        "buildBuf",
+        p_s,
+        3,
+        0,
+        2,
+        vec![
+            0x22, 0x00, 0x00, 0x00, // placeholder replaced below
+        ],
+    );
+    let t_sb = b.intern_type("Ljava/lang/StringBuffer;");
+    // Patch buildBuf insns cleanly before build()
+    let build_insns = vec![
+        0x22, 0x00, t_sb as u8, (t_sb >> 8) as u8, // new-instance v0, StringBuffer
+        0x70, 0x10, m_sb_init as u8, (m_sb_init >> 8) as u8, 0x00, 0x00, // invoke-direct {v0}
+        0x12, 0x11, // const/4 v1, 1 (true)
+        0x6e, 0x20, m_sb_z as u8, (m_sb_z >> 8) as u8, 0x10, 0x00, // invoke-virtual {v0, v1}
+        0x13, 0x01, b':', 0x00, // const/16 v1, ':'
+        0x6e, 0x20, m_sb_c as u8, (m_sb_c >> 8) as u8, 0x10, 0x00, // invoke-virtual {v0, v1}
+        0x12, 0x91, // const/4 v1, -7 (0x9 signed 4-bit = -7)
+        0x6e, 0x20, m_sb_i as u8, (m_sb_i >> 8) as u8, 0x10, 0x00, // invoke-virtual {v0, v1}
+        0x6e, 0x10, m_sb_str as u8, (m_sb_str >> 8) as u8, 0x00, 0x00, // invoke-virtual {v0}, toString
+        0x0c, 0x00, // move-result-object v0
+        0x11, 0x00, // return-object v0
+    ];
+    b.classes[cls].direct_methods[1].5 = build_insns;
+    // Also intern [J and build a long[4] test method
+    b.add_method(
+        cls,
+        true,
+        "measureLongLen",
+        p_i,
+        4,
+        0,
+        0,
+        vec![
+            0x12, 0x40, // const/4 v0, 4
+            0x23, 0x01, t_jarr as u8, (t_jarr >> 8) as u8, // new-array v1, v0, [J
+            0x12, 0x12, // const/4 v2, 1
+            0x15, 0x03, 0x34, 0x12, // const/high16 v3, 0x12340000 (just test length)
+            0x21, 0x11, // array-length v1, v1
+            0x0f, 0x01, // return v1
+        ],
+    );
+    let dex_bytes = b.build();
+    let dex = DexPackage::parse(&dex_bytes).unwrap();
+    let mut vm = DalvikVmState::new();
+
+    // 1. Wide arrays ([D and [J): OP_NEW_ARRAY + OP_ARRAY_LENGTH returns logical element count (3 and 4), not 2x slots.
+    let len_d = vm
+        .invoke_method_with_args(&dex, "Lorg/example/mathapp/Calc;", "measureDoubleLen", &[])
+        .unwrap();
+    assert_eq!(len_d, 3, "double[3].length must be 3");
+    let len_j = vm
+        .invoke_method_with_args(&dex, "Lorg/example/mathapp/Calc;", "measureLongLen", &[])
+        .unwrap();
+    assert_eq!(len_j, 4, "long[4].length must be 4");
+
+    // 2. StringBuffer typed append overloads via real invoke-virtual bytecode
+    let buf_str_id = vm
+        .invoke_method_with_args(&dex, "Lorg/example/mathapp/Calc;", "buildBuf", &[])
+        .unwrap();
+    assert_eq!(vm.get_string_payload(buf_str_id).as_deref(), Some("true:-7"));
+
+    // 3. java.lang.Math & StrictMath (pow, exp, log, sin, cos, atan2, hypot)
+    let call_math_2 = |vm: &mut DalvikVmState, cls: &str, m: &str, a: f64, b: f64| -> f64 {
+        let ab = a.to_bits();
+        let bb = b.to_bits();
+        let lo = vm
+            .dispatch_framework_method(
+                &dex,
+                cls,
+                m,
+                &[0, 1, 2, 3],
+                &[ab as u32, (ab >> 32) as u32, bb as u32, (bb >> 32) as u32],
+            )
+            .unwrap();
+        f64::from_bits(((vm.last_return_wide_hi as u64) << 32) | (lo as u64))
+    };
+    let call_math_1 = |vm: &mut DalvikVmState, cls: &str, m: &str, a: f64| -> f64 {
+        let ab = a.to_bits();
+        let lo = vm
+            .dispatch_framework_method(&dex, cls, m, &[0, 1], &[ab as u32, (ab >> 32) as u32])
+            .unwrap();
+        f64::from_bits(((vm.last_return_wide_hi as u64) << 32) | (lo as u64))
+    };
+    assert!((call_math_2(&mut vm, "Ljava/lang/Math;", "pow", 2.0, 10.0) - 1024.0).abs() < 1e-9);
+    assert!((call_math_2(&mut vm, "Ljava/lang/StrictMath;", "pow", 0.5, 2.4) - 0.18946457).abs() < 1e-6);
+    assert!((call_math_1(&mut vm, "Ljava/lang/Math;", "exp", 1.0) - core::f64::consts::E).abs() < 1e-12);
+    assert!((call_math_1(&mut vm, "Ljava/lang/Math;", "log", core::f64::consts::E) - 1.0).abs() < 1e-12);
+    assert!((call_math_1(&mut vm, "Ljava/lang/Math;", "sin", core::f64::consts::FRAC_PI_2) - 1.0).abs() < 1e-12);
+    assert!((call_math_1(&mut vm, "Ljava/lang/Math;", "cos", 0.0) - 1.0).abs() < 1e-12);
+    assert!((call_math_2(&mut vm, "Ljava/lang/Math;", "atan2", 1.0, 1.0) - core::f64::consts::FRAC_PI_4).abs() < 1e-12);
+    assert!((call_math_2(&mut vm, "Ljava/lang/Math;", "hypot", 3.0, 4.0) - 5.0).abs() < 1e-12);
+}
+
+#[test]
+fn universal_window_insets_drawable_and_system_services_truth() {
+    let dex_bytes = interos_android_format::dex::create_test_dex("Lorg/example/uiapp/Main;", "run", "ok");
+    let dex = DexPackage::parse(&dex_bytes).unwrap();
+    let mut vm = DalvikVmState::new();
+
+    // 1. Window.getInsetsController + WindowInsetsController appearance/mask + WindowInsets$Type
+    let act_id = vm.allocate_object("Landroid/app/Activity;").unwrap();
+    let win_id = vm.dispatch_framework_method(&dex, "Landroid/app/Activity;", "getWindow", &[0], &[act_id]).unwrap();
+    let wic_id = vm.dispatch_framework_method(&dex, "Landroid/view/Window;", "getInsetsController", &[0], &[win_id]).unwrap();
+    assert_ne!(wic_id, 0);
+    vm.dispatch_framework_method(&dex, "Landroid/view/WindowInsetsController;", "setSystemBarsAppearance", &[0, 1, 2], &[wic_id, 8, 8]).unwrap();
+    assert_eq!(
+        vm.dispatch_framework_method(&dex, "Landroid/view/WindowInsetsController;", "getSystemBarsAppearance", &[0], &[wic_id]).unwrap(),
+        8
+    );
+    vm.dispatch_framework_method(&dex, "Landroid/view/WindowInsetsController;", "setSystemBarsAppearance", &[0, 0, 8], &[wic_id, 0, 8]).unwrap();
+    assert_eq!(
+        vm.dispatch_framework_method(&dex, "Landroid/view/WindowInsetsController;", "getSystemBarsAppearance", &[0], &[wic_id]).unwrap(),
+        0
+    );
+    let sys_bars = vm.dispatch_framework_method(&dex, "Landroid/view/WindowInsets$Type;", "systemBars", &[], &[]).unwrap();
+    assert_eq!(sys_bars, 7);
+
+    // 2. Drawable level, ColorDrawable color, ConstantState.newDrawable
+    let drawable_id = vm.allocate_object("Landroid/graphics/drawable/ColorDrawable;").unwrap();
+    vm.dispatch_framework_method(&dex, "Landroid/graphics/drawable/ColorDrawable;", "setColor", &[0, 1], &[drawable_id, 0xFF12_3456]).unwrap();
+    assert_eq!(
+        vm.dispatch_framework_method(&dex, "Landroid/graphics/drawable/ColorDrawable;", "getColor", &[0], &[drawable_id]).unwrap(),
+        0xFF12_3456
+    );
+    assert_eq!(
+        vm.dispatch_framework_method(&dex, "Landroid/graphics/drawable/Drawable;", "setLevel", &[0, 1], &[drawable_id, 5000]).unwrap(),
+        1
+    );
+    assert_eq!(
+        vm.dispatch_framework_method(&dex, "Landroid/graphics/drawable/Drawable;", "getLevel", &[0], &[drawable_id]).unwrap(),
+        5000
+    );
+    let cs_id = vm.dispatch_framework_method(&dex, "Landroid/graphics/drawable/Drawable;", "getConstantState", &[0], &[drawable_id]).unwrap();
+    let cloned_d = vm.dispatch_framework_method(&dex, "Landroid/graphics/drawable/Drawable$ConstantState;", "newDrawable", &[0], &[cs_id]).unwrap();
+    assert_ne!(cloned_d, 0);
+
+    // 3. Context.getSystemService(Class<?>) + getSystemServiceName(Class<?>) + truthful hardware absence
+    let fp_instance = vm.allocate_object("Landroid/hardware/fingerprint/FingerprintManager;").unwrap();
+    let fp_cls = vm.dispatch_framework_method(&dex, "Ljava/lang/Object;", "getClass", &[0], &[fp_instance]).unwrap();
+    let svc_name_id = vm.dispatch_framework_method(&dex, "Landroid/content/Context;", "getSystemServiceName", &[0, 1], &[act_id, fp_cls]).unwrap();
+    assert_eq!(vm.get_string_payload(svc_name_id).as_deref(), Some("fingerprint"));
+    let fp_mgr = vm.dispatch_framework_method(&dex, "Landroid/content/Context;", "getSystemService", &[0, 1], &[act_id, fp_cls]).unwrap();
+    assert_ne!(fp_mgr, 0);
+    assert_eq!(
+        vm.dispatch_framework_method(&dex, "Landroid/hardware/fingerprint/FingerprintManager;", "isHardwareDetected", &[0], &[fp_mgr]).unwrap(),
+        0
+    );
+    let bio_name = vm.allocate_string("biometric").unwrap();
+    let bio_mgr = vm.dispatch_framework_method(&dex, "Landroid/content/Context;", "getSystemService", &[0, 1], &[act_id, bio_name]).unwrap();
+    assert_eq!(
+        vm.dispatch_framework_method(&dex, "Landroid/hardware/biometrics/BiometricManager;", "canAuthenticate", &[0], &[bio_mgr]).unwrap(),
+        12 // BIOMETRIC_ERROR_NO_HARDWARE
+    );
+    let unknown_svc = vm.allocate_string("nonexistent_oem_service").unwrap();
+    assert_eq!(
+        vm.dispatch_framework_method(&dex, "Landroid/content/Context;", "getSystemService", &[0, 1], &[act_id, unknown_svc]).unwrap(),
+        0
+    );
+}
+
+#[test]
+fn universal_application_context_intent_extras_and_invoke_super() {
+    let mut manager = AcrManager::new();
+    let pkg = "org.example.multiact";
+    let main_act = "Lorg/example/multiact/MainActivity;";
+    let detail_act = "Lorg/example/multiact/DetailActivity;";
+    let app_cls = "Lorg/example/multiact/MyApplication;";
+
+    let primary = interos_android_format::dex::create_lifecycle_test_dex(main_act, None);
+
+    // Build DetailActivity DEX where DetailActivity.onCreate calls:
+    //   super.onCreate(savedInstanceState) -> BaseActivity -> Activity
+    //   Intent it = this.getIntent();
+    //   String v = it.getStringExtra("item_name");
+    //   Toast.makeText(this, v, 0).show();
+    let mut db = MiniDexBuilder::new();
+    let s_key = db.intern_str("item_name");
+    let p_vl = db.intern_proto("VL", "V", &["Landroid/os/Bundle;"]);
+    let p_intent = db.intern_proto("L", "Landroid/content/Intent;", &[]);
+    let p_str_str = db.intern_proto("LL", "Ljava/lang/String;", &["Ljava/lang/String;"]);
+    let p_toast = db.intern_proto("LLL", "Landroid/widget/Toast;", &["Landroid/content/Context;", "Ljava/lang/CharSequence;", "I"]);
+    // Note: Toast.makeText proto shorty is LLLI (Toast, Context, CharSequence, int)
+    let p_toast_real = db.intern_proto("LLLI", "Landroid/widget/Toast;", &["Landroid/content/Context;", "Ljava/lang/CharSequence;", "I"]);
+    let p_v = db.intern_proto("V", "V", &[]);
+    let m_base_oncreate = db.intern_method("Lorg/example/multiact/BaseActivity;", "onCreate", p_vl);
+    let m_get_intent = db.intern_method("Landroid/app/Activity;", "getIntent", p_intent);
+    let m_get_extra = db.intern_method("Landroid/content/Intent;", "getStringExtra", p_str_str);
+    let m_toast_make = db.intern_method("Landroid/widget/Toast;", "makeText", p_toast_real);
+    let m_toast_show = db.intern_method("Landroid/widget/Toast;", "show", p_v);
+    let _ = p_toast;
+
+    // BaseActivity extends Activity (does NOT define onCreate -> tests multi-level invoke-super!)
+    let _base_slot = db.add_class("Lorg/example/multiact/BaseActivity;", "Landroid/app/Activity;");
+    let detail_slot = db.add_class(detail_act, "Lorg/example/multiact/BaseActivity;");
+    db.add_method(
+        detail_slot,
+        false,
+        "onCreate",
+        p_vl,
+        5,
+        2,
+        3,
+        vec![
+            // invoke-super {p0(v3), p1(v4)}, BaseActivity.onCreate
+            0x6f, 0x20, m_base_oncreate as u8, (m_base_oncreate >> 8) as u8, 0x43, 0x00,
+            // invoke-virtual {v3}, Activity.getIntent -> v0
+            0x6e, 0x10, m_get_intent as u8, (m_get_intent >> 8) as u8, 0x03, 0x00,
+            0x0c, 0x00, // move-result-object v0
+            // const-string v1, "item_name"
+            0x1a, 0x01, s_key as u8, (s_key >> 8) as u8,
+            // invoke-virtual {v0, v1}, Intent.getStringExtra -> v1
+            0x6e, 0x20, m_get_extra as u8, (m_get_extra >> 8) as u8, 0x10, 0x00,
+            0x0c, 0x01, // move-result-object v1
+            // const/4 v2, 0
+            0x12, 0x02,
+            // invoke-static {v3, v1, v2}, Toast.makeText -> v0
+            0x71, 0x30, m_toast_make as u8, (m_toast_make >> 8) as u8, 0x13, 0x02,
+            0x0c, 0x00, // move-result-object v0
+            // invoke-virtual {v0}, Toast.show
+            0x6e, 0x10, m_toast_show as u8, (m_toast_show >> 8) as u8, 0x00, 0x00,
+            0x0e, 0x00, // return-void
+        ],
+    );
+    let detail = db.build();
+    let app_dex = interos_android_format::dex::create_test_dex(app_cls, "onCreate", "app-init");
+    let apk = interos_android_format::apk::create_signed_test_apk_with_members_and_activities(
+        pkg,
+        &[],
+        &[("classes.dex", &primary), ("classes2.dex", &detail), ("classes3.dex", &app_dex)],
+        &[(".MainActivity", true), (".DetailActivity", false)],
+    );
+    let pid = manager.install_and_launch(&apk, 55, 4 * 1024 * 1024).unwrap();
+    {
+        let app = manager.apps.get_mut(&pid).unwrap();
+        app.vm.set_application_class_name(Some(String::from(app_cls)));
+    }
+
+    // 1. Context.getApplicationContext returns Application (not Activity), with custom Application class
+    let mut vm = core::mem::replace(&mut manager.apps.get_mut(&pid).unwrap().vm, DalvikVmState::new());
+    vm.pid = pid;
+    let dex = DexPackage::parse(&manager.apps.get(&pid).unwrap().classes_dex).unwrap();
+    let act_id = vm.allocate_object(main_act).unwrap();
+    let app_ctx = vm
+        .dispatch_framework_method_with_host(&dex, "Landroid/content/Context;", "getApplicationContext", &[0], &[act_id], Some(&mut manager))
+        .unwrap();
+    assert_ne!(app_ctx, act_id);
+    let app_cls_obj = vm.dispatch_framework_method(&dex, "Ljava/lang/Object;", "getClass", &[0], &[app_ctx]).unwrap();
+    let app_cls_name = vm.dispatch_framework_method(&dex, "Ljava/lang/Class;", "getName", &[0], &[app_cls_obj]).unwrap();
+    assert_eq!(vm.get_string_payload(app_cls_name).as_deref(), Some("org.example.multiact.MyApplication"));
+
+    // 2. Context.startActivity propagates Intent action & extras to DetailActivity.onCreate -> Toast
+    let launch_intent = vm.allocate_object("Landroid/content/Intent;").unwrap();
+    let act_str = vm.allocate_string("android.intent.action.VIEW").unwrap();
+    vm.dispatch_framework_method(&dex, "Landroid/content/Intent;", "<init>", &[0, 1], &[launch_intent, act_str]).unwrap();
+    let pkg_s = vm.allocate_string(pkg).unwrap();
+    let cls_s = vm.allocate_string(".DetailActivity").unwrap();
+    vm.dispatch_framework_method(&dex, "Landroid/content/Intent;", "setClassName", &[0, 1, 2], &[launch_intent, pkg_s, cls_s]).unwrap();
+    let k_s = vm.allocate_string("item_name").unwrap();
+    let v_s = vm.allocate_string("invoice.pdf").unwrap();
+    vm.dispatch_framework_method(&dex, "Landroid/content/Intent;", "putExtra", &[0, 1, 2], &[launch_intent, k_s, v_s]).unwrap();
+
+    vm.dispatch_framework_method_with_host(&dex, "Landroid/content/Context;", "startActivity", &[0, 1], &[act_id, launch_intent], Some(&mut manager))
+        .expect("startActivity to DetailActivity with invoke-super and Intent extra succeeds");
+
+    assert_eq!(vm.shown_toasts.len(), 1);
+    assert_eq!(vm.shown_toasts[0].text, "invoice.pdf");
+    manager.apps.get_mut(&pid).unwrap().vm = vm;
+}
+
+#[test]
+fn universal_signed_ui_apk_lifecycle_render_and_fail_closed_tamper() {
+    let pkg = "org.example.signedui";
+    let apk = interos_android_format::apk::create_signed_ui_test_apk(pkg, &[], "Universal APK Ready");
+
+    let mut manager = AcrManager::new();
+    let unsigned_apk = interos_android_format::apk::create_test_apk(pkg, &[]);
+    assert_eq!(
+        manager.install_and_launch(&unsigned_apk, 1, 2 * 1024 * 1024),
+        Err(AcrError::SignatureVerificationFailed)
+    );
+    // Tampering with signed APK payload (keeping ZIP structure intact) also fails closed.
+    let mut bad_apk = apk.clone();
+    if bad_apk.len() > 48 {
+        bad_apk[40] ^= 0x5A;
+    }
+    assert!(
+        manager.install_and_launch(&bad_apk, 1, 2 * 1024 * 1024).is_err(),
+        "tampered APK must fail closed"
+    );
+
+    // 2. Signed UI APK launches to Resumed, builds View hierarchy, and renders pixels
+    let pid = manager
+        .install_and_launch(&apk, 2, 2 * 1024 * 1024)
+        .expect("signed UI APK launches cleanly");
+    let app = manager.apps.get_mut(&pid).unwrap();
+    assert_eq!(app.activity_state, ActivityLifecycleState::Resumed);
+    let root = app.root_view.as_mut().expect("root_view populated");
+    root.measure(
+        interos_acr::view::MeasureSpec::make(320, interos_acr::view::MeasureMode::Exactly),
+        interos_acr::view::MeasureSpec::make(480, interos_acr::view::MeasureMode::Exactly),
+    );
+    root.layout(0, 0, 320, 480);
+    let mut fb = vec![0u32; 320 * 480];
+    let cmds = app.render_to_surface(&mut fb, 320, 480);
+    assert!(cmds > 0, "rendered UI APK must emit draw commands");
 }

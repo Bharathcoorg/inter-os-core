@@ -70,6 +70,17 @@ pub enum ThreadSliceOutcome {
     Fatal(DalvikVmError),
 }
 
+/// Snapshot of an Android `Intent` transferred across Activity launches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntentSnapshot {
+    pub action: Option<String>,
+    pub categories: Vec<String>,
+    pub data_uri: Option<String>,
+    pub extras: BTreeMap<String, BundleValue>,
+    pub package_name: Option<String>,
+    pub component: Option<String>,
+}
+
 /// Host-level component intent descriptor passed from `DalvikVmState` to
 /// `AcrManager` (`ComponentHost`) for `startService`, `bindService`, and
 /// `sendBroadcast`.
@@ -1033,6 +1044,277 @@ pub fn soft_floor(val: f64) -> f64 {
     }
 }
 
+/// Scales `val` by `2^exp` without `std` for `no_std` targets.
+fn soft_ldexp(mut val: f64, mut exp: i32) -> f64 {
+    if val == 0.0 || val.is_nan() || val.is_infinite() {
+        return val;
+    }
+    const SCALE_UP: f64 = f64::from_bits((512u64 + 1023) << 52);
+    const SCALE_DOWN: f64 = f64::from_bits((1023u64 - 512) << 52);
+    while exp > 1023 {
+        val *= SCALE_UP;
+        exp -= 512;
+        if val.is_infinite() {
+            return val;
+        }
+    }
+    while exp < -1022 {
+        val *= SCALE_DOWN;
+        exp += 512;
+        if val == 0.0 {
+            return val;
+        }
+    }
+    val * f64::from_bits(((exp + 1023) as u64) << 52)
+}
+
+/// Software natural exponential `e^x` for `no_std` targets.
+pub fn soft_exp(val: f64) -> f64 {
+    if val.is_nan() {
+        return f64::NAN;
+    }
+    if val >= 709.782712893384 {
+        return f64::INFINITY;
+    }
+    if val <= -745.1332191019412 {
+        return 0.0;
+    }
+    let k = soft_floor(val * core::f64::consts::LOG2_E + 0.5) as i32;
+    let r = val - (k as f64) * core::f64::consts::LN_2;
+    let mut sum = 1.0f64;
+    let mut term = 1.0f64;
+    for i in 1..=24 {
+        term *= r / (i as f64);
+        sum += term;
+        if term.abs() < 1e-16 * sum.abs() {
+            break;
+        }
+    }
+    soft_ldexp(sum, k)
+}
+
+/// Software natural logarithm `ln(x)` for `no_std` targets.
+pub fn soft_ln(mut val: f64) -> f64 {
+    if val.is_nan() || val < 0.0 {
+        return f64::NAN;
+    }
+    if val == 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    if val.is_infinite() {
+        return f64::INFINITY;
+    }
+    if val == 1.0 {
+        return 0.0;
+    }
+    let mut exp_bias = 0i32;
+    if val < 2.2250738585072014e-308 {
+        val *= f64::from_bits((54u64 + 1023) << 52);
+        exp_bias = -54;
+    }
+    let bits = val.to_bits();
+    let mut exp = (((bits >> 52) & 0x7FF) as i32) - 1023 + exp_bias;
+    let mut m = f64::from_bits((bits & 0x000F_FFFF_FFFF_FFFF) | (1023u64 << 52));
+    if m > core::f64::consts::SQRT_2 {
+        m *= 0.5;
+        exp += 1;
+    }
+    let u = (m - 1.0) / (m + 1.0);
+    let u2 = u * u;
+    let mut sum = 0.0f64;
+    let mut term = u;
+    for k in 0..16 {
+        let denom = (2 * k + 1) as f64;
+        let add = term / denom;
+        sum += add;
+        if add.abs() < 1e-16 * sum.abs() {
+            break;
+        }
+        term *= u2;
+    }
+    2.0 * sum + (exp as f64) * core::f64::consts::LN_2
+}
+
+/// Software `base^exp` matching Java `Math.pow` semantics for `no_std` targets.
+pub fn soft_pow(base: f64, exp: f64) -> f64 {
+    if exp == 0.0 {
+        return 1.0;
+    }
+    if base.is_nan() || exp.is_nan() {
+        return f64::NAN;
+    }
+    if base == 1.0 {
+        return 1.0;
+    }
+    if exp == 1.0 {
+        return base;
+    }
+    let is_odd_int = |y: f64| -> bool {
+        y.is_finite()
+            && soft_floor(y) == y
+            && y.abs() < 9_007_199_254_740_992.0
+            && ((y as i64) & 1) != 0
+    };
+    if base.abs() == 1.0 && exp.is_infinite() {
+        return f64::NAN;
+    }
+    if exp.is_infinite() {
+        let gt_one = base.abs() > 1.0;
+        return if (gt_one && exp.is_sign_positive()) || (!gt_one && exp.is_sign_negative()) {
+            f64::INFINITY
+        } else {
+            0.0
+        };
+    }
+    if base == 0.0 {
+        let neg_odd = base.is_sign_negative() && is_odd_int(exp);
+        return if exp > 0.0 {
+            if neg_odd { -0.0 } else { 0.0 }
+        } else if neg_odd {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+    }
+    if base.is_infinite() {
+        let neg_odd = base.is_sign_negative() && is_odd_int(exp);
+        return if exp > 0.0 {
+            if neg_odd { f64::NEG_INFINITY } else { f64::INFINITY }
+        } else if neg_odd {
+            -0.0
+        } else {
+            0.0
+        };
+    }
+    if base < 0.0 {
+        if soft_floor(exp) != exp {
+            return f64::NAN;
+        }
+        let mag = soft_exp(exp * soft_ln(-base));
+        return if is_odd_int(exp) { -mag } else { mag };
+    }
+    soft_exp(exp * soft_ln(base))
+}
+
+fn soft_sin_cos_reduced(r: f64, do_cos: bool) -> f64 {
+    let r2 = r * r;
+    if do_cos {
+        let mut sum = 1.0f64;
+        let mut term = 1.0f64;
+        for k in 1..=10 {
+            term *= -r2 / (((2 * k - 1) * (2 * k)) as f64);
+            sum += term;
+        }
+        sum
+    } else {
+        let mut sum = r;
+        let mut term = r;
+        for k in 1..=10 {
+            term *= -r2 / (((2 * k) * (2 * k + 1)) as f64);
+            sum += term;
+        }
+        sum
+    }
+}
+
+/// Software sine and cosine for `no_std` targets.
+pub fn soft_sin(val: f64) -> f64 {
+    if val.is_nan() || val.is_infinite() {
+        return f64::NAN;
+    }
+    let q = soft_floor(val * core::f64::consts::FRAC_2_PI + 0.5);
+    let r = val - q * core::f64::consts::FRAC_PI_2;
+    let quad = ((q as i64) & 3) as u8;
+    match quad {
+        0 => soft_sin_cos_reduced(r, false),
+        1 => soft_sin_cos_reduced(r, true),
+        2 => -soft_sin_cos_reduced(r, false),
+        _ => -soft_sin_cos_reduced(r, true),
+    }
+}
+
+pub fn soft_cos(val: f64) -> f64 {
+    if val.is_nan() || val.is_infinite() {
+        return f64::NAN;
+    }
+    let q = soft_floor(val * core::f64::consts::FRAC_2_PI + 0.5);
+    let r = val - q * core::f64::consts::FRAC_PI_2;
+    let quad = ((q as i64) & 3) as u8;
+    match quad {
+        0 => soft_sin_cos_reduced(r, true),
+        1 => -soft_sin_cos_reduced(r, false),
+        2 => -soft_sin_cos_reduced(r, true),
+        _ => soft_sin_cos_reduced(r, false),
+    }
+}
+
+pub fn soft_atan(val: f64) -> f64 {
+    if val.is_nan() {
+        return f64::NAN;
+    }
+    if val.is_infinite() {
+        return if val.is_sign_positive() {
+            core::f64::consts::FRAC_PI_2
+        } else {
+            -core::f64::consts::FRAC_PI_2
+        };
+    }
+    let sign = if val < 0.0 { -1.0 } else { 1.0 };
+    let mut x = val.abs();
+    let invert = x > 1.0;
+    if invert {
+        x = 1.0 / x;
+    }
+    const TAN_PI_12: f64 = 0.2679491924311227;
+    const SQRT_3: f64 = 1.7320508075688772;
+    let shift = x > TAN_PI_12;
+    if shift {
+        x = (x * SQRT_3 - 1.0) / (SQRT_3 + x);
+    }
+    let x2 = x * x;
+    let mut sum = 0.0f64;
+    let mut term = x;
+    for k in 0..16 {
+        let add = term / ((2 * k + 1) as f64);
+        if k % 2 == 0 {
+            sum += add;
+        } else {
+            sum -= add;
+        }
+        term *= x2;
+    }
+    if shift {
+        sum += core::f64::consts::FRAC_PI_6;
+    }
+    if invert {
+        sum = core::f64::consts::FRAC_PI_2 - sum;
+    }
+    sign * sum
+}
+
+pub fn soft_atan2(y: f64, x: f64) -> f64 {
+    if y.is_nan() || x.is_nan() {
+        return f64::NAN;
+    }
+    if x > 0.0 {
+        soft_atan(y / x)
+    } else if x < 0.0 {
+        if y >= 0.0 {
+            soft_atan(y / x) + core::f64::consts::PI
+        } else {
+            soft_atan(y / x) - core::f64::consts::PI
+        }
+    } else if y > 0.0 {
+        core::f64::consts::FRAC_PI_2
+    } else if y < 0.0 {
+        -core::f64::consts::FRAC_PI_2
+    } else if x.is_sign_negative() {
+        if y.is_sign_negative() { -core::f64::consts::PI } else { core::f64::consts::PI }
+    } else {
+        y
+    }
+}
+
 /// VM-managed view widget kinds backing an application-owned UI tree.
 ///
 /// This is distinct from the fail-closed pure [`crate::framework::dispatch`]
@@ -1605,7 +1887,7 @@ impl DalvikObject {
         self.fields.iter().find(|(k, _)| *k == field_idx).map(|(_, v)| *v).unwrap_or(0)
     }
 
-    fn set_field(&mut self, field_idx: u16, val: u32) {
+    pub(crate) fn set_field(&mut self, field_idx: u16, val: u32) {
         if let Some(entry) = self.fields.iter_mut().find(|(k, _)| *k == field_idx) {
             entry.1 = val;
         } else {
@@ -1707,6 +1989,11 @@ pub const DEFAULT_HEAP_MAX_BYTES: usize = 16 * 1024 * 1024; // 16 MB default quo
 pub const MAX_HEAP_CEILING_BYTES: usize = 64 * 1024 * 1024; // 64 MB maximum ceiling
 pub const MAX_REGISTERS_LIMIT: usize = 2048;
 /// Reserved DalvikObject field slots for VM-managed View properties.
+const FIELD_DRAWABLE_LEVEL: u16 = 0xFFB7;
+const FIELD_DRAWABLE_COLOR: u16 = 0xFFB8;
+const FIELD_WIC_BEHAVIOR: u16 = 0xFFB9;
+const FIELD_WIC_APPEARANCE: u16 = 0xFFBA;
+const FIELD_WINDOW_INSETS_CONTROLLER: u16 = 0xFFBB;
 const FIELD_VIEW_MEASURED_W: u16 = 0xFFBC;
 const FIELD_VIEW_MEASURED_H: u16 = 0xFFBD;
 const FIELD_VIEW_DRAWABLE: u16 = 0xFFBE;
@@ -1863,10 +2150,14 @@ pub struct DalvikVmState {
     pub main_looper: super::looper::Looper,
     main_looper_obj_id: Option<u32>,
     application_obj_id: Option<u32>,
+    pub application_class_name: Option<String>,
+    pub application_initialized: bool,
     prng_state: u64,
     http_transport: Option<alloc::boxed::Box<dyn HttpTransport>>,
     pub activity_result_code: i32,
     pub activity_result_data: Option<HostIntent>,
+    pub pending_launch_intent: Option<IntentSnapshot>,
+    pub activity_result_extras: BTreeMap<String, BundleValue>,
     pub posted_notifications: Vec<PostedNotification>,
     pub shown_toasts: Vec<ShownToast>,
     pub notification_channels: BTreeSet<String>,
@@ -3109,10 +3400,14 @@ impl DalvikVmState {
             main_looper: super::looper::Looper::new(),
             main_looper_obj_id: None,
             application_obj_id: None,
+            application_class_name: None,
+            application_initialized: false,
             prng_state: 0x9E37_79B9_7F4A_7C15,
             http_transport: None,
             activity_result_code: 0,
             activity_result_data: None,
+            pending_launch_intent: None,
+            activity_result_extras: BTreeMap::new(),
             posted_notifications: Vec::new(),
             shown_toasts: Vec::new(),
             notification_channels: BTreeSet::new(),
@@ -4328,11 +4623,24 @@ impl DalvikVmState {
         Ok(id)
     }
 
+    pub(crate) fn is_wide_array_descriptor(element_type: &str) -> bool {
+        element_type == "[J" || element_type == "[D"
+    }
+
+    pub(crate) fn logical_array_len(obj: &DalvikObject) -> Option<usize> {
+        let elems = obj.array_elements.as_ref()?;
+        if Self::is_wide_array_descriptor(&obj.class_descriptor) {
+            Some(elems.len() / 2)
+        } else {
+            Some(elems.len())
+        }
+    }
+
     pub(crate) fn allocate_array(&mut self, element_type: &str, length: usize) -> Result<u32, DalvikVmError> {
         if length > 65536 {
             return Err(DalvikVmError::ObjectHeapLimitExceeded);
         }
-        let slots = if element_type.starts_with("[J") || element_type.starts_with("[D") {
+        let slots = if Self::is_wide_array_descriptor(element_type) {
             length.saturating_mul(2)
         } else {
             length
@@ -4622,16 +4930,93 @@ impl DalvikVmState {
         x.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
 
-    /// Returns the canonical `Landroid/app/Application;` object ID for this VM.
+    /// Configures the manifest-declared `<application android:name="...">` DEX descriptor.
+    pub fn set_application_class_name(&mut self, class_desc: Option<String>) {
+        if self.application_class_name != class_desc {
+            self.application_obj_id = None;
+            self.application_initialized = false;
+            self.application_class_name = class_desc;
+        }
+    }
+
+    /// Returns the canonical `Landroid/app/Application;` (or manifest subclass) object ID for this VM.
     fn ensure_application_object(&mut self) -> Result<u32, DalvikVmError> {
         if let Some(existing) = self.application_obj_id {
             if self.get_object(existing).is_ok() {
                 return Ok(existing);
             }
         }
-        let id = self.allocate_object("Landroid/app/Application;")?;
+        let desc = self
+            .application_class_name
+            .clone()
+            .unwrap_or_else(|| String::from("Landroid/app/Application;"));
+        let id = self.allocate_object(&desc)?;
         self.application_obj_id = Some(id);
         Ok(id)
+    }
+
+    /// Instantiates and runs `<init>` + `onCreate()` on the manifest-declared `Application`
+    /// subclass (if any) once per VM instance.
+    pub fn ensure_application_initialized<'h>(
+        &mut self,
+        all_dexes: &[&DexPackage],
+        mut host: Option<&mut (dyn ComponentHost + 'h)>,
+    ) -> Result<u32, DalvikVmError> {
+        let app_id = self.ensure_application_object()?;
+        if self.application_initialized {
+            return Ok(app_id);
+        }
+        self.application_initialized = true;
+        let Some(app_class) = self.application_class_name.clone() else {
+            return Ok(app_id);
+        };
+        if app_class == "Landroid/app/Application;" {
+            return Ok(app_id);
+        }
+        if let Some(init_dex) = all_dexes.iter().find(|d| {
+            d.methods.iter().any(|m| {
+                m.class_name == app_class
+                    && m.method_name == "<init>"
+                    && (m.proto_shorty == "V" || m.ins_size <= 1)
+            })
+        }) {
+            self.invoke_method_with_host_proto_and_args(
+                init_dex,
+                &app_class,
+                "<init>",
+                Some("V"),
+                host.as_deref_mut(),
+                &[app_id],
+            )?;
+        }
+        // Walk up superclasses in DEX to find the most specific onCreate()V.
+        let mut curr = app_class.clone();
+        for _ in 0..16 {
+            if let Some(create_dex) = all_dexes.iter().find(|d| {
+                d.methods
+                    .iter()
+                    .any(|m| m.class_name == curr && m.method_name == "onCreate" && m.proto_shorty == "V")
+            }) {
+                self.invoke_method_with_host_proto_and_args(
+                    create_dex,
+                    &curr,
+                    "onCreate",
+                    Some("V"),
+                    host,
+                    &[app_id],
+                )?;
+                break;
+            }
+            if let Some(sup) = all_dexes.iter().find_map(|d| d.superclass_of(&curr).map(String::from)) {
+                if sup == "Landroid/app/Application;" || sup == "Ljava/lang/Object;" || sup == curr {
+                    break;
+                }
+                curr = sup;
+            } else {
+                break;
+            }
+        }
+        Ok(app_id)
     }
 
     /// Returns the canonical main `Landroid/os/Looper;` object ID (bound to main thread 1).
@@ -5771,6 +6156,32 @@ impl DalvikVmState {
                     self.last_return_value = vis;
                     self.last_return_string = None;
                     Ok(Some(vis))
+                }
+                "getWindowInsetsController" => {
+                    let receiver = arg_values.first().copied().unwrap_or(0);
+                    let existing = if receiver != 0 {
+                        self.get_object(receiver)
+                            .ok()
+                            .map(|o| o.get_field(FIELD_WINDOW_INSETS_CONTROLLER))
+                            .filter(|&id| id != 0)
+                    } else {
+                        None
+                    };
+                    let wic_id = match existing {
+                        Some(id) => id,
+                        None => {
+                            let id = self.allocate_object("Landroid/view/WindowInsetsController;")?;
+                            if receiver != 0 {
+                                if let Ok(v_obj) = self.get_object_mut(receiver) {
+                                    v_obj.set_field(FIELD_WINDOW_INSETS_CONTROLLER, id);
+                                }
+                            }
+                            id
+                        }
+                    };
+                    self.last_return_value = wic_id;
+                    self.last_return_string = None;
+                    Ok(Some(wic_id))
                 }
                 "setSystemUiVisibility" => {
                     if receiver == 0 {
@@ -8095,6 +8506,58 @@ impl DalvikVmState {
         }
     }
 
+    /// Captures a serializable snapshot of an Intent (action, categories, URI,
+    /// component, and extras) for delivery to a launched Activity's `getIntent()`.
+    pub fn snapshot_intent(&self, intent_id: u32, cross_process: bool) -> Option<IntentSnapshot> {
+        let obj = self.get_object(intent_id).ok()?;
+        let ObjectPayload::Intent {
+            action,
+            categories,
+            data_uri,
+            extras,
+            package_name,
+            component,
+        } = &obj.payload
+        else {
+            return None;
+        };
+        let cloned_extras = if cross_process {
+            extras
+                .iter()
+                .filter_map(|(k, v)| match v {
+                    BundleValue::Parcelable(_) | BundleValue::Serializable(_) => None,
+                    other => Some((k.clone(), other.clone())),
+                })
+                .collect()
+        } else {
+            extras.clone()
+        };
+        Some(IntentSnapshot {
+            action: action.clone(),
+            categories: categories.clone(),
+            data_uri: data_uri.clone(),
+            extras: cloned_extras,
+            package_name: package_name.clone(),
+            component: component.clone(),
+        })
+    }
+
+    /// Allocates an `Landroid/content/Intent;` object populated from an [`IntentSnapshot`].
+    pub fn allocate_intent_from_snapshot(&mut self, snap: IntentSnapshot) -> Result<u32, DalvikVmError> {
+        let id = self.allocate_object("Landroid/content/Intent;")?;
+        if let Ok(obj) = self.get_object_mut(id) {
+            obj.payload = ObjectPayload::Intent {
+                action: snap.action,
+                categories: snap.categories,
+                data_uri: snap.data_uri,
+                extras: snap.extras,
+                package_name: snap.package_name,
+                component: snap.component,
+            };
+        }
+        Ok(id)
+    }
+
     fn extract_uri_string(&self, dex: &DexPackage, arg_reg: Option<usize>, arg_val: u32) -> Option<String> {
         if let Ok(obj) = self.get_object(arg_val) {
             if let ObjectPayload::Uri { uri_string } = &obj.payload {
@@ -8148,6 +8611,8 @@ impl DalvikVmState {
                         msg_opt.as_deref().unwrap_or("")
                     );
                     Err(self.throw_exception("Ljava/lang/RuntimeException;", Some(&detail)))
+                } else if self.last_unsupported_api.is_some() {
+                    Err(DalvikVmError::UnsupportedFrameworkApi)
                 } else {
                     Err(self.throw_exception(
                         "Ljava/lang/RuntimeException;",
@@ -8175,31 +8640,100 @@ impl DalvikVmState {
                 Ok(db_id)
             }
             "getSystemService" => {
-                let svc = self.resolve_view_string_arg(dex, arg_registers, arg_values, 1);
-                let cls = match svc.as_str() {
-                    "notification" | "android.app.NotificationManager" => {
-                        Some("Landroid/app/NotificationManager;")
+                let svc_arg = arg_values.get(1).copied().unwrap_or(0);
+                let class_desc = if svc_arg != 0 {
+                    self.get_object(svc_arg).ok().and_then(|o| match &o.payload {
+                        ObjectPayload::Class { descriptor } => Some(descriptor.clone()),
+                        _ => None,
+                    })
+                } else {
+                    None
+                };
+                let cls: Option<&'static str> = if let Some(ref desc) = class_desc {
+                    match desc.as_str() {
+                        "Landroid/app/NotificationManager;" => Some("Landroid/app/NotificationManager;"),
+                        "Landroid/view/LayoutInflater;" => Some("Landroid/view/LayoutInflater;"),
+                        "Landroid/app/UiModeManager;" => Some("Landroid/app/UiModeManager;"),
+                        "Landroid/app/AppOpsManager;" => Some("Landroid/app/AppOpsManager;"),
+                        "Landroid/os/UserManager;" => Some("Landroid/os/UserManager;"),
+                        "Landroid/view/WindowManager;" => Some("Landroid/view/WindowManager;"),
+                        "Landroid/app/ActivityManager;" => Some("Landroid/app/ActivityManager;"),
+                        "Landroid/os/storage/StorageManager;" => Some("Landroid/os/storage/StorageManager;"),
+                        "Landroid/content/ClipboardManager;" => Some("Landroid/content/ClipboardManager;"),
+                        "Landroid/view/inputmethod/InputMethodManager;" => Some("Landroid/view/inputmethod/InputMethodManager;"),
+                        "Landroid/hardware/fingerprint/FingerprintManager;" => Some("Landroid/hardware/fingerprint/FingerprintManager;"),
+                        "Landroid/hardware/biometrics/BiometricManager;" => Some("Landroid/hardware/biometrics/BiometricManager;"),
+                        "Landroid/app/KeyguardManager;" => Some("Landroid/app/KeyguardManager;"),
+                        "Landroid/os/PowerManager;" => Some("Landroid/os/PowerManager;"),
+                        "Landroid/os/Vibrator;" => Some("Landroid/os/Vibrator;"),
+                        "Landroid/net/ConnectivityManager;" => Some("Landroid/net/ConnectivityManager;"),
+                        "Landroid/media/AudioManager;" => Some("Landroid/media/AudioManager;"),
+                        "Landroid/app/AlarmManager;" => Some("Landroid/app/AlarmManager;"),
+                        "Landroid/hardware/display/DisplayManager;" => Some("Landroid/hardware/display/DisplayManager;"),
+                        "Landroid/app/job/JobScheduler;" => Some("Landroid/app/job/JobScheduler;"),
+                        "Landroid/app/DownloadManager;" => Some("Landroid/app/DownloadManager;"),
+                        "Landroid/app/SearchManager;" => Some("Landroid/app/SearchManager;"),
+                        "Landroid/telephony/TelephonyManager;" => Some("Landroid/telephony/TelephonyManager;"),
+                        _ => None,
                     }
-                    "layout_inflater" | "android.view.LayoutInflater" => {
-                        Some("Landroid/view/LayoutInflater;")
+                } else {
+                    let svc = self.resolve_view_string_arg(dex, arg_registers, arg_values, 1);
+                    match svc.as_str() {
+                        "notification" | "android.app.NotificationManager" => {
+                            Some("Landroid/app/NotificationManager;")
+                        }
+                        "layout_inflater" | "android.view.LayoutInflater" => {
+                            Some("Landroid/view/LayoutInflater;")
+                        }
+                        "uimode" | "android.app.UiModeManager" => Some("Landroid/app/UiModeManager;"),
+                        "appops" | "android.app.AppOpsManager" => Some("Landroid/app/AppOpsManager;"),
+                        "user" | "android.os.UserManager" => Some("Landroid/os/UserManager;"),
+                        "window" | "android.view.WindowManager" => Some("Landroid/view/WindowManager;"),
+                        "activity" | "android.app.ActivityManager" => {
+                            Some("Landroid/app/ActivityManager;")
+                        }
+                        "storage" | "android.os.storage.StorageManager" => {
+                            Some("Landroid/os/storage/StorageManager;")
+                        }
+                        "clipboard" | "android.content.ClipboardManager" => {
+                            Some("Landroid/content/ClipboardManager;")
+                        }
+                        "input_method" | "android.view.inputmethod.InputMethodManager" => {
+                            Some("Landroid/view/inputmethod/InputMethodManager;")
+                        }
+                        "fingerprint" | "android.hardware.fingerprint.FingerprintManager" => {
+                            Some("Landroid/hardware/fingerprint/FingerprintManager;")
+                        }
+                        "biometric" | "android.hardware.biometrics.BiometricManager" => {
+                            Some("Landroid/hardware/biometrics/BiometricManager;")
+                        }
+                        "keyguard" | "android.app.KeyguardManager" => {
+                            Some("Landroid/app/KeyguardManager;")
+                        }
+                        "power" | "android.os.PowerManager" => Some("Landroid/os/PowerManager;"),
+                        "vibrator" | "android.os.Vibrator" => Some("Landroid/os/Vibrator;"),
+                        "connectivity" | "android.net.ConnectivityManager" => {
+                            Some("Landroid/net/ConnectivityManager;")
+                        }
+                        "audio" | "android.media.AudioManager" => Some("Landroid/media/AudioManager;"),
+                        "alarm" | "android.app.AlarmManager" => Some("Landroid/app/AlarmManager;"),
+                        "display" | "android.hardware.display.DisplayManager" => {
+                            Some("Landroid/hardware/display/DisplayManager;")
+                        }
+                        "jobscheduler" | "android.app.job.JobScheduler" => {
+                            Some("Landroid/app/job/JobScheduler;")
+                        }
+                        "download" | "android.app.DownloadManager" => {
+                            Some("Landroid/app/DownloadManager;")
+                        }
+                        "search" | "android.app.SearchManager" => {
+                            Some("Landroid/app/SearchManager;")
+                        }
+                        "phone" | "telephony" | "android.telephony.TelephonyManager" => {
+                            Some("Landroid/telephony/TelephonyManager;")
+                        }
+                        _ => None,
                     }
-                    "uimode" | "android.app.UiModeManager" => Some("Landroid/app/UiModeManager;"),
-                    "appops" | "android.app.AppOpsManager" => Some("Landroid/app/AppOpsManager;"),
-                    "user" | "android.os.UserManager" => Some("Landroid/os/UserManager;"),
-                    "window" | "android.view.WindowManager" => Some("Landroid/view/WindowManager;"),
-                    "activity" | "android.app.ActivityManager" => {
-                        Some("Landroid/app/ActivityManager;")
-                    }
-                    "storage" | "android.os.storage.StorageManager" => {
-                        Some("Landroid/os/storage/StorageManager;")
-                    }
-                    "clipboard" | "android.content.ClipboardManager" => {
-                        Some("Landroid/content/ClipboardManager;")
-                    }
-                    "input_method" | "android.view.inputmethod.InputMethodManager" => {
-                        Some("Landroid/view/inputmethod/InputMethodManager;")
-                    }
-                    _ => None,
                 };
                 if let Some(desc) = cls {
                     let id = self.allocate_object(desc)?;
@@ -8207,7 +8741,52 @@ impl DalvikVmState {
                     self.last_return_string = None;
                     Ok(id)
                 } else {
-                    Err(DalvikVmError::UnsupportedFrameworkApi)
+                    // Android Context.getSystemService returns null for unavailable/unrecognized services.
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+            }
+            "getSystemServiceName" => {
+                let cls_arg = arg_values.get(1).copied().unwrap_or(0);
+                let name = self.get_object(cls_arg).ok().and_then(|o| match &o.payload {
+                    ObjectPayload::Class { descriptor } => match descriptor.as_str() {
+                        "Landroid/app/NotificationManager;" => Some("notification"),
+                        "Landroid/view/LayoutInflater;" => Some("layout_inflater"),
+                        "Landroid/app/UiModeManager;" => Some("uimode"),
+                        "Landroid/app/AppOpsManager;" => Some("appops"),
+                        "Landroid/os/UserManager;" => Some("user"),
+                        "Landroid/view/WindowManager;" => Some("window"),
+                        "Landroid/app/ActivityManager;" => Some("activity"),
+                        "Landroid/os/storage/StorageManager;" => Some("storage"),
+                        "Landroid/content/ClipboardManager;" => Some("clipboard"),
+                        "Landroid/view/inputmethod/InputMethodManager;" => Some("input_method"),
+                        "Landroid/hardware/fingerprint/FingerprintManager;" => Some("fingerprint"),
+                        "Landroid/hardware/biometrics/BiometricManager;" => Some("biometric"),
+                        "Landroid/app/KeyguardManager;" => Some("keyguard"),
+                        "Landroid/os/PowerManager;" => Some("power"),
+                        "Landroid/os/Vibrator;" => Some("vibrator"),
+                        "Landroid/net/ConnectivityManager;" => Some("connectivity"),
+                        "Landroid/media/AudioManager;" => Some("audio"),
+                        "Landroid/app/AlarmManager;" => Some("alarm"),
+                        "Landroid/hardware/display/DisplayManager;" => Some("display"),
+                        "Landroid/app/job/JobScheduler;" => Some("jobscheduler"),
+                        "Landroid/app/DownloadManager;" => Some("download"),
+                        "Landroid/app/SearchManager;" => Some("search"),
+                        "Landroid/telephony/TelephonyManager;" => Some("phone"),
+                        _ => None,
+                    },
+                    _ => None,
+                });
+                if let Some(s) = name {
+                    let sid = self.allocate_string(s)?;
+                    self.last_return_value = sid;
+                    self.last_return_string = Some(String::from(s));
+                    Ok(sid)
+                } else {
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
                 }
             }
             "<init>" => {
@@ -8248,13 +8827,13 @@ impl DalvikVmState {
                 self.last_return_string = None;
                 Ok(0)
             }
-            "getApplication" => {
+            "getApplication" | "getApplicationContext" => {
                 let app_id = self.ensure_application_object()?;
                 self.last_return_value = app_id;
                 self.last_return_string = None;
                 Ok(app_id)
             }
-            "getBaseContext" | "getApplicationContext" => {
+            "getBaseContext" => {
                 let receiver = arg_values.first().copied().unwrap_or(0);
                 let base = if receiver != 0 {
                     self.get_object(receiver)
@@ -8844,9 +9423,12 @@ impl DalvikVmState {
                     return Err(self.throw_npe(Some("Null Intent in Context.startActivity")));
                 }
                 let intent = self.extract_host_intent(intent_id)?;
+                self.pending_launch_intent = self.snapshot_intent(intent_id, false);
                 let caller_pid = self.pid;
                 self.pending_exception = None;
-                match host.host_start_activity(self, caller_pid, &intent, None) {
+                let host_res = host.host_start_activity(self, caller_pid, &intent, None);
+                self.pending_launch_intent = None;
+                match host_res {
                     Ok(_) => {
                         self.last_return_value = 0;
                         self.last_return_string = None;
@@ -8866,20 +9448,33 @@ impl DalvikVmState {
                 }
                 let request_code = arg_values.get(2).copied().unwrap_or(0) as i32;
                 let intent = self.extract_host_intent(intent_id)?;
+                self.pending_launch_intent = self.snapshot_intent(intent_id, false);
                 let caller_pid = self.pid;
-                match host.host_start_activity(self, caller_pid, &intent, Some(request_code)) {
+                let host_res = host.host_start_activity(self, caller_pid, &intent, Some(request_code));
+                self.pending_launch_intent = None;
+                match host_res {
                     Ok(Some(res)) => {
+                        let res_extras = core::mem::take(&mut self.activity_result_extras);
                         let data_intent_id = if res.data_action.is_some()
                             || res.data_uri.is_some()
                             || res.data_package.is_some()
                             || res.data_component.is_some()
+                            || !res_extras.is_empty()
                         {
-                            self.allocate_intent_object(
+                            let iid = self.allocate_intent_object(
                                 res.data_action.as_deref(),
                                 res.data_uri.as_deref(),
                                 res.data_package.as_deref(),
                                 res.data_component.as_deref(),
-                            )?
+                            )?;
+                            if !res_extras.is_empty() {
+                                if let Ok(obj) = self.get_object_mut(iid) {
+                                    if let ObjectPayload::Intent { extras, .. } = &mut obj.payload {
+                                        *extras = res_extras;
+                                    }
+                                }
+                            }
+                            iid
                         } else {
                             0
                         };
@@ -8925,6 +9520,13 @@ impl DalvikVmState {
                     Some(self.extract_host_intent(data_id)?)
                 } else {
                     None
+                };
+                self.activity_result_extras = if data_id != 0 {
+                    self.snapshot_intent(data_id, false)
+                        .map(|s| s.extras)
+                        .unwrap_or_default()
+                } else {
+                    BTreeMap::new()
                 };
                 self.activity_result_code = result_code;
                 self.activity_result_data = data_intent;
@@ -10229,12 +10831,13 @@ impl DalvikVmState {
                     _ => Err(DalvikVmError::UnsupportedFrameworkApi),
                 }
             }
-            "java/lang/StringBuilder" => {
+            "java/lang/StringBuilder" | "java/lang/StringBuffer" => {
                 match method_name {
                     "<init>" => {
                         if !arg_values.is_empty() {
                             let receiver_id = arg_values[0];
-                            let init_str = if arg_values.len() > 1 {
+                            let shorty = self.current_invoke_proto.as_deref().unwrap_or("");
+                            let init_str = if arg_values.len() > 1 && !matches!(shorty, "VI" | "V") {
                                 let shadow = if arg_registers.len() > 1 && arg_registers[1] < self.string_registers.len() {
                                     self.string_registers[arg_registers[1]].as_deref()
                                 } else {
@@ -10260,15 +10863,47 @@ impl DalvikVmState {
                         if receiver_id == 0 {
                             return Err(self.throw_npe(Some("Null StringBuilder receiver")));
                         }
+                        let shorty = self.current_invoke_proto.as_deref().unwrap_or("");
                         let append_str = if arg_values.len() > 1 {
-                            let shadow = if arg_registers.len() > 1 && arg_registers[1] < self.string_registers.len() {
-                                self.string_registers[arg_registers[1]].as_deref()
-                            } else {
-                                None
-                            };
-                            self.resolve_string_arg(dex, arg_values[1], shadow).unwrap_or_else(|| {
-                                alloc::format!("{}", arg_values[1])
-                            })
+                            match shorty {
+                                "LZ" => String::from(if arg_values[1] != 0 { "true" } else { "false" }),
+                                "LC" => {
+                                    let ch = char::from_u32(arg_values[1] & 0xFFFF).unwrap_or('\u{FFFD}');
+                                    let mut s = String::new();
+                                    s.push(ch);
+                                    s
+                                }
+                                "LI" => alloc::format!("{}", arg_values[1] as i32),
+                                "LJ" => {
+                                    let lo = arg_values[1] as u64;
+                                    let hi = arg_values.get(2).copied().unwrap_or(0) as u64;
+                                    let v = ((hi << 32) | lo) as i64;
+                                    alloc::format!("{}", v)
+                                }
+                                "LF" => {
+                                    let f = f32::from_bits(arg_values[1]);
+                                    alloc::format!("{}", f)
+                                }
+                                "LD" => {
+                                    let lo = arg_values[1] as u64;
+                                    let hi = arg_values.get(2).copied().unwrap_or(0) as u64;
+                                    let d = f64::from_bits((hi << 32) | lo);
+                                    alloc::format!("{}", d)
+                                }
+                                _ => {
+                                    let shadow = if arg_registers.len() > 1 && arg_registers[1] < self.string_registers.len() {
+                                        self.string_registers[arg_registers[1]].as_deref()
+                                    } else {
+                                        None
+                                    };
+                                    if arg_values[1] == 0 && shadow.is_none() {
+                                        String::from("null")
+                                    } else {
+                                        self.resolve_string_arg(dex, arg_values[1], shadow)
+                                            .unwrap_or_else(|| self.stringify_vm_object(arg_values[1]))
+                                    }
+                                }
+                            }
                         } else {
                             String::new()
                         };
@@ -10326,6 +10961,88 @@ impl DalvikVmState {
                         self.last_return_value = len;
                         self.last_return_string = None;
                         Ok(len)
+                    }
+                    "setLength" => {
+                        let receiver_id = arg_values.first().copied().unwrap_or(0);
+                        let new_len_i = arg_values.get(1).copied().unwrap_or(0) as i32;
+                        if new_len_i < 0 {
+                            return Err(self.throw_exception("Ljava/lang/IndexOutOfBoundsException;", Some("Negative length")));
+                        }
+                        let new_len = new_len_i as usize;
+                        if let Ok(obj) = self.get_object_mut(receiver_id) {
+                            if let ObjectPayload::StringBuilder(buf) = &mut obj.payload {
+                                let mut units: Vec<u16> = buf.encode_utf16().collect();
+                                units.resize(new_len, 0);
+                                *buf = String::from_utf16_lossy(&units);
+                            }
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "charAt" => {
+                        let receiver_id = arg_values.first().copied().unwrap_or(0);
+                        let idx = arg_values.get(1).copied().unwrap_or(0) as i32;
+                        let ch = self.get_object(receiver_id).ok().and_then(|o| match &o.payload {
+                            ObjectPayload::StringBuilder(buf) if idx >= 0 => {
+                                buf.encode_utf16().nth(idx as usize).map(|u| u as u32)
+                            }
+                            _ => None,
+                        });
+                        match ch {
+                            Some(v) => {
+                                self.last_return_value = v;
+                                self.last_return_string = None;
+                                Ok(v)
+                            }
+                            None => Err(self.throw_exception("Ljava/lang/StringIndexOutOfBoundsException;", Some("StringBuilder.charAt"))),
+                        }
+                    }
+                    "deleteCharAt" => {
+                        let receiver_id = arg_values.first().copied().unwrap_or(0);
+                        let idx = arg_values.get(1).copied().unwrap_or(0) as i32;
+                        if let Ok(obj) = self.get_object_mut(receiver_id) {
+                            if let ObjectPayload::StringBuilder(buf) = &mut obj.payload {
+                                let mut units: Vec<u16> = buf.encode_utf16().collect();
+                                if idx < 0 || (idx as usize) >= units.len() {
+                                    return Err(self.throw_exception("Ljava/lang/StringIndexOutOfBoundsException;", Some("StringBuilder.deleteCharAt")));
+                                }
+                                units.remove(idx as usize);
+                                *buf = String::from_utf16_lossy(&units);
+                            }
+                        }
+                        self.last_return_value = receiver_id;
+                        self.last_return_string = None;
+                        Ok(receiver_id)
+                    }
+                    "substring" => {
+                        let receiver_id = arg_values.first().copied().unwrap_or(0);
+                        let start = arg_values.get(1).copied().unwrap_or(0) as i32;
+                        let buf = self.get_object(receiver_id).ok().and_then(|o| match &o.payload {
+                            ObjectPayload::StringBuilder(s) => Some(s.clone()),
+                            _ => None,
+                        }).unwrap_or_default();
+                        let units: Vec<u16> = buf.encode_utf16().collect();
+                        let end = if arg_values.len() >= 3 { arg_values[2] as i32 } else { units.len() as i32 };
+                        if start < 0 || end < start || (end as usize) > units.len() {
+                            return Err(self.throw_exception("Ljava/lang/StringIndexOutOfBoundsException;", Some("StringBuilder.substring")));
+                        }
+                        let sub = String::from_utf16_lossy(&units[start as usize..end as usize]);
+                        let sid = self.allocate_string(&sub)?;
+                        self.last_return_value = sid;
+                        self.last_return_string = Some(sub);
+                        Ok(sid)
+                    }
+                    "reverse" => {
+                        let receiver_id = arg_values.first().copied().unwrap_or(0);
+                        if let Ok(obj) = self.get_object_mut(receiver_id) {
+                            if let ObjectPayload::StringBuilder(buf) = &mut obj.payload {
+                                *buf = buf.chars().rev().collect();
+                            }
+                        }
+                        self.last_return_value = receiver_id;
+                        self.last_return_string = None;
+                        Ok(receiver_id)
                     }
                     _ => Err(DalvikVmError::UnsupportedFrameworkApi),
                 }
@@ -13700,8 +14417,13 @@ impl DalvikVmState {
                     _ => Err(DalvikVmError::UnsupportedFrameworkApi),
                 }
             }
-            "java/lang/Math" => {
+            "java/lang/Math" | "java/lang/StrictMath" => {
                 let shorty = self.current_invoke_proto.as_deref().unwrap_or("");
+                let read_f64 = |idx: usize| -> f64 {
+                    let lo = arg_values.get(idx).copied().unwrap_or(0) as u64;
+                    let hi = arg_values.get(idx + 1).copied().unwrap_or(0) as u64;
+                    f64::from_bits((hi << 32) | lo)
+                };
                 match method_name {
                     "min" => {
                         if shorty.starts_with("FF") || shorty == "FFF" {
@@ -13872,11 +14594,208 @@ impl DalvikVmState {
                         }
                     }
                     "sqrt" => {
-                        let lo = arg_values.get(0).copied().unwrap_or(0) as u64;
-                        let hi = arg_values.get(1).copied().unwrap_or(0) as u64;
-                        let val = f64::from_bits((hi << 32) | lo);
-                        let root = soft_sqrt(val);
-                        let bits = root.to_bits();
+                        let val = read_f64(0);
+                        let bits = soft_sqrt(val).to_bits();
+                        self.last_return_value = (bits & 0xFFFFFFFF) as u32;
+                        self.last_return_wide_hi = ((bits >> 32) & 0xFFFFFFFF) as u32;
+                        self.last_return_string = None;
+                        Ok(self.last_return_value)
+                    }
+                    "pow" => {
+                        let base = read_f64(0);
+                        let exp = read_f64(2);
+                        let bits = soft_pow(base, exp).to_bits();
+                        self.last_return_value = (bits & 0xFFFFFFFF) as u32;
+                        self.last_return_wide_hi = ((bits >> 32) & 0xFFFFFFFF) as u32;
+                        self.last_return_string = None;
+                        Ok(self.last_return_value)
+                    }
+                    "exp" => {
+                        let bits = soft_exp(read_f64(0)).to_bits();
+                        self.last_return_value = (bits & 0xFFFFFFFF) as u32;
+                        self.last_return_wide_hi = ((bits >> 32) & 0xFFFFFFFF) as u32;
+                        self.last_return_string = None;
+                        Ok(self.last_return_value)
+                    }
+                    "log" => {
+                        let bits = soft_ln(read_f64(0)).to_bits();
+                        self.last_return_value = (bits & 0xFFFFFFFF) as u32;
+                        self.last_return_wide_hi = ((bits >> 32) & 0xFFFFFFFF) as u32;
+                        self.last_return_string = None;
+                        Ok(self.last_return_value)
+                    }
+                    "log10" => {
+                        let v = soft_ln(read_f64(0)) / core::f64::consts::LN_10;
+                        let bits = v.to_bits();
+                        self.last_return_value = (bits & 0xFFFFFFFF) as u32;
+                        self.last_return_wide_hi = ((bits >> 32) & 0xFFFFFFFF) as u32;
+                        self.last_return_string = None;
+                        Ok(self.last_return_value)
+                    }
+                    "sin" => {
+                        let bits = soft_sin(read_f64(0)).to_bits();
+                        self.last_return_value = (bits & 0xFFFFFFFF) as u32;
+                        self.last_return_wide_hi = ((bits >> 32) & 0xFFFFFFFF) as u32;
+                        self.last_return_string = None;
+                        Ok(self.last_return_value)
+                    }
+                    "cos" => {
+                        let bits = soft_cos(read_f64(0)).to_bits();
+                        self.last_return_value = (bits & 0xFFFFFFFF) as u32;
+                        self.last_return_wide_hi = ((bits >> 32) & 0xFFFFFFFF) as u32;
+                        self.last_return_string = None;
+                        Ok(self.last_return_value)
+                    }
+                    "tan" => {
+                        let x = read_f64(0);
+                        let c = soft_cos(x);
+                        let bits = (soft_sin(x) / c).to_bits();
+                        self.last_return_value = (bits & 0xFFFFFFFF) as u32;
+                        self.last_return_wide_hi = ((bits >> 32) & 0xFFFFFFFF) as u32;
+                        self.last_return_string = None;
+                        Ok(self.last_return_value)
+                    }
+                    "atan" => {
+                        let bits = soft_atan(read_f64(0)).to_bits();
+                        self.last_return_value = (bits & 0xFFFFFFFF) as u32;
+                        self.last_return_wide_hi = ((bits >> 32) & 0xFFFFFFFF) as u32;
+                        self.last_return_string = None;
+                        Ok(self.last_return_value)
+                    }
+                    "atan2" => {
+                        let bits = soft_atan2(read_f64(0), read_f64(2)).to_bits();
+                        self.last_return_value = (bits & 0xFFFFFFFF) as u32;
+                        self.last_return_wide_hi = ((bits >> 32) & 0xFFFFFFFF) as u32;
+                        self.last_return_string = None;
+                        Ok(self.last_return_value)
+                    }
+                    "asin" => {
+                        let x = read_f64(0);
+                        let v = if x.is_nan() || x.abs() > 1.0 {
+                            f64::NAN
+                        } else if x == 1.0 {
+                            core::f64::consts::FRAC_PI_2
+                        } else if x == -1.0 {
+                            -core::f64::consts::FRAC_PI_2
+                        } else {
+                            soft_atan2(x, soft_sqrt(1.0 - x * x))
+                        };
+                        let bits = v.to_bits();
+                        self.last_return_value = (bits & 0xFFFFFFFF) as u32;
+                        self.last_return_wide_hi = ((bits >> 32) & 0xFFFFFFFF) as u32;
+                        self.last_return_string = None;
+                        Ok(self.last_return_value)
+                    }
+                    "acos" => {
+                        let x = read_f64(0);
+                        let v = if x.is_nan() || x.abs() > 1.0 {
+                            f64::NAN
+                        } else {
+                            soft_atan2(soft_sqrt(1.0 - x * x), x)
+                        };
+                        let bits = v.to_bits();
+                        self.last_return_value = (bits & 0xFFFFFFFF) as u32;
+                        self.last_return_wide_hi = ((bits >> 32) & 0xFFFFFFFF) as u32;
+                        self.last_return_string = None;
+                        Ok(self.last_return_value)
+                    }
+                    "hypot" => {
+                        let x = read_f64(0).abs();
+                        let y = read_f64(2).abs();
+                        let v = if x.is_infinite() || y.is_infinite() {
+                            f64::INFINITY
+                        } else if x.is_nan() || y.is_nan() {
+                            f64::NAN
+                        } else if x == 0.0 && y == 0.0 {
+                            0.0
+                        } else {
+                            let (hi, lo) = if x >= y { (x, y) } else { (y, x) };
+                            let r = lo / hi;
+                            hi * soft_sqrt(1.0 + r * r)
+                        };
+                        let bits = v.to_bits();
+                        self.last_return_value = (bits & 0xFFFFFFFF) as u32;
+                        self.last_return_wide_hi = ((bits >> 32) & 0xFFFFFFFF) as u32;
+                        self.last_return_string = None;
+                        Ok(self.last_return_value)
+                    }
+                    "cbrt" => {
+                        let x = read_f64(0);
+                        let v = if x == 0.0 || x.is_nan() || x.is_infinite() {
+                            x
+                        } else if x < 0.0 {
+                            -soft_pow(-x, 1.0 / 3.0)
+                        } else {
+                            soft_pow(x, 1.0 / 3.0)
+                        };
+                        let bits = v.to_bits();
+                        self.last_return_value = (bits & 0xFFFFFFFF) as u32;
+                        self.last_return_wide_hi = ((bits >> 32) & 0xFFFFFFFF) as u32;
+                        self.last_return_string = None;
+                        Ok(self.last_return_value)
+                    }
+                    "toRadians" => {
+                        let bits = (read_f64(0) * (core::f64::consts::PI / 180.0)).to_bits();
+                        self.last_return_value = (bits & 0xFFFFFFFF) as u32;
+                        self.last_return_wide_hi = ((bits >> 32) & 0xFFFFFFFF) as u32;
+                        self.last_return_string = None;
+                        Ok(self.last_return_value)
+                    }
+                    "toDegrees" => {
+                        let bits = (read_f64(0) * (180.0 / core::f64::consts::PI)).to_bits();
+                        self.last_return_value = (bits & 0xFFFFFFFF) as u32;
+                        self.last_return_wide_hi = ((bits >> 32) & 0xFFFFFFFF) as u32;
+                        self.last_return_string = None;
+                        Ok(self.last_return_value)
+                    }
+                    "signum" => {
+                        if shorty == "FF" {
+                            let x = f32::from_bits(arg_values.first().copied().unwrap_or(0));
+                            let res = if x.is_nan() || x == 0.0 {
+                                x
+                            } else if x > 0.0 {
+                                1.0f32
+                            } else {
+                                -1.0f32
+                            };
+                            let bits = res.to_bits();
+                            self.last_return_value = bits;
+                            self.last_return_string = None;
+                            Ok(bits)
+                        } else {
+                            let x = read_f64(0);
+                            let res = if x.is_nan() || x == 0.0 {
+                                x
+                            } else if x > 0.0 {
+                                1.0f64
+                            } else {
+                                -1.0f64
+                            };
+                            let bits = res.to_bits();
+                            self.last_return_value = (bits & 0xFFFFFFFF) as u32;
+                            self.last_return_wide_hi = ((bits >> 32) & 0xFFFFFFFF) as u32;
+                            self.last_return_string = None;
+                            Ok(self.last_return_value)
+                        }
+                    }
+                    "rint" => {
+                        let x = read_f64(0);
+                        let res = if x.is_nan() || x.is_infinite() || x == 0.0 || x.abs() >= 4_503_599_627_370_496.0 {
+                            x
+                        } else {
+                            let f = soft_floor(x);
+                            let diff = x - f;
+                            if diff > 0.5 {
+                                f + 1.0
+                            } else if diff < 0.5 {
+                                f
+                            } else if ((f as i64) & 1) != 0 {
+                                f + 1.0
+                            } else {
+                                f
+                            }
+                        };
+                        let bits = res.to_bits();
                         self.last_return_value = (bits & 0xFFFFFFFF) as u32;
                         self.last_return_wide_hi = ((bits >> 32) & 0xFFFFFFFF) as u32;
                         self.last_return_string = None;
@@ -13913,21 +14832,31 @@ impl DalvikVmState {
                         if src_id == 0 || dest_id == 0 {
                             return Err(self.throw_npe(Some("Null array in arraycopy")));
                         }
-                        let src_slice: Vec<u32> = {
+                        let (src_wide, src_slice): (bool, Vec<u32>) = {
                             let src_obj = self.get_object(src_id)?;
+                            let wide = Self::is_wide_array_descriptor(&src_obj.class_descriptor);
+                            let scale = if wide { 2 } else { 1 };
                             let elems = src_obj.array_elements.as_ref().ok_or(DalvikVmError::NullPointerDereference)?;
-                            if src_pos.checked_add(len).map_or(true, |end| end > elems.len()) {
+                            let s_pos = src_pos.checked_mul(scale).ok_or(DalvikVmError::ArrayIndexOutOfBounds)?;
+                            let s_len = len.checked_mul(scale).ok_or(DalvikVmError::ArrayIndexOutOfBounds)?;
+                            if s_pos.checked_add(s_len).map_or(true, |end| end > elems.len()) {
                                 return Err(self.throw_oob(Some("Source arraycopy index out of bounds")));
                             }
-                            elems[src_pos..src_pos + len].to_vec()
+                            (wide, elems[s_pos..s_pos + s_len].to_vec())
                         };
                         {
                             let dest_obj = self.get_object_mut(dest_id)?;
+                            let dest_wide = Self::is_wide_array_descriptor(&dest_obj.class_descriptor);
+                            if src_wide != dest_wide {
+                                return Err(self.throw_array_store(Some("Incompatible array types in arraycopy")));
+                            }
+                            let scale = if dest_wide { 2 } else { 1 };
                             let elems = dest_obj.array_elements.as_mut().ok_or(DalvikVmError::NullPointerDereference)?;
-                            if dest_pos.checked_add(len).map_or(true, |end| end > elems.len()) {
+                            let d_pos = dest_pos.checked_mul(scale).ok_or(DalvikVmError::ArrayIndexOutOfBounds)?;
+                            if d_pos.checked_add(src_slice.len()).map_or(true, |end| end > elems.len()) {
                                 return Err(self.throw_oob(Some("Destination arraycopy index out of bounds")));
                             }
-                            elems[dest_pos..dest_pos + len].copy_from_slice(&src_slice);
+                            elems[d_pos..d_pos + src_slice.len()].copy_from_slice(&src_slice);
                         }
                         self.last_return_value = 0;
                         self.last_return_string = None;
@@ -14061,7 +14990,7 @@ impl DalvikVmState {
                     let new_arr = self.allocate_array(&desc, new_len)?;
                     if let Ok(obj) = self.get_object_mut(new_arr) {
                         if let Some(dst) = &mut obj.array_elements {
-                            let n = orig_elems.len().min(new_len);
+                            let n = orig_elems.len().min(dst.len());
                             dst[..n].copy_from_slice(&orig_elems[..n]);
                         }
                     }
@@ -14074,23 +15003,41 @@ impl DalvikVmState {
                     if arr_id == 0 {
                         return Err(self.throw_npe(Some("Null array in Arrays.fill")));
                     }
-                    let (from, to, val) = if arg_values.len() >= 4 {
-                        (
-                            arg_values[1] as usize,
-                            arg_values[2] as usize,
-                            arg_values[3],
-                        )
-                    } else {
-                        (0, usize::MAX, arg_values.get(1).copied().unwrap_or(0))
-                    };
                     let obj = self.get_object_mut(arr_id)?;
+                    let wide = Self::is_wide_array_descriptor(&obj.class_descriptor);
                     let elems = obj.array_elements.as_mut().ok_or(DalvikVmError::InvalidBytecode)?;
-                    let end = to.min(elems.len());
-                    if from > end {
-                        return Err(self.throw_exception("Ljava/lang/IllegalArgumentException;", Some("fromIndex > toIndex")));
-                    }
-                    for slot in &mut elems[from..end] {
-                        *slot = val;
+                    if wide {
+                        let (from, to, val_lo, val_hi) = if arg_values.len() >= 5 {
+                            (arg_values[1] as usize, arg_values[2] as usize, arg_values[3], arg_values[4])
+                        } else {
+                            (0, usize::MAX, arg_values.get(1).copied().unwrap_or(0), arg_values.get(2).copied().unwrap_or(0))
+                        };
+                        let logical_len = elems.len() / 2;
+                        let end = to.min(logical_len);
+                        if from > end {
+                            return Err(self.throw_exception("Ljava/lang/IllegalArgumentException;", Some("fromIndex > toIndex")));
+                        }
+                        for i in from..end {
+                            elems[i * 2] = val_lo;
+                            elems[i * 2 + 1] = val_hi;
+                        }
+                    } else {
+                        let (from, to, val) = if arg_values.len() >= 4 {
+                            (
+                                arg_values[1] as usize,
+                                arg_values[2] as usize,
+                                arg_values[3],
+                            )
+                        } else {
+                            (0, usize::MAX, arg_values.get(1).copied().unwrap_or(0))
+                        };
+                        let end = to.min(elems.len());
+                        if from > end {
+                            return Err(self.throw_exception("Ljava/lang/IllegalArgumentException;", Some("fromIndex > toIndex")));
+                        }
+                        for slot in &mut elems[from..end] {
+                            *slot = val;
+                        }
                     }
                     self.last_return_value = 0;
                     self.last_return_string = None;
@@ -17479,19 +18426,92 @@ impl DalvikVmState {
             | "android/graphics/drawable/ColorDrawable"
             | "android/graphics/drawable/AnimatedVectorDrawable"
             | "android/graphics/drawable/AnimationDrawable" => match method_name {
-                "<init>" | "setTint" | "setTintList" | "setTintMode" | "setColorFilter"
-                | "clearColorFilter" | "setBounds" | "setAlpha" | "setCallback"
-                | "invalidateSelf" | "draw" | "onBoundsChange" | "setHotspot"
-                | "setHotspotBounds" | "jumpToCurrentState" | "setDither"
-                | "setFilterBitmap" | "setAutoMirrored" => {
+                "<init>" => {
+                    let receiver = arg_values.first().copied().unwrap_or(0);
+                    if receiver != 0 && arg_values.len() >= 2 {
+                        let color = arg_values[1];
+                        if let Ok(obj) = self.get_object_mut(receiver) {
+                            if obj.class_descriptor == "Landroid/graphics/drawable/ColorDrawable;" {
+                                obj.set_field(FIELD_DRAWABLE_COLOR, color);
+                            }
+                        }
+                    }
                     self.last_return_value = 0;
                     self.last_return_string = None;
                     Ok(0)
                 }
-                "getChangingConfigurations" => {
+                "setTint" | "setTintList" | "setTintMode" | "setColorFilter"
+                | "clearColorFilter" | "setBounds" | "setAlpha" | "setCallback"
+                | "invalidateSelf" | "draw" | "onBoundsChange" | "setHotspot"
+                | "setHotspotBounds" | "jumpToCurrentState" | "setDither"
+                | "setFilterBitmap" | "setAutoMirrored" | "applyTheme"
+                | "setCornerRadius" | "setCornerRadii" | "setStroke" | "setShape"
+                | "setGradientType" | "setColors" => {
                     self.last_return_value = 0;
                     self.last_return_string = None;
                     Ok(0)
+                }
+                "setColor" => {
+                    let receiver = arg_values.first().copied().unwrap_or(0);
+                    let color = arg_values.get(1).copied().unwrap_or(0);
+                    if receiver != 0 {
+                        if let Ok(obj) = self.get_object_mut(receiver) {
+                            obj.set_field(FIELD_DRAWABLE_COLOR, color);
+                        }
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+                "getColor" => {
+                    let receiver = arg_values.first().copied().unwrap_or(0);
+                    let color = self.get_object(receiver).ok().map(|o| o.get_field(FIELD_DRAWABLE_COLOR)).unwrap_or(0);
+                    self.last_return_value = color;
+                    self.last_return_string = None;
+                    Ok(color)
+                }
+                "getLevel" => {
+                    let receiver = arg_values.first().copied().unwrap_or(0);
+                    let level = self.get_object(receiver).ok().map(|o| o.get_field(FIELD_DRAWABLE_LEVEL)).unwrap_or(0);
+                    self.last_return_value = level;
+                    self.last_return_string = None;
+                    Ok(level)
+                }
+                "setLevel" => {
+                    let receiver = arg_values.first().copied().unwrap_or(0);
+                    let level = arg_values.get(1).copied().unwrap_or(0);
+                    let changed = if receiver != 0 {
+                        if let Ok(obj) = self.get_object_mut(receiver) {
+                            let prev = obj.get_field(FIELD_DRAWABLE_LEVEL);
+                            obj.set_field(FIELD_DRAWABLE_LEVEL, level);
+                            u32::from(prev != level)
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                    self.last_return_value = changed;
+                    self.last_return_string = None;
+                    Ok(changed)
+                }
+                "getChangingConfigurations" | "getMinimumWidth" | "getMinimumHeight"
+                | "getPadding" | "getColorFilter" | "getCallback" | "getLayoutDirection"
+                | "canApplyTheme" | "isProjected" => {
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+                "setLayoutDirection" => {
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+                "getDirtyBounds" => {
+                    let rect = self.allocate_object("Landroid/graphics/Rect;")?;
+                    self.last_return_value = rect;
+                    self.last_return_string = None;
+                    Ok(rect)
                 }
                 "getConstantState" => {
                     let cs = self.allocate_object("Landroid/graphics/drawable/Drawable$ConstantState;")?;
@@ -17568,10 +18588,16 @@ impl DalvikVmState {
                 _ => Err(DalvikVmError::UnsupportedFrameworkApi),
             },
             "android/graphics/drawable/Drawable$ConstantState" => match method_name {
-                "<init>" | "getChangingConfigurations" => {
+                "<init>" | "getChangingConfigurations" | "canApplyTheme" => {
                     self.last_return_value = 0;
                     self.last_return_string = None;
                     Ok(0)
+                }
+                "newDrawable" => {
+                    let d = self.allocate_object("Landroid/graphics/drawable/Drawable;")?;
+                    self.last_return_value = d;
+                    self.last_return_string = None;
+                    Ok(d)
                 }
                 _ => Err(DalvikVmError::UnsupportedFrameworkApi),
             },
@@ -18221,11 +19247,132 @@ impl DalvikVmState {
                 | "setFlags"
                 | "setDimAmount"
                 | "setLayout"
-                | "setGravity" => {
+                | "setGravity"
+                | "setSoftInputMode"
+                | "setNavigationBarDividerColor"
+                | "setTitle"
+                | "setWindowAnimations" => {
                     self.last_return_value = 0;
                     self.last_return_string = None;
                     Ok(0)
                 }
+                "requestFeature" => {
+                    self.last_return_value = 1;
+                    self.last_return_string = None;
+                    Ok(1)
+                }
+                "getStatusBarColor" => {
+                    let receiver = arg_values.first().copied().unwrap_or(0);
+                    let color = self.get_object(receiver).ok().map(|o| o.get_field(FIELD_WINDOW_STATUS_BAR_COLOR)).unwrap_or(0);
+                    self.last_return_value = color;
+                    self.last_return_string = None;
+                    Ok(color)
+                }
+                "getNavigationBarColor" => {
+                    let receiver = arg_values.first().copied().unwrap_or(0);
+                    let color = self.get_object(receiver).ok().map(|o| o.get_field(FIELD_WINDOW_NAV_BAR_COLOR)).unwrap_or(0);
+                    self.last_return_value = color;
+                    self.last_return_string = None;
+                    Ok(color)
+                }
+                "getInsetsController" => {
+                    let receiver = arg_values.first().copied().unwrap_or(0);
+                    let existing = if receiver != 0 {
+                        self.get_object(receiver)
+                            .ok()
+                            .map(|o| o.get_field(FIELD_WINDOW_INSETS_CONTROLLER))
+                            .filter(|&id| id != 0)
+                    } else {
+                        None
+                    };
+                    let wic_id = match existing {
+                        Some(id) => id,
+                        None => {
+                            let id = self.allocate_object("Landroid/view/WindowInsetsController;")?;
+                            if receiver != 0 {
+                                if let Ok(w_obj) = self.get_object_mut(receiver) {
+                                    w_obj.set_field(FIELD_WINDOW_INSETS_CONTROLLER, id);
+                                }
+                            }
+                            id
+                        }
+                    };
+                    self.last_return_value = wic_id;
+                    self.last_return_string = None;
+                    Ok(wic_id)
+                }
+                _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+            },
+            "android/view/WindowInsetsController" => match method_name {
+                "setSystemBarsAppearance" => {
+                    let receiver = arg_values.first().copied().unwrap_or(0);
+                    let appearance = arg_values.get(1).copied().unwrap_or(0);
+                    let mask = arg_values.get(2).copied().unwrap_or(0);
+                    if receiver != 0 {
+                        if let Ok(obj) = self.get_object_mut(receiver) {
+                            let prev = obj.get_field(FIELD_WIC_APPEARANCE);
+                            let next = (prev & !mask) | (appearance & mask);
+                            obj.set_field(FIELD_WIC_APPEARANCE, next);
+                        }
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+                "getSystemBarsAppearance" => {
+                    let receiver = arg_values.first().copied().unwrap_or(0);
+                    let val = if receiver != 0 {
+                        self.get_object(receiver).ok().map(|o| o.get_field(FIELD_WIC_APPEARANCE)).unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    self.last_return_value = val;
+                    self.last_return_string = None;
+                    Ok(val)
+                }
+                "setSystemBarsBehavior" => {
+                    let receiver = arg_values.first().copied().unwrap_or(0);
+                    let behavior = arg_values.get(1).copied().unwrap_or(0);
+                    if receiver != 0 {
+                        if let Ok(obj) = self.get_object_mut(receiver) {
+                            obj.set_field(FIELD_WIC_BEHAVIOR, behavior);
+                        }
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+                "getSystemBarsBehavior" => {
+                    let receiver = arg_values.first().copied().unwrap_or(0);
+                    let val = if receiver != 0 {
+                        self.get_object(receiver).ok().map(|o| o.get_field(FIELD_WIC_BEHAVIOR)).unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    self.last_return_value = val;
+                    self.last_return_string = None;
+                    Ok(val)
+                }
+                "show"
+                | "hide"
+                | "addOnControllableInsetsChangedListener"
+                | "removeOnControllableInsetsChangedListener" => {
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+                _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+            },
+            "android/view/WindowInsets$Type" => match method_name {
+                "statusBars" => { self.last_return_value = 1; self.last_return_string = None; Ok(1) }
+                "navigationBars" => { self.last_return_value = 2; self.last_return_string = None; Ok(2) }
+                "captionBar" => { self.last_return_value = 4; self.last_return_string = None; Ok(4) }
+                "ime" => { self.last_return_value = 8; self.last_return_string = None; Ok(8) }
+                "systemGestures" => { self.last_return_value = 16; self.last_return_string = None; Ok(16) }
+                "mandatorySystemGestures" => { self.last_return_value = 32; self.last_return_string = None; Ok(32) }
+                "tappableElement" => { self.last_return_value = 64; self.last_return_string = None; Ok(64) }
+                "displayCutout" => { self.last_return_value = 128; self.last_return_string = None; Ok(128) }
+                "systemBars" => { self.last_return_value = 7; self.last_return_string = None; Ok(7) }
                 _ => Err(DalvikVmError::UnsupportedFrameworkApi),
             },
             "android/view/LayoutInflater" => match method_name {
@@ -20354,10 +21501,139 @@ impl DalvikVmState {
                     _ => Err(DalvikVmError::UnsupportedFrameworkApi),
                 }
             }
+            "android/hardware/fingerprint/FingerprintManager" => match method_name {
+                "isHardwareDetected" | "hasEnrolledFingerprints" => {
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+                _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+            },
+            "android/hardware/biometrics/BiometricManager" => match method_name {
+                "canAuthenticate" => {
+                    // BIOMETRIC_ERROR_NO_HARDWARE = 12 (truthful: no biometric silicon attached)
+                    self.last_return_value = 12;
+                    self.last_return_string = None;
+                    Ok(12)
+                }
+                _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+            },
+            "android/app/KeyguardManager" => match method_name {
+                "isKeyguardSecure" | "isDeviceSecure" | "isKeyguardLocked" | "inKeyguardRestrictedInputMode" => {
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+                _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+            },
+            "android/os/PowerManager" => match method_name {
+                "isInteractive" | "isScreenOn" => {
+                    self.last_return_value = 1;
+                    self.last_return_string = None;
+                    Ok(1)
+                }
+                "isPowerSaveMode" | "isIgnoringBatteryOptimizations" | "isDeviceIdleMode" => {
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+                _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+            },
+            "android/os/Vibrator" => match method_name {
+                "hasVibrator" | "hasAmplitudeControl" => {
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+                "vibrate" | "cancel" => {
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+                _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+            },
+            "android/net/ConnectivityManager" => match method_name {
+                "getActiveNetwork" | "getActiveNetworkInfo" | "isActiveNetworkMetered" | "getRestrictBackgroundStatus" => {
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+                _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+            },
+            "android/app/AlarmManager" => match method_name {
+                "canScheduleExactAlarms" => {
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+                "set" | "setExact" | "setExactAndAllowWhileIdle" | "setInexactRepeating" | "cancel" => {
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+                _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+            },
+            "android/app/Application"
+                if matches!(
+                    method_name,
+                    "<init>"
+                        | "onCreate"
+                        | "onTerminate"
+                        | "onLowMemory"
+                        | "onTrimMemory"
+                        | "onConfigurationChanged"
+                        | "unregisterActivityLifecycleCallbacks"
+                        | "getProcessName"
+                        | "attachBaseContext"
+                ) =>
+            {
+                match method_name {
+                    "getProcessName" => {
+                        let pkg = if self.package_name.is_empty() {
+                            String::from("org.interos.acr")
+                        } else {
+                            self.package_name.clone()
+                        };
+                        let sid = self.allocate_string(&pkg)?;
+                        self.last_return_value = sid;
+                        self.last_return_string = Some(pkg);
+                        Ok(sid)
+                    }
+                    "attachBaseContext" => {
+                        let receiver = arg_values.first().copied().unwrap_or(0);
+                        let base = arg_values.get(1).copied().unwrap_or(0);
+                        if receiver != 0 && base != 0 {
+                            if let Ok(obj) = self.get_object_mut(receiver) {
+                                obj.set_field(FIELD_CONTEXT_BASE_CTX, base);
+                            }
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    _ => {
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                }
+            }
             "android/content/Context"
             | "android/content/ContextWrapper"
             | "android/view/ContextThemeWrapper"
             | "android/app/Application" => {
+                if matches!(method_name, "<init>" | "attachBaseContext") {
+                    let receiver = arg_values.first().copied().unwrap_or(0);
+                    let base = arg_values.get(1).copied().unwrap_or(0);
+                    if receiver != 0 && base != 0 {
+                        if let Ok(obj) = self.get_object_mut(receiver) {
+                            obj.set_field(FIELD_CONTEXT_BASE_CTX, base);
+                        }
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    return Ok(0);
+                }
                 self.dispatch_context_method(dex, method_name, arg_registers, arg_values, host)
             }
             "android/app/Activity"
@@ -21514,6 +22790,7 @@ impl DalvikVmState {
         target_proto: &str,
         target_sig: Option<&(String, Vec<String>)>,
         is_virtual: bool,
+        is_super: bool,
         arg_vals: &[u32],
     ) -> Result<(usize, usize, String, String, String, u16, u16), DalvikVmError> {
         let expected_ins = Some(arg_vals.len());
@@ -21557,6 +22834,43 @@ impl DalvikVmState {
                     } else {
                         break;
                     }
+                }
+            }
+        }
+
+        // Super dispatch walks from target_class up the superclass hierarchy for a method with code.
+        if is_super {
+            let mut curr = String::from(target_class);
+            for _ in 0..32 {
+                for (dex_slot, cand) in core::iter::once((0usize, dex))
+                    .chain(self.primary_dex.as_deref().map(|p| (1usize, p)))
+                    .chain(self.secondary_dexes.iter().enumerate().map(|(i, s)| (i + 2, s.as_ref())))
+                {
+                    if let Some(m) = Self::find_method_in_dex(
+                        cand,
+                        &curr,
+                        target_method,
+                        target_proto,
+                        target_sig,
+                        expected_ins,
+                        true,
+                        true,
+                    ) {
+                        return Ok((
+                            dex_slot,
+                            m.method_index,
+                            m.class_name.clone(),
+                            m.method_name.clone(),
+                            m.proto_shorty.clone(),
+                            m.registers_size,
+                            m.ins_size,
+                        ));
+                    }
+                }
+                if let Some(super_desc) = self.find_superclass_across_dexes(dex, &curr) {
+                    curr = super_desc;
+                } else {
+                    break;
                 }
             }
         }
@@ -21616,6 +22930,72 @@ impl DalvikVmState {
         None
     }
 
+    fn dispatch_framework_with_superclass_fallback<'h>(
+        &mut self,
+        dex: &DexPackage,
+        pc: usize,
+        start_class: &str,
+        target_method: &str,
+        target_proto: &str,
+        arg_registers: &[usize],
+        arg_vals: &[u32],
+        mut host: Option<&mut (dyn ComponentHost + 'h)>,
+    ) -> Result<u32, DalvikVmError> {
+        self.current_invoke_proto = Some(String::from(target_proto));
+        let mut curr = String::from(start_class);
+        let mut first_diag: Option<UnsupportedFrameworkApiInfo> = None;
+        let mut final_res = Err(DalvikVmError::UnsupportedFrameworkApi);
+        for depth in 0..16 {
+            if depth > 0 && curr == "Ljava/lang/Object;" {
+                break;
+            }
+            let res = self.dispatch_framework_method_with_host(
+                dex,
+                &curr,
+                target_method,
+                arg_registers,
+                arg_vals,
+                host.as_deref_mut(),
+            );
+            match res {
+                Ok(val) => {
+                    self.last_return_value = val;
+                    self.current_invoke_proto = None;
+                    return Ok(val);
+                }
+                Err(DalvikVmError::UnsupportedFrameworkApi) => {
+                    if first_diag.is_none() {
+                        if let Some(mut info) = self.last_unsupported_api.take() {
+                            if info.instruction_offset == 0 {
+                                info.instruction_offset = pc;
+                            }
+                            first_diag = Some(info);
+                        }
+                    }
+                    if let Some(sup) = self.find_superclass_across_dexes(dex, &curr) {
+                        if sup != curr {
+                            curr = sup;
+                            continue;
+                        }
+                    }
+                    final_res = Err(DalvikVmError::UnsupportedFrameworkApi);
+                    break;
+                }
+                Err(e) => {
+                    final_res = Err(e);
+                    break;
+                }
+            }
+        }
+        if let Err(DalvikVmError::UnsupportedFrameworkApi) = final_res {
+            if let Some(info) = first_diag {
+                self.last_unsupported_api = Some(info);
+            }
+        }
+        self.current_invoke_proto = None;
+        final_res
+    }
+
     fn execute_invoke<'h>(
         &mut self,
         dex: &DexPackage,
@@ -21623,6 +23003,7 @@ impl DalvikVmState {
         pc: usize,
         method_index: usize,
         is_virtual: bool,
+        is_super: bool,
         arg_registers: &[usize],
         host: Option<&mut (dyn ComponentHost + 'h)>,
     ) -> Result<Option<usize>, DalvikVmError> {
@@ -21719,30 +23100,19 @@ impl DalvikVmState {
                     val
                 })
             } else {
-                self.current_invoke_proto = Some(target_proto.clone());
-                let res = self.dispatch_framework_method_with_host(
+                self.dispatch_framework_with_superclass_fallback(
                     dex,
+                    pc,
                     &target_class,
                     &target_method,
+                    &target_proto,
                     arg_registers,
                     &arg_vals,
                     host,
                 )
-                .map(|value| {
-                    self.last_return_value = value;
-                    value
-                });
-                if let Err(DalvikVmError::UnsupportedFrameworkApi) = res {
-                    if let Some(ref mut info) = self.last_unsupported_api {
-                        if info.instruction_offset == 0 {
-                            info.instruction_offset = pc;
-                        }
-                    }
-                }
-                self.current_invoke_proto = None;
-                res
             }
         } else {
+            let mut fw_fallback_class: Option<String> = None;
             let dex_target = match self.resolve_invoke_target(
                 dex,
                 &target_class,
@@ -21750,6 +23120,7 @@ impl DalvikVmState {
                 &target_proto,
                 target_sig.as_ref(),
                 is_virtual,
+                is_super,
                 &arg_vals,
             ) {
                 Ok(found) => Some(found),
@@ -21757,45 +23128,14 @@ impl DalvikVmState {
                     return Err(self.throw_npe(Some("Null receiver for virtual invoke")));
                 }
                 Err(DalvikVmError::MethodNotFound) if optional_framework => None,
-                Err(DalvikVmError::MethodNotFound) if is_virtual => {
-                    // Inherited virtual call on an app class whose method is implemented by a framework superclass.
+                Err(DalvikVmError::MethodNotFound) if is_virtual || is_super => {
+                    // Inherited virtual or super call whose method is implemented by a framework superclass.
                     if let Some(fw_class) = self.find_framework_superclass_for_method(dex, &target_class) {
-                        self.current_invoke_proto = Some(target_proto.clone());
-                        let res = self.dispatch_framework_method_with_host(
-                            dex,
-                            &fw_class,
-                            &target_method,
-                            arg_registers,
-                            &arg_vals,
-                            host,
-                        )
-                        .map(|value| {
-                            self.last_return_value = value;
-                            value
-                        });
-                        if let Err(DalvikVmError::UnsupportedFrameworkApi) = res {
-                            if let Some(ref mut info) = self.last_unsupported_api {
-                                info.instruction_offset = pc;
-                            }
-                        }
-                        self.current_invoke_proto = None;
-                        return match res {
-                            Ok(_) => Ok(None),
-                            Err(DalvikVmError::UnhandledException(ex_id)) => {
-                                if code_offset > 0 {
-                                    let ex_class = self.get_object(ex_id).map(|o| o.class_descriptor.clone()).ok();
-                                    if let Some(handler_pc) = find_catch_handler(dex, code_offset, pc, ex_class.as_deref()) {
-                                        self.pending_exception = Some(ex_id);
-                                        return Ok(Some(handler_pc));
-                                    }
-                                }
-                                self.pending_exception = Some(ex_id);
-                                Err(DalvikVmError::UnhandledException(ex_id))
-                            }
-                            Err(e) => Err(e),
-                        };
+                        fw_fallback_class = Some(fw_class);
+                        None
+                    } else {
+                        return Err(DalvikVmError::MethodNotFound);
                     }
-                    return Err(DalvikVmError::MethodNotFound);
                 }
                 Err(e) => return Err(e),
             };
@@ -21854,28 +23194,17 @@ impl DalvikVmState {
                     val
                 })
             } else {
-                self.current_invoke_proto = Some(target_proto.clone());
-                let res = self.dispatch_framework_method_with_host(
+                let dispatch_cls = fw_fallback_class.as_deref().unwrap_or(&target_class);
+                self.dispatch_framework_with_superclass_fallback(
                     dex,
-                    &target_class,
+                    pc,
+                    dispatch_cls,
                     &target_method,
+                    &target_proto,
                     arg_registers,
                     &arg_vals,
                     host,
                 )
-                .map(|value| {
-                    self.last_return_value = value;
-                    value
-                });
-                if let Err(DalvikVmError::UnsupportedFrameworkApi) = res {
-                    if let Some(ref mut info) = self.last_unsupported_api {
-                        if info.instruction_offset == 0 {
-                            info.instruction_offset = pc;
-                        }
-                    }
-                }
-                self.current_invoke_proto = None;
-                res
             }
         };
 
@@ -21890,7 +23219,11 @@ impl DalvikVmState {
                     if let Some(handler_pc) =
                         find_catch_handler(dex, code_offset, pc, ex_class.as_deref())
                     {
-                        self.pending_exception = Some(ex_id);
+                        let handler_is_move_ex = code_offset
+                            .checked_add(16 + handler_pc)
+                            .and_then(|off| dex.raw.get(off).copied())
+                            == Some(OP_MOVE_EXCEPTION);
+                        self.pending_exception = if handler_is_move_ex { Some(ex_id) } else { None };
                         return Ok(Some(handler_pc));
                     }
                 }
@@ -22331,12 +23664,14 @@ impl DalvikVmState {
                     }
                     let method_index = u16::from_le_bytes([insns[pc + 2], insns[pc + 3]]) as usize;
                     let is_virtual = opcode == OP_INVOKE_VIRTUAL || opcode == OP_INVOKE_INTERFACE;
+                    let is_super = opcode == OP_INVOKE_SUPER;
                     if let Some(handler_pc) = self.execute_invoke(
                         dex,
                         code_offset,
                         pc,
                         method_index,
                         is_virtual,
+                        is_super,
                         &arg_registers[..arg_count],
                         host.as_deref_mut(),
                     )? {
@@ -22360,12 +23695,14 @@ impl DalvikVmState {
                     let arg_regs: Vec<usize> = (first_reg..first_reg + arg_count).collect();
                     let is_virtual =
                         opcode == OP_INVOKE_VIRTUAL_RANGE || opcode == OP_INVOKE_INTERFACE_RANGE;
+                    let is_super = opcode == OP_INVOKE_SUPER_RANGE;
                     if let Some(handler_pc) = self.execute_invoke(
                         dex,
                         code_offset,
                         pc,
                         method_index,
                         is_virtual,
+                        is_super,
                         &arg_regs,
                         host.as_deref_mut(),
                     )? {
@@ -22636,7 +23973,7 @@ impl DalvikVmState {
                     }
                     let obj_id = self.registers[v_b];
                     let obj = self.get_object(obj_id)?;
-                    let len = obj.array_elements.as_ref().map(|a| a.len()).ok_or(DalvikVmError::NullPointerDereference)?;
+                    let len = Self::logical_array_len(obj).ok_or(DalvikVmError::NullPointerDereference)?;
                     self.registers[v_a] = len as u32;
                     self.string_registers[v_a] = None;
                     pc += 2;
@@ -23616,7 +24953,8 @@ impl DalvikVmState {
                     if code_offset > 0 {
                         let ex_class = self.get_object(ex_id).map(|o| o.class_descriptor.clone()).ok();
                         if let Some(handler_pc) = find_catch_handler(dex, code_offset, pc, ex_class.as_deref()) {
-                            self.pending_exception = Some(ex_id);
+                            let handler_is_move_ex = insns.get(handler_pc).copied() == Some(OP_MOVE_EXCEPTION);
+                            self.pending_exception = if handler_is_move_ex { Some(ex_id) } else { None };
                             pc = handler_pc;
                             continue;
                         }
