@@ -2010,6 +2010,9 @@ struct JsListener {
 struct JsEventState {
     name: [u8; MAX_EVENT_NAME_LEN],
     name_len: u8,
+    target: NodeId,
+    current_target: NodeId,
+    event_phase: u8,
     propagation_stopped: bool,
     immediate_stopped: bool,
     default_prevented: bool,
@@ -2019,6 +2022,9 @@ impl JsEventState {
     const EMPTY: Self = Self {
         name: [0; MAX_EVENT_NAME_LEN],
         name_len: 0,
+        target: NO_NODE,
+        current_target: NO_NODE,
+        event_phase: 0,
         propagation_stopped: false,
         immediate_stopped: false,
         default_prevented: false,
@@ -2652,6 +2658,21 @@ impl<'a> JsRuntime<'a> {
                             b"type" => Ok(JsValue::string_from_slice(
                                 &state.name[..state.name_len as usize],
                             )),
+                            b"target" => {
+                                if state.target == NO_NODE {
+                                    Ok(JsValue::Null)
+                                } else {
+                                    Ok(JsValue::Element(state.target))
+                                }
+                            }
+                            b"currentTarget" => {
+                                if state.current_target == NO_NODE {
+                                    Ok(JsValue::Null)
+                                } else {
+                                    Ok(JsValue::Element(state.current_target))
+                                }
+                            }
+                            b"eventPhase" => Ok(JsValue::Number(state.event_phase as i64)),
                             b"defaultPrevented" => Ok(JsValue::Boolean(state.default_prevented)),
                             b"cancelBubble" => Ok(JsValue::Boolean(state.propagation_stopped)),
                             _ => Err(JsError::UnsupportedSyntax("unsupported event property")),
@@ -2968,28 +2989,51 @@ impl<'a> JsRuntime<'a> {
                             let arg_id = parser.args_pool[*args_start];
                             let arg_val = self.eval_expr(parser, arg_id)?;
                             let tag = arg_val.as_str().as_bytes();
-                            if self.array_count >= MAX_ARRAYS {
-                                return Err(JsError::CapacityExceeded);
-                            }
-                            let aid = self.array_count;
+                            let mut matches = [NO_NODE; MAX_ARRAY_ELEMS];
                             let mut count = 0usize;
                             let n = self.dom.node_count();
                             for id in 0..n {
                                 let nid = id as NodeId;
                                 if self.dom.node(nid).is_element()
                                     && self.is_descendant_of(nid, scope)
-                                    && self.dom.tag(nid).eq_ignore_ascii_case(tag)
+                                    && (tag == b"*" || self.dom.tag(nid).eq_ignore_ascii_case(tag))
                                 {
                                     if count >= MAX_ARRAY_ELEMS {
                                         break;
                                     }
-                                    self.arrays[aid][count] = JsValue::Element(nid);
+                                    matches[count] = nid;
                                     count += 1;
                                 }
                             }
-                            self.array_lens[aid] = count as u8;
-                            self.array_count += 1;
-                            return Ok(JsValue::Array(aid as u8));
+                            return self.alloc_element_array(&matches[..count]);
+                        }
+
+                        // Method: document.getElementsByClassName(names)
+                        if method == b"getElementsByClassName" && *args_count >= 1 {
+                            let scope = match obj {
+                                JsValue::Element(n) => n,
+                                _ => return Err(JsError::TypeError),
+                            };
+                            let arg_id = parser.args_pool[*args_start];
+                            let arg_val = self.eval_expr(parser, arg_id)?;
+                            let wanted = arg_val.as_str().as_bytes();
+                            let mut matches = [NO_NODE; MAX_ARRAY_ELEMS];
+                            let mut count = 0usize;
+                            let n = self.dom.node_count();
+                            for id in 0..n {
+                                let nid = id as NodeId;
+                                if self.dom.node(nid).is_element() && self.is_descendant_of(nid, scope) {
+                                    let classes = self.dom.attr(nid, b"class").unwrap_or(b"");
+                                    if has_all_classes(classes, wanted) {
+                                        if count >= MAX_ARRAY_ELEMS {
+                                            break;
+                                        }
+                                        matches[count] = nid;
+                                        count += 1;
+                                    }
+                                }
+                            }
+                            return self.alloc_element_array(&matches[..count]);
                         }
 
                         // Method: document.createElement(tag_str)
@@ -3160,7 +3204,8 @@ impl<'a> JsRuntime<'a> {
                         }
 
                         // Method: document.querySelector(selector) / element.querySelector(selector)
-                        if method == b"querySelector" {
+                        // Method: document.querySelectorAll(selector) / element.querySelectorAll(selector)
+                        if method == b"querySelector" || method == b"querySelectorAll" {
                             let scope = match obj {
                                 JsValue::Element(n) => n,
                                 _ => return Err(JsError::TypeError),
@@ -3170,7 +3215,12 @@ impl<'a> JsRuntime<'a> {
                             }
                             let arg_id = parser.args_pool[*args_start];
                             let arg_val = self.eval_expr(parser, arg_id)?;
-                            return self.query_selector(scope, arg_val.as_str().as_bytes());
+                            let raw = arg_val.as_str().as_bytes();
+                            return if method == b"querySelector" {
+                                self.query_selector(scope, raw)
+                            } else {
+                                self.query_selector_all(scope, raw)
+                            };
                         }
 
                         // Element attribute methods: hasAttribute, getAttribute, setAttribute, removeAttribute
@@ -3482,7 +3532,7 @@ impl<'a> JsRuntime<'a> {
         // The event object handed to every handler. It lives in the runtime's
         // event stack while the dispatch runs, so a handler that dispatches
         // another event gets its own object.
-        let event_value = self.begin_event(event)?;
+        let event_value = self.begin_event(event, target)?;
 
         // The nodes the event visits, in the order the DOM visits them: the
         // root first for the capture phase, then the target, then the target's
@@ -3515,6 +3565,18 @@ impl<'a> JsRuntime<'a> {
             let in_capture_phase = position + 1 < depth;
             let mut ids = [0u8; MAX_LISTENERS];
             let mut count = 0usize;
+            if let JsValue::Event(ev_idx) = event_value {
+                if let Some(ev) = self.events.get_mut(ev_idx as usize) {
+                    ev.current_target = *node;
+                    ev.event_phase = if is_target {
+                        2
+                    } else if in_capture_phase {
+                        1
+                    } else {
+                        3
+                    };
+                }
+            }
             for j in 0..self.listener_count {
                 let listener = self.listeners[j];
                 let len = listener.event_len as usize;
@@ -3548,7 +3610,7 @@ impl<'a> JsRuntime<'a> {
 
     /// Opens an event object for a dispatch and returns the value a handler
     /// receives as its event argument.
-    fn begin_event(&mut self, name: &[u8]) -> Result<JsValue, JsError> {
+    fn begin_event(&mut self, name: &[u8], target: NodeId) -> Result<JsValue, JsError> {
         if self.event_depth >= MAX_EVENTS {
             return Err(JsError::CapacityExceeded);
         }
@@ -3556,6 +3618,8 @@ impl<'a> JsRuntime<'a> {
         let nlen = name.len().min(MAX_EVENT_NAME_LEN);
         state.name[..nlen].copy_from_slice(&name[..nlen]);
         state.name_len = nlen as u8;
+        state.target = target;
+        state.current_target = target;
         self.events[self.event_depth] = state;
         self.event_depth += 1;
         Ok(JsValue::Event((self.event_depth - 1) as u8))
@@ -3725,7 +3789,21 @@ impl<'a> JsRuntime<'a> {
         JsValue::String(buf, len as u8)
     }
 
-    fn get_element_prop(&self, node_id: NodeId, prop: &[u8]) -> Result<JsValue, JsError> {
+    fn alloc_element_array(&mut self, nodes: &[NodeId]) -> Result<JsValue, JsError> {
+        if self.array_count >= MAX_ARRAYS {
+            return Err(JsError::CapacityExceeded);
+        }
+        let aid = self.array_count;
+        let count = nodes.len().min(MAX_ARRAY_ELEMS);
+        for (i, &nid) in nodes[..count].iter().enumerate() {
+            self.arrays[aid][i] = JsValue::Element(nid);
+        }
+        self.array_lens[aid] = count as u8;
+        self.array_count += 1;
+        Ok(JsValue::Array(aid as u8))
+    }
+
+    fn get_element_prop(&mut self, node_id: NodeId, prop: &[u8]) -> Result<JsValue, JsError> {
         if (node_id as usize) >= self.dom.node_count() {
             return Err(JsError::TypeError);
         }
@@ -3745,6 +3823,112 @@ impl<'a> JsRuntime<'a> {
                 }
             }
             b"textContent" | b"innerText" => Ok(self.collect_text_content(node_id)),
+            b"innerHTML" => {
+                let mut buf = [0u8; MAX_STR_LEN];
+                let n = self.dom.serialize_inner_html(node_id, &mut buf);
+                Ok(JsValue::String(buf, n as u8))
+            }
+            b"tagName" | b"nodeName" => {
+                if self.dom.node(node_id).is_element() {
+                    let mut buf = [0u8; MAX_STR_LEN];
+                    let tag = self.dom.tag(node_id);
+                    let n = tag.len().min(buf.len());
+                    for i in 0..n {
+                        buf[i] = tag[i].to_ascii_uppercase();
+                    }
+                    Ok(JsValue::String(buf, n as u8))
+                } else if node_id == self.dom.root() {
+                    Ok(JsValue::string_from_slice(b"#document"))
+                } else {
+                    Ok(JsValue::string_from_slice(b"#text"))
+                }
+            }
+            b"parentNode" => Ok(self
+                .dom
+                .parent(node_id)
+                .map(JsValue::Element)
+                .unwrap_or(JsValue::Null)),
+            b"parentElement" => Ok(self
+                .dom
+                .parent(node_id)
+                .filter(|&p| self.dom.node(p).is_element())
+                .map(JsValue::Element)
+                .unwrap_or(JsValue::Null)),
+            b"firstElementChild" => {
+                let mut child = self.dom.first_child(node_id);
+                while let Some(cid) = child {
+                    if self.dom.node(cid).is_element() {
+                        return Ok(JsValue::Element(cid));
+                    }
+                    child = self.dom.next_sibling(cid);
+                }
+                Ok(JsValue::Null)
+            }
+            b"lastElementChild" => {
+                let mut last = None;
+                let mut child = self.dom.first_child(node_id);
+                while let Some(cid) = child {
+                    if self.dom.node(cid).is_element() {
+                        last = Some(cid);
+                    }
+                    child = self.dom.next_sibling(cid);
+                }
+                Ok(last.map(JsValue::Element).unwrap_or(JsValue::Null))
+            }
+            b"nextElementSibling" => {
+                let mut sib = self.dom.next_sibling(node_id);
+                while let Some(sid) = sib {
+                    if self.dom.node(sid).is_element() {
+                        return Ok(JsValue::Element(sid));
+                    }
+                    sib = self.dom.next_sibling(sid);
+                }
+                Ok(JsValue::Null)
+            }
+            b"previousElementSibling" => {
+                let Some(parent) = self.dom.parent(node_id) else {
+                    return Ok(JsValue::Null);
+                };
+                let mut prev = None;
+                let mut cur = self.dom.first_child(parent);
+                while let Some(cid) = cur {
+                    if cid == node_id {
+                        break;
+                    }
+                    if self.dom.node(cid).is_element() {
+                        prev = Some(cid);
+                    }
+                    cur = self.dom.next_sibling(cid);
+                }
+                Ok(prev.map(JsValue::Element).unwrap_or(JsValue::Null))
+            }
+            b"children" => {
+                let mut kids = [NO_NODE; MAX_ARRAY_ELEMS];
+                let mut count = 0usize;
+                let mut cur = self.dom.first_child(node_id);
+                while let Some(cid) = cur {
+                    if self.dom.node(cid).is_element() {
+                        if count >= MAX_ARRAY_ELEMS {
+                            break;
+                        }
+                        kids[count] = cid;
+                        count += 1;
+                    }
+                    cur = self.dom.next_sibling(cid);
+                }
+                self.alloc_element_array(&kids[..count])
+            }
+            b"childElementCount" => {
+                let mut count = 0i64;
+                let mut cur = self.dom.first_child(node_id);
+                while let Some(cid) = cur {
+                    if self.dom.node(cid).is_element() {
+                        count += 1;
+                    }
+                    cur = self.dom.next_sibling(cid);
+                }
+                Ok(JsValue::Number(count))
+            }
             b"checked" => Ok(JsValue::Boolean(self.dom.has_attr(node_id, b"checked"))),
             b"disabled" => Ok(JsValue::Boolean(self.dom.has_attr(node_id, b"disabled"))),
             b"className" => {
@@ -3823,6 +4007,17 @@ impl<'a> JsRuntime<'a> {
                 self.mutated = true;
                 Ok(())
             }
+            b"innerHTML" => {
+                if !self.dom.node(node_id).is_element() {
+                    return Err(JsError::TypeError);
+                }
+                let bytes = val.as_str().as_bytes();
+                if !self.dom.set_inner_html(node_id, bytes) {
+                    return Err(JsError::CapacityExceeded);
+                }
+                self.mutated = true;
+                Ok(())
+            }
             b"id" => {
                 if !self.dom.node(node_id).is_element() {
                     return Err(JsError::TypeError);
@@ -3855,43 +4050,40 @@ impl<'a> JsRuntime<'a> {
 
     fn query_selector(&self, scope: NodeId, raw_selector: &[u8]) -> Result<JsValue, JsError> {
         let sel = trim_ascii_bytes(raw_selector);
-        if sel.is_empty() {
-            return Err(JsError::TypeError);
-        }
-        if sel.iter().any(|b| {
-            b.is_ascii_whitespace()
-                || matches!(b, b'>' | b'+' | b'~' | b'[' | b']' | b':' | b',' | b'*')
-        }) {
-            return Err(JsError::UnsupportedSyntax("unsupported querySelector syntax"));
-        }
-        let Some((tag, id, class)) = parse_simple_selector(sel) else {
-            return Err(JsError::TypeError);
-        };
+        validate_selector_list(sel)?;
         let n = self.dom.node_count();
         for idx in 0..n {
             let nid = idx as NodeId;
             if !self.dom.node(nid).is_element() || !self.is_descendant_of(nid, scope) {
                 continue;
             }
-            if let Some(t) = tag {
-                if !self.dom.tag(nid).eq_ignore_ascii_case(t) {
-                    continue;
-                }
+            if selector_list_matches(self.dom, nid, sel)? {
+                return Ok(JsValue::Element(nid));
             }
-            if let Some(expected_id) = id {
-                if self.dom.attr(nid, b"id") != Some(expected_id) {
-                    continue;
-                }
-            }
-            if let Some(expected_class) = class {
-                let classes = self.dom.attr(nid, b"class").unwrap_or(b"");
-                if !class_list_contains(classes, expected_class) {
-                    continue;
-                }
-            }
-            return Ok(JsValue::Element(nid));
         }
         Ok(JsValue::Null)
+    }
+
+    fn query_selector_all(&mut self, scope: NodeId, raw_selector: &[u8]) -> Result<JsValue, JsError> {
+        let sel = trim_ascii_bytes(raw_selector);
+        validate_selector_list(sel)?;
+        let mut matches = [NO_NODE; MAX_ARRAY_ELEMS];
+        let mut count = 0usize;
+        let n = self.dom.node_count();
+        for idx in 0..n {
+            let nid = idx as NodeId;
+            if !self.dom.node(nid).is_element() || !self.is_descendant_of(nid, scope) {
+                continue;
+            }
+            if selector_list_matches(self.dom, nid, sel)? {
+                if count >= MAX_ARRAY_ELEMS {
+                    break;
+                }
+                matches[count] = nid;
+                count += 1;
+            }
+        }
+        self.alloc_element_array(&matches[..count])
     }
 
     fn eval_class_list_method(
@@ -3992,6 +4184,34 @@ impl<'a> JsRuntime<'a> {
                     }
                     Ok(JsValue::Boolean(false))
                 }
+            }
+            b"replace" => {
+                if args_count < 2 {
+                    return Err(JsError::TypeError);
+                }
+                let old_val = self.eval_expr(parser, parser.args_pool[args_start])?;
+                let old_tok = old_val.as_str().as_bytes();
+                let new_val = self.eval_expr(parser, parser.args_pool[args_start + 1])?;
+                let new_tok = new_val.as_str().as_bytes();
+                if !is_valid_class_token(old_tok) || !is_valid_class_token(new_tok) {
+                    return Err(JsError::TypeError);
+                }
+                let mut old_buf = [0u8; MAX_STR_LEN];
+                old_buf[..old_tok.len()].copy_from_slice(old_tok);
+                let old_len = old_tok.len();
+                let mut new_buf = [0u8; MAX_STR_LEN];
+                new_buf[..new_tok.len()].copy_from_slice(new_tok);
+                let new_len = new_tok.len();
+                let present = {
+                    let classes = self.dom.attr(node, b"class").unwrap_or(b"");
+                    class_list_contains(classes, &old_buf[..old_len])
+                };
+                if !present {
+                    return Ok(JsValue::Boolean(false));
+                }
+                self.class_list_remove_tokens(node, &[old_buf], &[old_len])?;
+                self.class_list_add_tokens(node, &[new_buf], &[new_len])?;
+                Ok(JsValue::Boolean(true))
             }
             _ => Err(JsError::UnsupportedSyntax("unsupported classList method")),
         }
@@ -4737,39 +4957,393 @@ fn format_i64_bytes(n: i64, out: &mut [u8; 24]) -> usize {
     pos
 }
 
-fn parse_simple_selector(sel: &[u8]) -> Option<(Option<&[u8]>, Option<&[u8]>, Option<&[u8]>)> {
+fn has_all_classes(classes: &[u8], wanted: &[u8]) -> bool {
+    let mut i = 0usize;
+    let mut any = false;
+    while i < wanted.len() {
+        while i < wanted.len() && wanted[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= wanted.len() {
+            break;
+        }
+        let start = i;
+        while i < wanted.len() && !wanted[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        any = true;
+        if !class_list_contains(classes, &wanted[start..i]) {
+            return false;
+        }
+    }
+    any
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectorCombinator {
+    None,
+    Descendant,
+    Child,
+}
+
+const MAX_SEL_PARTS: usize = 16;
+
+fn validate_selector_list(sel: &[u8]) -> Result<(), JsError> {
     if sel.is_empty() {
-        return None;
+        return Err(JsError::TypeError);
     }
-    if let Some(rest) = sel.strip_prefix(b"#") {
-        if rest.is_empty() || rest.iter().any(|&b| b == b'#' || b == b'.') {
-            return None;
+    // Check syntax of every comma-separated selector up front so non-matching
+    // elements still surface syntax errors on invalid selectors.
+    let mut i = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut quote: u8 = 0;
+    let mut start = 0usize;
+    while i <= sel.len() {
+        let at_end = i == sel.len();
+        let b = if at_end { b',' } else { sel[i] };
+        if quote != 0 {
+            if b == quote && !at_end {
+                quote = 0;
+            }
+            i += 1;
+            continue;
         }
-        return Some((None, Some(rest), None));
-    }
-    if let Some(rest) = sel.strip_prefix(b".") {
-        if rest.is_empty() || rest.iter().any(|&b| b == b'#' || b == b'.') {
-            return None;
+        if !at_end {
+            if b == b'"' || b == b'\'' {
+                quote = b;
+                i += 1;
+                continue;
+            }
+            if b == b'[' {
+                bracket_depth += 1;
+                i += 1;
+                continue;
+            }
+            if b == b']' {
+                if bracket_depth == 0 {
+                    return Err(JsError::TypeError);
+                }
+                bracket_depth -= 1;
+                i += 1;
+                continue;
+            }
+            if bracket_depth == 0 && matches!(b, b':' | b'+' | b'~') {
+                return Err(JsError::UnsupportedSyntax("unsupported querySelector syntax"));
+            }
         }
-        return Some((None, None, Some(rest)));
-    }
-    if let Some(hash_pos) = sel.iter().position(|&b| b == b'#') {
-        let tag = &sel[..hash_pos];
-        let id = &sel[hash_pos + 1..];
-        if tag.is_empty() || id.is_empty() || id.iter().any(|&b| b == b'#' || b == b'.') {
-            return None;
+        if at_end || (b == b',' && bracket_depth == 0) {
+            let part = trim_ascii_bytes(&sel[start..i]);
+            if part.is_empty() {
+                return Err(JsError::TypeError);
+            }
+            let mut dummy_parts = [&b""[..]; MAX_SEL_PARTS];
+            let mut dummy_combs = [SelectorCombinator::None; MAX_SEL_PARTS];
+            let n = parse_complex_selector(part, &mut dummy_parts, &mut dummy_combs)?;
+            for k in 0..n {
+                validate_compound_selector(dummy_parts[k])?;
+            }
+            start = i + 1;
         }
-        return Some((Some(tag), Some(id), None));
+        i += 1;
     }
-    if let Some(dot_pos) = sel.iter().position(|&b| b == b'.') {
-        let tag = &sel[..dot_pos];
-        let class = &sel[dot_pos + 1..];
-        if tag.is_empty() || class.is_empty() || class.iter().any(|&b| b == b'#' || b == b'.') {
-            return None;
+    if quote != 0 || bracket_depth != 0 {
+        return Err(JsError::TypeError);
+    }
+    Ok(())
+}
+
+fn parse_complex_selector<'a>(
+    sel: &'a [u8],
+    parts_out: &mut [&'a [u8]; MAX_SEL_PARTS],
+    combs_out: &mut [SelectorCombinator; MAX_SEL_PARTS],
+) -> Result<usize, JsError> {
+    let mut count = 0usize;
+    let mut i = 0usize;
+    let mut pending_comb = SelectorCombinator::None;
+    while i < sel.len() {
+        while i < sel.len() && sel[i].is_ascii_whitespace() {
+            if count > 0 && pending_comb == SelectorCombinator::None {
+                pending_comb = SelectorCombinator::Descendant;
+            }
+            i += 1;
         }
-        return Some((Some(tag), None, Some(class)));
+        if i >= sel.len() {
+            break;
+        }
+        if sel[i] == b'>' {
+            if count == 0 || pending_comb == SelectorCombinator::Child {
+                return Err(JsError::TypeError);
+            }
+            pending_comb = SelectorCombinator::Child;
+            i += 1;
+            while i < sel.len() && sel[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= sel.len() || sel[i] == b'>' {
+                return Err(JsError::TypeError);
+            }
+            continue;
+        }
+        let start = i;
+        let mut bracket_depth = 0usize;
+        let mut quote: u8 = 0;
+        while i < sel.len() {
+            let b = sel[i];
+            if quote != 0 {
+                if b == quote {
+                    quote = 0;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'"' || b == b'\'' {
+                quote = b;
+                i += 1;
+                continue;
+            }
+            if b == b'[' {
+                bracket_depth += 1;
+                i += 1;
+                continue;
+            }
+            if b == b']' && bracket_depth > 0 {
+                bracket_depth -= 1;
+                i += 1;
+                continue;
+            }
+            if bracket_depth == 0 && (b.is_ascii_whitespace() || b == b'>') {
+                break;
+            }
+            i += 1;
+        }
+        if count >= MAX_SEL_PARTS {
+            return Err(JsError::CapacityExceeded);
+        }
+        parts_out[count] = &sel[start..i];
+        combs_out[count] = pending_comb;
+        count += 1;
+        pending_comb = SelectorCombinator::None;
     }
-    Some((Some(sel), None, None))
+    if count == 0 || pending_comb != SelectorCombinator::None {
+        return Err(JsError::TypeError);
+    }
+    Ok(count)
+}
+
+fn is_selector_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
+fn validate_compound_selector(comp: &[u8]) -> Result<(), JsError> {
+    if comp.is_empty() {
+        return Err(JsError::TypeError);
+    }
+    let mut i = 0usize;
+    if comp[0] == b'*' {
+        i = 1;
+    } else if is_selector_ident_char(comp[0]) {
+        while i < comp.len() && is_selector_ident_char(comp[i]) {
+            i += 1;
+        }
+    }
+    while i < comp.len() {
+        match comp[i] {
+            b'.' | b'#' => {
+                i += 1;
+                let start = i;
+                while i < comp.len() && is_selector_ident_char(comp[i]) {
+                    i += 1;
+                }
+                if i == start {
+                    return Err(JsError::TypeError);
+                }
+            }
+            b'[' => {
+                let close = comp[i + 1..]
+                    .iter()
+                    .position(|&b| b == b']')
+                    .map(|p| i + 1 + p)
+                    .ok_or(JsError::TypeError)?;
+                let inner = trim_ascii_bytes(&comp[i + 1..close]);
+                if inner.is_empty() {
+                    return Err(JsError::TypeError);
+                }
+                if let Some(eq) = inner.iter().position(|&b| b == b'=') {
+                    let attr_name = trim_ascii_bytes(&inner[..eq]);
+                    if attr_name.is_empty()
+                        || !attr_name.iter().all(|&b| is_selector_ident_char(b))
+                    {
+                        return Err(JsError::UnsupportedSyntax("unsupported querySelector syntax"));
+                    }
+                } else if !inner.iter().all(|&b| is_selector_ident_char(b)) {
+                    return Err(JsError::UnsupportedSyntax("unsupported querySelector syntax"));
+                }
+                i = close + 1;
+            }
+            _ => return Err(JsError::UnsupportedSyntax("unsupported querySelector syntax")),
+        }
+    }
+    Ok(())
+}
+
+fn compound_matches_dom(dom: &Dom, node: NodeId, comp: &[u8]) -> bool {
+    if !dom.node(node).is_element() || comp.is_empty() {
+        return false;
+    }
+    let mut i = 0usize;
+    if comp[0] == b'*' {
+        i = 1;
+    } else if is_selector_ident_char(comp[0]) {
+        while i < comp.len() && is_selector_ident_char(comp[i]) {
+            i += 1;
+        }
+        if !dom.tag(node).eq_ignore_ascii_case(&comp[..i]) {
+            return false;
+        }
+    }
+    while i < comp.len() {
+        match comp[i] {
+            b'.' => {
+                i += 1;
+                let start = i;
+                while i < comp.len() && is_selector_ident_char(comp[i]) {
+                    i += 1;
+                }
+                let classes = dom.attr(node, b"class").unwrap_or(b"");
+                if !class_list_contains(classes, &comp[start..i]) {
+                    return false;
+                }
+            }
+            b'#' => {
+                i += 1;
+                let start = i;
+                while i < comp.len() && is_selector_ident_char(comp[i]) {
+                    i += 1;
+                }
+                if dom.attr(node, b"id") != Some(&comp[start..i]) {
+                    return false;
+                }
+            }
+            b'[' => {
+                let Some(rel_close) = comp[i + 1..].iter().position(|&b| b == b']') else {
+                    return false;
+                };
+                let close = i + 1 + rel_close;
+                let inner = trim_ascii_bytes(&comp[i + 1..close]);
+                if let Some(eq) = inner.iter().position(|&b| b == b'=') {
+                    let attr_name = trim_ascii_bytes(&inner[..eq]);
+                    let mut val = trim_ascii_bytes(&inner[eq + 1..]);
+                    if val.len() >= 2
+                        && ((val[0] == b'"' && val[val.len() - 1] == b'"')
+                            || (val[0] == b'\'' && val[val.len() - 1] == b'\''))
+                    {
+                        val = &val[1..val.len() - 1];
+                    }
+                    if dom.attr(node, attr_name) != Some(val) {
+                        return false;
+                    }
+                } else if !dom.has_attr(node, inner) {
+                    return false;
+                }
+                i = close + 1;
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn complex_selector_matches_dom(dom: &Dom, node: NodeId, sel: &[u8]) -> Result<bool, JsError> {
+    let mut parts = [&b""[..]; MAX_SEL_PARTS];
+    let mut combs = [SelectorCombinator::None; MAX_SEL_PARTS];
+    let n = parse_complex_selector(sel, &mut parts, &mut combs)?;
+    if !compound_matches_dom(dom, node, parts[n - 1]) {
+        return Ok(false);
+    }
+    let mut cur = node;
+    let mut idx = n - 1;
+    while idx > 0 {
+        let comb = combs[idx];
+        let wanted = parts[idx - 1];
+        match comb {
+            SelectorCombinator::Child => {
+                let Some(parent) = dom.parent(cur) else {
+                    return Ok(false);
+                };
+                if !compound_matches_dom(dom, parent, wanted) {
+                    return Ok(false);
+                }
+                cur = parent;
+            }
+            SelectorCombinator::Descendant => {
+                let mut anc = dom.parent(cur);
+                let mut found = None;
+                let mut guard = 0usize;
+                while let Some(a) = anc {
+                    if guard > dom.node_count() {
+                        break;
+                    }
+                    guard += 1;
+                    if compound_matches_dom(dom, a, wanted) {
+                        found = Some(a);
+                        break;
+                    }
+                    anc = dom.parent(a);
+                }
+                let Some(matched) = found else {
+                    return Ok(false);
+                };
+                cur = matched;
+            }
+            SelectorCombinator::None => return Ok(false),
+        }
+        idx -= 1;
+    }
+    Ok(true)
+}
+
+fn selector_list_matches(dom: &Dom, node: NodeId, sel_list: &[u8]) -> Result<bool, JsError> {
+    let mut i = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut quote: u8 = 0;
+    let mut start = 0usize;
+    while i <= sel_list.len() {
+        let at_end = i == sel_list.len();
+        let b = if at_end { b',' } else { sel_list[i] };
+        if quote != 0 {
+            if b == quote && !at_end {
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        if !at_end {
+            if b == b'"' || b == b'\'' {
+                quote = b;
+                i += 1;
+                continue;
+            }
+            if b == b'[' {
+                bracket_depth += 1;
+                i += 1;
+                continue;
+            }
+            if b == b']' && bracket_depth > 0 {
+                bracket_depth -= 1;
+                i += 1;
+                continue;
+            }
+        }
+        if at_end || (b == b',' && bracket_depth == 0) {
+            let part = trim_ascii_bytes(&sel_list[start..i]);
+            if complex_selector_matches_dom(dom, node, part)? {
+                return Ok(true);
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    Ok(false)
 }
 
 /// Executes an inline JavaScript snippet against the browser's DOM and returns whether DOM was mutated.
@@ -6440,9 +7014,95 @@ mod tests {
             Err(JsError::TypeError)
         );
         assert!(matches!(
-            execute_script(b"document.querySelector('div > p');", &mut dom, 500),
+            execute_script(b"document.querySelector('div:nth-child(2)');", &mut dom, 500),
             Err(JsError::UnsupportedSyntax(_))
         ));
+    }
+
+    #[test]
+    fn test_query_selector_all_combinators_inner_html_nav_and_event_target() {
+        let mut dom = Dom::new();
+        dom.parse(
+            b"<html><body>\
+            <ul id=\"list\" class=\"menu\"><li class=\"item active\"><button type=\"button\">Go</button></li><li class=\"item\"><span>Two</span></li></ul>\
+            <div id=\"box\"><p>Old</p></div>\
+            </body></html>",
+        );
+
+        let script = b"
+            var items = document.querySelectorAll('#list > li.item');
+            var itemCount = items.length;
+            var active = document.querySelector('li.item.active');
+            var activeTag = active.tagName;
+            var btn = document.querySelector('button[type=\"button\"]');
+            var btnParent = btn.parentElement;
+            var nextSib = active.nextElementSibling;
+            var prevSib = nextSib.previousElementSibling;
+            var firstKid = document.getElementById('list').firstElementChild;
+            var lastKid = document.getElementById('list').lastElementChild;
+            var kidsLen = document.getElementById('list').children.length;
+            var byCls = document.getElementsByClassName('item');
+            var byClsLen = byCls.length;
+            active.classList.replace('active', 'selected');
+            var hasSelected = active.classList.contains('selected');
+            var box = document.getElementById('box');
+            var oldHtml = box.innerHTML;
+            box.innerHTML = '<span class=\"tag\">New</span>';
+            var newTag = box.firstElementChild.tagName;
+            var newText = box.firstElementChild.textContent;
+        ";
+        let lexer = Lexer::new(script);
+        let mut parser = Parser::new(lexer).unwrap();
+        let root = parser.parse_program().unwrap();
+        let mut rt = JsRuntime::new(&mut dom, 4000);
+        rt.eval_program(&parser, root).expect("extended DOM APIs succeed");
+        assert_eq!(rt.get_var(b"itemCount"), Some(JsValue::Number(2)));
+        assert_eq!(rt.get_var(b"activeTag"), Some(JsValue::string_from_slice(b"LI")));
+        assert!(matches!(rt.get_var(b"btn"), Some(JsValue::Element(_))));
+        assert_eq!(rt.get_var(b"btnParent"), rt.get_var(b"active"));
+        assert_eq!(rt.get_var(b"prevSib"), rt.get_var(b"active"));
+        assert_eq!(rt.get_var(b"firstKid"), rt.get_var(b"active"));
+        assert_eq!(rt.get_var(b"lastKid"), rt.get_var(b"nextSib"));
+        assert_eq!(rt.get_var(b"kidsLen"), Some(JsValue::Number(2)));
+        assert_eq!(rt.get_var(b"byClsLen"), Some(JsValue::Number(2)));
+        assert_eq!(rt.get_var(b"hasSelected"), Some(JsValue::Boolean(true)));
+        assert_eq!(rt.get_var(b"oldHtml"), Some(JsValue::string_from_slice(b"<p>Old</p>")));
+        assert_eq!(rt.get_var(b"newTag"), Some(JsValue::string_from_slice(b"SPAN")));
+        assert_eq!(rt.get_var(b"newText"), Some(JsValue::string_from_slice(b"New")));
+
+        // Verify event.target and event.currentTarget during event delegation / bubbling.
+        let mut dom2 = Dom::new();
+        dom2.parse(b"<div id=\"wrap\"><button id=\"btn\">Tap</button><p id=\"out\"></p></div>");
+        let ev_script = b"
+            function onWrap(e) {
+                var out = document.getElementById('out');
+                out.textContent = e.target.id + ':' + e.currentTarget.id + ':' + e.eventPhase;
+            }
+            var wrap = document.getElementById('wrap');
+            wrap.addEventListener('click', onWrap);
+        ";
+        let btn_id = (0..dom2.node_count())
+            .map(|i| i as NodeId)
+            .find(|&n| dom2.attr(n, b"id") == Some(b"btn"))
+            .unwrap();
+        let out_id = (0..dom2.node_count())
+            .map(|i| i as NodeId)
+            .find(|&n| dom2.attr(n, b"id") == Some(b"out"))
+            .unwrap();
+        let mut persisted = PersistedListeners::new();
+        execute_script_reporting_with_listeners(
+            ev_script,
+            &mut dom2,
+            2000,
+            b"DOMContentLoaded",
+            None,
+            &mut persisted,
+        )
+        .unwrap();
+        let dispatch = dispatch_persisted_listener(&mut persisted, btn_id, b"click", &mut dom2, 2000, None).unwrap();
+        assert_eq!(dispatch.fired, 1);
+        let child_text = dom2.first_child(out_id).unwrap();
+        assert_eq!(dom2.text_of(child_text), b"btn:wrap:3");
     }
 
     #[test]

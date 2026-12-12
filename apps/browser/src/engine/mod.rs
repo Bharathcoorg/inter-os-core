@@ -976,15 +976,6 @@ impl NativeFlowEngine {
 
         self.title.fill(0);
         self.title_len = 0;
-        if let Some(t_start) = html.find("<title>") {
-            if let Some(t_end) = html[t_start..].find("</title>") {
-                let title_content = &html[t_start + 7..t_start + t_end];
-                let bytes = title_content.as_bytes();
-                let len = bytes.len().min(self.title.len());
-                self.title[..len].copy_from_slice(&bytes[..len]);
-                self.title_len = len;
-            }
-        }
 
         self.dom = Dom::new();
         self.listeners.clear();
@@ -995,6 +986,12 @@ impl NativeFlowEngine {
             self.csp = crate::http::CspPolicy::UNRESTRICTED;
         }
         self.dom.parse(html.as_bytes());
+        let meta_title = self.dom.meta().title.get(&self.dom);
+        if !meta_title.is_empty() {
+            let len = meta_title.len().min(self.title.len());
+            self.title[..len].copy_from_slice(&meta_title[..len]);
+            self.title_len = len;
+        }
         if let Some(meta_csp) = self.dom.meta_csp_policy() {
             self.csp.merge(&meta_csp);
         }
@@ -1431,10 +1428,10 @@ mod tests {
         assert_eq!(engine.status(), EngineStatus::Ready);
         assert_eq!(engine.name(), "InterOS Native Flow Engine");
 
-        let html = "<html><head><title>Test Doc</title></head><body><h1>Heading</h1><p>Paragraph</p></body></html>";
+        let html = "<html><head><TITLE>Tom &amp; Jerry</TITLE></head><body><h1>Heading</h1><p>Paragraph</p></body></html>";
         let res = engine.load_html(html, Some("https://example.com/test"));
         assert!(res.is_ok());
-        assert_eq!(engine.title(), "Test Doc");
+        assert_eq!(engine.title(), "Tom & Jerry");
         assert_eq!(engine.url(), "https://example.com/test");
         assert!(engine.layout().run_count > 0);
     }

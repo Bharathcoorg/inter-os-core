@@ -1626,12 +1626,14 @@ impl CookieJar {
 
         let mut domain = host;
         let mut host_only = true;
+        let mut saw_domain = false;
         let mut path: &[u8] = default_cookie_path(request_path);
         let mut secure = false;
         let mut http_only = false;
         let mut same_site = SameSitePolicy::Lax;
         let mut expires = u64::MAX;
         let mut expired_now = false;
+        let mut saw_max_age = false;
         // RFC 6265bis §5.5 "Set-Cookie over a non-secure channel": a cookie
         // with the Secure attribute set over plaintext HTTP is discarded, so a
         // network attacker cannot create or overwrite Secure cookies.
@@ -1677,6 +1679,7 @@ impl CookieJar {
                 {
                     return CookieOutcome::Rejected;
                 }
+                saw_domain = true;
                 // WHY the default rule keeps the cookie with its host: the
                 // browser has not been told where the public suffix ends, so
                 // the host it is looking at may itself be a public suffix. A
@@ -1695,21 +1698,39 @@ impl CookieJar {
                 }
             } else if key.eq_ignore_ascii_case(b"max-age") {
                 if let Some(seconds) = parse_i64(value) {
+                    saw_max_age = true;
                     if seconds <= 0 {
                         expires = 0;
                         expired_now = true;
                     } else if now > 0 {
                         expires = now.saturating_add(seconds as u64);
+                        expired_now = false;
+                    } else {
+                        expires = u64::MAX;
+                        expired_now = false;
                     }
                 }
             } else if key.eq_ignore_ascii_case(b"expires") {
-                if let Some(stamp) = parse_http_date(value) {
-                    expires = stamp;
-                    if now > 0 && stamp <= now {
-                        expired_now = true;
+                if !saw_max_age {
+                    if let Some(stamp) = parse_http_date(value) {
+                        expires = stamp;
+                        if now > 0 && stamp <= now {
+                            expired_now = true;
+                        }
                     }
                 }
             }
+        }
+
+        // RFC 6265bis §5.3: enforce __Secure- and __Host- cookie prefix invariants.
+        if name.len() >= 9 && name[..9].eq_ignore_ascii_case(b"__secure-") && !secure {
+            return CookieOutcome::Rejected;
+        }
+        if name.len() >= 7
+            && name[..7].eq_ignore_ascii_case(b"__host-")
+            && (!secure || saw_domain || path != b"/")
+        {
+            return CookieOutcome::Rejected;
         }
 
         // RFC 6265bis §5.6: a `SameSite=None` cookie is only accepted when it
@@ -1768,7 +1789,10 @@ impl CookieJar {
     fn find(&self, name: &[u8], domain: &[u8], path: &[u8]) -> Option<usize> {
         for index in 0..self.count {
             let cookie = &self.cookies[index];
-            if cookie.name() == name && cookie.domain() == domain && cookie.path() == path {
+            if cookie.name() == name
+                && cookie.domain().eq_ignore_ascii_case(domain)
+                && cookie.path() == path
+            {
                 return Some(index);
             }
         }
@@ -2319,14 +2343,22 @@ fn is_token(name: &[u8]) -> bool {
         })
 }
 
+fn is_cookie_octet(byte: u8) -> bool {
+    byte == 0x21
+        || (0x23..=0x2B).contains(&byte)
+        || (0x2D..=0x3A).contains(&byte)
+        || (0x3C..=0x5B).contains(&byte)
+        || (0x5D..=0x7E).contains(&byte)
+}
+
 fn is_cookie_value(value: &[u8]) -> bool {
-    value.iter().all(|&byte| {
-        byte == 0x21
-            || (0x23..=0x2B).contains(&byte)
-            || (0x2D..=0x3A).contains(&byte)
-            || (0x3C..=0x5B).contains(&byte)
-            || (0x5D..=0x7E).contains(&byte)
-    })
+    // RFC 6265 §4.1.1: cookie-value = *cookie-octet / ( DQUOTE *cookie-octet DQUOTE )
+    let inner = if value.len() >= 2 && value[0] == b'"' && value[value.len() - 1] == b'"' {
+        &value[1..value.len() - 1]
+    } else {
+        value
+    };
+    inner.iter().all(|&byte| is_cookie_octet(byte))
 }
 
 fn lower_host(raw: &[u8]) -> &[u8] {
@@ -2422,17 +2454,17 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
         .checked_sub(719_468)
 }
 
-/// Parses the IMF-fixdate form (`Sun, 06 Nov 1994 08:49:37 GMT`).
+/// Parses IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) and the hyphenated
+/// cookie date variant (`Thu, 01-Jan-1970 00:00:00 GMT`, RFC 850 / Netscape).
 ///
-/// The older RFC 850 and asctime forms are not accepted. A cookie whose
-/// expiry the browser cannot read is kept as a session cookie rather than
-/// deleted or given an invented date.
+/// A cookie whose expiry the browser cannot read is kept as a session cookie
+/// rather than deleted or given an invented date.
 pub fn parse_http_date(raw: &[u8]) -> Option<u64> {
     let mut fields = [&b""[..]; 5];
     let mut count = 0usize;
     for token in raw.split(|&b| b == b' ') {
         let token = trim_ascii(token);
-        if token.is_empty() || token.eq_ignore_ascii_case(b"gmt") {
+        if token.is_empty() || token.eq_ignore_ascii_case(b"gmt") || token.eq_ignore_ascii_case(b"utc") {
             continue;
         }
         if count < fields.len() {
@@ -2440,32 +2472,72 @@ pub fn parse_http_date(raw: &[u8]) -> Option<u64> {
             count += 1;
         }
     }
-    // Either "Wdy, DD Mon YYYY HH:MM:SS" or "DD Mon YYYY HH:MM:SS".
+    // Either "Wdy, DD Mon YYYY HH:MM:SS", "DD Mon YYYY HH:MM:SS", or "Wdy, DD-Mon-YYYY HH:MM:SS".
     let mut index = 0usize;
-    if fields[0].ends_with(b",") || (fields[0].len() == 3 && !fields[0][0].is_ascii_digit()) {
+    if fields[0].ends_with(b",") || (fields[0].len() >= 3 && !fields[0][0].is_ascii_digit()) {
         index = 1;
     }
-    if count < index + 4 {
+    if count <= index {
         return None;
     }
-    let day = parse_i64(fields[index])?;
-    let month = match fields[index + 1] {
-        b"Jan" => 1,
-        b"Feb" => 2,
-        b"Mar" => 3,
-        b"Apr" => 4,
-        b"May" => 5,
-        b"Jun" => 6,
-        b"Jul" => 7,
-        b"Aug" => 8,
-        b"Sep" => 9,
-        b"Oct" => 10,
-        b"Nov" => 11,
-        b"Dec" => 12,
-        _ => return None,
+    let (day_bytes, month_bytes, year_bytes, time_bytes) = if fields[index].contains(&b'-') {
+        if count < index + 2 {
+            return None;
+        }
+        let mut date_parts = fields[index].split(|&b| b == b'-');
+        let d = date_parts.next()?;
+        let m = date_parts.next()?;
+        let y = date_parts.next()?;
+        if date_parts.next().is_some() {
+            return None;
+        }
+        (d, m, y, fields[index + 1])
+    } else {
+        if count < index + 4 {
+            return None;
+        }
+        (fields[index], fields[index + 1], fields[index + 2], fields[index + 3])
     };
-    let year = parse_i64(fields[index + 2])?;
-    let mut time = fields[index + 3].split(|&b| b == b':');
+    let day = parse_i64(day_bytes)?;
+    let month = if month_bytes.eq_ignore_ascii_case(b"jan") {
+        1
+    } else if month_bytes.eq_ignore_ascii_case(b"feb") {
+        2
+    } else if month_bytes.eq_ignore_ascii_case(b"mar") {
+        3
+    } else if month_bytes.eq_ignore_ascii_case(b"apr") {
+        4
+    } else if month_bytes.eq_ignore_ascii_case(b"may") {
+        5
+    } else if month_bytes.eq_ignore_ascii_case(b"jun") {
+        6
+    } else if month_bytes.eq_ignore_ascii_case(b"jul") {
+        7
+    } else if month_bytes.eq_ignore_ascii_case(b"aug") {
+        8
+    } else if month_bytes.eq_ignore_ascii_case(b"sep") {
+        9
+    } else if month_bytes.eq_ignore_ascii_case(b"oct") {
+        10
+    } else if month_bytes.eq_ignore_ascii_case(b"nov") {
+        11
+    } else if month_bytes.eq_ignore_ascii_case(b"dec") {
+        12
+    } else {
+        return None;
+    };
+    let raw_year = parse_i64(year_bytes)?;
+    // RFC 6265 §5.1.1 two-digit year normalization.
+    let year = if year_bytes.len() <= 2 && (0..=99).contains(&raw_year) {
+        if raw_year <= 69 {
+            2000 + raw_year
+        } else {
+            1900 + raw_year
+        }
+    } else {
+        raw_year
+    };
+    let mut time = time_bytes.split(|&b| b == b':');
     let hour = parse_i64(time.next()?)?;
     let minute = parse_i64(time.next()?)?;
     let second = parse_i64(time.next()?)?;
@@ -6877,5 +6949,90 @@ Content-Security-Policy: script-src 'self'; img-src https://img.example.com\r\n\
         assert!(policy.allows_image_url(page, b"https://img.example.com/a.png"));
         assert!(!policy.allows_image_url(page, b"https://app.example.com/a.png"));
         assert!(!policy.allows_image_url(page, b"https://cdn.example.com/a.png"));
+    }
+
+    #[test]
+    fn quoted_cookie_values_hyphen_expires_max_age_precedence_and_prefixes() {
+        let mut jar = CookieJar::new();
+        let now = 1_750_000_000u64;
+
+        // Quoted cookie value per RFC 6265 §4.1.1.
+        assert_eq!(
+            jar.store(b"https://app.example.com/", b"token=\"abc-123\"; Path=/", now),
+            CookieOutcome::Stored
+        );
+        let mut out = [0u8; 256];
+        let len = jar.header_for(b"https://app.example.com/", now, &mut out);
+        assert_eq!(&out[..len], b"token=\"abc-123\"");
+
+        // Max-Age takes precedence over an already-past Expires, regardless of order.
+        assert_eq!(
+            jar.store(
+                b"https://app.example.com/",
+                b"token=\"fresh\"; Max-Age=3600; Expires=Thu, 01-Jan-1970 00:00:00 GMT",
+                now
+            ),
+            CookieOutcome::Stored
+        );
+        let len = jar.header_for(b"https://app.example.com/", now + 100, &mut out);
+        assert_eq!(&out[..len], b"token=\"fresh\"");
+
+        // Hyphenated RFC 850 / Netscape Expires date in the past deletes the cookie.
+        assert_eq!(
+            jar.store(
+                b"https://app.example.com/",
+                b"token=; Expires=Thu, 01-Jan-1970 00:00:00 GMT; Path=/",
+                now
+            ),
+            CookieOutcome::Deleted
+        );
+        assert_eq!(jar.header_for(b"https://app.example.com/", now, &mut out), 0);
+
+        // Case-insensitive host deduplication (no duplicate cookies on Example.COM vs example.com).
+        assert_eq!(
+            jar.store(b"https://Example.COM/a", b"pref=1; Path=/", now),
+            CookieOutcome::Stored
+        );
+        assert_eq!(
+            jar.store(b"https://example.com/b", b"pref=2; Path=/", now),
+            CookieOutcome::Stored
+        );
+        assert_eq!(jar.len(), 1);
+        let len = jar.header_for(b"https://example.com/c", now, &mut out);
+        assert_eq!(&out[..len], b"pref=2");
+
+        // __Secure- and __Host- prefix enforcement.
+        assert_eq!(
+            jar.store(b"https://app.example.com/", b"__Secure-id=1; Path=/", now),
+            CookieOutcome::Rejected
+        );
+        assert_eq!(
+            jar.store(b"https://app.example.com/", b"__Secure-id=1; Secure; Path=/", now),
+            CookieOutcome::Stored
+        );
+        assert_eq!(
+            jar.store(
+                b"https://app.example.com/",
+                b"__Host-sid=1; Secure; Domain=example.com; Path=/",
+                now
+            ),
+            CookieOutcome::Rejected
+        );
+        assert_eq!(
+            jar.store(
+                b"https://app.example.com/sub",
+                b"__Host-sid=1; Secure; Path=/sub",
+                now
+            ),
+            CookieOutcome::Rejected
+        );
+        assert_eq!(
+            jar.store(
+                b"https://app.example.com/sub",
+                b"__Host-sid=1; Secure; Path=/",
+                now
+            ),
+            CookieOutcome::Stored
+        );
     }
 }

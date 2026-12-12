@@ -28,6 +28,7 @@ pub enum Display {
     None,
     Block,
     Inline,
+    InlineBlock,
     ListItem,
     Table,
     TableRow,
@@ -51,6 +52,15 @@ pub enum JustifyContent {
     Center,
     FlexEnd,
     SpaceBetween,
+}
+
+/// Alignment along the cross axis in flex layout.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AlignItems {
+    Stretch,
+    FlexStart,
+    Center,
+    FlexEnd,
 }
 
 /// CSS box sizing model.
@@ -185,9 +195,12 @@ pub struct BoxStyle {
     pub has_bottom: bool,
     pub flex_direction: FlexDirection,
     pub justify_content: JustifyContent,
+    pub align_items: AlignItems,
     pub gap: u16,
     pub grid_columns: u8,
     pub box_sizing: BoxSizing,
+    pub line_height: u16,
+    pub line_height_milli: u16,
     pub has_width: bool,
     pub has_height: bool,
     pub unsupported: [UnsupportedStyleNotice; MAX_UNSUPPORTED_NOTICES],
@@ -235,9 +248,12 @@ impl BoxStyle {
         has_bottom: false,
         flex_direction: FlexDirection::Row,
         justify_content: JustifyContent::FlexStart,
+        align_items: AlignItems::Stretch,
         gap: 0,
         grid_columns: 2,
         box_sizing: BoxSizing::ContentBox,
+        line_height: 0,
+        line_height_milli: 0,
         has_width: false,
         has_height: false,
         unsupported: [UnsupportedStyleNotice::EMPTY; MAX_UNSUPPORTED_NOTICES],
@@ -264,7 +280,19 @@ impl BoxStyle {
     }
 
     pub fn is_inline_level(&self) -> bool {
-        matches!(self.display, Display::Inline | Display::Field)
+        matches!(self.display, Display::Inline | Display::InlineBlock | Display::Field)
+    }
+
+    /// Returns the explicit CSS line height in logical pixels for `base_line_h`,
+    /// or `0` when using the font's natural line height.
+    pub fn effective_line_height(&self, base_line_h: usize) -> i32 {
+        if self.line_height > 0 {
+            self.line_height as i32
+        } else if self.line_height_milli > 0 {
+            ((base_line_h * self.line_height_milli as usize) / 1000).max(1) as i32
+        } else {
+            0
+        }
     }
 
     pub fn text_color(&self) -> Option<u32> {
@@ -368,9 +396,11 @@ pub fn compute(
             style.scale = parent.scale;
         }
         style.bold |= parent.bold;
-        // CSS text-align, list-style-type, and white-space inherit unless
+        // CSS text-align, line-height, list-style-type, and white-space inherit unless
         // the element's user-agent role specifies its own (ul/ol/pre).
         style.text_align = parent.text_align;
+        style.line_height = parent.line_height;
+        style.line_height_milli = parent.line_height_milli;
         if tag != b"ul" && tag != b"ol" {
             style.list_style_type = parent.list_style_type;
         }
@@ -848,6 +878,9 @@ fn apply_single_declaration(
         } else if val.eq_ignore_ascii_case(b"block") {
             style.display = Display::Block;
             style.hidden = false;
+        } else if val.eq_ignore_ascii_case(b"inline-block") {
+            style.display = Display::InlineBlock;
+            style.hidden = false;
         } else if val.eq_ignore_ascii_case(b"inline") {
             style.display = Display::Inline;
             style.hidden = false;
@@ -901,6 +934,35 @@ fn apply_single_declaration(
         } else if record_unsupported {
             style.record_unsupported(prop);
         }
+    } else if prop.eq_ignore_ascii_case(b"align-items") {
+        if val.eq_ignore_ascii_case(b"stretch") {
+            style.align_items = AlignItems::Stretch;
+        } else if val.eq_ignore_ascii_case(b"flex-start") {
+            style.align_items = AlignItems::FlexStart;
+        } else if val.eq_ignore_ascii_case(b"center") {
+            style.align_items = AlignItems::Center;
+        } else if val.eq_ignore_ascii_case(b"flex-end") {
+            style.align_items = AlignItems::FlexEnd;
+        } else if record_unsupported {
+            style.record_unsupported(prop);
+        }
+    } else if prop.eq_ignore_ascii_case(b"line-height") {
+        if val.eq_ignore_ascii_case(b"normal") {
+            style.line_height = 0;
+            style.line_height_milli = 0;
+        } else if ends_with_ignore_ascii_case(val, b"px") {
+            if let Some(n) = parse_css_length(val) {
+                if n > 0 {
+                    style.line_height = n as u16;
+                    style.line_height_milli = 0;
+                }
+            }
+        } else if let Some(milli) = parse_css_milli(val) {
+            if milli > 0 {
+                style.line_height = 0;
+                style.line_height_milli = milli;
+            }
+        }
     } else if prop.eq_ignore_ascii_case(b"box-sizing") {
         if val.eq_ignore_ascii_case(b"border-box") {
             style.box_sizing = BoxSizing::BorderBox;
@@ -922,6 +984,18 @@ fn apply_single_declaration(
         } else if record_unsupported {
             style.record_unsupported(prop);
         }
+    } else if prop.eq_ignore_ascii_case(b"margin") {
+        apply_box_shorthand(
+            val,
+            &mut style.margin_top,
+            &mut style.margin_right,
+            &mut style.margin_bottom,
+            &mut style.margin_left,
+        );
+    } else if prop.eq_ignore_ascii_case(b"margin-top") {
+        if let Some(n) = parse_css_length(val) {
+            style.margin_top = n.clamp(0, 128);
+        }
     } else if prop.eq_ignore_ascii_case(b"margin-bottom") {
         if let Some(n) = parse_css_length(val) {
             style.margin_bottom = n.clamp(0, 128);
@@ -934,6 +1008,14 @@ fn apply_single_declaration(
         if let Some(n) = parse_css_length(val) {
             style.margin_right = n.clamp(0, 128);
         }
+    } else if prop.eq_ignore_ascii_case(b"padding") {
+        apply_box_shorthand(
+            val,
+            &mut style.padding_top,
+            &mut style.padding_right,
+            &mut style.padding_bottom,
+            &mut style.padding_left,
+        );
     } else if prop.eq_ignore_ascii_case(b"padding-top") {
         if let Some(n) = parse_css_length(val) {
             style.padding_top = n.clamp(0, 128);
@@ -942,9 +1024,33 @@ fn apply_single_declaration(
         if let Some(n) = parse_css_length(val) {
             style.padding_bottom = n.clamp(0, 128);
         }
+    } else if prop.eq_ignore_ascii_case(b"padding-left") {
+        if let Some(n) = parse_css_length(val) {
+            style.padding_left = n.clamp(0, 128);
+        }
     } else if prop.eq_ignore_ascii_case(b"padding-right") {
         if let Some(n) = parse_css_length(val) {
             style.padding_right = n.clamp(0, 128);
+        }
+    } else if prop.eq_ignore_ascii_case(b"border") {
+        if val.eq_ignore_ascii_case(b"none") || val.eq_ignore_ascii_case(b"0") || val.eq_ignore_ascii_case(b"0px") {
+            style.border = 0;
+        } else {
+            let mut width = 1u8;
+            for tok in val.split(|&b| b == b' ' || b == b'\t') {
+                let tok = trim_ascii(tok);
+                if !tok.is_empty() && tok[0].is_ascii_digit() {
+                    if let Some(n) = parse_css_length(tok) {
+                        width = n.clamp(0, 4) as u8;
+                    }
+                    break;
+                }
+            }
+            style.border = width;
+        }
+    } else if prop.eq_ignore_ascii_case(b"border-width") {
+        if let Some(n) = parse_css_length(val) {
+            style.border = n.clamp(0, 4) as u8;
         }
     } else if is_known_css_property(prop) {
         // Standard core properties are cascaded by css::cascade or handled at the element level.
@@ -971,6 +1077,7 @@ fn is_known_css_property(prop: &[u8]) -> bool {
         || prop.eq_ignore_ascii_case(b"padding-left")
         || prop.eq_ignore_ascii_case(b"padding-right")
         || prop.eq_ignore_ascii_case(b"border")
+        || prop.eq_ignore_ascii_case(b"border-width")
         || prop.eq_ignore_ascii_case(b"border-color")
         || prop.eq_ignore_ascii_case(b"display")
         || prop.eq_ignore_ascii_case(b"width")
@@ -978,6 +1085,8 @@ fn is_known_css_property(prop: &[u8]) -> bool {
         || prop.eq_ignore_ascii_case(b"gap")
         || prop.eq_ignore_ascii_case(b"flex-direction")
         || prop.eq_ignore_ascii_case(b"justify-content")
+        || prop.eq_ignore_ascii_case(b"align-items")
+        || prop.eq_ignore_ascii_case(b"line-height")
         || prop.eq_ignore_ascii_case(b"box-sizing")
         || prop.eq_ignore_ascii_case(b"grid-template-columns")
         || prop.eq_ignore_ascii_case(b"grid-gap")
@@ -1024,6 +1133,125 @@ fn parse_grid_template_columns(val: &[u8]) -> Option<u8> {
         Some(count.min(16))
     } else {
         None
+    }
+}
+
+fn ends_with_ignore_ascii_case(haystack: &[u8], suffix: &[u8]) -> bool {
+    haystack.len() >= suffix.len()
+        && haystack[haystack.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+}
+
+fn parse_css_milli(val: &[u8]) -> Option<u16> {
+    let val = trim_ascii(val);
+    if val.is_empty() || val[0] == b'-' {
+        return None;
+    }
+    let mut whole: u32 = 0;
+    let mut frac: u32 = 0;
+    let mut frac_scale: u32 = 1;
+    let mut seen_dot = false;
+    let mut any = false;
+    for &b in val {
+        if b.is_ascii_digit() {
+            any = true;
+            if seen_dot {
+                if frac_scale < 1000 {
+                    frac = frac * 10 + (b - b'0') as u32;
+                    frac_scale *= 10;
+                }
+            } else {
+                whole = whole.saturating_mul(10).saturating_add((b - b'0') as u32);
+            }
+        } else if b == b'.' && !seen_dot {
+            seen_dot = true;
+        } else {
+            break;
+        }
+    }
+    if !any {
+        return None;
+    }
+    let milli = whole
+        .saturating_mul(1000)
+        .saturating_add(frac.saturating_mul(1000 / frac_scale));
+    Some(milli.min(u16::MAX as u32) as u16)
+}
+
+fn apply_box_shorthand(
+    val: &[u8],
+    top: &mut i16,
+    right: &mut i16,
+    bottom: &mut i16,
+    left: &mut i16,
+) {
+    let mut vals: [Option<i16>; 4] = [None; 4];
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < val.len() && count < 4 {
+        while i < val.len() && val[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= val.len() {
+            break;
+        }
+        let start = i;
+        while i < val.len() && !val[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let tok = &val[start..i];
+        vals[count] = if tok.eq_ignore_ascii_case(b"auto") {
+            None
+        } else {
+            parse_css_length(tok).map(|n| n.clamp(0, 128))
+        };
+        count += 1;
+    }
+    match count {
+        1 => {
+            if let Some(v) = vals[0] {
+                *top = v;
+                *right = v;
+                *bottom = v;
+                *left = v;
+            }
+        }
+        2 => {
+            if let Some(v) = vals[0] {
+                *top = v;
+                *bottom = v;
+            }
+            if let Some(v) = vals[1] {
+                *right = v;
+                *left = v;
+            }
+        }
+        3 => {
+            if let Some(v) = vals[0] {
+                *top = v;
+            }
+            if let Some(v) = vals[1] {
+                *right = v;
+                *left = v;
+            }
+            if let Some(v) = vals[2] {
+                *bottom = v;
+            }
+        }
+        4 => {
+            if let Some(v) = vals[0] {
+                *top = v;
+            }
+            if let Some(v) = vals[1] {
+                *right = v;
+            }
+            if let Some(v) = vals[2] {
+                *bottom = v;
+            }
+            if let Some(v) = vals[3] {
+                *left = v;
+            }
+        }
+        _ => {}
     }
 }
 

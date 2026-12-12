@@ -347,6 +347,7 @@ pub struct FieldItem {
     pub value: StrRef,
     pub placeholder: StrRef,
     pub checked: bool,
+    pub link: u8,
 }
 
 impl FieldItem {
@@ -362,6 +363,7 @@ impl FieldItem {
         value: StrRef::EMPTY,
         placeholder: StrRef::EMPTY,
         checked: false,
+        link: NO_LINK,
     };
 }
 
@@ -595,6 +597,8 @@ pub fn build_with_outcomes(
         outcomes,
         out,
         segs: Segs::new(),
+        segs_base: 0,
+        inline_depth: 0,
         overflow: dom.overflow(),
         max_bottom: 0,
     };
@@ -628,6 +632,8 @@ struct Builder<'a, 's> {
     /// The inline segments collected but not yet laid into lines. One list
     /// for the whole page, emptied whenever it fills.
     segs: Segs,
+    segs_base: usize,
+    inline_depth: u8,
     overflow: u32,
     max_bottom: i32,
 }
@@ -642,15 +648,28 @@ struct Flow {
     width: usize,
     y: i32,
     pending_space: bool,
+    text_align: style::TextAlign,
+    min_line_height: i32,
+    depth: usize,
 }
 
 impl Flow {
-    const fn new(x: i32, y: i32, width: usize) -> Self {
+    const fn new(
+        x: i32,
+        y: i32,
+        width: usize,
+        text_align: style::TextAlign,
+        min_line_height: i32,
+        depth: usize,
+    ) -> Self {
         Self {
             x,
             width,
             y,
             pending_space: false,
+            text_align,
+            min_line_height,
+            depth,
         }
     }
 }
@@ -669,6 +688,7 @@ enum Seg {
         color: u32,
         has_color: bool,
         space_before: bool,
+        nowrap: bool,
         link: u8,
     },
     Break,
@@ -679,6 +699,12 @@ enum Seg {
     Image {
         node: NodeId,
         link: u8,
+    },
+    InlineBlock {
+        node: NodeId,
+        link: u8,
+        space_before: bool,
+        nowrap: bool,
     },
 }
 
@@ -710,17 +736,8 @@ impl Segs {
         }
     }
 
-    fn clear(&mut self) {
-        self.len = 0;
-        self.overflowed = false;
-    }
-
     fn is_full(&self) -> bool {
         self.len >= MAX_SEGMENTS
-    }
-
-    fn is_empty(&self) -> bool {
-        self.len == 0
     }
 }
 
@@ -739,7 +756,14 @@ impl<'a, 's> Builder<'a, 's> {
             self.note(OVERFLOW_BLOCK_DEPTH);
             return y;
         }
-        let mut flow = Flow::new(x, y, width);
+        let mut flow = Flow::new(
+            x,
+            y,
+            width,
+            parent_style.text_align,
+            parent_style.effective_line_height(font::line_height(parent_style.scale as usize)),
+            depth,
+        );
         let ordered = self.dom.tag(parent).eq_ignore_ascii_case(b"ol");
         let mut list_index = 0usize;
 
@@ -1030,7 +1054,14 @@ impl<'a, 's> Builder<'a, 's> {
             self.note(OVERFLOW_BLOCK_DEPTH);
             return y;
         }
-        let mut flow = Flow::new(x, y, width);
+        let mut flow = Flow::new(
+            x,
+            y,
+            width,
+            style.text_align,
+            style.effective_line_height(font::line_height(style.scale as usize)),
+            depth,
+        );
         let mut child = self.dom.first_child(node);
         while let Some(child_id) = child {
             let is_text = self.dom.node(child_id).is_text();
@@ -1070,7 +1101,7 @@ impl<'a, 's> Builder<'a, 's> {
     ) -> i32 {
         let (w, h) = field_size(self.dom, node, style, width);
         let checked = self.dom.has_attr(node, b"checked");
-        self.push_field(node, style, x, y, w, h, checked);
+        self.push_field(node, style, x, y, w, h, checked, self.link_of(node));
         if style.css.has_background {
             self.push_rect(x, y, w as u16, h as u16, style.css.background, RectKind::Fill);
         }
@@ -1093,17 +1124,26 @@ impl<'a, 's> Builder<'a, 's> {
             self.note(OVERFLOW_BLOCK_DEPTH);
             return top;
         }
-        let mut children = [super::dom::NO_NODE; 64];
+        #[derive(Clone, Copy)]
+        enum FlexItem {
+            Element(NodeId),
+            Text(NodeId),
+        }
+        let mut children = [FlexItem::Element(super::dom::NO_NODE); 64];
         let mut child_count = 0usize;
         let mut child = self.dom.first_child(node);
         while let Some(c) = child {
             if self.dom.node(c).is_element() {
                 let s = style::compute(self.dom, c, self.sheet, Some(parent_style));
-                if s.display != Display::None {
-                    if child_count < children.len() {
-                        children[child_count] = c;
-                        child_count += 1;
-                    }
+                if s.display != Display::None && child_count < children.len() {
+                    children[child_count] = FlexItem::Element(c);
+                    child_count += 1;
+                }
+            } else if self.dom.node(c).is_text() {
+                let txt = self.dom.text_of(c);
+                if !txt.iter().all(|&b| is_html_space(b)) && child_count < children.len() {
+                    children[child_count] = FlexItem::Text(c);
+                    child_count += 1;
                 }
             }
             child = self.dom.next_sibling(c);
@@ -1118,20 +1158,112 @@ impl<'a, 's> Builder<'a, 's> {
         match parent_style.flex_direction {
             super::style::FlexDirection::Column => {
                 let mut curr_y = top;
-                for (i, &c) in children[..child_count].iter().enumerate() {
+                for (i, &item) in children[..child_count].iter().enumerate() {
                     if i > 0 {
                         curr_y += gap;
                     }
-                    curr_y = self.layout_block(c, content_x, curr_y, inner_w, parent_style, depth, Marker::None);
+                    match item {
+                        FlexItem::Element(c) => {
+                            curr_y = self.layout_block(c, content_x, curr_y, inner_w, parent_style, depth, Marker::None);
+                        }
+                        FlexItem::Text(t) => {
+                            let mut flow = Flow::new(
+                                content_x,
+                                curr_y,
+                                inner_w,
+                                parent_style.text_align,
+                                parent_style.effective_line_height(font::line_height(parent_style.scale as usize)),
+                                depth,
+                            );
+                            self.collect_text(t, parent_style, NO_LINK, &mut flow);
+                            curr_y = self.flush_inline(&mut flow);
+                            self.bump(curr_y);
+                        }
+                    }
                 }
                 curr_y
             }
             super::style::FlexDirection::Row => {
                 let total_gaps = (child_count.saturating_sub(1) as i32) * gap;
                 let avail_w = (inner_w as i32).saturating_sub(total_gaps).max(16) as usize;
-                let per_child_w = (avail_w / child_count).max(16);
 
-                let total_content_w = (per_child_w as i32 * child_count as i32) + total_gaps;
+                let mut desired = [0usize; 64];
+                let mut is_fixed = [false; 64];
+                for i in 0..child_count {
+                    match children[i] {
+                        FlexItem::Element(c) => {
+                            let s = style::compute(self.dom, c, self.sheet, Some(parent_style));
+                            let ml = s.margin_left.max(0) as usize;
+                            let mr = s.margin_right.max(0) as usize;
+                            let pl = s.padding_left.max(0) as usize;
+                            let pr = s.padding_right.max(0) as usize;
+                            let b2 = (s.border as usize) * 2;
+                            if s.has_width && s.width > 0 {
+                                let outer = if s.box_sizing == super::style::BoxSizing::BorderBox {
+                                    s.width as usize + ml + mr
+                                } else {
+                                    s.width as usize + ml + mr + pl + pr + b2
+                                };
+                                desired[i] = outer.clamp(16, avail_w);
+                                is_fixed[i] = true;
+                            } else if s.display == Display::Field {
+                                let (fw, _) = field_size(self.dom, c, &s, avail_w);
+                                desired[i] = (fw + ml + mr).clamp(16, avail_w);
+                            } else {
+                                let content_w = self.measure_inline_width(c, &s, avail_w);
+                                desired[i] = (content_w + ml + mr + pl + pr + b2).clamp(16, avail_w);
+                            }
+                        }
+                        FlexItem::Text(t) => {
+                            let bytes = self.dom.text_of(t);
+                            let tw = font::measure(bytes, parent_style.scale as usize) as usize;
+                            desired[i] = tw.clamp(8, avail_w);
+                        }
+                    }
+                }
+
+                let mut item_w = [0usize; 64];
+                let sum_desired: usize = desired[..child_count].iter().sum();
+                if sum_desired <= avail_w {
+                    item_w[..child_count].copy_from_slice(&desired[..child_count]);
+                } else {
+                    let fixed_sum: usize = (0..child_count)
+                        .filter(|&i| is_fixed[i])
+                        .map(|i| desired[i])
+                        .sum();
+                    let auto_count = (0..child_count).filter(|&i| !is_fixed[i]).count();
+                    if auto_count == 0 || fixed_sum >= avail_w {
+                        let fair = (avail_w / child_count).max(16);
+                        for w in &mut item_w[..child_count] {
+                            *w = fair;
+                        }
+                    } else {
+                        let rem = avail_w - fixed_sum;
+                        let fair = (rem / auto_count).max(16);
+                        let mut small_sum = 0usize;
+                        let mut large_count = 0usize;
+                        for i in 0..child_count {
+                            if is_fixed[i] {
+                                item_w[i] = desired[i];
+                            } else if desired[i] <= fair {
+                                item_w[i] = desired[i];
+                                small_sum += desired[i];
+                            } else {
+                                large_count += 1;
+                            }
+                        }
+                        if large_count > 0 {
+                            let large_w = (rem.saturating_sub(small_sum) / large_count).max(16);
+                            for i in 0..child_count {
+                                if !is_fixed[i] && item_w[i] == 0 {
+                                    item_w[i] = large_w;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let total_content_w: i32 = item_w[..child_count].iter().map(|&w| w as i32).sum::<i32>() + total_gaps;
                 let free_space = (inner_w as i32).saturating_sub(total_content_w).max(0);
 
                 let start_offset = match parent_style.justify_content {
@@ -1146,13 +1278,60 @@ impl<'a, 's> Builder<'a, 's> {
                     0
                 };
 
+                let mut spans = [(0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, top); 64];
                 let mut max_bottom = top;
                 let mut curr_x = content_x + start_offset;
 
-                for &c in &children[..child_count] {
-                    let child_bottom = self.layout_block(c, curr_x, top, per_child_w, parent_style, depth, Marker::None);
+                for i in 0..child_count {
+                    let r0 = self.out.run_count;
+                    let q0 = self.out.rect_count;
+                    let f0 = self.out.field_count;
+                    let m0 = self.out.image_count;
+                    let l0 = self.out.link_count;
+                    let w = item_w[i].max(8);
+                    let child_bottom = match children[i] {
+                        FlexItem::Element(c) => self.layout_block(c, curr_x, top, w, parent_style, depth, Marker::None),
+                        FlexItem::Text(t) => {
+                            let mut flow = Flow::new(
+                                curr_x,
+                                top,
+                                w,
+                                parent_style.text_align,
+                                parent_style.effective_line_height(font::line_height(parent_style.scale as usize)),
+                                depth,
+                            );
+                            self.collect_text(t, parent_style, NO_LINK, &mut flow);
+                            let b = self.flush_inline(&mut flow);
+                            self.bump(b);
+                            b
+                        }
+                    };
+                    spans[i] = (
+                        r0, self.out.run_count,
+                        q0, self.out.rect_count,
+                        f0, self.out.field_count,
+                        m0, self.out.image_count,
+                        l0, self.out.link_count,
+                        child_bottom,
+                    );
                     max_bottom = max_bottom.max(child_bottom);
-                    curr_x += per_child_w as i32 + gap + extra_gap;
+                    curr_x += w as i32 + gap + extra_gap;
+                }
+
+                if matches!(
+                    parent_style.align_items,
+                    super::style::AlignItems::Center | super::style::AlignItems::FlexEnd
+                ) {
+                    for &(r0, r1, q0, q1, f0, f1, m0, m1, l0, l1, cb) in &spans[..child_count] {
+                        let dy = match parent_style.align_items {
+                            super::style::AlignItems::Center => (max_bottom - cb).max(0) / 2,
+                            super::style::AlignItems::FlexEnd => (max_bottom - cb).max(0),
+                            _ => 0,
+                        };
+                        if dy > 0 {
+                            self.shift_items_xy(r0, r1, q0, q1, f0, f1, m0, m1, l0, l1, 0, dy);
+                        }
+                    }
                 }
                 max_bottom
             }
@@ -1360,6 +1539,22 @@ impl<'a, 's> Builder<'a, 's> {
             flow.pending_space = false;
             return;
         }
+        if style.display == Display::InlineBlock {
+            let space_before = flow.pending_space && self.segs.len > self.segs_base;
+            let nowrap = style.white_space == style::WhiteSpace::Nowrap;
+            flow.pending_space = false;
+            self.push_seg(
+                flow,
+                Seg::InlineBlock {
+                    node,
+                    link,
+                    space_before,
+                    nowrap,
+                },
+            );
+            flow.pending_space = true;
+            return;
+        }
         if style.preformatted {
             let mut child = self.dom.first_child(node);
             while let Some(id) = child {
@@ -1409,7 +1604,7 @@ impl<'a, 's> Builder<'a, 's> {
         while i < n {
             let b = bytes[i];
             if is_html_space(b) {
-                if !self.segs.is_empty() {
+                if self.segs.len > self.segs_base {
                     flow.pending_space = true;
                 }
                 i += 1;
@@ -1423,7 +1618,8 @@ impl<'a, 's> Builder<'a, 's> {
                 start: text_ref.start + start as u32,
                 len: (i - start).min(u16::MAX as usize) as u16,
             };
-            let space_before = flow.pending_space && !self.segs.is_empty();
+            let space_before = flow.pending_space && self.segs.len > self.segs_base;
+            let nowrap = style.white_space == style::WhiteSpace::Nowrap;
             flow.pending_space = false;
             self.push_seg(
                 flow,
@@ -1434,6 +1630,7 @@ impl<'a, 's> Builder<'a, 's> {
                     color: style.css.color,
                     has_color: style.css.has_color,
                     space_before,
+                    nowrap,
                     link,
                 },
             );
@@ -1459,6 +1656,7 @@ impl<'a, 's> Builder<'a, 's> {
                             color: style.css.color,
                             has_color: style.css.has_color,
                             space_before: false,
+                            nowrap: false,
                             link,
                         },
                     );
@@ -1480,6 +1678,7 @@ impl<'a, 's> Builder<'a, 's> {
                     color: style.css.color,
                     has_color: style.css.has_color,
                     space_before: false,
+                    nowrap: false,
                     link,
                 },
             );
@@ -1492,9 +1691,12 @@ impl<'a, 's> Builder<'a, 's> {
     /// out of room mid-paragraph calls it, and the next collection resumes from
     /// the line this one ended, so a paragraph of any length flows.
     fn flush_inline(&mut self, flow: &mut Flow) -> i32 {
-        if self.segs.is_empty() {
+        let segs_start = self.segs_base;
+        let segs_end = self.segs.len;
+        if segs_start >= segs_end {
             return flow.y;
         }
+        self.inline_depth = self.inline_depth.saturating_add(1);
         let dom = self.dom;
         let width = flow.width;
         let left = flow.x;
@@ -1504,15 +1706,36 @@ impl<'a, 's> Builder<'a, 's> {
         let mut line_h = 0i32;
         let mut emitted = false;
 
-        let mut index = 0usize;
-        while index < self.segs.len {
+        let mut line_r0 = self.out.run_count;
+        let mut line_q0 = self.out.rect_count;
+        let mut line_f0 = self.out.field_count;
+        let mut line_m0 = self.out.image_count;
+        let mut ib_links = [(NO_LINK, 0i32, 0i32, 0i32, 0i32); 16];
+        let mut ib_link_count = 0usize;
+
+        let mut index = segs_start;
+        while index < segs_end {
             let seg = self.segs.items[index];
             index += 1;
             match seg {
                 Seg::Break => {
-                    line_y += line_h.max(1);
+                    self.finalize_inline_line(
+                        flow,
+                        line_x,
+                        line_r0,
+                        line_q0,
+                        line_f0,
+                        line_m0,
+                        &ib_links[..ib_link_count],
+                    );
+                    line_y += line_h.max(flow.min_line_height).max(1);
                     line_x = left;
                     line_h = 0;
+                    line_r0 = self.out.run_count;
+                    line_q0 = self.out.rect_count;
+                    line_f0 = self.out.field_count;
+                    line_m0 = self.out.image_count;
+                    ib_link_count = 0;
                 }
                 Seg::Word {
                     text,
@@ -1521,6 +1744,7 @@ impl<'a, 's> Builder<'a, 's> {
                     color,
                     has_color,
                     space_before,
+                    nowrap,
                     link,
                 } => {
                     let bytes = text.get(dom);
@@ -1533,14 +1757,28 @@ impl<'a, 's> Builder<'a, 's> {
                     } else {
                         0
                     };
-                    if line_x > left && line_x + space_w + word_w > right {
-                        line_y += line_h.max(1);
+                    if !nowrap && line_x > left && line_x + space_w + word_w > right {
+                        self.finalize_inline_line(
+                            flow,
+                            line_x,
+                            line_r0,
+                            line_q0,
+                            line_f0,
+                            line_m0,
+                            &ib_links[..ib_link_count],
+                        );
+                        line_y += line_h.max(flow.min_line_height).max(1);
                         line_x = left;
                         line_h = 0;
+                        line_r0 = self.out.run_count;
+                        line_q0 = self.out.rect_count;
+                        line_f0 = self.out.field_count;
+                        line_m0 = self.out.image_count;
+                        ib_link_count = 0;
                     } else if space_w > 0 && line_x > left {
                         line_x += space_w;
                     }
-                    if word_w <= right - left {
+                    if word_w <= right - left || nowrap {
                         let h = font::line_height(scale as usize).max(1) as i32;
                         self.push_run(
                             line_x,
@@ -1602,9 +1840,23 @@ impl<'a, 's> Builder<'a, 's> {
                             emitted = true;
                             line_h = line_h.max(h);
                             if start < bytes.len() {
-                                line_y += line_h.max(1);
+                                self.finalize_inline_line(
+                                    flow,
+                                    line_x + w as i32,
+                                    line_r0,
+                                    line_q0,
+                                    line_f0,
+                                    line_m0,
+                                    &ib_links[..ib_link_count],
+                                );
+                                line_y += line_h.max(flow.min_line_height).max(1);
                                 line_x = left;
                                 line_h = 0;
+                                line_r0 = self.out.run_count;
+                                line_q0 = self.out.rect_count;
+                                line_f0 = self.out.field_count;
+                                line_m0 = self.out.image_count;
+                                ib_link_count = 0;
                             } else {
                                 line_x += w as i32;
                             }
@@ -1615,12 +1867,26 @@ impl<'a, 's> Builder<'a, 's> {
                     let style = style::compute(dom, node, self.sheet, None);
                     let (w, h) = field_size(dom, node, &style, width);
                     if line_x > left && line_x + w as i32 > right {
-                        line_y += line_h.max(1);
+                        self.finalize_inline_line(
+                            flow,
+                            line_x,
+                            line_r0,
+                            line_q0,
+                            line_f0,
+                            line_m0,
+                            &ib_links[..ib_link_count],
+                        );
+                        line_y += line_h.max(flow.min_line_height).max(1);
                         line_x = left;
                         line_h = 0;
+                        line_r0 = self.out.run_count;
+                        line_q0 = self.out.rect_count;
+                        line_f0 = self.out.field_count;
+                        line_m0 = self.out.image_count;
+                        ib_link_count = 0;
                     }
                     let checked = dom.has_attr(node, b"checked");
-                    self.push_field(node, &style, line_x, line_y, w, h, checked);
+                    self.push_field(node, &style, line_x, line_y, w, h, checked, link);
                     if let Some(color) = style.border_color() {
                         self.push_rect(
                             line_x,
@@ -1634,16 +1900,29 @@ impl<'a, 's> Builder<'a, 's> {
                     line_x += w as i32;
                     line_h = line_h.max(h as i32);
                     emitted = true;
-                    self.expand_link(link, line_x - w as i32, line_y, w as i32, h as i32);
                 }
                 Seg::Image { node, link } => {
                     let style = style::compute(dom, node, self.sheet, None);
                     let slot = self.place_image(style.src);
                     let (w, h) = self.image_box(slot, &style, width);
                     if line_x > left && line_x + w as i32 > right {
-                        line_y += line_h.max(1);
+                        self.finalize_inline_line(
+                            flow,
+                            line_x,
+                            line_r0,
+                            line_q0,
+                            line_f0,
+                            line_m0,
+                            &ib_links[..ib_link_count],
+                        );
+                        line_y += line_h.max(flow.min_line_height).max(1);
                         line_x = left;
                         line_h = 0;
+                        line_r0 = self.out.run_count;
+                        line_q0 = self.out.rect_count;
+                        line_f0 = self.out.field_count;
+                        line_m0 = self.out.image_count;
+                        ib_link_count = 0;
                     }
                     let (used_w, used_h) =
                         self.push_image(line_x, line_y, w, h, slot, &style, link);
@@ -1651,14 +1930,250 @@ impl<'a, 's> Builder<'a, 's> {
                     line_h = line_h.max(used_h.max(1));
                     emitted = true;
                 }
+                Seg::InlineBlock {
+                    node,
+                    link,
+                    space_before,
+                    nowrap,
+                } => {
+                    let style = style::compute(dom, node, self.sheet, None);
+                    let ml = style.margin_left.max(0) as usize;
+                    let mr = style.margin_right.max(0) as usize;
+                    let pl = style.padding_left.max(0) as usize;
+                    let pr = style.padding_right.max(0) as usize;
+                    let b2 = (style.border as usize) * 2;
+                    let outer_w = if style.has_width && style.width > 0 {
+                        if style.box_sizing == super::style::BoxSizing::BorderBox {
+                            style.width as usize + ml + mr
+                        } else {
+                            style.width as usize + ml + mr + pl + pr + b2
+                        }
+                    } else {
+                        let content_w = self.measure_inline_width(node, &style, width);
+                        content_w + ml + mr + pl + pr + b2
+                    }
+                    .clamp(16, width);
+                    let space_w = if space_before && line_x > left {
+                        font::measure(b" ", style.scale as usize) as i32
+                    } else {
+                        0
+                    };
+                    if !nowrap && line_x > left && line_x + space_w + outer_w as i32 > right {
+                        self.finalize_inline_line(
+                            flow,
+                            line_x,
+                            line_r0,
+                            line_q0,
+                            line_f0,
+                            line_m0,
+                            &ib_links[..ib_link_count],
+                        );
+                        line_y += line_h.max(flow.min_line_height).max(1);
+                        line_x = left;
+                        line_h = 0;
+                        line_r0 = self.out.run_count;
+                        line_q0 = self.out.rect_count;
+                        line_f0 = self.out.field_count;
+                        line_m0 = self.out.image_count;
+                        ib_link_count = 0;
+                    } else if space_w > 0 && line_x > left {
+                        line_x += space_w;
+                    }
+                    let mut stub_parent = BoxStyle::EMPTY;
+                    stub_parent.text_align = flow.text_align;
+                    self.segs_base = segs_end;
+                    let ib_bottom = self.layout_block(
+                        node,
+                        line_x,
+                        line_y,
+                        outer_w,
+                        &stub_parent,
+                        flow.depth + 1,
+                        Marker::None,
+                    );
+                    self.segs_base = segs_start;
+                    let ib_h = (ib_bottom - line_y).max(1);
+                    if link != NO_LINK && ib_link_count < ib_links.len() {
+                        ib_links[ib_link_count] = (link, line_x, line_y, outer_w as i32, ib_h);
+                        ib_link_count += 1;
+                    }
+                    line_x += outer_w as i32;
+                    line_h = line_h.max(ib_h);
+                    emitted = true;
+                }
             }
         }
-        self.segs.clear();
+        self.finalize_inline_line(
+            flow,
+            line_x,
+            line_r0,
+            line_q0,
+            line_f0,
+            line_m0,
+            &ib_links[..ib_link_count],
+        );
+        self.segs.len = segs_start;
+        self.segs.overflowed = false;
+        self.inline_depth = self.inline_depth.saturating_sub(1);
         if emitted {
-            flow.y = line_y + line_h.max(1);
+            flow.y = line_y + line_h.max(flow.min_line_height).max(1);
         }
         flow.pending_space = false;
         flow.y
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_inline_line(
+        &mut self,
+        flow: &Flow,
+        line_end_x: i32,
+        r0: usize,
+        q0: usize,
+        f0: usize,
+        m0: usize,
+        ib_links: &[(u8, i32, i32, i32, i32)],
+    ) {
+        let r1 = self.out.run_count;
+        let q1 = self.out.rect_count;
+        let f1 = self.out.field_count;
+        let m1 = self.out.image_count;
+        let used_w = line_end_x - flow.x;
+        let free_w = (flow.width as i32).saturating_sub(used_w).max(0);
+        let shift = match flow.text_align {
+            style::TextAlign::Left => 0,
+            style::TextAlign::Center => free_w / 2,
+            style::TextAlign::Right => free_w,
+        };
+        if shift > 0 {
+            self.shift_items_xy(r0, r1, q0, q1, f0, f1, m0, m1, 0, 0, shift, 0);
+        }
+        if self.inline_depth == 1 {
+            for i in r0..r1 {
+                let r = self.out.runs[i];
+                self.expand_link(r.link, r.x as i32, r.y as i32, r.w as i32, r.h as i32);
+            }
+            for i in f0..f1 {
+                let f = self.out.fields[i];
+                self.expand_link(f.link, f.x as i32, f.y as i32, f.w as i32, f.h as i32);
+            }
+            for i in m0..m1 {
+                let m = self.out.images[i];
+                self.expand_link(m.link, m.x as i32, m.y as i32, m.w as i32, m.h as i32);
+            }
+            for &(link, x, y, w, h) in ib_links {
+                self.expand_link(link, x + shift, y, w, h);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn shift_items_xy(
+        &mut self,
+        r0: usize,
+        r1: usize,
+        q0: usize,
+        q1: usize,
+        f0: usize,
+        f1: usize,
+        m0: usize,
+        m1: usize,
+        l0: usize,
+        l1: usize,
+        dx: i32,
+        dy: i32,
+    ) {
+        let clamp16 = |v: i32| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        for r in &mut self.out.runs[r0..r1.min(self.out.run_count)] {
+            r.x = clamp16(r.x as i32 + dx);
+            r.y = clamp16(r.y as i32 + dy);
+        }
+        for q in &mut self.out.rects[q0..q1.min(self.out.rect_count)] {
+            q.x = clamp16(q.x as i32 + dx);
+            q.y = clamp16(q.y as i32 + dy);
+        }
+        for f in &mut self.out.fields[f0..f1.min(self.out.field_count)] {
+            f.x = clamp16(f.x as i32 + dx);
+            f.y = clamp16(f.y as i32 + dy);
+        }
+        for m in &mut self.out.images[m0..m1.min(self.out.image_count)] {
+            m.x = clamp16(m.x as i32 + dx);
+            m.y = clamp16(m.y as i32 + dy);
+        }
+        for l in &mut self.out.links[l0..l1.min(self.out.link_count)] {
+            l.x = clamp16(l.x as i32 + dx);
+            l.y = clamp16(l.y as i32 + dy);
+        }
+    }
+
+    fn measure_inline_width(&self, node: NodeId, style: &BoxStyle, max_w: usize) -> usize {
+        self.measure_inline_width_inner(node, style, max_w, 0)
+            .min(max_w)
+    }
+
+    fn measure_inline_width_inner(
+        &self,
+        node: NodeId,
+        style: &BoxStyle,
+        max_w: usize,
+        depth: usize,
+    ) -> usize {
+        if depth >= 8 {
+            return 0;
+        }
+        let mut total = 0usize;
+        let mut cur = self.dom.first_child(node);
+        let mut guard = 0usize;
+        while let Some(cid) = cur {
+            if guard > self.dom.node_count() {
+                break;
+            }
+            guard += 1;
+            if self.dom.node(cid).is_text() {
+                let bytes = self.dom.text_of(cid);
+                let mut i = 0usize;
+                let mut had_space = false;
+                while i < bytes.len() {
+                    while i < bytes.len() && is_html_space(bytes[i]) {
+                        had_space = true;
+                        i += 1;
+                    }
+                    if i >= bytes.len() {
+                        break;
+                    }
+                    let start = i;
+                    while i < bytes.len() && !is_html_space(bytes[i]) {
+                        i += 1;
+                    }
+                    if total > 0 && had_space {
+                        total += font::measure(b" ", style.scale as usize);
+                    }
+                    total += font::measure(&bytes[start..i], style.scale as usize);
+                    had_space = false;
+                }
+            } else if self.dom.node(cid).is_element() {
+                let cs = style::compute(self.dom, cid, self.sheet, Some(style));
+                if cs.display != Display::None {
+                    if cs.display == Display::Field {
+                        total += field_size(self.dom, cid, &cs, max_w).0;
+                    } else if self.dom.tag(cid).eq_ignore_ascii_case(b"img") {
+                        total += if cs.width > 0 { cs.width as usize } else { 120 };
+                    } else if cs.has_width && cs.width > 0 {
+                        total += cs.width as usize;
+                    } else {
+                        let inner = self.measure_inline_width_inner(cid, &cs, max_w, depth + 1);
+                        let chrome = cs.padding_left.max(0) as usize
+                            + cs.padding_right.max(0) as usize
+                            + (cs.border as usize) * 2;
+                        total += inner + chrome;
+                    }
+                }
+            }
+            if total >= max_w {
+                return max_w;
+            }
+            cur = self.dom.next_sibling(cid);
+        }
+        total
     }
 
     fn push_marker(&mut self, marker: Marker, x: i32, y: i32, style: &BoxStyle) {
@@ -1782,7 +2297,9 @@ impl<'a, 's> Builder<'a, 's> {
         };
         self.out.runs[self.out.run_count] = run;
         self.out.run_count += 1;
-        self.expand_link(link, x, y, w as i32, h as i32);
+        if self.inline_depth == 0 {
+            self.expand_link(link, x, y, w as i32, h as i32);
+        }
     }
 
     fn push_rect(&mut self, x: i32, y: i32, w: u16, h: u16, color: u32, kind: RectKind) {
@@ -1835,7 +2352,9 @@ impl<'a, 's> Builder<'a, 's> {
                 declared_w: style.width,
                 declared_h: style.height,
             };
-            self.expand_link(link, x, y, w as i32, h as i32);
+            if self.inline_depth == 0 {
+                self.expand_link(link, x, y, w as i32, h as i32);
+            }
             return (w as i32, h as i32);
         }
         if !src.is_empty() {
@@ -1874,6 +2393,7 @@ impl<'a, 's> Builder<'a, 's> {
         w: usize,
         h: usize,
         checked: bool,
+        link: u8,
     ) {
         if self.out.field_count >= MAX_FIELDS {
             self.note(OVERFLOW_FIELDS);
@@ -1900,8 +2420,12 @@ impl<'a, 's> Builder<'a, 's> {
             value,
             placeholder: style.placeholder,
             checked,
+            link,
         };
         self.out.field_count += 1;
+        if self.inline_depth == 0 {
+            self.expand_link(link, x, y, w as i32, h as i32);
+        }
     }
 
     fn textarea_value(&self, node: NodeId) -> StrRef {
@@ -2825,6 +3349,67 @@ mod tests {
         super::build(&dom, &sheet, 400, &mut layout);
         assert!(layout.run_count >= 4);
         assert!(layout.height > 0);
+    }
+
+    #[test]
+    fn text_align_center_and_right_shift_inline_runs() {
+        let html = b"<p style='text-align: center;'>Hi</p><p style='text-align: right;'>End</p>";
+        let (_, layout) = layout_html(html, 400);
+        assert!(layout.run_count >= 2);
+        let center_run = layout.runs[0];
+        let right_run = layout.runs[1];
+        assert!(center_run.x > 100 && center_run.x < 250, "centered run x={}", center_run.x);
+        assert!(right_run.x > 300, "right-aligned run x={}", right_run.x);
+        assert_eq!(right_run.x as i32 + right_run.w as i32, 400);
+    }
+
+    #[test]
+    fn display_inline_block_flows_horizontally_and_respects_box_sizing() {
+        let html = b"<div><span style='display: inline-block; width: 100px; padding: 10px; box-sizing: border-box; background: #eeeeee;'>A</span><span style='display: inline-block; width: 100px; background: #dddddd;'>B</span></div>";
+        let (_, layout) = layout_html(html, 400);
+        assert_eq!(layout.run_count, 2);
+        assert_eq!(layout.rect_count, 2);
+        assert_eq!(layout.rects[0].y, layout.rects[1].y, "inline-block boxes share one row");
+        assert!(layout.rects[1].x >= 100, "second inline-block starts after first: {}", layout.rects[1].x);
+        assert_eq!(layout.rects[0].w, 100, "border-box inline-block width stays 100px");
+        assert_eq!(layout.runs[0].y, 10, "first inline-block text respects 10px top padding");
+    }
+
+    #[test]
+    fn white_space_nowrap_keeps_words_on_one_line() {
+        let html = b"<p style='white-space: nowrap;'>alpha beta gamma delta epsilon</p>";
+        let (_, layout) = layout_html(html, 80);
+        assert!(layout.run_count >= 5);
+        let y0 = layout.runs[0].y;
+        for i in 1..layout.run_count {
+            assert_eq!(layout.runs[i].y, y0, "nowrap run {} must stay on y={}", i, y0);
+        }
+    }
+
+    #[test]
+    fn flex_row_respects_explicit_widths_justify_content_and_align_items() {
+        let html = b"<div style='display: flex; justify-content: space-between; align-items: center;'><div style='width: 60px; height: 60px;'>Tall</div><div style='width: 60px;'>Short</div></div>";
+        let (_, layout) = layout_html(html, 400);
+        assert_eq!(layout.run_count, 2);
+        assert!(layout.runs[1].x >= 300, "space-between pushes second item to right edge: x={}", layout.runs[1].x);
+        assert!(layout.runs[1].y > layout.runs[0].y, "align-items: center vertically centers shorter child");
+    }
+
+    #[test]
+    fn margin_and_padding_shorthands_override_ua_defaults() {
+        let mut dom = crate::layout::dom::Dom::new();
+        dom.parse(b"<h1 style='margin: 0;'>Zero</h1><div style='padding: 6px 12px 18px 24px;'>Box</div>");
+        let sheet = crate::css::Stylesheet::empty();
+        let h1 = dom.nodes().iter().enumerate().find(|(_, n)| n.is_element() && n.tag.get(&dom) == b"h1").map(|(i, _)| i as crate::layout::dom::NodeId).unwrap();
+        let div = dom.nodes().iter().enumerate().find(|(_, n)| n.is_element() && n.tag.get(&dom) == b"div").map(|(i, _)| i as crate::layout::dom::NodeId).unwrap();
+        let h1_s = crate::layout::style::compute(&dom, h1, &sheet, None);
+        let div_s = crate::layout::style::compute(&dom, div, &sheet, None);
+        assert_eq!(h1_s.margin_top, 0);
+        assert_eq!(h1_s.margin_bottom, 0);
+        assert_eq!(div_s.padding_top, 6);
+        assert_eq!(div_s.padding_right, 12);
+        assert_eq!(div_s.padding_bottom, 18);
+        assert_eq!(div_s.padding_left, 24);
     }
 }
 

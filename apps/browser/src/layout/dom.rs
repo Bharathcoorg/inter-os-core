@@ -493,6 +493,114 @@ impl Dom {
         self.reset();
         let root = self.push_node(NodeKind::Document, StrRef::EMPTY, StrRef::EMPTY);
         self.root = root;
+        self.parse_into(html, root, true);
+        self.root
+    }
+
+    /// Replaces `target`'s children by parsing `html` as an HTML fragment.
+    pub fn set_inner_html(&mut self, target: NodeId, html: &[u8]) -> bool {
+        let idx = target as usize;
+        if idx >= self.node_count || !self.nodes[idx].is_element() {
+            return false;
+        }
+        self.detach_all_children(target);
+        if !html.is_empty() {
+            self.parse_into(html, target, false);
+        }
+        true
+    }
+
+    /// Serializes `node`'s children as HTML into `out`, returning bytes written.
+    pub fn serialize_inner_html(&self, node: NodeId, out: &mut [u8]) -> usize {
+        if (node as usize) >= self.node_count {
+            return 0;
+        }
+        let mut pos = 0usize;
+        let mut child = self.first_child(node);
+        let mut guard = 0usize;
+        while let Some(id) = child {
+            if guard > self.node_count {
+                break;
+            }
+            guard += 1;
+            self.serialize_node_into(id, out, &mut pos, 0);
+            child = self.next_sibling(id);
+        }
+        pos
+    }
+
+    fn serialize_node_into(&self, id: NodeId, out: &mut [u8], pos: &mut usize, depth: usize) {
+        if depth >= MAX_DEPTH || (id as usize) >= self.node_count {
+            return;
+        }
+        let push_bytes = |dst: &mut [u8], p: &mut usize, src: &[u8]| {
+            let avail = dst.len().saturating_sub(*p);
+            let n = src.len().min(avail);
+            if n > 0 {
+                dst[*p..*p + n].copy_from_slice(&src[..n]);
+                *p += n;
+            }
+        };
+        let node = self.node(id);
+        if node.is_text() {
+            for &b in node.text.get(self) {
+                match b {
+                    b'&' => push_bytes(out, pos, b"&amp;"),
+                    b'<' => push_bytes(out, pos, b"&lt;"),
+                    b'>' => push_bytes(out, pos, b"&gt;"),
+                    _ => push_bytes(out, pos, &[b]),
+                }
+            }
+            return;
+        }
+        if !node.is_element() {
+            return;
+        }
+        let tag = node.tag.get(self);
+        if tag.is_empty() {
+            return;
+        }
+        push_bytes(out, pos, b"<");
+        push_bytes(out, pos, tag);
+        let start = node.attr_start as usize;
+        let end = (start + node.attr_count as usize).min(self.attr_count);
+        for attr in &self.attrs[start.min(end)..end] {
+            let name = attr.name.get(self);
+            if name.is_empty() {
+                continue;
+            }
+            push_bytes(out, pos, b" ");
+            push_bytes(out, pos, name);
+            push_bytes(out, pos, b"=\"");
+            for &b in attr.value.get(self) {
+                match b {
+                    b'&' => push_bytes(out, pos, b"&amp;"),
+                    b'"' => push_bytes(out, pos, b"&quot;"),
+                    _ => push_bytes(out, pos, &[b]),
+                }
+            }
+            push_bytes(out, pos, b"\"");
+        }
+        push_bytes(out, pos, b">");
+        if is_void(tag) {
+            return;
+        }
+        let mut child = self.first_child(id);
+        let mut guard = 0usize;
+        while let Some(cid) = child {
+            if guard > self.node_count {
+                break;
+            }
+            guard += 1;
+            self.serialize_node_into(cid, out, pos, depth + 1);
+            child = self.next_sibling(cid);
+        }
+        push_bytes(out, pos, b"</");
+        push_bytes(out, pos, tag);
+        push_bytes(out, pos, b">");
+    }
+
+    fn parse_into(&mut self, html: &[u8], root: NodeId, allow_metadata: bool) {
         let mut stack = [NO_NODE; MAX_DEPTH];
         stack[0] = root;
         let mut depth = 1usize;
@@ -545,7 +653,7 @@ impl Dom {
                 let close_idx = find_close(html, i, b"script").unwrap_or(n);
                 let end = find_close_start(html, start, b"script").unwrap_or(close_idx);
                 i = close_idx;
-                let node = self.open_element(&tag, &mut stack, &mut depth);
+                let node = self.open_element(&tag, &mut stack, &mut depth, allow_metadata);
                 if node != NO_NODE && end > start {
                     self.push_raw_text(node, &html[start..end]);
                 }
@@ -558,7 +666,9 @@ impl Dom {
                 }
                 i = find_close(html, i, b"style").unwrap_or(n);
                 let end = find_close_start(html, start, b"style").unwrap_or(i);
-                self.capture_css(&html[start..end]);
+                if allow_metadata {
+                    self.capture_css(&html[start..end]);
+                }
                 continue;
             }
             if tag.name_eq(b"title") {
@@ -574,7 +684,7 @@ impl Dom {
                 // asking what this page is called, and nothing but this ever
                 // knew. The first title wins, which is what the markup's own
                 // order asks for.
-                if end > start && self.meta.title.is_empty() {
+                if allow_metadata && end > start && self.meta.title.is_empty() {
                     let mut line = [0u8; 256];
                     let len = one_line(&html[start..end], &mut line);
                     if len > 0 {
@@ -588,7 +698,7 @@ impl Dom {
                 let start = i;
                 i = find_close(html, i, b"textarea").unwrap_or(n);
                 let end = find_close_start(html, start, b"textarea").unwrap_or(i);
-                let node = self.open_element(&tag, &mut stack, &mut depth);
+                let node = self.open_element(&tag, &mut stack, &mut depth, allow_metadata);
                 if node != NO_NODE {
                     self.push_text(node, &html[start..end]);
                 }
@@ -596,7 +706,7 @@ impl Dom {
             }
 
             let self_closing = tag.self_closing || is_void(tag.name());
-            let node = self.open_element(&tag, &mut stack, &mut depth);
+            let node = self.open_element(&tag, &mut stack, &mut depth, allow_metadata);
             if node == NO_NODE {
                 continue;
             }
@@ -609,8 +719,6 @@ impl Dom {
                 self.note(OVERFLOW_DEPTH);
             }
         }
-
-        self.root
     }
 
     fn reset(&mut self) {
@@ -1372,7 +1480,13 @@ impl Dom {
         self.append_child(parent, id);
     }
 
-    fn open_element(&mut self, tag: &OpenTag<'_>, stack: &mut [NodeId; MAX_DEPTH], depth: &mut usize) -> NodeId {
+    fn open_element(
+        &mut self,
+        tag: &OpenTag<'_>,
+        stack: &mut [NodeId; MAX_DEPTH],
+        depth: &mut usize,
+        allow_metadata: bool,
+    ) -> NodeId {
         // A block element closes an open paragraph. This is what makes
         // `<p>one<div>two</div>three` lay out as two paragraphs rather
         // than one paragraph containing a div.
@@ -1453,7 +1567,9 @@ impl Dom {
                 self.nodes[id as usize].link = link as u8;
             }
         }
-        self.read_document_meta(id);
+        if allow_metadata {
+            self.read_document_meta(id);
+        }
         let parent = stack[*depth - 1];
         self.append_child(parent, id);
         id

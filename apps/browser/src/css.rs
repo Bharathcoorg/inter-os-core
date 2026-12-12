@@ -1047,6 +1047,7 @@ fn is_supported_box_decl(prop: &[u8], val: &[u8]) -> bool {
             || eq_ignore_ascii(val, b"grid")
             || eq_ignore_ascii(val, b"block")
             || eq_ignore_ascii(val, b"inline")
+            || eq_ignore_ascii(val, b"inline-block")
             || eq_ignore_ascii(val, b"none")
     } else if eq_ignore_ascii(prop, b"flex-direction") {
         eq_ignore_ascii(val, b"row") || eq_ignore_ascii(val, b"column")
@@ -1055,6 +1056,11 @@ fn is_supported_box_decl(prop: &[u8], val: &[u8]) -> bool {
             || eq_ignore_ascii(val, b"center")
             || eq_ignore_ascii(val, b"flex-end")
             || eq_ignore_ascii(val, b"space-between")
+    } else if eq_ignore_ascii(prop, b"align-items") {
+        eq_ignore_ascii(val, b"stretch")
+            || eq_ignore_ascii(val, b"flex-start")
+            || eq_ignore_ascii(val, b"center")
+            || eq_ignore_ascii(val, b"flex-end")
     } else if eq_ignore_ascii(prop, b"gap")
         || eq_ignore_ascii(prop, b"grid-gap")
         || eq_ignore_ascii(prop, b"top")
@@ -1063,8 +1069,21 @@ fn is_supported_box_decl(prop: &[u8], val: &[u8]) -> bool {
         || eq_ignore_ascii(prop, b"right")
         || eq_ignore_ascii(prop, b"width")
         || eq_ignore_ascii(prop, b"height")
+        || eq_ignore_ascii(prop, b"margin")
+        || eq_ignore_ascii(prop, b"margin-top")
+        || eq_ignore_ascii(prop, b"margin-bottom")
+        || eq_ignore_ascii(prop, b"margin-left")
+        || eq_ignore_ascii(prop, b"margin-right")
+        || eq_ignore_ascii(prop, b"padding")
+        || eq_ignore_ascii(prop, b"padding-top")
+        || eq_ignore_ascii(prop, b"padding-bottom")
+        || eq_ignore_ascii(prop, b"padding-left")
+        || eq_ignore_ascii(prop, b"padding-right")
+        || eq_ignore_ascii(prop, b"border-width")
     {
         has_num(val)
+    } else if eq_ignore_ascii(prop, b"line-height") {
+        has_num(val) || eq_ignore_ascii(val, b"normal")
     } else if eq_ignore_ascii(prop, b"grid-template-columns") {
         !trim(val).is_empty()
     } else if eq_ignore_ascii(prop, b"text-align") {
