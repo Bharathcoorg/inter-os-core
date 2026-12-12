@@ -22,7 +22,7 @@
 //!   `STATUS_UNAVAILABLE`.
 
 use crate::gguf::{align_up, DEFAULT_ALIGNMENT, GGUF_MAGIC, MAX_TENSOR_ALIGNMENT};
-use crate::inference::{f16_to_f32, f32_exp, f32_sin, f32_sqrt, gelu_tanh};
+use crate::inference::{f16_to_f32, f32_exp, f32_sin, f32_sqrt, f32_tanh, gelu_tanh};
 use crate::inference::speech::KOKORO_ISTFT_FREQS;
 #[cfg(target_os = "none")]
 use interos_std as std;
@@ -1234,6 +1234,362 @@ pub fn decode_kokoro_stft_frame<R: ByteReader>(
     Ok(())
 }
 
+#[inline]
+fn sigmoid_f32(x: f32) -> f32 {
+    1.0f32 / (1.0f32 + f32_exp((-x).clamp(-60.0f32, 60.0f32)))
+}
+
+#[inline]
+fn leaky_relu_f32(x: f32, neg_slope: f32) -> f32 {
+    if x >= 0.0f32 {
+        x
+    } else {
+        neg_slope * x
+    }
+}
+
+/// Weights for one direction of a 1D LSTM layer (PyTorch `(i, f, g, o)` gate layout).
+#[derive(Clone, Copy)]
+pub struct LstmWeights<'a> {
+    /// Input-to-hidden weights `[4 * hidden_size, in_dim]`.
+    pub w_ih: &'a [f32],
+    /// Input-to-hidden bias `[4 * hidden_size]`.
+    pub b_ih: &'a [f32],
+    /// Hidden-to-hidden weights `[4 * hidden_size, hidden_size]`.
+    pub w_hh: &'a [f32],
+    /// Hidden-to-hidden bias `[4 * hidden_size]`.
+    pub b_hh: &'a [f32],
+}
+
+/// Weights for a bidirectional 1D LSTM layer (`forward + backward`).
+#[derive(Clone, Copy)]
+pub struct BiLstmWeights<'a> {
+    pub fwd: LstmWeights<'a>,
+    pub bwd: LstmWeights<'a>,
+}
+
+/// Minimum scratch length (in `f32` elements) needed by `bilstm_layer`.
+#[inline]
+pub const fn bilstm_scratch_len(hidden_size: usize) -> usize {
+    6 * hidden_size
+}
+
+fn run_lstm_direction(
+    x: &[f32],
+    seq_len: usize,
+    in_dim: usize,
+    hidden_size: usize,
+    weights: &LstmWeights<'_>,
+    reverse: bool,
+    out: &mut [f32],
+    out_stride: usize,
+    out_offset: usize,
+    scratch: &mut [f32],
+) -> Result<(), KokoroError> {
+    let gate_dim = 4 * hidden_size;
+    if weights.w_ih.len() < gate_dim * in_dim
+        || weights.b_ih.len() < gate_dim
+        || weights.w_hh.len() < gate_dim * hidden_size
+        || weights.b_hh.len() < gate_dim
+        || scratch.len() < bilstm_scratch_len(hidden_size)
+    {
+        return Err(KokoroError::InvalidArgument);
+    }
+
+    let (gates, rest) = scratch.split_at_mut(gate_dim);
+    let (h_state, c_state) = rest.split_at_mut(hidden_size);
+    let c_state = &mut c_state[..hidden_size];
+    h_state.fill(0.0f32);
+    c_state.fill(0.0f32);
+
+    for step in 0..seq_len {
+        let t = if reverse { seq_len - 1 - step } else { step };
+        let x_t = &x[t * in_dim..(t + 1) * in_dim];
+
+        for g in 0..gate_dim {
+            let mut acc = weights.b_ih[g] + weights.b_hh[g];
+            let ih_row = &weights.w_ih[g * in_dim..(g + 1) * in_dim];
+            for i in 0..in_dim {
+                acc += ih_row[i] * x_t[i];
+            }
+            let hh_row = &weights.w_hh[g * hidden_size..(g + 1) * hidden_size];
+            for j in 0..hidden_size {
+                acc += hh_row[j] * h_state[j];
+            }
+            gates[g] = acc;
+        }
+
+        let (i_g, rest_g) = gates.split_at(hidden_size);
+        let (f_g, rest_g) = rest_g.split_at(hidden_size);
+        let (g_g, o_g) = rest_g.split_at(hidden_size);
+
+        for j in 0..hidden_size {
+            let i_t = sigmoid_f32(i_g[j]);
+            let f_t = sigmoid_f32(f_g[j]);
+            let g_t = f32_tanh(g_g[j]);
+            let o_t = sigmoid_f32(o_g[j]);
+            let c_new = f_t * c_state[j] + i_t * g_t;
+            c_state[j] = c_new;
+            h_state[j] = o_t * f32_tanh(c_new);
+        }
+
+        let dst = &mut out[t * out_stride + out_offset..t * out_stride + out_offset + hidden_size];
+        dst.copy_from_slice(h_state);
+    }
+    Ok(())
+}
+
+/// Zero-allocation bidirectional 1D LSTM layer (`forward + backward`) over `[seq_len, in_dim]`.
+///
+/// Writes concatenated `[h_fwd[t], h_bwd[t]]` into `out` of shape `[seq_len, 2 * hidden_size]`.
+pub fn bilstm_layer(
+    x: &[f32],
+    seq_len: usize,
+    in_dim: usize,
+    hidden_size: usize,
+    weights: &BiLstmWeights<'_>,
+    out: &mut [f32],
+    scratch: &mut [f32],
+) -> Result<(), KokoroError> {
+    if seq_len == 0
+        || in_dim == 0
+        || hidden_size == 0
+        || x.len() < seq_len * in_dim
+        || out.len() < seq_len * 2 * hidden_size
+        || scratch.len() < bilstm_scratch_len(hidden_size)
+    {
+        return Err(KokoroError::InvalidArgument);
+    }
+    let out_stride = 2 * hidden_size;
+    run_lstm_direction(
+        x,
+        seq_len,
+        in_dim,
+        hidden_size,
+        &weights.fwd,
+        false,
+        out,
+        out_stride,
+        0,
+        scratch,
+    )?;
+    run_lstm_direction(
+        x,
+        seq_len,
+        in_dim,
+        hidden_size,
+        &weights.bwd,
+        true,
+        out,
+        out_stride,
+        hidden_size,
+        scratch,
+    )
+}
+
+/// Weights for StyleTTS2/Kokoro `AdaIN1d` style projection (`style_dim -> 2 * channels`).
+#[derive(Clone, Copy)]
+pub struct AdaIN1dWeights<'a> {
+    /// Linear projection weight `[2 * channels, style_dim]`.
+    pub fc_w: &'a [f32],
+    /// Linear projection bias `[2 * channels]`.
+    pub fc_b: &'a [f32],
+}
+
+/// Minimum scratch length (in `f32` elements) needed by `adain1d`.
+#[inline]
+pub const fn adain1d_scratch_len(channels: usize) -> usize {
+    2 * channels
+}
+
+/// Applies StyleTTS2 `AdaIN1d` (channel-wise `InstanceNorm1d` + style-conditioned `(1 + gamma) * norm + beta`)
+/// over channels-first input `x` of shape `[channels, seq_len]`.
+pub fn adain1d(
+    x: &[f32],
+    channels: usize,
+    seq_len: usize,
+    style: &[f32],
+    weights: &AdaIN1dWeights<'_>,
+    eps: f32,
+    out: &mut [f32],
+    scratch: &mut [f32],
+) -> Result<(), KokoroError> {
+    let style_dim = style.len();
+    if channels == 0
+        || seq_len == 0
+        || style_dim == 0
+        || x.len() < channels * seq_len
+        || out.len() < channels * seq_len
+        || weights.fc_w.len() < 2 * channels * style_dim
+        || weights.fc_b.len() < 2 * channels
+        || scratch.len() < adain1d_scratch_len(channels)
+    {
+        return Err(KokoroError::InvalidArgument);
+    }
+
+    let (gamma, beta) = scratch[..2 * channels].split_at_mut(channels);
+    for c in 0..channels {
+        let g_row = &weights.fc_w[c * style_dim..(c + 1) * style_dim];
+        let b_row = &weights.fc_w[(channels + c) * style_dim..(channels + c + 1) * style_dim];
+        let mut g_acc = weights.fc_b[c];
+        let mut b_acc = weights.fc_b[channels + c];
+        for s in 0..style_dim {
+            g_acc += g_row[s] * style[s];
+            b_acc += b_row[s] * style[s];
+        }
+        gamma[c] = g_acc;
+        beta[c] = b_acc;
+    }
+
+    let inv_t = 1.0f32 / (seq_len as f32);
+    for c in 0..channels {
+        let src_c = &x[c * seq_len..(c + 1) * seq_len];
+        let dst_c = &mut out[c * seq_len..(c + 1) * seq_len];
+        let mut sum = 0.0f32;
+        for &v in src_c {
+            sum += v;
+        }
+        let mean = sum * inv_t;
+        let mut var = 0.0f32;
+        for &v in src_c {
+            let d = v - mean;
+            var += d * d;
+        }
+        let inv_std = 1.0f32 / f32_sqrt(var * inv_t + eps);
+        let scale = (1.0f32 + gamma[c]) * inv_std;
+        let shift = beta[c];
+        for t in 0..seq_len {
+            dst_c[t] = (src_c[t] - mean) * scale + shift;
+        }
+    }
+    Ok(())
+}
+
+/// Applies dilated 1D convolution with same-length padding over channels-first `[in_ch, seq_len]`.
+pub fn conv1d_dilated(
+    src: &[f32],
+    in_ch: usize,
+    out_ch: usize,
+    seq_len: usize,
+    kernel_size: usize,
+    dilation: usize,
+    weight: &[f32],
+    bias: &[f32],
+    out: &mut [f32],
+) -> Result<(), KokoroError> {
+    if in_ch == 0
+        || out_ch == 0
+        || seq_len == 0
+        || kernel_size == 0
+        || dilation == 0
+        || src.len() < in_ch * seq_len
+        || out.len() < out_ch * seq_len
+        || weight.len() < out_ch * in_ch * kernel_size
+        || bias.len() < out_ch
+    {
+        return Err(KokoroError::InvalidArgument);
+    }
+    let padding = ((kernel_size - 1) * dilation) / 2;
+    for oc in 0..out_ch {
+        let b = bias[oc];
+        let dst_c = &mut out[oc * seq_len..(oc + 1) * seq_len];
+        for t in 0..seq_len {
+            let mut acc = b;
+            for ic in 0..in_ch {
+                let w_slice = &weight[(oc * in_ch + ic) * kernel_size..(oc * in_ch + ic + 1) * kernel_size];
+                let src_c = &src[ic * seq_len..(ic + 1) * seq_len];
+                for k in 0..kernel_size {
+                    let in_t = (t as isize) + ((k * dilation) as isize) - (padding as isize);
+                    if in_t >= 0 && (in_t as usize) < seq_len {
+                        acc += w_slice[k] * src_c[in_t as usize];
+                    }
+                }
+            }
+            dst_c[t] = acc;
+        }
+    }
+    Ok(())
+}
+
+/// Weights for one `AdaINResBlock1d` stage (`AdaIN -> LeakyReLU -> DilatedConv1d -> AdaIN -> LeakyReLU -> Conv1d + Residual`).
+#[derive(Clone, Copy)]
+pub struct AdaINResBlock1dWeights<'a> {
+    pub adain1: AdaIN1dWeights<'a>,
+    pub conv1_w: &'a [f32],
+    pub conv1_b: &'a [f32],
+    pub adain2: AdaIN1dWeights<'a>,
+    pub conv2_w: &'a [f32],
+    pub conv2_b: &'a [f32],
+    pub kernel_size: usize,
+    pub dilation: usize,
+}
+
+/// Minimum scratch length (in `f32` elements) needed by `adain_resblock1d`.
+#[inline]
+pub const fn adain_resblock1d_scratch_len(channels: usize, seq_len: usize) -> usize {
+    2 * channels * seq_len + adain1d_scratch_len(channels)
+}
+
+/// Runs one `AdaINResBlock1d` residual step in-place over channels-first `x` (`[channels, seq_len]`).
+pub fn adain_resblock1d(
+    x: &mut [f32],
+    channels: usize,
+    seq_len: usize,
+    style: &[f32],
+    weights: &AdaINResBlock1dWeights<'_>,
+    neg_slope: f32,
+    eps: f32,
+    scratch: &mut [f32],
+) -> Result<(), KokoroError> {
+    let ct = channels * seq_len;
+    if channels == 0
+        || seq_len == 0
+        || x.len() < ct
+        || scratch.len() < adain_resblock1d_scratch_len(channels, seq_len)
+    {
+        return Err(KokoroError::InvalidArgument);
+    }
+    let (buf_a, rest) = scratch.split_at_mut(ct);
+    let (buf_b, adain_scratch) = rest.split_at_mut(ct);
+
+    adain1d(x, channels, seq_len, style, &weights.adain1, eps, buf_a, adain_scratch)?;
+    for v in buf_a.iter_mut() {
+        *v = leaky_relu_f32(*v, neg_slope);
+    }
+    conv1d_dilated(
+        buf_a,
+        channels,
+        channels,
+        seq_len,
+        weights.kernel_size,
+        weights.dilation,
+        weights.conv1_w,
+        weights.conv1_b,
+        buf_b,
+    )?;
+
+    adain1d(buf_b, channels, seq_len, style, &weights.adain2, eps, buf_a, adain_scratch)?;
+    for v in buf_a.iter_mut() {
+        *v = leaky_relu_f32(*v, neg_slope);
+    }
+    conv1d_dilated(
+        buf_a,
+        channels,
+        channels,
+        seq_len,
+        weights.kernel_size,
+        1,
+        weights.conv2_w,
+        weights.conv2_b,
+        buf_b,
+    )?;
+
+    for i in 0..ct {
+        x[i] += buf_b[i];
+    }
+    Ok(())
+}
+
 /// Probes VFS on bare-metal InterOS for a verified Kokoro encoder + decoder GGUF pair.
 #[cfg(target_os = "none")]
 #[allow(dead_code)]
@@ -1500,5 +1856,122 @@ mod tests {
                 "synthesized PCM16 from real Kokoro GGUF weights must be non-zero"
             );
         }
+    }
+
+    #[test]
+    fn bilstm_bidirectional_state_sensitivity() {
+        let seq_len = 3;
+        let in_dim = 2;
+        let hidden = 2;
+        let gate_dim = 4 * hidden;
+
+        let mut w_ih = alloc::vec![0.0f32; gate_dim * in_dim];
+        // Make input drive all gates (i, f, g, o) for hidden units 0 and 1.
+        for g in 0..gate_dim {
+            w_ih[g * in_dim] = 0.7;
+            w_ih[g * in_dim + 1] = -0.4;
+        }
+        let b_ih = alloc::vec![0.1f32; gate_dim];
+        let mut w_hh = alloc::vec![0.0f32; gate_dim * hidden];
+        for g in 0..gate_dim {
+            w_hh[g * hidden] = 0.5;
+            w_hh[g * hidden + 1] = 0.3;
+        }
+        let b_hh = alloc::vec![0.0f32; gate_dim];
+
+        let dir = LstmWeights {
+            w_ih: &w_ih,
+            b_ih: &b_ih,
+            w_hh: &w_hh,
+            b_hh: &b_hh,
+        };
+        let bi = BiLstmWeights { fwd: dir, bwd: dir };
+
+        let x_a = [1.0f32, 0.5, -0.5, 1.0, 0.2, -0.8];
+        let mut x_future_changed = x_a;
+        x_future_changed[4] = -2.0; // change t=2 only
+        x_future_changed[5] = 2.0;
+
+        let mut out_a = alloc::vec![0.0f32; seq_len * 2 * hidden];
+        let mut out_b = alloc::vec![0.0f32; seq_len * 2 * hidden];
+        let mut scratch = alloc::vec![0.0f32; bilstm_scratch_len(hidden)];
+
+        bilstm_layer(&x_a, seq_len, in_dim, hidden, &bi, &mut out_a, &mut scratch).expect("bilstm a");
+        bilstm_layer(&x_future_changed, seq_len, in_dim, hidden, &bi, &mut out_b, &mut scratch).expect("bilstm b");
+
+        // Forward half at t=0 must be identical when only t=2 changed.
+        for j in 0..hidden {
+            assert!((out_a[j] - out_b[j]).abs() < 1e-6, "forward t=0 changed by future t=2");
+        }
+        // Backward half at t=0 MUST differ when t=2 changed.
+        let bwd_diff: f32 = (hidden..2 * hidden).map(|j| (out_a[j] - out_b[j]).abs()).sum();
+        assert!(bwd_diff > 1e-3, "backward t=0 must reflect t=2 change, diff={bwd_diff}");
+    }
+
+    #[test]
+    fn adain1d_and_resblock1d_style_conditioning() {
+        let channels = 2;
+        let seq_len = 4;
+        // fc_w: [2*C, style_dim] = [4, 2]; gamma0 = s0, gamma1 = s1, beta0 = 2*s0, beta1 = -s1
+        let fc_w = [
+            1.0f32, 0.0, // gamma[0]
+            0.0, 1.0,    // gamma[1]
+            2.0, 0.0,    // beta[0]
+            0.0, -1.0,   // beta[1]
+        ];
+        let fc_b = [0.0f32; 4];
+        let adain_w = AdaIN1dWeights { fc_w: &fc_w, fc_b: &fc_b };
+
+        let x = [
+            1.0f32, 2.0, 3.0, 4.0, // ch 0: mean=2.5, std=sqrt(1.25)
+            -2.0, 0.0, 2.0, 0.0,   // ch 1: mean=0.0, std=sqrt(2.0)
+        ];
+        let style_zero = [0.0f32, 0.0];
+        let mut out_zero = [0.0f32; 8];
+        let mut adain_scratch = [0.0f32; adain1d_scratch_len(2)];
+        adain1d(&x, channels, seq_len, &style_zero, &adain_w, 1e-5, &mut out_zero, &mut adain_scratch)
+            .expect("adain1d zero style");
+
+        // With zero style (gamma=0, beta=0), each channel is normalized to mean ~0, var ~1.
+        for c in 0..channels {
+            let ch = &out_zero[c * seq_len..(c + 1) * seq_len];
+            let mean: f32 = ch.iter().sum::<f32>() / (seq_len as f32);
+            let var: f32 = ch.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / (seq_len as f32);
+            assert!(mean.abs() < 1e-5, "zero-style mean should be 0, got {mean}");
+            assert!((var - 1.0).abs() < 1e-3, "zero-style var should be 1, got {var}");
+        }
+
+        // With style=[0.5, -0.25]: ch0 gets scale=1.5, shift=1.0; ch1 gets scale=0.75, shift=0.25.
+        let style_a = [0.5f32, -0.25];
+        let mut out_styled = [0.0f32; 8];
+        adain1d(&x, channels, seq_len, &style_a, &adain_w, 1e-5, &mut out_styled, &mut adain_scratch)
+            .expect("adain1d styled");
+        let ch0_mean: f32 = out_styled[0..seq_len].iter().sum::<f32>() / (seq_len as f32);
+        let ch1_mean: f32 = out_styled[seq_len..2 * seq_len].iter().sum::<f32>() / (seq_len as f32);
+        assert!((ch0_mean - 1.0).abs() < 1e-5, "ch0 mean should equal beta[0]=1.0, got {ch0_mean}");
+        assert!((ch1_mean - 0.25).abs() < 1e-5, "ch1 mean should equal beta[1]=0.25, got {ch1_mean}");
+
+        // Exercise full AdaINResBlock1d with dilated conv (k=3, dilation=2) + leaky-ReLU + residual.
+        let conv_w = alloc::vec![0.2f32; channels * channels * 3];
+        let conv_b = alloc::vec![0.05f32; channels];
+        let res_blk = AdaINResBlock1dWeights {
+            adain1: adain_w,
+            conv1_w: &conv_w,
+            conv1_b: &conv_b,
+            adain2: adain_w,
+            conv2_w: &conv_w,
+            conv2_b: &conv_b,
+            kernel_size: 3,
+            dilation: 2,
+        };
+        let mut res_a = x;
+        let mut res_b = x;
+        let mut res_scratch = alloc::vec![0.0f32; adain_resblock1d_scratch_len(channels, seq_len)];
+        adain_resblock1d(&mut res_a, channels, seq_len, &style_zero, &res_blk, 0.1, 1e-5, &mut res_scratch)
+            .expect("resblock zero style");
+        adain_resblock1d(&mut res_b, channels, seq_len, &style_a, &res_blk, 0.1, 1e-5, &mut res_scratch)
+            .expect("resblock styled");
+        let style_diff: f32 = res_a.iter().zip(res_b.iter()).map(|(a, b)| (a - b).abs()).sum();
+        assert!(style_diff > 0.1, "AdaINResBlock1d must condition on style, diff={style_diff}");
     }
 }

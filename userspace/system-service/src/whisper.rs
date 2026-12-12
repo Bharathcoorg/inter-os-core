@@ -23,7 +23,7 @@
 
 use crate::gguf::{align_up, DEFAULT_ALIGNMENT, GGUF_MAGIC, MAX_TENSOR_ALIGNMENT};
 use crate::inference::speech::WHISPER_N_MELS;
-use crate::inference::{f16_to_f32, gelu_tanh};
+use crate::inference::{f16_to_f32, f32_cos, f32_exp, f32_ln, f32_sin, f32_sqrt, gelu_tanh};
 use super::kokoro::{ByteReader, KokoroError, SliceReader};
 #[cfg(target_os = "none")]
 use super::kokoro::VfsFileReader;
@@ -61,6 +61,13 @@ const CURSOR_BUF_BYTES: usize = 8192;
 const MAX_WHISPER_EMBED_DIM: usize = 512;
 const MAX_INLINE_VOCAB_TOKENS: usize = 64;
 const MAX_TOKEN_TEXT_BYTES: usize = 16;
+
+/// Maximum encoder audio context length in OpenAI Whisper (`1500` frames = 30s at 50Hz).
+pub const WHISPER_MAX_AUDIO_CTX: usize = 1500;
+/// OpenAI Whisper tiny model embedding dimension (`d_model = 384`).
+pub const WHISPER_TINY_D_MODEL: usize = 384;
+/// OpenAI Whisper End-Of-Transcript (`<|endoftext|>`) token ID.
+pub const WHISPER_EOT_TOKEN: u32 = 50257;
 
 /// Errors returned by Whisper GGUF probing and decoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -639,6 +646,530 @@ pub fn decode_whisper_mels_with_gguf<R: ByteReader>(
     Ok(tok_len)
 }
 
+/// Multi-head attention weight slices for a Whisper encoder or decoder attention layer.
+#[derive(Clone, Copy)]
+pub struct WhisperMhaWeights<'a> {
+    pub q_w: &'a [f32],
+    pub q_b: &'a [f32],
+    pub k_w: &'a [f32],
+    pub k_b: &'a [f32],
+    pub v_w: &'a [f32],
+    pub v_b: &'a [f32],
+    pub out_w: &'a [f32],
+    pub out_b: &'a [f32],
+}
+
+/// Weight slices for one Whisper encoder transformer block.
+#[derive(Clone, Copy)]
+pub struct WhisperEncoderBlockWeights<'a> {
+    pub ln1_w: &'a [f32],
+    pub ln1_b: &'a [f32],
+    pub attn: WhisperMhaWeights<'a>,
+    pub ln2_w: &'a [f32],
+    pub ln2_b: &'a [f32],
+    pub fc1_w: &'a [f32],
+    pub fc1_b: &'a [f32],
+    pub fc2_w: &'a [f32],
+    pub fc2_b: &'a [f32],
+}
+
+/// Weight slices for one Whisper decoder transformer block.
+#[derive(Clone, Copy)]
+pub struct WhisperDecoderBlockWeights<'a> {
+    pub self_ln_w: &'a [f32],
+    pub self_ln_b: &'a [f32],
+    pub self_attn: WhisperMhaWeights<'a>,
+    pub cross_ln_w: &'a [f32],
+    pub cross_ln_b: &'a [f32],
+    pub cross_attn: WhisperMhaWeights<'a>,
+    pub ffn_ln_w: &'a [f32],
+    pub ffn_ln_b: &'a [f32],
+    pub fc1_w: &'a [f32],
+    pub fc1_b: &'a [f32],
+    pub fc2_w: &'a [f32],
+    pub fc2_b: &'a [f32],
+}
+
+/// Adds OpenAI Whisper sinusoidal positional embeddings in-place to `x` of shape `[seq_len, d_model]`.
+///
+/// Matches OpenAI Whisper's `sinusoids(length, channels, max_timescale=10000)`:
+/// first `d_model / 2` channels are `sin(pos * inv_timescale)`, second `d_model / 2`
+/// channels are `cos(pos * inv_timescale)`.
+pub fn add_sinusoidal_pos_emb(
+    x: &mut [f32],
+    seq_len: usize,
+    d_model: usize,
+) -> Result<(), WhisperError> {
+    if d_model == 0 || seq_len > WHISPER_MAX_AUDIO_CTX || x.len() < seq_len * d_model {
+        return Err(WhisperError::InvalidTensorShape);
+    }
+    let half = d_model / 2;
+    let log_timescale_inc = if half > 1 {
+        f32_ln(10000.0f32) / ((half - 1) as f32)
+    } else {
+        0.0f32
+    };
+    for pos in 0..seq_len {
+        let row = &mut x[pos * d_model..(pos + 1) * d_model];
+        let pos_f = pos as f32;
+        for i in 0..half {
+            let inv_timescale = f32_exp(-log_timescale_inc * (i as f32));
+            let angle = pos_f * inv_timescale;
+            row[i] += f32_sin(angle);
+            row[half + i] += f32_cos(angle);
+        }
+    }
+    Ok(())
+}
+
+/// Applies LayerNorm over the last dimension `d_model` for each of `seq_len` rows.
+pub fn layer_norm_rows(
+    src: &[f32],
+    dst: &mut [f32],
+    seq_len: usize,
+    d_model: usize,
+    weight: &[f32],
+    bias: &[f32],
+    eps: f32,
+) -> Result<(), WhisperError> {
+    if d_model == 0
+        || src.len() < seq_len * d_model
+        || dst.len() < seq_len * d_model
+        || weight.len() < d_model
+        || bias.len() < d_model
+    {
+        return Err(WhisperError::InvalidTensorShape);
+    }
+    let inv_d = 1.0f32 / (d_model as f32);
+    for t in 0..seq_len {
+        let s_row = &src[t * d_model..(t + 1) * d_model];
+        let d_row = &mut dst[t * d_model..(t + 1) * d_model];
+        let mut sum = 0.0f32;
+        for &v in s_row {
+            sum += v;
+        }
+        let mean = sum * inv_d;
+        let mut var = 0.0f32;
+        for &v in s_row {
+            let diff = v - mean;
+            var += diff * diff;
+        }
+        let inv_std = 1.0f32 / f32_sqrt(var * inv_d + eps);
+        for d in 0..d_model {
+            d_row[d] = ((s_row[d] - mean) * inv_std) * weight[d] + bias[d];
+        }
+    }
+    Ok(())
+}
+
+fn linear_rows(
+    src: &[f32],
+    dst: &mut [f32],
+    seq_len: usize,
+    in_dim: usize,
+    out_dim: usize,
+    weight: &[f32],
+    bias: &[f32],
+) -> Result<(), WhisperError> {
+    if src.len() < seq_len * in_dim
+        || dst.len() < seq_len * out_dim
+        || weight.len() < out_dim * in_dim
+        || bias.len() < out_dim
+    {
+        return Err(WhisperError::InvalidTensorShape);
+    }
+    for t in 0..seq_len {
+        let x = &src[t * in_dim..(t + 1) * in_dim];
+        let y = &mut dst[t * out_dim..(t + 1) * out_dim];
+        for o in 0..out_dim {
+            let w_row = &weight[o * in_dim..(o + 1) * in_dim];
+            let mut acc = bias[o];
+            for i in 0..in_dim {
+                acc += w_row[i] * x[i];
+            }
+            y[o] = acc;
+        }
+    }
+    Ok(())
+}
+
+/// Returns the minimum scratch length (in `f32` elements) needed by `multi_head_attention`.
+#[inline]
+pub const fn mha_scratch_len(q_len: usize, kv_len: usize, d_model: usize) -> usize {
+    2 * q_len * d_model + 2 * kv_len * d_model + kv_len
+}
+
+/// Returns the minimum scratch length (in `f32` elements) needed by `encoder_block`.
+#[inline]
+pub const fn encoder_block_scratch_len(seq_len: usize, d_model: usize) -> usize {
+    let mha = mha_scratch_len(seq_len, seq_len, d_model);
+    let ffn = 4 * seq_len * d_model;
+    2 * seq_len * d_model + if mha > ffn { mha } else { ffn }
+}
+
+/// Returns the minimum scratch length (in `f32` elements) needed by `decoder_block`.
+#[inline]
+pub const fn decoder_block_scratch_len(dec_len: usize, enc_len: usize, d_model: usize) -> usize {
+    let self_mha = mha_scratch_len(dec_len, dec_len, d_model);
+    let cross_mha = mha_scratch_len(dec_len, enc_len, d_model);
+    let ffn = 4 * dec_len * d_model;
+    let inner = if self_mha > cross_mha {
+        if self_mha > ffn { self_mha } else { ffn }
+    } else if cross_mha > ffn {
+        cross_mha
+    } else {
+        ffn
+    };
+    2 * dec_len * d_model + inner
+}
+
+/// Zero-allocation multi-head attention over `[q_len, d_model]` queries and `[kv_len, d_model]` keys/values.
+///
+/// When `causal` is `true`, query position `t` only attends to key positions `0..=t`.
+pub fn multi_head_attention(
+    q_in: &[f32],
+    k_in: &[f32],
+    v_in: &[f32],
+    q_len: usize,
+    kv_len: usize,
+    d_model: usize,
+    n_heads: usize,
+    causal: bool,
+    weights: &WhisperMhaWeights<'_>,
+    out: &mut [f32],
+    scratch: &mut [f32],
+) -> Result<(), WhisperError> {
+    if q_len == 0
+        || kv_len == 0
+        || d_model == 0
+        || n_heads == 0
+        || d_model % n_heads != 0
+        || q_in.len() < q_len * d_model
+        || k_in.len() < kv_len * d_model
+        || v_in.len() < kv_len * d_model
+        || out.len() < q_len * d_model
+        || scratch.len() < mha_scratch_len(q_len, kv_len, d_model)
+    {
+        return Err(WhisperError::InvalidTensorShape);
+    }
+
+    let q_sz = q_len * d_model;
+    let kv_sz = kv_len * d_model;
+    let (q_proj, rest) = scratch.split_at_mut(q_sz);
+    let (k_proj, rest) = rest.split_at_mut(kv_sz);
+    let (v_proj, rest) = rest.split_at_mut(kv_sz);
+    let (ctx, scores) = rest.split_at_mut(q_sz);
+    let scores = &mut scores[..kv_len];
+
+    linear_rows(q_in, q_proj, q_len, d_model, d_model, weights.q_w, weights.q_b)?;
+    linear_rows(k_in, k_proj, kv_len, d_model, d_model, weights.k_w, weights.k_b)?;
+    linear_rows(v_in, v_proj, kv_len, d_model, d_model, weights.v_w, weights.v_b)?;
+
+    let head_dim = d_model / n_heads;
+    let scale = 1.0f32 / f32_sqrt(head_dim as f32);
+    ctx[..q_sz].fill(0.0f32);
+
+    for t in 0..q_len {
+        let max_k = if causal { (t + 1).min(kv_len) } else { kv_len };
+        let q_row = &q_proj[t * d_model..(t + 1) * d_model];
+        let ctx_row = &mut ctx[t * d_model..(t + 1) * d_model];
+
+        for h in 0..n_heads {
+            let h_off = h * head_dim;
+            let mut max_s = f32::NEG_INFINITY;
+            for k in 0..max_k {
+                let k_row = &k_proj[k * d_model..(k + 1) * d_model];
+                let mut dot = 0.0f32;
+                for d in 0..head_dim {
+                    dot += q_row[h_off + d] * k_row[h_off + d];
+                }
+                let s = dot * scale;
+                scores[k] = s;
+                if s > max_s {
+                    max_s = s;
+                }
+            }
+            let mut sum_exp = 0.0f32;
+            for k in 0..max_k {
+                let e = f32_exp((scores[k] - max_s).clamp(-60.0f32, 0.0f32));
+                scores[k] = e;
+                sum_exp += e;
+            }
+            let inv_sum = if sum_exp > 1e-12f32 { 1.0f32 / sum_exp } else { 0.0f32 };
+            for k in 0..max_k {
+                let w = scores[k] * inv_sum;
+                let v_row = &v_proj[k * d_model..(k + 1) * d_model];
+                for d in 0..head_dim {
+                    ctx_row[h_off + d] += w * v_row[h_off + d];
+                }
+            }
+        }
+    }
+
+    linear_rows(ctx, out, q_len, d_model, d_model, weights.out_w, weights.out_b)
+}
+
+/// Runs Whisper encoder bidirectional multi-head self-attention across `[seq_len, d_model]`.
+pub fn encoder_self_attention(
+    x: &[f32],
+    seq_len: usize,
+    d_model: usize,
+    n_heads: usize,
+    weights: &WhisperMhaWeights<'_>,
+    out: &mut [f32],
+    scratch: &mut [f32],
+) -> Result<(), WhisperError> {
+    multi_head_attention(
+        x, x, x, seq_len, seq_len, d_model, n_heads, false, weights, out, scratch,
+    )
+}
+
+/// Runs one Whisper encoder transformer block in-place across `[seq_len, d_model]`:
+/// `LayerNorm -> MHA -> residual -> LayerNorm -> Linear(d -> 4d) -> GELU -> Linear(4d -> d) -> residual`.
+pub fn encoder_block(
+    x: &mut [f32],
+    seq_len: usize,
+    d_model: usize,
+    n_heads: usize,
+    weights: &WhisperEncoderBlockWeights<'_>,
+    scratch: &mut [f32],
+) -> Result<(), WhisperError> {
+    if seq_len == 0
+        || d_model == 0
+        || x.len() < seq_len * d_model
+        || scratch.len() < encoder_block_scratch_len(seq_len, d_model)
+    {
+        return Err(WhisperError::InvalidTensorShape);
+    }
+    let td = seq_len * d_model;
+    let (normed, rest) = scratch.split_at_mut(td);
+    let (sub_out, inner_scratch) = rest.split_at_mut(td);
+
+    // 1. Pre-norm + Bidirectional Self-Attention + Residual
+    layer_norm_rows(x, normed, seq_len, d_model, weights.ln1_w, weights.ln1_b, 1e-5)?;
+    encoder_self_attention(
+        normed,
+        seq_len,
+        d_model,
+        n_heads,
+        &weights.attn,
+        sub_out,
+        inner_scratch,
+    )?;
+    for i in 0..td {
+        x[i] += sub_out[i];
+    }
+
+    // 2. Pre-norm + FFN (d -> 4d -> GELU -> d) + Residual
+    layer_norm_rows(x, normed, seq_len, d_model, weights.ln2_w, weights.ln2_b, 1e-5)?;
+    let ffn_dim = 4 * d_model;
+    let ffn_mid = &mut inner_scratch[..seq_len * ffn_dim];
+    linear_rows(normed, ffn_mid, seq_len, d_model, ffn_dim, weights.fc1_w, weights.fc1_b)?;
+    for v in ffn_mid.iter_mut() {
+        *v = gelu_tanh(*v);
+    }
+    linear_rows(ffn_mid, sub_out, seq_len, ffn_dim, d_model, weights.fc2_w, weights.fc2_b)?;
+    for i in 0..td {
+        x[i] += sub_out[i];
+    }
+    Ok(())
+}
+
+/// Runs one Whisper decoder transformer block in-place across `[dec_len, d_model]`:
+/// `LayerNorm -> CausalSelfMHA -> residual -> LayerNorm -> CrossMHA(enc_out) -> residual -> LayerNorm -> FFN -> residual`.
+pub fn decoder_block(
+    x: &mut [f32],
+    dec_len: usize,
+    enc_out: &[f32],
+    enc_len: usize,
+    d_model: usize,
+    n_heads: usize,
+    weights: &WhisperDecoderBlockWeights<'_>,
+    scratch: &mut [f32],
+) -> Result<(), WhisperError> {
+    if dec_len == 0
+        || enc_len == 0
+        || d_model == 0
+        || x.len() < dec_len * d_model
+        || enc_out.len() < enc_len * d_model
+        || scratch.len() < decoder_block_scratch_len(dec_len, enc_len, d_model)
+    {
+        return Err(WhisperError::InvalidTensorShape);
+    }
+    let td = dec_len * d_model;
+    let (normed, rest) = scratch.split_at_mut(td);
+    let (sub_out, inner_scratch) = rest.split_at_mut(td);
+
+    // 1. Causal Self-Attention
+    layer_norm_rows(x, normed, dec_len, d_model, weights.self_ln_w, weights.self_ln_b, 1e-5)?;
+    multi_head_attention(
+        normed,
+        normed,
+        normed,
+        dec_len,
+        dec_len,
+        d_model,
+        n_heads,
+        true,
+        &weights.self_attn,
+        sub_out,
+        inner_scratch,
+    )?;
+    for i in 0..td {
+        x[i] += sub_out[i];
+    }
+
+    // 2. Encoder-Decoder Cross-Attention
+    layer_norm_rows(x, normed, dec_len, d_model, weights.cross_ln_w, weights.cross_ln_b, 1e-5)?;
+    multi_head_attention(
+        normed,
+        enc_out,
+        enc_out,
+        dec_len,
+        enc_len,
+        d_model,
+        n_heads,
+        false,
+        &weights.cross_attn,
+        sub_out,
+        inner_scratch,
+    )?;
+    for i in 0..td {
+        x[i] += sub_out[i];
+    }
+
+    // 3. FFN (d -> 4d -> GELU -> d)
+    layer_norm_rows(x, normed, dec_len, d_model, weights.ffn_ln_w, weights.ffn_ln_b, 1e-5)?;
+    let ffn_dim = 4 * d_model;
+    let ffn_mid = &mut inner_scratch[..dec_len * ffn_dim];
+    linear_rows(normed, ffn_mid, dec_len, d_model, ffn_dim, weights.fc1_w, weights.fc1_b)?;
+    for v in ffn_mid.iter_mut() {
+        *v = gelu_tanh(*v);
+    }
+    linear_rows(ffn_mid, sub_out, dec_len, ffn_dim, d_model, weights.fc2_w, weights.fc2_b)?;
+    for i in 0..td {
+        x[i] += sub_out[i];
+    }
+    Ok(())
+}
+
+/// Runs Whisper's autoregressive greedy decoding loop (`argmax` over `vocab_size`)
+/// starting from `prompt_tokens`, stopping on `WHISPER_EOT_TOKEN` (`50257`) or `max_tokens`.
+///
+/// Writes the generated tokens (excluding `prompt_tokens`) into `out_tokens` and returns
+/// the number of generated tokens.
+#[allow(clippy::too_many_arguments)]
+pub fn whisper_greedy_decode(
+    enc_out: &[f32],
+    enc_len: usize,
+    d_model: usize,
+    n_heads: usize,
+    blocks: &[WhisperDecoderBlockWeights<'_>],
+    ln_post_w: &[f32],
+    ln_post_b: &[f32],
+    token_emb: &[f32],
+    pos_emb: &[f32],
+    vocab_size: usize,
+    prompt_tokens: &[u32],
+    max_tokens: usize,
+    out_tokens: &mut [u32],
+    tokens_scratch: &mut [u32],
+    dec_hidden_scratch: &mut [f32],
+    block_scratch: &mut [f32],
+) -> Result<usize, WhisperError> {
+    if enc_len == 0
+        || d_model == 0
+        || vocab_size == 0
+        || prompt_tokens.is_empty()
+        || token_emb.len() < vocab_size * d_model
+        || ln_post_w.len() < d_model
+        || ln_post_b.len() < d_model
+    {
+        return Err(WhisperError::InvalidTensorShape);
+    }
+    let gen_limit = max_tokens.min(out_tokens.len());
+    if gen_limit == 0 {
+        return Ok(0);
+    }
+    let max_seq = prompt_tokens.len() + gen_limit;
+    if tokens_scratch.len() < max_seq
+        || pos_emb.len() < max_seq * d_model
+        || dec_hidden_scratch.len() < max_seq * d_model
+        || block_scratch.len() < decoder_block_scratch_len(max_seq, enc_len, d_model)
+    {
+        return Err(WhisperError::InvalidTensorShape);
+    }
+
+    tokens_scratch[..prompt_tokens.len()].copy_from_slice(prompt_tokens);
+    let mut cur_len = prompt_tokens.len();
+    let mut generated = 0usize;
+    let mut last_normed = [0.0f32; MAX_WHISPER_EMBED_DIM];
+    if d_model > MAX_WHISPER_EMBED_DIM {
+        return Err(WhisperError::InvalidTensorShape);
+    }
+
+    while generated < gen_limit {
+        let dec_x = &mut dec_hidden_scratch[..cur_len * d_model];
+        for pos in 0..cur_len {
+            let tok = (tokens_scratch[pos] as usize).min(vocab_size - 1);
+            let t_row = &token_emb[tok * d_model..(tok + 1) * d_model];
+            let p_row = &pos_emb[pos * d_model..(pos + 1) * d_model];
+            let dst = &mut dec_x[pos * d_model..(pos + 1) * d_model];
+            for d in 0..d_model {
+                dst[d] = t_row[d] + p_row[d];
+            }
+        }
+
+        for blk in blocks {
+            decoder_block(
+                dec_x,
+                cur_len,
+                enc_out,
+                enc_len,
+                d_model,
+                n_heads,
+                blk,
+                block_scratch,
+            )?;
+        }
+
+        let last_row = &dec_x[(cur_len - 1) * d_model..cur_len * d_model];
+        layer_norm_rows(
+            last_row,
+            &mut last_normed[..d_model],
+            1,
+            d_model,
+            ln_post_w,
+            ln_post_b,
+            1e-5,
+        )?;
+
+        let mut best_tok = 0u32;
+        let mut best_score = f32::NEG_INFINITY;
+        for v in 0..vocab_size {
+            let e_row = &token_emb[v * d_model..(v + 1) * d_model];
+            let mut dot = 0.0f32;
+            for d in 0..d_model {
+                dot += last_normed[d] * e_row[d];
+            }
+            if dot > best_score {
+                best_score = dot;
+                best_tok = v as u32;
+            }
+        }
+
+        if best_tok == WHISPER_EOT_TOKEN {
+            break;
+        }
+        out_tokens[generated] = best_tok;
+        tokens_scratch[cur_len] = best_tok;
+        cur_len += 1;
+        generated += 1;
+    }
+
+    Ok(generated)
+}
+
 /// Probes VFS on bare-metal InterOS for a verified Whisper GGUF artifact.
 #[cfg(target_os = "none")]
 #[allow(dead_code)]
@@ -920,5 +1451,276 @@ mod tests {
         let len = decode_whisper_mels_with_gguf(&mut reader, &spec, &mels, &mut out)
             .expect("decode whisper mels");
         assert_eq!(&out[..len], b"hello");
+    }
+
+    fn make_identity_matrix(d: usize, scale: f32) -> alloc::vec::Vec<f32> {
+        let mut w = alloc::vec![0.0f32; d * d];
+        for i in 0..d {
+            w[i * d + i] = scale;
+        }
+        w
+    }
+
+    #[test]
+    fn whisper_sinusoidal_pos_emb_matches_formula_and_tiny_dims() {
+        let mut x = alloc::vec![0.0f32; 4 * WHISPER_TINY_D_MODEL];
+        add_sinusoidal_pos_emb(&mut x, 4, WHISPER_TINY_D_MODEL).expect("add sinusoidal pos emb");
+
+        // At pos=0: sin(0)=0 for first half, cos(0)=1 for second half.
+        let half = WHISPER_TINY_D_MODEL / 2;
+        for i in 0..half {
+            assert!(x[i].abs() < 1e-6, "pos=0 sin channel {i} should be 0, got {}", x[i]);
+            assert!((x[half + i] - 1.0).abs() < 1e-6, "pos=0 cos channel {i} should be 1, got {}", x[half + i]);
+        }
+
+        // Distinct positions produce distinct embeddings.
+        let pos1 = &x[WHISPER_TINY_D_MODEL..2 * WHISPER_TINY_D_MODEL];
+        let pos2 = &x[2 * WHISPER_TINY_D_MODEL..3 * WHISPER_TINY_D_MODEL];
+        let diff: f32 = pos1.iter().zip(pos2.iter()).map(|(a, b)| (a - b).abs()).sum();
+        assert!(diff > 1.0, "distinct positions must differ, diff={diff}");
+
+        // Rejects seq_len > WHISPER_MAX_AUDIO_CTX (1500).
+        let mut small = [0.0f32; 4];
+        assert_eq!(
+            add_sinusoidal_pos_emb(&mut small, WHISPER_MAX_AUDIO_CTX + 1, 4).err(),
+            Some(WhisperError::InvalidTensorShape)
+        );
+    }
+
+    #[test]
+    fn whisper_causal_mask_prevents_future_leakage() {
+        let d = 4;
+        let n_heads = 2;
+        let seq_len = 2;
+        let eye = make_identity_matrix(d, 1.0);
+        let zeros = alloc::vec![0.0f32; d];
+        let weights = WhisperMhaWeights {
+            q_w: &eye,
+            q_b: &zeros,
+            k_w: &eye,
+            k_b: &zeros,
+            v_w: &eye,
+            v_b: &zeros,
+            out_w: &eye,
+            out_b: &zeros,
+        };
+
+        let in_a = [1.0f32, 0.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0];
+        let in_b = [1.0f32, 0.0, 0.0, 0.0, 0.0, -5.0, 3.0, 2.0];
+        let mut out_a = [0.0f32; 8];
+        let mut out_b = [0.0f32; 8];
+        let mut scratch = alloc::vec![0.0f32; mha_scratch_len(seq_len, seq_len, d)];
+
+        multi_head_attention(&in_a, &in_a, &in_a, seq_len, seq_len, d, n_heads, true, &weights, &mut out_a, &mut scratch)
+            .expect("causal mha a");
+        multi_head_attention(&in_b, &in_b, &in_b, seq_len, seq_len, d, n_heads, true, &weights, &mut out_b, &mut scratch)
+            .expect("causal mha b");
+
+        // Position 0 must be identical regardless of future token at position 1.
+        for i in 0..d {
+            assert!((out_a[i] - out_b[i]).abs() < 1e-6, "future token leaked into pos 0 at {i}");
+        }
+        // Position 1 must differ because its own input changed.
+        let pos1_diff: f32 = out_a[d..2 * d].iter().zip(out_b[d..2 * d].iter()).map(|(a, b)| (a - b).abs()).sum();
+        assert!(pos1_diff > 1.0, "pos 1 should reflect changed token, diff={pos1_diff}");
+    }
+
+    #[test]
+    fn whisper_encoder_and_decoder_preserve_temporal_order() {
+        let d = 4;
+        let n_heads = 2;
+        let seq_len = 2;
+        let ones = alloc::vec![1.0f32; d];
+        let zeros = alloc::vec![0.0f32; d];
+        let mut q_w = make_identity_matrix(d, 1.0);
+        q_w[1] = 0.5;
+        let k_w = make_identity_matrix(d, 1.0);
+        let v_w = make_identity_matrix(d, 1.0);
+        let out_w = make_identity_matrix(d, 1.0);
+        let fc1_w = alloc::vec![0.25f32; 4 * d * d];
+        let fc1_b = alloc::vec![0.0f32; 4 * d];
+        let fc2_w = alloc::vec![0.25f32; d * 4 * d];
+        let fc2_b = alloc::vec![0.0f32; d];
+
+        let mha = WhisperMhaWeights {
+            q_w: &q_w,
+            q_b: &zeros,
+            k_w: &k_w,
+            k_b: &zeros,
+            v_w: &v_w,
+            v_b: &zeros,
+            out_w: &out_w,
+            out_b: &zeros,
+        };
+        let enc_blk = WhisperEncoderBlockWeights {
+            ln1_w: &ones,
+            ln1_b: &zeros,
+            attn: mha,
+            ln2_w: &ones,
+            ln2_b: &zeros,
+            fc1_w: &fc1_w,
+            fc1_b: &fc1_b,
+            fc2_w: &fc2_w,
+            fc2_b: &fc2_b,
+        };
+        let dec_blk = WhisperDecoderBlockWeights {
+            self_ln_w: &ones,
+            self_ln_b: &zeros,
+            self_attn: mha,
+            cross_ln_w: &ones,
+            cross_ln_b: &zeros,
+            cross_attn: mha,
+            ffn_ln_w: &ones,
+            ffn_ln_b: &zeros,
+            fc1_w: &fc1_w,
+            fc1_b: &fc1_b,
+            fc2_w: &fc2_w,
+            fc2_b: &fc2_b,
+        };
+
+        let frame_a = [2.0f32, -1.0, 0.5, 0.0];
+        let frame_b = [-1.5f32, 3.0, -0.5, 1.0];
+
+        let mut enc_ab = [frame_a[0], frame_a[1], frame_a[2], frame_a[3], frame_b[0], frame_b[1], frame_b[2], frame_b[3]];
+        let mut enc_ba = [frame_b[0], frame_b[1], frame_b[2], frame_b[3], frame_a[0], frame_a[1], frame_a[2], frame_a[3]];
+        add_sinusoidal_pos_emb(&mut enc_ab, seq_len, d).unwrap();
+        add_sinusoidal_pos_emb(&mut enc_ba, seq_len, d).unwrap();
+
+        let mut enc_scratch = alloc::vec![0.0f32; encoder_block_scratch_len(seq_len, d)];
+        encoder_block(&mut enc_ab, seq_len, d, n_heads, &enc_blk, &mut enc_scratch).unwrap();
+        encoder_block(&mut enc_ba, seq_len, d, n_heads, &enc_blk, &mut enc_scratch).unwrap();
+
+        let enc_diff: f32 = enc_ab.iter().zip(enc_ba.iter()).map(|(a, b)| (a - b).abs()).sum();
+        assert!(enc_diff > 1e-2, "encoder [A, B] vs [B, A] must differ, diff={enc_diff}");
+
+        let mut dec_ab = [0.5f32, 1.0, -0.5, 0.0, -0.5, 0.0, 1.0, 0.5];
+        let mut dec_ba = dec_ab;
+        let mut dec_scratch = alloc::vec![0.0f32; decoder_block_scratch_len(seq_len, seq_len, d)];
+        decoder_block(&mut dec_ab, seq_len, &enc_ab, seq_len, d, n_heads, &dec_blk, &mut dec_scratch).unwrap();
+        decoder_block(&mut dec_ba, seq_len, &enc_ba, seq_len, d, n_heads, &dec_blk, &mut dec_scratch).unwrap();
+
+        let dec_diff: f32 = dec_ab.iter().zip(dec_ba.iter()).map(|(a, b)| (a - b).abs()).sum();
+        assert!(dec_diff > 1e-3, "decoder must be sensitive to encoder temporal order, diff={dec_diff}");
+    }
+
+    #[test]
+    fn whisper_greedy_decode_terminates_on_eot_and_respects_max_tokens() {
+        let d = 4;
+        let n_heads = 2;
+        let enc_len = 2;
+        let vocab_size = (WHISPER_EOT_TOKEN as usize) + 1;
+
+        let ones = alloc::vec![1.0f32; d];
+        let zeros = alloc::vec![0.0f32; d];
+        let eye = make_identity_matrix(d, 1.0);
+        let zero_mat = alloc::vec![0.0f32; d * d];
+        let fc1_w = alloc::vec![0.0f32; 4 * d * d];
+        let fc1_b = alloc::vec![0.0f32; 4 * d];
+        let fc2_w = alloc::vec![0.0f32; d * 4 * d];
+        let fc2_b = alloc::vec![0.0f32; d];
+
+        let zero_mha = WhisperMhaWeights {
+            q_w: &zero_mat,
+            q_b: &zeros,
+            k_w: &zero_mat,
+            k_b: &zeros,
+            v_w: &zero_mat,
+            v_b: &zeros,
+            out_w: &eye,
+            out_b: &zeros,
+        };
+        let dec_blk = WhisperDecoderBlockWeights {
+            self_ln_w: &ones,
+            self_ln_b: &zeros,
+            self_attn: zero_mha,
+            cross_ln_w: &ones,
+            cross_ln_b: &zeros,
+            cross_attn: zero_mha,
+            ffn_ln_w: &ones,
+            ffn_ln_b: &zeros,
+            fc1_w: &fc1_w,
+            fc1_b: &fc1_b,
+            fc2_w: &fc2_w,
+            fc2_b: &fc2_b,
+        };
+
+        // Token 0 (SOT) -> predicts Token 1; Token 1 -> predicts EOT (50257).
+        let mut token_emb = alloc::vec![0.0f32; vocab_size * d];
+        // Token 0 embedding: [1, -1, 0, 0] -> normalized -> [+1, -1, 0, 0]
+        token_emb[0] = 1.0;
+        token_emb[1] = -1.0;
+        // Token 1 embedding: [1, -1, 0, 0] -> Wait, make token 1 distinct so it maps to EOT!
+        // Token 0: [2, 0, -2, 0] -> norm is [1, 0, -1, 0], aligns with Token 1's [3, 0, -3, 0]?
+        // Better: Token 0 = [2, 1, -1, -2]; Token 1 = [2, 1, -1, -2] won't distinguish.
+        // Instead, Token 0 = [2, 0, -1, -1] (mean=0, norm=[+1.41, 0, -0.71, -0.71]).
+        // Token 1 = [1.41, 0, -0.71, -0.71]? No, if Token 1 = [-2, 0, 1, 1], then:
+        //   At step 0 (input Token 0 = [2, 0, -1, -1]): dot with Token 1 [-2,0,1,1] is negative!
+        // Let's make Token 0 = [2, 0, -1, -1], Token 1 = [3, 1, -2, -2], EOT = [-1, 3, -1, -1]:
+        //   Norm(Token 0) ~ [1.63, 0, -0.82, -0.82]:
+        //     dot(Norm(T0), T0) = 3.26 + 0 + 0.82 + 0.82 = 4.90
+        //     dot(Norm(T0), T1) = 4.89 + 0 + 1.64 + 1.64 = 8.17 (highest!)
+        //     dot(Norm(T0), EOT) = -1.63 + 0 + 0.82 + 0.82 = 0.01
+        //   Norm(Token 1) = [3, 1, -2, -2] -> mean=0, var=(9+1+4+4)/4=4.5, std=2.12 -> [1.41, 0.47, -0.94, -0.94]:
+        //     Wait: dot(Norm(T1), T1) = 4.24+0.47+1.88+1.88 = 8.47, so EOT needs larger magnitude along Norm(T1)!
+        //     Make EOT = [10, 10, -10, -10]:
+        //     dot(Norm(T0), EOT) = 16.3 + 0 + 8.2 + 8.2 = 32.7 (oops, would hit EOT at step 0!).
+        //     Make EOT = [-2, 10, -4, -4]:
+        //     dot(Norm(T0), EOT) = -3.26 + 0 + 3.28 + 3.28 = 3.30 (< 8.17, so T1 wins at step 0!)
+        //     dot(Norm(T1), EOT) = -2.82 + 4.71 + 3.76 + 3.76 = 9.41 (> 8.47, so EOT wins at step 1!)
+        token_emb[0..4].copy_from_slice(&[2.0, 0.0, -1.0, -1.0]);
+        token_emb[4..8].copy_from_slice(&[3.0, 1.0, -2.0, -2.0]);
+        let eot_off = (WHISPER_EOT_TOKEN as usize) * d;
+        token_emb[eot_off..eot_off + 4].copy_from_slice(&[-2.0, 10.0, -4.0, -4.0]);
+
+        let enc_out = alloc::vec![0.0f32; enc_len * d];
+        let pos_emb = alloc::vec![0.0f32; 8 * d];
+        let mut out_tokens = [0u32; 6];
+        let mut tokens_scratch = [0u32; 8];
+        let mut dec_hidden_scratch = alloc::vec![0.0f32; 8 * d];
+        let mut block_scratch = alloc::vec![0.0f32; decoder_block_scratch_len(8, enc_len, d)];
+
+        let n = whisper_greedy_decode(
+            &enc_out,
+            enc_len,
+            d,
+            n_heads,
+            &[dec_blk],
+            &ones,
+            &zeros,
+            &token_emb,
+            &pos_emb,
+            vocab_size,
+            &[0],
+            6,
+            &mut out_tokens,
+            &mut tokens_scratch,
+            &mut dec_hidden_scratch,
+            &mut block_scratch,
+        )
+        .expect("greedy decode with EOT");
+        assert_eq!(n, 1, "should generate [1] then stop on EOT=50257");
+        assert_eq!(out_tokens[0], 1);
+
+        // Also verify max_tokens=0 bound returns 0.
+        let n0 = whisper_greedy_decode(
+            &enc_out,
+            enc_len,
+            d,
+            n_heads,
+            &[dec_blk],
+            &ones,
+            &zeros,
+            &token_emb,
+            &pos_emb,
+            vocab_size,
+            &[0],
+            0,
+            &mut out_tokens,
+            &mut tokens_scratch,
+            &mut dec_hidden_scratch,
+            &mut block_scratch,
+        )
+        .expect("greedy decode max_tokens=0");
+        assert_eq!(n0, 0);
     }
 }
