@@ -921,44 +921,85 @@ pub fn dequantize_tq2_0(raw: &[u8], out: &mut [f32]) -> Result<usize, InferenceE
 /// using SSE2 4-lane vector arithmetic on `x86_64` and a 4-way unrolled scalar fallback elsewhere.
 #[inline]
 fn q4_0_block_dot(qs: &[u8; 16], x_blk: &[f32; 32]) -> f32 {
-    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    #[cfg(target_arch = "x86_64")]
     {
-        use core::arch::x86_64::*;
-        // SAFETY: `qs` has 16 bytes and `x_blk` has 32 f32s; all indices are in-bounds.
+        let mut out = 0.0f32;
+        // SAFETY: `kernel/src/task/context.rs` initializes CR0/CR4 for SSE/SSE2 and saves/restores
+        // XMM state via FXSAVE64/FXRSTOR64; `qs` has 16 bytes and `x_blk` has 32 f32s.
         unsafe {
-            let mut acc_lo = _mm_setzero_ps();
-            let mut acc_hi = _mm_setzero_ps();
-            let mut j = 0usize;
-            while j < 16 {
-                let v0 = qs[j];
-                let v1 = qs[j + 1];
-                let v2 = qs[j + 2];
-                let v3 = qs[j + 3];
-                let q_lo = _mm_cvtepi32_ps(_mm_set_epi32(
-                    ((v3 & 0x0f) as i8 - 8) as i32,
-                    ((v2 & 0x0f) as i8 - 8) as i32,
-                    ((v1 & 0x0f) as i8 - 8) as i32,
-                    ((v0 & 0x0f) as i8 - 8) as i32,
-                ));
-                let q_hi = _mm_cvtepi32_ps(_mm_set_epi32(
-                    (((v3 >> 4) & 0x0f) as i8 - 8) as i32,
-                    (((v2 >> 4) & 0x0f) as i8 - 8) as i32,
-                    (((v1 >> 4) & 0x0f) as i8 - 8) as i32,
-                    (((v0 >> 4) & 0x0f) as i8 - 8) as i32,
-                ));
-                let xv_lo = _mm_loadu_ps(x_blk.as_ptr().add(j));
-                let xv_hi = _mm_loadu_ps(x_blk.as_ptr().add(j + 16));
-                acc_lo = _mm_add_ps(acc_lo, _mm_mul_ps(q_lo, xv_lo));
-                acc_hi = _mm_add_ps(acc_hi, _mm_mul_ps(q_hi, xv_hi));
-                j += 4;
-            }
-            let sum4 = _mm_add_ps(acc_lo, acc_hi);
-            let mut lanes = [0.0f32; 4];
-            _mm_storeu_ps(lanes.as_mut_ptr(), sum4);
-            (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
+            core::arch::asm!(
+                "xorps xmm0, xmm0",
+                "movdqu xmm1, [{qs}]",
+                "mov {tmp:e}, 0x0F0F0F0F",
+                "movd xmm4, {tmp:e}",
+                "pshufd xmm4, xmm4, 0",
+                "mov {tmp:e}, 8",
+                "movd xmm5, {tmp:e}",
+                "pshufd xmm5, xmm5, 0",
+                // Low nibbles -> x_blk[0..16]
+                "movdqa xmm6, xmm1",
+                "pand xmm6, xmm4",
+                "mov {cnt:e}, 4",
+                "mov {xp}, {x}",
+                "2:",
+                "movdqa xmm2, xmm6",
+                "punpcklbw xmm2, xmm2",
+                "punpcklwd xmm2, xmm2",
+                "psrld xmm2, 24",
+                "psubd xmm2, xmm5",
+                "cvtdq2ps xmm2, xmm2",
+                "movups xmm3, [{xp}]",
+                "mulps xmm2, xmm3",
+                "addps xmm0, xmm2",
+                "psrldq xmm6, 4",
+                "add {xp}, 16",
+                "dec {cnt:e}",
+                "jnz 2b",
+                // High nibbles -> x_blk[16..32]
+                "psrlw xmm1, 4",
+                "pand xmm1, xmm4",
+                "mov {cnt:e}, 4",
+                "3:",
+                "movdqa xmm2, xmm1",
+                "punpcklbw xmm2, xmm2",
+                "punpcklwd xmm2, xmm2",
+                "psrld xmm2, 24",
+                "psubd xmm2, xmm5",
+                "cvtdq2ps xmm2, xmm2",
+                "movups xmm3, [{xp}]",
+                "mulps xmm2, xmm3",
+                "addps xmm0, xmm2",
+                "psrldq xmm1, 4",
+                "add {xp}, 16",
+                "dec {cnt:e}",
+                "jnz 3b",
+                // Horizontal sum of xmm0
+                "movaps xmm1, xmm0",
+                "shufps xmm1, xmm0, 0x4E",
+                "addps xmm0, xmm1",
+                "movaps xmm1, xmm0",
+                "shufps xmm1, xmm0, 0xB1",
+                "addss xmm0, xmm1",
+                "movss [{out}], xmm0",
+                qs = in(reg) qs.as_ptr(),
+                x = in(reg) x_blk.as_ptr(),
+                out = in(reg) &mut out,
+                xp = out(reg) _,
+                cnt = out(reg) _,
+                tmp = out(reg) _,
+                out("xmm0") _,
+                out("xmm1") _,
+                out("xmm2") _,
+                out("xmm3") _,
+                out("xmm4") _,
+                out("xmm5") _,
+                out("xmm6") _,
+                options(nostack),
+            );
         }
+        out
     }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+    #[cfg(not(target_arch = "x86_64"))]
     {
         let mut s0 = 0.0f32;
         let mut s1 = 0.0f32;
@@ -988,40 +1029,61 @@ fn q4_0_block_dot(qs: &[u8; 16], x_blk: &[f32; 32]) -> f32 {
 /// activations) using SSE2 4-lane vector arithmetic on `x86_64` and 4-way unrolling elsewhere.
 #[inline]
 fn q8_0_block_dot(q_blk: &[u8; 32], x_blk: &[f32; 32]) -> f32 {
-    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    #[cfg(target_arch = "x86_64")]
     {
-        use core::arch::x86_64::*;
-        // SAFETY: `q_blk` has 32 bytes and `x_blk` has 32 f32s; all indices are in-bounds.
+        let mut out = 0.0f32;
+        // SAFETY: `kernel/src/task/context.rs` initializes CR0/CR4 for SSE/SSE2 and saves/restores
+        // XMM state via FXSAVE64/FXRSTOR64; `q_blk` has 32 bytes and `x_blk` has 32 f32s.
         unsafe {
-            let mut acc0 = _mm_setzero_ps();
-            let mut acc1 = _mm_setzero_ps();
-            let mut j = 0usize;
-            while j < 32 {
-                let q0 = _mm_cvtepi32_ps(_mm_set_epi32(
-                    (q_blk[j + 3] as i8) as i32,
-                    (q_blk[j + 2] as i8) as i32,
-                    (q_blk[j + 1] as i8) as i32,
-                    (q_blk[j] as i8) as i32,
-                ));
-                let q1 = _mm_cvtepi32_ps(_mm_set_epi32(
-                    (q_blk[j + 7] as i8) as i32,
-                    (q_blk[j + 6] as i8) as i32,
-                    (q_blk[j + 5] as i8) as i32,
-                    (q_blk[j + 4] as i8) as i32,
-                ));
-                let x0 = _mm_loadu_ps(x_blk.as_ptr().add(j));
-                let x1 = _mm_loadu_ps(x_blk.as_ptr().add(j + 4));
-                acc0 = _mm_add_ps(acc0, _mm_mul_ps(q0, x0));
-                acc1 = _mm_add_ps(acc1, _mm_mul_ps(q1, x1));
-                j += 8;
-            }
-            let sum4 = _mm_add_ps(acc0, acc1);
-            let mut lanes = [0.0f32; 4];
-            _mm_storeu_ps(lanes.as_mut_ptr(), sum4);
-            (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
+            core::arch::asm!(
+                "xorps xmm0, xmm0",
+                "mov {qp}, {q}",
+                "mov {xp}, {x}",
+                "mov {outer:e}, 2",
+                "2:",
+                "movdqu xmm1, [{qp}]",
+                "mov {inner:e}, 4",
+                "3:",
+                "movdqa xmm2, xmm1",
+                "punpcklbw xmm2, xmm2",
+                "punpcklwd xmm2, xmm2",
+                "psrad xmm2, 24",
+                "cvtdq2ps xmm2, xmm2",
+                "movups xmm3, [{xp}]",
+                "mulps xmm2, xmm3",
+                "addps xmm0, xmm2",
+                "psrldq xmm1, 4",
+                "add {xp}, 16",
+                "dec {inner:e}",
+                "jnz 3b",
+                "add {qp}, 16",
+                "dec {outer:e}",
+                "jnz 2b",
+                // Horizontal sum of xmm0
+                "movaps xmm1, xmm0",
+                "shufps xmm1, xmm0, 0x4E",
+                "addps xmm0, xmm1",
+                "movaps xmm1, xmm0",
+                "shufps xmm1, xmm0, 0xB1",
+                "addss xmm0, xmm1",
+                "movss [{out}], xmm0",
+                q = in(reg) q_blk.as_ptr(),
+                x = in(reg) x_blk.as_ptr(),
+                out = in(reg) &mut out,
+                qp = out(reg) _,
+                xp = out(reg) _,
+                outer = out(reg) _,
+                inner = out(reg) _,
+                out("xmm0") _,
+                out("xmm1") _,
+                out("xmm2") _,
+                out("xmm3") _,
+                options(nostack),
+            );
         }
+        out
     }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+    #[cfg(not(target_arch = "x86_64"))]
     {
         let mut s0 = 0.0f32;
         let mut s1 = 0.0f32;
