@@ -18,7 +18,7 @@ use alloc::sync::Arc;
 use spin::Mutex;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-pub use context::{switch_context, TaskContext};
+pub use context::{switch_context, switch_context_discard_prev, FpuState, TaskContext};
 pub use process::{ProcessId, ProcessRecord, ProcessState, ResourceLimits};
 pub use scheduler::{on_timer_tick, terminate_current, yield_now, Scheduler, SCHEDULER};
 pub use images::{
@@ -475,5 +475,13 @@ impl TaskControlBlock {
         } else {
             (self.stack.as_ptr() as u64) + (TASK_STACK_SIZE as u64) - 16
         }
+    }
+}
+
+impl Drop for TaskControlBlock {
+    fn drop(&mut self) {
+        // Volatile-zeroize saved FPU/SSE/XMM0..XMM15 state before TCB memory
+        // is released or reused in the scheduler task vector.
+        self.context.zeroize_fpu();
     }
 }

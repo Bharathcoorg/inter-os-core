@@ -137,6 +137,7 @@ pub unsafe fn jump_to_ring3(user_entry: usize, user_stack_top: usize) -> ! {
         "pxor xmm14, xmm14",
         "pxor xmm15, xmm15",
         "fninit",
+        "ldmxcsr [rip + {mxcsr}]",
 
         // 4. Return from interrupt -> transitions CPU to Ring 3 (CPL = 3)
         "iretq",
@@ -145,6 +146,7 @@ pub unsafe fn jump_to_ring3(user_entry: usize, user_stack_top: usize) -> ! {
         rsp = in(reg) user_stack_top as u64,
         cs = in(reg) USER_CS_SELECTOR,
         rip = in(reg) user_entry as u64,
+        mxcsr = sym crate::task::context::DEFAULT_MXCSR_WORD,
         in("ax") (USER_SS_SELECTOR as u16),
         options(noreturn)
     );
@@ -591,6 +593,7 @@ pub unsafe fn jump_to_ring3_thread(
         "pxor xmm14, xmm14",
         "pxor xmm15, xmm15",
         "fninit",
+        "ldmxcsr [rip + {mxcsr}]",
 
         "iretq",
 
@@ -599,6 +602,7 @@ pub unsafe fn jump_to_ring3_thread(
         cs = in(reg) USER_CS_SELECTOR,
         rip = in(reg) user_entry as u64,
         arg = in(reg) user_arg,
+        mxcsr = sym crate::task::context::DEFAULT_MXCSR_WORD,
         in("ax") (USER_SS_SELECTOR as u16),
         options(noreturn)
     );

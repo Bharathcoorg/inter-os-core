@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use crate::sync::Mutex;
 
-use super::{switch_context, TaskContext, TaskControlBlock, TaskId, TaskState};
+use super::{switch_context, switch_context_discard_prev, TaskContext, TaskControlBlock, TaskId, TaskState};
 use crate::capability::CapabilityTable;
 use crate::task::process::ReapError;
 
@@ -966,7 +966,9 @@ impl Scheduler {
             crate::gdt::set_tss_rsp0(x86_64::VirtAddr::new(next_stack_top));
         }
 
-        // Switch to incoming task's isolated hardware address space (CR3) without locking
+        // Switch to incoming task's isolated hardware address space (CR3) without locking.
+        // Host unit tests run in Ring 3 and cannot execute privileged `mov cr3` instructions.
+        #[cfg(not(test))]
         if let Some(frame) = self.tasks[next_idx].cr3_frame {
             crate::memory::switch_to_task_page_table(frame);
         } else {
@@ -1012,6 +1014,7 @@ impl Scheduler {
         }
 
         self.tasks[current_idx].state = TaskState::Zombie;
+        self.tasks[current_idx].context.zeroize_fpu();
         self.clear_ready(task_id);
         if task_id != TaskId(0) {
             crate::task::process::mark_zombie(task_id, self.tasks[current_idx].exit_code);
@@ -1187,6 +1190,7 @@ impl Scheduler {
         }
         let task_name = task.name;
         task.cap_table.revoke_all();
+        task.context.zeroize_fpu();
         task.exit_code = exit_code;
         task.state = TaskState::Zombie;
         self.clear_ready(id);
@@ -1522,9 +1526,11 @@ pub fn terminate_current() -> ! {
             sched.prepare_terminate()
         };
 
-        if let (Some(prev_ptr), Some(next_ptr)) = (prev, next) {
+        if let (Some(_prev_ptr), Some(next_ptr)) = (prev, next) {
             unsafe {
-                switch_context(prev_ptr, next_ptr);
+                // Discard the terminating task's live CPU/FPU state rather than
+                // saving it back into the scrubbed Zombie fxsave_area via fxsave64.
+                switch_context_discard_prev(next_ptr);
             }
         }
     });
@@ -3228,6 +3234,203 @@ mod tests {
             TICK_DEFERRALS.load(Ordering::Relaxed),
             before + 1,
             "a tick that found the gate raised must count as a deferral"
+        );
+    }
+
+    #[test]
+    fn xmm_state_does_not_leak_across_cooperative_and_preemptive_switch() {
+        let _process = crate::task::process::PROCESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sched = Scheduler::new();
+        sched.init(CapabilityTable::new_for_task(TaskId(0), 16));
+
+        let task_a = sched.spawn(
+            "simd_task_a",
+            dummy_test_entry,
+            CapabilityTable::new_for_task(TaskId::new(), 16),
+            PRIORITY_APP,
+        );
+        let task_b = sched.spawn(
+            "simd_task_b",
+            dummy_test_entry,
+            CapabilityTable::new_for_task(TaskId::new(), 16),
+            PRIORITY_APP,
+        );
+
+        // Verify 16-byte alignment of TaskContext and fxsave_area inside Vec<TaskControlBlock>
+        assert!(sched.get_task(task_a).unwrap().context.is_fxsave_aligned());
+        assert!(sched.get_task(task_b).unwrap().context.is_fxsave_aligned());
+
+        // Switch from kernel_main (Task 0) -> task_a
+        let (prev0, next_a) = sched.prepare_switch();
+        assert!(prev0.is_some() && next_a.is_some());
+        assert_eq!(sched.current_task_id(), Some(task_a));
+
+        // Adversarially write secret key material into task A's XMM0..XMM15
+        let secret_a = [0xDEu8; crate::task::FpuState::XMM_LEN];
+        sched.get_task_mut(task_a).unwrap().context.fxsave_area.xmm_bytes_mut().copy_from_slice(&secret_a);
+
+        // Cooperative switch: task_a -> task_b
+        let (prev_a, next_b) = sched.prepare_switch();
+        let prev_a_ptr = prev_a.expect("cooperative switch must return prev context");
+        let next_b_ptr = next_b.expect("cooperative switch must return next context");
+        assert_ne!(prev_a_ptr as usize, next_b_ptr as usize);
+        assert_eq!((prev_a_ptr as usize) % 16, 0);
+        assert_eq!((next_b_ptr as usize) % 16, 0);
+        assert_eq!(sched.current_task_id(), Some(task_b));
+
+        // Task B's incoming fxsave_area must be completely clean (zero XMM bytes, standard FCW/MXCSR)
+        unsafe {
+            assert!(
+                (*next_b_ptr).fxsave_area.is_xmm_zeroed(),
+                "task A XMM secrets must never appear in task B's incoming fxsave_area"
+            );
+            assert_eq!((*next_b_ptr).fxsave_area.fcw(), crate::task::FpuState::DEFAULT_FCW);
+            assert_eq!((*next_b_ptr).fxsave_area.mxcsr(), crate::task::FpuState::DEFAULT_MXCSR);
+        }
+
+        // Write distinct secret bytes into task B's XMM0..XMM15
+        let secret_b = [0xBEu8; crate::task::FpuState::XMM_LEN];
+        sched.get_task_mut(task_b).unwrap().context.fxsave_area.xmm_bytes_mut().copy_from_slice(&secret_b);
+
+        // Preemptive switch via timer tick: task_b -> task_a
+        let (prev_b, next_a2) = sched.check_timer_tick(TIME_SLICE_TICKS, true);
+        let prev_b_ptr = prev_b.expect("preemptive tick must return prev context");
+        let next_a2_ptr = next_a2.expect("preemptive tick must return next context");
+        assert_eq!((prev_b_ptr as usize) % 16, 0);
+        assert_eq!((next_a2_ptr as usize) % 16, 0);
+        assert_eq!(sched.current_task_id(), Some(task_a));
+
+        // Task A must get back ONLY its own XMM bytes and ZERO bytes from task B
+        unsafe {
+            assert_eq!((*next_a2_ptr).fxsave_area.xmm_bytes(), &secret_a);
+            assert!((*next_a2_ptr).fxsave_area.xmm_bytes().iter().all(|&b| b != 0xBE));
+            assert_eq!((*prev_b_ptr).fxsave_area.xmm_bytes(), &secret_b);
+        }
+    }
+
+    #[test]
+    fn xmm_state_is_zeroized_on_terminate_and_does_not_leak_on_slot_reuse() {
+        let _process = crate::task::process::PROCESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sched = Scheduler::new();
+        sched.init(CapabilityTable::new_for_task(TaskId(0), 16));
+
+        let parent_id = sched.spawn(
+            "simd_parent",
+            dummy_test_entry,
+            CapabilityTable::new_for_task(TaskId::new(), 16),
+            PRIORITY_APP,
+        );
+        let victim_a = sched.spawn_with_parent(
+            "simd_victim_a",
+            dummy_test_entry,
+            CapabilityTable::new_for_task(TaskId::new(), 16),
+            PRIORITY_APP,
+            parent_id,
+        );
+
+        // Poison all 256 bytes of victim A's XMM0..XMM15 with secret bytes
+        sched
+            .get_task_mut(victim_a)
+            .unwrap()
+            .context
+            .fxsave_area
+            .xmm_bytes_mut()
+            .fill(0x5A);
+
+        // Terminate victim A -> must immediately zeroize all 512 bytes of fxsave_area even while Zombie
+        sched.terminate_child(parent_id, victim_a, 0).expect("terminate victim A");
+        let zombie_a = sched.get_task(victim_a).expect("zombie TCB still present before reap");
+        assert_eq!(zombie_a.state, TaskState::Zombie);
+        assert!(
+            zombie_a.context.fxsave_area.0.iter().all(|&b| b == 0),
+            "terminated Zombie task must have its entire 512-byte fxsave_area zeroized immediately"
+        );
+
+        // Reap victim A (dropping its TCB and freeing its slot/stack) and spawn task B into the reused slot
+        sched.reap_child(parent_id, victim_a).expect("reap victim A");
+        let fresh_b = sched.spawn_with_parent(
+            "simd_fresh_b",
+            dummy_test_entry,
+            CapabilityTable::new_for_task(TaskId::new(), 16),
+            PRIORITY_APP,
+            parent_id,
+        );
+
+        let tcb_b = sched.get_task(fresh_b).expect("fresh task B");
+        assert!(tcb_b.context.is_fxsave_aligned());
+        assert!(
+            tcb_b.context.fxsave_area.is_xmm_zeroed(),
+            "newly spawned task reusing a reaped slot must have zeroed XMM0..XMM15"
+        );
+        assert!(
+            tcb_b.context.fxsave_area.0.iter().all(|&b| b != 0x5A),
+            "no secret bytes from terminated task A may survive into task B"
+        );
+        assert_eq!(tcb_b.context.fxsave_area.fcw(), crate::task::FpuState::DEFAULT_FCW);
+        assert_eq!(tcb_b.context.fxsave_area.mxcsr(), crate::task::FpuState::DEFAULT_MXCSR);
+    }
+
+    #[test]
+    fn prepare_terminate_zeroizes_current_fpu_and_terminate_current_discards_prev() {
+        let _process = crate::task::process::PROCESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sched = Scheduler::new();
+        sched.init(CapabilityTable::new_for_task(TaskId(0), 16));
+
+        let task_a = sched.spawn(
+            "simd_exit_a",
+            dummy_test_entry,
+            CapabilityTable::new_for_task(TaskId::new(), 16),
+            PRIORITY_APP,
+        );
+        let task_b = sched.spawn(
+            "simd_survivor_b",
+            dummy_test_entry,
+            CapabilityTable::new_for_task(TaskId::new(), 16),
+            PRIORITY_APP,
+        );
+
+        // Switch to task_a and poison its saved XMM registers
+        let _ = sched.prepare_switch();
+        assert_eq!(sched.current_task_id(), Some(task_a));
+        sched
+            .get_task_mut(task_a)
+            .unwrap()
+            .context
+            .fxsave_area
+            .xmm_bytes_mut()
+            .fill(0xC3);
+
+        // Self-terminate task_a -> switches to task_b
+        let (_prev_a, next_b) = sched.prepare_terminate();
+        let next_b_ptr = next_b.expect("prepare_terminate must select surviving task B");
+        assert_eq!(sched.current_task_id(), Some(task_b));
+
+        // Task A's Zombie fxsave_area must already be completely zeroized
+        let zombie_a = sched.get_task(task_a).expect("zombie task A");
+        assert_eq!(zombie_a.state, TaskState::Zombie);
+        assert!(
+            zombie_a.context.fxsave_area.0.iter().all(|&b| b == 0),
+            "prepare_terminate must zeroize the exiting task's fxsave_area"
+        );
+
+        // Surviving task B's incoming fxsave_area must remain completely clean
+        unsafe {
+            assert!((*next_b_ptr).fxsave_area.is_xmm_zeroed());
+            assert_eq!((*next_b_ptr).fxsave_area.fcw(), crate::task::FpuState::DEFAULT_FCW);
+            assert_eq!((*next_b_ptr).fxsave_area.mxcsr(), crate::task::FpuState::DEFAULT_MXCSR);
+        }
+
+        // Verify terminate_current uses switch_context_discard_prev so fxsave64 never
+        // writes the dying task's live XMM registers back into the scrubbed Zombie TCB.
+        let source = production_source();
+        let body = fn_body(source, "terminate_current");
+        assert!(
+            body.contains("switch_context_discard_prev"),
+            "terminate_current must discard prev FPU state instead of running fxsave64 into a Zombie TCB"
+        );
+        assert!(
+            !body.contains("switch_context("),
+            "terminate_current must not call switch_context(prev, next)"
         );
     }
 }

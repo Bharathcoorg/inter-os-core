@@ -27,19 +27,84 @@
 pub struct FpuState(pub [u8; 512]);
 
 impl FpuState {
+    /// Standard x87 FPU Control Word: all x87 exceptions masked, 64-bit precision, round to nearest.
+    pub const DEFAULT_FCW: u16 = 0x037F;
+    /// Standard SSE MXCSR: all SIMD exceptions masked, round to nearest, no reserved bits set.
+    pub const DEFAULT_MXCSR: u32 = 0x1F80;
+    /// Byte offset of x87/MMX ST0..ST7 register save area within the 512-byte FXSAVE64 buffer.
+    pub const X87_OFFSET: usize = 32;
+    /// Byte length of x87/MMX ST0..ST7 save area (8 x 16-byte slots).
+    pub const X87_LEN: usize = 128;
+    /// Byte offset of SSE XMM0..XMM15 register save area within the 512-byte FXSAVE64 buffer.
+    pub const XMM_OFFSET: usize = 160;
+    /// Byte length of SSE XMM0..XMM15 save area (16 x 16-byte registers).
+    pub const XMM_LEN: usize = 256;
+
     /// Creates an FPU state initialized with standard masked exception control words.
     ///
     /// - FCW (bytes 0..2) = 0x037F: all x87 exceptions masked, 64-bit precision, round to nearest.
     /// - MXCSR (bytes 24..28) = 0x1F80: all SSE exceptions masked, round to nearest.
     pub const fn empty() -> Self {
         let mut data = [0u8; 512];
-        data[0] = 0x7F;
-        data[1] = 0x03;
-        data[24] = 0x80;
-        data[25] = 0x1F;
+        let fcw = Self::DEFAULT_FCW.to_le_bytes();
+        let mxcsr = Self::DEFAULT_MXCSR.to_le_bytes();
+        data[0] = fcw[0];
+        data[1] = fcw[1];
+        data[24] = mxcsr[0];
+        data[25] = mxcsr[1];
+        data[26] = mxcsr[2];
+        data[27] = mxcsr[3];
         Self(data)
     }
+
+    /// Reads the x87 FPU Control Word (FCW) from bytes 0..2.
+    pub const fn fcw(&self) -> u16 {
+        u16::from_le_bytes([self.0[0], self.0[1]])
+    }
+
+    /// Reads the SSE MXCSR register from bytes 24..28.
+    pub const fn mxcsr(&self) -> u32 {
+        u32::from_le_bytes([self.0[24], self.0[25], self.0[26], self.0[27]])
+    }
+
+    /// Returns a read-only view of the XMM0..XMM15 save area (bytes 160..416).
+    pub fn xmm_bytes(&self) -> &[u8] {
+        &self.0[Self::XMM_OFFSET..Self::XMM_OFFSET + Self::XMM_LEN]
+    }
+
+    /// Returns a mutable view of the XMM0..XMM15 save area (bytes 160..416).
+    pub fn xmm_bytes_mut(&mut self) -> &mut [u8] {
+        &mut self.0[Self::XMM_OFFSET..Self::XMM_OFFSET + Self::XMM_LEN]
+    }
+
+    /// Returns true if all 256 bytes of XMM0..XMM15 are zero.
+    pub fn is_xmm_zeroed(&self) -> bool {
+        self.xmm_bytes().iter().all(|&b| b == 0)
+    }
+
+    /// Volatile-zeroizes all 512 bytes of the FXSAVE64 buffer so LLVM DSE cannot
+    /// elide scrubbing of dead task XMM0..XMM15 / x87 register secrets.
+    pub fn zeroize(&mut self) {
+        crate::crypto::zeroize_slice(&mut self.0);
+    }
+
+    /// Volatile-zeroizes all 512 bytes and restores clean initial FCW (0x037F) and MXCSR (0x1F80).
+    pub fn reset_clean(&mut self) {
+        self.zeroize();
+        let fcw = Self::DEFAULT_FCW.to_le_bytes();
+        let mxcsr = Self::DEFAULT_MXCSR.to_le_bytes();
+        self.0[0] = fcw[0];
+        self.0[1] = fcw[1];
+        self.0[24] = mxcsr[0];
+        self.0[25] = mxcsr[1];
+        self.0[26] = mxcsr[2];
+        self.0[27] = mxcsr[3];
+    }
 }
+
+/// Static default MXCSR word (0x1F80) for RIP-relative `ldmxcsr` on Ring-3 entry.
+#[no_mangle]
+pub static DEFAULT_MXCSR_WORD: u32 = FpuState::DEFAULT_MXCSR;
 
 /// CPU execution context holding the kernel stack pointer and FPU/SIMD state.
 ///
@@ -73,6 +138,16 @@ impl TaskContext {
             _pad: 0,
             fxsave_area: FpuState::empty(),
         }
+    }
+
+    /// Volatile-zeroizes the saved FPU/SSE/XMM register state.
+    pub fn zeroize_fpu(&mut self) {
+        self.fxsave_area.zeroize();
+    }
+
+    /// Returns true if `fxsave_area` meets the 16-byte alignment required by `FXSAVE64`/`FXRSTOR64`.
+    pub fn is_fxsave_aligned(&self) -> bool {
+        (&self.fxsave_area as *const FpuState as usize) % 16 == 0
     }
 
     /// Initializes a task's stack frame so that a context switch to this context
@@ -257,9 +332,31 @@ pub fn cpu_supports_fxsave() -> bool {
     detect_cpu_simd().fxsr
 }
 
+/// Validates that the CPU meets InterOS's mandatory FXSAVE64/SSE2/AVX-disabled contract.
+///
+/// Fails closed if FXSR, SSE, or SSE2 is missing (without which `FXSAVE64`/`FXRSTOR64`
+/// or 128-bit XMM sanitization instructions would fault with `#UD`), or if OS-level AVX
+/// state were ever reported enabled while the kernel only saves 128-bit FXSAVE state.
+pub fn validate_fxsr_requirements(caps: &CpuSimdCapabilities) -> Result<(), &'static str> {
+    if !caps.fxsr {
+        return Err("CPU does not support FXSAVE/FXRSTOR (CPUID.1.EDX[24] = 0)");
+    }
+    if !caps.sse {
+        return Err("CPU does not support SSE (CPUID.1.EDX[25] = 0)");
+    }
+    if !caps.sse2 {
+        return Err("CPU does not support SSE2 (CPUID.1.EDX[26] = 0)");
+    }
+    if caps.avx_os_enabled || caps.avx512_os_enabled {
+        return Err("OS AVX/AVX-512 policy must remain disabled while context switch uses FXSAVE64");
+    }
+    Ok(())
+}
+
 /// Ensures CPU CR4 and CR0 control registers have FXSAVE/FXRSTOR and SSE enabled.
 ///
 /// Invariants:
+/// - CPUID reports FXSR, SSE, and SSE2 support (fails closed via panic otherwise).
 /// - CR0.EM (bit 2) is cleared (FPU emulation off; native FPU/SSE execution allowed).
 /// - CR0.TS (bit 3) is cleared (task switch flag off).
 /// - CR0.MP (bit 1) is set (monitor coprocessor).
@@ -267,6 +364,8 @@ pub fn cpu_supports_fxsave() -> bool {
 /// - CR4.OSFXSR (bit 9) is set (enables FXSAVE/FXRSTOR instructions and 128-bit XMM).
 /// - CR4.OSXMMEXCPT (bit 10) is set (unmasked SIMD exceptions trigger #XM exception).
 /// - CR4.OSXSAVE (bit 18) strictly remains cleared (AVX/XSAVE disabled, trapping VEX to #UD).
+/// - Hardware x87/SSE state is immediately loaded from `FpuState::empty()` (FCW=0x037F,
+///   MXCSR=0x1F80, XMM0..XMM15=0) so firmware/bootloader state cannot leak into Task 0.
 pub fn init_fpu() {
     let caps = detect_cpu_simd();
     crate::serial_println!(
@@ -281,9 +380,9 @@ pub fn init_fpu() {
 
     #[cfg(all(target_arch = "x86_64", not(test)))]
     unsafe {
-        if !caps.fxsr {
-            crate::serial_println!("[FPU] FATAL: CPU does not support FXSAVE/FXRSTOR (CPUID.1.EDX[24] = 0)");
-            return;
+        if let Err(reason) = validate_fxsr_requirements(&caps) {
+            crate::serial_println!("[FPU] FATAL: {}", reason);
+            panic!("[FPU] FATAL: {}", reason);
         }
 
         let mut cr0: u64;
@@ -299,6 +398,15 @@ pub fn init_fpu() {
         cr4 |= (1u64 << 9) | (1u64 << 10);
         cr4 &= !(1u64 << 18);
         core::arch::asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack, preserves_flags));
+
+        // Load clean initial x87/SSE/XMM hardware state (FCW=0x037F, MXCSR=0x1F80, XMM0..15=0)
+        // so any residual firmware/bootloader SIMD state is scrubbed before Task 0 runs.
+        let clean = FpuState::empty();
+        core::arch::asm!(
+            "fxrstor64 [{}]",
+            in(reg) &clean,
+            options(nostack, preserves_flags)
+        );
     }
 }
 
@@ -354,6 +462,50 @@ pub unsafe extern "C" fn switch_context(prev: *mut TaskContext, next: *const Tas
         "xor r11d, r11d",
 
         // Return into next task (pops instruction pointer from stack)
+        "ret"
+    );
+}
+
+/// Switches from a terminating task to `next` WITHOUT saving the departing task's
+/// CPU or FPU/SSE state.
+///
+/// WHY this exists instead of calling `switch_context(prev, next)` on termination:
+/// `prepare_terminate()` volatile-zeroizes the exiting task's `fxsave_area` before
+/// releasing the scheduler lock. Calling `switch_context` afterwards would execute
+/// `fxsave64 [prev + 16]` and write the dying task's live XMM0..XMM15 registers
+/// right back into its Zombie TCB. Discarding `prev` and immediately executing
+/// `fxrstor64 [rdi + 16]` replaces all live hardware SIMD/FPU registers with
+/// `next`'s state while leaving the Zombie TCB's `fxsave_area` scrubbed.
+#[unsafe(naked)]
+pub unsafe extern "C" fn switch_context_discard_prev(next: *const TaskContext) -> ! {
+    core::arch::naked_asm!(
+        // Load incoming task's kernel stack pointer from next.rsp
+        "mov rsp, [rdi]",
+
+        // Immediately overwrite live CPU FPU / SSE / XMM0..XMM15 state from next.fxsave_area (offset 16)
+        "fxrstor64 [rdi + 16]",
+
+        // Restore incoming task's flags and callee-saved registers from its stack
+        "popfq",
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop rbp",
+        "pop rbx",
+
+        // Sanitize all scratch / caller-saved registers (including next pointer in rdi)
+        "xor eax, eax",
+        "xor ecx, ecx",
+        "xor edx, edx",
+        "xor esi, esi",
+        "xor edi, edi",
+        "xor r8d, r8d",
+        "xor r9d, r9d",
+        "xor r10d, r10d",
+        "xor r11d, r11d",
+
+        // Return into next task
         "ret"
     );
 }
@@ -415,5 +567,82 @@ mod tests {
         // keeps AVX and AVX-512 disabled because FXSAVE only saves 128-bit XMM.
         assert!(!caps_adv.avx_os_enabled);
         assert!(!caps_adv.avx512_os_enabled);
+    }
+
+    #[test]
+    fn test_fpu_state_initial_fcw_mxcsr_and_zeroed_xmm_x87() {
+        let mut stack = alloc::vec![0u8; 4096];
+        extern "C" fn dummy_entry() -> ! {
+            loop {
+                core::hint::spin_loop();
+            }
+        }
+
+        let ctx = unsafe { TaskContext::create_initial(&mut stack, dummy_entry) };
+        assert!(ctx.is_fxsave_aligned(), "fxsave_area must be 16-byte aligned for FXSAVE64/FXRSTOR64");
+        assert_eq!((&ctx as *const TaskContext as usize) % 16, 0);
+        assert_eq!(ctx.fxsave_area.fcw(), FpuState::DEFAULT_FCW);
+        assert_eq!(ctx.fxsave_area.mxcsr(), FpuState::DEFAULT_MXCSR);
+        // No reserved high MXCSR bits (bits 16..31) may be set (would #GP on FXRSTOR64)
+        assert_eq!(ctx.fxsave_area.mxcsr() & 0xFFFF_0000, 0);
+        // All XMM0..XMM15 (256 bytes) and x87 ST0..ST7 (128 bytes) must be zeroed
+        assert!(ctx.fxsave_area.is_xmm_zeroed());
+        assert!(
+            ctx.fxsave_area.0[FpuState::X87_OFFSET..FpuState::X87_OFFSET + FpuState::X87_LEN]
+                .iter()
+                .all(|&b| b == 0)
+        );
+    }
+
+    #[test]
+    fn test_fpu_state_zeroize_and_reset_scrubs_all_xmm_secrets() {
+        let mut ctx = TaskContext::empty();
+        // Adversarially poison all 512 bytes (FCW, MXCSR, ST0..ST7, XMM0..XMM15, reserved)
+        for (i, byte) in ctx.fxsave_area.0.iter_mut().enumerate() {
+            *byte = ((i as u8).wrapping_mul(0x37)) ^ 0xA5;
+        }
+        assert!(!ctx.fxsave_area.is_xmm_zeroed());
+
+        // zeroize_fpu must scrub every single byte via volatile writes
+        ctx.zeroize_fpu();
+        assert!(
+            ctx.fxsave_area.0.iter().all(|&b| b == 0),
+            "zeroize_fpu must scrub all 512 bytes of fxsave_area"
+        );
+
+        // Poison again and verify reset_clean scrubs secrets and restores FCW/MXCSR
+        ctx.fxsave_area.xmm_bytes_mut().fill(0xFE);
+        ctx.fxsave_area.reset_clean();
+        assert!(ctx.fxsave_area.is_xmm_zeroed());
+        assert_eq!(ctx.fxsave_area.fcw(), FpuState::DEFAULT_FCW);
+        assert_eq!(ctx.fxsave_area.mxcsr(), FpuState::DEFAULT_MXCSR);
+    }
+
+    #[test]
+    fn test_fxsr_requirements_enforced_rejects_missing_features_or_avx_os() {
+        // Baseline valid CPU: FXSR + SSE + SSE2, AVX OS disabled
+        let valid_base = CpuSimdCapabilities::decode((1 << 24) | (1 << 25) | (1 << 26), 0, 0);
+        assert!(validate_fxsr_requirements(&valid_base).is_ok());
+
+        // Missing FXSR (EDX[24] = 0) -> must fail closed
+        let no_fxsr = CpuSimdCapabilities::decode((1 << 25) | (1 << 26), 0, 0);
+        assert!(validate_fxsr_requirements(&no_fxsr).is_err());
+
+        // Missing SSE (EDX[25] = 0) -> must fail closed
+        let no_sse = CpuSimdCapabilities::decode((1 << 24) | (1 << 26), 0, 0);
+        assert!(validate_fxsr_requirements(&no_sse).is_err());
+
+        // Missing SSE2 (EDX[26] = 0) -> must fail closed
+        let no_sse2 = CpuSimdCapabilities::decode((1 << 24) | (1 << 25), 0, 0);
+        assert!(validate_fxsr_requirements(&no_sse2).is_err());
+
+        // Forged/invalid OS AVX enabled while using FXSAVE64 -> must fail closed
+        let mut bad_avx_os = valid_base;
+        bad_avx_os.avx_os_enabled = true;
+        assert!(validate_fxsr_requirements(&bad_avx_os).is_err());
+
+        let mut bad_avx512_os = valid_base;
+        bad_avx512_os.avx512_os_enabled = true;
+        assert!(validate_fxsr_requirements(&bad_avx512_os).is_err());
     }
 }
