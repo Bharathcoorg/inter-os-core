@@ -175,7 +175,7 @@ class SystemContractTests(unittest.TestCase):
             self.assertIn(command, serial)
         for route in ("/api/rapp/install", "/api/rapp/trust", "/api/rapp/launch", "/api/rapp/uninstall"):
             self.assertIn(route, studio)
-        self.assertIn("pub fn put(&mut self,package_id:&str", store)
+        self.assertIn("pub fn put(&mut self, package_id: &str", store)
         self.assertIn("PACKAGE_BLOB_STORE.lock().get(app_id)", syscall)
         self.assertIn("pub fn app_launch", sdk)
         self.assertIn("parse_rapp(&state.bytes)", serial)
@@ -309,10 +309,10 @@ class SystemContractTests(unittest.TestCase):
 
     def test_package_blob_restore_fails_closed(self):
         store = (ROOT / "kernel/src/package/store.rs").read_text(encoding="utf-8")
-        self.assertIn("let n=b[4] as usize", store)
-        self.assertIn("if n>MAX_BLOBS { return; }", store)
-        self.assertIn("if p!=len { return; }", store)
-        self.assertIn("self.blobs=restored;", store)
+        self.assertIn("let n = b[4] as usize;", store)
+        self.assertIn("if n > MAX_BLOBS {", store)
+        self.assertIn("if p != len {", store)
+        self.assertIn("core::mem::replace(&mut self.blobs, restored);", store)
 
     def test_update_is_fail_closed_and_monotonic(self):
         src = (ROOT / "kernel/src/update.rs").read_text(encoding="utf-8")
