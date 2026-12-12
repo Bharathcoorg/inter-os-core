@@ -3,6 +3,8 @@
 
 //! Persistent package payload store.
 //! Payloads are kept separate from registry metadata and addressed by package ID.
+#[cfg(test)]
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
