@@ -917,6 +917,124 @@ pub fn dequantize_tq2_0(raw: &[u8], out: &mut [f32]) -> Result<usize, InferenceE
 /// the file's own numbers, and a declaration whose byte product overflows a
 /// `usize` would wrap into a small stride that passes the length check and then
 /// reads a neighbour's bytes as this matrix's rows. An uncountable product is
+/// Computes the unscaled TQ2_0 super-block dot product (`256` ternary weights in `64` bytes
+/// against `256` `f32` activations) using pure SSE2 inline asm on `x86_64` and a portable
+/// scalar fallback elsewhere.
+#[inline]
+fn tq2_0_block_dot(qs: &[u8; 64], x_blk: &[f32; 256]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut out = 0.0f32;
+        // SAFETY: `kernel/src/task/context.rs` initializes CR0/CR4 for SSE/SSE2 and saves/restores
+        // XMM state via FXSAVE64/FXRSTOR64; `qs` has 64 bytes and `x_blk` has 256 f32s.
+        unsafe {
+            core::arch::asm!(
+                "xorps xmm0, xmm0",
+                "mov {tmp:e}, 0x03030303",
+                "movd xmm4, {tmp:e}",
+                "pshufd xmm4, xmm4, 0",
+                "mov {tmp:e}, 1",
+                "movd xmm5, {tmp:e}",
+                "pshufd xmm5, xmm5, 0",
+                "mov {qp}, {q}",
+                "mov {xp}, {x}",
+                "mov {chunk:e}, 2",
+                "2:",
+                "movdqu xmm6, [{qp}]",
+                "movdqu xmm7, [{qp} + 16]",
+                "mov {plane:e}, 4",
+                "3:",
+                // First 16 weights of this plane (m = 0..15)
+                "movdqa xmm1, xmm6",
+                "pand xmm1, xmm4",
+                "mov {inner:e}, 4",
+                "4:",
+                "movdqa xmm2, xmm1",
+                "punpcklbw xmm2, xmm2",
+                "punpcklwd xmm2, xmm2",
+                "psrld xmm2, 24",
+                "psubd xmm2, xmm5",
+                "cvtdq2ps xmm2, xmm2",
+                "movups xmm3, [{xp}]",
+                "mulps xmm2, xmm3",
+                "addps xmm0, xmm2",
+                "psrldq xmm1, 4",
+                "add {xp}, 16",
+                "dec {inner:e}",
+                "jnz 4b",
+                // Next 16 weights of this plane (m = 16..31)
+                "movdqa xmm1, xmm7",
+                "pand xmm1, xmm4",
+                "mov {inner:e}, 4",
+                "5:",
+                "movdqa xmm2, xmm1",
+                "punpcklbw xmm2, xmm2",
+                "punpcklwd xmm2, xmm2",
+                "psrld xmm2, 24",
+                "psubd xmm2, xmm5",
+                "cvtdq2ps xmm2, xmm2",
+                "movups xmm3, [{xp}]",
+                "mulps xmm2, xmm3",
+                "addps xmm0, xmm2",
+                "psrldq xmm1, 4",
+                "add {xp}, 16",
+                "dec {inner:e}",
+                "jnz 5b",
+                // Advance to next 2-bit plane
+                "psrlw xmm6, 2",
+                "psrlw xmm7, 2",
+                "dec {plane:e}",
+                "jnz 3b",
+                "add {qp}, 32",
+                "dec {chunk:e}",
+                "jnz 2b",
+                // Horizontal sum of xmm0
+                "movaps xmm1, xmm0",
+                "shufps xmm1, xmm0, 0x4E",
+                "addps xmm0, xmm1",
+                "movaps xmm1, xmm0",
+                "shufps xmm1, xmm0, 0xB1",
+                "addss xmm0, xmm1",
+                "movss [{out}], xmm0",
+                q = in(reg) qs.as_ptr(),
+                x = in(reg) x_blk.as_ptr(),
+                out = in(reg) &mut out,
+                qp = out(reg) _,
+                xp = out(reg) _,
+                chunk = out(reg) _,
+                plane = out(reg) _,
+                inner = out(reg) _,
+                tmp = out(reg) _,
+                out("xmm0") _,
+                out("xmm1") _,
+                out("xmm2") _,
+                out("xmm3") _,
+                out("xmm4") _,
+                out("xmm5") _,
+                out("xmm6") _,
+                out("xmm7") _,
+                options(nostack),
+            );
+        }
+        out
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let mut b_sum = 0.0f32;
+        for chunk in 0..2 {
+            for plane in 0..4 {
+                let x_plane = chunk * 128 + plane * 32;
+                let shift = 2 * plane;
+                for m in 0..32 {
+                    let q = ((qs[chunk * 32 + m] >> shift) & 3) as i32 - 1;
+                    b_sum += (q as f32) * x_blk[x_plane + m];
+                }
+            }
+        }
+        b_sum
+    }
+}
+
 /// Computes the unscaled Q4_0 block dot product (`32` nibble weights against `32` `f32` activations)
 /// using SSE2 4-lane vector arithmetic on `x86_64` and a 4-way unrolled scalar fallback elsewhere.
 #[inline]
@@ -1460,24 +1578,18 @@ pub fn gemv(
                 let mut sum = 0.0f32;
                 for b in 0..blocks_per_row {
                     let blk = &row_slice[b * TQ2_0_BLOCK_BYTES..(b + 1) * TQ2_0_BLOCK_BYTES];
-                    let qs = &blk[..64];
+                    let qs: &[u8; 64] = blk[..64]
+                        .try_into()
+                        .map_err(|_| InferenceError::CorruptedWeights)?;
                     let d = f16_to_f32(u16::from_le_bytes([blk[64], blk[65]]));
                     if !d.is_finite() {
                         return Err(InferenceError::CorruptedWeights);
                     }
                     let x_base = b * TQ2_0_WEIGHTS;
-                    let mut b_sum = 0.0f32;
-                    for chunk in 0..2 {
-                        for plane in 0..4 {
-                            let x_plane = x_base + chunk * 128 + plane * 32;
-                            let shift = 2 * plane;
-                            for m in 0..32 {
-                                let q = ((qs[chunk * 32 + m] >> shift) & 3) as i32 - 1;
-                                b_sum += (q as f32) * x[x_plane + m];
-                            }
-                        }
-                    }
-                    sum += d * b_sum;
+                    let x_blk: &[f32; 256] = x[x_base..x_base + 256]
+                        .try_into()
+                        .map_err(|_| InferenceError::BufferTooSmall)?;
+                    sum += d * tq2_0_block_dot(qs, x_blk);
                 }
                 out[i] = sum;
             }
