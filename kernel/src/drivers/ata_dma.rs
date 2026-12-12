@@ -82,7 +82,7 @@ pub const BOUNCE_BUFFER_FRAMES: usize = 4;
 /// hundred thousand reads is not going to finish, and every one of those reads
 /// is a transition into the hypervisor, so the bound is what keeps a failed
 /// transfer from costing more than the data it was moving.
-pub const TRANSFER_POLL_LIMIT: u32 = 100_000;
+pub const TRANSFER_POLL_LIMIT: u32 = 2_000_000;
 
 /// The bus-master engine of one ATA channel.
 pub struct BusMaster {

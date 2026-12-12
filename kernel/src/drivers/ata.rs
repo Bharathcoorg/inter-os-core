@@ -747,7 +747,9 @@ impl BlockDevice for AtaDrive {
                             bus_master.stop();
                             let diagnostics = self.bus_master_diagnostics(bus_master);
                             self.clear_error_state();
-                            self.dma_reads = Some(false);
+                            if self.dma_reads.is_none() || !matches!(error, BusMasterError::Timeout) {
+                                self.dma_reads = Some(false);
+                            }
                             crate::serial_println!(
                                 "[ATA] the bus-master read failed ({}; {}); using the data port.",
                                 bus_master_error_text(error),

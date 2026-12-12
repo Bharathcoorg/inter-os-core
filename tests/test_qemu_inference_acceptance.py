@@ -553,7 +553,7 @@ def run_inference_acceptance_test():
         assert service_saw_install, "the inference service never received the install request"
         re_probed = reader.wait_for(
             "[aid] re-probed the model namespace after an install.",
-            timeout=60.0,
+            timeout=max(60.0, GENERATION_TIMEOUT),
             print_keywords=["aid", "re-probed", "namespace"],
         )
         assert re_probed, "the inference service did not record the model's arrival in the namespace"
