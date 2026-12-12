@@ -272,7 +272,11 @@ def host_embedding_components(workspace: str, ids: list, width: int) -> tuple:
     agree everywhere.
     """
     env = dict(os.environ)
-    env["INTEROS_REAL_GGUF_PATH"] = MODEL_HOST_FILE
+    env["INTEROS_REAL_GGUF_PATH"] = (
+        os.path.abspath(MODEL_HOST_FILE)
+        if os.path.exists(MODEL_HOST_FILE)
+        else os.path.abspath(os.path.join(workspace, MODEL_HOST_FILE))
+    )
     env["INTEROS_REAL_GGUF_PROMPT"] = ",".join(ids)
     env["INTEROS_REAL_GGUF_DIM"] = str(width)
     finished = subprocess.run(
