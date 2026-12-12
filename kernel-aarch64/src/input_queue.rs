@@ -112,8 +112,23 @@ impl InputQueue {
 
 pub static INPUT_QUEUE: Mutex<InputQueue> = Mutex::new(InputQueue::new());
 
+pub fn launcher_task_pid() -> u32 {
+    let sched = crate::task::SCHEDULER.lock();
+    for t in &sched.tasks {
+        if t.name == "launcher" {
+            return t.id;
+        }
+    }
+    drop(sched);
+    crate::display::focused_task_pid()
+}
+
 pub fn post_touch(x: u32, y: u32) {
-    let target = crate::display::focused_task_pid();
+    let target = if y >= 1380 {
+        launcher_task_pid()
+    } else {
+        crate::display::focused_task_pid()
+    };
     INPUT_QUEUE.lock().push(
         target,
         RawInputEvent {
@@ -125,6 +140,26 @@ pub fn post_touch(x: u32, y: u32) {
             scale_milli: 1000,
         },
     );
+}
+
+pub fn post_key(code: u32, pressed: bool, modifiers: u32) {
+    let target = crate::display::focused_task_pid();
+    INPUT_QUEUE.lock().push(
+        target,
+        RawInputEvent {
+            kind: 11,
+            x: code,
+            y: if pressed { 1 } else { 0 },
+            dx: 0,
+            dy: 0,
+            scale_milli: modifiers,
+        },
+    );
+}
+
+pub fn poll_all_input() {
+    service_serial_commands();
+    crate::virtio::poll_virtio_input();
 }
 
 static SERIAL_LINE_BUF: Mutex<([u8; 128], usize)> = Mutex::new(([0u8; 128], 0));
@@ -212,7 +247,11 @@ fn process_line(line: &[u8]) {
                 } else {
                     4 // Pan / Drag
                 };
-                let target = crate::display::focused_task_idx();
+                let target = if kind == 7 {
+                    launcher_task_pid()
+                } else {
+                    crate::display::focused_task_idx()
+                };
                 INPUT_QUEUE.lock().push(
                     target,
                     RawInputEvent {
@@ -226,13 +265,38 @@ fn process_line(line: &[u8]) {
                 );
             }
         }
+    } else if verb.eq_ignore_ascii_case("INPUT_KEY") || verb.eq_ignore_ascii_case("KEY") {
+        if let Some(arg) = parts.next() {
+            let code = if let Some(n) = parse_u32(arg) {
+                Some(n)
+            } else if arg.eq_ignore_ascii_case("ENTER") {
+                Some(b'\n' as u32)
+            } else if arg.eq_ignore_ascii_case("BACKSPACE") || arg.eq_ignore_ascii_case("BS") {
+                Some(0x08)
+            } else if arg.eq_ignore_ascii_case("ESC") {
+                Some(0x1B)
+            } else if arg.eq_ignore_ascii_case("SPACE") {
+                Some(b' ' as u32)
+            } else if arg.eq_ignore_ascii_case("HOME") {
+                Some(0x10004)
+            } else if arg.len() == 1 {
+                Some(arg.as_bytes()[0] as u32)
+            } else {
+                None
+            };
+            if let Some(c) = code {
+                let mods = parts.next().and_then(parse_u32).unwrap_or(0);
+                post_key(c, true, mods);
+            }
+        }
     } else if verb.eq_ignore_ascii_case("NAV") {
         if let Some(target_nav) = parts.next() {
-            let target = crate::display::focused_task_idx();
+            let shell_target = launcher_task_pid();
+            let focus_target = crate::display::focused_task_idx();
             if target_nav.eq_ignore_ascii_case("HOME") {
                 crate::kprintln!("[UART INPUT] Hardware NAV HOME event received.");
                 INPUT_QUEUE.lock().push(
-                    target,
+                    shell_target,
                     RawInputEvent {
                         kind: 7,
                         x: 360,
@@ -245,7 +309,7 @@ fn process_line(line: &[u8]) {
             } else if target_nav.eq_ignore_ascii_case("BACK") {
                 crate::kprintln!("[UART INPUT] Hardware NAV BACK event received.");
                 INPUT_QUEUE.lock().push(
-                    target,
+                    focus_target,
                     RawInputEvent {
                         kind: 6,
                         x: 120,
@@ -258,7 +322,7 @@ fn process_line(line: &[u8]) {
             } else if target_nav.eq_ignore_ascii_case("RECENTS") {
                 crate::kprintln!("[UART INPUT] Hardware NAV RECENTS event received.");
                 INPUT_QUEUE.lock().push(
-                    target,
+                    shell_target,
                     RawInputEvent {
                         kind: 8,
                         x: 600,

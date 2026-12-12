@@ -114,7 +114,7 @@ impl VirtioPciDevice {
             status,
             cap_ptr
         );
-        ecam.write32(bus, dev, func, PCI_COMMAND, command | (1 << 1));
+        ecam.write32(bus, dev, func, PCI_COMMAND, command | (1 << 1) | (1 << 2));
         if status & PCI_STATUS_CAP_LIST == 0 {
             crate::kprintln!(
                 "[VIRTIO] {:04x}:{:04x} reports no capability list.",
@@ -240,14 +240,12 @@ impl VirtioPciDevice {
         write_volatile(&mut cfg.device_feature_select, 0);
         let low_features = read_volatile(&mut cfg.device_feature);
 
-        // Accept the mandatory version bit plus the two ring features the driver
-        // understands; anything else is declined so the device cannot enable it.
-        let wanted_low: u32 = (1 << VIRTIO_F_RING_INDIRECT_DESC) | (1 << VIRTIO_F_RING_EVENT_IDX);
-        if low_features & wanted_low != wanted_low {
-            return None;
-        }
+        // Negotiate VIRTIO_F_VERSION_1 with standard direct split virtqueues
+        // so modern QEMU PCI devices (GPU, Input, Net, Blk) initialise without
+        // requiring optional ring extensions that some device backends omit.
+        let _optional = low_features & ((1 << VIRTIO_F_RING_INDIRECT_DESC) | (1 << VIRTIO_F_RING_EVENT_IDX));
         write_volatile(&mut cfg.driver_feature_select, 0);
-        write_volatile(&mut cfg.driver_feature, wanted_low);
+        write_volatile(&mut cfg.driver_feature, 0);
         write_volatile(&mut cfg.driver_feature_select, 1);
         write_volatile(&mut cfg.driver_feature, 1 << (VIRTIO_F_VERSION_1 - 32));
 
@@ -356,29 +354,61 @@ impl VirtioPciDevice {
         read_volatile(&(*self.common_cfg).num_queues)
     }
 
-    /// Performs the virtio 1.0 initialisation handshake.
-    ///
-    /// `device_status` is a single byte the device stores verbatim, and the
-    /// specification requires the driver to *add* each step to the value
-    /// already there. Writing the step on its own would erase the earlier bits,
-    /// which the device is entitled to read as the driver having gone away, so
-    /// every step here is a read-modify-write.
-    ///
-    /// Each step is read back and checked, because a device is allowed to drop
-    /// back to zero at any point and a driver that only tested for non-zero
-    /// would carry on with a device that has forgotten it.
+    /// Configures a split virtqueue between `begin_init()` and `finish_init()`.
+    /// Returns `Some((negotiated_size, queue_notify_off))` on success.
+    pub unsafe fn setup_queue(
+        &self,
+        queue_idx: u16,
+        requested_size: u16,
+        desc_paddr: u64,
+        driver_paddr: u64,
+        device_paddr: u64,
+    ) -> Option<(u16, u16)> {
+        let cfg = &mut *self.common_cfg;
+        let num_queues = read_volatile(&cfg.num_queues);
+        if queue_idx >= num_queues || requested_size == 0 {
+            return None;
+        }
+        write_volatile(&mut cfg.queue_select, queue_idx);
+        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+        let max_size = read_volatile(&cfg.queue_size);
+        if max_size == 0 {
+            return None;
+        }
+        let actual_size = requested_size.min(max_size);
+        write_volatile(&mut cfg.queue_size, actual_size);
+        write_volatile(&mut cfg.queue_msix_vector, 0xFFFF);
+        write_volatile(&mut cfg.queue_desc, desc_paddr);
+        write_volatile(&mut cfg.queue_driver, driver_paddr);
+        write_volatile(&mut cfg.queue_device, device_paddr);
+        let notify_off = read_volatile(&cfg.queue_notify_off);
+        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+        write_volatile(&mut cfg.queue_enable, 1);
+        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+        Some((actual_size, notify_off))
+    }
+
+    /// Notifies the device that new buffers are available in `queue_idx`.
+    #[inline]
+    pub unsafe fn notify_queue(&self, queue_idx: u16, queue_notify_off: u16) {
+        let addr = self
+            .notify_bar
+            .wrapping_add((queue_notify_off as u64).saturating_mul(self.notify_off_multiplier as u64));
+        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+        write_volatile(addr as *mut u16, queue_idx);
+    }
+
+    /// Performs the virtio 1.0 initialisation handshake (through FEATURES_OK).
     pub unsafe fn begin_init(&self) -> bool {
         let cfg = &mut *self.common_cfg;
         write_volatile(&mut cfg.device_status, 0);
         core::arch::asm!("dsb sy", options(nostack, preserves_flags));
         core::arch::asm!("isb", options(nostack, preserves_flags));
 
-        let mut expected = VirtioPciCommonCfg::STATUS_ACKNOWLEDGE;
+        let mut expected = 0u8;
         for step in [
             VirtioPciCommonCfg::STATUS_ACKNOWLEDGE,
             VirtioPciCommonCfg::STATUS_DRIVER,
-            // Features were negotiated during probe, so they are already stable.
-            VirtioPciCommonCfg::STATUS_FEATURES_OK,
         ] {
             expected |= step;
             write_volatile(&mut cfg.device_status, expected);
@@ -386,7 +416,17 @@ impl VirtioPciDevice {
                 return false;
             }
         }
-        true
+
+        // Write driver features after RESET -> ACK -> DRIVER per VirtIO 1.0 §3.1.1.
+        write_volatile(&mut cfg.driver_feature_select, 0);
+        write_volatile(&mut cfg.driver_feature, 0);
+        write_volatile(&mut cfg.driver_feature_select, 1);
+        write_volatile(&mut cfg.driver_feature, 1 << (VIRTIO_F_VERSION_1 - 32));
+        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+
+        expected |= VirtioPciCommonCfg::STATUS_FEATURES_OK;
+        write_volatile(&mut cfg.device_status, expected);
+        read_volatile(&mut cfg.device_status) == expected
     }
 
     /// Declares the driver ready after the configuration space has settled.
@@ -409,5 +449,505 @@ impl VirtioPciDevice {
             &mut cfg.device_status,
             status | VirtioPciCommonCfg::STATUS_DRIVER_OK,
         );
+    }
+}
+
+unsafe impl Send for VirtioPciDevice {}
+
+pub const VIRTIO_MMIO_MAGIC: u32 = 0x7472_6976; // "virt"
+pub const VIRTIO_MMIO_DEVICE_GPU: u32 = 16;
+pub const VIRTIO_MMIO_DEVICE_INPUT: u32 = 18;
+pub const VIRTIO_PCI_DEVICE_INPUT: u16 = 0x1052;
+
+const MMIO_MAGIC_VALUE: usize = 0x000;
+const MMIO_VERSION: usize = 0x004;
+const MMIO_DEVICE_ID: usize = 0x008;
+const MMIO_VENDOR_ID: usize = 0x00C;
+const MMIO_DEVICE_FEATURES: usize = 0x010;
+const MMIO_DEVICE_FEATURES_SEL: usize = 0x014;
+const MMIO_DRIVER_FEATURES: usize = 0x020;
+const MMIO_DRIVER_FEATURES_SEL: usize = 0x024;
+const MMIO_QUEUE_SEL: usize = 0x030;
+const MMIO_QUEUE_NUM_MAX: usize = 0x034;
+const MMIO_QUEUE_NUM: usize = 0x038;
+const MMIO_QUEUE_READY: usize = 0x044;
+const MMIO_QUEUE_NOTIFY: usize = 0x050;
+const MMIO_STATUS: usize = 0x070;
+const MMIO_QUEUE_DESC_LOW: usize = 0x080;
+const MMIO_QUEUE_DESC_HIGH: usize = 0x084;
+const MMIO_QUEUE_DRIVER_LOW: usize = 0x090;
+const MMIO_QUEUE_DRIVER_HIGH: usize = 0x094;
+const MMIO_QUEUE_DEVICE_LOW: usize = 0x0A0;
+const MMIO_QUEUE_DEVICE_HIGH: usize = 0x0A4;
+
+/// VirtIO 1.0 modern MMIO transport (version == 2), discovered via DTB `virtio,mmio`.
+pub struct VirtioMmioDevice {
+    pub base: usize,
+    pub device_id: u32,
+    pub vendor_id: u32,
+    pub features: u64,
+}
+
+impl VirtioMmioDevice {
+    #[inline]
+    unsafe fn r32(&self, off: usize) -> u32 {
+        read_volatile((self.base + off) as *const u32)
+    }
+
+    #[inline]
+    unsafe fn w32(&self, off: usize, val: u32) {
+        write_volatile((self.base + off) as *mut u32, val);
+    }
+
+    /// Probes a DTB-declared `virtio,mmio` slot; rejects legacy v1 or empty slots.
+    pub unsafe fn probe(base: u64) -> Option<Self> {
+        if base == 0 {
+            return None;
+        }
+        crate::mmu::ArmMmu::ensure_mapped(base, 4096);
+        let b = base as usize;
+        let magic = read_volatile((b + MMIO_MAGIC_VALUE) as *const u32);
+        let version = read_volatile((b + MMIO_VERSION) as *const u32);
+        let device_id = read_volatile((b + MMIO_DEVICE_ID) as *const u32);
+        let vendor_id = read_volatile((b + MMIO_VENDOR_ID) as *const u32);
+        if magic != VIRTIO_MMIO_MAGIC || version != 2 || device_id == 0 {
+            return None;
+        }
+        write_volatile((b + MMIO_DEVICE_FEATURES_SEL) as *mut u32, 1);
+        let hi = read_volatile((b + MMIO_DEVICE_FEATURES) as *const u32);
+        if hi & (1 << (VIRTIO_F_VERSION_1 - 32)) == 0 {
+            return None;
+        }
+        write_volatile((b + MMIO_DEVICE_FEATURES_SEL) as *mut u32, 0);
+        let lo = read_volatile((b + MMIO_DEVICE_FEATURES) as *const u32);
+        Some(Self {
+            base: b,
+            device_id,
+            vendor_id,
+            features: ((hi as u64) << 32) | lo as u64,
+        })
+    }
+
+    pub unsafe fn begin_init(&self) -> bool {
+        self.w32(MMIO_STATUS, 0);
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("dsb sy; isb", options(nostack, preserves_flags));
+
+        let mut expected = VirtioPciCommonCfg::STATUS_ACKNOWLEDGE as u32;
+        self.w32(MMIO_STATUS, expected);
+        if self.r32(MMIO_STATUS) != expected {
+            return false;
+        }
+        expected |= VirtioPciCommonCfg::STATUS_DRIVER as u32;
+        self.w32(MMIO_STATUS, expected);
+        if self.r32(MMIO_STATUS) != expected {
+            return false;
+        }
+        self.w32(MMIO_DRIVER_FEATURES_SEL, 0);
+        self.w32(MMIO_DRIVER_FEATURES, 0);
+        self.w32(MMIO_DRIVER_FEATURES_SEL, 1);
+        self.w32(MMIO_DRIVER_FEATURES, 1 << (VIRTIO_F_VERSION_1 - 32));
+        expected |= VirtioPciCommonCfg::STATUS_FEATURES_OK as u32;
+        self.w32(MMIO_STATUS, expected);
+        self.r32(MMIO_STATUS) == expected
+    }
+
+    pub unsafe fn setup_queue(
+        &self,
+        queue_idx: u16,
+        requested_size: u16,
+        desc_paddr: u64,
+        driver_paddr: u64,
+        device_paddr: u64,
+    ) -> bool {
+        self.w32(MMIO_QUEUE_SEL, queue_idx as u32);
+        let max_size = self.r32(MMIO_QUEUE_NUM_MAX);
+        if max_size == 0 || requested_size == 0 {
+            return false;
+        }
+        let actual = (requested_size as u32).min(max_size);
+        self.w32(MMIO_QUEUE_NUM, actual);
+        self.w32(MMIO_QUEUE_DESC_LOW, desc_paddr as u32);
+        self.w32(MMIO_QUEUE_DESC_HIGH, (desc_paddr >> 32) as u32);
+        self.w32(MMIO_QUEUE_DRIVER_LOW, driver_paddr as u32);
+        self.w32(MMIO_QUEUE_DRIVER_HIGH, (driver_paddr >> 32) as u32);
+        self.w32(MMIO_QUEUE_DEVICE_LOW, device_paddr as u32);
+        self.w32(MMIO_QUEUE_DEVICE_HIGH, (device_paddr >> 32) as u32);
+        self.w32(MMIO_QUEUE_READY, 1);
+        true
+    }
+
+    #[inline]
+    pub unsafe fn notify_queue(&self, queue_idx: u16) {
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+        self.w32(MMIO_QUEUE_NOTIFY, queue_idx as u32);
+    }
+
+    pub unsafe fn finish_init(&self) {
+        let st = self.r32(MMIO_STATUS);
+        self.w32(MMIO_STATUS, st | (VirtioPciCommonCfg::STATUS_DRIVER_OK as u32));
+    }
+}
+
+// -----------------------------------------------------------------------------
+// VirtIO-Input (PCI 0x1AF4:0x1052 / MMIO Device 18) Tablet & Keyboard Consumer
+// -----------------------------------------------------------------------------
+
+const INPUT_Q_SIZE: usize = 32;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct InputVirtqDesc {
+    addr: u64,
+    len: u32,
+    flags: u16,
+    next: u16,
+}
+
+#[repr(C)]
+struct InputVirtqAvail {
+    flags: u16,
+    idx: u16,
+    ring: [u16; INPUT_Q_SIZE],
+    used_event: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct InputVirtqUsedElem {
+    id: u32,
+    len: u32,
+}
+
+#[repr(C)]
+struct InputVirtqUsed {
+    flags: u16,
+    idx: u16,
+    ring: [InputVirtqUsedElem; INPUT_Q_SIZE],
+    avail_event: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct VirtioInputEvent {
+    ev_type: u16,
+    code: u16,
+    value: u32,
+}
+
+#[repr(C, align(4096))]
+struct InputQueueDma {
+    desc: [InputVirtqDesc; INPUT_Q_SIZE],
+    avail: InputVirtqAvail,
+    _pad: [u8; 4096 - (INPUT_Q_SIZE * 16 + 6 + INPUT_Q_SIZE * 2)],
+    used: InputVirtqUsed,
+    events: [VirtioInputEvent; INPUT_Q_SIZE],
+}
+
+static mut INPUT_DMA: [InputQueueDma; 2] = [
+    InputQueueDma {
+        desc: [InputVirtqDesc {
+            addr: 0,
+            len: 0,
+            flags: 0,
+            next: 0,
+        }; INPUT_Q_SIZE],
+        avail: InputVirtqAvail {
+            flags: 0,
+            idx: 0,
+            ring: [0; INPUT_Q_SIZE],
+            used_event: 0,
+        },
+        _pad: [0; 4096 - (INPUT_Q_SIZE * 16 + 6 + INPUT_Q_SIZE * 2)],
+        used: InputVirtqUsed {
+            flags: 0,
+            idx: 0,
+            ring: [InputVirtqUsedElem { id: 0, len: 0 }; INPUT_Q_SIZE],
+            avail_event: 0,
+        },
+        events: [VirtioInputEvent {
+            ev_type: 0,
+            code: 0,
+            value: 0,
+        }; INPUT_Q_SIZE],
+    },
+    InputQueueDma {
+        desc: [InputVirtqDesc {
+            addr: 0,
+            len: 0,
+            flags: 0,
+            next: 0,
+        }; INPUT_Q_SIZE],
+        avail: InputVirtqAvail {
+            flags: 0,
+            idx: 0,
+            ring: [0; INPUT_Q_SIZE],
+            used_event: 0,
+        },
+        _pad: [0; 4096 - (INPUT_Q_SIZE * 16 + 6 + INPUT_Q_SIZE * 2)],
+        used: InputVirtqUsed {
+            flags: 0,
+            idx: 0,
+            ring: [InputVirtqUsedElem { id: 0, len: 0 }; INPUT_Q_SIZE],
+            avail_event: 0,
+        },
+        events: [VirtioInputEvent {
+            ev_type: 0,
+            code: 0,
+            value: 0,
+        }; INPUT_Q_SIZE],
+    },
+];
+
+enum InputTransport {
+    Pci { dev: VirtioPciDevice, notify_off: u16 },
+    Mmio { dev: VirtioMmioDevice },
+}
+
+struct VirtioInputSlot {
+    transport: InputTransport,
+    avail_idx: u16,
+    last_used_idx: u16,
+    abs_x: u32,
+    abs_y: u32,
+    touch_down: bool,
+    touch_moved: bool,
+    shift_held: bool,
+}
+
+unsafe impl Send for VirtioInputSlot {}
+
+static VIRTIO_INPUTS: spin::Mutex<[Option<VirtioInputSlot>; 2]> =
+    spin::Mutex::new([None, None]);
+
+fn prepare_input_ring(slot_idx: usize) {
+    unsafe {
+        let dma = &mut core::ptr::addr_of_mut!(INPUT_DMA).as_mut().unwrap()[slot_idx];
+        core::ptr::write_bytes(dma, 0, 1);
+        for i in 0..INPUT_Q_SIZE {
+            dma.desc[i] = InputVirtqDesc {
+                addr: core::ptr::addr_of!(dma.events[i]) as u64,
+                len: core::mem::size_of::<VirtioInputEvent>() as u32,
+                flags: 2, // VIRTQ_DESC_F_WRITE
+                next: 0,
+            };
+            dma.avail.ring[i] = i as u16;
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        dma.avail.idx = INPUT_Q_SIZE as u16;
+    }
+}
+
+/// Initializes a VirtIO-Input PCI device (`0x1AF4:0x1052`).
+pub fn init_pci_input(dev: VirtioPciDevice) -> bool {
+    let mut guard = VIRTIO_INPUTS.lock();
+    let Some(slot_idx) = guard.iter().position(|s| s.is_none()) else {
+        return false;
+    };
+    unsafe {
+        if !dev.begin_init() {
+            return false;
+        }
+        prepare_input_ring(slot_idx);
+        let dma = &core::ptr::addr_of!(INPUT_DMA).as_ref().unwrap()[slot_idx];
+        let desc_paddr = core::ptr::addr_of!(dma.desc) as u64;
+        let driver_paddr = core::ptr::addr_of!(dma.avail) as u64;
+        let device_paddr = core::ptr::addr_of!(dma.used) as u64;
+        let Some((_sz, notify_off)) =
+            dev.setup_queue(0, INPUT_Q_SIZE as u16, desc_paddr, driver_paddr, device_paddr)
+        else {
+            return false;
+        };
+        dev.finish_init();
+        dev.notify_queue(0, notify_off);
+        guard[slot_idx] = Some(VirtioInputSlot {
+            transport: InputTransport::Pci { dev, notify_off },
+            avail_idx: INPUT_Q_SIZE as u16,
+            last_used_idx: 0,
+            abs_x: 360,
+            abs_y: 720,
+            touch_down: false,
+            touch_moved: false,
+            shift_held: false,
+        });
+    }
+    crate::kprintln!(
+        "[OK] Input: VirtIO-Input PCI bound on eventq slot {}.",
+        slot_idx
+    );
+    true
+}
+
+/// Initializes a VirtIO-Input MMIO v2 device (`device_id == 18`).
+pub fn init_mmio_input(dev: VirtioMmioDevice) -> bool {
+    if dev.device_id != VIRTIO_MMIO_DEVICE_INPUT {
+        return false;
+    }
+    let mut guard = VIRTIO_INPUTS.lock();
+    let Some(slot_idx) = guard.iter().position(|s| s.is_none()) else {
+        return false;
+    };
+    unsafe {
+        if !dev.begin_init() {
+            return false;
+        }
+        prepare_input_ring(slot_idx);
+        let dma = &core::ptr::addr_of!(INPUT_DMA).as_ref().unwrap()[slot_idx];
+        let desc_paddr = core::ptr::addr_of!(dma.desc) as u64;
+        let driver_paddr = core::ptr::addr_of!(dma.avail) as u64;
+        let device_paddr = core::ptr::addr_of!(dma.used) as u64;
+        if !dev.setup_queue(0, INPUT_Q_SIZE as u16, desc_paddr, driver_paddr, device_paddr) {
+            return false;
+        }
+        dev.finish_init();
+        dev.notify_queue(0);
+        guard[slot_idx] = Some(VirtioInputSlot {
+            transport: InputTransport::Mmio { dev },
+            avail_idx: INPUT_Q_SIZE as u16,
+            last_used_idx: 0,
+            abs_x: 360,
+            abs_y: 720,
+            touch_down: false,
+            touch_moved: false,
+            shift_held: false,
+        });
+    }
+    crate::kprintln!(
+        "[OK] Input: VirtIO-Input MMIO bound on eventq slot {}.",
+        slot_idx
+    );
+    true
+}
+
+fn evdev_code_to_char(code: u16, shift: bool) -> Option<u32> {
+    match code {
+        1 => Some(0x1B), // ESC
+        14 => Some(0x08), // BACKSPACE
+        15 => Some(b'\t' as u32),
+        28 => Some(b'\n' as u32),
+        57 => Some(b' ' as u32),
+        2..=11 => {
+            let unshifted = b"1234567890";
+            let shifted = b"!@#$%^&*()";
+            let idx = (code - 2) as usize;
+            Some(if shift { shifted[idx] } else { unshifted[idx] } as u32)
+        }
+        12 => Some(if shift { b'_' } else { b'-' } as u32),
+        13 => Some(if shift { b'+' } else { b'=' } as u32),
+        16..=25 => {
+            let row = b"qwertyuiop";
+            let c = row[(code - 16) as usize];
+            Some((if shift { c.to_ascii_uppercase() } else { c }) as u32)
+        }
+        30..=38 => {
+            let row = b"asdfghjkl";
+            let c = row[(code - 30) as usize];
+            Some((if shift { c.to_ascii_uppercase() } else { c }) as u32)
+        }
+        44..=50 => {
+            let row = b"zxcvbnm";
+            let c = row[(code - 44) as usize];
+            Some((if shift { c.to_ascii_uppercase() } else { c }) as u32)
+        }
+        51 => Some(if shift { b'<' } else { b',' } as u32),
+        52 => Some(if shift { b'>' } else { b'.' } as u32),
+        53 => Some(if shift { b'?' } else { b'/' } as u32),
+        102 => Some(0x10004), // KEY_HOME
+        103 => Some(0x10000), // KEY_UP
+        108 => Some(0x10001), // KEY_DOWN
+        105 => Some(0x10002), // KEY_LEFT
+        106 => Some(0x10003), // KEY_RIGHT
+        _ => None,
+    }
+}
+
+/// Drains pending VirtIO-Input events and forwards touch/keyboard events into `input_queue`.
+pub fn poll_virtio_input() {
+    let Some(mut guard) = VIRTIO_INPUTS.try_lock() else {
+        return;
+    };
+    let (fb_w, fb_h) = crate::display::framebuffer_dimensions();
+    let fb_w = fb_w.max(1);
+    let fb_h = fb_h.max(1);
+
+    for slot_idx in 0..2 {
+        let Some(slot) = guard[slot_idx].as_mut() else {
+            continue;
+        };
+        unsafe {
+            let dma = &mut core::ptr::addr_of_mut!(INPUT_DMA).as_mut().unwrap()[slot_idx];
+            let mut reposted = false;
+            loop {
+                core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+                let used_idx = read_volatile(&dma.used.idx);
+                if used_idx == slot.last_used_idx {
+                    break;
+                }
+                let u_slot = (slot.last_used_idx as usize) % INPUT_Q_SIZE;
+                let desc_id = read_volatile(&dma.used.ring[u_slot].id) as usize % INPUT_Q_SIZE;
+                let ev = read_volatile(&dma.events[desc_id]);
+                slot.last_used_idx = slot.last_used_idx.wrapping_add(1);
+
+                match ev.ev_type {
+                    3 => {
+                        // EV_ABS (0..=32767)
+                        if ev.code == 0 {
+                            slot.abs_x = ((ev.value as u64 * fb_w as u64) / 32768)
+                                .min((fb_w - 1) as u64) as u32;
+                            slot.touch_moved = true;
+                        } else if ev.code == 1 {
+                            slot.abs_y = ((ev.value as u64 * fb_h as u64) / 32768)
+                                .min((fb_h - 1) as u64) as u32;
+                            slot.touch_moved = true;
+                        }
+                    }
+                    1 => {
+                        // EV_KEY
+                        if ev.code == 42 || ev.code == 54 {
+                            slot.shift_held = ev.value != 0;
+                        } else if ev.code == 0x110 || ev.code == 0x14A {
+                            let down = ev.value != 0;
+                            if down && !slot.touch_down {
+                                slot.touch_down = true;
+                                slot.touch_moved = false;
+                                crate::input_queue::post_touch(slot.abs_x, slot.abs_y);
+                            } else if !down {
+                                slot.touch_down = false;
+                            }
+                        } else if ev.value != 0 {
+                            if let Some(ch) = evdev_code_to_char(ev.code, slot.shift_held) {
+                                crate::input_queue::post_key(
+                                    ch,
+                                    true,
+                                    if slot.shift_held { 1 } else { 0 },
+                                );
+                            }
+                        }
+                    }
+                    0 => {
+                        // EV_SYN
+                        if ev.code == 0 && slot.touch_down && slot.touch_moved {
+                            slot.touch_moved = false;
+                            crate::input_queue::post_touch(slot.abs_x, slot.abs_y);
+                        }
+                    }
+                    _ => {}
+                }
+
+                let a_slot = (slot.avail_idx as usize) % INPUT_Q_SIZE;
+                write_volatile(&mut dma.avail.ring[a_slot], desc_id as u16);
+                core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+                slot.avail_idx = slot.avail_idx.wrapping_add(1);
+                write_volatile(&mut dma.avail.idx, slot.avail_idx);
+                reposted = true;
+            }
+            if reposted {
+                match &slot.transport {
+                    InputTransport::Pci { dev, notify_off } => dev.notify_queue(0, *notify_off),
+                    InputTransport::Mmio { dev } => dev.notify_queue(0),
+                }
+            }
+        }
     }
 }

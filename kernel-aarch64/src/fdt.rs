@@ -310,6 +310,53 @@ impl<'a> ArmFdtParser<'a> {
         Err(FdtError::NodeNotFound)
     }
 
+    /// Finds every node whose `compatible` property matches `compatible`.
+    pub fn find_all_nodes_by_compatible(&self, compatible: &str) -> Vec<ArmFdtNode<'a>> {
+        let mut nodes = Vec::new();
+        let mut offset = self.header.off_dt_struct as usize;
+        let limit = self.struct_limit();
+
+        while offset + 4 <= limit {
+            let token = u32::from_be_bytes([
+                self.data[offset],
+                self.data[offset + 1],
+                self.data[offset + 2],
+                self.data[offset + 3],
+            ]);
+            offset += 4;
+
+            match token {
+                FDT_BEGIN_NODE => {
+                    let node_start = offset;
+                    let Some((name, next)) = self.read_name(offset, limit) else {
+                        break;
+                    };
+                    offset = next;
+
+                    let node = ArmFdtNode {
+                        name,
+                        struct_offset: node_start,
+                    };
+                    if let Ok(prop) = self.get_node_property(&node, "compatible") {
+                        if Self::compatible_matches(prop, compatible) {
+                            nodes.push(node);
+                        }
+                    }
+                }
+                FDT_PROP => {
+                    let Ok((next, _)) = self.read_property(offset, limit) else {
+                        break;
+                    };
+                    offset = next;
+                }
+                FDT_END_NODE | FDT_NOP => {}
+                FDT_END => break,
+                _ => break,
+            }
+        }
+        nodes
+    }
+
     /// Finds the root device tree node ("/").
     pub fn find_root_node(&self) -> Result<ArmFdtNode<'a>, FdtError> {
         let offset = self.header.off_dt_struct as usize;

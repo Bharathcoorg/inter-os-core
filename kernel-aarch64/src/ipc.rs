@@ -176,6 +176,14 @@ impl IpcRouter {
 
         mailbox.pop()
     }
+
+    pub fn has_pending(&self, task_id: u32) -> bool {
+        self.mailboxes
+            .iter()
+            .find(|m| m.active && m.task_id == task_id)
+            .map(|m| m.count > 0)
+            .unwrap_or(false)
+    }
 }
 
 pub static IPC_ROUTER: Mutex<IpcRouter> = Mutex::new(IpcRouter::new());

@@ -506,25 +506,35 @@ fn start_internal(id: u8) -> Result<u32, ()> {
             );
             if id == 9 || id == 10 {
                 // compositor or launcher
+                let rw_admin = crate::capability::Rights(
+                    crate::capability::Rights::READ.0
+                        | crate::capability::Rights::WRITE.0
+                        | crate::capability::Rights::ADMIN.0,
+                );
+                caps.mint(crate::capability::CapabilityType::DisplayServer, rw_admin, None);
+                caps.mint(crate::capability::CapabilityType::FrameBufferDirect, rw_admin, None);
+                caps.mint(crate::capability::CapabilityType::SurfaceCreate, rw_admin, None);
                 caps.mint(
-                    crate::capability::CapabilityType::DisplayServer,
-                    crate::capability::Rights(
-                        crate::capability::Rights::WRITE.0 | crate::capability::Rights::ADMIN.0,
-                    ),
+                    crate::capability::CapabilityType::SurfaceCapture,
+                    crate::capability::Rights::READ,
                     None,
                 );
-                caps.mint(
-                    crate::capability::CapabilityType::SystemResource,
-                    crate::capability::Rights(
-                        crate::capability::Rights::READ.0
-                            | crate::capability::Rights::WRITE.0
-                            | crate::capability::Rights::ADMIN.0,
-                    ),
-                    None,
-                );
+                caps.mint(crate::capability::CapabilityType::SystemResource, rw_admin, None);
             } else {
                 caps.mint(
                     crate::capability::CapabilityType::DisplayServer,
+                    crate::capability::Rights::WRITE,
+                    None,
+                );
+                caps.mint(
+                    crate::capability::CapabilityType::FrameBufferDirect,
+                    crate::capability::Rights(
+                        crate::capability::Rights::READ.0 | crate::capability::Rights::WRITE.0,
+                    ),
+                    None,
+                );
+                caps.mint(
+                    crate::capability::CapabilityType::SurfaceCreate,
                     crate::capability::Rights::WRITE,
                     None,
                 );
@@ -539,6 +549,18 @@ fn start_internal(id: u8) -> Result<u32, ()> {
                 crate::capability::Rights::READ,
                 None,
             );
+            caps.mint(
+                crate::capability::CapabilityType::TimerTickRead,
+                crate::capability::Rights::READ,
+                None,
+            );
+            caps.mint(
+                crate::capability::CapabilityType::MemoryHeap,
+                crate::capability::Rights(
+                    crate::capability::Rights::READ.0 | crate::capability::Rights::WRITE.0,
+                ),
+                None,
+            );
             if id == 3 || id == 10 {
                 // storaged and launcher need read/write filesystem and settings access
                 caps.mint(
@@ -551,19 +573,56 @@ fn start_internal(id: u8) -> Result<u32, ()> {
                     crate::capability::Rights::READ,
                     None,
                 );
-            } else if id == 9 {
-                // compositor reads filesystem assets
+            } else if id == 9 || id == 12 {
+                // compositor & pkgd/inferenced read filesystem assets
                 caps.mint(
                     crate::capability::CapabilityType::FileSystemRead,
                     crate::capability::Rights::READ,
                     None,
                 );
             }
-            if id == 9 || id == 10 || id == 3 {
-                // compositor, launcher, and storaged
+            if id == 10 {
+                // launcher manages foreground apps, user/audio controls, and wall-clock/recents
                 caps.mint(
-                    crate::capability::CapabilityType::TimerTickRead,
+                    crate::capability::CapabilityType::ProcessSpawn,
+                    crate::capability::Rights::INVOKE,
+                    None,
+                );
+                caps.mint(
+                    crate::capability::CapabilityType::ProcessKill,
+                    crate::capability::Rights::INVOKE,
+                    None,
+                );
+                caps.mint(
+                    crate::capability::CapabilityType::RealtimeClockRead,
                     crate::capability::Rights::READ,
+                    None,
+                );
+                caps.mint(
+                    crate::capability::CapabilityType::AudioStreamDirect,
+                    crate::capability::Rights(
+                        crate::capability::Rights::READ.0 | crate::capability::Rights::WRITE.0,
+                    ),
+                    None,
+                );
+                caps.mint(
+                    crate::capability::CapabilityType::ContentIndex,
+                    crate::capability::Rights::READ,
+                    None,
+                );
+                caps.mint(
+                    crate::capability::CapabilityType::ContentIntent,
+                    crate::capability::Rights::INVOKE,
+                    None,
+                );
+            }
+            if id == 7 {
+                // audiod
+                caps.mint(
+                    crate::capability::CapabilityType::AudioStreamDirect,
+                    crate::capability::Rights(
+                        crate::capability::Rights::READ.0 | crate::capability::Rights::WRITE.0,
+                    ),
                     None,
                 );
             }

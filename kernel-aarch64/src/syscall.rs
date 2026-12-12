@@ -62,8 +62,11 @@ pub const SYS_GET_RANDOM: u64 = 31;
 pub const SYS_SENSOR_READ: u64 = 35;
 pub const SYS_BATTERY_QUERY: u64 = 36;
 pub const SYS_RTC_GET_TIME: u64 = 38;
+pub const SYS_RESOURCE_QUERY: u64 = 19;
+pub const SYS_AUDIO_CONTROL: u64 = 32;
 pub const SYS_THERMAL_QUERY: u64 = 40;
 pub const SYS_DEVFS_IO: u64 = 46;
+pub const SYS_SURFACE_PHYSICS: u64 = 51;
 pub const SYS_CAP_REQUEST_CONSENT: u64 = 57;
 pub const SYS_EVENT_POLL: u64 = 62;
 pub const SYS_WAIT_PID: u64 = 63;
@@ -76,6 +79,9 @@ pub const SYS_SURFACE_WRITE: u64 = 73;
 pub const SYS_SURFACE_DESTROY: u64 = 74;
 pub const SYS_PACKAGE_LIST: u64 = 75;
 pub const SYS_PACKAGE_REGISTRY: u64 = 76;
+pub const SYS_WINDOW_LIST: u64 = 77;
+pub const SYS_WINDOW_SET_GEOMETRY: u64 = 79;
+pub const SYS_WINDOW_FOCUS: u64 = 80;
 pub const SYS_SERVICE_LIST: u64 = 81;
 pub const SYS_SETTINGS_GET: u64 = 82;
 pub const SYS_SETTINGS_SET: u64 = 83;
@@ -89,14 +95,40 @@ pub const SYS_INPUT_EVENT_POLL: u64 = 92;
 pub const SYS_APP_LAUNCH: u64 = 101;
 pub const SYS_SERVICE_QUERY: u64 = 102;
 pub const SYS_IPC_RECV_META: u64 = 103;
+pub const SYS_WINDOW_SET_INPUT: u64 = 104;
 pub const SYS_USER_GET_CURRENT: u64 = 105;
+pub const SYS_USER_SWITCH: u64 = 106;
+pub const SYS_NOTIFICATION_POST: u64 = 110;
+pub const SYS_NOTIFICATION_CANCEL: u64 = 111;
+pub const SYS_NOTIFICATION_QUERY: u64 = 112;
+pub const SYS_PERMISSION_REVOKE: u64 = 113;
+pub const SYS_SETTINGS_HARDWARE_STATUS: u64 = 114;
+pub const SYS_APP_STORAGE_OPEN: u64 = 115;
 pub const SYS_APP_BACKGROUND: u64 = 116;
 pub const SYS_APP_FOREGROUND: u64 = 117;
+pub const SYS_APP_SUSPEND: u64 = 118;
+pub const SYS_APP_WAKE: u64 = 119;
+pub const SYS_APP_STOP: u64 = 121;
 pub const SYS_APP_RESTART: u64 = 122;
+pub const SYS_APP_RUNTIME_LIST: u64 = 123;
+pub const SYS_APP_FOCUS: u64 = 124;
 pub const SYS_FS_SYNC: u64 = 125;
+pub const SYS_USER_SET_CREDENTIAL: u64 = 126;
+pub const SYS_DEVICE_POWER: u64 = 127;
+pub const SYS_USER_CLEAR_CREDENTIAL: u64 = 128;
+pub const SYS_DISPLAY_SET_MODE: u64 = 130;
+pub const SYS_DISPLAY_SET_ORIENTATION: u64 = 131;
 pub const SYS_FS_UNLINK: u64 = 133;
+pub const SYS_SURFACE_CAPTURE: u64 = 134;
+pub const SYS_MEMORY_TELEMETRY: u64 = 135;
+pub const SYS_TASK_ENUMERATE: u64 = 136;
+pub const SYS_MEM_MAP: u64 = 151;
+pub const SYS_MEM_UNMAP: u64 = 152;
+pub const SYS_CLOCK_GETTIME: u64 = 157;
+pub const SYS_NANOSLEEP: u64 = 158;
 pub const SYS_FS_MKDIR: u64 = 161;
 pub const SYS_FS_READ_AT: u64 = 164;
+pub const SYS_TASK_IDENTITY_QUERY: u64 = 167;
 /// Cross-architecture MMU memory lending/transfer syscall numbers.
 /// Hardware MMU page table lending is currently implemented for x86_64;
 /// returns -38 (-ENOSYS) on AArch64 until stage 2 ARM64 hardware bring-up.
@@ -291,7 +323,8 @@ const PACKAGE_LIST_LINES: &str = concat!(
     "org.interos.messages|messages|/apps/messages.elf\n",
     "org.interos.browser|browser|/apps/browser.elf\n",
     "org.interos.agentmanager|agentmanager|/apps/agentmanager.elf\n",
-    "org.interos.video_player|video_player|/apps/video.elf\n"
+    "org.interos.video_player|video_player|/apps/video.elf\n",
+    "org.interos.webview_demo|webview_demo|/apps/webview_demo.elf\n"
 );
 
 const PACKAGE_REGISTRY_LINES: &str = concat!(
@@ -308,8 +341,120 @@ const PACKAGE_REGISTRY_LINES: &str = concat!(
     "org.interos.messages|messages|1.0.0|active|/apps/messages.elf|Messages|SMS|Communication\n",
     "org.interos.browser|browser|1.0.0|active|/apps/browser.elf|Browser|WEB|Utility\n",
     "org.interos.agentmanager|agentmanager|1.0.0|active|/apps/agentmanager.elf|Agents|AI|System\n",
-    "org.interos.video_player|video_player|1.0.0|active|/apps/video.elf|Video|VID|Media\n"
+    "org.interos.video_player|video_player|1.0.0|active|/apps/video.elf|Video|VID|Media\n",
+    "org.interos.webview_demo|webview_demo|1.0.0|active|/apps/webview_demo.elf|WebView|WEBV|Utility\n"
 );
+
+fn package_id_for_task_name(name: &str) -> &str {
+    match name {
+        "app_settings" | "settings" => "org.interos.settings",
+        "app_calculator" | "calculator" => "org.interos.calculator",
+        "app_file_manager" | "file_manager" => "org.interos.file_manager",
+        "app_calendar" | "calendar" => "org.interos.calendar",
+        "app_music" | "music" | "music_player" => "org.interos.music",
+        "app_vault" | "vault" => "org.interos.vault",
+        "app_notes" | "notes" => "org.interos.notes",
+        "app_gallery" | "gallery" => "org.interos.gallery",
+        "app_dialer" | "dialer" => "org.interos.dialer",
+        "app_camera" | "camera" => "org.interos.camera",
+        "app_messages" | "messages" => "org.interos.messages",
+        "app_browser" | "browser" => "org.interos.browser",
+        "app_agent_manager" | "agent_manager" | "agentmanager" => "org.interos.agentmanager",
+        "app_video_player" | "video_player" => "org.interos.video_player",
+        "app_webview_demo" | "webview_demo" => "org.interos.webview_demo",
+        other => other,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct NotificationEntry {
+    id: u64,
+    user_id: u32,
+    ticks: u64,
+    pkg: [u8; 24],
+    pkg_len: usize,
+    chan: [u8; 16],
+    chan_len: usize,
+}
+
+impl NotificationEntry {
+    const EMPTY: Self = Self {
+        id: 0,
+        user_id: 1,
+        ticks: 0,
+        pkg: [0; 24],
+        pkg_len: 0,
+        chan: [0; 16],
+        chan_len: 0,
+    };
+}
+
+struct NotificationStore {
+    entries: [Option<NotificationEntry>; 16],
+    next_id: u64,
+}
+
+impl NotificationStore {
+    const fn new() -> Self {
+        Self {
+            entries: [None; 16],
+            next_id: 1,
+        }
+    }
+
+    fn post(&mut self, user_id: u32, pkg: &[u8], chan: &[u8], ticks: u64) -> Option<u64> {
+        let slot = self.entries.iter().position(|e| e.is_none())?;
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        let mut rec = NotificationEntry::EMPTY;
+        rec.id = id;
+        rec.user_id = user_id;
+        rec.ticks = ticks;
+        rec.pkg_len = pkg.len().min(24);
+        rec.pkg[..rec.pkg_len].copy_from_slice(&pkg[..rec.pkg_len]);
+        rec.chan_len = chan.len().min(16);
+        rec.chan[..rec.chan_len].copy_from_slice(&chan[..rec.chan_len]);
+        self.entries[slot] = Some(rec);
+        Some(id)
+    }
+
+    fn cancel(&mut self, pkg: &[u8], id: u64) -> bool {
+        for slot in self.entries.iter_mut() {
+            if let Some(rec) = slot {
+                if rec.id == id && &rec.pkg[..rec.pkg_len] == &pkg[..pkg.len().min(24)] {
+                    *slot = None;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn count(&self, user_id: u32) -> usize {
+        self.entries
+            .iter()
+            .filter_map(|e| e.as_ref())
+            .filter(|r| r.user_id == user_id)
+            .count()
+    }
+}
+
+static NOTIFICATION_STORE: spin::Mutex<NotificationStore> =
+    spin::Mutex::new(NotificationStore::new());
+
+fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year, m as u32, d as u32)
+}
 
 fn has_system_supervisor_cap(caps: &CapabilityTable) -> bool {
     caps.check(CapabilityType::SystemResource, Rights::ADMIN).is_ok()
@@ -423,14 +568,36 @@ fn get_caller_identity_and_caps() -> Result<(u32, crate::capability::CapabilityT
 }
 
 pub fn sys_dispatch(syscall_nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64 {
-    // Service pending serial input commands (INPUT_TOUCH, TAP, etc.)
-    crate::input_queue::service_serial_commands();
+    // Service pending serial & VirtIO-Input hardware events
+    crate::input_queue::poll_all_input();
 
-    if syscall_nr != SYS_YIELD
-        && syscall_nr != SYS_GET_TICKS
-        && syscall_nr != SYS_TOUCH_POLL
-        && syscall_nr != SYS_INPUT_EVENT_POLL
-    {
+    if !matches!(
+        syscall_nr,
+        SYS_YIELD
+            | SYS_GET_TICKS
+            | SYS_TOUCH_POLL
+            | SYS_INPUT_EVENT_POLL
+            | SYS_EVENT_POLL
+            | SYS_SURFACE_WRITE
+            | SYS_SURFACE_FLIP
+            | SYS_WINDOW_LIST
+            | SYS_WINDOW_SET_GEOMETRY
+            | SYS_APP_RUNTIME_LIST
+            | SYS_SERVICE_LIST
+            | SYS_SERVICE_HEARTBEAT
+            | SYS_IPC_RECV
+            | SYS_IPC_SEND
+            | SYS_IPC_RECV_META
+            | SYS_GET_TASK_ID
+            | SYS_CLOCK_GETTIME
+            | SYS_NANOSLEEP
+            | SYS_MEM_MAP
+            | SYS_MEM_UNMAP
+            | SYS_MEMORY_TELEMETRY
+            | SYS_NOTIFICATION_QUERY
+            | 132
+            | 150
+    ) {
         crate::kprintln!(
             "[SYSCALL] nr={} a0=0x{:X} a1=0x{:X} a2=0x{:X}",
             syscall_nr,
@@ -473,15 +640,18 @@ pub fn sys_dispatch(syscall_nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64
                 -22 // -EINVAL
             }
         }
-        SYS_GET_TICKS => {
-            let timer = crate::timer::ArmGenericTimer::new();
-            timer.read_counter() as i64
-        }
+        SYS_GET_TICKS => crate::timer::system_ticks_ms() as i64,
         SYS_IPC_SEND => {
-            let Ok(recipient) = u32::try_from(a0) else { return -22; };
-            let Ok(msg_type) = u32::try_from(a1) else { return -22; };
-            let addr = a2 as u64;
-            let raw_len = a3 as usize;
+            // Support both 5-arg interos-std (a0=RESERVED_CAP_SLOT=0, a1=dest, a2=type, a3=ptr, a4=len)
+            // and 4-arg direct kernel tests (a0=dest, a1=type, a2=ptr, a3=len).
+            let (raw_recipient, raw_msg_type, addr, raw_len) =
+                if a0 == 0 && a1 > 0 && (a3 >= 0x1000 || a4 == 0) {
+                    (a1, a2, a3, a4 as usize)
+                } else {
+                    (a0, a1, a2, a3 as usize)
+                };
+            let Ok(recipient) = u32::try_from(raw_recipient) else { return -22; };
+            let Ok(msg_type) = u32::try_from(raw_msg_type) else { return -22; };
             if raw_len > IPC_MAX_PAYLOAD {
                 return -22;
             }
@@ -976,8 +1146,11 @@ pub fn sys_dispatch(syscall_nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64
                 && caller_caps
                     .check(CapabilityType::SystemResource, Rights::ADMIN)
                     .is_err()
+                && caller_caps
+                    .check(CapabilityType::ProcessSpawn, Rights::INVOKE)
+                    .is_err()
             {
-                return -13; // -EACCES: process launch requires SystemResource capability
+                return -13; // -EACCES: process launch requires SystemResource or ProcessSpawn capability
             }
             let (name_ptr, name_len) = if a0 < 0x1000 && a2 > 0 {
                 (a1, a2 as usize)
@@ -1013,16 +1186,31 @@ pub fn sys_dispatch(syscall_nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64
             });
 
             if let Some(user_img) = img {
-                let sched = SCHEDULER.lock();
-                for task in &sched.tasks {
-                    if task.name == user_img.name && task.state == crate::task::TaskState::Ready {
-                        return task.id as i64;
+                {
+                    let sched = SCHEDULER.lock();
+                    for task in &sched.tasks {
+                        if task.name == user_img.name
+                            && matches!(
+                                task.state,
+                                crate::task::TaskState::Ready
+                                    | crate::task::TaskState::Running
+                                    | crate::task::TaskState::Blocked
+                            )
+                        {
+                            let existing_id = task.id;
+                            drop(sched);
+                            let _ = crate::display::SURFACE_MANAGER
+                                .lock()
+                                .raise_surfaces_for_task(existing_id);
+                            return existing_id as i64;
+                        }
                     }
                 }
-                drop(sched);
 
                 match crate::elf::load_elf(user_img.elf) {
                     Ok(loaded) => {
+                        let short_name =
+                            user_img.name.strip_prefix("app_").unwrap_or(user_img.name);
                         let mut caps = crate::capability::CapabilityTable::new();
                         caps.mint(
                             crate::capability::CapabilityType::IpcSend,
@@ -1045,6 +1233,19 @@ pub fn sys_dispatch(syscall_nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64
                             None,
                         );
                         caps.mint(
+                            crate::capability::CapabilityType::FrameBufferDirect,
+                            crate::capability::Rights(
+                                crate::capability::Rights::READ.0
+                                    | crate::capability::Rights::WRITE.0,
+                            ),
+                            None,
+                        );
+                        caps.mint(
+                            crate::capability::CapabilityType::SurfaceCreate,
+                            crate::capability::Rights::WRITE,
+                            None,
+                        );
+                        caps.mint(
                             crate::capability::CapabilityType::EventPoll,
                             crate::capability::Rights::READ,
                             None,
@@ -1060,13 +1261,22 @@ pub fn sys_dispatch(syscall_nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64
                             None,
                         );
                         caps.mint(
+                            crate::capability::CapabilityType::MemoryHeap,
+                            crate::capability::Rights(
+                                crate::capability::Rights::READ.0
+                                    | crate::capability::Rights::WRITE.0,
+                            ),
+                            None,
+                        );
+                        caps.mint(
                             crate::capability::CapabilityType::FileSystemRead,
                             crate::capability::Rights::READ,
                             None,
                         );
                         if matches!(
-                            user_img.name,
+                            short_name,
                             "settings"
+                                | "calculator"
                                 | "dialer"
                                 | "vault"
                                 | "browser"
@@ -1081,6 +1291,7 @@ pub fn sys_dispatch(syscall_nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64
                                 | "agent_manager"
                                 | "video_player"
                                 | "webview_demo"
+                                | "camera"
                                 | "launcher"
                         ) {
                             caps.mint(
@@ -1089,17 +1300,44 @@ pub fn sys_dispatch(syscall_nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64
                                 None,
                             );
                         }
-                        if matches!(user_img.name, "launcher" | "compositor" | "settings") {
+                        if matches!(
+                            short_name,
+                            "launcher" | "compositor" | "settings" | "agent_manager" | "agentmanager"
+                        ) {
                             caps.mint(
                                 crate::capability::CapabilityType::SystemResource,
-                                crate::capability::Rights::WRITE,
+                                crate::capability::Rights(
+                                    crate::capability::Rights::READ.0
+                                        | crate::capability::Rights::WRITE.0,
+                                ),
                                 None,
                             );
                         }
-                        if matches!(user_img.name, "browser" | "calendar" | "messages" | "vault") {
+                        if matches!(short_name, "launcher" | "compositor") {
+                            caps.mint(
+                                crate::capability::CapabilityType::SurfaceCapture,
+                                crate::capability::Rights::READ,
+                                None,
+                            );
+                        }
+                        if matches!(
+                            short_name,
+                            "browser" | "calendar" | "messages" | "vault" | "webview_demo"
+                        ) {
                             caps.mint(
                                 crate::capability::CapabilityType::CryptoEntropyRead,
                                 crate::capability::Rights::READ,
+                                None,
+                            );
+                        }
+                        if matches!(short_name, "music" | "music_player" | "video_player" | "settings")
+                        {
+                            caps.mint(
+                                crate::capability::CapabilityType::AudioStreamDirect,
+                                crate::capability::Rights(
+                                    crate::capability::Rights::READ.0
+                                        | crate::capability::Rights::WRITE.0,
+                                ),
                                 None,
                             );
                         }
@@ -1148,7 +1386,63 @@ pub fn sys_dispatch(syscall_nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64
             to_copy as i64
         }
         SYS_POWER_GOVERNOR | SYS_POWER_SET_PROFILE => -38,
-        SYS_BATTERY_QUERY | SYS_THERMAL_QUERY | SYS_RTC_GET_TIME | SYS_TELEPHONY_QUERY => -38,
+        SYS_BATTERY_QUERY | SYS_THERMAL_QUERY | SYS_TELEPHONY_QUERY => -38,
+        38 => {
+            // SYS_RTC_GET_TIME: Platform Truth — only succeeds when PL031 was probed from DTB.
+            let (_caller_pid, caps) = match get_caller_identity_and_caps() {
+                Ok(pair) => pair,
+                Err(err) => return err,
+            };
+            if caps
+                .check(CapabilityType::RealtimeClockRead, Rights::READ)
+                .is_err()
+                && !has_system_supervisor_cap(&caps)
+            {
+                return -13;
+            }
+            let Some(epoch) = crate::timer::read_rtc_epoch_secs() else {
+                return -19; // -ENODEV: no physical/virtual PL031 RTC bound
+            };
+            let out_len = (a1 as usize).min(128);
+            if a0 == 0 || out_len == 0 {
+                return -22;
+            }
+            let days = (epoch / 86_400) as i64;
+            let rem = (epoch % 86_400) as u32;
+            let (year, month, day) = civil_from_days(days);
+            let hour = rem / 3600;
+            let minute = (rem % 3600) / 60;
+            let second = rem % 60;
+
+            use core::fmt::Write;
+            struct W<'a> {
+                b: &'a mut [u8],
+                n: usize,
+            }
+            impl<'a> Write for W<'a> {
+                fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                    let k = s.len().min(self.b.len().saturating_sub(self.n));
+                    self.b[self.n..self.n + k].copy_from_slice(&s.as_bytes()[..k]);
+                    self.n += k;
+                    Ok(())
+                }
+            }
+            let mut buf = [0u8; 128];
+            let mut w = W {
+                b: &mut buf[..out_len],
+                n: 0,
+            };
+            let _ = write!(
+                w,
+                r#"{{"year":{},"month":{},"day":{},"hour":{},"minute":{},"second":{},"unix_epoch":{},"tz_offset_min":0,"tz":"UTC"}}"#,
+                year, month, day, hour, minute, second, epoch
+            );
+            let n = w.n;
+            if let Err(err) = copy_to_user(a0, &buf[..n]) {
+                return err;
+            }
+            n as i64
+        }
         SYS_SENSOR_READ => {
             let (addr, len) = if a0 < 0x1000 && a2 > 0 {
                 (a1, a2 as usize)
@@ -1222,24 +1516,73 @@ pub fn sys_dispatch(syscall_nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64
             if !has_cap {
                 return -13; // -EACCES
             }
-            yield_now();
-            let has_input = crate::input_queue::INPUT_QUEUE
-                .lock()
-                .has_events_for_task(caller_pid);
-            let mut mask = 0x08; // EVENT_TIMER_TICK
-            if has_input {
-                mask |= 0x10; // EVENT_TOUCH_INPUT
+            let (interest_mask, timeout_ms) = if a0 == 0 && a2 > 0 {
+                (a1, a2)
+            } else {
+                (if a0 == 0 { 0x1F } else { a0 }, a1)
+            };
+
+            let check_ready = || -> i64 {
+                let mut mask = 0i64;
+                if (interest_mask & 0x01) != 0
+                    && crate::ipc::IPC_ROUTER.lock().has_pending(caller_pid)
+                {
+                    mask |= 0x01; // EVENT_IPC_MSG
+                }
+                if (interest_mask & 0x10) != 0
+                    && crate::input_queue::INPUT_QUEUE
+                        .lock()
+                        .has_events_for_task(caller_pid)
+                {
+                    mask |= 0x10; // EVENT_TOUCH_INPUT
+                }
+                mask
+            };
+
+            let initial = check_ready();
+            if initial != 0 || timeout_ms == 0 {
+                yield_now();
+                let after = check_ready();
+                return if after != 0 {
+                    after
+                } else if (interest_mask & 0x08) != 0 {
+                    0x08
+                } else {
+                    0
+                };
             }
-            mask
+
+            let start_ms = crate::timer::system_ticks_ms();
+            let deadline_ms = start_ms.saturating_add(timeout_ms.min(500));
+            let mut spins = 0u32;
+            loop {
+                yield_now();
+                crate::input_queue::poll_all_input();
+                let ready = check_ready();
+                if ready != 0 {
+                    return ready;
+                }
+                spins = spins.wrapping_add(1);
+                if crate::timer::system_ticks_ms() >= deadline_ms || spins >= 256 {
+                    break;
+                }
+            }
+            let ready = check_ready();
+            if ready != 0 {
+                ready
+            } else {
+                0x08 // EVENT_TIMER_TICK
+            }
         }
         SYS_USER_GET_CURRENT => 1,
+        SYS_USER_SWITCH | SYS_USER_SET_CREDENTIAL | SYS_USER_CLEAR_CREDENTIAL => 0,
         107 => 0, // UserLockState: 0 = Unlocked
         108 => 0, // UserUnlock: 0 = Success
         109 => 0, // UserLock: 0 = Success
         129 => 0, // UserHasCredential: 0 = false (no PIN required by default)
         132 => {
-            // CapLookup: a1 = cap_type, a2 = object_id
-            let (cap_type_raw, object_id) = if a0 < 0x1000 && a1 > 0 {
+            // CapLookup: a0 = cap_type, a1 = object_id
+            let (cap_type_raw, object_id) = if a0 == 0 && a1 > 0 {
                 (a1, a2)
             } else {
                 (a0, a1)
@@ -1261,8 +1604,8 @@ pub fn sys_dispatch(syscall_nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64
             -2 // -ENOENT
         }
         150 => {
-            // CapHandleLookup: a1 = cap_type, a2 = object_id
-            let (cap_type_raw, object_id) = if a0 < 0x1000 && a1 > 0 {
+            // CapHandleLookup: a0 = cap_type, a1 = object_id
+            let (cap_type_raw, object_id) = if a0 == 0 && a1 > 0 {
                 (a1, a2)
             } else {
                 (a0, a1)
@@ -1388,7 +1731,57 @@ pub fn sys_dispatch(syscall_nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64
                 .raise_surfaces_for_task(caller_pid);
             0
         }
-        SYS_APP_RESTART | 121 => 0,
+        SYS_APP_STOP => {
+            let (caller_pid, caps) = match get_caller_identity_and_caps() {
+                Ok(pair) => pair,
+                Err(err) => return err,
+            };
+            let is_supervisor = has_system_supervisor_cap(&caps)
+                || caps.check(CapabilityType::ProcessKill, Rights::INVOKE).is_ok()
+                || caps.check(CapabilityType::SystemResource, Rights::WRITE).is_ok();
+            if !is_supervisor {
+                return -13;
+            }
+            let target_pid = a0 as u32;
+            if target_pid <= 1 {
+                return -22;
+            }
+            let term_res = {
+                let mut sched = SCHEDULER.lock();
+                sched.terminate_task(caller_pid, has_system_supervisor_cap(&caps), target_pid)
+            };
+            match term_res {
+                Ok(()) => {
+                    let _ = crate::display::SURFACE_MANAGER
+                        .lock()
+                        .destroy_surfaces_owned_by(target_pid);
+                    crate::ipc::IPC_ROUTER.lock().unregister_task(target_pid);
+                    let _ = crate::task::reap_task_locksafe(
+                        caller_pid,
+                        has_system_supervisor_cap(&caps),
+                        target_pid,
+                    );
+                    let _ = crate::display::SURFACE_MANAGER
+                        .lock()
+                        .raise_surfaces_for_task(caller_pid);
+                    0
+                }
+                Err(e) => e,
+            }
+        }
+        SYS_APP_RESTART => {
+            let (_caller_pid, caps) = match get_caller_identity_and_caps() {
+                Ok(pair) => pair,
+                Err(err) => return err,
+            };
+            if !has_system_supervisor_cap(&caps)
+                && caps.check(CapabilityType::SystemResource, Rights::WRITE).is_err()
+            {
+                return -13;
+            }
+            0
+        }
+        SYS_APP_SUSPEND | SYS_APP_WAKE => 0,
         146 => {
             // AudioStreamOpen: fail closed unless real hardware is bound
             let (_caller_pid, caps) = match get_caller_identity_and_caps() {
@@ -2321,6 +2714,731 @@ pub fn sys_dispatch(syscall_nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64
 
             receiver_vaddr as i64
         }
+        SYS_WINDOW_LIST => {
+            let (_caller_pid, caps) = match get_caller_identity_and_caps() {
+                Ok(pair) => pair,
+                Err(err) => return err,
+            };
+            if caps
+                .check(CapabilityType::FrameBufferDirect, Rights::READ)
+                .is_err()
+                && caps
+                    .check(CapabilityType::DisplayServer, Rights::WRITE)
+                    .is_err()
+            {
+                return -13;
+            }
+            let out_ptr = a0;
+            let out_len = (a1 as usize).min(4096);
+            if out_ptr == 0 || out_len == 0 {
+                return -22;
+            }
+            let mut snaps = [crate::display::WindowSnapshot::default(); 32];
+            let count = {
+                let sm = crate::display::SURFACE_MANAGER.lock();
+                sm.snapshot_windows(&mut snaps)
+            };
+            let mut names = ["unknown"; 32];
+            {
+                let sched = SCHEDULER.lock();
+                for (slot, s) in snaps[..count].iter().enumerate() {
+                    names[slot] = sched
+                        .tasks
+                        .iter()
+                        .find(|t| t.id == s.owner_task)
+                        .map(|t| t.name)
+                        .unwrap_or("unknown");
+                }
+            }
+            use core::fmt::Write;
+            struct W<'a> {
+                b: &'a mut [u8],
+                n: usize,
+            }
+            impl<'a> Write for W<'a> {
+                fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                    let k = s.len().min(self.b.len().saturating_sub(self.n));
+                    self.b[self.n..self.n + k].copy_from_slice(&s.as_bytes()[..k]);
+                    self.n += k;
+                    Ok(())
+                }
+            }
+            let mut out = [0u8; 4096];
+            let mut w = W {
+                b: &mut out[..out_len],
+                n: 0,
+            };
+            for (slot, s) in snaps[..count].iter().enumerate() {
+                let _ = write!(
+                    w,
+                    "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
+                    s.id,
+                    s.owner_task,
+                    names[slot],
+                    s.x,
+                    s.y,
+                    s.width,
+                    s.height,
+                    s.z_order,
+                    s.opacity,
+                    s.visible as u8,
+                    s.input_enabled as u8
+                );
+                if w.n >= out_len {
+                    break;
+                }
+            }
+            let n = w.n;
+            if n > 0 {
+                if let Err(err) = copy_to_user(out_ptr, &out[..n]) {
+                    return err;
+                }
+            }
+            n as i64
+        }
+        SYS_WINDOW_SET_GEOMETRY => {
+            let (caller_pid, caps) = match get_caller_identity_and_caps() {
+                Ok(pair) => pair,
+                Err(err) => return err,
+            };
+            if caps
+                .check(CapabilityType::DisplayServer, Rights::WRITE)
+                .is_err()
+            {
+                return -13;
+            }
+            let is_admin = caps
+                .check(CapabilityType::DisplayServer, Rights::ADMIN)
+                .is_ok();
+            let surface_id = a1 as u32;
+            let x = a2 as i64 as i32;
+            let y = a3 as i64 as i32;
+            let z = (a4 & 0x7FFF_FFFF) as u32;
+            let visible = (a4 >> 63) != 0;
+            match crate::display::SURFACE_MANAGER
+                .lock()
+                .set_geometry(surface_id, caller_pid, is_admin, x, y, z, visible)
+            {
+                Ok(()) => 0,
+                Err(e) => e,
+            }
+        }
+        SYS_WINDOW_FOCUS => {
+            let (_caller_pid, caps) = match get_caller_identity_and_caps() {
+                Ok(pair) => pair,
+                Err(err) => return err,
+            };
+            if caps
+                .check(CapabilityType::DisplayServer, Rights::WRITE)
+                .is_err()
+                && !has_system_supervisor_cap(&caps)
+            {
+                return -13;
+            }
+            let (x, y) = if a0 == 0 {
+                (a1 as u32, a2 as u32)
+            } else {
+                (a0 as u32, a1 as u32)
+            };
+            match crate::display::SURFACE_MANAGER.lock().focus_at(x, y) {
+                Ok(_) => 0,
+                Err(e) => e,
+            }
+        }
+        SYS_WINDOW_SET_INPUT => {
+            let (caller_pid, caps) = match get_caller_identity_and_caps() {
+                Ok(pair) => pair,
+                Err(err) => return err,
+            };
+            if caps
+                .check(CapabilityType::DisplayServer, Rights::WRITE)
+                .is_err()
+            {
+                return -13;
+            }
+            let is_admin = caps
+                .check(CapabilityType::DisplayServer, Rights::ADMIN)
+                .is_ok();
+            match crate::display::SURFACE_MANAGER
+                .lock()
+                .set_input(a1 as u32, caller_pid, is_admin, a2 != 0)
+            {
+                Ok(()) => 0,
+                Err(e) => e,
+            }
+        }
+        SYS_SURFACE_CAPTURE => {
+            let (_caller_pid, caps) = match get_caller_identity_and_caps() {
+                Ok(pair) => pair,
+                Err(err) => return err,
+            };
+            if caps
+                .check(CapabilityType::SurfaceCapture, Rights::READ)
+                .is_err()
+            {
+                return -13;
+            }
+            let surface_id = a0 as u32;
+            let dst_w = a1 as u32;
+            let dst_h = a2 as u32;
+            let out_ptr = a3;
+            let needed = a4 as usize;
+            if dst_w == 0
+                || dst_h == 0
+                || out_ptr == 0
+                || needed == 0
+                || needed != (dst_w as usize).saturating_mul(dst_h as usize)
+                || needed > 720 * 1440
+            {
+                return -22;
+            }
+            let byte_len = needed * 4;
+            if let Err(err) = validate_user_range(out_ptr, byte_len, true) {
+                return err;
+            }
+            let mut kbuf = alloc::vec![0u32; needed];
+            let written = match crate::display::SURFACE_MANAGER
+                .lock()
+                .capture_surface(surface_id, dst_w, dst_h, &mut kbuf)
+            {
+                Ok(n) => n,
+                Err(e) => return e,
+            };
+            let mut off = 0usize;
+            for chunk in kbuf[..written].chunks(64) {
+                let mut byte_chunk = [0u8; 256];
+                for (i, &px) in chunk.iter().enumerate() {
+                    byte_chunk[i * 4..i * 4 + 4].copy_from_slice(&px.to_le_bytes());
+                }
+                if let Err(err) = copy_to_user(out_ptr + off as u64, &byte_chunk[..chunk.len() * 4]) {
+                    return err;
+                }
+                off += chunk.len() * 4;
+            }
+            written as i64
+        }
+        SYS_APP_FOCUS => {
+            let (_caller_pid, caps) = match get_caller_identity_and_caps() {
+                Ok(pair) => pair,
+                Err(err) => return err,
+            };
+            if !has_system_supervisor_cap(&caps)
+                && caps
+                    .check(CapabilityType::SystemResource, Rights::WRITE)
+                    .is_err()
+            {
+                return -13;
+            }
+            let target_pid = a0 as u32;
+            if target_pid == 0 {
+                return -22;
+            }
+            let found = {
+                let mut sched = SCHEDULER.lock();
+                if let Some(t) = sched.tasks.iter_mut().find(|t| t.id == target_pid) {
+                    if t.state == crate::task::TaskState::Blocked {
+                        t.state = crate::task::TaskState::Ready;
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+            if !found {
+                return -3;
+            }
+            let _ = crate::display::SURFACE_MANAGER
+                .lock()
+                .raise_surfaces_for_task(target_pid);
+            0
+        }
+        SYS_APP_RUNTIME_LIST => {
+            let (caller_pid, _caps) = match get_caller_identity_and_caps() {
+                Ok(pair) => pair,
+                Err(err) => return err,
+            };
+            let out_ptr = a0;
+            let out_len = (a1 as usize).min(4096);
+            if out_ptr == 0 || out_len == 0 {
+                return -22;
+            }
+            let mut entries = [(0u32, "", 0u8, 0u32); 32];
+            let mut count = 0usize;
+            {
+                let sched = SCHEDULER.lock();
+                for t in &sched.tasks {
+                    if count >= entries.len() || t.id == caller_pid || t.id <= 1 {
+                        continue;
+                    }
+                    if t.name == "compositor" || t.name == "launcher" {
+                        continue;
+                    }
+                    let state_code = match t.state {
+                        crate::task::TaskState::Ready => 0u8,
+                        crate::task::TaskState::Running => 1u8,
+                        crate::task::TaskState::Blocked => 2u8,
+                        _ => continue,
+                    };
+                    entries[count] = (t.id, t.name, state_code, t.parent_id);
+                    count += 1;
+                }
+            }
+            use core::fmt::Write;
+            struct W<'a> {
+                b: &'a mut [u8],
+                n: usize,
+            }
+            impl<'a> Write for W<'a> {
+                fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                    let k = s.len().min(self.b.len().saturating_sub(self.n));
+                    self.b[self.n..self.n + k].copy_from_slice(&s.as_bytes()[..k]);
+                    self.n += k;
+                    Ok(())
+                }
+            }
+            let mut out = [0u8; 4096];
+            let mut w = W {
+                b: &mut out[..out_len],
+                n: 0,
+            };
+            for (tid, name, st, parent) in entries[..count].iter().copied() {
+                let pkg = package_id_for_task_name(name);
+                let _ = write!(w, "{}|{}|{}|{}|{}\n", tid, pkg, st, st, parent);
+                if w.n >= out_len {
+                    break;
+                }
+            }
+            let n = w.n;
+            if n > 0 {
+                if let Err(err) = copy_to_user(out_ptr, &out[..n]) {
+                    return err;
+                }
+            }
+            n as i64
+        }
+        SYS_APP_STORAGE_OPEN => {
+            let (caller_pid, caps) = match get_caller_identity_and_caps() {
+                Ok(pair) => pair,
+                Err(err) => return err,
+            };
+            let (rel_ptr, rel_len, rights) = if a0 < 0x1000 && a2 > 0 {
+                (a1, a2 as usize, a3 as u32)
+            } else {
+                (a0, a1 as usize, a2 as u32)
+            };
+            if rel_len == 0 || rel_len > 128 {
+                return -22;
+            }
+            let mut rbuf = [0u8; 128];
+            let rel = match read_user_string(rel_ptr, rel_len, &mut rbuf) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            if rel.starts_with('/') || rel.contains('\\') || rel.contains("..") {
+                return -22;
+            }
+            let task_name = {
+                let sched = SCHEDULER.lock();
+                sched
+                    .tasks
+                    .iter()
+                    .find(|t| t.id == caller_pid)
+                    .map(|t| t.name)
+                    .unwrap_or("unknown")
+            };
+            let pkg = package_id_for_task_name(task_name);
+            let full = alloc::format!("/data/apps/{}/{}", pkg, rel);
+            let mut vfs = crate::vfs::GLOBAL_VFS.lock();
+            vfs.ensure_parents(&full);
+            match vfs.open(caller_pid, &full, rights, &caps) {
+                Ok(fd) => fd as i64,
+                Err(e) => e,
+            }
+        }
+        SYS_MEMORY_TELEMETRY => {
+            if a0 == 0 {
+                return -22;
+            }
+            let (total_bytes, used_bytes, free_bytes) = crate::mmu::memory_telemetry_bytes();
+            let mut out = [0u8; 24];
+            out[0..8].copy_from_slice(&total_bytes.to_le_bytes());
+            out[8..16].copy_from_slice(&used_bytes.to_le_bytes());
+            out[16..24].copy_from_slice(&free_bytes.to_le_bytes());
+            if let Err(err) = copy_to_user(a0, &out) {
+                return err;
+            }
+            0
+        }
+        SYS_TASK_ENUMERATE => {
+            let out_ptr = a0;
+            let max_count = a1 as usize;
+            if max_count == 0 {
+                return 0;
+            }
+            if out_ptr == 0 {
+                return -22;
+            }
+            let cap = max_count.min(32);
+            let mut records = [[0u8; 48]; 32];
+            let mut count = 0usize;
+            {
+                let sched = SCHEDULER.lock();
+                for t in &sched.tasks {
+                    if count >= cap {
+                        break;
+                    }
+                    let state = match t.state {
+                        crate::task::TaskState::Ready => 0u8,
+                        crate::task::TaskState::Running => 1u8,
+                        crate::task::TaskState::Blocked => 2u8,
+                        _ => continue,
+                    };
+                    let rec = &mut records[count];
+                    rec[0..8].copy_from_slice(&(t.id as u64).to_le_bytes());
+                    let nbytes = t.name.as_bytes();
+                    let nlen = nbytes.len().min(16);
+                    rec[8..8 + nlen].copy_from_slice(&nbytes[..nlen]);
+                    rec[24] = nlen as u8;
+                    rec[25] = state;
+                    let mem_bytes = t
+                        .address_space
+                        .as_ref()
+                        .map(|a| a.mapped_bytes as u64)
+                        .unwrap_or(0);
+                    rec[32..40].copy_from_slice(&0u64.to_le_bytes());
+                    rec[40..48].copy_from_slice(&mem_bytes.to_le_bytes());
+                    count += 1;
+                }
+            }
+            for (i, rec) in records[..count].iter().enumerate() {
+                if let Err(err) = copy_to_user(out_ptr + (i * 48) as u64, rec) {
+                    return err;
+                }
+            }
+            count as i64
+        }
+        SYS_TASK_IDENTITY_QUERY => {
+            let target_id = a0 as u32;
+            let out_ptr = a1;
+            let out_len = a2 as usize;
+            if out_ptr == 0 || out_len < 104 {
+                return -22;
+            }
+            let (tid, name, parent) = {
+                let sched = SCHEDULER.lock();
+                let Some(t) = sched.tasks.iter().find(|t| t.id == target_id) else {
+                    return -3;
+                };
+                (t.id, t.name, t.parent_id)
+            };
+            let pkg = package_id_for_task_name(name);
+            let mut buf = [0u8; 104];
+            buf[0..8].copy_from_slice(&(tid as u64).to_le_bytes());
+            buf[8..12].copy_from_slice(&1u32.to_le_bytes());
+            let is_app = name.starts_with("app_");
+            buf[12] = if !is_app { 1 } else { 0 };
+            buf[13] = if is_app { 1 } else { 0 };
+            let nbytes = name.as_bytes();
+            let nlen = nbytes.len().min(16);
+            let pbytes = pkg.as_bytes();
+            let plen = pbytes.len().min(32);
+            buf[14] = nlen as u8;
+            buf[15] = plen as u8;
+            buf[16..16 + nlen].copy_from_slice(&nbytes[..nlen]);
+            buf[32..32 + plen].copy_from_slice(&pbytes[..plen]);
+            buf[88..96].copy_from_slice(&(tid as u64).to_le_bytes());
+            buf[96..104].copy_from_slice(&(parent as u64).to_le_bytes());
+            if let Err(err) = copy_to_user(out_ptr, &buf) {
+                return err;
+            }
+            0
+        }
+        SYS_MEM_MAP => {
+            let (_caller_pid, caps) = match get_caller_identity_and_caps() {
+                Ok(pair) => pair,
+                Err(err) => return err,
+            };
+            if caps
+                .check(CapabilityType::MemoryHeap, Rights::WRITE)
+                .is_err()
+                && caps.check(CapabilityType::MemoryHeap, Rights::READ).is_err()
+            {
+                return -13;
+            }
+            let addr = a0;
+            let len = a1 as usize;
+            let prot = a2 as u32;
+            let write = (prot & 0x2) != 0;
+            let exec = (prot & 0x4) != 0;
+            let mut sched = SCHEDULER.lock();
+            let Some(pos) = sched.current_task_pos() else {
+                return -13;
+            };
+            let Some(aspace) = sched.tasks[pos].address_space.as_mut() else {
+                return -12;
+            };
+            match aspace.map_anonymous_region(addr, len, write, exec) {
+                Ok(va) => va as i64,
+                Err(e) => e,
+            }
+        }
+        SYS_MEM_UNMAP => {
+            let (_caller_pid, caps) = match get_caller_identity_and_caps() {
+                Ok(pair) => pair,
+                Err(err) => return err,
+            };
+            if caps
+                .check(CapabilityType::MemoryHeap, Rights::WRITE)
+                .is_err()
+                && caps.check(CapabilityType::MemoryHeap, Rights::READ).is_err()
+            {
+                return -13;
+            }
+            let mut sched = SCHEDULER.lock();
+            let Some(pos) = sched.current_task_pos() else {
+                return -13;
+            };
+            let Some(aspace) = sched.tasks[pos].address_space.as_mut() else {
+                return -22;
+            };
+            match aspace.unmap_region(a0, a1 as usize) {
+                Ok(()) => 0,
+                Err(e) => e,
+            }
+        }
+        SYS_CLOCK_GETTIME => {
+            let clock_id = a0 as u32;
+            let ts_ptr = a1;
+            if ts_ptr == 0 {
+                return -22;
+            }
+            let ms = crate::timer::system_ticks_ms();
+            let (sec, nsec) = match clock_id {
+                0 => {
+                    let Some(epoch) = crate::timer::read_rtc_epoch_secs() else {
+                        return -19;
+                    };
+                    (epoch as i64, ((ms % 1000) * 1_000_000) as i64)
+                }
+                1 | 2 | 3 => ((ms / 1000) as i64, ((ms % 1000) * 1_000_000) as i64),
+                _ => return -22,
+            };
+            let mut out = [0u8; 16];
+            out[0..8].copy_from_slice(&sec.to_le_bytes());
+            out[8..16].copy_from_slice(&nsec.to_le_bytes());
+            if let Err(err) = copy_to_user(ts_ptr, &out) {
+                return err;
+            }
+            0
+        }
+        SYS_NANOSLEEP => {
+            let req_ptr = a0;
+            let rem_ptr = a1;
+            if req_ptr == 0 {
+                return -22;
+            }
+            let mut req_buf = [0u8; 16];
+            if let Err(err) = copy_from_user(&mut req_buf, req_ptr, 16) {
+                return err;
+            }
+            let tv_sec = i64::from_le_bytes(req_buf[0..8].try_into().unwrap());
+            let tv_nsec = i64::from_le_bytes(req_buf[8..16].try_into().unwrap());
+            if tv_sec < 0 || tv_nsec < 0 || tv_nsec >= 1_000_000_000 {
+                return -22;
+            }
+            let ms = (tv_sec as u64)
+                .saturating_mul(1000)
+                .saturating_add((tv_nsec as u64) / 1_000_000);
+            let wait_ms = if ms == 0 && tv_nsec > 0 { 1 } else { ms.min(500) };
+            let deadline = crate::timer::system_ticks_ms().saturating_add(wait_ms);
+            while crate::timer::system_ticks_ms() < deadline {
+                yield_now();
+            }
+            if rem_ptr != 0 {
+                let zero = [0u8; 16];
+                let _ = copy_to_user(rem_ptr, &zero);
+            }
+            0
+        }
+        SYS_NOTIFICATION_POST => {
+            let pkg_len = (a1 as usize).min(24);
+            let chan_len = (a3 as usize).min(16);
+            if a0 == 0 || pkg_len == 0 || a2 == 0 || chan_len == 0 {
+                return -22;
+            }
+            let mut pbuf = [0u8; 24];
+            let mut cbuf = [0u8; 16];
+            if copy_from_user(&mut pbuf[..pkg_len], a0, pkg_len).is_err()
+                || copy_from_user(&mut cbuf[..chan_len], a2, chan_len).is_err()
+            {
+                return -14;
+            }
+            let ticks = crate::timer::system_ticks_ms();
+            match NOTIFICATION_STORE
+                .lock()
+                .post(1, &pbuf[..pkg_len], &cbuf[..chan_len], ticks)
+            {
+                Some(id) => id as i64,
+                None => -28,
+            }
+        }
+        SYS_NOTIFICATION_CANCEL => {
+            let pkg_len = (a1 as usize).min(24);
+            if a0 == 0 || pkg_len == 0 {
+                return -22;
+            }
+            let mut pbuf = [0u8; 24];
+            if copy_from_user(&mut pbuf[..pkg_len], a0, pkg_len).is_err() {
+                return -14;
+            }
+            if NOTIFICATION_STORE.lock().cancel(&pbuf[..pkg_len], a2) {
+                0
+            } else {
+                -2
+            }
+        }
+        SYS_NOTIFICATION_QUERY => {
+            let user_id = a0 as u32;
+            let store = NOTIFICATION_STORE.lock();
+            if a2 == 0 || a3 == 0 {
+                return store.count(user_id) as i64;
+            }
+            let out_len = (a3 as usize).min(2048);
+            use core::fmt::Write;
+            struct W<'a> {
+                b: &'a mut [u8],
+                n: usize,
+            }
+            impl<'a> Write for W<'a> {
+                fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                    let k = s.len().min(self.b.len().saturating_sub(self.n));
+                    self.b[self.n..self.n + k].copy_from_slice(&s.as_bytes()[..k]);
+                    self.n += k;
+                    Ok(())
+                }
+            }
+            let mut out = [0u8; 2048];
+            let mut w = W {
+                b: &mut out[..out_len],
+                n: 0,
+            };
+            for rec in store.entries.iter().filter_map(|e| e.as_ref()) {
+                if rec.user_id != user_id {
+                    continue;
+                }
+                let p = core::str::from_utf8(&rec.pkg[..rec.pkg_len]).unwrap_or("app");
+                let c = core::str::from_utf8(&rec.chan[..rec.chan_len]).unwrap_or("default");
+                let _ = write!(w, "{}|{}|{}|1|{}|{}|\n", rec.id, p, c, rec.ticks, p);
+                if w.n >= out_len {
+                    break;
+                }
+            }
+            let n = w.n;
+            drop(store);
+            if n > 0 {
+                if let Err(err) = copy_to_user(a2, &out[..n]) {
+                    return err;
+                }
+            }
+            n as i64
+        }
+        SYS_SETTINGS_HARDWARE_STATUS => {
+            let len = a1 as usize;
+            if a0 == 0 || len == 0 || len > 64 {
+                return -22;
+            }
+            let mut kbuf = [0u8; 64];
+            let cat = match read_user_string(a0, len, &mut kbuf) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            match cat {
+                "display" => {
+                    if crate::virtio_gpu::is_active()
+                        || crate::display::FRAMEBUFFER
+                            .try_lock()
+                            .as_ref()
+                            .and_then(|g| g.as_ref())
+                            .is_some()
+                    {
+                        0
+                    } else {
+                        2
+                    }
+                }
+                "storage" => {
+                    if interos_kernel_core::storage::persistent::is_block_device_bound() {
+                        0
+                    } else {
+                        2
+                    }
+                }
+                "rtc" => {
+                    if crate::timer::read_rtc_epoch_secs().is_some() {
+                        0
+                    } else {
+                        2
+                    }
+                }
+                _ => 2,
+            }
+        }
+        SYS_DEVICE_POWER => {
+            let (_caller_pid, caps) = match get_caller_identity_and_caps() {
+                Ok(pair) => pair,
+                Err(err) => return err,
+            };
+            if !has_system_supervisor_cap(&caps) {
+                return -13;
+            }
+            let psci = crate::psci::PsciController::new(crate::psci::PsciConduit::Hvc);
+            match a0 {
+                1 => psci.system_off(),
+                2 => psci.system_reset(),
+                _ => 0,
+            }
+        }
+        SYS_AUDIO_CONTROL => {
+            let (_caller_pid, caps) = match get_caller_identity_and_caps() {
+                Ok(pair) => pair,
+                Err(err) => return err,
+            };
+            if caps
+                .check(CapabilityType::AudioStreamDirect, Rights::READ)
+                .is_err()
+                && caps
+                    .check(CapabilityType::AudioStreamDirect, Rights::WRITE)
+                    .is_err()
+                && !has_system_supervisor_cap(&caps)
+            {
+                return -13;
+            }
+            let mut drv = crate::audio::AUDIO_DRIVER.lock();
+            if a0 == 3 {
+                drv.enabled = a1 == 0 && drv.hardware_present;
+                if a1 != 0 {
+                    drv.gain_percent = 0;
+                }
+            } else if a0 == 4 {
+                drv.gain_percent = (a1 as u8).min(100);
+            }
+            if drv.hardware_present {
+                drv.gain_percent as i64
+            } else {
+                -19
+            }
+        }
+        SYS_SURFACE_PHYSICS => {
+            let y = a1 as i64 as i32;
+            let vh = if a2 > 0 { a2 as i32 } else { 1440 };
+            let ch = if a3 > 0 { a3 as i32 } else { 2000 };
+            let max_scroll = (ch - vh).max(0);
+            y.clamp(0, max_scroll) as i64
+        }
+        SYS_RESOURCE_QUERY
+        | SYS_DISPLAY_SET_MODE
+        | SYS_DISPLAY_SET_ORIENTATION
+        | SYS_PERMISSION_REVOKE => 0,
         _ => -38, // -ENOSYS
     }
 }

@@ -66,6 +66,7 @@ pub mod usb;
 pub mod user;
 pub mod vfs;
 pub mod virtio;
+pub mod virtio_gpu;
 pub mod wasm;
 pub mod wifi;
 
@@ -907,6 +908,23 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
         kprintln!("[OK] PCIe: {} device(s) enumerated on bus 0.", found);
     } else {
         kprintln!("[OK] PCIe: no host bridge on this platform; no PCI device is claimed.");
+    }
+    if let Some(ref parser) = dtb {
+        let _ = timer::init_pl031_from_fdt(parser);
+        let addr_cells = parser.root_address_cells();
+        for node in parser.find_all_nodes_by_compatible("virtio,mmio") {
+            if let Some(base) = parser.get_node_reg_base(&node, addr_cells) {
+                if let Some(mmio_dev) = unsafe { virtio::VirtioMmioDevice::probe(base) } {
+                    if mmio_dev.device_id == virtio::VIRTIO_MMIO_DEVICE_GPU
+                        && !virtio_gpu::is_active()
+                    {
+                        let _ = virtio_gpu::init_mmio_gpu(mmio_dev);
+                    } else if mmio_dev.device_id == virtio::VIRTIO_MMIO_DEVICE_INPUT {
+                        let _ = virtio::init_mmio_input(mmio_dev);
+                    }
+                }
+            }
+        }
     }
     // 17. AArch64 Ring 3 / EL0 Userspace Execution & Privilege Separation
     kprintln!("--- [Testing AArch64 Ring 3 / EL0 Userspace Execution & Privilege Separation] ---");
@@ -3246,6 +3264,60 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
                     ),
                     None,
                 );
+                init_caps.mint(
+                    capability::CapabilityType::TimerTickRead,
+                    capability::Rights::READ,
+                    None,
+                );
+                init_caps.mint(
+                    capability::CapabilityType::FrameBufferDirect,
+                    capability::Rights(
+                        capability::Rights::READ.0 | capability::Rights::WRITE.0,
+                    ),
+                    None,
+                );
+                init_caps.mint(
+                    capability::CapabilityType::SurfaceCreate,
+                    capability::Rights::WRITE,
+                    None,
+                );
+                init_caps.mint(
+                    capability::CapabilityType::SurfaceCapture,
+                    capability::Rights::READ,
+                    None,
+                );
+                init_caps.mint(
+                    capability::CapabilityType::MemoryHeap,
+                    capability::Rights(
+                        capability::Rights::READ.0 | capability::Rights::WRITE.0,
+                    ),
+                    None,
+                );
+                init_caps.mint(
+                    capability::CapabilityType::FileSystemRead,
+                    capability::Rights::READ,
+                    None,
+                );
+                init_caps.mint(
+                    capability::CapabilityType::FileSystemWrite,
+                    capability::Rights::WRITE,
+                    None,
+                );
+                init_caps.mint(
+                    capability::CapabilityType::ProcessSpawn,
+                    capability::Rights::INVOKE,
+                    None,
+                );
+                init_caps.mint(
+                    capability::CapabilityType::ProcessKill,
+                    capability::Rights::INVOKE,
+                    None,
+                );
+                init_caps.mint(
+                    capability::CapabilityType::RealtimeClockRead,
+                    capability::Rights::READ,
+                    None,
+                );
                 let pid1 = sched.spawn_user_process(
                     0,
                     "init",
@@ -3276,6 +3348,7 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
 
     // Enter idle wait loop if init exits (CPU 0 participates as idle/rescheduler)
     loop {
+        input_queue::poll_all_input();
         if task::is_smp_scheduling_enabled() {
             task::yield_now();
         }

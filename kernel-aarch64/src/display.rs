@@ -506,11 +506,30 @@ use alloc::vec::Vec;
 pub struct Surface {
     pub id: u32,
     pub owner_task: u32,
+    pub x: i32,
+    pub y: i32,
     pub width: u32,
     pub height: u32,
     pub z_order: u32,
+    pub opacity: u8,
     pub visible: bool,
+    pub input_enabled: bool,
+    pub has_frame: bool,
     pub pixels: Vec<u32>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct WindowSnapshot {
+    pub id: u32,
+    pub owner_task: u32,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub z_order: u32,
+    pub opacity: u8,
+    pub visible: bool,
+    pub input_enabled: bool,
 }
 
 pub const MAX_CLIENT_SURFACES: usize = 32;
@@ -559,10 +578,15 @@ impl SurfaceManager {
         self.surfaces.push(Surface {
             id,
             owner_task,
+            x: 0,
+            y: 0,
             width,
             height,
             z_order,
+            opacity: 255,
             visible: true,
+            input_enabled: true,
+            has_frame: false,
             pixels,
         });
         // Keep surfaces sorted by z_order at creation so flip() requires zero allocations
@@ -590,7 +614,129 @@ impl SurfaceManager {
         }
         let copy_len = src_pixels.len().min(s.pixels.len() - offset);
         s.pixels[offset..offset + copy_len].copy_from_slice(&src_pixels[..copy_len]);
+        s.has_frame = true;
         Ok(copy_len)
+    }
+
+    pub fn set_geometry(
+        &mut self,
+        surface_id: u32,
+        caller_task: u32,
+        is_admin: bool,
+        x: i32,
+        y: i32,
+        z_order: u32,
+        visible: bool,
+    ) -> Result<(), i64> {
+        let s = self
+            .surfaces
+            .iter_mut()
+            .find(|s| s.id == surface_id)
+            .ok_or(-2)?;
+        if s.owner_task != caller_task && !is_admin {
+            return Err(-13);
+        }
+        s.x = x;
+        s.y = y;
+        s.z_order = z_order;
+        s.visible = visible;
+        self.surfaces.sort_by_key(|surf| surf.z_order);
+        Ok(())
+    }
+
+    pub fn set_input(
+        &mut self,
+        surface_id: u32,
+        caller_task: u32,
+        is_admin: bool,
+        enabled: bool,
+    ) -> Result<(), i64> {
+        let s = self
+            .surfaces
+            .iter_mut()
+            .find(|s| s.id == surface_id)
+            .ok_or(-2)?;
+        if s.owner_task != caller_task && !is_admin {
+            return Err(-13);
+        }
+        s.input_enabled = enabled;
+        Ok(())
+    }
+
+    pub fn focus_at(&mut self, x: u32, y: u32) -> Result<u32, i64> {
+        let xi = x as i32;
+        let yi = y as i32;
+        let target_owner = self
+            .surfaces
+            .iter()
+            .rev()
+            .find(|s| {
+                s.visible
+                    && s.input_enabled
+                    && !(s.width >= 720 && s.height <= 128)
+                    && xi >= s.x
+                    && yi >= s.y
+                    && xi < s.x.saturating_add(s.width as i32)
+                    && yi < s.y.saturating_add(s.height as i32)
+            })
+            .map(|s| s.owner_task)
+            .ok_or(-2)?;
+        let _ = self.raise_surfaces_for_task(target_owner);
+        Ok(target_owner)
+    }
+
+    pub fn capture_surface(
+        &self,
+        surface_id: u32,
+        dst_w: u32,
+        dst_h: u32,
+        out: &mut [u32],
+    ) -> Result<usize, i64> {
+        let s = self
+            .surfaces
+            .iter()
+            .find(|s| s.id == surface_id)
+            .ok_or(-6)?;
+        if !s.has_frame || s.width == 0 || s.height == 0 {
+            return Err(-30);
+        }
+        let needed = (dst_w as usize).saturating_mul(dst_h as usize);
+        if needed == 0 || out.len() < needed {
+            return Err(-22);
+        }
+        let sw = s.width as usize;
+        let sh = s.height as usize;
+        let dw = dst_w as usize;
+        let dh = dst_h as usize;
+        for dy in 0..dh {
+            let sy = (dy * sh) / dh;
+            let src_row = sy * sw;
+            let dst_row = dy * dw;
+            for dx in 0..dw {
+                let sx = (dx * sw) / dw;
+                out[dst_row + dx] = s.pixels[src_row + sx];
+            }
+        }
+        Ok(needed)
+    }
+
+    pub fn snapshot_windows(&self, out: &mut [WindowSnapshot]) -> usize {
+        let count = self.surfaces.len().min(out.len());
+        for (slot, s) in self.surfaces[..count].iter().enumerate() {
+            out[slot] = WindowSnapshot {
+                id: s.id,
+                owner_task: s.owner_task,
+                x: s.x,
+                y: s.y,
+                width: s.width,
+                height: s.height,
+                z_order: s.z_order,
+                opacity: s.opacity,
+                visible: s.visible,
+                input_enabled: s.input_enabled,
+            };
+        }
+        count
     }
 
     pub fn destroy_surface(
@@ -623,36 +769,53 @@ impl SurfaceManager {
 
     pub fn flip(&mut self) -> u64 {
         self.flip_count += 1;
-        let mut fb_guard = FRAMEBUFFER.lock();
-        if let Some(fb) = fb_guard.as_mut() {
-            let has_full_cover = self.surfaces.iter().any(|s| {
-                s.visible
-                    && s.width >= fb.width
-                    && s.height >= fb.height
-                    && s.pixels.first().map_or(false, |&p| (p >> 24) == 255)
-            });
-            if !has_full_cover {
-                // Clear to dark slate background only when no full-cover opaque surface is present
-                fb.clear(16, 21, 32);
-            }
-
-            // In-place compositing across pre-sorted surfaces: ZERO heap allocations
-            for surface in self.surfaces.iter() {
-                if !surface.visible {
-                    continue;
+        let mut flush_height = 0u32;
+        {
+            let mut fb_guard = FRAMEBUFFER.lock();
+            if let Some(fb) = fb_guard.as_mut() {
+                flush_height = fb.height;
+                let has_full_cover = self.surfaces.iter().any(|s| {
+                    s.visible
+                        && s.x == 0
+                        && s.y == 0
+                        && s.width >= fb.width
+                        && s.height >= fb.height
+                        && s.pixels.first().map_or(false, |&p| (p >> 24) == 255)
+                });
+                if !has_full_cover {
+                    fb.clear(16, 21, 32);
                 }
-                let w = surface.width.min(fb.width);
-                let h = surface.height.min(fb.height);
-                for y in 0..h {
-                    let src_row = (y as usize) * (surface.width as usize);
-                    for x in 0..w {
-                        let argb = surface.pixels[src_row + (x as usize)];
-                        if (argb >> 24) != 0 {
-                            fb.write_pixel_argb(x, y, argb);
+
+                // In-place compositing across pre-sorted surfaces: ZERO heap allocations
+                for surface in self.surfaces.iter() {
+                    if !surface.visible {
+                        continue;
+                    }
+                    let fb_w = fb.width as i32;
+                    let fb_h = fb.height as i32;
+                    for sy in 0..surface.height {
+                        let dy = surface.y.saturating_add(sy as i32);
+                        if dy < 0 || dy >= fb_h {
+                            continue;
+                        }
+                        let src_row = (sy as usize) * (surface.width as usize);
+                        for sx in 0..surface.width {
+                            let dx = surface.x.saturating_add(sx as i32);
+                            if dx < 0 || dx >= fb_w {
+                                continue;
+                            }
+                            let argb = surface.pixels[src_row + (sx as usize)];
+                            let alpha = (argb >> 24) & 0xFF;
+                            if alpha != 0 {
+                                fb.write_pixel_argb(dx as u32, dy as u32, argb);
+                            }
                         }
                     }
                 }
             }
+        }
+        if flush_height > 0 && crate::virtio_gpu::is_active() {
+            crate::virtio_gpu::present_rows(0, flush_height);
         }
         self.flip_count
     }
@@ -661,6 +824,19 @@ impl SurfaceManager {
         self.surfaces
             .iter()
             .filter(|s| s.visible)
+            .max_by_key(|s| s.z_order)
+            .map(|s| s.owner_task)
+    }
+
+    pub fn top_interactive_owner(&self, compositor_pid: u32) -> Option<u32> {
+        self.surfaces
+            .iter()
+            .filter(|s| {
+                s.visible
+                    && s.input_enabled
+                    && s.owner_task != compositor_pid
+                    && !(s.width >= 720 && s.height <= 128)
+            })
             .max_by_key(|s| s.z_order)
             .map(|s| s.owner_task)
     }
@@ -699,17 +875,34 @@ impl SurfaceManager {
 
 pub static SURFACE_MANAGER: spin::Mutex<SurfaceManager> = spin::Mutex::new(SurfaceManager::new());
 
-pub fn focused_task_pid() -> u32 {
-    if let Some(owner) = SURFACE_MANAGER.lock().top_visible_owner() {
-        owner
+pub fn framebuffer_dimensions() -> (u32, u32) {
+    if let Some(fb) = FRAMEBUFFER.try_lock().as_ref().and_then(|g| g.as_ref()) {
+        (fb.width, fb.height)
     } else {
+        (720, 1440)
+    }
+}
+
+pub fn focused_task_pid() -> u32 {
+    let (compositor_pid, launcher_pid, fallback_pid) = {
         let sched = crate::task::SCHEDULER.lock();
+        let mut comp = 0u32;
+        let mut lnch = 0u32;
         for t in &sched.tasks {
-            if t.name == "launcher" {
-                return t.id;
+            if t.name == "compositor" {
+                comp = t.id;
+            } else if t.name == "launcher" {
+                lnch = t.id;
             }
         }
-        sched.current_pid()
+        (comp, lnch, sched.current_pid())
+    };
+    if let Some(owner) = SURFACE_MANAGER.lock().top_interactive_owner(compositor_pid) {
+        owner
+    } else if launcher_pid != 0 {
+        launcher_pid
+    } else {
+        fallback_pid
     }
 }
 
@@ -769,5 +962,35 @@ mod tests {
 
         assert_eq!(sm.raise_surfaces_for_task(10), 1);
         assert_eq!(sm.top_visible_owner(), Some(10));
+    }
+
+    #[test]
+    fn geometry_capture_and_interactive_focus_skip_thin_system_bar() {
+        let mut sm = SurfaceManager::new();
+        let launcher_sid = sm.create_surface(10, 720, 1440, 10).unwrap();
+        let comp_sid = sm.create_surface(9, 720, 96, 100).unwrap();
+
+        let err = sm.capture_surface(launcher_sid, 8, 8, &mut [0u32; 64]);
+        assert_eq!(err, Err(-30));
+
+        assert_eq!(
+            sm.write_surface(launcher_sid, 10, 0, &[0xFF11_2233u32; 720]),
+            Ok(720)
+        );
+        let mut preview = [0u32; 64];
+        assert_eq!(
+            sm.capture_surface(launcher_sid, 8, 8, &mut preview),
+            Ok(64)
+        );
+        assert_eq!(preview[0], 0xFF11_2233);
+
+        // Compositor 720x96 thin bar at z=100 must not steal interactive focus
+        assert_eq!(sm.top_interactive_owner(9), Some(10));
+
+        // Hiding surface via set_geometry updates visibility and focus order
+        assert_eq!(sm.set_geometry(comp_sid, 9, false, 0, 0, 100, false), Ok(()));
+        let mut snaps = [WindowSnapshot::default(); 4];
+        assert_eq!(sm.snapshot_windows(&mut snaps), 2);
+        assert!(!snaps[1].visible);
     }
 }

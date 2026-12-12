@@ -75,6 +75,26 @@ pub static ACTIVE_RAM_BASE: core::sync::atomic::AtomicU64 =
 pub static ACTIVE_RAM_SIZE: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(1024 * 1024 * 1024);
 
+/// Returns real `(total_bytes, used_bytes, free_bytes)` from the frame allocator and DTB RAM size.
+pub fn memory_telemetry_bytes() -> (u64, u64, u64) {
+    let ram_total = ACTIVE_RAM_SIZE.load(core::sync::atomic::Ordering::Relaxed);
+    let alloc = FRAME_ALLOCATOR.lock();
+    let pool_total = (alloc.total_frames as u64).saturating_mul(4096);
+    let pool_used = (alloc
+        .allocated_frames
+        .saturating_sub(alloc.recycled_frames) as u64)
+        .saturating_mul(4096);
+    drop(alloc);
+    if pool_total == 0 {
+        return (ram_total, 0, ram_total);
+    }
+    let total = ram_total.max(pool_total);
+    let fixed_kernel_bytes = total.saturating_sub(pool_total);
+    let used = fixed_kernel_bytes.saturating_add(pool_used).min(total);
+    let free = total.saturating_sub(used);
+    (total, used, free)
+}
+
 static SAVED_MAIR_EL1: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static SAVED_TCR_EL1: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static SAVED_KERNEL_TTBR0: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -1942,6 +1962,103 @@ impl UserAddressSpace {
             return Ok(candidate);
         }
         Err("No free user virtual address span found")
+    }
+
+    /// Maps `len` bytes of zeroed private anonymous RAM into user space (W^X enforced,
+    /// leaving at least a 4 KiB guard gap above the stack). Returns the base user vaddr.
+    pub fn map_anonymous_region(
+        &mut self,
+        requested_addr: u64,
+        len: usize,
+        is_write: bool,
+        is_exec: bool,
+    ) -> Result<u64, i64> {
+        if len == 0 || (is_write && is_exec) {
+            return Err(-22); // -EINVAL / W^X violation
+        }
+        let page_count = len.checked_add(4095).ok_or(-22i64)? / 4096;
+        if page_count == 0 || page_count > 4096 {
+            return Err(-12); // -ENOMEM
+        }
+        let span_bytes = (page_count as u64) * 4096;
+
+        let base_vaddr = if requested_addr != 0 {
+            if (requested_addr & 0xFFF) != 0
+                || requested_addr < 0x2100_0000
+                || requested_addr.saturating_add(span_bytes) >= 0x3F00_0000
+            {
+                return Err(-22);
+            }
+            let end = requested_addr + span_bytes;
+            let overlaps = self
+                .mappings
+                .iter()
+                .any(|m| requested_addr < m.vaddr + 4096 && end > m.vaddr);
+            if overlaps {
+                return Err(-12);
+            }
+            requested_addr
+        } else {
+            let mut candidate = 0x2200_0000u64;
+            let span_with_guard = span_bytes + 4096;
+            let mut found = None;
+            'search: while candidate.saturating_add(span_with_guard) < 0x3F00_0000 {
+                let end_cand = candidate + span_with_guard;
+                for m in &self.mappings {
+                    let m_end = m.vaddr + 4096;
+                    if candidate < m_end && end_cand > m.vaddr {
+                        candidate = (m_end + 4095) & !4095;
+                        continue 'search;
+                    }
+                }
+                found = Some(candidate);
+                break;
+            }
+            found.ok_or(-12i64)?
+        };
+
+        let mut mapped = 0usize;
+        while mapped < page_count {
+            let vaddr = base_vaddr + (mapped as u64) * 4096;
+            let Some(paddr) = allocate_frame_with_ownership(FrameOwnership::PrivateOwned) else {
+                for i in 0..mapped {
+                    let _ = self.unmap_user_page(base_vaddr + (i as u64) * 4096, true);
+                }
+                return Err(-12);
+            };
+            unsafe {
+                core::ptr::write_bytes(paddr as *mut u8, 0, 4096);
+            }
+            if self.map_user_page(vaddr, paddr, is_write, is_exec).is_err() {
+                let _ = recycle_frame(paddr);
+                for i in 0..mapped {
+                    let _ = self.unmap_user_page(base_vaddr + (i as u64) * 4096, true);
+                }
+                return Err(-12);
+            }
+            mapped += 1;
+        }
+        Ok(base_vaddr)
+    }
+
+    /// Unmaps `len` bytes starting at `vaddr` and recycles released private frames.
+    pub fn unmap_region(&mut self, vaddr: u64, len: usize) -> Result<(), i64> {
+        if (vaddr & 0xFFF) != 0 || len == 0 {
+            return Err(-22);
+        }
+        let page_count = len.checked_add(4095).ok_or(-22i64)? / 4096;
+        let mut unmapped = 0usize;
+        for i in 0..page_count {
+            let va = vaddr.saturating_add((i as u64) * 4096);
+            if self.unmap_user_page(va, true).is_ok() {
+                unmapped += 1;
+            }
+        }
+        if unmapped == 0 {
+            Err(-22)
+        } else {
+            Ok(())
+        }
     }
 
     pub fn update_leaf_flags(&mut self, vaddr: u64, is_write: bool) -> Result<(), &'static str> {

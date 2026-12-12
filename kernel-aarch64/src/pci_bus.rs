@@ -187,7 +187,26 @@ impl PcieBus {
                             "[VIRTIO] {:04x}:{:04x} negotiated virtio 1.0, features 0x{:016X}, {} queue(s), notify bar 0x{:X}",
                             device.vendor_id, device.device_id, virtio.features, queues, virtio.notify_bar
                         );
-                        if unsafe { virtio.begin_init() } {
+                        if device.device_id == crate::virtio_gpu::VIRTIO_GPU_PCI_DEVICE_ID
+                            || device.device_id == crate::virtio_gpu::VIRTIO_GPU_PCI_TRANSITIONAL_ID
+                        {
+                            unsafe { report_device_config(&virtio, &device) };
+                            if !crate::virtio_gpu::init_pci_gpu(virtio) {
+                                crate::kprintln!(
+                                    "[VIRTIO] {:04x}:{:04x} GPU scanout setup failed.",
+                                    device.vendor_id,
+                                    device.device_id
+                                );
+                            }
+                        } else if device.device_id == crate::virtio::VIRTIO_PCI_DEVICE_INPUT {
+                            if !crate::virtio::init_pci_input(virtio) {
+                                crate::kprintln!(
+                                    "[VIRTIO] {:04x}:{:04x} Input eventq setup failed.",
+                                    device.vendor_id,
+                                    device.device_id
+                                );
+                            }
+                        } else if unsafe { virtio.begin_init() } {
                             unsafe { virtio.finish_init() };
                             // ACK | DRIVER | FEATURES_OK | DRIVER_OK is 15. Reading
                             // it back is what proves the device saw each step.
