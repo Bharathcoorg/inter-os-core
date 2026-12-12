@@ -1,13 +1,25 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 Bharath B R <https://github.com/Bharathcoorg>
 
-//! Zero-allocation Whisper GGUF probe and log-mel decoding pipeline for InterOS `voiced`.
+//! Zero-allocation Whisper GGUF probe and partial conv-stem helper for InterOS `voiced`.
 //!
 //! Strictly `#![no_std]` and zero heap allocation. Verifies real Whisper GGUF
 //! artifacts (`general.architecture = "whisper"`, `whisper.mel_bins = 80`,
 //! encoder conv stem + decoder token embeddings) from VFS, rejecting legacy
-//! GGML binaries (`ggml-tiny.en.bin`, magic `0x67676d6c`) and absent files
+//! GGML binaries (`models/ggml-tiny.en.bin`, magic `0x67676d6c`) and absent files
 //! truthfully with `STATUS_UNAVAILABLE`.
+//!
+//! Platform Truth Contract:
+//! - Missing: full temporal 2x conv1d over the sequence, sinusoidal positional
+//!   embeddings, encoder transformer layers, decoder transformer layers with
+//!   causal self-attention + cross-attention, and autoregressive decoding loop
+//!   (`decode_whisper_mels_with_gguf` only pools mel frames into a mean frame
+//!   and projects against `decoder.token_embedding.weight`).
+//! - Repository artifact note: `models/ggml-tiny.en.bin` is a legacy GGML
+//!   binary (`LEGACY_GGML_MAGIC = 0x67676d6c`), not a verified Whisper GGUF.
+//! - Because `WHISPER_FULL_GRAPH_IMPLEMENTED` is `false`, `vfs_whisper_provisioned()`
+//!   returns `false` and `vfs_decode_whisper_mels()` fails closed with
+//!   `STATUS_UNAVAILABLE`.
 
 use crate::gguf::{align_up, DEFAULT_ALIGNMENT, GGUF_MAGIC, MAX_TENSOR_ALIGNMENT};
 use crate::inference::speech::WHISPER_N_MELS;
@@ -15,6 +27,20 @@ use crate::inference::{f16_to_f32, gelu_tanh};
 use super::kokoro::{ByteReader, KokoroError, SliceReader};
 #[cfg(target_os = "none")]
 use super::kokoro::VfsFileReader;
+
+/// Whether the complete Whisper encoder-decoder transformer transcription graph is implemented.
+///
+/// Missing stages: temporal 2x conv1d, sinusoidal positional embeddings,
+/// encoder transformer layers, decoder transformer layers with causal
+/// self-attention + cross-attention, and autoregressive decoding loop.
+/// Additionally, `models/ggml-tiny.en.bin` is a legacy GGML binary.
+pub const WHISPER_FULL_GRAPH_IMPLEMENTED: bool = false;
+
+/// Returns `true` only when the full Whisper transcription graph is implemented.
+#[inline]
+pub const fn supports_full_transcription() -> bool {
+    WHISPER_FULL_GRAPH_IMPLEMENTED
+}
 
 /// Canonical VFS paths probed for a verified Whisper GGUF speech recognition model.
 pub const WHISPER_GGUF_PATHS: &[&str] = &[
@@ -615,6 +641,7 @@ pub fn decode_whisper_mels_with_gguf<R: ByteReader>(
 
 /// Probes VFS on bare-metal InterOS for a verified Whisper GGUF artifact.
 #[cfg(target_os = "none")]
+#[allow(dead_code)]
 pub fn probe_vfs_whisper_gguf() -> Option<(&'static str, WhisperModelSpec)> {
     for &path in WHISPER_GGUF_PATHS {
         if let Ok(mut reader) = VfsFileReader::open(path) {
@@ -626,8 +653,12 @@ pub fn probe_vfs_whisper_gguf() -> Option<(&'static str, WhisperModelSpec)> {
     None
 }
 
-/// Returns `true` only when a verified Whisper GGUF artifact is present and readable in VFS.
+/// Returns `true` only when the full Whisper encoder-decoder transformer graph
+/// is implemented AND a verified Whisper GGUF artifact is present and readable in VFS.
 pub fn vfs_whisper_provisioned() -> bool {
+    if !WHISPER_FULL_GRAPH_IMPLEMENTED {
+        return false;
+    }
     #[cfg(target_os = "none")]
     {
         probe_vfs_whisper_gguf().is_some()
@@ -639,11 +670,18 @@ pub fn vfs_whisper_provisioned() -> bool {
 }
 
 /// Decodes Whisper log-mel frames using a verified Whisper GGUF in VFS on bare-metal InterOS.
+///
+/// Fails closed with `Err(STATUS_UNAVAILABLE)` while `WHISPER_FULL_GRAPH_IMPLEMENTED`
+/// is `false`.
 pub fn vfs_decode_whisper_mels(
     mel_frames: &[[f32; WHISPER_N_MELS]],
     _flushed: bool,
     text_out: &mut [u8],
 ) -> Result<usize, u32> {
+    if !WHISPER_FULL_GRAPH_IMPLEMENTED {
+        let _ = (mel_frames, text_out);
+        return Err(interos_std::audio::STATUS_UNAVAILABLE);
+    }
     #[cfg(target_os = "none")]
     {
         let Some((path, spec)) = probe_vfs_whisper_gguf() else {
@@ -852,7 +890,22 @@ mod tests {
     }
 
     #[test]
-    fn whisper_verified_gguf_probes_and_decodes_mel_frames() {
+    fn whisper_fails_closed_until_full_graph_implemented() {
+        assert!(!WHISPER_FULL_GRAPH_IMPLEMENTED);
+        assert!(!supports_full_transcription());
+        assert!(!vfs_whisper_provisioned());
+
+        let mut text = [0u8; 32];
+        assert_eq!(
+            vfs_decode_whisper_mels(&[[1.0f32; WHISPER_N_MELS]; 4], true, &mut text),
+            Err(interos_std::audio::STATUS_UNAVAILABLE)
+        );
+    }
+
+    #[test]
+    fn partial_conv_stem_probe_synthetic_whisper_gguf() {
+        // Exercises only the GGUF probe and partial pooled-mean conv1/conv2 stem helper,
+        // NOT full Whisper encoder-decoder transformer transcription.
         let gguf = build_synthetic_whisper_gguf(8, &["<pad>", "hello", "world"]);
         let mut reader = SliceReader::new(&gguf);
         let spec = probe_whisper_gguf(&mut reader).expect("probe synthetic whisper GGUF");

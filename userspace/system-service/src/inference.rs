@@ -917,6 +917,75 @@ pub fn dequantize_tq2_0(raw: &[u8], out: &mut [f32]) -> Result<usize, InferenceE
 /// the file's own numbers, and a declaration whose byte product overflows a
 /// `usize` would wrap into a small stride that passes the length check and then
 /// reads a neighbour's bytes as this matrix's rows. An uncountable product is
+/// Computes the dot product of two equal-length `f32` slices using pure SSE2 inline asm on
+/// `x86_64`, NEON on `aarch64`, and 4-way unrolling elsewhere.
+#[inline]
+pub fn f32_dot(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    let mut sum = 0.0f32;
+    let chunks = n / 4;
+    #[cfg(target_arch = "x86_64")]
+    if chunks > 0 {
+        // SAFETY: `kernel/src/task/context.rs` initializes SSE2 and preserves XMM state;
+        // `a` and `b` have at least `chunks * 4` elements.
+        unsafe {
+            core::arch::asm!(
+                "xorps xmm0, xmm0",
+                "2:",
+                "movups xmm1, [{ap}]",
+                "movups xmm2, [{bp}]",
+                "mulps xmm1, xmm2",
+                "addps xmm0, xmm1",
+                "add {ap}, 16",
+                "add {bp}, 16",
+                "dec {cnt}",
+                "jnz 2b",
+                "movaps xmm1, xmm0",
+                "shufps xmm1, xmm0, 0x4E",
+                "addps xmm0, xmm1",
+                "movaps xmm1, xmm0",
+                "shufps xmm1, xmm0, 0xB1",
+                "addss xmm0, xmm1",
+                "movss [{out}], xmm0",
+                ap = inout(reg) a.as_ptr() => _,
+                bp = inout(reg) b.as_ptr() => _,
+                cnt = inout(reg) chunks => _,
+                out = in(reg) &mut sum,
+                out("xmm0") _,
+                out("xmm1") _,
+                out("xmm2") _,
+                options(nostack),
+            );
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if chunks > 0 {
+        use core::arch::aarch64::*;
+        unsafe {
+            let mut acc = vdupq_n_f32(0.0);
+            let mut i = 0usize;
+            while i < chunks * 4 {
+                acc = vmlaq_f32(acc, vld1q_f32(a.as_ptr().add(i)), vld1q_f32(b.as_ptr().add(i)));
+                i += 4;
+            }
+            sum = vaddvq_f32(acc);
+        }
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_feature = "neon")
+    )))]
+    {
+        for i in 0..chunks * 4 {
+            sum += a[i] * b[i];
+        }
+    }
+    for i in (chunks * 4)..n {
+        sum += a[i] * b[i];
+    }
+    sum
+}
+
 /// Computes the unscaled TQ2_0 super-block dot product (`256` ternary weights in `64` bytes
 /// against `256` `f32` activations) using pure SSE2 inline asm on `x86_64` and a portable
 /// scalar fallback elsewhere.
@@ -1348,16 +1417,67 @@ pub fn gemv(
                 // to declare this service dead while it is still multiplying.
                 crate::report_inference_liveness();
                 let row_slice = &w_bytes[i * row_stride_bytes..(i + 1) * row_stride_bytes];
-                let mut sum = 0.0f32;
-                for j in 0..cols {
-                    let w_val = f32::from_le_bytes([
-                        row_slice[j * 4],
-                        row_slice[j * 4 + 1],
-                        row_slice[j * 4 + 2],
-                        row_slice[j * 4 + 3],
-                    ]);
-                    sum += w_val * x[j];
-                }
+                // SAFETY: `row_slice` has `cols * 4` bytes; unaligned reads via `f32_dot` / `from_le_bytes`.
+                #[cfg(target_arch = "x86_64")]
+                let sum = {
+                    let mut acc = 0.0f32;
+                    let chunks = cols / 4;
+                    if chunks > 0 {
+                        unsafe {
+                            core::arch::asm!(
+                                "xorps xmm0, xmm0",
+                                "2:",
+                                "movups xmm1, [{wp}]",
+                                "movups xmm2, [{xp}]",
+                                "mulps xmm1, xmm2",
+                                "addps xmm0, xmm1",
+                                "add {wp}, 16",
+                                "add {xp}, 16",
+                                "dec {cnt}",
+                                "jnz 2b",
+                                "movaps xmm1, xmm0",
+                                "shufps xmm1, xmm0, 0x4E",
+                                "addps xmm0, xmm1",
+                                "movaps xmm1, xmm0",
+                                "shufps xmm1, xmm0, 0xB1",
+                                "addss xmm0, xmm1",
+                                "movss [{out}], xmm0",
+                                wp = inout(reg) row_slice.as_ptr() => _,
+                                xp = inout(reg) x.as_ptr() => _,
+                                cnt = inout(reg) chunks => _,
+                                out = in(reg) &mut acc,
+                                out("xmm0") _,
+                                out("xmm1") _,
+                                out("xmm2") _,
+                                options(nostack),
+                            );
+                        }
+                    }
+                    for j in (chunks * 4)..cols {
+                        let w_val = f32::from_le_bytes([
+                            row_slice[j * 4],
+                            row_slice[j * 4 + 1],
+                            row_slice[j * 4 + 2],
+                            row_slice[j * 4 + 3],
+                        ]);
+                        acc += w_val * x[j];
+                    }
+                    acc
+                };
+                #[cfg(not(target_arch = "x86_64"))]
+                let sum = {
+                    let mut acc = 0.0f32;
+                    for j in 0..cols {
+                        let w_val = f32::from_le_bytes([
+                            row_slice[j * 4],
+                            row_slice[j * 4 + 1],
+                            row_slice[j * 4 + 2],
+                            row_slice[j * 4 + 3],
+                        ]);
+                        acc += w_val * x[j];
+                    }
+                    acc
+                };
                 out[i] = sum;
             }
             Ok(())
@@ -1379,9 +1499,20 @@ pub fn gemv(
                 crate::report_inference_liveness();
                 let row_slice = &w_bytes[i * row_stride_bytes..(i + 1) * row_stride_bytes];
                 let mut sum = 0.0f32;
-                for j in 0..cols {
+                let mut j = 0usize;
+                while j + 8 <= cols {
+                    let mut w_tmp = [0.0f32; 8];
+                    for k in 0..8 {
+                        let h = u16::from_le_bytes([row_slice[(j + k) * 2], row_slice[(j + k) * 2 + 1]]);
+                        w_tmp[k] = f16_to_f32(h);
+                    }
+                    sum += f32_dot(&w_tmp, &x[j..j + 8]);
+                    j += 8;
+                }
+                while j < cols {
                     let h = u16::from_le_bytes([row_slice[j * 2], row_slice[j * 2 + 1]]);
                     sum += f16_to_f32(h) * x[j];
+                    j += 1;
                 }
                 out[i] = sum;
             }
@@ -1729,11 +1860,16 @@ fn rms_inv_scale(x: &[f32], eps: f32) -> f32 {
         1e-6f64
     };
     let inv_max = 1.0f32 / max_abs;
-    let mut sum_sq = 0.0f32;
-    for &v in x.iter() {
-        let u = v * inv_max;
-        sum_sq += u * u;
-    }
+    let sum_sq = if max_abs < 1.0e18 {
+        f32_dot(x, x) * (inv_max * inv_max)
+    } else {
+        let mut s = 0.0f32;
+        for &v in x.iter() {
+            let u = v * inv_max;
+            s += u * u;
+        }
+        s
+    };
     let mean_sq_scaled = sum_sq / (dim as f32);
     let max_f64 = max_abs as f64;
     let scaled_eps = (safe_eps / (max_f64 * max_f64)) as f32;

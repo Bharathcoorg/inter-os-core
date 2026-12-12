@@ -1675,15 +1675,19 @@ pub fn run_acr_app_runtime() -> ! {
                                 }
                                 let _ = std::log("[acr-app-runtime] STATE: ArtifactDigestVerified");
 
-                                // Extract DEX bytes and parse
+                                // Extract DEX bytes and parse, dropping the raw APK archive buffer as soon
+                                // as extraction completes so multi-MB APKs do not overlap in userspace heap.
                                 let pkg_name = self_id.package_name();
                                 let mut primary_dex_bytes = alloc::vec::Vec::new();
                                 let mut parsed_apk: Option<interos_android_format::apk::ApkPackage> = None;
-                                if let Ok(apk) = interos_android_format::apk::ApkPackage::parse(&full_artifact) {
-                                    primary_dex_bytes = apk.classes_dex.clone();
+                                if let Ok(mut apk) = interos_android_format::apk::ApkPackage::parse(&full_artifact) {
+                                    drop(full_artifact);
+                                    primary_dex_bytes = core::mem::take(&mut apk.classes_dex);
                                     parsed_apk = Some(apk);
-                                } else if let Ok(_) = interos_android_format::dex::DexPackage::parse(&full_artifact) {
-                                    primary_dex_bytes.extend_from_slice(&full_artifact);
+                                } else if interos_android_format::dex::DexPackage::parse(&full_artifact).is_ok() {
+                                    primary_dex_bytes = full_artifact;
+                                } else {
+                                    drop(full_artifact);
                                 }
 
                                 if primary_dex_bytes.is_empty() {
@@ -1752,7 +1756,7 @@ pub fn run_acr_app_runtime() -> ! {
                                         }
                                     },
                                     None => match interos_acr::manager::resolve_entry_activity_for_artifact(
-                                        &full_artifact,
+                                        &primary_dex_bytes,
                                         &parsed_dexes,
                                         pkg_name,
                                     ) {
@@ -1776,15 +1780,9 @@ pub fn run_acr_app_runtime() -> ! {
                                     target_sdk,
                                     surface_id,
                                     memory_quota,
-                                    primary_dex_bytes.clone(),
+                                    primary_dex_bytes,
                                 );
 
-                                // WHY the VM is told what the application ships:
-                                // a class the application put in a later DEX file
-                                // is not in `classes.dex`, and a VM that knew
-                                // only the first file would report a lifecycle
-                                // method missing for an activity that is really
-                                // there.
                                 let primary_copy = parsed_dexes
                                     .first()
                                     .and_then(|dex| interos_android_format::dex::DexPackage::parse(&dex.raw).ok());
@@ -1807,12 +1805,12 @@ pub fn run_acr_app_runtime() -> ! {
                                         continue;
                                     }
                                 }
-                                if let Some(table) = parsed_apk.as_ref().and_then(|apk| apk.resource_table.clone()) {
-                                    inst.vm.set_resource_table(table.clone());
-                                    inst.resource_table = Some(table);
-                                }
-                                if let Some(apk) = parsed_apk.as_ref() {
-                                    inst.declared_activities = apk.manifest.activities.clone();
+                                if let Some(mut apk) = parsed_apk {
+                                    if let Some(table) = apk.resource_table.take() {
+                                        inst.vm.set_resource_table(table.clone());
+                                        inst.resource_table = Some(table);
+                                    }
+                                    inst.declared_activities = core::mem::take(&mut apk.manifest.activities);
                                     inst.declared_components = apk.manifest.declared_components();
                                     let _ = std::log(&alloc::format!(
                                         "[acr-app-runtime] STATE: ComponentsDeclared(services={}, receivers={}, providers={})",

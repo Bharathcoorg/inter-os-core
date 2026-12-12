@@ -530,6 +530,9 @@ impl VoicePlatform for KernelVoicePlatform {
     }
 
     fn whisper_provisioned(&self) -> bool {
+        if !whisper::WHISPER_FULL_GRAPH_IMPLEMENTED {
+            return false;
+        }
         whisper::vfs_whisper_provisioned()
     }
 
@@ -555,10 +558,17 @@ impl VoicePlatform for KernelVoicePlatform {
         flushed: bool,
         text_out: &mut [u8],
     ) -> Result<usize, u32> {
+        if !whisper::WHISPER_FULL_GRAPH_IMPLEMENTED {
+            let _ = (mel_frames, flushed, text_out);
+            return Err(STATUS_UNAVAILABLE);
+        }
         whisper::vfs_decode_whisper_mels(mel_frames, flushed, text_out)
     }
 
     fn kokoro_provisioned(&self) -> bool {
+        if !kokoro::KOKORO_FULL_GRAPH_IMPLEMENTED {
+            return false;
+        }
         kokoro::vfs_kokoro_provisioned()
     }
 
@@ -570,6 +580,13 @@ impl VoicePlatform for KernelVoicePlatform {
         mag_out: &mut [f32; KOKORO_ISTFT_FREQS],
         phase_out: &mut [f32; KOKORO_ISTFT_FREQS],
     ) -> Result<bool, u32> {
+        if frame_idx >= total_frames {
+            return Ok(false);
+        }
+        if !kokoro::KOKORO_FULL_GRAPH_IMPLEMENTED {
+            let _ = (text, mag_out, phase_out);
+            return Err(STATUS_UNAVAILABLE);
+        }
         kokoro::vfs_generate_kokoro_frame(text, frame_idx, total_frames, mag_out, phase_out)
     }
 
@@ -2665,5 +2682,101 @@ mod tests {
             Ok(0)
         );
         assert_eq!(ops.read_calls, 0);
+    }
+
+    #[test]
+    fn kernel_voice_platform_fails_closed_when_full_graphs_unimplemented() {
+        assert!(!kokoro::KOKORO_FULL_GRAPH_IMPLEMENTED);
+        assert!(!whisper::WHISPER_FULL_GRAPH_IMPLEMENTED);
+
+        let mut kernel_plat = KernelVoicePlatform;
+        assert!(!kernel_plat.kokoro_provisioned());
+        assert!(!kernel_plat.whisper_provisioned());
+
+        let mut text_out = [0xAAu8; 32];
+        assert_eq!(
+            kernel_plat.decode_whisper_mels(&[[1.0f32; WHISPER_N_MELS]; 4], true, &mut text_out),
+            Err(STATUS_UNAVAILABLE)
+        );
+        // Must not overwrite output buffer on fail-closed unavailable error.
+        assert!(text_out.iter().all(|&b| b == 0xAA));
+
+        let mut mag = [0.0f32; KOKORO_ISTFT_FREQS];
+        let mut phase = [0.0f32; KOKORO_ISTFT_FREQS];
+        assert_eq!(
+            kernel_plat.generate_kokoro_frame("hello", 0, 4, &mut mag, &mut phase),
+            Err(STATUS_UNAVAILABLE)
+        );
+        assert!(mag.iter().all(|&m| m == 0.0));
+        assert!(phase.iter().all(|&p| p == 0.0));
+    }
+
+    #[test]
+    fn ac97_capture_capability_checks_and_resampling_work_cleanly() {
+        let mut ops = FakeKernelCaptureOps::new(0x0002_0000_0040);
+        // Device absent -> capture_available is false and start fails with STATUS_UNAVAILABLE.
+        assert!(!kernel_capture_available_with(&ops));
+        assert_eq!(
+            kernel_start_capture_with(&mut ops, 0x0001_0000_0020, WHISPER_SAMPLE_RATE_HZ, 1),
+            Err(STATUS_UNAVAILABLE)
+        );
+        // Zero capability handle is rejected with STATUS_PERMISSION_DENIED before device check.
+        assert_eq!(
+            kernel_start_capture_with(&mut ops, 0, WHISPER_SAMPLE_RATE_HZ, 1),
+            Err(STATUS_PERMISSION_DENIED)
+        );
+        assert_eq!(
+            kernel_stop_capture_with(&mut ops, 0),
+            Err(STATUS_PERMISSION_DENIED)
+        );
+        let mut out = [0i16; 32];
+        assert_eq!(
+            kernel_read_capture_pcm16_with(&mut ops, 0, WHISPER_SAMPLE_RATE_HZ, 1, &mut out),
+            Err(STATUS_PERMISSION_DENIED)
+        );
+
+        // Device present -> open, read resampled 48 kHz -> 16 kHz mono, and close succeed.
+        ops.device_present = true;
+        assert!(kernel_capture_available_with(&ops));
+        assert_eq!(
+            kernel_start_capture_with(&mut ops, 0x0001_0000_0020, WHISPER_SAMPLE_RATE_HZ, 1),
+            Ok(())
+        );
+        assert!(ops.stream_open);
+
+        // Push 60 stereo frames at 48 kHz (L=1000, R=3000 -> mono=2000) -> 20 frames at 16 kHz.
+        let mut frames = alloc::vec::Vec::new();
+        for _ in 0..60 {
+            frames.push((1000i16, 3000i16));
+        }
+        ops.push_48k_stereo_frames(&frames);
+
+        let mut mono_16k = [0i16; 20];
+        let n = kernel_read_capture_pcm16_with(
+            &mut ops,
+            0x0001_0000_0020,
+            WHISPER_SAMPLE_RATE_HZ,
+            1,
+            &mut mono_16k,
+        )
+        .expect("read resampled 16 kHz mono PCM16");
+        assert_eq!(n, 20);
+        assert!(mono_16k.iter().all(|&s| (s - 2000).abs() <= 1));
+
+        // Direct 48 kHz stereo passthrough check.
+        let mut raw_stereo = [0u8; 8];
+        raw_stereo[0..2].copy_from_slice(&1234i16.to_le_bytes());
+        raw_stereo[2..4].copy_from_slice(&(-5678i16).to_le_bytes());
+        raw_stereo[4..6].copy_from_slice(&4321i16.to_le_bytes());
+        raw_stereo[6..8].copy_from_slice(&(-8765i16).to_le_bytes());
+        let mut stereo_out = [0i16; 4];
+        assert_eq!(
+            decode_48k_stereo_bytes_to_pcm16(&raw_stereo, AC97_NATIVE_SAMPLE_RATE_HZ, 2, &mut stereo_out),
+            4
+        );
+        assert_eq!(stereo_out, [1234, -5678, 4321, -8765]);
+
+        assert_eq!(kernel_stop_capture_with(&mut ops, 0x0001_0000_0020), Ok(()));
+        assert!(!ops.stream_open);
     }
 }

@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 Bharath B R <https://github.com/Bharathcoorg>
 
-//! Zero-allocation Kokoro-82M GGUF probe, PLBERT text encoder, and mmproj
-//! acoustic projection for InterOS `voiced`.
+//! Zero-allocation Kokoro-82M GGUF probe and partial PLBERT encoder for InterOS `voiced`.
 //!
 //! Strictly `#![no_std]` and zero heap allocation. Reads real GGUF v3 weights
 //! from `kokoro-82m.gguf` (`general.architecture = "kokoro"`, 22 F32 ALBERT
@@ -12,18 +11,35 @@
 //! Platform Truth Contract:
 //! - Missing, unreadable, or unverified GGUF artifacts fail closed with
 //!   `KokoroError::Unavailable` (mapped to `STATUS_UNAVAILABLE`).
-//! - `kokoro-82m.gguf` alone is the text-encoder half; synthesis requires both
-//!   the verified encoder and the verified `mmproj` decoder file.
-//! - Intermediate BiLSTM / AdaIN ResBlock stages of the 422-tensor StyleTTS2
-//!   decoder are currently condensed to `a.gen.bert_enc` + voice style
-//!   conditioning + `a.gen.dec.generator.conv_post` (`128 -> 22` = 11 mag +
-//!   11 phase bins) fed into `KokoroStreamSynthesizer`.
+//! - Implemented stages: GGUF v3 header/tensor probe (`probe_kokoro_encoder`,
+//!   `probe_kokoro_decoder`) and ALBERT text-encoder blocks (`encode_kokoro_tokens`).
+//! - Not yet implemented: phonemizer, duration/prosody predictor, BiLSTM,
+//!   AdaIN ResBlocks, and full iSTFT waveform decoder (`decode_kokoro_stft_frame`
+//!   only performs a condensed `a.gen.bert_enc` + `conv_post` center-tap probe).
+//! - Because the full StyleTTS2 synthesis graph is not implemented
+//!   (`KOKORO_FULL_GRAPH_IMPLEMENTED = false`), `vfs_kokoro_provisioned()`
+//!   returns `false` and `vfs_generate_kokoro_frame()` fails closed with
+//!   `STATUS_UNAVAILABLE`.
 
 use crate::gguf::{align_up, DEFAULT_ALIGNMENT, GGUF_MAGIC, MAX_TENSOR_ALIGNMENT};
 use crate::inference::{f16_to_f32, f32_exp, f32_sin, f32_sqrt, gelu_tanh};
 use crate::inference::speech::KOKORO_ISTFT_FREQS;
 #[cfg(target_os = "none")]
 use interos_std as std;
+
+/// Whether the complete Kokoro-82M speech synthesis graph is implemented.
+///
+/// Implemented: GGUF v3 probe (`probe_kokoro_encoder`, `probe_kokoro_decoder`)
+/// and ALBERT text-encoder blocks (`encode_kokoro_tokens`).
+/// Not yet implemented: phonemizer, duration/prosody predictor, BiLSTM,
+/// AdaIN ResBlocks, and full iSTFT waveform decoder.
+pub const KOKORO_FULL_GRAPH_IMPLEMENTED: bool = false;
+
+/// Returns `true` only when the full Kokoro-82M speech synthesis graph is implemented.
+#[inline]
+pub const fn supports_full_synthesis() -> bool {
+    KOKORO_FULL_GRAPH_IMPLEMENTED
+}
 
 /// Canonical VFS paths probed for the Kokoro-82M text encoder GGUF.
 pub const KOKORO_ENCODER_PATHS: &[&str] = &[
@@ -1220,6 +1236,7 @@ pub fn decode_kokoro_stft_frame<R: ByteReader>(
 
 /// Probes VFS on bare-metal InterOS for a verified Kokoro encoder + decoder GGUF pair.
 #[cfg(target_os = "none")]
+#[allow(dead_code)]
 pub fn probe_vfs_kokoro_pair() -> Option<(&'static str, KokoroEncoderSpec, &'static str, KokoroDecoderSpec)> {
     let mut enc = None;
     for &path in KOKORO_ENCODER_PATHS {
@@ -1241,9 +1258,13 @@ pub fn probe_vfs_kokoro_pair() -> Option<(&'static str, KokoroEncoderSpec, &'sta
     None
 }
 
-/// Returns `true` only when both a verified Kokoro encoder GGUF and its `mmproj`
-/// acoustic decoder GGUF are present and readable in VFS.
+/// Returns `true` only when the full Kokoro-82M synthesis graph is implemented
+/// AND both a verified Kokoro encoder GGUF and its `mmproj` acoustic decoder
+/// GGUF are present and readable in VFS.
 pub fn vfs_kokoro_provisioned() -> bool {
+    if !KOKORO_FULL_GRAPH_IMPLEMENTED {
+        return false;
+    }
     #[cfg(target_os = "none")]
     {
         probe_vfs_kokoro_pair().is_some()
@@ -1255,6 +1276,9 @@ pub fn vfs_kokoro_provisioned() -> bool {
 }
 
 /// Synthesizes one Kokoro iSTFT frame from verified VFS GGUF weights on bare-metal InterOS.
+///
+/// Fails closed with `Err(STATUS_UNAVAILABLE)` while `KOKORO_FULL_GRAPH_IMPLEMENTED`
+/// is `false`.
 pub fn vfs_generate_kokoro_frame(
     text: &str,
     frame_idx: usize,
@@ -1264,6 +1288,10 @@ pub fn vfs_generate_kokoro_frame(
 ) -> Result<bool, u32> {
     if frame_idx >= total_frames {
         return Ok(false);
+    }
+    if !KOKORO_FULL_GRAPH_IMPLEMENTED {
+        let _ = (text, mag_out, phase_out);
+        return Err(interos_std::audio::STATUS_UNAVAILABLE);
     }
     #[cfg(target_os = "none")]
     {
@@ -1374,7 +1402,25 @@ mod tests {
     }
 
     #[test]
-    fn kokoro_real_gguf_weights_probe_encode_and_synthesize_pcm16() {
+    fn kokoro_fails_closed_when_full_graph_unimplemented() {
+        assert!(!KOKORO_FULL_GRAPH_IMPLEMENTED);
+        assert!(!supports_full_synthesis());
+        assert!(!vfs_kokoro_provisioned());
+
+        let mut mag = [0.0f32; KOKORO_ISTFT_FREQS];
+        let mut phase = [0.0f32; KOKORO_ISTFT_FREQS];
+        assert_eq!(
+            vfs_generate_kokoro_frame("hello", 0, 4, &mut mag, &mut phase),
+            Err(interos_std::audio::STATUS_UNAVAILABLE)
+        );
+        assert_eq!(
+            vfs_generate_kokoro_frame("hello", 4, 4, &mut mag, &mut phase),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn partial_encoder_probe_real_gguf_weights() {
         let Some(enc_path) = resolve_depot_model("kokoro-82m.gguf") else {
             return;
         };
@@ -1413,7 +1459,8 @@ mod tests {
             .sum();
         assert!(diff > 0.5, "distinct tokens must yield distinct hidden states, diff={diff}");
 
-        // If the paired mmproj decoder is also in models/, verify real decoder projection + iSTFT PCM16.
+        // If the paired mmproj decoder is also in models/, verify the partial
+        // projection probe + iSTFT helper (not full StyleTTS2 speech synthesis).
         if let Some(dec_path) = resolve_depot_model("mmproj-Kokoro-82M-F16.gguf") {
             let mut dec_reader =
                 HostFileReader(host_std::fs::File::open(&dec_path).expect("open mmproj-Kokoro-82M-F16.gguf"));
