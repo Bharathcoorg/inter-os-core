@@ -1274,6 +1274,17 @@ impl Vfs {
         Ok(n)
     }
 
+    pub fn file_size_by_path(&self, path: &str) -> Result<usize, FsError> {
+        let inode_id = self.path_to_inode.get(path).copied().ok_or(FsError::FileNotFound)?;
+        let inode = self.inodes.get(&inode_id).ok_or(FsError::FileNotFound)?;
+        protected_read_gate(inode)?;
+        Ok(if inode.block_backed {
+            inode.size
+        } else {
+            inode.data.len()
+        })
+    }
+
     pub fn read_file_by_path(&self, path: &str, out: &mut [u8]) -> Result<usize, FsError> {
         let inode_id = self.path_to_inode.get(path).copied().ok_or(FsError::FileNotFound)?;
         let inode = self.inodes.get(&inode_id).ok_or(FsError::FileNotFound)?;

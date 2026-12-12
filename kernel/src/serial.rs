@@ -1082,6 +1082,74 @@ fn handle_rapp_command(s: &str) -> bool {
         return true;
     }
 
+    if verb.eq_ignore_ascii_case("APK_STAGE_VFS") {
+        let Some(id) = parts.next() else { return true; };
+        let Some(vfs_path) = parts.next() else { return true; };
+        if id.is_empty() || id.len() > 128 || !vfs_path.starts_with('/') {
+            serial_println!("[APK_HOST] REJECT invalid package dimensions");
+            return true;
+        }
+        let mut len_opt: Option<usize> = None;
+        for _ in 0..100_000 {
+            if let Some(vfs) = crate::fs::vfs::VFS.try_lock() {
+                len_opt = vfs.file_size_by_path(vfs_path).ok();
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        let Some(len) = len_opt.filter(|&sz| sz > 0 && sz <= crate::package::store::MAX_RUNTIME_ARTIFACT_SIZE) else {
+            serial_println!("[APK_HOST] REJECT vfs read failed for {}", vfs_path);
+            return true;
+        };
+        let handle = {
+            let mut store = crate::package::store::CANDIDATE_ARTIFACT_STORE.lock();
+            let Ok(h) = store.allocate_session(id, len) else {
+                serial_println!("[APK_HOST] REJECT candidate session allocation failed");
+                return true;
+            };
+            if store.reserve_session_exact(h, len).is_err() {
+                serial_println!("[APK_HOST] REJECT candidate session reserve failed");
+                return true;
+            }
+            h
+        };
+        let mut offset = 0usize;
+        let mut chunk_buf = alloc::vec![0u8; 65536];
+        while offset < len {
+            let want = core::cmp::min(chunk_buf.len(), len - offset);
+            let mut read_res: Option<Result<usize, ()>> = None;
+            for _ in 0..100_000 {
+                if let Some(vfs) = crate::fs::vfs::VFS.try_lock() {
+                    read_res = Some(vfs.read_file_range(vfs_path, offset, &mut chunk_buf[..want]).map_err(|_| ()));
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            let Ok(n) = read_res.unwrap_or(Err(())) else {
+                serial_println!("[APK_HOST] REJECT vfs read failed for {}", vfs_path);
+                return true;
+            };
+            if n == 0 {
+                break;
+            }
+            if crate::package::store::CANDIDATE_ARTIFACT_STORE
+                .lock()
+                .append_chunk(handle, &chunk_buf[..n])
+                .is_err()
+            {
+                serial_println!("[APK_HOST] REJECT chunk append failed");
+                return true;
+            }
+            offset += n;
+        }
+        if offset != len {
+            serial_println!("[APK_HOST] REJECT incomplete vfs read for {}", vfs_path);
+            return true;
+        }
+        serial_println!("[APK_HOST] READY package={} bytes={} handle={}", id, len, handle);
+        return true;
+    }
+
     if verb.eq_ignore_ascii_case("APK_STAGE_CHUNK") {
         let Some(handle) = parts.next().and_then(|v| v.parse::<u32>().ok()) else { return true; };
         let Some(offset) = parts.next().and_then(|v| v.parse::<usize>().ok()) else { return true; };

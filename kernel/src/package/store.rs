@@ -311,6 +311,13 @@ impl CandidateArtifactStore {
         Ok(h)
     }
 
+    /// Pre-reserves exact backing storage for a trusted/VFS-staged candidate session
+    /// so large payloads do not power-of-two double past the kernel heap limit.
+    pub fn reserve_session_exact(&mut self, handle: u32, len: usize) -> Result<(), ()> {
+        let cand = self.candidates.iter_mut().find(|c| c.handle == handle).ok_or(())?;
+        cand.bytes.try_reserve_exact(len).map_err(|_| ())
+    }
+
     /// Appends a raw chunk to an existing candidate staging session.
     pub fn append_chunk(&mut self, handle: u32, chunk: &[u8]) -> Result<(), ()> {
         let pos = self.candidates.iter().position(|c| c.handle == handle).ok_or(())?;
