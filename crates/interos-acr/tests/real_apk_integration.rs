@@ -920,3 +920,110 @@ fn universal_signed_ui_apk_lifecycle_render_and_fail_closed_tamper() {
     let cmds = app.render_to_surface(&mut fb, 320, 480);
     assert!(cmds > 0, "rendered UI APK must emit draw commands");
 }
+
+#[test]
+fn strict_real_apk_touch_rendering_and_sandbox_file_isolation() {
+    let apk_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("emulator")
+        .join("data")
+        .join("apps")
+        .join("fossify_file_manager.apk");
+    if !apk_path.exists() {
+        eprintln!("SKIPPED strict_real_apk_touch_rendering_and_sandbox_file_isolation: {:?} absent", apk_path);
+        return;
+    }
+
+    let bytes = std::fs::read(&apk_path).expect("read fossify_file_manager.apk");
+    let mut manager = AcrManager::new();
+    let pid = manager
+        .install_and_launch(&bytes, 9050, 64 * 1024 * 1024)
+        .expect("authorized install_and_launch must succeed for signed APK");
+
+    {
+        let app = manager.apps.get_mut(&pid).expect("launched app instance");
+        assert_eq!(app.activity_state, ActivityLifecycleState::Resumed);
+        let root = app.root_view.as_mut().expect("launched APK must have root_view");
+        root.measure(
+            interos_acr::view::MeasureSpec::make(720, interos_acr::view::MeasureMode::Exactly),
+            interos_acr::view::MeasureSpec::make(1440, interos_acr::view::MeasureMode::Exactly),
+        );
+        root.layout(0, 0, 720, 1440);
+        let mut fb = vec![0u32; 720 * 1440];
+        let cmds = app.render_to_surface(&mut fb, 720, 1440);
+        assert!(cmds > 0, "initial render must emit draw commands");
+    }
+
+    // Dispatch Down -> Move -> Up touch sequence through AcrManager
+    let down = interos_acr::view::MotionEvent {
+        action: interos_acr::view::MotionAction::Down,
+        x: 360,
+        y: 320,
+        timestamp_ms: 100,
+    };
+    let mv = interos_acr::view::MotionEvent {
+        action: interos_acr::view::MotionAction::Move,
+        x: 360,
+        y: 360,
+        timestamp_ms: 116,
+    };
+    let up = interos_acr::view::MotionEvent {
+        action: interos_acr::view::MotionAction::Up,
+        x: 360,
+        y: 360,
+        timestamp_ms: 132,
+    };
+    let _ = manager
+        .dispatch_touch_checked(pid, &down)
+        .expect("Down touch must execute without VM error");
+    let _ = manager
+        .dispatch_touch_checked(pid, &mv)
+        .expect("Move touch must execute without VM error");
+    let _ = manager
+        .dispatch_touch_checked(pid, &up)
+        .expect("Up touch must execute without VM error");
+
+    let app = manager.apps.get_mut(&pid).expect("launched app still alive after touch");
+    let mut fb2 = vec![0u32; 720 * 1440];
+    let cmds2 = app.render_to_surface(&mut fb2, 720, 1440);
+    assert!(cmds2 > 0, "post-touch render must emit draw commands");
+
+    // Verify isolated persistent sandbox file operations & cross-app denial
+    let owner_uid = app.uid;
+    let owner = interos_acr::vfs::AndroidCaller::app(owner_uid, "org.fossify.filemanager", Vec::new());
+    let foreign = interos_acr::vfs::AndroidCaller::app(owner_uid + 1, "com.foreign.probe", Vec::new());
+    let own_file = "/data/data/org.fossify.filemanager/files/e2e_probe.txt";
+    let payload = b"interos-acr-sandbox-persisted-v1";
+
+    let snapshot = {
+        let mut fs = interos_acr::vfs::AndroidSandboxFs::empty();
+        fs.populate_defaults();
+        fs.provision_app_sandbox("org.fossify.filemanager");
+        fs.provision_app_sandbox("com.foreign.probe");
+        fs.open_write_as(&owner, own_file, payload)
+            .expect("owner sandbox write must succeed");
+        assert_eq!(
+            fs.open_read_as(&owner, own_file).expect("owner sandbox read"),
+            payload
+        );
+        assert!(
+            fs.open_read_as(&foreign, own_file).is_err(),
+            "foreign app must be denied read of another app's private file"
+        );
+        assert!(
+            fs.open_write_as(&owner, "/data/data/org.fossify.filemanager/files/../../com.foreign.probe/files/pwn", b"x").is_err(),
+            "path traversal out of app sandbox must be rejected"
+        );
+        fs.export_snapshot()
+    };
+
+    let mut restored = interos_acr::vfs::AndroidSandboxFs::empty();
+    restored
+        .restore_snapshot(&snapshot)
+        .expect("sandbox VFS snapshot must restore cleanly");
+    assert_eq!(
+        restored.open_read_as(&owner, own_file).expect("persisted file survives snapshot"),
+        payload
+    );
+}
