@@ -69,6 +69,7 @@ const EMBEDDED_USER_IMAGES: &[&str] = &[
     "updated",
     "searchd",
     "agentd",
+    "voiced",
     "acrd",
     "acr-app-runtime",
 ];

@@ -112,6 +112,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "voiced"
+path = "src/bin/voiced.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "keystored"
 path = "src/bin/keystored.rs"
 test = false

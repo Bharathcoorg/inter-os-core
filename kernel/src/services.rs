@@ -98,11 +98,12 @@ const BASE_SERVICES: [ServiceId; 11] = [
 /// keystore, so a profile that starts them without the key custody service
 /// would start two daemons that can never open their own stores. The set is
 /// therefore closed under the dependency edges the descriptors declare.
-const AI_SERVICES: [ServiceId; 4] = [
+const AI_SERVICES: [ServiceId; 5] = [
     ServiceId::Inference,
     ServiceId::Keystore,
     ServiceId::Search,
     ServiceId::Agent,
+    ServiceId::Voice,
 ];
 
 /// The service set a profile registers, derived rather than restated so the
@@ -2139,15 +2140,15 @@ mod tests {
     }
 
     #[test]
-    fn boot_profiles_include_audio_and_keep_voice_out_of_always_on_sets() {
+    fn boot_profiles_include_audio_and_scope_voice_to_agents_profile() {
         let base = declared_services(BootProfile::OsOnly);
         let agents = declared_services(BootProfile::Agents);
 
         assert!(base.contains(&ServiceId::Audio));
         assert!(agents.contains(&ServiceId::Audio));
         assert!(!base.contains(&ServiceId::Voice));
-        assert!(!AI_SERVICES.contains(&ServiceId::Voice));
-        assert!(!agents.contains(&ServiceId::Voice));
+        assert!(AI_SERVICES.contains(&ServiceId::Voice));
+        assert!(agents.contains(&ServiceId::Voice));
     }
 
     #[test]

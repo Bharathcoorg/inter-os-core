@@ -42,7 +42,7 @@ ARCH_TARGET_MAP = {
 
 SERVICES = [
     "displayd", "inputd", "storaged", "netd", "powerd",
-    "modemd", "audiod", "camerad", "sensord", "aid",
+    "modemd", "audiod", "camerad", "sensord", "aid", "voiced",
     "keystored", "updated", "searchd", "agentd", "acrd", "acr-app-runtime"
 ]
 

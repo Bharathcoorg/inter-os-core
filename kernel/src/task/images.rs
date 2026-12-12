@@ -45,6 +45,7 @@ pub static KEYSTORED_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DI
 pub static UPDATED_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/x86_64-unknown-none/debug/updated"));
 pub static SEARCHD_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/x86_64-unknown-none/debug/searchd"));
 pub static AGENTD_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/x86_64-unknown-none/debug/agentd"));
+pub static VOICED_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/x86_64-unknown-none/debug/voiced"));
 pub static ACRD_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/x86_64-unknown-none/debug/acrd"));
 pub static ACR_APP_RUNTIME_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/x86_64-unknown-none/debug/acr-app-runtime"));
 
@@ -70,6 +71,7 @@ pub fn service_image(service_id: u8) -> Option<UserImage> {
         12 => UserImage { name: "aid", elf: AID_ELF },
         13 => UserImage { name: "searchd", elf: SEARCHD_ELF },
         14 => UserImage { name: "agentd", elf: AGENTD_ELF },
+        15 => UserImage { name: "voiced", elf: VOICED_ELF },
         16 => UserImage { name: "keystored", elf: KEYSTORED_ELF },
         17 => UserImage { name: "updated", elf: UPDATED_ELF },
         _ => return None,
@@ -109,6 +111,7 @@ pub static ALL_USER_IMAGES: &[UserImage] = &[
     UserImage { name: "updated", elf: UPDATED_ELF },
     UserImage { name: "searchd", elf: SEARCHD_ELF },
     UserImage { name: "agentd", elf: AGENTD_ELF },
+    UserImage { name: "voiced", elf: VOICED_ELF },
     UserImage { name: "acrd", elf: ACRD_ELF },
     UserImage { name: "acr-app-runtime", elf: ACR_APP_RUNTIME_ELF },
 ];

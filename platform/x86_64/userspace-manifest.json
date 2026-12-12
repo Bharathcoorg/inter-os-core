@@ -61,6 +61,11 @@
       "manifest": "userspace/system-service/Cargo.toml"
     },
     {
+      "name": "voiced",
+      "kind": "system-service",
+      "manifest": "userspace/system-service/Cargo.toml"
+    },
+    {
       "name": "keystored",
       "kind": "system-service",
       "manifest": "userspace/system-service/Cargo.toml"

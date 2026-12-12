@@ -22,11 +22,12 @@ AI_SERVICES = {"ServiceId::Inference", "ServiceId::Search", "ServiceId::Agent",
 # The AI service set the agents tier is supposed to add to the OS tier.
 #
 # WHY this is the whole set and not the inference daemon alone: the semantic
-# search, companion and key-custody daemons are declared by the same tier that
-# declares the inference daemon, and a tier that starts one without the others
-# leaves a request with no peer to answer it.
+# search, companion, voice and key-custody daemons are declared by the same tier
+# that declares the inference daemon, and a tier that starts one without the
+# others leaves a request with no peer to answer it.
 EXPECTED_AI_SERVICES = {"ServiceId::Inference", "ServiceId::Search",
-                        "ServiceId::Agent", "ServiceId::Keystore"}
+                        "ServiceId::Agent", "ServiceId::Voice",
+                        "ServiceId::Keystore"}
 
 
 def _fn_body(source: str, signature: str) -> str:
