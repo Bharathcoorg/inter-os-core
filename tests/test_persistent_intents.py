@@ -43,7 +43,8 @@ def test_persisted_intent_restoration_contract():
     assert "pub fn restore_persisted_rapp_intents" in mod_rs, "restore_persisted_rapp_intents function missing"
     assert "PACKAGE_REGISTRY.lock()" in mod_rs, "active registry query missing"
     assert "PACKAGE_BLOB_STORE.lock()" in mod_rs, "blob store lookup missing"
-    assert "parse_rapp(&blob.bytes)" in mod_rs, "cryptographic verification before intent restoration missing"
+    assert "blob.read_all_verified()" in mod_rs, "verified payload read missing"
+    assert "parse_rapp(&blob_bytes)" in mod_rs, "cryptographic verification before intent restoration missing"
     assert "INTENT_REGISTRY" in mod_rs, "intent registration missing"
 
 

@@ -86,5 +86,5 @@ def test_honest_api_level_and_verity_padding_id():
     assert "pub const SIG_ALGO_ECDSA_WITH_SHA256: u32 = 0x0201;" in signing_rs
 
     bionic_rs = read_source("crates/interos-acr/src/bionic.rs")
-    assert '"ro.build.version.sdk" => Some("28")' in bionic_rs
-    assert '"ro.build.version.release" => Some("9")' in bionic_rs
+    assert '"ro.build.version.sdk" => Some("34")' in bionic_rs
+    assert '"ro.build.version.release" => Some("14")' in bionic_rs

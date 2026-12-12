@@ -276,7 +276,7 @@ def test_multidex_signing_native_libs_and_pseudo_payloads(tmp_path: pathlib.Path
         class_descriptors=[
             "Lcom/example/App;",
             "Landroid/app/Activity;",
-            "Landroid/graphics/Canvas;",
+            "Landroid/hardware/camera2/CameraDevice;",
             "Landroidx/recyclerview/widget/RecyclerView;",
             "Lkotlin/coroutines/Continuation;",
         ],
@@ -334,7 +334,7 @@ def test_multidex_signing_native_libs_and_pseudo_payloads(tmp_path: pathlib.Path
     missing_names = [
         c["class"] for c in rep["aosp_open_api_coverage"]["top_missing_classes"]
     ]
-    assert "android.graphics.Canvas" in missing_names
+    assert "android.hardware.camera2.CameraDevice" in missing_names
     assert "java.nio.ByteBuffer" in missing_names
     assert rep["bundled_library_namespaces"]["androidx.*"] == 1
     assert rep["bundled_library_namespaces"]["kotlin.*"] == 1
@@ -809,7 +809,7 @@ def test_dex_proto_ids_signatures_and_invoked_methods(tmp_path: pathlib.Path):
         "Ljava/lang/String;",
         "I",
         "Landroid/content/SharedPreferences;",
-        "Landroid/graphics/Canvas;",
+        "Landroid/hardware/camera2/CameraDevice;",
         "V",
     ]
     # Protos:
@@ -825,14 +825,14 @@ def test_dex_proto_ids_signatures_and_invoked_methods(tmp_path: pathlib.Path):
     # 0: Lcom/example/App;-><init>()V  (declared/not invoked)
     # 1: Landroid/app/Activity;->onCreate(Landroid/os/Bundle;)V  (invoked 1x, implemented in ACR)
     # 2: Landroid/content/Context;->getSharedPreferences(Ljava/lang/String;I)Landroid/content/SharedPreferences; (invoked 1x, implemented in ACR)
-    # 3: Landroid/graphics/Canvas;->translate()V  (invoked 2x, missing in ACR)
-    # 4: Landroid/graphics/Canvas;->save()V  (ONLY declared in method_ids, NEVER invoked!)
+    # 3: Landroid/hardware/camera2/CameraDevice;->close()V  (invoked 2x, missing in ACR)
+    # 4: Landroid/hardware/camera2/CameraDevice;->getId()V  (ONLY declared in method_ids, NEVER invoked!)
     method_refs = [
         (0, 0, "<init>"),
         (1, 1, "onCreate"),
         (3, 2, "getSharedPreferences"),
-        (7, 0, "translate"),
-        (7, 0, "save"),
+        (7, 0, "close"),
+        (7, 0, "getId"),
     ]
     # Bytecode: invoke-super m1, invoke-virtual m2, invoke-virtual m3 (twice), return-void
     insns = [
@@ -849,12 +849,12 @@ def test_dex_proto_ids_signatures_and_invoked_methods(tmp_path: pathlib.Path):
         "Lcom/example/App;-><init>()V",
         "Landroid/app/Activity;->onCreate(Landroid/os/Bundle;)V",
         "Landroid/content/Context;->getSharedPreferences(Ljava/lang/String;I)Landroid/content/SharedPreferences;",
-        "Landroid/graphics/Canvas;->translate()V",
-        "Landroid/graphics/Canvas;->save()V",
+        "Landroid/hardware/camera2/CameraDevice;->close()V",
+        "Landroid/hardware/camera2/CameraDevice;->getId()V",
     ]
-    # save() was declared in method_ids but NEVER invoked!
-    assert "Landroid/graphics/Canvas;->save()V" not in parsed["invoked_method_counts"]
-    assert parsed["invoked_method_counts"]["Landroid/graphics/Canvas;->translate()V"] == 2
+    # getId() was declared in method_ids but NEVER invoked!
+    assert "Landroid/hardware/camera2/CameraDevice;->getId()V" not in parsed["invoked_method_counts"]
+    assert parsed["invoked_method_counts"]["Landroid/hardware/camera2/CameraDevice;->close()V"] == 2
 
     apk1 = build_apk(tmp_path / "app1.apk", {"classes.dex": dex1})
     apk2 = build_apk(tmp_path / "app2.apk", {"classes.dex": dex1})
@@ -864,13 +864,13 @@ def test_dex_proto_ids_signatures_and_invoked_methods(tmp_path: pathlib.Path):
     cov = rep1["aosp_open_api_coverage"]
     assert "android.app.Activity" in cov["implemented_framework_classes"]
     assert "android.content.Context" in cov["implemented_framework_classes"]
-    assert "android.graphics.Canvas" in cov["missing_framework_classes"]
+    assert "android.hardware.camera2.CameraDevice" in cov["missing_framework_classes"]
 
     inv = rep1["invoked_external_methods"]
     assert inv["open_api_invoked_signatures"] == 3
     assert inv["implemented_in_acr_signatures"] == 2
     assert inv["missing_from_acr_signatures"] == 1
-    assert inv["top_missing_signatures"][0]["signature"] == "Landroid/graphics/Canvas;->translate()V"
+    assert inv["top_missing_signatures"][0]["signature"] == "Landroid/hardware/camera2/CameraDevice;->close()V"
     assert inv["top_missing_signatures"][0]["call_sites"] == 2
 
     # Cross-corpus summary ranks by APKs affected & call sites and warns about opcodes
@@ -880,7 +880,7 @@ def test_dex_proto_ids_signatures_and_invoked_methods(tmp_path: pathlib.Path):
     txt = audit.format_human_report(res)
     assert "Cross-Corpus Gap Summary" in txt
     assert "does NOT imply API/runtime compatibility" in txt
-    assert "Landroid/graphics/Canvas;->translate()V: 2/2 APKs, 4 call sites" in txt
+    assert "Landroid/hardware/camera2/CameraDevice;->close()V: 2/2 APKs, 4 call sites" in txt
 
 
 def test_cli_json_output_and_directory_scan(tmp_path: pathlib.Path):
