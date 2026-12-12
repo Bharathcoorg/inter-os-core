@@ -1844,8 +1844,11 @@ pub fn run_acr_app_runtime() -> ! {
                                         let _ = std::log("[acr-app-runtime] STATE: ActivityStarted");
                                         let _ = std::log("[acr-app-runtime] STATE: ActivityResumed");
                                     }
-                                    Err(_) => {
-                                        let _ = std::log("[acr-app-runtime] STATE: Failed(OnCreateFailed) - VM invocation returned error");
+                                    Err(err) => {
+                                        let _ = std::log(&alloc::format!(
+                                            "[acr-app-runtime] STATE: Failed(OnCreateFailed) - {:?}",
+                                            err
+                                        ));
                                         continue;
                                     }
                                 }

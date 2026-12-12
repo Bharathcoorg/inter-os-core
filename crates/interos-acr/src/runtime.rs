@@ -1340,6 +1340,35 @@ pub enum ViewKind {
     ListView,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanvasTransformState {
+    pub translate_x_bits: u32,
+    pub translate_y_bits: u32,
+    pub scale_x_bits: u32,
+    pub scale_y_bits: u32,
+    pub clip_left_bits: u32,
+    pub clip_top_bits: u32,
+    pub clip_right_bits: u32,
+    pub clip_bottom_bits: u32,
+    pub has_clip: bool,
+}
+
+impl Default for CanvasTransformState {
+    fn default() -> Self {
+        Self {
+            translate_x_bits: 0,
+            translate_y_bits: 0,
+            scale_x_bits: 1.0f32.to_bits(),
+            scale_y_bits: 1.0f32.to_bits(),
+            clip_left_bits: 0,
+            clip_top_bits: 0,
+            clip_right_bits: 0,
+            clip_bottom_bits: 0,
+            has_clip: false,
+        }
+    }
+}
+
 /// VM-managed payload for stateful Java and Android objects.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ObjectPayload {
@@ -1349,6 +1378,8 @@ pub enum ObjectPayload {
     BoxedBoolean(bool),
     BoxedInteger(i32),
     BoxedLong(i64),
+    BoxedFloat(u32),
+    BoxedDouble(u64),
     Class { descriptor: String },
     /// Application-owned view node recorded by the VM view model.
     View {
@@ -1413,6 +1444,11 @@ pub enum ObjectPayload {
     Throwable {
         message: Option<String>,
         cause_id: Option<u32>,
+        suppressed: Vec<u32>,
+    },
+    Canvas {
+        current: CanvasTransformState,
+        save_stack: Vec<CanvasTransformState>,
     },
     ArrayAdapter {
         items: Vec<String>,
@@ -1756,7 +1792,13 @@ impl DalvikObject {
             "Ljava/lang/StringBuilder;" => ObjectPayload::StringBuilder(String::new()),
             "Ljava/lang/Integer;" => ObjectPayload::BoxedInteger(0),
             "Ljava/lang/Long;" => ObjectPayload::BoxedLong(0),
+            "Ljava/lang/Float;" => ObjectPayload::BoxedFloat(0),
+            "Ljava/lang/Double;" => ObjectPayload::BoxedDouble(0),
             "Ljava/lang/Boolean;" => ObjectPayload::BoxedBoolean(false),
+            "Landroid/graphics/Canvas;" => ObjectPayload::Canvas {
+                current: CanvasTransformState::default(),
+                save_stack: Vec::new(),
+            },
             "Ljava/lang/Class;" => ObjectPayload::Class { descriptor: String::new() },
             "Ljava/util/ArrayList;"
             | "Ljava/util/ArrayDeque;"
@@ -1860,7 +1902,11 @@ impl DalvikObject {
                 cancelled: false,
             },
             desc if desc.contains("Exception") || desc.contains("Throwable") || desc.contains("Error") => {
-                ObjectPayload::Throwable { message: None, cause_id: None }
+                ObjectPayload::Throwable {
+                    message: None,
+                    cause_id: None,
+                    suppressed: Vec::new(),
+                }
             }
             _ => ObjectPayload::None,
         };
@@ -1994,6 +2040,11 @@ const FIELD_DRAWABLE_COLOR: u16 = 0xFFB8;
 const FIELD_WIC_BEHAVIOR: u16 = 0xFFB9;
 const FIELD_WIC_APPEARANCE: u16 = 0xFFBA;
 const FIELD_WINDOW_INSETS_CONTROLLER: u16 = 0xFFBB;
+const FIELD_VIEW_HAS_LAYOUT: u16 = 0xFFB7;
+const FIELD_VIEW_LEFT: u16 = 0xFFB8;
+const FIELD_VIEW_TOP: u16 = 0xFFB9;
+const FIELD_VIEW_RIGHT: u16 = 0xFFBA;
+const FIELD_VIEW_BOTTOM: u16 = 0xFFBB;
 const FIELD_VIEW_MEASURED_W: u16 = 0xFFBC;
 const FIELD_VIEW_MEASURED_H: u16 = 0xFFBD;
 const FIELD_VIEW_DRAWABLE: u16 = 0xFFBE;
@@ -3466,7 +3517,7 @@ impl DalvikVmState {
     pub fn describe_exception(&self, ex_id: u32) -> Option<(String, Option<String>, Option<u32>)> {
         let obj = self.get_object(ex_id).ok()?;
         let (message, cause_id) = match &obj.payload {
-            ObjectPayload::Throwable { message, cause_id } => (message.clone(), *cause_id),
+            ObjectPayload::Throwable { message, cause_id, .. } => (message.clone(), *cause_id),
             _ => (None, None),
         };
         Some((obj.class_descriptor.clone(), message, cause_id))
@@ -4479,9 +4530,16 @@ impl DalvikVmState {
                             queue.push(*looper_id);
                         }
                     }
-                    ObjectPayload::Throwable { cause_id: Some(cause), .. } => {
-                        if *cause > 0 && *cause < self.next_object_id && marked.insert(*cause) {
-                            queue.push(*cause);
+                    ObjectPayload::Throwable { cause_id, suppressed, .. } => {
+                        if let Some(cause) = cause_id {
+                            if *cause > 0 && *cause < self.next_object_id && marked.insert(*cause) {
+                                queue.push(*cause);
+                            }
+                        }
+                        for &sup in suppressed {
+                            if sup > 0 && sup < self.next_object_id && marked.insert(sup) {
+                                queue.push(sup);
+                            }
                         }
                     }
                     ObjectPayload::View { children, .. } => {
@@ -4696,6 +4754,7 @@ impl DalvikVmState {
                 obj.payload = ObjectPayload::Throwable {
                     message: msg.map(String::from),
                     cause_id: None,
+                    suppressed: Vec::new(),
                 };
             }
             DalvikVmError::UnhandledException(obj_id)
@@ -5068,6 +5127,7 @@ impl DalvikVmState {
                     obj.payload = ObjectPayload::Throwable {
                         message: message.map(String::from),
                         cause_id: None,
+                        suppressed: Vec::new(),
                     };
                 }
                 DalvikVmError::UnhandledException(ex_id)
@@ -7080,6 +7140,10 @@ impl DalvikVmState {
                 | "getMeasuredHeight"
                 | "getWidth"
                 | "getHeight"
+                | "getLeft"
+                | "getTop"
+                | "getRight"
+                | "getBottom"
                 | "layout"
                 | "forceLayout" => {
                     match method_name {
@@ -7123,12 +7187,63 @@ impl DalvikVmState {
                             self.last_return_string = None;
                             Ok(Some(0))
                         }
+                        "layout" => {
+                            if receiver == 0 {
+                                return Err(self.throw_npe(Some("Null receiver in View.layout")));
+                            }
+                            let l = arg_values.get(1).copied().unwrap_or(0);
+                            let t = arg_values.get(2).copied().unwrap_or(0);
+                            let r = arg_values.get(3).copied().unwrap_or(0);
+                            let b = arg_values.get(4).copied().unwrap_or(0);
+                            if let Ok(o) = self.get_object_mut(receiver) {
+                                o.set_field(FIELD_VIEW_HAS_LAYOUT, 1);
+                                o.set_field(FIELD_VIEW_LEFT, l);
+                                o.set_field(FIELD_VIEW_TOP, t);
+                                o.set_field(FIELD_VIEW_RIGHT, r);
+                                o.set_field(FIELD_VIEW_BOTTOM, b);
+                            }
+                            self.last_return_value = 0;
+                            self.last_return_string = None;
+                            Ok(Some(0))
+                        }
+                        "getLeft" => {
+                            let v = self.get_object(receiver).ok().map(|o| o.get_field(FIELD_VIEW_LEFT)).unwrap_or(0);
+                            self.last_return_value = v;
+                            self.last_return_string = None;
+                            Ok(Some(v))
+                        }
+                        "getTop" => {
+                            let v = self.get_object(receiver).ok().map(|o| o.get_field(FIELD_VIEW_TOP)).unwrap_or(0);
+                            self.last_return_value = v;
+                            self.last_return_string = None;
+                            Ok(Some(v))
+                        }
+                        "getRight" => {
+                            let v = self.get_object(receiver).ok().map(|o| o.get_field(FIELD_VIEW_RIGHT)).unwrap_or(0);
+                            self.last_return_value = v;
+                            self.last_return_string = None;
+                            Ok(Some(v))
+                        }
+                        "getBottom" => {
+                            let v = self.get_object(receiver).ok().map(|o| o.get_field(FIELD_VIEW_BOTTOM)).unwrap_or(0);
+                            self.last_return_value = v;
+                            self.last_return_string = None;
+                            Ok(Some(v))
+                        }
                         "getMeasuredWidth" | "getWidth" => {
                             let w = self
                                 .get_object(receiver)
                                 .ok()
-                                .map(|o| o.get_field(FIELD_VIEW_MEASURED_W))
-                                .filter(|&v| v != 0)
+                                .map(|o| {
+                                    if method_name == "getWidth" && o.get_field(FIELD_VIEW_HAS_LAYOUT) != 0 {
+                                        (o.get_field(FIELD_VIEW_RIGHT) as i32)
+                                            .wrapping_sub(o.get_field(FIELD_VIEW_LEFT) as i32)
+                                            as u32
+                                    } else {
+                                        let mw = o.get_field(FIELD_VIEW_MEASURED_W);
+                                        if mw != 0 { mw } else { 48 }
+                                    }
+                                })
                                 .unwrap_or(48);
                             self.last_return_value = w;
                             self.last_return_string = None;
@@ -7138,8 +7253,16 @@ impl DalvikVmState {
                             let h = self
                                 .get_object(receiver)
                                 .ok()
-                                .map(|o| o.get_field(FIELD_VIEW_MEASURED_H))
-                                .filter(|&v| v != 0)
+                                .map(|o| {
+                                    if method_name == "getHeight" && o.get_field(FIELD_VIEW_HAS_LAYOUT) != 0 {
+                                        (o.get_field(FIELD_VIEW_BOTTOM) as i32)
+                                            .wrapping_sub(o.get_field(FIELD_VIEW_TOP) as i32)
+                                            as u32
+                                    } else {
+                                        let mh = o.get_field(FIELD_VIEW_MEASURED_H);
+                                        if mh != 0 { mh } else { 48 }
+                                    }
+                                })
                                 .unwrap_or(48);
                             self.last_return_value = h;
                             self.last_return_string = None;
@@ -10108,6 +10231,8 @@ impl DalvikVmState {
                 ObjectPayload::StringBuilder(s) => s.clone(),
                 ObjectPayload::BoxedInteger(v) => alloc::format!("{}", v),
                 ObjectPayload::BoxedLong(v) => alloc::format!("{}", v),
+                ObjectPayload::BoxedFloat(bits) => alloc::format!("{}", f32::from_bits(*bits)),
+                ObjectPayload::BoxedDouble(bits) => alloc::format!("{}", f64::from_bits(*bits)),
                 ObjectPayload::BoxedBoolean(v) => alloc::format!("{}", v),
                 _ => obj.class_descriptor.clone(),
             },
@@ -10803,6 +10928,25 @@ impl DalvikVmState {
                         self.last_return_string = Some(out);
                         Ok(new_id)
                     }
+                    "toString" => {
+                        let receiver_id = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in CharSequence.toString")));
+                        }
+                        if let Ok(obj) = self.get_object(receiver_id) {
+                            if let ObjectPayload::String(s) = &obj.payload {
+                                let s_owned = s.clone();
+                                self.last_return_value = receiver_id;
+                                self.last_return_string = Some(s_owned);
+                                return Ok(receiver_id);
+                            }
+                        }
+                        let s = self.resolve_string_for_receiver(dex, arg_registers, arg_values);
+                        let new_id = self.allocate_string(&s)?;
+                        self.last_return_value = new_id;
+                        self.last_return_string = Some(s);
+                        Ok(new_id)
+                    }
                     "isEmpty" => {
                         let s = self.resolve_string_for_receiver(dex, arg_registers, arg_values);
                         let is_empty = if s.is_empty() { 1 } else { 0 };
@@ -11147,7 +11291,36 @@ impl DalvikVmState {
                         Ok(0)
                     }
                     "valueOf" => {
-                        let val = arg_values.first().copied().unwrap_or(0) as i32;
+                        let is_string_arg = self
+                            .current_invoke_proto
+                            .as_deref()
+                            .is_some_and(|p| p.starts_with("(Ljava/lang/String;"));
+                        let val = if is_string_arg {
+                            let s = self
+                                .resolve_arg_string(dex, arg_registers, arg_values, 0)
+                                .ok_or_else(|| {
+                                    self.throw_exception("Ljava/lang/NumberFormatException;", Some("null"))
+                                })?;
+                            let radix = if arg_values.len() >= 2 {
+                                arg_values[1] as i32
+                            } else {
+                                10
+                            };
+                            if !(2..=36).contains(&radix) {
+                                return Err(self.throw_exception(
+                                    "Ljava/lang/NumberFormatException;",
+                                    Some("radix out of range"),
+                                ));
+                            }
+                            i32::from_str_radix(&s, radix as u32).map_err(|_| {
+                                self.throw_exception(
+                                    "Ljava/lang/NumberFormatException;",
+                                    Some(&alloc::format!("For input string: \"{}\"", s)),
+                                )
+                            })?
+                        } else {
+                            arg_values.first().copied().unwrap_or(0) as i32
+                        };
                         let id = self.allocate_object("Ljava/lang/Integer;")?;
                         if let Ok(obj) = self.get_object_mut(id) {
                             obj.payload = ObjectPayload::BoxedInteger(val);
@@ -11155,6 +11328,36 @@ impl DalvikVmState {
                         self.last_return_value = id;
                         self.last_return_string = None;
                         Ok(id)
+                    }
+                    "parseInt" => {
+                        if arg_values.is_empty() {
+                            return Err(DalvikVmError::InvalidBytecode);
+                        }
+                        let s = self
+                            .resolve_arg_string(dex, arg_registers, arg_values, 0)
+                            .ok_or_else(|| {
+                                self.throw_exception("Ljava/lang/NumberFormatException;", Some("null"))
+                            })?;
+                        let radix = if arg_values.len() >= 2 {
+                            arg_values[1] as i32
+                        } else {
+                            10
+                        };
+                        if !(2..=36).contains(&radix) {
+                            return Err(self.throw_exception(
+                                "Ljava/lang/NumberFormatException;",
+                                Some("radix out of range"),
+                            ));
+                        }
+                        let parsed = i32::from_str_radix(&s, radix as u32).map_err(|_| {
+                            self.throw_exception(
+                                "Ljava/lang/NumberFormatException;",
+                                Some(&alloc::format!("For input string: \"{}\"", s)),
+                            )
+                        })? as u32;
+                        self.last_return_value = parsed;
+                        self.last_return_string = None;
+                        Ok(parsed)
                     }
                     "intValue" => {
                         if arg_values.is_empty() {
@@ -11300,6 +11503,537 @@ impl DalvikVmState {
                         self.last_return_value = val;
                         self.last_return_string = None;
                         Ok(val)
+                    }
+                    "toString" => {
+                        let val_str = if !arg_values.is_empty() {
+                            if let Ok(obj) = self.get_object(arg_values[0]) {
+                                match &obj.payload {
+                                    ObjectPayload::BoxedBoolean(b) => {
+                                        String::from(if *b { "true" } else { "false" })
+                                    }
+                                    _ => String::from("false"),
+                                }
+                            } else {
+                                String::from(if arg_values[0] != 0 { "true" } else { "false" })
+                            }
+                        } else {
+                            String::from("false")
+                        };
+                        let id = self.allocate_string(&val_str)?;
+                        self.last_return_value = id;
+                        self.last_return_string = Some(val_str);
+                        Ok(id)
+                    }
+                    "parseBoolean" => {
+                        let b = self
+                            .resolve_arg_string(dex, arg_registers, arg_values, 0)
+                            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+                        let res = u32::from(b);
+                        self.last_return_value = res;
+                        self.last_return_string = None;
+                        Ok(res)
+                    }
+                    _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+                }
+            }
+            "java/lang/Float" => {
+                match method_name {
+                    "<init>" => {
+                        if !arg_values.is_empty() {
+                            let receiver_id = arg_values[0];
+                            let is_string = self
+                                .current_invoke_proto
+                                .as_deref()
+                                .is_some_and(|p| p.starts_with("(Ljava/lang/String;"));
+                            let is_double = self
+                                .current_invoke_proto
+                                .as_deref()
+                                .is_some_and(|p| p.starts_with("(D)"));
+                            let bits = if is_string {
+                                let s = self
+                                    .resolve_arg_string(dex, arg_registers, arg_values, 1)
+                                    .ok_or_else(|| self.throw_npe(Some("null")))?;
+                                s.trim()
+                                    .parse::<f32>()
+                                    .map_err(|_| {
+                                        self.throw_exception(
+                                            "Ljava/lang/NumberFormatException;",
+                                            Some(&alloc::format!("For input string: \"{}\"", s)),
+                                        )
+                                    })?
+                                    .to_bits()
+                            } else if is_double {
+                                let lo = arg_values.get(1).copied().unwrap_or(0) as u64;
+                                let hi = arg_values.get(2).copied().unwrap_or(0) as u64;
+                                (f64::from_bits((hi << 32) | lo) as f32).to_bits()
+                            } else {
+                                arg_values.get(1).copied().unwrap_or(0)
+                            };
+                            if let Ok(obj) = self.get_object_mut(receiver_id) {
+                                obj.payload = ObjectPayload::BoxedFloat(bits);
+                            }
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "valueOf" => {
+                        let is_string = self
+                            .current_invoke_proto
+                            .as_deref()
+                            .is_some_and(|p| p.starts_with("(Ljava/lang/String;"));
+                        let bits = if is_string {
+                            let s = self
+                                .resolve_arg_string(dex, arg_registers, arg_values, 0)
+                                .ok_or_else(|| self.throw_npe(Some("null")))?;
+                            s.trim()
+                                .parse::<f32>()
+                                .map_err(|_| {
+                                    self.throw_exception(
+                                        "Ljava/lang/NumberFormatException;",
+                                        Some(&alloc::format!("For input string: \"{}\"", s)),
+                                    )
+                                })?
+                                .to_bits()
+                        } else {
+                            arg_values.first().copied().unwrap_or(0)
+                        };
+                        let id = self.allocate_object("Ljava/lang/Float;")?;
+                        if let Ok(obj) = self.get_object_mut(id) {
+                            obj.payload = ObjectPayload::BoxedFloat(bits);
+                        }
+                        self.last_return_value = id;
+                        self.last_return_string = None;
+                        Ok(id)
+                    }
+                    "parseFloat" => {
+                        if arg_values.is_empty() {
+                            return Err(DalvikVmError::InvalidBytecode);
+                        }
+                        let s = self
+                            .resolve_arg_string(dex, arg_registers, arg_values, 0)
+                            .ok_or_else(|| self.throw_npe(Some("null")))?;
+                        let bits = s
+                            .trim()
+                            .parse::<f32>()
+                            .map_err(|_| {
+                                self.throw_exception(
+                                    "Ljava/lang/NumberFormatException;",
+                                    Some(&alloc::format!("For input string: \"{}\"", s)),
+                                )
+                            })?
+                            .to_bits();
+                        self.last_return_value = bits;
+                        self.last_return_string = None;
+                        Ok(bits)
+                    }
+                    "floatValue" => {
+                        let receiver_id = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in Float.floatValue")));
+                        }
+                        let bits = self
+                            .get_object(receiver_id)
+                            .ok()
+                            .map(|obj| match &obj.payload {
+                                ObjectPayload::BoxedFloat(b) => *b,
+                                _ => obj.get_field(0),
+                            })
+                            .unwrap_or(0);
+                        self.last_return_value = bits;
+                        self.last_return_string = None;
+                        Ok(bits)
+                    }
+                    "doubleValue" => {
+                        let receiver_id = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in Float.doubleValue")));
+                        }
+                        let bits = self
+                            .get_object(receiver_id)
+                            .ok()
+                            .map(|obj| match &obj.payload {
+                                ObjectPayload::BoxedFloat(b) => *b,
+                                _ => obj.get_field(0),
+                            })
+                            .unwrap_or(0);
+                        let d_bits = (f32::from_bits(bits) as f64).to_bits();
+                        self.last_return_value = (d_bits & 0xFFFF_FFFF) as u32;
+                        self.last_return_wide_hi = ((d_bits >> 32) & 0xFFFF_FFFF) as u32;
+                        self.last_return_string = None;
+                        Ok(self.last_return_value)
+                    }
+                    "intValue" => {
+                        let receiver_id = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in Float.intValue")));
+                        }
+                        let bits = self
+                            .get_object(receiver_id)
+                            .ok()
+                            .map(|obj| match &obj.payload {
+                                ObjectPayload::BoxedFloat(b) => *b,
+                                _ => obj.get_field(0),
+                            })
+                            .unwrap_or(0);
+                        let val = (f32::from_bits(bits) as i32) as u32;
+                        self.last_return_value = val;
+                        self.last_return_string = None;
+                        Ok(val)
+                    }
+                    "longValue" => {
+                        let receiver_id = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in Float.longValue")));
+                        }
+                        let bits = self
+                            .get_object(receiver_id)
+                            .ok()
+                            .map(|obj| match &obj.payload {
+                                ObjectPayload::BoxedFloat(b) => *b,
+                                _ => obj.get_field(0),
+                            })
+                            .unwrap_or(0);
+                        let l = f32::from_bits(bits) as i64 as u64;
+                        self.last_return_value = (l & 0xFFFF_FFFF) as u32;
+                        self.last_return_wide_hi = ((l >> 32) & 0xFFFF_FFFF) as u32;
+                        self.last_return_string = None;
+                        Ok(self.last_return_value)
+                    }
+                    "isNaN" => {
+                        let bits = arg_values.first().copied().unwrap_or(0);
+                        let is_static = self
+                            .current_invoke_proto
+                            .as_deref()
+                            .is_some_and(|p| p.starts_with("(F)"));
+                        let f = if is_static {
+                            f32::from_bits(bits)
+                        } else if let Ok(obj) = self.get_object(bits) {
+                            match &obj.payload {
+                                ObjectPayload::BoxedFloat(b) => f32::from_bits(*b),
+                                _ => f32::from_bits(bits),
+                            }
+                        } else {
+                            f32::from_bits(bits)
+                        };
+                        let res = u32::from(f.is_nan());
+                        self.last_return_value = res;
+                        self.last_return_string = None;
+                        Ok(res)
+                    }
+                    "isInfinite" => {
+                        let bits = arg_values.first().copied().unwrap_or(0);
+                        let is_static = self
+                            .current_invoke_proto
+                            .as_deref()
+                            .is_some_and(|p| p.starts_with("(F)"));
+                        let f = if is_static {
+                            f32::from_bits(bits)
+                        } else if let Ok(obj) = self.get_object(bits) {
+                            match &obj.payload {
+                                ObjectPayload::BoxedFloat(b) => f32::from_bits(*b),
+                                _ => f32::from_bits(bits),
+                            }
+                        } else {
+                            f32::from_bits(bits)
+                        };
+                        let res = u32::from(f.is_infinite());
+                        self.last_return_value = res;
+                        self.last_return_string = None;
+                        Ok(res)
+                    }
+                    "floatToIntBits" | "floatToRawIntBits" | "intBitsToFloat" => {
+                        let v = arg_values.first().copied().unwrap_or(0);
+                        let res = if method_name == "floatToIntBits" && f32::from_bits(v).is_nan() {
+                            0x7FC0_0000
+                        } else {
+                            v
+                        };
+                        self.last_return_value = res;
+                        self.last_return_string = None;
+                        Ok(res)
+                    }
+                    "toString" => {
+                        let is_static = self
+                            .current_invoke_proto
+                            .as_deref()
+                            .is_some_and(|p| p.starts_with("(F)"));
+                        let bits = if is_static {
+                            arg_values.first().copied().unwrap_or(0)
+                        } else if let Some(&id) = arg_values.first() {
+                            if let Ok(obj) = self.get_object(id) {
+                                match &obj.payload {
+                                    ObjectPayload::BoxedFloat(b) => *b,
+                                    _ => id,
+                                }
+                            } else {
+                                id
+                            }
+                        } else {
+                            0
+                        };
+                        let s = alloc::format!("{}", f32::from_bits(bits));
+                        let id = self.allocate_string(&s)?;
+                        self.last_return_value = id;
+                        self.last_return_string = Some(s);
+                        Ok(id)
+                    }
+                    _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+                }
+            }
+            "java/lang/Double" => {
+                match method_name {
+                    "<init>" => {
+                        if !arg_values.is_empty() {
+                            let receiver_id = arg_values[0];
+                            let is_string = self
+                                .current_invoke_proto
+                                .as_deref()
+                                .is_some_and(|p| p.starts_with("(Ljava/lang/String;"));
+                            let bits = if is_string {
+                                let s = self
+                                    .resolve_arg_string(dex, arg_registers, arg_values, 1)
+                                    .ok_or_else(|| self.throw_npe(Some("null")))?;
+                                s.trim()
+                                    .parse::<f64>()
+                                    .map_err(|_| {
+                                        self.throw_exception(
+                                            "Ljava/lang/NumberFormatException;",
+                                            Some(&alloc::format!("For input string: \"{}\"", s)),
+                                        )
+                                    })?
+                                    .to_bits()
+                            } else {
+                                let lo = arg_values.get(1).copied().unwrap_or(0) as u64;
+                                let hi = arg_values.get(2).copied().unwrap_or(0) as u64;
+                                (hi << 32) | lo
+                            };
+                            if let Ok(obj) = self.get_object_mut(receiver_id) {
+                                obj.payload = ObjectPayload::BoxedDouble(bits);
+                            }
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "valueOf" => {
+                        let is_string = self
+                            .current_invoke_proto
+                            .as_deref()
+                            .is_some_and(|p| p.starts_with("(Ljava/lang/String;"));
+                        let bits = if is_string {
+                            let s = self
+                                .resolve_arg_string(dex, arg_registers, arg_values, 0)
+                                .ok_or_else(|| self.throw_npe(Some("null")))?;
+                            s.trim()
+                                .parse::<f64>()
+                                .map_err(|_| {
+                                    self.throw_exception(
+                                        "Ljava/lang/NumberFormatException;",
+                                        Some(&alloc::format!("For input string: \"{}\"", s)),
+                                    )
+                                })?
+                                .to_bits()
+                        } else {
+                            let lo = arg_values.first().copied().unwrap_or(0) as u64;
+                            let hi = arg_values.get(1).copied().unwrap_or(0) as u64;
+                            (hi << 32) | lo
+                        };
+                        let id = self.allocate_object("Ljava/lang/Double;")?;
+                        if let Ok(obj) = self.get_object_mut(id) {
+                            obj.payload = ObjectPayload::BoxedDouble(bits);
+                        }
+                        self.last_return_value = id;
+                        self.last_return_string = None;
+                        Ok(id)
+                    }
+                    "parseDouble" => {
+                        if arg_values.is_empty() {
+                            return Err(DalvikVmError::InvalidBytecode);
+                        }
+                        let s = self
+                            .resolve_arg_string(dex, arg_registers, arg_values, 0)
+                            .ok_or_else(|| self.throw_npe(Some("null")))?;
+                        let bits = s
+                            .trim()
+                            .parse::<f64>()
+                            .map_err(|_| {
+                                self.throw_exception(
+                                    "Ljava/lang/NumberFormatException;",
+                                    Some(&alloc::format!("For input string: \"{}\"", s)),
+                                )
+                            })?
+                            .to_bits();
+                        self.last_return_value = (bits & 0xFFFF_FFFF) as u32;
+                        self.last_return_wide_hi = ((bits >> 32) & 0xFFFF_FFFF) as u32;
+                        self.last_return_string = None;
+                        Ok(self.last_return_value)
+                    }
+                    "doubleValue" => {
+                        let receiver_id = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in Double.doubleValue")));
+                        }
+                        let bits = self
+                            .get_object(receiver_id)
+                            .ok()
+                            .and_then(|obj| match &obj.payload {
+                                ObjectPayload::BoxedDouble(b) => Some(*b),
+                                _ => None,
+                            })
+                            .unwrap_or(0);
+                        self.last_return_value = (bits & 0xFFFF_FFFF) as u32;
+                        self.last_return_wide_hi = ((bits >> 32) & 0xFFFF_FFFF) as u32;
+                        self.last_return_string = None;
+                        Ok(self.last_return_value)
+                    }
+                    "floatValue" => {
+                        let receiver_id = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in Double.floatValue")));
+                        }
+                        let bits = self
+                            .get_object(receiver_id)
+                            .ok()
+                            .and_then(|obj| match &obj.payload {
+                                ObjectPayload::BoxedDouble(b) => Some(*b),
+                                _ => None,
+                            })
+                            .unwrap_or(0);
+                        let f_bits = (f64::from_bits(bits) as f32).to_bits();
+                        self.last_return_value = f_bits;
+                        self.last_return_string = None;
+                        Ok(f_bits)
+                    }
+                    "intValue" => {
+                        let receiver_id = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in Double.intValue")));
+                        }
+                        let bits = self
+                            .get_object(receiver_id)
+                            .ok()
+                            .and_then(|obj| match &obj.payload {
+                                ObjectPayload::BoxedDouble(b) => Some(*b),
+                                _ => None,
+                            })
+                            .unwrap_or(0);
+                        let val = (f64::from_bits(bits) as i32) as u32;
+                        self.last_return_value = val;
+                        self.last_return_string = None;
+                        Ok(val)
+                    }
+                    "longValue" => {
+                        let receiver_id = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in Double.longValue")));
+                        }
+                        let bits = self
+                            .get_object(receiver_id)
+                            .ok()
+                            .and_then(|obj| match &obj.payload {
+                                ObjectPayload::BoxedDouble(b) => Some(*b),
+                                _ => None,
+                            })
+                            .unwrap_or(0);
+                        let l = f64::from_bits(bits) as i64 as u64;
+                        self.last_return_value = (l & 0xFFFF_FFFF) as u32;
+                        self.last_return_wide_hi = ((l >> 32) & 0xFFFF_FFFF) as u32;
+                        self.last_return_string = None;
+                        Ok(self.last_return_value)
+                    }
+                    "isNaN" => {
+                        let is_static = self
+                            .current_invoke_proto
+                            .as_deref()
+                            .is_some_and(|p| p.starts_with("(D)"));
+                        let bits = if is_static {
+                            let lo = arg_values.first().copied().unwrap_or(0) as u64;
+                            let hi = arg_values.get(1).copied().unwrap_or(0) as u64;
+                            (hi << 32) | lo
+                        } else if let Some(&id) = arg_values.first() {
+                            if let Ok(obj) = self.get_object(id) {
+                                match &obj.payload {
+                                    ObjectPayload::BoxedDouble(b) => *b,
+                                    _ => 0,
+                                }
+                            } else {
+                                0
+                            }
+                        } else {
+                            0
+                        };
+                        let res = u32::from(f64::from_bits(bits).is_nan());
+                        self.last_return_value = res;
+                        self.last_return_string = None;
+                        Ok(res)
+                    }
+                    "isInfinite" => {
+                        let is_static = self
+                            .current_invoke_proto
+                            .as_deref()
+                            .is_some_and(|p| p.starts_with("(D)"));
+                        let bits = if is_static {
+                            let lo = arg_values.first().copied().unwrap_or(0) as u64;
+                            let hi = arg_values.get(1).copied().unwrap_or(0) as u64;
+                            (hi << 32) | lo
+                        } else if let Some(&id) = arg_values.first() {
+                            if let Ok(obj) = self.get_object(id) {
+                                match &obj.payload {
+                                    ObjectPayload::BoxedDouble(b) => *b,
+                                    _ => 0,
+                                }
+                            } else {
+                                0
+                            }
+                        } else {
+                            0
+                        };
+                        let res = u32::from(f64::from_bits(bits).is_infinite());
+                        self.last_return_value = res;
+                        self.last_return_string = None;
+                        Ok(res)
+                    }
+                    "doubleToLongBits" | "doubleToRawLongBits" | "longBitsToDouble" => {
+                        let lo = arg_values.first().copied().unwrap_or(0) as u64;
+                        let hi = arg_values.get(1).copied().unwrap_or(0) as u64;
+                        let raw = (hi << 32) | lo;
+                        let bits = if method_name == "doubleToLongBits" && f64::from_bits(raw).is_nan() {
+                            0x7FF8_0000_0000_0000
+                        } else {
+                            raw
+                        };
+                        self.last_return_value = (bits & 0xFFFF_FFFF) as u32;
+                        self.last_return_wide_hi = ((bits >> 32) & 0xFFFF_FFFF) as u32;
+                        self.last_return_string = None;
+                        Ok(self.last_return_value)
+                    }
+                    "toString" => {
+                        let is_static = self
+                            .current_invoke_proto
+                            .as_deref()
+                            .is_some_and(|p| p.starts_with("(D)"));
+                        let bits = if is_static {
+                            let lo = arg_values.first().copied().unwrap_or(0) as u64;
+                            let hi = arg_values.get(1).copied().unwrap_or(0) as u64;
+                            (hi << 32) | lo
+                        } else if let Some(&id) = arg_values.first() {
+                            if let Ok(obj) = self.get_object(id) {
+                                match &obj.payload {
+                                    ObjectPayload::BoxedDouble(b) => *b,
+                                    _ => 0,
+                                }
+                            } else {
+                                0
+                            }
+                        } else {
+                            0
+                        };
+                        let s = alloc::format!("{}", f64::from_bits(bits));
+                        let id = self.allocate_string(&s)?;
+                        self.last_return_value = id;
+                        self.last_return_string = Some(s);
+                        Ok(id)
                     }
                     _ => Err(DalvikVmError::UnsupportedFrameworkApi),
                 }
@@ -11466,7 +12200,11 @@ impl DalvikVmState {
                             }
                         }
                         if let Ok(obj) = self.get_object_mut(receiver_id) {
-                            obj.payload = ObjectPayload::Throwable { message, cause_id };
+                            obj.payload = ObjectPayload::Throwable {
+                                message,
+                                cause_id,
+                                suppressed: Vec::new(),
+                            };
                         }
                         self.last_return_value = 0;
                         self.last_return_string = None;
@@ -11514,6 +12252,49 @@ impl DalvikVmState {
                         self.last_return_value = id;
                         self.last_return_string = Some(s);
                         Ok(id)
+                    }
+                    "addSuppressed" => {
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in Throwable.addSuppressed")));
+                        }
+                        let sup_id = arg_values.get(1).copied().unwrap_or(0);
+                        if sup_id == 0 {
+                            return Err(self.throw_npe(Some("Cannot suppress a null exception.")));
+                        }
+                        if sup_id == receiver_id {
+                            return Err(self.throw_exception(
+                                "Ljava/lang/IllegalArgumentException;",
+                                Some("Self-suppression not permitted"),
+                            ));
+                        }
+                        if let Ok(obj) = self.get_object_mut(receiver_id) {
+                            if let ObjectPayload::Throwable { suppressed, .. } = &mut obj.payload {
+                                suppressed.push(sup_id);
+                            }
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "getSuppressed" => {
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in Throwable.getSuppressed")));
+                        }
+                        let suppressed = self
+                            .get_object(receiver_id)
+                            .ok()
+                            .and_then(|o| match &o.payload {
+                                ObjectPayload::Throwable { suppressed, .. } => Some(suppressed.clone()),
+                                _ => None,
+                            })
+                            .unwrap_or_default();
+                        let arr_id = self.allocate_array("[Ljava/lang/Throwable;", suppressed.len())?;
+                        if let Ok(arr_obj) = self.get_object_mut(arr_id) {
+                            arr_obj.array_elements = Some(suppressed);
+                        }
+                        self.last_return_value = arr_id;
+                        self.last_return_string = None;
+                        Ok(arr_id)
                     }
                     "printStackTrace" => {
                         self.last_return_value = 0;
@@ -13532,7 +14313,7 @@ impl DalvikVmState {
                                 BundleValue::Float(bits) => {
                                     let bid = self.allocate_object("Ljava/lang/Float;")?;
                                     if let Ok(bo) = self.get_object_mut(bid) {
-                                        bo.set_field(0, bits);
+                                        bo.payload = ObjectPayload::BoxedFloat(bits);
                                     }
                                     bid
                                 }
@@ -17097,6 +17878,31 @@ impl DalvikVmState {
                 }
                 _ => Err(DalvikVmError::UnsupportedFrameworkApi),
             },
+            "android/os/Trace" => match method_name {
+                "beginSection" => {
+                    let arg0 = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
+                    if arg0 == 0 {
+                        return Err(self.throw_npe(Some("sectionName cannot be null")));
+                    }
+                    let _section = self
+                        .resolve_arg_string(dex, arg_registers, arg_values, 0)
+                        .ok_or_else(|| self.throw_npe(Some("sectionName cannot be null")))?;
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+                "endSection" => {
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+                "isEnabled" => {
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+                _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+            },
             "android/os/SystemClock" => match method_name {
                 "uptimeMillis" | "elapsedRealtime" => {
                     let ms = self.now_ticks.saturating_add(self.instructions_executed / 100) as i64;
@@ -18719,6 +19525,208 @@ impl DalvikVmState {
                 }
                 _ => Err(DalvikVmError::UnsupportedFrameworkApi),
             },
+            "android/graphics/Canvas" => {
+                let receiver = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
+                if receiver == 0 {
+                    return Err(self.throw_npe(Some("Null receiver in Canvas")));
+                }
+                match method_name {
+                    "<init>" => {
+                        if let Ok(obj) = self.get_object_mut(receiver) {
+                            obj.payload = ObjectPayload::Canvas {
+                                current: CanvasTransformState::default(),
+                                save_stack: Vec::new(),
+                            };
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "getSaveCount" => {
+                        let count = self
+                            .get_object(receiver)
+                            .ok()
+                            .and_then(|o| match &o.payload {
+                                ObjectPayload::Canvas { save_stack, .. } => {
+                                    Some((save_stack.len() + 1) as u32)
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or(1);
+                        self.last_return_value = count;
+                        self.last_return_string = None;
+                        Ok(count)
+                    }
+                    "save" => {
+                        let prev_count = if let Ok(obj) = self.get_object_mut(receiver) {
+                            if let ObjectPayload::Canvas { current, save_stack } = &mut obj.payload {
+                                let prev = (save_stack.len() + 1) as u32;
+                                save_stack.push(current.clone());
+                                prev
+                            } else {
+                                1
+                            }
+                        } else {
+                            1
+                        };
+                        self.last_return_value = prev_count;
+                        self.last_return_string = None;
+                        Ok(prev_count)
+                    }
+                    "restore" => {
+                        let popped = if let Ok(obj) = self.get_object_mut(receiver) {
+                            if let ObjectPayload::Canvas { current, save_stack } = &mut obj.payload {
+                                if let Some(prev) = save_stack.pop() {
+                                    *current = prev;
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if !popped {
+                            return Err(self.throw_exception(
+                                "Ljava/lang/IllegalStateException;",
+                                Some("Underflow in restore"),
+                            ));
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "restoreToCount" => {
+                        let target = arg_values.get(1).copied().unwrap_or(0) as i32;
+                        if target < 1 {
+                            return Err(self.throw_exception(
+                                "Ljava/lang/IllegalArgumentException;",
+                                Some("Underflow in restoreToCount"),
+                            ));
+                        }
+                        let target_len = (target as usize) - 1;
+                        if let Ok(obj) = self.get_object_mut(receiver) {
+                            if let ObjectPayload::Canvas { current, save_stack } = &mut obj.payload {
+                                while save_stack.len() > target_len {
+                                    if let Some(prev) = save_stack.pop() {
+                                        *current = prev;
+                                    }
+                                }
+                            }
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "translate" => {
+                        let dx = f32::from_bits(arg_values.get(1).copied().unwrap_or(0));
+                        let dy = f32::from_bits(arg_values.get(2).copied().unwrap_or(0));
+                        if let Ok(obj) = self.get_object_mut(receiver) {
+                            if let ObjectPayload::Canvas { current, .. } = &mut obj.payload {
+                                let sx = f32::from_bits(current.scale_x_bits);
+                                let sy = f32::from_bits(current.scale_y_bits);
+                                let tx = f32::from_bits(current.translate_x_bits) + dx * sx;
+                                let ty = f32::from_bits(current.translate_y_bits) + dy * sy;
+                                current.translate_x_bits = tx.to_bits();
+                                current.translate_y_bits = ty.to_bits();
+                            }
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "scale" => {
+                        let sx_arg = f32::from_bits(arg_values.get(1).copied().unwrap_or(1.0f32.to_bits()));
+                        let sy_arg = f32::from_bits(arg_values.get(2).copied().unwrap_or(1.0f32.to_bits()));
+                        if let Ok(obj) = self.get_object_mut(receiver) {
+                            if let ObjectPayload::Canvas { current, .. } = &mut obj.payload {
+                                if arg_values.len() >= 5 {
+                                    let px = f32::from_bits(arg_values[3]);
+                                    let py = f32::from_bits(arg_values[4]);
+                                    let sx = f32::from_bits(current.scale_x_bits);
+                                    let sy = f32::from_bits(current.scale_y_bits);
+                                    let tx = f32::from_bits(current.translate_x_bits) + px * sx * (1.0 - sx_arg);
+                                    let ty = f32::from_bits(current.translate_y_bits) + py * sy * (1.0 - sy_arg);
+                                    current.translate_x_bits = tx.to_bits();
+                                    current.translate_y_bits = ty.to_bits();
+                                    current.scale_x_bits = (sx * sx_arg).to_bits();
+                                    current.scale_y_bits = (sy * sy_arg).to_bits();
+                                } else {
+                                    let sx = f32::from_bits(current.scale_x_bits) * sx_arg;
+                                    let sy = f32::from_bits(current.scale_y_bits) * sy_arg;
+                                    current.scale_x_bits = sx.to_bits();
+                                    current.scale_y_bits = sy.to_bits();
+                                }
+                            }
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "clipRect" => {
+                        let a1 = arg_values.get(1).copied().unwrap_or(0);
+                        let a2 = arg_values.get(2).copied().unwrap_or(0);
+                        let a3 = arg_values.get(3).copied().unwrap_or(0);
+                        let a4 = arg_values.get(4).copied().unwrap_or(0);
+                        let is_int = match self.current_invoke_proto.as_deref() {
+                            Some(p) if p.contains("IIII") => true,
+                            Some(p) if p.contains("FFFF") => false,
+                            _ => {
+                                let looks_float = [a1, a2, a3, a4]
+                                    .iter()
+                                    .any(|&v| (v & 0x7FFF_FFFF) >= 0x3800_0000);
+                                !looks_float
+                            }
+                        };
+                        let (l, t, r, b) = if is_int {
+                            (a1 as i32 as f32, a2 as i32 as f32, a3 as i32 as f32, a4 as i32 as f32)
+                        } else {
+                            (f32::from_bits(a1), f32::from_bits(a2), f32::from_bits(a3), f32::from_bits(a4))
+                        };
+                        let non_empty = if let Ok(obj) = self.get_object_mut(receiver) {
+                            if let ObjectPayload::Canvas { current, .. } = &mut obj.payload {
+                                let tx = f32::from_bits(current.translate_x_bits);
+                                let ty = f32::from_bits(current.translate_y_bits);
+                                let sx = f32::from_bits(current.scale_x_bits);
+                                let sy = f32::from_bits(current.scale_y_bits);
+                                let x0 = l * sx + tx;
+                                let x1 = r * sx + tx;
+                                let y0 = t * sy + ty;
+                                let y1 = b * sy + ty;
+                                let (tl, tr) = if sx >= 0.0 { (x0, x1) } else { (x1, x0) };
+                                let (tt, tb) = if sy >= 0.0 { (y0, y1) } else { (y1, y0) };
+                                let (nl, nt, nr, nb) = if current.has_clip {
+                                    (
+                                        f32::from_bits(current.clip_left_bits).max(tl),
+                                        f32::from_bits(current.clip_top_bits).max(tt),
+                                        f32::from_bits(current.clip_right_bits).min(tr),
+                                        f32::from_bits(current.clip_bottom_bits).min(tb),
+                                    )
+                                } else {
+                                    (tl, tt, tr, tb)
+                                };
+                                current.has_clip = true;
+                                current.clip_left_bits = nl.to_bits();
+                                current.clip_top_bits = nt.to_bits();
+                                current.clip_right_bits = nr.to_bits();
+                                current.clip_bottom_bits = nb.to_bits();
+                                nl < nr && nt < nb
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        let ret = u32::from(non_empty);
+                        self.last_return_value = ret;
+                        self.last_return_string = None;
+                        Ok(ret)
+                    }
+                    _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+                }
+            }
             "android/graphics/Matrix" => match method_name {
                 "<init>" | "reset" | "setScale" | "postTranslate" | "postScale"
                 | "preTranslate" | "preScale" | "setTranslate" | "set" => {
@@ -29347,6 +30355,197 @@ mod tests {
             vm.dispatch_framework_method(&dex, "Ljava/util/regex/Pattern;", "compile", &[0], &[bad_pat_s]),
             Err(DalvikVmError::UnhandledException(_))
         ));
+    }
+
+    #[test]
+    fn throwable_add_suppressed_and_get_suppressed_semantics() {
+        let mut vm = DalvikVmState::new();
+        let dex_bytes = create_test_dex("Lorg/interos/Main;", "onCreate", "ok");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+
+        let ex = vm.allocate_object("Ljava/lang/Exception;").unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/lang/Exception;", "<init>", &[0], &[ex]).unwrap();
+
+        let empty_arr = vm.dispatch_framework_method(&dex, "Ljava/lang/Throwable;", "getSuppressed", &[0], &[ex]).unwrap();
+        assert_eq!(vm.get_object(empty_arr).unwrap().array_elements.as_ref().unwrap().len(), 0);
+
+        let sup1 = vm.allocate_object("Ljava/lang/RuntimeException;").unwrap();
+        let sup2 = vm.allocate_object("Ljava/lang/IllegalStateException;").unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/lang/Throwable;", "addSuppressed", &[0, 1], &[ex, sup1]).unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/lang/Throwable;", "addSuppressed", &[0, 1], &[ex, sup2]).unwrap();
+
+        vm.registers[0] = ex;
+        vm.gc_mark_and_sweep();
+
+        let arr = vm.dispatch_framework_method(&dex, "Ljava/lang/Throwable;", "getSuppressed", &[0], &[ex]).unwrap();
+        let elems = vm.get_object(arr).unwrap().array_elements.clone().unwrap();
+        assert_eq!(elems, alloc::vec![sup1, sup2]);
+
+        // Null suppressed exception throws NullPointerException
+        let err_null = vm.dispatch_framework_method(&dex, "Ljava/lang/Throwable;", "addSuppressed", &[0, 1], &[ex, 0]);
+        assert!(matches!(err_null, Err(DalvikVmError::UnhandledException(id)) if vm.describe_exception(id).unwrap().0 == "Ljava/lang/NullPointerException;"));
+
+        // Self-suppression throws IllegalArgumentException
+        let err_self = vm.dispatch_framework_method(&dex, "Ljava/lang/Throwable;", "addSuppressed", &[0, 1], &[ex, ex]);
+        assert!(matches!(err_self, Err(DalvikVmError::UnhandledException(id)) if vm.describe_exception(id).unwrap().0 == "Ljava/lang/IllegalArgumentException;"));
+    }
+
+    #[test]
+    fn boxed_primitives_and_integer_parse_int_semantics() {
+        let mut vm = DalvikVmState::new();
+        let dex_bytes = create_test_dex("Lorg/interos/Main;", "onCreate", "ok");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+
+        // Float
+        let f_bits = 3.5f32.to_bits();
+        let f_obj = vm.dispatch_framework_method(&dex, "Ljava/lang/Float;", "valueOf", &[0], &[f_bits]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Ljava/lang/Float;", "floatValue", &[0], &[f_obj]).unwrap(), f_bits);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Ljava/lang/Float;", "intValue", &[0], &[f_obj]).unwrap(), 3);
+
+        // Double
+        let d_bits = 2.75f64.to_bits();
+        let d_lo = (d_bits & 0xFFFF_FFFF) as u32;
+        let d_hi = ((d_bits >> 32) & 0xFFFF_FFFF) as u32;
+        let d_obj = vm.dispatch_framework_method(&dex, "Ljava/lang/Double;", "valueOf", &[0, 1], &[d_lo, d_hi]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Ljava/lang/Double;", "doubleValue", &[0], &[d_obj]).unwrap(), d_lo);
+        assert_eq!(vm.last_return_wide_hi, d_hi);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Ljava/lang/Double;", "floatValue", &[0], &[d_obj]).unwrap(), 2.75f32.to_bits());
+
+        // Long & Boolean
+        let l_val = 0x1122_3344_5566_7788u64;
+        let l_obj = vm.dispatch_framework_method(&dex, "Ljava/lang/Long;", "valueOf", &[0, 1], &[l_val as u32, (l_val >> 32) as u32]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Ljava/lang/Long;", "longValue", &[0], &[l_obj]).unwrap(), l_val as u32);
+        assert_eq!(vm.last_return_wide_hi, (l_val >> 32) as u32);
+
+        let b_true = vm.dispatch_framework_method(&dex, "Ljava/lang/Boolean;", "valueOf", &[0], &[1]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Ljava/lang/Boolean;", "booleanValue", &[0], &[b_true]).unwrap(), 1);
+
+        // Integer.parseInt positive & negative
+        let s42 = vm.allocate_string("42").unwrap();
+        let s_neg = vm.allocate_string("-17").unwrap();
+        let s_hex = vm.allocate_string("ff").unwrap();
+        let s_bad = vm.allocate_string("abc").unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Ljava/lang/Integer;", "parseInt", &[0], &[s42]).unwrap(), 42);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Ljava/lang/Integer;", "parseInt", &[0], &[s_neg]).unwrap(), (-17i32) as u32);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Ljava/lang/Integer;", "parseInt", &[0, 1], &[s_hex, 16]).unwrap(), 255);
+
+        let err_bad = vm.dispatch_framework_method(&dex, "Ljava/lang/Integer;", "parseInt", &[0], &[s_bad]);
+        assert!(matches!(err_bad, Err(DalvikVmError::UnhandledException(id)) if vm.describe_exception(id).unwrap().0 == "Ljava/lang/NumberFormatException;"));
+        let err_radix = vm.dispatch_framework_method(&dex, "Ljava/lang/Integer;", "parseInt", &[0, 1], &[s42, 1]);
+        assert!(matches!(err_radix, Err(DalvikVmError::UnhandledException(id)) if vm.describe_exception(id).unwrap().0 == "Ljava/lang/NumberFormatException;"));
+        let err_null = vm.dispatch_framework_method(&dex, "Ljava/lang/Integer;", "parseInt", &[0], &[0]);
+        assert!(matches!(err_null, Err(DalvikVmError::UnhandledException(id)) if vm.describe_exception(id).unwrap().0 == "Ljava/lang/NumberFormatException;"));
+    }
+
+    #[test]
+    fn char_sequence_to_string_semantics() {
+        let mut vm = DalvikVmState::new();
+        let dex_bytes = create_test_dex("Lorg/interos/Main;", "onCreate", "ok");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+
+        let s_id = vm.allocate_string("hello").unwrap();
+        let res_id = vm.dispatch_framework_method(&dex, "Ljava/lang/CharSequence;", "toString", &[0], &[s_id]).unwrap();
+        assert_eq!(res_id, s_id);
+        assert_eq!(vm.last_return_string.as_deref(), Some("hello"));
+
+        let sb_id = vm.allocate_object("Ljava/lang/StringBuilder;").unwrap();
+        let abc = vm.allocate_string("abc").unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/lang/StringBuilder;", "<init>", &[0, 1], &[sb_id, abc]).unwrap();
+        let sb_str = vm.dispatch_framework_method(&dex, "Ljava/lang/CharSequence;", "toString", &[0], &[sb_id]).unwrap();
+        assert_eq!(vm.get_string_payload(sb_str).as_deref(), Some("abc"));
+
+        let err_null = vm.dispatch_framework_method(&dex, "Ljava/lang/CharSequence;", "toString", &[0], &[0]);
+        assert!(matches!(err_null, Err(DalvikVmError::UnhandledException(id)) if vm.describe_exception(id).unwrap().0 == "Ljava/lang/NullPointerException;"));
+    }
+
+    #[test]
+    fn android_os_trace_semantics() {
+        let mut vm = DalvikVmState::new();
+        let dex_bytes = create_test_dex("Lorg/interos/Main;", "onCreate", "ok");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/os/Trace;", "isEnabled", &[], &[]).unwrap(), 0);
+        let sec = vm.allocate_string("measureLayout").unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/os/Trace;", "beginSection", &[0], &[sec]).unwrap(), 0);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/os/Trace;", "endSection", &[], &[]).unwrap(), 0);
+
+        let err_null = vm.dispatch_framework_method(&dex, "Landroid/os/Trace;", "beginSection", &[0], &[0]);
+        assert!(matches!(err_null, Err(DalvikVmError::UnhandledException(id)) if vm.describe_exception(id).unwrap().0 == "Ljava/lang/NullPointerException;"));
+    }
+
+    #[test]
+    fn view_bounds_and_padding_getters_semantics() {
+        let mut vm = DalvikVmState::new();
+        let dex_bytes = create_test_dex("Lorg/interos/Main;", "onCreate", "ok");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+
+        let view = vm.allocate_object("Landroid/view/View;").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/view/View;", "layout", &[0, 1, 2, 3, 4], &[view, 10, 20, 110, 220]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/view/View;", "getLeft", &[0], &[view]).unwrap(), 10);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/view/View;", "getTop", &[0], &[view]).unwrap(), 20);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/view/View;", "getRight", &[0], &[view]).unwrap(), 110);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/view/View;", "getBottom", &[0], &[view]).unwrap(), 220);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/view/View;", "getWidth", &[0], &[view]).unwrap(), 100);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/view/View;", "getHeight", &[0], &[view]).unwrap(), 200);
+
+        vm.dispatch_framework_method(&dex, "Landroid/view/View;", "setPadding", &[0, 1, 2, 3, 4], &[view, 4, 8, 12, 16]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/view/View;", "getPaddingLeft", &[0], &[view]).unwrap(), 4);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/view/View;", "getPaddingTop", &[0], &[view]).unwrap(), 8);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/view/View;", "getPaddingRight", &[0], &[view]).unwrap(), 12);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/view/View;", "getPaddingBottom", &[0], &[view]).unwrap(), 16);
+    }
+
+    #[test]
+    fn canvas_save_transform_clip_and_restore_semantics() {
+        let mut vm = DalvikVmState::new();
+        let dex_bytes = create_test_dex("Lorg/interos/Main;", "onCreate", "ok");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+
+        let canvas = vm.allocate_object("Landroid/graphics/Canvas;").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/graphics/Canvas;", "<init>", &[0], &[canvas]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/graphics/Canvas;", "getSaveCount", &[0], &[canvas]).unwrap(), 1);
+
+        let s1 = vm.dispatch_framework_method(&dex, "Landroid/graphics/Canvas;", "save", &[0], &[canvas]).unwrap();
+        assert_eq!(s1, 1);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/graphics/Canvas;", "getSaveCount", &[0], &[canvas]).unwrap(), 2);
+
+        vm.dispatch_framework_method(&dex, "Landroid/graphics/Canvas;", "translate", &[0, 1, 2], &[canvas, 10.0f32.to_bits(), 20.0f32.to_bits()]).unwrap();
+        let s2 = vm.dispatch_framework_method(&dex, "Landroid/graphics/Canvas;", "save", &[0], &[canvas]).unwrap();
+        assert_eq!(s2, 2);
+        vm.dispatch_framework_method(&dex, "Landroid/graphics/Canvas;", "scale", &[0, 1, 2], &[canvas, 2.0f32.to_bits(), 3.0f32.to_bits()]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/graphics/Canvas;", "translate", &[0, 1, 2], &[canvas, 5.0f32.to_bits(), 4.0f32.to_bits()]).unwrap();
+
+        if let ObjectPayload::Canvas { current, .. } = &vm.get_object(canvas).unwrap().payload {
+            assert_eq!(f32::from_bits(current.translate_x_bits), 20.0);
+            assert_eq!(f32::from_bits(current.translate_y_bits), 32.0);
+            assert_eq!(f32::from_bits(current.scale_x_bits), 2.0);
+            assert_eq!(f32::from_bits(current.scale_y_bits), 3.0);
+        } else {
+            panic!("expected Canvas payload");
+        }
+
+        vm.current_invoke_proto = Some(String::from("(IIII)Z"));
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/graphics/Canvas;", "clipRect", &[0, 1, 2, 3, 4], &[canvas, 0, 0, 50, 50]).unwrap(), 1);
+        vm.current_invoke_proto = Some(String::from("(FFFF)Z"));
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/graphics/Canvas;", "clipRect", &[0, 1, 2, 3, 4], &[canvas, 10.0f32.to_bits(), 10.0f32.to_bits(), 5.0f32.to_bits(), 5.0f32.to_bits()]).unwrap(), 0);
+        vm.current_invoke_proto = None;
+
+        vm.dispatch_framework_method(&dex, "Landroid/graphics/Canvas;", "restoreToCount", &[0, 1], &[canvas, s1]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/graphics/Canvas;", "getSaveCount", &[0], &[canvas]).unwrap(), 1);
+        if let ObjectPayload::Canvas { current, save_stack } = &vm.get_object(canvas).unwrap().payload {
+            assert!(save_stack.is_empty());
+            assert_eq!(f32::from_bits(current.translate_x_bits), 0.0);
+            assert_eq!(f32::from_bits(current.scale_x_bits), 1.0);
+            assert!(!current.has_clip);
+        }
+
+        // Underflow on restore() throws IllegalStateException
+        let err_restore = vm.dispatch_framework_method(&dex, "Landroid/graphics/Canvas;", "restore", &[0], &[canvas]);
+        assert!(matches!(err_restore, Err(DalvikVmError::UnhandledException(id)) if vm.describe_exception(id).unwrap().0 == "Ljava/lang/IllegalStateException;"));
+
+        // Invalid count on restoreToCount(0) throws IllegalArgumentException
+        let err_rtc = vm.dispatch_framework_method(&dex, "Landroid/graphics/Canvas;", "restoreToCount", &[0, 1], &[canvas, 0]);
+        assert!(matches!(err_rtc, Err(DalvikVmError::UnhandledException(id)) if vm.describe_exception(id).unwrap().0 == "Ljava/lang/IllegalArgumentException;"));
     }
 }
 
