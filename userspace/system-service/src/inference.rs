@@ -1018,7 +1018,46 @@ fn tq2_0_block_dot(qs: &[u8; 64], x_blk: &[f32; 256]) -> f32 {
         }
         out
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        use core::arch::aarch64::*;
+        // SAFETY: `kernel-aarch64` enables CPACR_EL1[21:20]=0b11 and preserves q0..q31 + FPCR/FPSR
+        // across all exceptions, context switches, and CPU migrations. `qs` has 64 bytes and
+        // `x_blk` has 256 f32 elements.
+        unsafe {
+            let mut acc = vdupq_n_f32(0.0);
+            let mask3 = vdupq_n_u8(0x03);
+            let one = vdupq_n_s32(1);
+            for chunk in 0..2usize {
+                let mut v0 = vld1q_u8(qs.as_ptr().add(chunk * 32));
+                let mut v1 = vld1q_u8(qs.as_ptr().add(chunk * 32 + 16));
+                for plane in 0..4usize {
+                    let x_plane = chunk * 128 + plane * 32;
+                    for (half, vec) in [(0usize, v0), (16usize, v1)] {
+                        let b = vandq_u8(vec, mask3);
+                        let lo16 = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(b)));
+                        let hi16 = vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(b)));
+                        let q0 = vcvtq_f32_s32(vsubq_s32(vmovl_s16(vget_low_s16(lo16)), one));
+                        let q1 = vcvtq_f32_s32(vsubq_s32(vmovl_s16(vget_high_s16(lo16)), one));
+                        let q2 = vcvtq_f32_s32(vsubq_s32(vmovl_s16(vget_low_s16(hi16)), one));
+                        let q3 = vcvtq_f32_s32(vsubq_s32(vmovl_s16(vget_high_s16(hi16)), one));
+                        let xp = x_blk.as_ptr().add(x_plane + half);
+                        acc = vmlaq_f32(acc, q0, vld1q_f32(xp));
+                        acc = vmlaq_f32(acc, q1, vld1q_f32(xp.add(4)));
+                        acc = vmlaq_f32(acc, q2, vld1q_f32(xp.add(8)));
+                        acc = vmlaq_f32(acc, q3, vld1q_f32(xp.add(12)));
+                    }
+                    v0 = vshrq_n_u8::<2>(v0);
+                    v1 = vshrq_n_u8::<2>(v1);
+                }
+            }
+            vaddvq_f32(acc)
+        }
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_feature = "neon")
+    )))]
     {
         let mut b_sum = 0.0f32;
         for chunk in 0..2 {
@@ -1117,7 +1156,39 @@ fn q4_0_block_dot(qs: &[u8; 16], x_blk: &[f32; 32]) -> f32 {
         }
         out
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        use core::arch::aarch64::*;
+        // SAFETY: `kernel-aarch64` enables CPACR_EL1[21:20]=0b11 and preserves q0..q31 + FPCR/FPSR
+        // across all exceptions, context switches, and CPU migrations. `qs` has 16 bytes and
+        // `x_blk` has 32 f32 elements.
+        unsafe {
+            let raw = vld1q_u8(qs.as_ptr());
+            let mask = vdupq_n_u8(0x0F);
+            let eight = vdupq_n_s32(8);
+            let lo_nib = vandq_u8(raw, mask);
+            let hi_nib = vshrq_n_u8::<4>(raw);
+            let mut acc = vdupq_n_f32(0.0);
+            for (offset, nibs) in [(0usize, lo_nib), (16usize, hi_nib)] {
+                let lo16 = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(nibs)));
+                let hi16 = vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(nibs)));
+                let q0 = vcvtq_f32_s32(vsubq_s32(vmovl_s16(vget_low_s16(lo16)), eight));
+                let q1 = vcvtq_f32_s32(vsubq_s32(vmovl_s16(vget_high_s16(lo16)), eight));
+                let q2 = vcvtq_f32_s32(vsubq_s32(vmovl_s16(vget_low_s16(hi16)), eight));
+                let q3 = vcvtq_f32_s32(vsubq_s32(vmovl_s16(vget_high_s16(hi16)), eight));
+                let xp = x_blk.as_ptr().add(offset);
+                acc = vmlaq_f32(acc, q0, vld1q_f32(xp));
+                acc = vmlaq_f32(acc, q1, vld1q_f32(xp.add(4)));
+                acc = vmlaq_f32(acc, q2, vld1q_f32(xp.add(8)));
+                acc = vmlaq_f32(acc, q3, vld1q_f32(xp.add(12)));
+            }
+            vaddvq_f32(acc)
+        }
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_feature = "neon")
+    )))]
     {
         let mut s0 = 0.0f32;
         let mut s1 = 0.0f32;
@@ -1201,7 +1272,35 @@ fn q8_0_block_dot(q_blk: &[u8; 32], x_blk: &[f32; 32]) -> f32 {
         }
         out
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        use core::arch::aarch64::*;
+        // SAFETY: `kernel-aarch64` enables CPACR_EL1[21:20]=0b11 and preserves q0..q31 + FPCR/FPSR
+        // across all exceptions, context switches, and CPU migrations. `q_blk` has 32 bytes and
+        // `x_blk` has 32 f32 elements.
+        unsafe {
+            let mut acc = vdupq_n_f32(0.0);
+            for half in 0..2usize {
+                let raw = vld1q_s8(q_blk.as_ptr().add(half * 16) as *const i8);
+                let lo16 = vmovl_s8(vget_low_s8(raw));
+                let hi16 = vmovl_s8(vget_high_s8(raw));
+                let q0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo16)));
+                let q1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo16)));
+                let q2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi16)));
+                let q3 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi16)));
+                let xp = x_blk.as_ptr().add(half * 16);
+                acc = vmlaq_f32(acc, q0, vld1q_f32(xp));
+                acc = vmlaq_f32(acc, q1, vld1q_f32(xp.add(4)));
+                acc = vmlaq_f32(acc, q2, vld1q_f32(xp.add(8)));
+                acc = vmlaq_f32(acc, q3, vld1q_f32(xp.add(12)));
+            }
+            vaddvq_f32(acc)
+        }
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_feature = "neon")
+    )))]
     {
         let mut s0 = 0.0f32;
         let mut s1 = 0.0f32;
