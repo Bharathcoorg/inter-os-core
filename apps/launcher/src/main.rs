@@ -3023,6 +3023,7 @@ fn render_band(surface: u32, state: &LauncherState, min_y: usize, max_y: usize) 
         (0, H)
     };
     let draw = screen_renderer(view);
+    let power_frame = (view == ViewMode::PowerMenu).then(|| screens::power::PowerMenuFrame::prepare(state));
     // WHY these three counters: a frame that takes seconds cannot be reasoned
     // about as one number. The three things a repaint does -- call the pixel
     // function, hand the result to the kernel, and tell the kernel we are still
@@ -3052,8 +3053,14 @@ fn render_band(surface: u32, state: &LauncherState, min_y: usize, max_y: usize) 
             let t_draw_start = t_cursor;
             let row_base = run_rows * W;
             let row_hash = unsafe {
-                for x in 0..W {
-                    CHUNK_BUF[row_base + x] = draw(x, y, state);
+                if let Some(ref pf) = power_frame {
+                    for x in 0..W {
+                        CHUNK_BUF[row_base + x] = pf.color_at(x, y, state);
+                    }
+                } else {
+                    for x in 0..W {
+                        CHUNK_BUF[row_base + x] = draw(x, y, state);
+                    }
                 }
                 hash_row(&CHUNK_BUF[row_base..row_base + W])
             };

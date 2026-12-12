@@ -737,219 +737,280 @@ fn draw_emergency_icon(x: usize, y: usize, cx: usize, cy: usize, tint: u32) -> O
     None
 }
 
-pub fn get_power_menu_color(x: usize, y: usize, state: &LauncherState) -> u32 {
-    // WHY once here and passed down rather than re-read by every face below: the rung is a
-    // published cell, and a screen that read it again mid-frame could paint a plate at one
-    // rung and its ink at another. Every box, baseline, lane and trim in this function is
-    // solved from this one answer.
-    let level = scale::draw_level();
+#[derive(Clone, Copy)]
+struct CachedTextLine {
+    x0: usize,
+    x1: usize,
+    y0: usize,
+    y1: usize,
+    rung: usize,
+    len: usize,
+    buf: [u8; 64],
+}
 
-    // 1. Top status bar (y < 48).
-    //
-    // WHY this screen reuses the shell's one status strip instead of painting its
-    // own: the sheet covers the surface with an opaque backdrop, so it has to draw
-    // a status bar, and a second copy is a second set of geometry and a second
-    // set of readings. `status` owns the one clock position and the one unbound
-    // telemetry glyph set.
-    //
-    // WHY the clock's rung is clamped to the band: the 48 status rows ARE the clock's
-    // container, and at its rung its box already closes one row inside them. A reader who
-    // raised "Text size" therefore gets the clock at the largest rung the band carries,
-    // which today is the authored one: the ink does not grow here, and the reason it cannot
-    // is the band's height, not this screen. The clamp only ever walks *down* from the rung
-    // it is handed, so a compact reader still gets the smaller clock they asked for.
-    if y < STATUS_BAR_HEIGHT {
+impl CachedTextLine {
+    fn prepare(
+        lane: Rect,
+        y0: usize,
+        rung: usize,
+        bytes: &[u8],
+        pad: usize,
+        centered: bool,
+        level: u8,
+    ) -> Self {
+        let line_h = scale::line_at(rung, level);
+        let available = if centered {
+            lane.w.saturating_sub(2 * pad)
+        } else {
+            lane.w.saturating_sub(pad)
+        };
+        let (raw, raw_len) = scale::ellipsize_at(bytes, rung, available, level);
+        let len = raw_len.min(64);
+        let mut buf = [0u8; 64];
+        buf[..len].copy_from_slice(&raw[..len]);
+        let run = &buf[..len];
+        if run.is_empty() {
+            return Self {
+                x0: 0,
+                x1: 0,
+                y0,
+                y1: y0,
+                rung,
+                len: 0,
+                buf,
+            };
+        }
+        let x0 = if centered {
+            lane.x + pad + scale::center_x_painted_at(run, rung, available, false, level)
+        } else {
+            lane.x + pad
+        };
+        let w = scale::painted_width_at(run, rung, false, level);
+        Self {
+            x0,
+            x1: x0.saturating_add(w),
+            y0,
+            y1: y0.saturating_add(line_h),
+            rung,
+            len,
+            buf,
+        }
+    }
+
+    #[inline]
+    fn pixel(&self, x: usize, y: usize, ink: u32, bg: u32, level: u8) -> Option<u32> {
+        if self.len == 0 || y < self.y0 || y >= self.y1 || x < self.x0 || x >= self.x1 {
+            return None;
+        }
+        test_text_aa_level(x, y, self.x0, self.y0, self.rung, &self.buf[..self.len], ink, bg, level)
+    }
+}
+
+/// Precomputed Power Menu frame geometry and text layout for a single `render_band` pass.
+///
+/// WHY: computing `draw_level()`, `sheet_rect_at()`, `action_plate()`, `ellipsize_at()`, and
+/// `center_x_painted_at()` once per band instead of once per pixel (1,036,800 times per frame)
+/// removes millions of redundant character-width lookups and bounds checks in QEMU.
+pub struct PowerMenuFrame {
+    level: u8,
+    clock_level: u8,
+    clock_line: CachedTextLine,
+    sheet: Rect,
+    sheet_inner: Rect,
+    title_line: CachedTextLine,
+    desc_line: CachedTextLine,
+    plates: [Rect; 4],
+    row_cy: [usize; 2],
+    name_lines: [CachedTextLine; 4],
+    subject_lines: [CachedTextLine; 4],
+    pill: Rect,
+    pill_inner: Rect,
+    cancel_line: CachedTextLine,
+}
+
+impl PowerMenuFrame {
+    pub fn prepare(state: &LauncherState) -> Self {
+        let level = scale::draw_level();
         let clock_level = status::clock_rung_at(level);
-        if state.clock_source_ok {
-            if let Some(c) = start_pixel(
-                x,
-                y,
+        let clock_line = if state.clock_source_ok {
+            CachedTextLine::prepare(
                 Rect::new(0, 0, SCREEN_WIDTH, 0),
                 status::CLOCK_Y,
                 status::CLOCK_SCALE,
                 &state.clock_time,
-                0xFFCBD5E1,
-                COLOR_BG_TOP,
                 status::CLOCK_X,
+                false,
                 clock_level,
-            ) {
-                return c;
+            )
+        } else {
+            CachedTextLine {
+                x0: 0,
+                x1: 0,
+                y0: 0,
+                y1: 0,
+                rung: status::CLOCK_SCALE,
+                len: 0,
+                buf: [0u8; 64],
             }
-        }
-        if let Some(c) = status::marks(x, y, 0xFFCBD5E1) {
-            return c;
-        }
-        return COLOR_BG_TOP;
-    }
-
-    // 2. The home mark, painted by the platform's own raster.
-    //
-    // WHY this replaced a filled box: the sheet used to ink these rows with
-    // `y >= 1410 && y <= 1416 && x >= 260 && x <= 460`, which filled 201 columns
-    // by SEVEN rows with square ends -- wider than the panel's own 200-column
-    // mark, starting eight rows above it, and one more rectangle the shell kept
-    // for a gesture the rest of the device shows one mark for. `home_band::pixel`
-    // is the shape every
-    // application copies, so the sheet now shows the mark the rest of the device
-    // shows, and nothing else in these rows.
-    //
-    // WHAT DID NOT MOVE: what a tap here does. The sheet still dismisses on any
-    // tap its own controls did not take (`power_menu_hit`'s `Dismiss` arm); only
-    // the ink changed.
-    if let Some(ink) = interos_std::design::home_band::pixel(x, y, 0x55FFFFFF) {
-        return ink;
-    }
-
-    // 3. Main Modal Sheet Drawer.
-    let sheet = sheet_rect_at(level);
-    if round_contains(&sheet, SHEET_RADIUS, x, y) {
-        let inner = sheet.inset(1);
-        if !round_contains(&inner, SHEET_RADIUS.saturating_sub(1), x, y) {
-            return SHEET_BORDER;
-        }
-
-        // Top drag handle pill
-        if round_contains(&HANDLE_RECT, 2, x, y) {
-            return HANDLE_COLOR;
-        }
-
-        // Header: the title and its instruction, both centred in the sheet's own text lane.
-        // WHY the lane is the sheet inset rather than the display: the authored instruction
-        // line fits this lane whole at the platform's rung -- and at the top rung it does not
-        // fit the sheet at all, so a lane centred on the same axis is what keeps a grown line
-        // off the border instead of across it.
+        };
+        let sheet = sheet_rect_at(level);
+        let sheet_inner = sheet.inset(1);
         let header_lane = Rect::new(
             sheet.x + CANCEL_LABEL_PAD,
             0,
             sheet.w - 2 * CANCEL_LABEL_PAD,
             0,
         );
-        if let Some(c) = line_pixel(
-            x,
-            y,
+        let title_line = CachedTextLine::prepare(
             header_lane,
             TITLE_Y0,
             TITLE_SCALE,
             b"Power & Safety",
-            0xFFFFFFFF,
-            SHEET_FILL,
             0,
+            true,
             level,
-        ) {
-            return c;
-        }
-        if let Some(c) = line_pixel(
-            x,
-            y,
+        );
+        let desc_line = CachedTextLine::prepare(
             header_lane,
             desc_y0_at(level),
             DESC_SCALE,
             b"Select an option or tap Cancel to return",
-            0xFF94A3B8,
-            SHEET_FILL,
             0,
+            true,
             level,
-        ) {
-            return c;
+        );
+        let plates = [
+            action_plate(ACTIONS[0].cx, 0, level),
+            action_plate(ACTIONS[1].cx, 0, level),
+            action_plate(ACTIONS[2].cx, 1, level),
+            action_plate(ACTIONS[3].cx, 1, level),
+        ];
+        let row_cy = [row_cy_at(0, level), row_cy_at(1, level)];
+        let name_y = [name_y0_at(0, level), name_y0_at(1, level)];
+        let subject_y = [subject_y0_at(0, level), subject_y0_at(1, level)];
+        let name_lines = [
+            CachedTextLine::prepare(plates[0], name_y[0], NAME_SCALE, ACTIONS[0].name, GRID_LANE_PAD, true, level),
+            CachedTextLine::prepare(plates[1], name_y[0], NAME_SCALE, ACTIONS[1].name, GRID_LANE_PAD, true, level),
+            CachedTextLine::prepare(plates[2], name_y[1], NAME_SCALE, ACTIONS[2].name, GRID_LANE_PAD, true, level),
+            CachedTextLine::prepare(plates[3], name_y[1], NAME_SCALE, ACTIONS[3].name, GRID_LANE_PAD, true, level),
+        ];
+        let subject_lines = [
+            CachedTextLine::prepare(plates[0], subject_y[0], SUBJECT_SCALE, ACTIONS[0].subject, GRID_LANE_PAD, true, level),
+            CachedTextLine::prepare(plates[1], subject_y[0], SUBJECT_SCALE, ACTIONS[1].subject, GRID_LANE_PAD, true, level),
+            CachedTextLine::prepare(plates[2], subject_y[1], SUBJECT_SCALE, ACTIONS[2].subject, GRID_LANE_PAD, true, level),
+            CachedTextLine::prepare(plates[3], subject_y[1], SUBJECT_SCALE, ACTIONS[3].subject, GRID_LANE_PAD, true, level),
+        ];
+        let pill = cancel_pill(level);
+        let pill_inner = pill.inset(1);
+        let cancel_line = CachedTextLine::prepare(
+            pill,
+            cancel_label_y_at(level),
+            NAME_SCALE,
+            b"Cancel",
+            CANCEL_LABEL_PAD,
+            true,
+            level,
+        );
+        Self {
+            level,
+            clock_level,
+            clock_line,
+            sheet,
+            sheet_inner,
+            title_line,
+            desc_line,
+            plates,
+            row_cy,
+            name_lines,
+            subject_lines,
+            pill,
+            pill_inner,
+            cancel_line,
         }
+    }
 
-        // The four actions: one walk of the table the press test walks too.
-        for (index, action) in ACTIONS.iter().enumerate() {
-            let row = index / 2;
-            let plate = action_plate(action.cx, row, level);
-            if !plate.contains(x, y) {
-                continue;
-            }
-            let cy = row_cy_at(row, level);
-            let dx = (x as i32) - (action.cx as i32);
-            let dy = (y as i32) - (cy as i32);
-            let d2 = dx * dx + dy * dy;
-            if d2 <= BTN_R2 {
-                if let Some(c) = (action.icon)(x, y, action.cx, cy, 0xFFFFFFFF) {
+    pub fn color_at(&self, x: usize, y: usize, state: &LauncherState) -> u32 {
+        if y < STATUS_BAR_HEIGHT {
+            if state.clock_source_ok {
+                if let Some(c) = self.clock_line.pixel(x, y, 0xFFCBD5E1, COLOR_BG_TOP, self.clock_level) {
                     return c;
                 }
-                if d2 >= (BTN_RADIUS - 2) * (BTN_RADIUS - 2) {
-                    return action.ring;
+            }
+            if let Some(c) = status::marks(x, y, 0xFFCBD5E1) {
+                return c;
+            }
+            return COLOR_BG_TOP;
+        }
+
+        if let Some(ink) = interos_std::design::home_band::pixel(x, y, 0x55FFFFFF) {
+            return ink;
+        }
+
+        if round_contains(&self.sheet, SHEET_RADIUS, x, y) {
+            if !round_contains(&self.sheet_inner, SHEET_RADIUS.saturating_sub(1), x, y) {
+                return SHEET_BORDER;
+            }
+            if round_contains(&HANDLE_RECT, 2, x, y) {
+                return HANDLE_COLOR;
+            }
+            if let Some(c) = self.title_line.pixel(x, y, 0xFFFFFFFF, SHEET_FILL, self.level) {
+                return c;
+            }
+            if let Some(c) = self.desc_line.pixel(x, y, 0xFF94A3B8, SHEET_FILL, self.level) {
+                return c;
+            }
+            for (index, action) in ACTIONS.iter().enumerate() {
+                if !self.plates[index].contains(x, y) {
+                    continue;
                 }
-                return action.fill;
+                let cy = self.row_cy[index / 2];
+                let dx = (x as i32) - (action.cx as i32);
+                let dy = (y as i32) - (cy as i32);
+                let d2 = dx * dx + dy * dy;
+                if d2 <= BTN_R2 {
+                    if let Some(c) = (action.icon)(x, y, action.cx, cy, 0xFFFFFFFF) {
+                        return c;
+                    }
+                    if d2 >= (BTN_RADIUS - 2) * (BTN_RADIUS - 2) {
+                        return action.ring;
+                    }
+                    return action.fill;
+                }
+                if let Some(c) = self.name_lines[index].pixel(x, y, 0xFFFFFFFF, SHEET_FILL, self.level) {
+                    return c;
+                }
+                if let Some(c) = self.subject_lines[index].pixel(x, y, action.subject_ink, SHEET_FILL, self.level) {
+                    return c;
+                }
+                return SHEET_FILL;
             }
-            if let Some(c) = line_pixel(
-                x,
-                y,
-                plate,
-                name_y0_at(row, level),
-                NAME_SCALE,
-                action.name,
-                0xFFFFFFFF,
-                SHEET_FILL,
-                GRID_LANE_PAD,
-                level,
-            ) {
-                return c;
-            }
-            if let Some(c) = line_pixel(
-                x,
-                y,
-                plate,
-                subject_y0_at(row, level),
-                SUBJECT_SCALE,
-                action.subject,
-                action.subject_ink,
-                SHEET_FILL,
-                GRID_LANE_PAD,
-                level,
-            ) {
-                return c;
+            if round_contains(&self.pill, CANCEL_RADIUS, x, y) {
+                if !round_contains(&self.pill_inner, CANCEL_RADIUS.saturating_sub(1), x, y) {
+                    return COLOR_CANCEL_BORDER;
+                }
+                if let Some(c) = self.cancel_line.pixel(x, y, COLOR_CANCEL_TEXT, COLOR_CANCEL_FILL, self.level) {
+                    return c;
+                }
+                return COLOR_CANCEL_FILL;
             }
             return SHEET_FILL;
         }
 
-        // Cancel pill: the box the press test measures first, drawn here second.
-        let pill = cancel_pill(level);
-        if round_contains(&pill, CANCEL_RADIUS, x, y) {
-            let c_inner = pill.inset(1);
-            if !round_contains(&c_inner, CANCEL_RADIUS.saturating_sub(1), x, y) {
-                return COLOR_CANCEL_BORDER;
-            }
-            if let Some(c) = line_pixel(
-                x,
-                y,
-                pill,
-                cancel_label_y_at(level),
-                NAME_SCALE,
-                b"Cancel",
-                COLOR_CANCEL_TEXT,
-                COLOR_CANCEL_FILL,
-                CANCEL_LABEL_PAD,
-                level,
-            ) {
-                return c;
-            }
-            return COLOR_CANCEL_FILL;
-        }
-
-        return SHEET_FILL;
+        let t = (y.saturating_sub(STATUS_BAR_HEIGHT) * 255) / (SCREEN_HEIGHT - STATUS_BAR_HEIGHT);
+        let r1 = (COLOR_BG_TOP >> 16) & 0xFF;
+        let g1 = (COLOR_BG_TOP >> 8) & 0xFF;
+        let b1 = COLOR_BG_TOP & 0xFF;
+        let r2 = (COLOR_BG_BOT >> 16) & 0xFF;
+        let g2 = (COLOR_BG_BOT >> 8) & 0xFF;
+        let b2 = COLOR_BG_BOT & 0xFF;
+        let lerp = |a: u32, b: u32| -> u32 {
+            let v = a as i64 + ((b as i64 - a as i64) * t as i64 / 255);
+            v.clamp(0, 255) as u32
+        };
+        0xFF000000 | (lerp(r1, r2) << 16) | (lerp(g1, g2) << 8) | lerp(b1, b2)
     }
+}
 
-    // Smooth subtle vertical backdrop gradient outside the sheet
-    let t = (y.saturating_sub(STATUS_BAR_HEIGHT) * 255) / (SCREEN_HEIGHT - STATUS_BAR_HEIGHT);
-    let r1 = (COLOR_BG_TOP >> 16) & 0xFF;
-    let g1 = (COLOR_BG_TOP >> 8) & 0xFF;
-    let b1 = COLOR_BG_TOP & 0xFF;
-    let r2 = (COLOR_BG_BOT >> 16) & 0xFF;
-    let g2 = (COLOR_BG_BOT >> 8) & 0xFF;
-    let b2 = COLOR_BG_BOT & 0xFF;
-    // WHY i64 and a clamp: the delta is signed, and the old i32-to-u32 cast of a
-    // negative quotient panicked on add in debug builds when the bottom stop was
-    // darker than the top. Interpolating in i64 and clamping keeps every channel
-    // inside 0..=255 for either stop order.
-    let lerp = |a: u32, b: u32| -> u32 {
-        let v = a as i64 + ((b as i64 - a as i64) * t as i64 / 255);
-        v.clamp(0, 255) as u32
-    };
-    let r = lerp(r1, r2);
-    let g = lerp(g1, g2);
-    let b = lerp(b1, b2);
-
-    0xFF000000 | (r << 16) | (g << 8) | b
+pub fn get_power_menu_color(x: usize, y: usize, state: &LauncherState) -> u32 {
+    PowerMenuFrame::prepare(state).color_at(x, y, state)
 }
