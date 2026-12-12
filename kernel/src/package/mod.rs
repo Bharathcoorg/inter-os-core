@@ -264,7 +264,15 @@ pub fn restore_persisted_rapp_intents() {
             continue;
         }
 
-        match parse_rapp(&blob.bytes) {
+        let Ok(blob_bytes) = blob.read_all_verified() else {
+            crate::serial_println!(
+                "[CONTENT] Persisted package '{}' payload failed verification during intent restoration; skipping.",
+                entry.package_id
+            );
+            continue;
+        };
+
+        match parse_rapp(&blob_bytes) {
             Ok(manifest) => {
                 if manifest.package_id == entry.package_id && manifest.version == entry.version {
                     if !manifest.intents.is_empty() {

@@ -1975,23 +1975,42 @@ pub extern "C" fn sys_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
             };
             drop(sched);
 
-            let store = crate::package::PACKAGE_BLOB_STORE.lock();
-            let blob = match store.get(pkg_id) {
-                Some(b) => b,
-                None => return SyscallResult::FileNotFound as i64,
+            let blob = {
+                let store = crate::package::PACKAGE_BLOB_STORE.lock();
+                match store.get(pkg_id) {
+                    Some(b) => b.clone(),
+                    None => return SyscallResult::FileNotFound as i64,
+                }
             };
             if blob.code_digest != [0u8; 32] && blob.code_digest != caller_digest {
                 return SyscallResult::PermissionDenied as i64;
             }
-            if offset >= blob.bytes.len() {
+            let blob_len = blob.len();
+            if offset >= blob_len {
                 return 0; // EOF
             }
-            let available = blob.bytes.len() - offset;
+            let available = blob_len - offset;
             let to_copy = core::cmp::min(len, available);
-            if copy_to_user(a2, &blob.bytes[offset..offset + to_copy]).is_err() {
-                return SyscallResult::InvalidArguments as i64;
+            let mut chunk_buf = alloc::vec![0u8; core::cmp::min(to_copy, 65536)];
+            let mut copied = 0usize;
+            while copied < to_copy {
+                let want = core::cmp::min(chunk_buf.len(), to_copy - copied);
+                let got = match blob.read_range(offset + copied, &mut chunk_buf[..want]) {
+                    Ok(n) => n,
+                    Err(()) => return SyscallResult::DeviceError as i64,
+                };
+                if got == 0 {
+                    break;
+                }
+                if copy_to_user(a2 + copied as u64, &chunk_buf[..got]).is_err() {
+                    return SyscallResult::InvalidArguments as i64;
+                }
+                copied += got;
+                if got < want {
+                    break;
+                }
             }
-            to_copy as i64
+            copied as i64
         }
         170 => {
             // PackageArtifactStore: a1 = pkg_name_ptr, a2 = pkg_name_len, a3 = chunk_ptr, a4 = chunk_len, a5 = append
@@ -4946,7 +4965,9 @@ pub fn sys_package_install(_cap_slot: usize, pkg_id: &str, user_consent: bool) -
         {
             let mut store = crate::package::PACKAGE_BLOB_STORE.lock();
             if let Some(previous) = previous_blob {
-                let _ = store.put(&previous.package_id, previous.version, &previous.bytes);
+                if let Ok(prev_bytes) = previous.read_all_verified() {
+                    let _ = store.put(&previous.package_id, previous.version, &prev_bytes);
+                }
             } else {
                 let _ = store.remove(pkg_id);
             }
@@ -5298,7 +5319,11 @@ pub fn dev_uninstall_verified_rapp(pkg_id: &str) -> Result<(), SyscallResult> {
     }
     if crate::fs::VFS.lock().remove_app_storage(pkg_id).is_err() {
         if let Some(blob) = previous_blob {
-            let _ = crate::package::PACKAGE_BLOB_STORE.lock().put(&blob.package_id, blob.version, &blob.bytes);
+            if let Ok(bytes) = blob.read_all_verified() {
+                let _ = crate::package::PACKAGE_BLOB_STORE
+                    .lock()
+                    .put_verified(&blob.package_id, blob.version, blob.code_digest, &bytes);
+            }
         }
         let _ = crate::package::PACKAGE_REGISTRY.lock().restore_entry(previous_entry);
         return Err(SyscallResult::DeviceError);
@@ -5364,7 +5389,11 @@ pub fn sys_package_uninstall(_cap_slot: usize, pkg_id: &str, user_consent: bool)
 
     if crate::fs::VFS.lock().remove_app_storage(pkg_id).is_err() {
         if let Some(blob) = previous_blob {
-            let _ = crate::package::PACKAGE_BLOB_STORE.lock().put(&blob.package_id, blob.version, &blob.bytes);
+            if let Ok(bytes) = blob.read_all_verified() {
+                let _ = crate::package::PACKAGE_BLOB_STORE
+                    .lock()
+                    .put_verified(&blob.package_id, blob.version, blob.code_digest, &bytes);
+            }
         }
         let _ = crate::package::PACKAGE_REGISTRY.lock().restore_entry(previous_entry);
         return Err(SyscallResult::DeviceError);
@@ -9549,14 +9578,16 @@ pub fn dev_launch_app(app_id: &str) -> Result<crate::task::TaskId, SyscallResult
     }
     // External verified `.rapp` blobs take precedence when present.
     if let Some(blob) = crate::package::PACKAGE_BLOB_STORE.lock().get(app_id).cloned() {
-        let verified = crate::package::parse_rapp(&blob.bytes)
+        let blob_bytes = blob.read_all_verified()
+            .map_err(|_| SyscallResult::IntegrityViolation)?;
+        let verified = crate::package::parse_rapp(&blob_bytes)
             .map_err(|_| SyscallResult::IntegrityViolation)?;
         if verified.package_id != app_id || verified.version != blob.version {
             return Err(SyscallResult::IntegrityViolation);
         }
         let payload_end = verified.payload_offset.checked_add(verified.payload_len)
             .ok_or(SyscallResult::InvalidArguments)?;
-        let payload = &blob.bytes[verified.payload_offset..payload_end];
+        let payload = &blob_bytes[verified.payload_offset..payload_end];
         let parent = crate::task::TaskId(0);
         let tid = crate::task::user::spawn_verified_rapp_process(&verified, payload, parent)
             .map_err(|_| SyscallResult::DeviceError)?;
@@ -9779,11 +9810,15 @@ fn launch_registered_package(app_id: &str, parent_id: TaskId) -> Result<crate::t
             return Err(SyscallResult::PermissionDenied);
         }
         if let Some(blob) = crate::package::PACKAGE_BLOB_STORE.lock().get(app_id).cloned() {
-            if crate::crypto::Sha256::digest(&blob.bytes) != registered.code_digest {
+            let Ok(blob_bytes) = blob.read_all_verified() else {
+                serial_println!("[PACKAGE] launch refused (integrity): stored APK digest mismatch or unreadable for '{}'", app_id);
+                return Err(SyscallResult::IntegrityViolation);
+            };
+            if crate::crypto::Sha256::digest(&blob_bytes) != registered.code_digest {
                 serial_println!("[PACKAGE] launch refused (integrity): stored APK digest mismatch for '{}'", app_id);
                 return Err(SyscallResult::IntegrityViolation);
             }
-            match crate::compat::android::signing::apk_signer_identity_checked(&blob.bytes) {
+            match crate::compat::android::signing::apk_signer_identity_checked(&blob_bytes) {
                 Ok(signer) if signer == registered.signer_identity => {}
                 Ok(_) => {
                     serial_println!("[PACKAGE] launch refused (authenticity): stored APK signer mismatch for '{}'", app_id);
@@ -9823,7 +9858,9 @@ fn launch_registered_package(app_id: &str, parent_id: TaskId) -> Result<crate::t
     // from the mutable VFS namespace while retaining kernel-side verification.
     if !app_id.is_empty() && !app_id.contains('/') && !app_id.contains('\\') && !app_id.contains("..") {
         if let Some(blob) = crate::package::PACKAGE_BLOB_STORE.lock().get(app_id).cloned() {
-            let verified = crate::package::parse_rapp(&blob.bytes)
+            let blob_bytes = blob.read_all_verified()
+                .map_err(|_| SyscallResult::IntegrityViolation)?;
+            let verified = crate::package::parse_rapp(&blob_bytes)
                 .map_err(|_| SyscallResult::IntegrityViolation)?;
             if verified.package_id != app_id || verified.version != blob.version || verified.payload_len == 0 {
                 return Err(SyscallResult::IntegrityViolation);
@@ -9833,10 +9870,10 @@ fn launch_registered_package(app_id: &str, parent_id: TaskId) -> Result<crate::t
             }
             let payload_end = verified.payload_offset.checked_add(verified.payload_len)
                 .ok_or(SyscallResult::InvalidArguments)?;
-            if payload_end > blob.bytes.len() {
+            if payload_end > blob_bytes.len() {
                 return Err(SyscallResult::IntegrityViolation);
             }
-            let payload = &blob.bytes[verified.payload_offset..payload_end];
+            let payload = &blob_bytes[verified.payload_offset..payload_end];
             if verified.arch == crate::package::RappArch::Wasm {
                 authorize_manifest_for_install(&verified)?;
                 let tid = crate::task::user::spawn_app_browser(parent_id);

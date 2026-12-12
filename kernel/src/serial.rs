@@ -1023,7 +1023,9 @@ fn handle_rapp_command(s: &str) -> bool {
                 verified.protection.name());
         } else {
             if let Some(previous) = previous_blob {
-                let _ = crate::package::PACKAGE_BLOB_STORE.lock().put(&previous.package_id, previous.version, &previous.bytes);
+                if let Ok(prev_bytes) = previous.read_all_verified() {
+                    let _ = crate::package::PACKAGE_BLOB_STORE.lock().put(&previous.package_id, previous.version, &prev_bytes);
+                }
             } else {
                 let _ = crate::package::PACKAGE_BLOB_STORE.lock().remove(&verified.package_id);
             }

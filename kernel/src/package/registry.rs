@@ -882,7 +882,10 @@ impl PackageRegistry {
             let Some(blob) = crate::package::PACKAGE_BLOB_STORE.lock().get(&entry.package_id).cloned() else {
                 return false;
             };
-            let Ok(manifest) = crate::package::parse_rapp(&blob.bytes) else {
+            let Ok(blob_bytes) = blob.read_all_verified() else {
+                return false;
+            };
+            let Ok(manifest) = crate::package::parse_rapp(&blob_bytes) else {
                 return false;
             };
             manifest.policy.dependencies.iter().any(|dep| dep.package_id == package_id)

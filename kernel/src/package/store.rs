@@ -18,305 +18,824 @@ pub const MAX_TOTAL_STORE_BYTES:usize = 32 * 1024 * 1024;
 /// so concurrent staging sessions cannot exhaust the 64 MiB kernel heap.
 pub const MAX_TOTAL_CANDIDATE_BYTES: usize = 32 * 1024 * 1024;
 
+#[cfg(test)]
+static TEST_BACKING_FILES: Mutex<BTreeMap<String, Vec<u8>>> = Mutex::new(BTreeMap::new());
+
+/// Payload representation for a persisted package blob.
+///
+/// Small payloads (`<= MAX_BLOB_SIZE`) are held inline in the `PKG1`/`PKG2`
+/// journal record; large payloads (`> MAX_BLOB_SIZE`, up to `MAX_RUNTIME_ARTIFACT_SIZE`)
+/// are stored in content-addressed files on the persistent block filesystem so
+/// multi-megabyte APKs are not retained in the kernel heap.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PackagePayload {
+    Inline(Vec<u8>),
+    BlockBacked { len: usize, digest: [u8; 32] },
+}
+
 #[derive(Clone)]
-pub struct PackageBlob { pub package_id:String, pub version:(u16,u16,u16), pub code_digest:[u8; 32], pub bytes:Vec<u8> }
+pub struct PackageBlob {
+    pub package_id: String,
+    pub version: (u16, u16, u16),
+    pub code_digest: [u8; 32],
+    pub payload: PackagePayload,
+}
+
+impl PackageBlob {
+    pub fn len(&self) -> usize {
+        match &self.payload {
+            PackagePayload::Inline(bytes) => bytes.len(),
+            PackagePayload::BlockBacked { len, .. } => *len,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn is_block_backed(&self) -> bool {
+        matches!(self.payload, PackagePayload::BlockBacked { .. })
+    }
+
+    pub fn backing_digest(&self) -> Option<[u8; 32]> {
+        match &self.payload {
+            PackagePayload::BlockBacked { digest, .. } => Some(*digest),
+            PackagePayload::Inline(_) => None,
+        }
+    }
+
+    /// Reads up to `out.len()` bytes starting at `offset` from either the inline
+    /// buffer or the content-addressed block-backed file.
+    pub fn read_range(&self, offset: usize, out: &mut [u8]) -> Result<usize, ()> {
+        let total_len = self.len();
+        if out.is_empty() || offset >= total_len {
+            return Ok(0);
+        }
+        let available = total_len - offset;
+        let to_read = core::cmp::min(available, out.len());
+        match &self.payload {
+            PackagePayload::Inline(bytes) => {
+                out[..to_read].copy_from_slice(&bytes[offset..offset + to_read]);
+                Ok(to_read)
+            }
+            PackagePayload::BlockBacked { digest, .. } => {
+                let fname = PackageBlobStore::pkg_data_file_name_for_digest(digest);
+                #[cfg(test)]
+                {
+                    let files = TEST_BACKING_FILES.lock();
+                    if let Some(data) = files.get(&fname) {
+                        if offset >= data.len() {
+                            return Ok(0);
+                        }
+                        let avail = core::cmp::min(to_read, data.len() - offset);
+                        out[..avail].copy_from_slice(&data[offset..offset + avail]);
+                        return Ok(avail);
+                    }
+                }
+                let mut read_total = 0usize;
+                while read_total < to_read {
+                    let chunk_end = core::cmp::min(read_total + 65536, to_read);
+                    let got = crate::storage::filesystem::load_data_file_range(
+                        &fname,
+                        (offset + read_total) as u64,
+                        &mut out[read_total..chunk_end],
+                    )
+                    .map_err(|_| ())?;
+                    if got == 0 {
+                        break;
+                    }
+                    let expected = chunk_end - read_total;
+                    read_total += got;
+                    if got < expected {
+                        break;
+                    }
+                }
+                Ok(read_total)
+            }
+        }
+    }
+
+    /// Reads the entire payload and verifies its SHA-256 digest against `code_digest`.
+    pub fn read_all_verified(&self) -> Result<Vec<u8>, ()> {
+        match &self.payload {
+            PackagePayload::Inline(bytes) => {
+                let actual = crate::crypto::Sha256::digest(bytes);
+                if self.code_digest != [0u8; 32] && actual != self.code_digest {
+                    return Err(());
+                }
+                Ok(bytes.clone())
+            }
+            PackagePayload::BlockBacked { len, digest } => {
+                let mut out = Vec::new();
+                if out.try_reserve_exact(*len).is_err() {
+                    return Err(());
+                }
+                out.resize(*len, 0);
+                let mut off = 0usize;
+                while off < *len {
+                    let end = core::cmp::min(off + 65536, *len);
+                    let got = self.read_range(off, &mut out[off..end])?;
+                    if got != (end - off) {
+                        return Err(());
+                    }
+                    off = end;
+                }
+                let actual = crate::crypto::Sha256::digest(&out);
+                if actual != *digest || (self.code_digest != [0u8; 32] && actual != self.code_digest) {
+                    return Err(());
+                }
+                Ok(out)
+            }
+        }
+    }
+}
 
 pub struct PackageBlobStore {
- blobs:Vec<PackageBlob>,
- /// Test-only persist override (0=real device, 1=succeed, 2=fail). Per-instance
- /// so the parallel host test runner cannot race a global.
- #[cfg(test)]
- persist_mode: core::cell::Cell<u8>,
+    blobs: Vec<PackageBlob>,
+    /// Digests of old block-backed generations awaiting safe reclamation once
+    /// the new `PKG2` journal record has committed and no blob references them.
+    pending_reclaim_digests: Vec<[u8; 32]>,
+    /// Test-only persist override (0=real device, 1=succeed, 2=fail). Per-instance
+    /// so the parallel host test runner cannot race a global.
+    #[cfg(test)]
+    persist_mode: core::cell::Cell<u8>,
+    #[cfg(test)]
+    mock_journal: core::cell::RefCell<Option<Vec<u8>>>,
 }
+
 impl PackageBlobStore {
- pub const fn new()->Self{Self{blobs:Vec::new(), #[cfg(test)] persist_mode:core::cell::Cell::new(0)}}
- fn total_bytes(&self)->usize{
-  self.blobs.iter().fold(0usize,|acc,b|acc.saturating_add(b.bytes.len()))
- }
- pub fn put(&mut self,package_id:&str,version:(u16,u16,u16),bytes:&[u8])->Result<(),()>{
-  if !crate::package::rapp::is_valid_package_id(package_id){return Err(());}
-  if bytes.is_empty()||bytes.len()>MAX_BLOB_SIZE{return Err(());}
-  let code_digest = crate::crypto::Sha256::digest(bytes);
-  let previous=self.blobs.clone();
-  if let Some(b)=self.blobs.iter_mut().find(|b|b.package_id==package_id){b.version=version;b.code_digest=code_digest;b.bytes.clear();b.bytes.extend_from_slice(bytes);}
-  else {if self.blobs.len()>=MAX_BLOBS{return Err(());}self.blobs.push(PackageBlob{package_id:package_id.to_string(),version,code_digest,bytes:bytes.to_vec()});}
-  if self.persist().is_err() {
-   self.blobs=previous;
-   return Err(());
-  }
-  Ok(())
- }
- pub fn put_verified(&mut self,package_id:&str,version:(u16,u16,u16),code_digest:[u8;32],bytes:&[u8])->Result<(),()>{
-  if !crate::package::rapp::is_valid_package_id(package_id){return Err(());}
-  if bytes.is_empty()||bytes.len()>MAX_RUNTIME_ARTIFACT_SIZE{return Err(());}
-  let existing_len=self.blobs.iter().find(|b|b.package_id==package_id).map(|b|b.bytes.len()).unwrap_or(0);
-  if existing_len==0 && self.blobs.len()>=MAX_BLOBS{return Err(());}
-  let new_total=self.total_bytes().saturating_sub(existing_len).checked_add(bytes.len()).ok_or(())?;
-  if new_total>MAX_TOTAL_STORE_BYTES{return Err(());}
-  let previous=self.blobs.clone();
-  if let Some(b)=self.blobs.iter_mut().find(|b|b.package_id==package_id){b.version=version;b.code_digest=code_digest;b.bytes.clear();b.bytes.extend_from_slice(bytes);}
-  else {self.blobs.push(PackageBlob{package_id:package_id.to_string(),version,code_digest,bytes:bytes.to_vec()});}
-  // Fail closed if persistence fails (including payloads exceeding the journal
-  // record capacity) rather than silently drifting between registry and blob store.
-  if self.persist().is_err() {
-   self.blobs=previous;
-   return Err(());
-  }
-  Ok(())
- }
-  pub fn put_runtime(&mut self,package_id:&str,version:(u16,u16,u16),bytes:&[u8])->Result<(),()>{
-   if !crate::package::rapp::is_valid_package_id(package_id){return Err(());}
-   // Accept only what the PKG1 journal can persist; a larger payload cannot be
-   // encoded and is refused rather than accepted as a non-durable drift.
-   if bytes.is_empty()||bytes.len()>MAX_BLOB_SIZE{return Err(());}
-   let existing_idx=self.blobs.iter().position(|b|b.package_id==package_id);
-   let existing_len=existing_idx.map(|i|self.blobs[i].bytes.len()).unwrap_or(0);
-   if existing_idx.is_none() && self.blobs.len()>=MAX_BLOBS{return Err(());}
-   let new_total=self.total_bytes().saturating_sub(existing_len).checked_add(bytes.len()).ok_or(())?;
-   if new_total>MAX_TOTAL_STORE_BYTES{return Err(());}
-   let code_digest = crate::crypto::Sha256::digest(bytes);
-   let previous=self.blobs.clone();
-   if let Some(idx)=existing_idx{
-    let b=&mut self.blobs[idx];
-    b.version=version;
-    b.code_digest=code_digest;
-    b.bytes.clear();
-    b.bytes.extend_from_slice(bytes);
-   } else {
-    self.blobs.push(PackageBlob{package_id:package_id.to_string(),version,code_digest,bytes:bytes.to_vec()});
-   }
-   // Fail closed: a persist failure rolls the in-RAM store back.
-   if self.persist().is_err(){self.blobs=previous;return Err(());}
-   Ok(())
-  }
-  pub fn append_runtime(&mut self,package_id:&str,chunk:&[u8])->Result<(),()>{
-   if !crate::package::rapp::is_valid_package_id(package_id){return Err(());}
-   if chunk.is_empty(){return Err(());}
-   let idx=self.blobs.iter().position(|b|b.package_id==package_id).ok_or(())?;
-   let new_blob_len=self.blobs[idx].bytes.len().checked_add(chunk.len()).ok_or(())?;
-   // Never grow a blob past what the PKG1 record can persist.
-   if new_blob_len>MAX_BLOB_SIZE{return Err(());}
-   let new_total=self.total_bytes().checked_add(chunk.len()).ok_or(())?;
-   if new_total>MAX_TOTAL_STORE_BYTES{return Err(());}
-   let previous=self.blobs.clone();
-   let b=&mut self.blobs[idx];
-   b.bytes.extend_from_slice(chunk);
-   b.code_digest = crate::crypto::Sha256::digest(&b.bytes);
-   if self.persist().is_err(){self.blobs=previous;return Err(());}
-   Ok(())
-  }
- pub fn get(&self,id:&str)->Option<&PackageBlob>{self.blobs.iter().find(|b|b.package_id==id)} fn pkg_data_file_name(package_id: &str) -> String {
-  let digest = crate::crypto::Sha256::digest(package_id.as_bytes());
-  let tag = u64::from_be_bytes([
-   digest[0], digest[1], digest[2], digest[3],
-   digest[4], digest[5], digest[6], digest[7],
-  ]);
-  format!("/data/.pkg.{:016x}", tag)
- }
-
- pub fn remove(&mut self,id:&str)->Result<bool,()>{
-  let Some(pos)=self.blobs.iter().position(|b|b.package_id==id) else {return Ok(false);};
-  let was_large = self.blobs[pos].bytes.len() > MAX_BLOB_SIZE;
-  let previous=self.blobs.clone();
-  self.blobs.remove(pos);
-  if self.persist().is_err(){self.blobs=previous;return Err(());}
-  if was_large {
-   let _ = crate::storage::filesystem::remove_data_file(&Self::pkg_data_file_name(id));
-  }
-  Ok(true)
- }
-  fn persist(&self)->Result<(),()>{
-   #[cfg(test)] match self.persist_mode.get() { 1=>return Ok(()), 2=>return Err(()), _=>{} }
-   // Fast path: if every blob fits inline in the 64 KiB PKG1 journal record,
-   // keep the legacy PKG1 format for full backward compatibility.
-   let fits_pkg1 = {
-    let mut need = 5usize;
-    let mut ok = true;
-    for b in &self.blobs {
-     if !crate::package::rapp::is_valid_package_id(&b.package_id) || b.bytes.len() > MAX_BLOB_SIZE {
-      ok = false;
-      break;
-     }
-     match need.checked_add(1 + b.package_id.len() + 6 + 4 + b.bytes.len()) {
-      Some(n) if n <= 65472 => need = n,
-      _ => { ok = false; break; }
-     }
+    pub const fn new() -> Self {
+        Self {
+            blobs: Vec::new(),
+            pending_reclaim_digests: Vec::new(),
+            #[cfg(test)]
+            persist_mode: core::cell::Cell::new(0),
+            #[cfg(test)]
+            mock_journal: core::cell::RefCell::new(None),
+        }
     }
-    ok
-   };
-   if fits_pkg1 {
-    let mut out=Vec::with_capacity(65472); out.resize(65472,0);out[..4].copy_from_slice(b"PKG1");out[4]=self.blobs.len()as u8;let mut p=5;
-    for b in &self.blobs{let id=b.package_id.as_bytes();if !crate::package::rapp::is_valid_package_id(&b.package_id)||p+1+id.len()+6+4+b.bytes.len()>out.len(){return Err(());}
-     out[p]=id.len()as u8;p+=1;out[p..p+id.len()].copy_from_slice(id);p+=id.len();
-     out[p..p+2].copy_from_slice(&b.version.0.to_le_bytes());out[p+2..p+4].copy_from_slice(&b.version.1.to_le_bytes());out[p+4..p+6].copy_from_slice(&b.version.2.to_le_bytes());p+=6;
-     out[p..p+4].copy_from_slice(&(b.bytes.len()as u32).to_le_bytes());p+=4;out[p..p+b.bytes.len()].copy_from_slice(&b.bytes);p+=b.bytes.len();
+
+    fn total_bytes(&self) -> usize {
+        self.blobs.iter().fold(0usize, |acc, b| acc.saturating_add(b.len()))
     }
-    return crate::storage::persistent::commit_kind(&out[..p],5).map(|_|()).map_err(|_|());
-   }
 
-   // PKG2 path: payloads exceeding MAX_BLOB_SIZE (real Android APKs up to
-   // MAX_RUNTIME_ARTIFACT_SIZE) are persisted durably in the persistent block
-   // filesystem and referenced by SHA-256 digest + length in the PKG2 journal.
-   let mut out = Vec::with_capacity(65472);
-   out.resize(65472, 0);
-   out[..4].copy_from_slice(b"PKG2");
-   out[4] = self.blobs.len() as u8;
-   let mut p = 5usize;
-   for b in &self.blobs {
-    let id = b.package_id.as_bytes();
-    if !crate::package::rapp::is_valid_package_id(&b.package_id)
-     || b.bytes.is_empty()
-     || b.bytes.len() > MAX_RUNTIME_ARTIFACT_SIZE
-    {
-     return Err(());
+    pub(crate) fn pkg_data_file_name_for_digest(code_digest: &[u8; 32]) -> String {
+        let tag = u64::from_be_bytes([
+            code_digest[0], code_digest[1], code_digest[2], code_digest[3],
+            code_digest[4], code_digest[5], code_digest[6], code_digest[7],
+        ]);
+        format!("/data/.pkg.{:016x}", tag)
     }
-    let use_inline = b.bytes.len() <= MAX_BLOB_SIZE
-     && p.saturating_add(1 + id.len() + 6 + 1 + 4 + b.bytes.len()) <= out.len();
-    if use_inline {
-     out[p] = id.len() as u8; p += 1;
-     out[p..p + id.len()].copy_from_slice(id); p += id.len();
-     out[p..p + 2].copy_from_slice(&b.version.0.to_le_bytes());
-     out[p + 2..p + 4].copy_from_slice(&b.version.1.to_le_bytes());
-     out[p + 4..p + 6].copy_from_slice(&b.version.2.to_le_bytes());
-     p += 6;
-     out[p] = 0; p += 1; // inline payload
-     out[p..p + 4].copy_from_slice(&(b.bytes.len() as u32).to_le_bytes()); p += 4;
-     out[p..p + b.bytes.len()].copy_from_slice(&b.bytes); p += b.bytes.len();
-    } else {
-     if p + 1 + id.len() + 6 + 1 + 4 + 32 > out.len() {
-      return Err(());
-     }
-     let fname = Self::pkg_data_file_name(&b.package_id);
-     let total = b.bytes.len() as u64;
-     crate::storage::filesystem::reserve_data_file(&fname, total).map_err(|_| ())?;
-     let mut off = 0usize;
-     while off < b.bytes.len() {
-      let end = core::cmp::min(off + 65536, b.bytes.len());
-      crate::storage::filesystem::store_data_file_range(&fname, off as u64, &b.bytes[off..end])
-       .map_err(|_| ())?;
-      off = end;
-     }
-     crate::storage::filesystem::truncate_data_file(&fname, total).map_err(|_| ())?;
-     out[p] = id.len() as u8; p += 1;
-     out[p..p + id.len()].copy_from_slice(id); p += id.len();
-     out[p..p + 2].copy_from_slice(&b.version.0.to_le_bytes());
-     out[p + 2..p + 4].copy_from_slice(&b.version.1.to_le_bytes());
-     out[p + 4..p + 6].copy_from_slice(&b.version.2.to_le_bytes());
-     p += 6;
-     out[p] = 1; p += 1; // block-store-backed payload
-     out[p..p + 4].copy_from_slice(&(b.bytes.len() as u32).to_le_bytes()); p += 4;
-     out[p..p + 32].copy_from_slice(&b.code_digest); p += 32;
+
+    fn is_digest_block_referenced(&self, digest: &[u8; 32]) -> bool {
+        self.blobs.iter().any(|b| match &b.payload {
+            PackagePayload::BlockBacked { digest: d, .. } => d == digest,
+            PackagePayload::Inline(_) => false,
+        })
     }
-   }
-   crate::storage::persistent::commit_kind(&out[..p], 5).map(|_| ()).map_err(|_| ())
-  }
 
-  #[cfg(test)]
-  pub fn set_persist_for_test(&mut self, mode: u8) { self.persist_mode.set(mode); }
-
-  #[cfg(test)]
-  pub fn insert_for_test(&mut self, package_id: &str, version: (u16, u16, u16), bytes: &[u8]) {
-     let code_digest = crate::crypto::Sha256::digest(bytes);
-     self.blobs.retain(|b| b.package_id != package_id);
-     self.blobs.push(PackageBlob {
-         package_id: package_id.to_string(),
-         version,
-         code_digest,
-         bytes: bytes.to_vec(),
-     });
- }
-
- #[cfg(test)]
- pub fn remove_for_test(&mut self, package_id: &str) {
-     self.blobs.retain(|b| b.package_id != package_id);
- }
-
- pub fn restore(&mut self){
-  let mut b=Vec::with_capacity(65472);
-  b.resize(65472,0);
-  let Ok(Some((_g,len)))=crate::storage::persistent::load_latest_kind(&mut b,5) else{return};
-  if len<5 { return; }
-  let is_pkg2 = match &b[..4] {
-   b"PKG1" => false,
-   b"PKG2" => true,
-   _ => return,
-  };
-
-  let n=b[4] as usize;
-  if n>MAX_BLOBS { return; }
-
-  let mut restored=Vec::with_capacity(n);
-  let mut total_restored = 0usize;
-  let mut p=5usize;
-  for _ in 0..n {
-   if p>=len { return; }
-   let il=b[p] as usize; p+=1;
-   if il==0 || il>crate::package::rapp::RAPP_MAX_PACKAGE_ID_LEN { return; }
-   let min_hdr = if is_pkg2 { il + 11 } else { il + 10 };
-   if p.checked_add(min_hdr).map(|end|end>len).unwrap_or(true) { return; }
-   let id=match core::str::from_utf8(&b[p..p+il]).ok(){Some(v)=>v,None=>return};
-   if !crate::package::rapp::is_valid_package_id(id) { return; }
-   if restored.iter().any(|entry: &PackageBlob| entry.package_id==id) { return; }
-   p+=il;
-
-   let v=(
-    u16::from_le_bytes([b[p],b[p+1]]),
-    u16::from_le_bytes([b[p+2],b[p+3]]),
-    u16::from_le_bytes([b[p+4],b[p+5]])
-   ); p+=6;
-   let storage_kind = if is_pkg2 { let k = b[p]; p += 1; k } else { 0u8 };
-   let dl=u32::from_le_bytes([b[p],b[p+1],b[p+2],b[p+3]]) as usize; p+=4;
-
-   let (blob_bytes, code_digest) = match storage_kind {
-    0 => {
-     if dl==0 || dl>MAX_BLOB_SIZE || p.checked_add(dl).map(|end|end>len).unwrap_or(true) { return; }
-     let bytes = b[p..p+dl].to_vec();
-     p += dl;
-     let digest = crate::crypto::Sha256::digest(&bytes);
-     (bytes, digest)
+    fn write_backing_file(&self, fname: &str, bytes: &[u8]) -> Result<(), ()> {
+        #[cfg(test)]
+        if self.persist_mode.get() != 0 {
+            TEST_BACKING_FILES
+                .lock()
+                .insert(fname.to_string(), bytes.to_vec());
+            return Ok(());
+        }
+        let total = bytes.len() as u64;
+        crate::storage::filesystem::reserve_data_file(fname, total).map_err(|_| ())?;
+        let mut off = 0usize;
+        while off < bytes.len() {
+            let end = core::cmp::min(off + 65536, bytes.len());
+            crate::storage::filesystem::store_data_file_range(fname, off as u64, &bytes[off..end])
+                .map_err(|_| ())?;
+            off = end;
+        }
+        crate::storage::filesystem::truncate_data_file(fname, total).map_err(|_| ())?;
+        Ok(())
     }
-    1 if is_pkg2 => {
-     if dl==0 || dl>MAX_RUNTIME_ARTIFACT_SIZE || p.checked_add(32).map(|end|end>len).unwrap_or(true) { return; }
-     let mut expected_digest = [0u8; 32];
-     expected_digest.copy_from_slice(&b[p..p+32]);
-     p += 32;
-     let new_total = match total_restored.checked_add(dl) {
-      Some(t) if t <= MAX_TOTAL_STORE_BYTES => t,
-      _ => return,
-     };
-     let fname = Self::pkg_data_file_name(id);
-     let mut bytes = Vec::new();
-     if bytes.try_reserve_exact(dl).is_err() { return; }
-     bytes.resize(dl, 0);
-     let mut off = 0usize;
-     while off < dl {
-      let end = core::cmp::min(off + 65536, dl);
-      let Ok(got) = crate::storage::filesystem::load_data_file_range(&fname, off as u64, &mut bytes[off..end]) else { return; };
-      if got != (end - off) { return; }
-      off = end;
-     }
-     let actual_digest = crate::crypto::Sha256::digest(&bytes);
-     if actual_digest != expected_digest {
-      crate::serial_println!("[PACKAGE] restore rejected: SHA-256 mismatch on block-backed payload for '{}'", id);
-      return;
-     }
-     total_restored = new_total;
-     (bytes, actual_digest)
-    }
-    _ => return,
-   };
-   if storage_kind == 0 {
-    total_restored = match total_restored.checked_add(blob_bytes.len()) {
-     Some(t) if t <= MAX_TOTAL_STORE_BYTES => t,
-     _ => return,
-    };
-   }
-   restored.push(PackageBlob{package_id:id.to_string(),version:v,code_digest,bytes:blob_bytes});
-  }
 
-  if p!=len { return; }
-  self.blobs=restored;
- }
+    fn remove_backing_file(&self, fname: &str) -> Result<(), ()> {
+        #[cfg(test)]
+        if self.persist_mode.get() != 0 {
+            TEST_BACKING_FILES.lock().remove(fname);
+            return Ok(());
+        }
+        crate::storage::filesystem::remove_data_file(fname).map_err(|_| ())
+    }
+
+    fn backing_file_len(&self, fname: &str) -> Result<u64, ()> {
+        #[cfg(test)]
+        if self.persist_mode.get() != 0 {
+            return TEST_BACKING_FILES
+                .lock()
+                .get(fname)
+                .map(|v| v.len() as u64)
+                .ok_or(());
+        }
+        crate::storage::filesystem::data_file_len(fname).map_err(|_| ())
+    }
+
+    /// Reclaims any unreferenced content-addressed backing files queued after
+    /// package updates or removals.
+    pub fn reclaim_unreferenced_backing_files(&mut self) {
+        if self.pending_reclaim_digests.is_empty() {
+            return;
+        }
+        let pending = core::mem::take(&mut self.pending_reclaim_digests);
+        for digest in pending {
+            if !self.is_digest_block_referenced(&digest) {
+                let fname = Self::pkg_data_file_name_for_digest(&digest);
+                let _ = self.remove_backing_file(&fname);
+            }
+        }
+    }
+
+    pub fn put(&mut self, package_id: &str, version: (u16, u16, u16), bytes: &[u8]) -> Result<(), ()> {
+        if !crate::package::rapp::is_valid_package_id(package_id) {
+            return Err(());
+        }
+        if bytes.is_empty() || bytes.len() > MAX_BLOB_SIZE {
+            return Err(());
+        }
+        let existing_idx = self.blobs.iter().position(|b| b.package_id == package_id);
+        if existing_idx.is_none() && self.blobs.len() >= MAX_BLOBS {
+            return Err(());
+        }
+        let code_digest = crate::crypto::Sha256::digest(bytes);
+        let new_blob = PackageBlob {
+            package_id: package_id.to_string(),
+            version,
+            code_digest,
+            payload: PackagePayload::Inline(bytes.to_vec()),
+        };
+        let previous_entry = if let Some(idx) = existing_idx {
+            Some((idx, core::mem::replace(&mut self.blobs[idx], new_blob)))
+        } else {
+            self.blobs.push(new_blob);
+            None
+        };
+        if self.persist().is_err() {
+            match previous_entry {
+                Some((idx, prev)) => {
+                    self.blobs[idx] = prev;
+                }
+                None => {
+                    self.blobs.pop();
+                }
+            }
+            return Err(());
+        }
+        if let Some((_, prev)) = previous_entry {
+            if let Some(old_digest) = prev.backing_digest() {
+                self.pending_reclaim_digests.push(old_digest);
+                self.reclaim_unreferenced_backing_files();
+            }
+        }
+        Ok(())
+    }
+
+    pub fn put_verified(
+        &mut self,
+        package_id: &str,
+        version: (u16, u16, u16),
+        code_digest: [u8; 32],
+        bytes: &[u8],
+    ) -> Result<(), ()> {
+        if !crate::package::rapp::is_valid_package_id(package_id) {
+            return Err(());
+        }
+        if bytes.is_empty() || bytes.len() > MAX_RUNTIME_ARTIFACT_SIZE {
+            return Err(());
+        }
+        let existing_idx = self.blobs.iter().position(|b| b.package_id == package_id);
+        let existing_len = existing_idx.map(|i| self.blobs[i].len()).unwrap_or(0);
+        if existing_idx.is_none() && self.blobs.len() >= MAX_BLOBS {
+            return Err(());
+        }
+        let new_total = self
+            .total_bytes()
+            .saturating_sub(existing_len)
+            .checked_add(bytes.len())
+            .ok_or(())?;
+        if new_total > MAX_TOTAL_STORE_BYTES {
+            return Err(());
+        }
+
+        // Write the new generation's content-addressed backing file FIRST so an
+        // interrupted write or failed journal commit never overwrites the active generation.
+        let payload = if bytes.len() > MAX_BLOB_SIZE {
+            let fname = Self::pkg_data_file_name_for_digest(&code_digest);
+            self.write_backing_file(&fname, bytes)?;
+            PackagePayload::BlockBacked {
+                len: bytes.len(),
+                digest: code_digest,
+            }
+        } else {
+            PackagePayload::Inline(bytes.to_vec())
+        };
+
+        let new_blob = PackageBlob {
+            package_id: package_id.to_string(),
+            version,
+            code_digest,
+            payload,
+        };
+        let previous_entry = if let Some(idx) = existing_idx {
+            Some((idx, core::mem::replace(&mut self.blobs[idx], new_blob)))
+        } else {
+            self.blobs.push(new_blob);
+            None
+        };
+
+        // Fail closed if persistence fails rather than silently drifting between
+        // registry and blob store.
+        if self.persist().is_err() {
+            match previous_entry {
+                Some((idx, prev)) => {
+                    self.blobs[idx] = prev;
+                }
+                None => {
+                    self.blobs.pop();
+                }
+            }
+            if bytes.len() > MAX_BLOB_SIZE && !self.is_digest_block_referenced(&code_digest) {
+                let fname = Self::pkg_data_file_name_for_digest(&code_digest);
+                let _ = self.remove_backing_file(&fname);
+            }
+            return Err(());
+        }
+
+        if let Some((_, prev)) = previous_entry {
+            if let Some(old_digest) = prev.backing_digest() {
+                if old_digest != code_digest {
+                    self.pending_reclaim_digests.push(old_digest);
+                    self.reclaim_unreferenced_backing_files();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn put_runtime(&mut self, package_id: &str, version: (u16, u16, u16), bytes: &[u8]) -> Result<(), ()> {
+        if !crate::package::rapp::is_valid_package_id(package_id) {
+            return Err(());
+        }
+        // Accept only what the PKG1 journal can persist; a larger payload cannot be
+        // encoded and is refused rather than accepted as a non-durable drift.
+        if bytes.is_empty() || bytes.len() > MAX_BLOB_SIZE {
+            return Err(());
+        }
+        let existing_idx = self.blobs.iter().position(|b| b.package_id == package_id);
+        let existing_len = existing_idx.map(|i| self.blobs[i].len()).unwrap_or(0);
+        if existing_idx.is_none() && self.blobs.len() >= MAX_BLOBS {
+            return Err(());
+        }
+        let new_total = self
+            .total_bytes()
+            .saturating_sub(existing_len)
+            .checked_add(bytes.len())
+            .ok_or(())?;
+        if new_total > MAX_TOTAL_STORE_BYTES {
+            return Err(());
+        }
+        let code_digest = crate::crypto::Sha256::digest(bytes);
+        let new_blob = PackageBlob {
+            package_id: package_id.to_string(),
+            version,
+            code_digest,
+            payload: PackagePayload::Inline(bytes.to_vec()),
+        };
+        let previous_entry = if let Some(idx) = existing_idx {
+            Some((idx, core::mem::replace(&mut self.blobs[idx], new_blob)))
+        } else {
+            self.blobs.push(new_blob);
+            None
+        };
+        // Fail closed: a persist failure rolls the in-RAM store back.
+        if self.persist().is_err() {
+            match previous_entry {
+                Some((idx, prev)) => {
+                    self.blobs[idx] = prev;
+                }
+                None => {
+                    self.blobs.pop();
+                }
+            }
+            return Err(());
+        }
+        if let Some((_, prev)) = previous_entry {
+            if let Some(old_digest) = prev.backing_digest() {
+                self.pending_reclaim_digests.push(old_digest);
+                self.reclaim_unreferenced_backing_files();
+            }
+        }
+        Ok(())
+    }
+
+    pub fn append_runtime(&mut self, package_id: &str, chunk: &[u8]) -> Result<(), ()> {
+        if !crate::package::rapp::is_valid_package_id(package_id) {
+            return Err(());
+        }
+        if chunk.is_empty() {
+            return Err(());
+        }
+        let idx = self.blobs.iter().position(|b| b.package_id == package_id).ok_or(())?;
+        let cur_len = self.blobs[idx].len();
+        let new_blob_len = cur_len.checked_add(chunk.len()).ok_or(())?;
+        // Never grow a blob past what the PKG1 record can persist.
+        if new_blob_len > MAX_BLOB_SIZE {
+            return Err(());
+        }
+        let new_total = self.total_bytes().checked_add(chunk.len()).ok_or(())?;
+        if new_total > MAX_TOTAL_STORE_BYTES {
+            return Err(());
+        }
+        let prev_digest = self.blobs[idx].code_digest;
+        let prev_len = {
+            let b = &mut self.blobs[idx];
+            match &mut b.payload {
+                PackagePayload::Inline(vec) => {
+                    let old_len = vec.len();
+                    vec.extend_from_slice(chunk);
+                    b.code_digest = crate::crypto::Sha256::digest(vec);
+                    old_len
+                }
+                PackagePayload::BlockBacked { .. } => return Err(()),
+            }
+        };
+        if self.persist().is_err() {
+            let b = &mut self.blobs[idx];
+            if let PackagePayload::Inline(vec) = &mut b.payload {
+                vec.truncate(prev_len);
+            }
+            b.code_digest = prev_digest;
+            return Err(());
+        }
+        Ok(())
+    }
+
+    pub fn get(&self, id: &str) -> Option<&PackageBlob> {
+        self.blobs.iter().find(|b| b.package_id == id)
+    }
+
+    pub fn remove(&mut self, id: &str) -> Result<bool, ()> {
+        let Some(pos) = self.blobs.iter().position(|b| b.package_id == id) else {
+            return Ok(false);
+        };
+        let removed = self.blobs.remove(pos);
+        if self.persist().is_err() {
+            self.blobs.insert(pos, removed);
+            return Err(());
+        }
+        if let Some(digest) = removed.backing_digest() {
+            self.pending_reclaim_digests.push(digest);
+            self.reclaim_unreferenced_backing_files();
+        }
+        Ok(true)
+    }
+
+    fn persist(&self) -> Result<(), ()> {
+        #[cfg(test)]
+        if self.persist_mode.get() == 2 {
+            return Err(());
+        }
+        // Fast path: if every blob is inline and fits in the 64 KiB PKG1 journal
+        // record, keep the legacy PKG1 format for full backward compatibility.
+        let fits_pkg1 = {
+            let mut need = 5usize;
+            let mut ok = true;
+            for b in &self.blobs {
+                let PackagePayload::Inline(bytes) = &b.payload else {
+                    ok = false;
+                    break;
+                };
+                if !crate::package::rapp::is_valid_package_id(&b.package_id) || bytes.len() > MAX_BLOB_SIZE {
+                    ok = false;
+                    break;
+                }
+                match need.checked_add(1 + b.package_id.len() + 6 + 4 + bytes.len()) {
+                    Some(n) if n <= 65472 => need = n,
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            ok
+        };
+        if fits_pkg1 {
+            let mut out = Vec::with_capacity(65472);
+            out.resize(65472, 0);
+            out[..4].copy_from_slice(b"PKG1");
+            out[4] = self.blobs.len() as u8;
+            let mut p = 5;
+            for b in &self.blobs {
+                let PackagePayload::Inline(bytes) = &b.payload else {
+                    return Err(());
+                };
+                let id = b.package_id.as_bytes();
+                if !crate::package::rapp::is_valid_package_id(&b.package_id)
+                    || p + 1 + id.len() + 6 + 4 + bytes.len() > out.len()
+                {
+                    return Err(());
+                }
+                out[p] = id.len() as u8;
+                p += 1;
+                out[p..p + id.len()].copy_from_slice(id);
+                p += id.len();
+                out[p..p + 2].copy_from_slice(&b.version.0.to_le_bytes());
+                out[p + 2..p + 4].copy_from_slice(&b.version.1.to_le_bytes());
+                out[p + 4..p + 6].copy_from_slice(&b.version.2.to_le_bytes());
+                p += 6;
+                out[p..p + 4].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+                p += 4;
+                out[p..p + bytes.len()].copy_from_slice(bytes);
+                p += bytes.len();
+            }
+            #[cfg(test)]
+            if self.persist_mode.get() == 1 {
+                *self.mock_journal.borrow_mut() = Some(out[..p].to_vec());
+                return Ok(());
+            }
+            return crate::storage::persistent::commit_kind(&out[..p], 5)
+                .map(|_| ())
+                .map_err(|_| ());
+        }
+
+        // PKG2 path: payloads exceeding MAX_BLOB_SIZE (real Android APKs up to
+        // MAX_RUNTIME_ARTIFACT_SIZE) are persisted durably in content-addressed
+        // files on the persistent block filesystem and referenced by SHA-256
+        // digest + length in the PKG2 journal.
+        let mut out = Vec::with_capacity(65472);
+        out.resize(65472, 0);
+        out[..4].copy_from_slice(b"PKG2");
+        out[4] = self.blobs.len() as u8;
+        let mut p = 5usize;
+        for b in &self.blobs {
+            let id = b.package_id.as_bytes();
+            let blen = b.len();
+            if !crate::package::rapp::is_valid_package_id(&b.package_id)
+                || blen == 0
+                || blen > MAX_RUNTIME_ARTIFACT_SIZE
+            {
+                return Err(());
+            }
+            match &b.payload {
+                PackagePayload::Inline(bytes)
+                    if bytes.len() <= MAX_BLOB_SIZE
+                        && p.saturating_add(1 + id.len() + 6 + 1 + 4 + bytes.len()) <= out.len() =>
+                {
+                    out[p] = id.len() as u8;
+                    p += 1;
+                    out[p..p + id.len()].copy_from_slice(id);
+                    p += id.len();
+                    out[p..p + 2].copy_from_slice(&b.version.0.to_le_bytes());
+                    out[p + 2..p + 4].copy_from_slice(&b.version.1.to_le_bytes());
+                    out[p + 4..p + 6].copy_from_slice(&b.version.2.to_le_bytes());
+                    p += 6;
+                    out[p] = 0;
+                    p += 1; // inline payload
+                    out[p..p + 4].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+                    p += 4;
+                    out[p..p + bytes.len()].copy_from_slice(bytes);
+                    p += bytes.len();
+                }
+                PackagePayload::Inline(bytes) => {
+                    if p + 1 + id.len() + 6 + 1 + 4 + 32 > out.len() {
+                        return Err(());
+                    }
+                    let fname = Self::pkg_data_file_name_for_digest(&b.code_digest);
+                    self.write_backing_file(&fname, bytes)?;
+                    out[p] = id.len() as u8;
+                    p += 1;
+                    out[p..p + id.len()].copy_from_slice(id);
+                    p += id.len();
+                    out[p..p + 2].copy_from_slice(&b.version.0.to_le_bytes());
+                    out[p + 2..p + 4].copy_from_slice(&b.version.1.to_le_bytes());
+                    out[p + 4..p + 6].copy_from_slice(&b.version.2.to_le_bytes());
+                    p += 6;
+                    out[p] = 1;
+                    p += 1; // block-store-backed payload
+                    out[p..p + 4].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+                    p += 4;
+                    out[p..p + 32].copy_from_slice(&b.code_digest);
+                    p += 32;
+                }
+                PackagePayload::BlockBacked { len, digest } => {
+                    if p + 1 + id.len() + 6 + 1 + 4 + 32 > out.len() {
+                        return Err(());
+                    }
+                    out[p] = id.len() as u8;
+                    p += 1;
+                    out[p..p + id.len()].copy_from_slice(id);
+                    p += id.len();
+                    out[p..p + 2].copy_from_slice(&b.version.0.to_le_bytes());
+                    out[p + 2..p + 4].copy_from_slice(&b.version.1.to_le_bytes());
+                    out[p + 4..p + 6].copy_from_slice(&b.version.2.to_le_bytes());
+                    p += 6;
+                    out[p] = 1;
+                    p += 1; // block-store-backed payload
+                    out[p..p + 4].copy_from_slice(&(*len as u32).to_le_bytes());
+                    p += 4;
+                    out[p..p + 32].copy_from_slice(digest);
+                    p += 32;
+                }
+            }
+        }
+        #[cfg(test)]
+        if self.persist_mode.get() == 1 {
+            *self.mock_journal.borrow_mut() = Some(out[..p].to_vec());
+            return Ok(());
+        }
+        crate::storage::persistent::commit_kind(&out[..p], 5)
+            .map(|_| ())
+            .map_err(|_| ())
+    }
+
+    #[cfg(test)]
+    pub fn set_persist_for_test(&mut self, mode: u8) {
+        self.persist_mode.set(mode);
+    }
+
+    #[cfg(test)]
+    pub fn insert_for_test(&mut self, package_id: &str, version: (u16, u16, u16), bytes: &[u8]) {
+        let code_digest = crate::crypto::Sha256::digest(bytes);
+        self.blobs.retain(|b| b.package_id != package_id);
+        self.blobs.push(PackageBlob {
+            package_id: package_id.to_string(),
+            version,
+            code_digest,
+            payload: PackagePayload::Inline(bytes.to_vec()),
+        });
+    }
+
+    #[cfg(test)]
+    pub fn remove_for_test(&mut self, package_id: &str) {
+        self.blobs.retain(|b| b.package_id != package_id);
+    }
+
+    pub fn restore(&mut self) {
+        let mut b = Vec::with_capacity(65472);
+        b.resize(65472, 0);
+        let len = {
+            #[cfg(test)]
+            let mock_len = if self.persist_mode.get() != 0 {
+                self.mock_journal.borrow().as_ref().map(|j| {
+                    let n = core::cmp::min(j.len(), b.len());
+                    b[..n].copy_from_slice(&j[..n]);
+                    n
+                })
+            } else {
+                None
+            };
+            #[cfg(test)]
+            if let Some(n) = mock_len {
+                n
+            } else {
+                let Ok(Some((_g, n))) = crate::storage::persistent::load_latest_kind(&mut b, 5) else {
+                    return;
+                };
+                n
+            }
+            #[cfg(not(test))]
+            {
+                let Ok(Some((_g, n))) = crate::storage::persistent::load_latest_kind(&mut b, 5) else {
+                    return;
+                };
+                n
+            }
+        };
+        if len < 5 {
+            return;
+        }
+        let is_pkg2 = match &b[..4] {
+            b"PKG1" => false,
+            b"PKG2" => true,
+            _ => return,
+        };
+
+        let n = b[4] as usize;
+        if n > MAX_BLOBS {
+            return;
+        }
+
+        let mut restored = Vec::with_capacity(n);
+        let mut total_restored = 0usize;
+        let mut p = 5usize;
+        for _ in 0..n {
+            if p >= len {
+                return;
+            }
+            let il = b[p] as usize;
+            p += 1;
+            if il == 0 || il > crate::package::rapp::RAPP_MAX_PACKAGE_ID_LEN {
+                return;
+            }
+            let min_hdr = if is_pkg2 { il + 11 } else { il + 10 };
+            if p.checked_add(min_hdr).map(|end| end > len).unwrap_or(true) {
+                return;
+            }
+            let id = match core::str::from_utf8(&b[p..p + il]).ok() {
+                Some(v) => v,
+                None => return,
+            };
+            if !crate::package::rapp::is_valid_package_id(id) {
+                return;
+            }
+            if restored.iter().any(|entry: &PackageBlob| entry.package_id == id) {
+                return;
+            }
+            p += il;
+
+            let v = (
+                u16::from_le_bytes([b[p], b[p + 1]]),
+                u16::from_le_bytes([b[p + 2], b[p + 3]]),
+                u16::from_le_bytes([b[p + 4], b[p + 5]]),
+            );
+            p += 6;
+            let storage_kind = if is_pkg2 {
+                let k = b[p];
+                p += 1;
+                k
+            } else {
+                0u8
+            };
+            let dl = u32::from_le_bytes([b[p], b[p + 1], b[p + 2], b[p + 3]]) as usize;
+            p += 4;
+
+            let (payload, code_digest) = match storage_kind {
+                0 => {
+                    if dl == 0 || dl > MAX_BLOB_SIZE || p.checked_add(dl).map(|end| end > len).unwrap_or(true) {
+                        return;
+                    }
+                    let bytes = b[p..p + dl].to_vec();
+                    p += dl;
+                    let digest = crate::crypto::Sha256::digest(&bytes);
+                    (PackagePayload::Inline(bytes), digest)
+                }
+                1 if is_pkg2 => {
+                    if dl == 0
+                        || dl > MAX_RUNTIME_ARTIFACT_SIZE
+                        || p.checked_add(32).map(|end| end > len).unwrap_or(true)
+                    {
+                        return;
+                    }
+                    let mut expected_digest = [0u8; 32];
+                    expected_digest.copy_from_slice(&b[p..p + 32]);
+                    p += 32;
+                    let fname = Self::pkg_data_file_name_for_digest(&expected_digest);
+                    let Ok(actual_len) = self.backing_file_len(&fname) else {
+                        crate::serial_println!(
+                            "[PACKAGE] restore rejected: missing block-backed payload for '{}'",
+                            id
+                        );
+                        return;
+                    };
+                    if actual_len != dl as u64 {
+                        crate::serial_println!(
+                            "[PACKAGE] restore rejected: size mismatch on block-backed payload for '{}' (expected {}, got {})",
+                            id,
+                            dl,
+                            actual_len
+                        );
+                        return;
+                    }
+                    (
+                        PackagePayload::BlockBacked {
+                            len: dl,
+                            digest: expected_digest,
+                        },
+                        expected_digest,
+                    )
+                }
+                _ => return,
+            };
+            total_restored = match total_restored.checked_add(dl) {
+                Some(t) if t <= MAX_TOTAL_STORE_BYTES => t,
+                _ => return,
+            };
+            restored.push(PackageBlob {
+                package_id: id.to_string(),
+                version: v,
+                code_digest,
+                payload,
+            });
+        }
+
+        if p != len {
+            return;
+        }
+        let previous = core::mem::replace(&mut self.blobs, restored);
+        for old in previous {
+            if let Some(old_digest) = old.backing_digest() {
+                if !self.is_digest_block_referenced(&old_digest) {
+                    self.pending_reclaim_digests.push(old_digest);
+                }
+            }
+        }
+        self.reclaim_unreferenced_backing_files();
+    }
 }
 pub static PACKAGE_BLOB_STORE:Mutex<PackageBlobStore>=Mutex::new(PackageBlobStore::new());
 
@@ -675,7 +1194,7 @@ mod tests {
 
         // Replacing an existing entry within total quota succeeds and persists.
         assert!(store.put_runtime("pkg.one", (1, 0, 1), &[0x33u8; 64]).is_ok());
-        assert_eq!(store.get("pkg.one").unwrap().bytes.len(), 64);
+        assert_eq!(store.get("pkg.one").unwrap().len(), 64);
     }
 
     #[test]
@@ -688,7 +1207,7 @@ mod tests {
         assert!(store.put_runtime("pkg.keep", (2, 0, 0), &[0x55u8; 48]).is_err());
         let kept = store.get("pkg.keep").expect("rollback restores previous blob");
         assert_eq!(kept.version, (1, 0, 0));
-        assert_eq!(kept.bytes, alloc::vec![0x44u8; 32]);
+        assert_eq!(kept.read_all_verified().unwrap(), alloc::vec![0x44u8; 32]);
         assert!(store.put_runtime("pkg.new", (1, 0, 0), &[0x66u8; 16]).is_err());
         assert!(store.get("pkg.new").is_none());
     }
@@ -701,14 +1220,14 @@ mod tests {
         assert!(store.put_runtime("pkg.stream", (1, 0, 0), &initial).is_ok());
         // Appending 5 bytes would exceed MAX_BLOB_SIZE and must not grow the vec.
         assert!(store.append_runtime("pkg.stream", &[1, 2, 3, 4, 5]).is_err());
-        assert_eq!(store.get("pkg.stream").unwrap().bytes.len(), MAX_BLOB_SIZE - 4);
+        assert_eq!(store.get("pkg.stream").unwrap().len(), MAX_BLOB_SIZE - 4);
         // Appending 4 bytes reaches MAX_BLOB_SIZE exactly and persists.
         assert!(store.append_runtime("pkg.stream", &[1, 2, 3, 4]).is_ok());
-        assert_eq!(store.get("pkg.stream").unwrap().bytes.len(), MAX_BLOB_SIZE);
+        assert_eq!(store.get("pkg.stream").unwrap().len(), MAX_BLOB_SIZE);
         // A persist failure rolls the append back.
         store.set_persist_for_test(2);
         assert!(store.append_runtime("pkg.stream", &[9, 9, 9]).is_err());
-        assert_eq!(store.get("pkg.stream").unwrap().bytes.len(), MAX_BLOB_SIZE);
+        assert_eq!(store.get("pkg.stream").unwrap().len(), MAX_BLOB_SIZE);
     }
 
     #[test]
@@ -1000,5 +1519,147 @@ mod tests {
         assert!(store.get_candidate(handle).is_some());
         store.discard(handle, 42).unwrap();
         assert!(store.get_candidate(handle).is_none());
+    }
+
+    #[test]
+    fn content_addressed_backing_files_isolate_generations_and_reclaim_old() {
+        let mut store = PackageBlobStore::new();
+        store.set_persist_for_test(1);
+
+        let gen1 = alloc::vec![0xA1u8; MAX_BLOB_SIZE + 512];
+        let d1 = crate::crypto::Sha256::digest(&gen1);
+        let f1 = PackageBlobStore::pkg_data_file_name_for_digest(&d1);
+
+        let gen2 = alloc::vec![0xB2u8; MAX_BLOB_SIZE + 1024];
+        let d2 = crate::crypto::Sha256::digest(&gen2);
+        let f2 = PackageBlobStore::pkg_data_file_name_for_digest(&d2);
+        assert_ne!(f1, f2, "distinct digests must use distinct content-addressed paths");
+
+        store.put_verified("pkg.ca.update", (1, 0, 0), d1, &gen1).unwrap();
+        assert!(TEST_BACKING_FILES.lock().contains_key(&f1));
+
+        // Updating to gen2 writes f2 first, commits, and reclaims f1.
+        store.put_verified("pkg.ca.update", (2, 0, 0), d2, &gen2).unwrap();
+        assert!(!TEST_BACKING_FILES.lock().contains_key(&f1), "old generation backing file must be reclaimed");
+        assert!(TEST_BACKING_FILES.lock().contains_key(&f2), "new generation backing file must exist");
+
+        // If another package shares the same digest, removing one must keep the backing file.
+        store.put_verified("pkg.ca.shared", (1, 0, 0), d2, &gen2).unwrap();
+        assert!(store.remove("pkg.ca.update").unwrap());
+        assert!(TEST_BACKING_FILES.lock().contains_key(&f2), "shared backing file must not be reclaimed while still referenced");
+
+        // Removing the last reference reclaims f2.
+        assert!(store.remove("pkg.ca.shared").unwrap());
+        assert!(!TEST_BACKING_FILES.lock().contains_key(&f2), "unreferenced backing file must be reclaimed on remove");
+    }
+
+    #[test]
+    fn failed_persist_leaves_previous_generation_and_backing_file_intact() {
+        let mut store = PackageBlobStore::new();
+        store.set_persist_for_test(1);
+
+        let gen1 = alloc::vec![0xC3u8; MAX_BLOB_SIZE + 256];
+        let d1 = crate::crypto::Sha256::digest(&gen1);
+        let f1 = PackageBlobStore::pkg_data_file_name_for_digest(&d1);
+        store.put_verified("pkg.ca.rollback", (1, 0, 0), d1, &gen1).unwrap();
+
+        let gen2 = alloc::vec![0xD4u8; MAX_BLOB_SIZE + 768];
+        let d2 = crate::crypto::Sha256::digest(&gen2);
+        let f2 = PackageBlobStore::pkg_data_file_name_for_digest(&d2);
+
+        // Simulate journal commit failure on update.
+        store.set_persist_for_test(2);
+        assert!(store.put_verified("pkg.ca.rollback", (2, 0, 0), d2, &gen2).is_err());
+
+        let kept = store.get("pkg.ca.rollback").expect("previous generation must remain");
+        assert_eq!(kept.version, (1, 0, 0));
+        assert_eq!(kept.code_digest, d1);
+        assert_eq!(kept.len(), gen1.len());
+        let mut head = [0u8; 16];
+        assert_eq!(kept.read_range(0, &mut head).unwrap(), 16);
+        assert_eq!(head, [0xC3u8; 16]);
+        assert!(TEST_BACKING_FILES.lock().contains_key(&f1), "previous backing file must remain intact");
+        assert!(!TEST_BACKING_FILES.lock().contains_key(&f2), "failed generation backing file must be cleaned up");
+
+        store.set_persist_for_test(1);
+        assert!(store.remove("pkg.ca.rollback").unwrap());
+    }
+
+    #[test]
+    fn pkg2_restore_streams_block_backed_without_ram_retention() {
+        let mut store1 = PackageBlobStore::new();
+        store1.set_persist_for_test(1);
+
+        let mut large = alloc::vec![0u8; 2 * 1024 * 1024];
+        for (i, b) in large.iter_mut().enumerate() {
+            *b = ((i * 31 + 7) & 0xFF) as u8;
+        }
+        let large_digest = crate::crypto::Sha256::digest(&large);
+        let small = b"inline-small-payload".to_vec();
+        let small_digest = crate::crypto::Sha256::digest(&small);
+
+        store1.put_verified("pkg.large.restore", (1, 2, 3), large_digest, &large).unwrap();
+        store1.put_verified("pkg.small.restore", (1, 0, 0), small_digest, &small).unwrap();
+
+        let journal_snapshot = store1.mock_journal.borrow().clone().expect("PKG2 journal must be written");
+        assert_eq!(&journal_snapshot[..4], b"PKG2");
+
+        let mut store2 = PackageBlobStore::new();
+        store2.set_persist_for_test(1);
+        *store2.mock_journal.borrow_mut() = Some(journal_snapshot);
+        store2.restore();
+
+        let restored_large = store2.get("pkg.large.restore").expect("large blob must restore");
+        assert!(restored_large.is_block_backed(), "restored large blob must not retain Vec<u8> in RAM");
+        assert_eq!(restored_large.len(), large.len());
+        assert_eq!(restored_large.code_digest, large_digest);
+
+        let mut buf = [0u8; 128];
+        assert_eq!(restored_large.read_range(0, &mut buf).unwrap(), 128);
+        assert_eq!(&buf[..], &large[..128]);
+        let mid = 1024 * 1024 + 13;
+        assert_eq!(restored_large.read_range(mid, &mut buf).unwrap(), 128);
+        assert_eq!(&buf[..], &large[mid..mid + 128]);
+        let tail = large.len() - 64;
+        assert_eq!(restored_large.read_range(tail, &mut buf).unwrap(), 64);
+        assert_eq!(&buf[..64], &large[tail..]);
+        assert_eq!(restored_large.read_all_verified().unwrap(), large);
+
+        let restored_small = store2.get("pkg.small.restore").expect("small blob must restore");
+        assert!(!restored_small.is_block_backed());
+        assert_eq!(restored_small.read_all_verified().unwrap(), small);
+
+        assert!(store2.remove("pkg.large.restore").unwrap());
+    }
+
+    #[test]
+    fn put_verified_enforces_max_runtime_artifact_and_total_store_quotas() {
+        let mut store = PackageBlobStore::new();
+        store.set_persist_for_test(1);
+
+        // Single artifact above MAX_RUNTIME_ARTIFACT_SIZE is rejected.
+        let too_big = alloc::vec![0xE5u8; MAX_RUNTIME_ARTIFACT_SIZE + 1];
+        let too_big_digest = crate::crypto::Sha256::digest(&too_big);
+        assert!(store.put_verified("pkg.quota.oversize", (1, 0, 0), too_big_digest, &too_big).is_err());
+
+        // Two MAX_RUNTIME_ARTIFACT_SIZE entries fill MAX_TOTAL_STORE_BYTES (32 MiB).
+        let half_a = alloc::vec![0x51u8; MAX_RUNTIME_ARTIFACT_SIZE];
+        let digest_a = crate::crypto::Sha256::digest(&half_a);
+        let half_b = alloc::vec![0x52u8; MAX_RUNTIME_ARTIFACT_SIZE];
+        let digest_b = crate::crypto::Sha256::digest(&half_b);
+        store.put_verified("pkg.quota.a", (1, 0, 0), digest_a, &half_a).unwrap();
+        store.put_verified("pkg.quota.b", (1, 0, 0), digest_b, &half_b).unwrap();
+
+        // A third entry of even 1 byte must be refused by MAX_TOTAL_STORE_BYTES.
+        let tiny = [0x99u8; 1];
+        let tiny_digest = crate::crypto::Sha256::digest(&tiny);
+        assert!(store.put_verified("pkg.quota.c", (1, 0, 0), tiny_digest, &tiny).is_err());
+        assert!(store.get("pkg.quota.c").is_none());
+
+        // Replacing an existing entry within quota succeeds.
+        store.put_verified("pkg.quota.a", (2, 0, 0), tiny_digest, &tiny).unwrap();
+        assert_eq!(store.get("pkg.quota.a").unwrap().len(), 1);
+
+        assert!(store.remove("pkg.quota.b").unwrap());
     }
 }
