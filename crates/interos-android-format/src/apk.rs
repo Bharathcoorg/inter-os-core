@@ -10,7 +10,7 @@
 //! Non-Negotiable Principle #4: We innovate with Rust OS capabilities rather than copying
 //! legacy ambient-authority Android or Linux architectures.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use super::manifest::{AndroidManifest, DeclaredComponents, LauncherActivity};
@@ -175,6 +175,7 @@ impl<'a> ZipArchive<'a> {
         }
 
         let mut entries = Vec::with_capacity(total_entries);
+        let mut seen_names: BTreeSet<&'a str> = BTreeSet::new();
         let mut cursor = cd_offset;
         for _ in 0..total_entries {
             let fixed_end = cursor.checked_add(46).ok_or(ApkError::InvalidCentralDirectory)?;
@@ -204,6 +205,11 @@ impl<'a> ZipArchive<'a> {
             if name.is_empty() || name.starts_with('/') || name.contains('\\')
                 || name.split('/').any(|part| part == "..")
             { return Err(ApkError::InvalidCentralDirectory); }
+            // Duplicate names make get_file(name) ambiguous, so reject rather than
+            // silently accepting whichever entry appears first.
+            if !seen_names.insert(name) {
+                return Err(ApkError::InvalidCentralDirectory);
+            }
 
             let local_end = local_offset.checked_add(30).ok_or(ApkError::InvalidCentralDirectory)?;
             let local = data.get(local_offset..local_end).ok_or(ApkError::InvalidCentralDirectory)?;
@@ -243,13 +249,6 @@ impl<'a> ZipArchive<'a> {
         }
         if cursor != cd_end || entries.len() != total_entries {
             return Err(ApkError::InvalidCentralDirectory);
-        }
-        // Duplicate names make get_file(name) ambiguous, so reject rather than
-        // silently accepting whichever entry appears first.
-        for i in 0..entries.len() {
-            if entries[..i].iter().any(|entry| entry.name == entries[i].name) {
-                return Err(ApkError::InvalidCentralDirectory);
-            }
         }
         Ok(Self { data, entries })
     }
@@ -295,26 +294,23 @@ impl<'a> ZipArchive<'a> {
                     if declared > limit {
                         return Err(ApkError::MemberTooLarge { bytes: declared, limit });
                     }
-                    let mut cap = core::cmp::min(limit, core::cmp::max(4096, compressed.len().saturating_mul(2)));
-                    loop {
-                        record_member_buffer(cap);
-                        let mut out = alloc::vec![0u8; cap];
-                        match super::inflate::inflate_raw(compressed, &mut out) {
-                            Ok(len) => {
-                                if len != declared {
-                                    return Err(ApkError::InvalidCentralDirectory);
-                                }
-                                out.truncate(len);
-                                return Ok(out);
+                    let initial_cap = core::cmp::min(limit, core::cmp::max(4096, compressed.len().saturating_mul(2)));
+                    match super::inflate::inflate_raw_vec_bounded(
+                        compressed,
+                        initial_cap,
+                        limit,
+                        record_member_buffer,
+                    ) {
+                        Ok(out) => {
+                            if out.len() != declared {
+                                return Err(ApkError::InvalidCentralDirectory);
                             }
-                            Err(super::inflate::InflateError::OutputLimit) => {
-                                if cap >= limit {
-                                    return Err(ApkError::MemberTooLarge { bytes: cap, limit });
-                                }
-                                cap = core::cmp::min(limit, cap.saturating_mul(2));
-                            }
-                            Err(_) => return Err(ApkError::UnsupportedCompression),
+                            return Ok(out);
                         }
+                        Err(super::inflate::InflateError::OutputLimit) => {
+                            return Err(ApkError::MemberTooLarge { bytes: limit, limit });
+                        }
+                        Err(_) => return Err(ApkError::UnsupportedCompression),
                     }
                 } else {
                     return Err(ApkError::UnsupportedCompression);
@@ -553,6 +549,96 @@ impl ApkPackage {
             is_signed,
             signing_details,
             resource_table,
+            file_count: zip.entries.len(),
+            total_size_bytes: apk_bytes.len(),
+        })
+    }
+
+    /// Parses and cryptographically verifies an APK for installation/registration.
+    ///
+    /// Performs full ZIP validation, `AndroidManifest.xml` decoding, DEX inventory
+    /// bounds checking, and full cryptographic APK Signing Block verification over
+    /// the entire archive, while deferring full DEX decompression and
+    /// `resources.arsc` parsing until runtime launch.
+    pub fn parse_for_registration(apk_bytes: &[u8]) -> Result<Self, ApkError> {
+        let zip = ZipArchive::parse(apk_bytes)?;
+        zip.validate_compression()?;
+        let manifest_bytes = zip
+            .extract_file("AndroidManifest.xml")
+            .map_err(|_| ApkError::MissingManifest)?;
+        let manifest = decode_axml_manifest(&manifest_bytes)?;
+
+        // Check primary and secondary DEX inventory from central directory metadata
+        // without inflating multi-megabyte bytecode payloads during registration.
+        let mut has_classes_dex = false;
+        let mut secondary_members: Vec<(u32, String)> = Vec::new();
+        for entry in &zip.entries {
+            if entry.name == "classes.dex" {
+                let declared = entry.uncompressed_size as usize;
+                let within_budget = if entry.compression_method == 0 {
+                    entry.uncompressed_size == entry.compressed_size && declared > 0
+                } else {
+                    declared > 0 && declared <= member_output_limit(entry.compressed_size as usize)
+                };
+                if within_budget {
+                    has_classes_dex = true;
+                }
+                continue;
+            }
+            let Some(ordinal) = secondary_dex_ordinal(&entry.name) else {
+                continue;
+            };
+            if ordinal as usize > MAX_DEX_FILES {
+                return Err(ApkError::TooManyDexFiles);
+            }
+            if entry.uncompressed_size == 0 {
+                continue;
+            }
+            let declared = entry.uncompressed_size as usize;
+            if entry.compression_method == 8
+                && declared > member_output_limit(entry.compressed_size as usize)
+            {
+                return Err(ApkError::InvalidCentralDirectory);
+            }
+            secondary_members.push((ordinal, entry.name.clone()));
+        }
+        secondary_members.sort_by(|left, right| left.0.cmp(&right.0));
+        if secondary_members.len().saturating_add(usize::from(has_classes_dex)) > MAX_DEX_FILES {
+            return Err(ApkError::TooManyDexFiles);
+        }
+
+        let mut dex_inventory = Vec::with_capacity(secondary_members.len() + usize::from(has_classes_dex));
+        if has_classes_dex {
+            dex_inventory.push(DexFileMetadata {
+                name: String::from("classes.dex"),
+                ordinal: 0,
+                payload_slot: 0,
+            });
+        }
+        for (idx, (ordinal, name)) in secondary_members.into_iter().enumerate() {
+            dex_inventory.push(DexFileMetadata {
+                name,
+                ordinal,
+                payload_slot: idx + 1,
+            });
+        }
+
+        // Verify APK Signing Block (v2/v3/v3.1) over the ENTIRE archive.
+        // Zero weakening: identical cryptographic verification to `ApkPackage::parse`.
+        let (is_signed, signing_details) = match super::signing::verify_apk_signing_block(apk_bytes) {
+            Ok(details) => (true, Some(details)),
+            Err(_) => (false, None),
+        };
+
+        Ok(Self {
+            manifest,
+            has_classes_dex,
+            classes_dex: Vec::new(),
+            secondary_dex: Vec::new(),
+            dex_inventory,
+            is_signed,
+            signing_details,
+            resource_table: None,
             file_count: zip.entries.len(),
             total_size_bytes: apk_bytes.len(),
         })

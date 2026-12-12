@@ -1344,8 +1344,9 @@ pub fn run_acr() -> ! {
 
                                 let _ = std::log("[acrd] parsing APK package...");
 
-                                // 3. Parse APK package
-                                let apk = match interos_android_format::apk::ApkPackage::parse(&candidate_bytes) {
+                                // 3. Parse and cryptographically verify APK package for registration
+                                // (defers full DEX decompression and resources.arsc parsing to app runtime)
+                                let apk = match interos_android_format::apk::ApkPackage::parse_for_registration(&candidate_bytes) {
                                     Ok(a) => a,
                                     Err(_) => {
                                         let _ = std::log("[acrd] REJECT candidate APK format parse error");
@@ -1429,7 +1430,7 @@ pub fn run_acr() -> ! {
                             if len > 8 {
                                 let surface_id = u32::from_le_bytes([rx_buf[4], rx_buf[5], rx_buf[6], rx_buf[7]]);
                                 let apk_slice = &rx_buf[8..len];
-                                if let Ok(apk) = interos_android_format::apk::ApkPackage::parse(apk_slice) {
+                                if let Ok(apk) = interos_android_format::apk::ApkPackage::parse_for_registration(apk_slice) {
                                     if apk.is_signed {
                                         let Some(ref signing_details) = apk.signing_details else {
                                             let _ = std::log("[acrd] REJECT APK lacks verified signing details");

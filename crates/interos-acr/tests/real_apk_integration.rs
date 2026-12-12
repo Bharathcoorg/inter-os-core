@@ -1027,3 +1027,148 @@ fn strict_real_apk_touch_rendering_and_sandbox_file_isolation() {
         payload
     );
 }
+
+#[test]
+fn fossify_registration_parse_equivalence_tamper_rejection_and_timings() {
+    use std::time::Instant;
+    let apk_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("emulator")
+        .join("data")
+        .join("apps")
+        .join("fossify_file_manager.apk");
+    if !apk_path.exists() {
+        eprintln!("skipping real APK equivalence/timing test: {:?} not present", apk_path);
+        return;
+    }
+    let bytes = std::fs::read(&apk_path).expect("read fossify_file_manager.apk");
+
+    // 1. Stage timings on real 9.98 MB Fossify APK
+    let t0 = Instant::now();
+    let zip = interos_android_format::apk::ZipArchive::parse(&bytes).expect("ZipArchive::parse");
+    let t_zip = t0.elapsed();
+
+    let t0 = Instant::now();
+    let manifest_bytes = zip.extract_file("AndroidManifest.xml").expect("extract manifest");
+    let t_man_ext = t0.elapsed();
+    let t0 = Instant::now();
+    let _manifest = interos_android_format::apk::decode_axml_manifest(&manifest_bytes).expect("decode manifest");
+    let t_man_dec = t0.elapsed();
+
+    let t0 = Instant::now();
+    let classes_dex = zip.extract_file("classes.dex").expect("extract classes.dex");
+    let t_dex1 = t0.elapsed();
+
+    // 2. Bit-for-bit equivalence of inflate_raw (slice) vs inflate_raw_vec_bounded (used by extract_file)
+    //    and DEX Adler-32 header checksum verification over the full 6.62 MB classes.dex.
+    let dex_entry = zip
+        .entries
+        .iter()
+        .find(|e| e.name == "classes.dex")
+        .expect("classes.dex entry");
+    if dex_entry.compression_method == 8 {
+        let compressed = &bytes[dex_entry.data_offset..dex_entry.data_offset + dex_entry.compressed_size as usize];
+        let mut slice_out = vec![0u8; dex_entry.uncompressed_size as usize];
+        let n = interos_android_format::inflate::inflate_raw(compressed, &mut slice_out)
+            .expect("inflate_raw on classes.dex");
+        assert_eq!(n, classes_dex.len());
+        assert_eq!(slice_out, classes_dex, "inflate_raw and inflate_raw_vec_bounded must be bit-for-bit identical");
+    }
+    let expected_adler = u32::from_le_bytes(classes_dex[8..12].try_into().unwrap());
+    let actual_adler = interos_android_format::dex::compute_adler32(&classes_dex[12..]);
+    assert_eq!(
+        actual_adler, expected_adler,
+        "inflated classes.dex must match its DEX header Adler-32 checksum bit-for-bit"
+    );
+
+    let t0 = Instant::now();
+    let _details = interos_android_format::signing::verify_apk_signing_block(&bytes).expect("verify signing block");
+    let t_sig = t0.elapsed();
+
+    let t0 = Instant::now();
+    let res_bytes = zip.extract_file("resources.arsc").expect("extract resources.arsc");
+    let t_res_ext = t0.elapsed();
+    let t0 = Instant::now();
+    let _table = interos_android_format::resources::ResourceTable::parse(&res_bytes).expect("parse resources.arsc");
+    let t_res_parse = t0.elapsed();
+
+    let t0 = Instant::now();
+    let full = ApkPackage::parse(&bytes).expect("ApkPackage::parse");
+    let t_full = t0.elapsed();
+
+    let t0 = Instant::now();
+    let reg = ApkPackage::parse_for_registration(&bytes).expect("ApkPackage::parse_for_registration");
+    let t_reg = t0.elapsed();
+
+    eprintln!(
+        "=== Fossify APK ({} bytes, {} entries) ===\n\
+         zip={:?}, manifest_ext={:?}, manifest_dec={:?}, dex_ext={:?}, sig={:?}, res_ext={:?}, res_parse={:?}\n\
+         ApkPackage::parse={:?}, ApkPackage::parse_for_registration={:?}",
+        bytes.len(),
+        zip.entries.len(),
+        t_zip,
+        t_man_ext,
+        t_man_dec,
+        t_dex1,
+        t_sig,
+        t_res_ext,
+        t_res_parse,
+        t_full,
+        t_reg
+    );
+
+    // 3. Exact metadata & cryptographic equivalence between parse_for_registration and parse
+    assert_eq!(reg.manifest.package_name, full.manifest.package_name);
+    assert_eq!(reg.manifest.version_code, full.manifest.version_code);
+    assert_eq!(reg.manifest.target_sdk, full.manifest.target_sdk);
+    assert_eq!(reg.manifest.permissions, full.manifest.permissions);
+    assert_eq!(reg.declared_activity_names(), full.declared_activity_names());
+    assert_eq!(reg.launcher_activity(), full.launcher_activity());
+    assert_eq!(reg.declared_components(), full.declared_components());
+    assert_eq!(reg.has_classes_dex, full.has_classes_dex);
+    assert!(reg.has_classes_dex);
+    assert_eq!(reg.dex_inventory, full.dex_inventory);
+    assert_eq!(reg.is_signed, full.is_signed);
+    assert!(reg.is_signed);
+    assert_eq!(reg.signing_details, full.signing_details);
+    assert_eq!(reg.file_count, full.file_count);
+    assert_eq!(reg.total_size_bytes, full.total_size_bytes);
+    assert!(reg.classes_dex.is_empty(), "parse_for_registration must defer DEX decompression");
+    assert!(reg.secondary_dex.is_empty(), "parse_for_registration must defer secondary DEX decompression");
+    assert!(reg.resource_table.is_none(), "parse_for_registration must defer resources.arsc parsing");
+
+    let full_audit = full.audit_and_create_container(0);
+    let reg_audit = reg.audit_and_create_container(0);
+    assert_eq!(reg_audit.status, full_audit.status);
+    assert_eq!(reg_audit.package_name, full_audit.package_name);
+    assert_eq!(reg_audit.granted_permissions, full_audit.granted_permissions);
+    assert_eq!(reg_audit.granted_caps_count, full_audit.granted_caps_count);
+    assert_eq!(reg_audit.denied_perms_count, full_audit.denied_perms_count);
+
+    // 4. Signature tampering is still strictly rejected by parse_for_registration
+    // 4a. Flip a bit inside the compressed classes.dex payload (pre-signing-block section)
+    let mut tampered_payload = bytes.clone();
+    let flip_idx = dex_entry.data_offset + 128;
+    tampered_payload[flip_idx] ^= 0x01;
+    let reg_tampered = ApkPackage::parse_for_registration(&tampered_payload)
+        .expect("structural parse succeeds while signature must fail");
+    assert!(
+        !reg_tampered.is_signed,
+        "payload bit-flip must be strictly rejected by parse_for_registration"
+    );
+    assert!(reg_tampered.signing_details.is_none());
+
+    // 4b. Flip a bit at the end of the APK (EOCD)
+    let mut tampered_eocd = bytes.clone();
+    if let Some(last) = tampered_eocd.last_mut() {
+        *last ^= 0xFF;
+    }
+    match ApkPackage::parse_for_registration(&tampered_eocd) {
+        Err(_) => {}
+        Ok(pkg) => assert!(
+            !pkg.is_signed && pkg.signing_details.is_none(),
+            "EOCD tampering must fail closed"
+        ),
+    }
+}
