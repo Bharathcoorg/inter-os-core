@@ -877,6 +877,30 @@ impl ArmMmu {
             | DESC_BLOCK
             | DESC_VALID;
 
+        // QEMU virt MMIO: Block 80 (VirtIO-MMIO 0x0A00_0000..0x0A01_0000) (Kernel ONLY, PXN + UXN)
+        user_l2.entries[80] = 0x0A00_0000
+            | DESC_AF
+            | DESC_SH_OUTER
+            | DESC_AP_RW_EL1
+            | DESC_ATTR_DEVICE
+            | DESC_PXN
+            | DESC_UXN
+            | DESC_BLOCK
+            | DESC_VALID;
+
+        // QEMU virt PCI MMIO aperture (0x1000_0000 .. 0x1200_0000) (Kernel ONLY, PXN + UXN)
+        for i in 128..144 {
+            user_l2.entries[i] = ((i as u64) << 21)
+                | DESC_AF
+                | DESC_SH_OUTER
+                | DESC_AP_RW_EL1
+                | DESC_ATTR_DEVICE
+                | DESC_PXN
+                | DESC_UXN
+                | DESC_BLOCK
+                | DESC_VALID;
+        }
+
         let root_phys = Box::into_raw(user_l1) as u64;
         let _ = Box::into_raw(user_l2); // prevent deallocation
         root_phys
@@ -1563,6 +1587,17 @@ impl UserAddressSpace {
             | DESC_BLOCK
             | DESC_VALID;
         user_l2.entries[72] = 0x0900_0000
+            | DESC_AF
+            | DESC_SH_OUTER
+            | DESC_AP_RW_EL1
+            | DESC_ATTR_DEVICE
+            | DESC_PXN
+            | DESC_UXN
+            | DESC_BLOCK
+            | DESC_VALID;
+
+        // QEMU virt MMIO: Block 80 (VirtIO-MMIO 0x0A00_0000..0x0A01_0000) (Kernel ONLY, PXN + UXN)
+        user_l2.entries[80] = 0x0A00_0000
             | DESC_AF
             | DESC_SH_OUTER
             | DESC_AP_RW_EL1
