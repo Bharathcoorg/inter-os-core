@@ -917,6 +917,128 @@ pub fn dequantize_tq2_0(raw: &[u8], out: &mut [f32]) -> Result<usize, InferenceE
 /// the file's own numbers, and a declaration whose byte product overflows a
 /// `usize` would wrap into a small stride that passes the length check and then
 /// reads a neighbour's bytes as this matrix's rows. An uncountable product is
+/// Computes the unscaled Q4_0 block dot product (`32` nibble weights against `32` `f32` activations)
+/// using SSE2 4-lane vector arithmetic on `x86_64` and a 4-way unrolled scalar fallback elsewhere.
+#[inline]
+fn q4_0_block_dot(qs: &[u8; 16], x_blk: &[f32; 32]) -> f32 {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    {
+        use core::arch::x86_64::*;
+        // SAFETY: `qs` has 16 bytes and `x_blk` has 32 f32s; all indices are in-bounds.
+        unsafe {
+            let mut acc_lo = _mm_setzero_ps();
+            let mut acc_hi = _mm_setzero_ps();
+            let mut j = 0usize;
+            while j < 16 {
+                let v0 = qs[j];
+                let v1 = qs[j + 1];
+                let v2 = qs[j + 2];
+                let v3 = qs[j + 3];
+                let q_lo = _mm_cvtepi32_ps(_mm_set_epi32(
+                    ((v3 & 0x0f) as i8 - 8) as i32,
+                    ((v2 & 0x0f) as i8 - 8) as i32,
+                    ((v1 & 0x0f) as i8 - 8) as i32,
+                    ((v0 & 0x0f) as i8 - 8) as i32,
+                ));
+                let q_hi = _mm_cvtepi32_ps(_mm_set_epi32(
+                    (((v3 >> 4) & 0x0f) as i8 - 8) as i32,
+                    (((v2 >> 4) & 0x0f) as i8 - 8) as i32,
+                    (((v1 >> 4) & 0x0f) as i8 - 8) as i32,
+                    (((v0 >> 4) & 0x0f) as i8 - 8) as i32,
+                ));
+                let xv_lo = _mm_loadu_ps(x_blk.as_ptr().add(j));
+                let xv_hi = _mm_loadu_ps(x_blk.as_ptr().add(j + 16));
+                acc_lo = _mm_add_ps(acc_lo, _mm_mul_ps(q_lo, xv_lo));
+                acc_hi = _mm_add_ps(acc_hi, _mm_mul_ps(q_hi, xv_hi));
+                j += 4;
+            }
+            let sum4 = _mm_add_ps(acc_lo, acc_hi);
+            let mut lanes = [0.0f32; 4];
+            _mm_storeu_ps(lanes.as_mut_ptr(), sum4);
+            (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+    {
+        let mut s0 = 0.0f32;
+        let mut s1 = 0.0f32;
+        let mut s2 = 0.0f32;
+        let mut s3 = 0.0f32;
+        let mut j = 0usize;
+        while j < 16 {
+            let v0 = qs[j];
+            let v1 = qs[j + 1];
+            let v2 = qs[j + 2];
+            let v3 = qs[j + 3];
+            s0 += ((v0 & 0x0f) as i8 - 8) as f32 * x_blk[j]
+                + (((v0 >> 4) & 0x0f) as i8 - 8) as f32 * x_blk[j + 16];
+            s1 += ((v1 & 0x0f) as i8 - 8) as f32 * x_blk[j + 1]
+                + (((v1 >> 4) & 0x0f) as i8 - 8) as f32 * x_blk[j + 17];
+            s2 += ((v2 & 0x0f) as i8 - 8) as f32 * x_blk[j + 2]
+                + (((v2 >> 4) & 0x0f) as i8 - 8) as f32 * x_blk[j + 18];
+            s3 += ((v3 & 0x0f) as i8 - 8) as f32 * x_blk[j + 3]
+                + (((v3 >> 4) & 0x0f) as i8 - 8) as f32 * x_blk[j + 19];
+            j += 4;
+        }
+        (s0 + s1) + (s2 + s3)
+    }
+}
+
+/// Computes the unscaled Q8_0 block dot product (`32` signed `i8` weights against `32` `f32`
+/// activations) using SSE2 4-lane vector arithmetic on `x86_64` and 4-way unrolling elsewhere.
+#[inline]
+fn q8_0_block_dot(q_blk: &[u8; 32], x_blk: &[f32; 32]) -> f32 {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    {
+        use core::arch::x86_64::*;
+        // SAFETY: `q_blk` has 32 bytes and `x_blk` has 32 f32s; all indices are in-bounds.
+        unsafe {
+            let mut acc0 = _mm_setzero_ps();
+            let mut acc1 = _mm_setzero_ps();
+            let mut j = 0usize;
+            while j < 32 {
+                let q0 = _mm_cvtepi32_ps(_mm_set_epi32(
+                    (q_blk[j + 3] as i8) as i32,
+                    (q_blk[j + 2] as i8) as i32,
+                    (q_blk[j + 1] as i8) as i32,
+                    (q_blk[j] as i8) as i32,
+                ));
+                let q1 = _mm_cvtepi32_ps(_mm_set_epi32(
+                    (q_blk[j + 7] as i8) as i32,
+                    (q_blk[j + 6] as i8) as i32,
+                    (q_blk[j + 5] as i8) as i32,
+                    (q_blk[j + 4] as i8) as i32,
+                ));
+                let x0 = _mm_loadu_ps(x_blk.as_ptr().add(j));
+                let x1 = _mm_loadu_ps(x_blk.as_ptr().add(j + 4));
+                acc0 = _mm_add_ps(acc0, _mm_mul_ps(q0, x0));
+                acc1 = _mm_add_ps(acc1, _mm_mul_ps(q1, x1));
+                j += 8;
+            }
+            let sum4 = _mm_add_ps(acc0, acc1);
+            let mut lanes = [0.0f32; 4];
+            _mm_storeu_ps(lanes.as_mut_ptr(), sum4);
+            (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+    {
+        let mut s0 = 0.0f32;
+        let mut s1 = 0.0f32;
+        let mut s2 = 0.0f32;
+        let mut s3 = 0.0f32;
+        let mut j = 0usize;
+        while j < 32 {
+            s0 += ((q_blk[j] as i8) as f32) * x_blk[j];
+            s1 += ((q_blk[j + 1] as i8) as f32) * x_blk[j + 1];
+            s2 += ((q_blk[j + 2] as i8) as f32) * x_blk[j + 2];
+            s3 += ((q_blk[j + 3] as i8) as f32) * x_blk[j + 3];
+            j += 4;
+        }
+        (s0 + s1) + (s2 + s3)
+    }
+}
+
 /// refused as corrupt weights, never wrapped.
 pub fn gemv(
     w_bytes: &[u8],
@@ -1015,17 +1137,14 @@ pub fn gemv(
                     if !d.is_finite() {
                         return Err(InferenceError::CorruptedWeights);
                     }
-                    let qs = &blk[2..18];
+                    let qs: &[u8; 16] = blk[2..18]
+                        .try_into()
+                        .map_err(|_| InferenceError::CorruptedWeights)?;
                     let x_base = b * 32;
-                    let mut b_sum = 0.0f32;
-                    for j in 0..16 {
-                        let v = qs[j];
-                        let q0 = (v & 0x0f) as i8 - 8;
-                        let q1 = ((v >> 4) & 0x0f) as i8 - 8;
-                        b_sum += (q0 as f32) * x[x_base + j];
-                        b_sum += (q1 as f32) * x[x_base + j + 16];
-                    }
-                    sum += b_sum * d;
+                    let x_blk: &[f32; 32] = x[x_base..x_base + 32]
+                        .try_into()
+                        .map_err(|_| InferenceError::BufferTooSmall)?;
+                    sum += q4_0_block_dot(qs, x_blk) * d;
                 }
                 out[i] = sum;
             }
@@ -1060,13 +1179,14 @@ pub fn gemv(
                     if !d.is_finite() {
                         return Err(InferenceError::CorruptedWeights);
                     }
+                    let q_blk: &[u8; 32] = blk[2..34]
+                        .try_into()
+                        .map_err(|_| InferenceError::CorruptedWeights)?;
                     let x_base = b * 32;
-                    let mut b_sum = 0.0f32;
-                    for j in 0..32 {
-                        let q = blk[2 + j] as i8;
-                        b_sum += (q as f32) * x[x_base + j];
-                    }
-                    sum += b_sum * d;
+                    let x_blk: &[f32; 32] = x[x_base..x_base + 32]
+                        .try_into()
+                        .map_err(|_| InferenceError::BufferTooSmall)?;
+                    sum += q8_0_block_dot(q_blk, x_blk) * d;
                 }
                 out[i] = sum;
             }
@@ -9880,6 +10000,55 @@ pub mod tests {
             *b = state;
         }
         buf
+    }
+
+    #[test]
+    fn gemv_q4_0_and_q8_0_match_dequantized_dot_product() {
+        let rows = 3;
+        let cols = 64;
+        let x = make_deterministic_x(cols);
+
+        // Q4_0: 2 blocks of 32 weights per row, 18 bytes/block.
+        let q4_row_bytes = (cols / 32) * 18;
+        let mut w_q4 = make_deterministic_bytes(rows * q4_row_bytes, 2);
+        for r in 0..rows {
+            for b in 0..(cols / 32) {
+                let off = r * q4_row_bytes + b * 18;
+                w_q4[off..off + 2].copy_from_slice(&0x3A00u16.to_le_bytes()); // d = 0.75
+            }
+        }
+        let mut out_q4 = alloc::vec![0f32; rows];
+        gemv(&w_q4, 2, &x, &mut out_q4, rows, cols).expect("q4_0 gemv");
+        let mut deq_q4 = alloc::vec![0f32; cols];
+        for r in 0..rows {
+            let slice = &w_q4[r * q4_row_bytes..(r + 1) * q4_row_bytes];
+            assert_eq!(dequantize_q4_0(slice, &mut deq_q4).unwrap(), cols);
+            let ref_dot: f32 = deq_q4.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
+            let diff = (out_q4[r] - ref_dot).abs();
+            let tol = 1e-4 * ref_dot.abs().max(1.0);
+            assert!(diff <= tol, "q4_0 row {r}: got={} vs ref={ref_dot} (diff {diff})", out_q4[r]);
+        }
+
+        // Q8_0: 2 blocks of 32 weights per row, 34 bytes/block.
+        let q8_row_bytes = (cols / 32) * 34;
+        let mut w_q8 = make_deterministic_bytes(rows * q8_row_bytes, 8);
+        for r in 0..rows {
+            for b in 0..(cols / 32) {
+                let off = r * q8_row_bytes + b * 34;
+                w_q8[off..off + 2].copy_from_slice(&0x3800u16.to_le_bytes()); // d = 0.5
+            }
+        }
+        let mut out_q8 = alloc::vec![0f32; rows];
+        gemv(&w_q8, 8, &x, &mut out_q8, rows, cols).expect("q8_0 gemv");
+        let mut deq_q8 = alloc::vec![0f32; cols];
+        for r in 0..rows {
+            let slice = &w_q8[r * q8_row_bytes..(r + 1) * q8_row_bytes];
+            assert_eq!(dequantize_q8_0(slice, &mut deq_q8).unwrap(), cols);
+            let ref_dot: f32 = deq_q8.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
+            let diff = (out_q8[r] - ref_dot).abs();
+            let tol = 1e-4 * ref_dot.abs().max(1.0);
+            assert!(diff <= tol, "q8_0 row {r}: got={} vs ref={ref_dot} (diff {diff})", out_q8[r]);
+        }
     }
 
     #[test]
