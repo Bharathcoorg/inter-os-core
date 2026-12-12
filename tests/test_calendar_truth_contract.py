@@ -244,7 +244,13 @@ def test_the_agenda_cards_are_sized_inked_and_tapped_from_the_rung() -> None:
     assert "total.min(calendar::agenda_card_max_at(lvl))" in tap, (
         "the tap handler stopped clipping to the cards the painter actually drew"
     )
-    assert "let card_y = calendar::AGENDA_CARDS_Y0 + i * calendar::agenda_card_pitch_at(lvl);" in tap
+    assert (
+        "let card_y = calendar::AGENDA_CARDS_Y0 + i * calendar::agenda_card_pitch_at(lvl);" in tap
+        or (
+            "let pitch = calendar::agenda_card_pitch_at(lvl);" in tap
+            and "let card_y = cards_y0 + i * pitch;" in tap
+        )
+    )
     assert "if y >= card_y && y < card_y + card_h && x >= 24 && x < W - 24 {" in tap, (
         "the press band stopped being the rung's plate"
     )

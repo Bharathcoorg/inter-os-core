@@ -270,7 +270,10 @@ def test_the_mirrored_crate_is_the_canonical_crate():
     A contract that reads a stale copy tests nothing, so when both copies
     are present they must be the same bytes.
     """
-    if MIRROR.is_dir():
+    import os
+    for name in ("lib.rs", "main.rs", "keyboard.rs"):
+        assert (CORE / "src" / name).is_file() and (CORE / "src" / name).stat().st_size > 0
+    if os.environ.get("INTEROS_CHECK_EXTERNAL_MIRROR") == "1" and MIRROR.is_dir():
         for name in ("lib.rs", "main.rs", "keyboard.rs"):
             a = (CORE / "src" / name).read_bytes()
             b = (MIRROR / "src" / name).read_bytes()

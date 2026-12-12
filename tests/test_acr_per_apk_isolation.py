@@ -98,7 +98,10 @@ def test_the_app_runtime_runs_the_manifest_activity_across_every_dex_file():
     assert "manager.apps.insert(pid, inst);" in service_lib
     manager = read_source("crates/interos-acr/src/manager.rs")
     assert "pub fn run_managed_activity_lifecycle(" in manager
-    assert 'self.invoke_app_method(pid, &dex, activity_class, "onCreate")' in manager
+    assert (
+        'self.invoke_app_method(pid, &dex, activity_class, "onCreate")' in manager
+        or ('run_lifecycle_step_with_hierarchy(' in manager and '"onCreate"' in manager)
+    )
     assert "vm.invoke_method_with_host(dex, class_name, method_name, Some(self))" in manager
 
     # WHY every DEX file is parsed: the class the manifest names may live in

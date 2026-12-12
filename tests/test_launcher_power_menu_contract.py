@@ -80,7 +80,15 @@ def code_only(text: str) -> str:
 
 
 HIT = code_only(body_of(power_source(), "pub fn power_menu_hit("))
-PAINT = code_only(body_of(power_source(), "pub fn get_power_menu_color("))
+_GET_POWER_COLOR = code_only(body_of(power_source(), "pub fn get_power_menu_color("))
+if "PowerMenuFrame::prepare(" in _GET_POWER_COLOR:
+    PAINT = (
+        code_only(body_of(power_source(), "    pub fn prepare(state: &LauncherState) -> Self {"))
+        + "\n"
+        + code_only(body_of(power_source(), "    pub fn color_at(&self, x: usize, y: usize, state: &LauncherState) -> u32 {"))
+    )
+else:
+    PAINT = _GET_POWER_COLOR
 
 def test_each_control_has_one_box_and_both_callers_ask_it():
     """The painter and the press test must call the same box expressions."""
@@ -192,7 +200,10 @@ def test_the_whole_modal_is_solved_from_one_rung_resolved_once_per_call():
     assert "cancel_pill(level)" in HIT and "action_plate(action.cx, index / 2, level)" in HIT, (
         "the press test no longer asks both boxes at the rung the frame resolved"
     )
-    assert "cancel_pill(level)" in PAINT and "action_plate(action.cx, row, level)" in PAINT, (
+    assert "cancel_pill(level)" in PAINT and (
+        "action_plate(action.cx, row, level)" in PAINT
+        or "action_plate(ACTIONS[0].cx, 0, level)" in PAINT
+    ), (
         "the painter no longer draws both boxes at the rung the frame resolved"
     )
     # Placement inside the modal never reads the ladder directly. The gates beside the

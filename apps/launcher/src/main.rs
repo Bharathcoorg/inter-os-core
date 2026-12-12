@@ -369,34 +369,24 @@ fn test_text(
     None
 }
 
-/// Cached check of whether `TIMER_TICK_READ` capability exists, avoiding a
-/// `cap_lookup` syscall on every `current_ticks` / `current_ticks_opt` call.
+/// Cached presence of `TIMER_TICK_READ` capability (`0` = unprobed, `1` = present,
+/// `2` = absent), avoiding a `cap_lookup` syscall on every `current_ticks` call.
 static TIMER_CAP_STATE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
 #[inline]
-fn timer_tick_slot() -> Option<usize> {
+fn has_timer_tick_cap() -> bool {
     let state = TIMER_CAP_STATE.load(core::sync::atomic::Ordering::Relaxed);
-    if state == 1 {
-        return Some(0);
+    if state != 0 {
+        return state == 1;
     }
-    if state == 2 {
-        return None;
-    }
-    match std::cap_lookup(std::cap_type::TIMER_TICK_READ, 0) {
-        Ok(slot) => {
-            TIMER_CAP_STATE.store(1, core::sync::atomic::Ordering::Relaxed);
-            Some(slot)
-        }
-        Err(_) => {
-            TIMER_CAP_STATE.store(2, core::sync::atomic::Ordering::Relaxed);
-            None
-        }
-    }
+    let ok = std::cap_lookup(std::cap_type::TIMER_TICK_READ, 0).is_ok();
+    TIMER_CAP_STATE.store(if ok { 1 } else { 2 }, core::sync::atomic::Ordering::Relaxed);
+    ok
 }
 
 #[inline]
 fn current_ticks() -> u64 {
-    if timer_tick_slot().is_some() {
+    if has_timer_tick_cap() {
         std::get_ticks().unwrap_or(0)
     } else {
         0
@@ -405,7 +395,7 @@ fn current_ticks() -> u64 {
 
 #[inline]
 fn current_ticks_opt() -> Option<u64> {
-    if timer_tick_slot().is_some() {
+    if has_timer_tick_cap() {
         std::get_ticks().ok()
     } else {
         None
@@ -1672,8 +1662,7 @@ fn refresh_open_shade(surface: u32, state: &mut LauncherState) {
         );
     }
     std::log(line.as_str()).ok();
-    let band = screens::notifications::filter_band();
-    present_dirty(surface, &state, Dirty::Band(band.0, (band.1 + 48).min(H)));
+    render_view(surface, &state);
 }
 
 /// Opens the notifications shade from a gesture: re-reads the store, then paints.
@@ -1699,8 +1688,7 @@ fn open_notifications_shade(surface: u32, state: &mut LauncherState, origin: &st
         );
     }
     std::log(line.as_str()).ok();
-    let band = screens::notifications::filter_band();
-    present_dirty(surface, &state, Dirty::Band(band.0, (band.1 + 48).min(H)));
+    render_view(surface, &state);
 }
 
 /// Small stack buffer for formatting a log line without an allocator.
@@ -3414,15 +3402,9 @@ pub enum Dirty {
     /// HomeScreen: the Today / system card, whose only shell-owned state is the
     /// `task0_done` bit on its first row.
     HomeCard,
-    /// HomeScreen: the app deck. A catalogue refresh can retitle every tile,
-    /// because a tile's label is the registry's name once the package is
-    /// installed and a default until then.
-    HomeDeck,
     /// ActivitySpace: the running-count strip above the deck and all three
     /// recents cards, which shift up when a card is dismissed or closed.
     ActivityCards,
-    /// AppDrawer: the category chip row.
-    DrawerChips,
     /// AppDrawer: the page grid and the pagination dots beneath it.
     DrawerPages,
     /// AppDrawer: the query field and everything the query filters -- the chip
@@ -3501,9 +3483,7 @@ impl Dirty {
         match self {
             Dirty::None => Some((0, 0)),
             Dirty::HomeCard => Some(screens::home::system_card_band()),
-            Dirty::HomeDeck => Some(screens::home::deck_band()),
             Dirty::ActivityCards => Some(screens::activity::recents_band()),
-            Dirty::DrawerChips => Some(screens::app_drawer::chips_band()),
             Dirty::DrawerPages => Some(screens::app_drawer::pages_band()),
             Dirty::DrawerQuery => Some(screens::app_drawer::query_band()),
             Dirty::DrawerFilter => Some(screens::app_drawer::filter_band()),

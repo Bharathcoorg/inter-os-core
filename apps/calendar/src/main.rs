@@ -2432,8 +2432,7 @@ fn agenda_view_pixel(
         let dt_y = calendar::agenda_line_y_at(0, lvl);
         let title_y = calendar::agenda_line_y_at(1, lvl);
         let label_y = calendar::agenda_line_y_at(2, lvl);
-        let max_cards = calendar::agenda_card_max_at(lvl);
-        for (i, item) in all_items[..total.min(max_cards)]
+        for (i, item) in all_items[..total.min(calendar::agenda_card_max_at(lvl))]
             .iter()
             .enumerate()
         {

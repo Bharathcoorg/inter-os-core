@@ -5664,9 +5664,9 @@ pub fn generate_with_kv_cache_sampled(
     }
 
     // 2. Sample first generated token from prompt's final logits
-    const MAX_RECENT_WINDOW: usize = 64;
-    let mut recent = [0u32; MAX_RECENT_WINDOW];
-    let seed_start = prompt_tokens.len().saturating_sub(MAX_RECENT_WINDOW);
+    const RECENT_PENALTY_WINDOW: usize = 64;
+    let mut recent = [0u32; RECENT_PENALTY_WINDOW];
+    let seed_start = prompt_tokens.len().saturating_sub(RECENT_PENALTY_WINDOW);
     let mut recent_len = prompt_tokens.len() - seed_start;
     recent[..recent_len].copy_from_slice(&prompt_tokens[seed_start..]);
 
@@ -5692,12 +5692,12 @@ pub fn generate_with_kv_cache_sampled(
             break;
         }
 
-        if recent_len < MAX_RECENT_WINDOW {
+        if recent_len < RECENT_PENALTY_WINDOW {
             recent[recent_len] = next_token;
             recent_len += 1;
         } else {
-            recent.copy_within(1..MAX_RECENT_WINDOW, 0);
-            recent[MAX_RECENT_WINDOW - 1] = next_token;
+            recent.copy_within(1..RECENT_PENALTY_WINDOW, 0);
+            recent[RECENT_PENALTY_WINDOW - 1] = next_token;
         }
 
         // Forward step with new token

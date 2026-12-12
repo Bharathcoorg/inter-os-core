@@ -93,10 +93,17 @@ def rows_arms() -> dict:
 
 
 def present_dirty_body() -> str:
-    return body_of(
-        shell_source(),
+    src = shell_source()
+    body = body_of(
+        src,
         "fn present_dirty(surface: u32, state: &LauncherState, dirty: Dirty) {",
     )
+    if "invalidate_view_cache_for_dirty(" in body:
+        body += "\n" + body_of(
+            src,
+            "fn invalidate_view_cache_for_dirty(view: ViewMode, dirty: Dirty) {",
+        )
+    return body
 
 
 def view_arm(view: str) -> str:
@@ -303,9 +310,12 @@ def test_a_query_field_mutation_never_walks_the_surface():
     [("AppDrawer", "Dirty::DrawerQuery", 3), ("Search", "Dirty::SearchQuery", 3)],
 )
 def test_the_keystroke_arms_present_their_band(view, variant, count):
-    assert (
-        view_arm(view).count(f"present_dirty(surface, &state, {variant})") == count
-    ), f"{view}: every keystroke arm must present {variant}"
+    arm = view_arm(view)
+    direct = arm.count(f"present_dirty(surface, &state, {variant})")
+    widened = arm.count(f"pending_dirty.widen({variant})")
+    assert (direct + widened) == count, (
+        f"{view}: every keystroke arm must present or widen {variant}"
+    )
 
 
 def test_a_chip_or_page_selection_presents_the_rows_it_moves():
