@@ -1109,7 +1109,7 @@ fn handle_rapp_command(s: &str) -> bool {
                 return true;
             };
             if store.reserve_session_exact(h, len).is_err() {
-                let _ = store.discard(h, crate::package::store::CandidateOwner::Platform);
+                let _ = store.discard(h, crate::package::store::CandidateOwner::System);
                 serial_println!("[APK_HOST] REJECT candidate session reserve failed");
                 return true;
             }
@@ -1130,7 +1130,7 @@ fn handle_rapp_command(s: &str) -> bool {
             let Ok(n) = read_res.unwrap_or(Err(())) else {
                 let _ = crate::package::store::CANDIDATE_ARTIFACT_STORE
                     .lock()
-                    .discard(handle, crate::package::store::CandidateOwner::Platform);
+                    .discard(handle, crate::package::store::CandidateOwner::System);
                 serial_println!("[APK_HOST] REJECT vfs read failed for {}", vfs_path);
                 return true;
             };
@@ -1144,7 +1144,7 @@ fn handle_rapp_command(s: &str) -> bool {
             {
                 let _ = crate::package::store::CANDIDATE_ARTIFACT_STORE
                     .lock()
-                    .discard(handle, crate::package::store::CandidateOwner::Platform);
+                    .discard(handle, crate::package::store::CandidateOwner::System);
                 serial_println!("[APK_HOST] REJECT chunk append failed");
                 return true;
             }
@@ -1153,7 +1153,7 @@ fn handle_rapp_command(s: &str) -> bool {
         if offset != len {
             let _ = crate::package::store::CANDIDATE_ARTIFACT_STORE
                 .lock()
-                .discard(handle, crate::package::store::CandidateOwner::Platform);
+                .discard(handle, crate::package::store::CandidateOwner::System);
             serial_println!("[APK_HOST] REJECT incomplete vfs read for {}", vfs_path);
             return true;
         }
@@ -3830,19 +3830,17 @@ mod tests {
 
         crate::crypto::tls_trust::TLS_TRUST_STORE.lock().clear();
 
-        // One complete DER sequence carrying the Ed25519 algorithm identifier --
-        // the shape the store gates on -- sent as two chunks so the framing, not
-        // the certificate, is what this case exercises. The length header is the
-        // short form because a `0x81` prefix below 0x80 is BER, which the store
-        // refuses.
-        let mut der: Vec<u8> = Vec::new();
-        der.extend_from_slice(&[0x30, 38, 0x06, 0x03, 0x2b, 0x65, 0x70]);
-        der.resize(40, 0x41);
+        // One complete X.509 Ed25519 CA anchor (basicConstraints CA:TRUE) sent
+        // as two chunks so the chunked framing and commit path are exercised
+        // against the real store validation rules.
+        let der: Vec<u8> = crate::crypto::tls_trust::tests::ca_anchor(1);
+        let der_len = der.len();
+        let split = der_len / 2;
         let hex: String = der.iter().map(|b| format!("{:02x}", b)).collect();
 
-        handle_serial_command(b"TLS_TRUST_BEGIN 40");
-        handle_serial_command(format!("TLS_TRUST_CHUNK 0 {}", &hex[..40]).as_bytes());
-        handle_serial_command(format!("TLS_TRUST_CHUNK 20 {}", &hex[40..]).as_bytes());
+        handle_serial_command(format!("TLS_TRUST_BEGIN {}", der_len).as_bytes());
+        handle_serial_command(format!("TLS_TRUST_CHUNK 0 {}", &hex[..split * 2]).as_bytes());
+        handle_serial_command(format!("TLS_TRUST_CHUNK {} {}", split, &hex[split * 2..]).as_bytes());
         handle_serial_command(b"TLS_TRUST_COMMIT probe-ca");
 
         let store = crate::crypto::tls_trust::TLS_TRUST_STORE.lock();
@@ -3864,7 +3862,7 @@ mod tests {
 
         // A byte that never arrived is caught at commit rather than left as the
         // zero the staging buffer was filled with.
-        handle_serial_command(b"TLS_TRUST_BEGIN 40");
+        handle_serial_command(format!("TLS_TRUST_BEGIN {}", der_len).as_bytes());
         handle_serial_command(format!("TLS_TRUST_CHUNK 0 {}", &hex[..20]).as_bytes());
         handle_serial_command(b"TLS_TRUST_COMMIT half");
         assert!(
@@ -3875,6 +3873,19 @@ mod tests {
         // Committing with nothing staged answers for itself.
         handle_serial_command(b"TLS_TRUST_COMMIT nothing");
         assert!(crate::crypto::tls_trust::TLS_TRUST_STORE.lock().is_empty());
+    }
+
+    #[cfg(feature = "debug-control-plane")]
+    #[test]
+    fn apk_stage_vfs_rejects_missing_file_without_leaking_session() {
+        let before = crate::package::store::CANDIDATE_ARTIFACT_STORE.lock().active_session_count();
+        handle_serial_command(b"APK_STAGE_VFS com.example.missing /does/not/exist.apk");
+        handle_serial_command(b"APK_STAGE_VFS com.example.badpath relative.apk");
+        let after = crate::package::store::CANDIDATE_ARTIFACT_STORE.lock().active_session_count();
+        assert_eq!(
+            before, after,
+            "failed APK_STAGE_VFS must not leak candidate artifact sessions"
+        );
     }
 }
 

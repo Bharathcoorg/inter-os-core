@@ -291,6 +291,11 @@ impl CandidateArtifactStore {
             .fold(0usize, |acc, (_, c)| acc.saturating_add(Self::accounted_bytes(c)))
     }
 
+    /// Number of active candidate staging sessions currently held in memory.
+    pub fn active_session_count(&self) -> usize {
+        self.candidates.len()
+    }
+
     /// Allocates an out-of-band candidate staging session.
     pub fn allocate_session(&mut self, package_name: &str, expected_len: usize) -> Result<u32, ()> {
         if self.candidates.len() >= 8 || expected_len == 0 || expected_len > MAX_RUNTIME_ARTIFACT_SIZE {

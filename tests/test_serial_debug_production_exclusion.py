@@ -521,3 +521,19 @@ def test_production_release_binary_excludes_console_power_control():
         f"production release kernel {binary} is missing the power-control refusal "
         f"markers {missing}. The refusal has to name the feature it needs."
     )
+
+
+def test_apk_stage_vfs_is_cfg_gated_in_source():
+    """WHY: APK_STAGE_VFS stages an arbitrary guest VFS path into the candidate
+    artifact store over COM1 and must remain compiled out of production images
+    behind `debug-control-plane`, with every discard path referencing a valid
+    `CandidateOwner` variant."""
+    lines = SERIAL_RS.read_text(encoding="utf-8").splitlines()
+    gates = _gate_lines_for_verb(lines, "APK_STAGE_VFS")
+    assert CFG_GATE in gates, (
+        'APK_STAGE_VFS has no #[cfg(feature = "debug-control-plane")] arm'
+    )
+    source = SERIAL_RS.read_text(encoding="utf-8")
+    assert "CandidateOwner::Platform" not in source, (
+        "kernel/src/serial.rs references nonexistent CandidateOwner::Platform"
+    )

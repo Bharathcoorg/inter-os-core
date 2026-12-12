@@ -721,7 +721,7 @@ pub fn report_at_boot() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use alloc::vec;
     use alloc::vec::Vec;
@@ -941,7 +941,7 @@ mod tests {
     }
 
     /// A genuine Ed25519 CA anchor (basicConstraints CA:TRUE, critical).
-    fn ca_anchor(serial: u8) -> Vec<u8> {
+    pub(crate) fn ca_anchor(serial: u8) -> Vec<u8> {
         certificate(&ed25519_fixture(serial, vec![basic_constraints_ext(true, None, true)]))
     }
 
