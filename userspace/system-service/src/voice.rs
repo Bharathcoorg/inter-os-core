@@ -11,6 +11,11 @@
 //! or hardware fail closed with `STATUS_UNAVAILABLE` rather than fabricating
 //! audio or transcripts.
 
+#[path = "kokoro.rs"]
+pub mod kokoro;
+#[path = "whisper.rs"]
+pub mod whisper;
+
 use crate::inference::speech::{
     detect_voice_activity, pcm16_to_f32_normalized, resample_linear, KokoroStreamSynthesizer,
     WhisperFrameStreamer, KOKORO_ISTFT_FREQS, KOKORO_ISTFT_HOP, KOKORO_ISTFT_N_FFT,
@@ -525,39 +530,47 @@ impl VoicePlatform for KernelVoicePlatform {
     }
 
     fn whisper_provisioned(&self) -> bool {
-        false
+        whisper::vfs_whisper_provisioned()
     }
 
     fn read_asr_input_pcm16(
         &mut self,
-        _req: &VoiceAsrRequest,
-        _out_pcm16: &mut [i16],
+        req: &VoiceAsrRequest,
+        out_pcm16: &mut [i16],
     ) -> Result<usize, u32> {
+        if (req.flags & VOICE_FLAG_CAPTURE_MIC) != 0 {
+            return self.read_capture_pcm16(
+                req.capture_cap_handle,
+                req.sample_rate_hz,
+                1,
+                out_pcm16,
+            );
+        }
         Err(STATUS_UNAVAILABLE)
     }
 
     fn decode_whisper_mels(
         &mut self,
-        _mel_frames: &[[f32; WHISPER_N_MELS]],
-        _flushed: bool,
-        _text_out: &mut [u8],
+        mel_frames: &[[f32; WHISPER_N_MELS]],
+        flushed: bool,
+        text_out: &mut [u8],
     ) -> Result<usize, u32> {
-        Err(STATUS_UNAVAILABLE)
+        whisper::vfs_decode_whisper_mels(mel_frames, flushed, text_out)
     }
 
     fn kokoro_provisioned(&self) -> bool {
-        false
+        kokoro::vfs_kokoro_provisioned()
     }
 
     fn generate_kokoro_frame(
         &mut self,
-        _text: &str,
-        _frame_idx: usize,
-        _total_frames: usize,
-        _mag_out: &mut [f32; KOKORO_ISTFT_FREQS],
-        _phase_out: &mut [f32; KOKORO_ISTFT_FREQS],
+        text: &str,
+        frame_idx: usize,
+        total_frames: usize,
+        mag_out: &mut [f32; KOKORO_ISTFT_FREQS],
+        phase_out: &mut [f32; KOKORO_ISTFT_FREQS],
     ) -> Result<bool, u32> {
-        Err(STATUS_UNAVAILABLE)
+        kokoro::vfs_generate_kokoro_frame(text, frame_idx, total_frames, mag_out, phase_out)
     }
 
     fn write_ac97_pcm16(
@@ -2563,5 +2576,94 @@ mod tests {
         );
         assert!(!state.capture_active);
         assert!(!platform.ops.stream_open);
+    }
+
+    #[test]
+    fn kernel_voice_platform_model_and_pcm_in_boundary_checks() {
+        let mut kernel_plat = KernelVoicePlatform;
+        assert!(!kernel_plat.whisper_provisioned());
+        assert!(!kernel_plat.kokoro_provisioned());
+
+        let mut text_out = [0u8; 32];
+        assert_eq!(
+            kernel_plat.decode_whisper_mels(&[[0.0f32; WHISPER_N_MELS]], true, &mut text_out),
+            Err(STATUS_UNAVAILABLE)
+        );
+
+        let mut mag = [0.0f32; KOKORO_ISTFT_FREQS];
+        let mut phase = [0.0f32; KOKORO_ISTFT_FREQS];
+        assert_eq!(
+            kernel_plat.generate_kokoro_frame("hello", 0, 4, &mut mag, &mut phase),
+            Err(STATUS_UNAVAILABLE)
+        );
+        // Out-of-range frame index cleanly signals end-of-stream (`Ok(false)`).
+        assert_eq!(
+            kernel_plat.generate_kokoro_frame("hello", 4, 4, &mut mag, &mut phase),
+            Ok(false)
+        );
+
+        // `read_asr_input_pcm16` with VOICE_FLAG_CAPTURE_MIC enforces explicit capture handle
+        // before hitting unavailable host capture ops.
+        let mut pcm_buf = [0i16; 32];
+        let mic_zero_cap = VoiceAsrRequest {
+            voice_cap_handle: 0x0001_0000_0010,
+            capture_cap_handle: 0,
+            op: VoiceOp::VadProbe as u8,
+            flags: VOICE_FLAG_CAPTURE_MIC,
+            reserved: 0,
+            sample_rate_hz: WHISPER_SAMPLE_RATE_HZ,
+            sample_count: 32,
+            sequence: 1,
+            pipe_id: NO_SHM_PIPE,
+        };
+        assert_eq!(
+            kernel_plat.read_asr_input_pcm16(&mic_zero_cap, &mut pcm_buf),
+            Err(STATUS_PERMISSION_DENIED)
+        );
+        let mic_valid_cap = VoiceAsrRequest {
+            capture_cap_handle: 0x0001_0000_0020,
+            ..mic_zero_cap
+        };
+        assert_eq!(
+            kernel_plat.read_asr_input_pcm16(&mic_valid_cap, &mut pcm_buf),
+            Err(STATUS_UNAVAILABLE)
+        );
+        let no_mic = VoiceAsrRequest {
+            flags: 0,
+            ..mic_valid_cap
+        };
+        assert_eq!(
+            kernel_plat.read_asr_input_pcm16(&no_mic, &mut pcm_buf),
+            Err(STATUS_UNAVAILABLE)
+        );
+
+        // PCM-in buffer boundary cases: empty buffer and 1-sample stereo buffer return Ok(0)
+        // without touching kernel capture ops.
+        let mut ops = FakeKernelCaptureOps::new(0x0002_0000_0035);
+        ops.device_present = true;
+        ops.stream_open = true;
+        let mut empty_pcm = [0i16; 0];
+        assert_eq!(
+            kernel_read_capture_pcm16_with(
+                &mut ops,
+                0x0001_0000_0020,
+                WHISPER_SAMPLE_RATE_HZ,
+                1,
+                &mut empty_pcm
+            ),
+            Ok(0)
+        );
+        let mut single_stereo = [0i16; 1];
+        assert_eq!(
+            kernel_read_capture_pcm16_with(
+                &mut ops,
+                0x0001_0000_0020,
+                AC97_NATIVE_SAMPLE_RATE_HZ,
+                2,
+                &mut single_stereo
+            ),
+            Ok(0)
+        );
+        assert_eq!(ops.read_calls, 0);
     }
 }

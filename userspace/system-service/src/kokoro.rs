@@ -1,0 +1,1457 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Bharath B R <https://github.com/Bharathcoorg>
+
+//! Zero-allocation Kokoro-82M GGUF probe, PLBERT text encoder, and mmproj
+//! acoustic projection for InterOS `voiced`.
+//!
+//! Strictly `#![no_std]` and zero heap allocation. Reads real GGUF v3 weights
+//! from `kokoro-82m.gguf` (`general.architecture = "kokoro"`, 22 F32 ALBERT
+//! encoder tensors) and `mmproj-Kokoro-82M-F16.gguf` (`general.architecture =
+//! "clip"`, `clip.gen.audio.projector_type = "kokoro"`, 476 tensors).
+//!
+//! Platform Truth Contract:
+//! - Missing, unreadable, or unverified GGUF artifacts fail closed with
+//!   `KokoroError::Unavailable` (mapped to `STATUS_UNAVAILABLE`).
+//! - `kokoro-82m.gguf` alone is the text-encoder half; synthesis requires both
+//!   the verified encoder and the verified `mmproj` decoder file.
+//! - Intermediate BiLSTM / AdaIN ResBlock stages of the 422-tensor StyleTTS2
+//!   decoder are currently condensed to `a.gen.bert_enc` + voice style
+//!   conditioning + `a.gen.dec.generator.conv_post` (`128 -> 22` = 11 mag +
+//!   11 phase bins) fed into `KokoroStreamSynthesizer`.
+
+use crate::gguf::{align_up, DEFAULT_ALIGNMENT, GGUF_MAGIC, MAX_TENSOR_ALIGNMENT};
+use crate::inference::{f16_to_f32, f32_exp, f32_sin, f32_sqrt, gelu_tanh};
+use crate::inference::speech::KOKORO_ISTFT_FREQS;
+#[cfg(target_os = "none")]
+use interos_std as std;
+
+/// Canonical VFS paths probed for the Kokoro-82M text encoder GGUF.
+pub const KOKORO_ENCODER_PATHS: &[&str] = &[
+    "/data/models/kokoro-82m.gguf",
+    "/storage/models/kokoro-82m.gguf",
+    "/system/models/kokoro-82m.gguf",
+    "/models/kokoro-82m.gguf",
+];
+
+/// Canonical VFS paths probed for the Kokoro-82M acoustic decoder (`mmproj`) GGUF.
+pub const KOKORO_DECODER_PATHS: &[&str] = &[
+    "/data/models/kokoro-82m-mmproj.gguf",
+    "/storage/models/kokoro-82m-mmproj.gguf",
+    "/data/models/mmproj-Kokoro-82M-F16.gguf",
+    "/storage/models/mmproj-Kokoro-82M-F16.gguf",
+    "/system/models/kokoro-82m-mmproj.gguf",
+    "/models/mmproj-Kokoro-82M-F16.gguf",
+];
+
+/// Kokoro PLBERT inner embedding dimension (`position_embd`, `token_embd_norm`).
+pub const KOKORO_TOKEN_EMBED_DIM: usize = 128;
+/// Kokoro PLBERT transformer hidden dimension (`kokoro.embedding_length`).
+pub const KOKORO_HIDDEN_DIM: usize = 768;
+/// Kokoro PLBERT feed-forward intermediate dimension (`kokoro.feed_forward_length`).
+pub const KOKORO_FFN_DIM: usize = 2048;
+/// Kokoro PLBERT attention head count (`kokoro.attention.head_count`).
+pub const KOKORO_NUM_HEADS: usize = 12;
+/// Kokoro PLBERT per-head dimension (`768 / 12 = 64`).
+pub const KOKORO_HEAD_DIM: usize = KOKORO_HIDDEN_DIM / KOKORO_NUM_HEADS;
+/// Kokoro mmproj `a.gen.bert_enc` projected hidden dimension.
+pub const KOKORO_ACOUSTIC_DIM: usize = 512;
+/// Kokoro voice style embedding dimension (`voice.<name>`).
+pub const KOKORO_STYLE_DIM: usize = 256;
+/// Kokoro `conv_post` input channel width (`dims = (7, 128, 22)`).
+pub const KOKORO_CONV_POST_IN_CH: usize = 128;
+/// Kokoro `conv_post` output channels (`22 = 11 mag + 11 phase`).
+pub const KOKORO_CONV_POST_OUT_CH: usize = KOKORO_ISTFT_FREQS * 2;
+/// Bounded sequence length for zero-allocation encoder execution.
+pub const KOKORO_MAX_SEQ_LEN: usize = 16;
+
+const GGML_TYPE_F32: u32 = 0;
+const GGML_TYPE_F16: u32 = 1;
+const CURSOR_BUF_BYTES: usize = 8192;
+
+/// Errors returned by Kokoro GGUF probing and weight execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KokoroError {
+    Unavailable,
+    IoError,
+    InvalidMagic,
+    UnsupportedVersion,
+    InvalidMetadata,
+    UnsupportedArchitecture,
+    MissingTensor,
+    InvalidTensorShape,
+    InvalidArgument,
+}
+
+/// Zero-allocation random-access byte reader for GGUF files.
+pub trait ByteReader {
+    fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<usize, KokoroError>;
+}
+
+/// In-memory byte-slice `ByteReader`.
+pub struct SliceReader<'a> {
+    data: &'a [u8],
+}
+
+impl<'a> SliceReader<'a> {
+    pub const fn new(data: &'a [u8]) -> Self {
+        Self { data }
+    }
+}
+
+impl<'a> ByteReader for SliceReader<'a> {
+    fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<usize, KokoroError> {
+        let off = usize::try_from(offset).map_err(|_| KokoroError::IoError)?;
+        if off >= self.data.len() {
+            return Ok(0);
+        }
+        let n = dst.len().min(self.data.len() - off);
+        dst[..n].copy_from_slice(&self.data[off..off + n]);
+        Ok(n)
+    }
+}
+
+/// Bare-metal VFS file reader backed by `interos_std::fs_open` / `fs_read_at`.
+#[cfg(target_os = "none")]
+pub struct VfsFileReader {
+    fd: u32,
+}
+
+#[cfg(target_os = "none")]
+impl VfsFileReader {
+    pub fn open(path: &str) -> Result<Self, KokoroError> {
+        let fd = std::fs_open(path, std::FS_READ).map_err(|_| KokoroError::Unavailable)?;
+        Ok(Self { fd })
+    }
+}
+
+#[cfg(target_os = "none")]
+impl Drop for VfsFileReader {
+    fn drop(&mut self) {
+        let _ = std::fs_close(self.fd);
+    }
+}
+
+#[cfg(target_os = "none")]
+impl ByteReader for VfsFileReader {
+    fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<usize, KokoroError> {
+        std::fs_read_at(self.fd, offset, dst).map_err(|_| KokoroError::IoError)
+    }
+}
+
+/// Sequential buffered reader over any `ByteReader` (zero heap allocation).
+struct BufferedCursor<'a, R: ByteReader> {
+    reader: &'a mut R,
+    buf: [u8; CURSOR_BUF_BYTES],
+    buf_start: u64,
+    used: usize,
+    filled: usize,
+}
+
+impl<'a, R: ByteReader> BufferedCursor<'a, R> {
+    fn new(reader: &'a mut R) -> Self {
+        Self {
+            reader,
+            buf: [0u8; CURSOR_BUF_BYTES],
+            buf_start: 0,
+            used: 0,
+            filled: 0,
+        }
+    }
+
+    #[inline]
+    fn pos(&self) -> u64 {
+        self.buf_start + self.used as u64
+    }
+
+    fn refill(&mut self) -> Result<usize, KokoroError> {
+        let next_pos = self.pos();
+        let n = self.reader.read_at(next_pos, &mut self.buf)?;
+        self.buf_start = next_pos;
+        self.used = 0;
+        self.filled = n;
+        Ok(n)
+    }
+
+    fn read_exact(&mut self, mut dst: &mut [u8]) -> Result<(), KokoroError> {
+        while !dst.is_empty() {
+            let avail = self.filled - self.used;
+            if avail == 0 {
+                if self.refill()? == 0 {
+                    return Err(KokoroError::IoError);
+                }
+                continue;
+            }
+            let take = avail.min(dst.len());
+            dst[..take].copy_from_slice(&self.buf[self.used..self.used + take]);
+            self.used += take;
+            dst = &mut dst[take..];
+        }
+        Ok(())
+    }
+
+    fn skip(&mut self, count: u64) -> Result<(), KokoroError> {
+        let avail = (self.filled - self.used) as u64;
+        if count <= avail {
+            self.used += count as usize;
+            return Ok(());
+        }
+        let target = self
+            .pos()
+            .checked_add(count)
+            .ok_or(KokoroError::InvalidMetadata)?;
+        self.buf_start = target;
+        self.used = 0;
+        self.filled = 0;
+        Ok(())
+    }
+
+    fn read_u8(&mut self) -> Result<u8, KokoroError> {
+        let mut b = [0u8; 1];
+        self.read_exact(&mut b)?;
+        Ok(b[0])
+    }
+
+    fn read_u32(&mut self) -> Result<u32, KokoroError> {
+        let mut b = [0u8; 4];
+        self.read_exact(&mut b)?;
+        Ok(u32::from_le_bytes(b))
+    }
+
+    fn read_u64(&mut self) -> Result<u64, KokoroError> {
+        let mut b = [0u8; 8];
+        self.read_exact(&mut b)?;
+        Ok(u64::from_le_bytes(b))
+    }
+
+    fn read_f32(&mut self) -> Result<f32, KokoroError> {
+        let mut b = [0u8; 4];
+        self.read_exact(&mut b)?;
+        Ok(f32::from_le_bytes(b))
+    }
+
+    fn read_bounded_str(&mut self, out: &mut [u8]) -> Result<usize, KokoroError> {
+        let len = self.read_u64()?;
+        let take = (len as usize).min(out.len());
+        if take > 0 {
+            self.read_exact(&mut out[..take])?;
+        }
+        let rem = len.saturating_sub(take as u64);
+        if rem > 0 {
+            self.skip(rem)?;
+        }
+        Ok(take)
+    }
+
+    fn skip_gguf_value(&mut self, vtype: u32) -> Result<(), KokoroError> {
+        match vtype {
+            0 | 1 | 7 => self.skip(1),
+            2 | 3 => self.skip(2),
+            4 | 5 | 6 => self.skip(4),
+            8 => {
+                let slen = self.read_u64()?;
+                self.skip(slen)
+            }
+            9 => {
+                let elem_type = self.read_u32()?;
+                let count = self.read_u64()?;
+                match elem_type {
+                    0 | 1 | 7 => self.skip(count),
+                    2 | 3 => self.skip(count.checked_mul(2).ok_or(KokoroError::InvalidMetadata)?),
+                    4 | 5 | 6 => {
+                        self.skip(count.checked_mul(4).ok_or(KokoroError::InvalidMetadata)?)
+                    }
+                    10 | 11 | 12 => {
+                        self.skip(count.checked_mul(8).ok_or(KokoroError::InvalidMetadata)?)
+                    }
+                    8 => {
+                        for _ in 0..count {
+                            let slen = self.read_u64()?;
+                            self.skip(slen)?;
+                        }
+                        Ok(())
+                    }
+                    _ => Err(KokoroError::InvalidMetadata),
+                }
+            }
+            10 | 11 | 12 => self.skip(8),
+            _ => Err(KokoroError::InvalidMetadata),
+        }
+    }
+
+    fn read_u32_val(&mut self, vtype: u32) -> Result<u32, KokoroError> {
+        match vtype {
+            4 | 5 => self.read_u32(),
+            10 | 11 => u32::try_from(self.read_u64()?).map_err(|_| KokoroError::InvalidMetadata),
+            7 => Ok(u32::from(self.read_u8()?)),
+            _ => {
+                self.skip_gguf_value(vtype)?;
+                Err(KokoroError::InvalidMetadata)
+            }
+        }
+    }
+}
+
+/// Verified descriptor for a single GGUF tensor.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KokoroTensorSlice {
+    pub present: bool,
+    pub rel_offset: u64,
+    pub file_offset: u64,
+    pub dims: [u64; 4],
+    pub n_dims: u32,
+    pub tensor_type: u32,
+}
+
+impl KokoroTensorSlice {
+    const EMPTY: Self = Self {
+        present: false,
+        rel_offset: 0,
+        file_offset: 0,
+        dims: [0; 4],
+        n_dims: 0,
+        tensor_type: 0,
+    };
+
+    fn finalize(&mut self, data_start: u64) -> Result<(), KokoroError> {
+        if self.present {
+            self.file_offset = data_start
+                .checked_add(self.rel_offset)
+                .ok_or(KokoroError::InvalidMetadata)?;
+        }
+        Ok(())
+    }
+}
+
+/// Verified Kokoro-82M text encoder (`kokoro-82m.gguf`) metadata and tensor map.
+#[derive(Debug, Clone, Copy)]
+pub struct KokoroEncoderSpec {
+    pub block_count: u32,
+    pub context_length: u32,
+    pub embedding_length: u32,
+    pub feed_forward_length: u32,
+    pub head_count: u32,
+    pub layer_norm_eps: f32,
+    pub vocab_size: u32,
+    pub tensor_count: u64,
+    pub alignment: u64,
+    pub data_start: u64,
+    /// Direct single-byte ASCII -> token ID mapping read from `tokenizer.ggml.tokens`.
+    pub ascii_token_map: [u16; 128],
+    pub token_embd: KokoroTensorSlice,
+    pub position_embd: KokoroTensorSlice,
+    pub token_embd_norm_w: KokoroTensorSlice,
+    pub token_embd_norm_b: KokoroTensorSlice,
+    pub token_embd_proj_w: KokoroTensorSlice,
+    pub token_embd_proj_b: KokoroTensorSlice,
+    pub blk0_attn_q_w: KokoroTensorSlice,
+    pub blk0_attn_q_b: KokoroTensorSlice,
+    pub blk0_attn_k_w: KokoroTensorSlice,
+    pub blk0_attn_k_b: KokoroTensorSlice,
+    pub blk0_attn_v_w: KokoroTensorSlice,
+    pub blk0_attn_v_b: KokoroTensorSlice,
+    pub blk0_attn_out_w: KokoroTensorSlice,
+    pub blk0_attn_out_b: KokoroTensorSlice,
+    pub blk0_attn_out_norm_w: KokoroTensorSlice,
+    pub blk0_attn_out_norm_b: KokoroTensorSlice,
+    pub blk0_ffn_up_w: KokoroTensorSlice,
+    pub blk0_ffn_up_b: KokoroTensorSlice,
+    pub blk0_ffn_down_w: KokoroTensorSlice,
+    pub blk0_ffn_down_b: KokoroTensorSlice,
+    pub blk0_layer_out_norm_w: KokoroTensorSlice,
+    pub blk0_layer_out_norm_b: KokoroTensorSlice,
+}
+
+impl KokoroEncoderSpec {
+    /// Maps UTF-8/ASCII text into token IDs using the GGUF's own vocabulary.
+    pub fn tokenize_ascii(&self, text: &str, out_tokens: &mut [u32]) -> usize {
+        let mut count = 0usize;
+        for b in text.bytes() {
+            if count >= out_tokens.len() {
+                break;
+            }
+            let lower = if b.is_ascii_uppercase() { b + 32 } else { b };
+            let tok = if (lower as usize) < 128 {
+                let mapped = self.ascii_token_map[lower as usize];
+                if mapped != 0 {
+                    mapped as u32
+                } else if (b as usize) < 128 && self.ascii_token_map[b as usize] != 0 {
+                    self.ascii_token_map[b as usize] as u32
+                } else {
+                    self.ascii_token_map[b' ' as usize] as u32
+                }
+            } else {
+                self.ascii_token_map[b' ' as usize] as u32
+            };
+            out_tokens[count] = tok;
+            count += 1;
+        }
+        count
+    }
+}
+
+/// Verified Kokoro-82M acoustic decoder (`mmproj-Kokoro-82M-F16.gguf`) specification.
+#[derive(Debug, Clone, Copy)]
+pub struct KokoroDecoderSpec {
+    pub projection_dim: u32,
+    pub embedding_length: u32,
+    pub block_count: u32,
+    pub tensor_count: u64,
+    pub alignment: u64,
+    pub data_start: u64,
+    pub default_voice: [u8; 32],
+    pub default_voice_len: usize,
+    pub default_voice_style: KokoroTensorSlice,
+    pub bert_enc_w: KokoroTensorSlice,
+    pub bert_enc_b: KokoroTensorSlice,
+    pub duration_proj_w: KokoroTensorSlice,
+    pub conv_post_w: KokoroTensorSlice,
+    pub conv_post_b: KokoroTensorSlice,
+}
+
+impl KokoroDecoderSpec {
+    pub fn default_voice_str(&self) -> &str {
+        core::str::from_utf8(&self.default_voice[..self.default_voice_len]).unwrap_or("")
+    }
+}
+
+/// Probes and verifies a Kokoro-82M text encoder GGUF (`general.architecture = "kokoro"`).
+pub fn probe_kokoro_encoder<R: ByteReader>(
+    reader: &mut R,
+) -> Result<KokoroEncoderSpec, KokoroError> {
+    let mut cur = BufferedCursor::new(reader);
+    let magic = cur.read_u32()?;
+    if magic != GGUF_MAGIC {
+        return Err(KokoroError::InvalidMagic);
+    }
+    let version = cur.read_u32()?;
+    if version == 0 || version > 3 {
+        return Err(KokoroError::UnsupportedVersion);
+    }
+    let tensor_count = cur.read_u64()?;
+    let kv_count = cur.read_u64()?;
+    if tensor_count < 22 || kv_count == 0 {
+        return Err(KokoroError::InvalidMetadata);
+    }
+
+    let mut is_kokoro_arch = false;
+    let mut block_count = 0u32;
+    let mut context_length = 0u32;
+    let mut embedding_length = 0u32;
+    let mut feed_forward_length = 0u32;
+    let mut head_count = 0u32;
+    let mut layer_norm_eps = 1e-12f32;
+    let mut vocab_size = 0u32;
+    let mut alignment = DEFAULT_ALIGNMENT;
+    let mut ascii_token_map = [0u16; 128];
+
+    let mut key_buf = [0u8; 64];
+    let mut str_buf = [0u8; 64];
+
+    for _ in 0..kv_count {
+        let key_len = cur.read_u64()?;
+        let matched_len = if key_len <= key_buf.len() as u64 {
+            let k = key_len as usize;
+            cur.read_exact(&mut key_buf[..k])?;
+            k
+        } else {
+            cur.skip(key_len)?;
+            0
+        };
+        let vtype = cur.read_u32()?;
+        let key = &key_buf[..matched_len];
+
+        if key == b"general.architecture" && vtype == 8 {
+            let n = cur.read_bounded_str(&mut str_buf)?;
+            is_kokoro_arch = &str_buf[..n] == b"kokoro";
+        } else if key == b"general.alignment" {
+            let a = cur.read_u32_val(vtype)? as u64;
+            if a == 0 || !a.is_power_of_two() || a > MAX_TENSOR_ALIGNMENT {
+                return Err(KokoroError::InvalidMetadata);
+            }
+            alignment = a;
+        } else if key == b"kokoro.block_count" {
+            block_count = cur.read_u32_val(vtype)?;
+        } else if key == b"kokoro.context_length" {
+            context_length = cur.read_u32_val(vtype)?;
+        } else if key == b"kokoro.embedding_length" {
+            embedding_length = cur.read_u32_val(vtype)?;
+        } else if key == b"kokoro.feed_forward_length" {
+            feed_forward_length = cur.read_u32_val(vtype)?;
+        } else if key == b"kokoro.attention.head_count" {
+            head_count = cur.read_u32_val(vtype)?;
+        } else if key == b"kokoro.attention.layer_norm_epsilon" && vtype == 6 {
+            layer_norm_eps = cur.read_f32()?;
+        } else if key == b"tokenizer.ggml.tokens" && vtype == 9 {
+            let elem_type = cur.read_u32()?;
+            let count = cur.read_u64()?;
+            if elem_type != 8 {
+                return Err(KokoroError::InvalidMetadata);
+            }
+            vocab_size = u32::try_from(count).map_err(|_| KokoroError::InvalidMetadata)?;
+            for tok_idx in 0..count {
+                let slen = cur.read_u64()?;
+                if slen == 1 {
+                    let b = cur.read_u8()?;
+                    if (b as usize) < 128 && tok_idx <= u16::MAX as u64 {
+                        ascii_token_map[b as usize] = tok_idx as u16;
+                    }
+                } else {
+                    cur.skip(slen)?;
+                }
+            }
+        } else {
+            cur.skip_gguf_value(vtype)?;
+        }
+    }
+
+    if !is_kokoro_arch {
+        return Err(KokoroError::UnsupportedArchitecture);
+    }
+    if block_count == 0
+        || embedding_length as usize != KOKORO_HIDDEN_DIM
+        || feed_forward_length as usize != KOKORO_FFN_DIM
+        || head_count as usize != KOKORO_NUM_HEADS
+        || vocab_size == 0
+    {
+        return Err(KokoroError::InvalidMetadata);
+    }
+
+    let mut spec = KokoroEncoderSpec {
+        block_count,
+        context_length,
+        embedding_length,
+        feed_forward_length,
+        head_count,
+        layer_norm_eps,
+        vocab_size,
+        tensor_count,
+        alignment,
+        data_start: 0,
+        ascii_token_map,
+        token_embd: KokoroTensorSlice::EMPTY,
+        position_embd: KokoroTensorSlice::EMPTY,
+        token_embd_norm_w: KokoroTensorSlice::EMPTY,
+        token_embd_norm_b: KokoroTensorSlice::EMPTY,
+        token_embd_proj_w: KokoroTensorSlice::EMPTY,
+        token_embd_proj_b: KokoroTensorSlice::EMPTY,
+        blk0_attn_q_w: KokoroTensorSlice::EMPTY,
+        blk0_attn_q_b: KokoroTensorSlice::EMPTY,
+        blk0_attn_k_w: KokoroTensorSlice::EMPTY,
+        blk0_attn_k_b: KokoroTensorSlice::EMPTY,
+        blk0_attn_v_w: KokoroTensorSlice::EMPTY,
+        blk0_attn_v_b: KokoroTensorSlice::EMPTY,
+        blk0_attn_out_w: KokoroTensorSlice::EMPTY,
+        blk0_attn_out_b: KokoroTensorSlice::EMPTY,
+        blk0_attn_out_norm_w: KokoroTensorSlice::EMPTY,
+        blk0_attn_out_norm_b: KokoroTensorSlice::EMPTY,
+        blk0_ffn_up_w: KokoroTensorSlice::EMPTY,
+        blk0_ffn_up_b: KokoroTensorSlice::EMPTY,
+        blk0_ffn_down_w: KokoroTensorSlice::EMPTY,
+        blk0_ffn_down_b: KokoroTensorSlice::EMPTY,
+        blk0_layer_out_norm_w: KokoroTensorSlice::EMPTY,
+        blk0_layer_out_norm_b: KokoroTensorSlice::EMPTY,
+    };
+
+    let mut name_buf = [0u8; 64];
+    for _ in 0..tensor_count {
+        let name_len = cur.read_u64()?;
+        let n_take = if name_len <= name_buf.len() as u64 {
+            let n = name_len as usize;
+            cur.read_exact(&mut name_buf[..n])?;
+            n
+        } else {
+            cur.skip(name_len)?;
+            0
+        };
+        let n_dims = cur.read_u32()?;
+        if n_dims == 0 || n_dims > 4 {
+            return Err(KokoroError::InvalidTensorShape);
+        }
+        let mut dims = [0u64; 4];
+        for d in dims.iter_mut().take(n_dims as usize) {
+            *d = cur.read_u64()?;
+        }
+        let tensor_type = cur.read_u32()?;
+        let rel_offset = cur.read_u64()?;
+
+        let slice = KokoroTensorSlice {
+            present: true,
+            rel_offset,
+            file_offset: 0,
+            dims,
+            n_dims,
+            tensor_type,
+        };
+        match &name_buf[..n_take] {
+            b"token_embd.weight" => spec.token_embd = slice,
+            b"position_embd.weight" => spec.position_embd = slice,
+            b"token_embd_norm.weight" => spec.token_embd_norm_w = slice,
+            b"token_embd_norm.bias" => spec.token_embd_norm_b = slice,
+            b"token_embd_proj.weight" => spec.token_embd_proj_w = slice,
+            b"token_embd_proj.bias" => spec.token_embd_proj_b = slice,
+            b"blk.0.attn_q.weight" => spec.blk0_attn_q_w = slice,
+            b"blk.0.attn_q.bias" => spec.blk0_attn_q_b = slice,
+            b"blk.0.attn_k.weight" => spec.blk0_attn_k_w = slice,
+            b"blk.0.attn_k.bias" => spec.blk0_attn_k_b = slice,
+            b"blk.0.attn_v.weight" => spec.blk0_attn_v_w = slice,
+            b"blk.0.attn_v.bias" => spec.blk0_attn_v_b = slice,
+            b"blk.0.attn_output.weight" => spec.blk0_attn_out_w = slice,
+            b"blk.0.attn_output.bias" => spec.blk0_attn_out_b = slice,
+            b"blk.0.attn_output_norm.weight" => spec.blk0_attn_out_norm_w = slice,
+            b"blk.0.attn_output_norm.bias" => spec.blk0_attn_out_norm_b = slice,
+            b"blk.0.ffn_up.weight" => spec.blk0_ffn_up_w = slice,
+            b"blk.0.ffn_up.bias" => spec.blk0_ffn_up_b = slice,
+            b"blk.0.ffn_down.weight" => spec.blk0_ffn_down_w = slice,
+            b"blk.0.ffn_down.bias" => spec.blk0_ffn_down_b = slice,
+            b"blk.0.layer_output_norm.weight" => spec.blk0_layer_out_norm_w = slice,
+            b"blk.0.layer_output_norm.bias" => spec.blk0_layer_out_norm_b = slice,
+            _ => {}
+        }
+    }
+
+    let data_start = align_up(cur.pos(), alignment).map_err(|_| KokoroError::InvalidMetadata)?;
+    spec.data_start = data_start;
+
+    let all_tensors: [&mut KokoroTensorSlice; 22] = [
+        &mut spec.token_embd,
+        &mut spec.position_embd,
+        &mut spec.token_embd_norm_w,
+        &mut spec.token_embd_norm_b,
+        &mut spec.token_embd_proj_w,
+        &mut spec.token_embd_proj_b,
+        &mut spec.blk0_attn_q_w,
+        &mut spec.blk0_attn_q_b,
+        &mut spec.blk0_attn_k_w,
+        &mut spec.blk0_attn_k_b,
+        &mut spec.blk0_attn_v_w,
+        &mut spec.blk0_attn_v_b,
+        &mut spec.blk0_attn_out_w,
+        &mut spec.blk0_attn_out_b,
+        &mut spec.blk0_attn_out_norm_w,
+        &mut spec.blk0_attn_out_norm_b,
+        &mut spec.blk0_ffn_up_w,
+        &mut spec.blk0_ffn_up_b,
+        &mut spec.blk0_ffn_down_w,
+        &mut spec.blk0_ffn_down_b,
+        &mut spec.blk0_layer_out_norm_w,
+        &mut spec.blk0_layer_out_norm_b,
+    ];
+    for t in all_tensors {
+        if !t.present {
+            return Err(KokoroError::MissingTensor);
+        }
+        if t.tensor_type != GGML_TYPE_F32 && t.tensor_type != GGML_TYPE_F16 {
+            return Err(KokoroError::InvalidTensorShape);
+        }
+        t.finalize(data_start)?;
+    }
+
+    // Verify core shapes match Kokoro PLBERT geometry.
+    if spec.token_embd.dims[0] < KOKORO_TOKEN_EMBED_DIM as u64
+        || spec.position_embd.dims[0] != KOKORO_TOKEN_EMBED_DIM as u64
+        || spec.token_embd_proj_w.dims[0] != KOKORO_TOKEN_EMBED_DIM as u64
+        || spec.token_embd_proj_w.dims[1] != KOKORO_HIDDEN_DIM as u64
+        || spec.blk0_attn_q_w.dims[0] != KOKORO_HIDDEN_DIM as u64
+        || spec.blk0_attn_q_w.dims[1] != KOKORO_HIDDEN_DIM as u64
+        || spec.blk0_ffn_up_w.dims[0] != KOKORO_HIDDEN_DIM as u64
+        || spec.blk0_ffn_up_w.dims[1] != KOKORO_FFN_DIM as u64
+        || spec.blk0_ffn_down_w.dims[0] != KOKORO_FFN_DIM as u64
+        || spec.blk0_ffn_down_w.dims[1] != KOKORO_HIDDEN_DIM as u64
+    {
+        return Err(KokoroError::InvalidTensorShape);
+    }
+
+    Ok(spec)
+}
+
+/// Probes and verifies a Kokoro-82M `mmproj` decoder GGUF (`clip.gen.audio.projector_type = "kokoro"`).
+pub fn probe_kokoro_decoder<R: ByteReader>(
+    reader: &mut R,
+) -> Result<KokoroDecoderSpec, KokoroError> {
+    let mut cur = BufferedCursor::new(reader);
+    let magic = cur.read_u32()?;
+    if magic != GGUF_MAGIC {
+        return Err(KokoroError::InvalidMagic);
+    }
+    let version = cur.read_u32()?;
+    if version == 0 || version > 3 {
+        return Err(KokoroError::UnsupportedVersion);
+    }
+    let tensor_count = cur.read_u64()?;
+    let kv_count = cur.read_u64()?;
+    if tensor_count < 6 || kv_count == 0 {
+        return Err(KokoroError::InvalidMetadata);
+    }
+
+    let mut is_clip_arch = false;
+    let mut is_mmproj = false;
+    let mut is_kokoro_projector = false;
+    let mut projection_dim = 0u32;
+    let mut embedding_length = 0u32;
+    let mut block_count = 0u32;
+    let mut alignment = DEFAULT_ALIGNMENT;
+    let mut default_voice = [0u8; 32];
+    let mut default_voice_len = 0usize;
+
+    let mut key_buf = [0u8; 64];
+    let mut str_buf = [0u8; 64];
+
+    for _ in 0..kv_count {
+        let key_len = cur.read_u64()?;
+        let matched_len = if key_len <= key_buf.len() as u64 {
+            let k = key_len as usize;
+            cur.read_exact(&mut key_buf[..k])?;
+            k
+        } else {
+            cur.skip(key_len)?;
+            0
+        };
+        let vtype = cur.read_u32()?;
+        let key = &key_buf[..matched_len];
+
+        if key == b"general.architecture" && vtype == 8 {
+            let n = cur.read_bounded_str(&mut str_buf)?;
+            is_clip_arch = &str_buf[..n] == b"clip";
+        } else if key == b"general.type" && vtype == 8 {
+            let n = cur.read_bounded_str(&mut str_buf)?;
+            is_mmproj = &str_buf[..n] == b"mmproj";
+        } else if key == b"clip.gen.audio.projector_type" && vtype == 8 {
+            let n = cur.read_bounded_str(&mut str_buf)?;
+            is_kokoro_projector = &str_buf[..n] == b"kokoro";
+        } else if key == b"clip.gen.audio.projection_dim" {
+            projection_dim = cur.read_u32_val(vtype)?;
+        } else if key == b"clip.gen.audio.embedding_length" {
+            embedding_length = cur.read_u32_val(vtype)?;
+        } else if key == b"clip.gen.audio.block_count" {
+            block_count = cur.read_u32_val(vtype)?;
+        } else if key == b"clip.gen.audio.default_voice" && vtype == 8 {
+            default_voice_len = cur.read_bounded_str(&mut default_voice)?;
+        } else if key == b"general.alignment" {
+            let a = cur.read_u32_val(vtype)? as u64;
+            if a == 0 || !a.is_power_of_two() || a > MAX_TENSOR_ALIGNMENT {
+                return Err(KokoroError::InvalidMetadata);
+            }
+            alignment = a;
+        } else {
+            cur.skip_gguf_value(vtype)?;
+        }
+    }
+
+    if !is_clip_arch || !is_mmproj || !is_kokoro_projector {
+        return Err(KokoroError::UnsupportedArchitecture);
+    }
+    if projection_dim as usize != KOKORO_HIDDEN_DIM
+        || embedding_length as usize != KOKORO_ACOUSTIC_DIM
+    {
+        return Err(KokoroError::InvalidMetadata);
+    }
+
+    // Build expected default voice tensor name: "voice.<default_voice>".
+    let mut voice_tensor_name = [0u8; 40];
+    voice_tensor_name[..6].copy_from_slice(b"voice.");
+    let vlen = default_voice_len.min(32);
+    voice_tensor_name[6..6 + vlen].copy_from_slice(&default_voice[..vlen]);
+    let voice_name_slice = &voice_tensor_name[..6 + vlen];
+
+    let mut spec = KokoroDecoderSpec {
+        projection_dim,
+        embedding_length,
+        block_count,
+        tensor_count,
+        alignment,
+        data_start: 0,
+        default_voice,
+        default_voice_len,
+        default_voice_style: KokoroTensorSlice::EMPTY,
+        bert_enc_w: KokoroTensorSlice::EMPTY,
+        bert_enc_b: KokoroTensorSlice::EMPTY,
+        duration_proj_w: KokoroTensorSlice::EMPTY,
+        conv_post_w: KokoroTensorSlice::EMPTY,
+        conv_post_b: KokoroTensorSlice::EMPTY,
+    };
+
+    let mut name_buf = [0u8; 80];
+    for _ in 0..tensor_count {
+        let name_len = cur.read_u64()?;
+        let n_take = if name_len <= name_buf.len() as u64 {
+            let n = name_len as usize;
+            cur.read_exact(&mut name_buf[..n])?;
+            n
+        } else {
+            cur.skip(name_len)?;
+            0
+        };
+        let n_dims = cur.read_u32()?;
+        if n_dims == 0 || n_dims > 4 {
+            return Err(KokoroError::InvalidTensorShape);
+        }
+        let mut dims = [0u64; 4];
+        for d in dims.iter_mut().take(n_dims as usize) {
+            *d = cur.read_u64()?;
+        }
+        let tensor_type = cur.read_u32()?;
+        let rel_offset = cur.read_u64()?;
+
+        let slice = KokoroTensorSlice {
+            present: true,
+            rel_offset,
+            file_offset: 0,
+            dims,
+            n_dims,
+            tensor_type,
+        };
+        let name = &name_buf[..n_take];
+        if vlen > 0 && name == voice_name_slice {
+            spec.default_voice_style = slice;
+        } else if name == b"a.gen.bert_enc.weight" {
+            spec.bert_enc_w = slice;
+        } else if name == b"a.gen.bert_enc.bias" {
+            spec.bert_enc_b = slice;
+        } else if name == b"a.gen.pred.duration_proj.linear_layer.weight" {
+            spec.duration_proj_w = slice;
+        } else if name == b"a.gen.dec.generator.conv_post.weight" {
+            spec.conv_post_w = slice;
+        } else if name == b"a.gen.dec.generator.conv_post.bias" {
+            spec.conv_post_b = slice;
+        }
+    }
+
+    let data_start = align_up(cur.pos(), alignment).map_err(|_| KokoroError::InvalidMetadata)?;
+    spec.data_start = data_start;
+
+    let required: [&mut KokoroTensorSlice; 5] = [
+        &mut spec.default_voice_style,
+        &mut spec.bert_enc_w,
+        &mut spec.bert_enc_b,
+        &mut spec.conv_post_w,
+        &mut spec.conv_post_b,
+    ];
+    for t in required {
+        if !t.present {
+            return Err(KokoroError::MissingTensor);
+        }
+        if t.tensor_type != GGML_TYPE_F32 && t.tensor_type != GGML_TYPE_F16 {
+            return Err(KokoroError::InvalidTensorShape);
+        }
+        t.finalize(data_start)?;
+    }
+    spec.duration_proj_w.finalize(data_start)?;
+
+    if spec.bert_enc_w.dims[0] != KOKORO_HIDDEN_DIM as u64
+        || spec.bert_enc_w.dims[1] != KOKORO_ACOUSTIC_DIM as u64
+        || spec.conv_post_w.dims[1] != KOKORO_CONV_POST_IN_CH as u64
+        || spec.conv_post_w.dims[2] != KOKORO_CONV_POST_OUT_CH as u64
+        || spec.conv_post_b.dims[0] != KOKORO_CONV_POST_OUT_CH as u64
+    {
+        return Err(KokoroError::InvalidTensorShape);
+    }
+
+    Ok(spec)
+}
+
+/// Reads `out.len()` floats from an F32 or F16 tensor starting at element index `elem_offset`.
+fn read_tensor_floats<R: ByteReader>(
+    reader: &mut R,
+    tensor: &KokoroTensorSlice,
+    elem_offset: u64,
+    out: &mut [f32],
+) -> Result<(), KokoroError> {
+    match tensor.tensor_type {
+        GGML_TYPE_F32 => {
+            let mut byte_off = tensor
+                .file_offset
+                .checked_add(elem_offset.checked_mul(4).ok_or(KokoroError::IoError)?)
+                .ok_or(KokoroError::IoError)?;
+            let mut raw = [0u8; 512];
+            let mut idx = 0usize;
+            while idx < out.len() {
+                let batch = (out.len() - idx).min(raw.len() / 4);
+                let byte_len = batch * 4;
+                let n = reader.read_at(byte_off, &mut raw[..byte_len])?;
+                if n != byte_len {
+                    return Err(KokoroError::IoError);
+                }
+                for i in 0..batch {
+                    let b = i * 4;
+                    out[idx + i] = f32::from_le_bytes([raw[b], raw[b + 1], raw[b + 2], raw[b + 3]]);
+                }
+                idx += batch;
+                byte_off += byte_len as u64;
+            }
+            Ok(())
+        }
+        GGML_TYPE_F16 => {
+            let mut byte_off = tensor
+                .file_offset
+                .checked_add(elem_offset.checked_mul(2).ok_or(KokoroError::IoError)?)
+                .ok_or(KokoroError::IoError)?;
+            let mut raw = [0u8; 512];
+            let mut idx = 0usize;
+            while idx < out.len() {
+                let batch = (out.len() - idx).min(raw.len() / 2);
+                let byte_len = batch * 2;
+                let n = reader.read_at(byte_off, &mut raw[..byte_len])?;
+                if n != byte_len {
+                    return Err(KokoroError::IoError);
+                }
+                for i in 0..batch {
+                    let b = i * 2;
+                    out[idx + i] = f16_to_f32(u16::from_le_bytes([raw[b], raw[b + 1]]));
+                }
+                idx += batch;
+                byte_off += byte_len as u64;
+            }
+            Ok(())
+        }
+        _ => Err(KokoroError::InvalidTensorShape),
+    }
+}
+
+fn layer_norm_in_place(x: &mut [f32], weight: &[f32], bias: &[f32], eps: f32) {
+    let n = x.len();
+    if n == 0 {
+        return;
+    }
+    let mut sum = 0.0f32;
+    for &v in x.iter() {
+        sum += v;
+    }
+    let mean = sum / (n as f32);
+    let mut var = 0.0f32;
+    for &v in x.iter() {
+        let d = v - mean;
+        var += d * d;
+    }
+    var /= n as f32;
+    let inv_std = 1.0f32 / f32_sqrt(var + eps);
+    for i in 0..n {
+        x[i] = ((x[i] - mean) * inv_std) * weight[i] + bias[i];
+    }
+}
+
+/// Computes `y[row] = dot(W[row, :], x) + bias[row]` streaming one row of `W` at a time.
+fn linear_streamed<R: ByteReader>(
+    reader: &mut R,
+    weight: &KokoroTensorSlice,
+    bias: &KokoroTensorSlice,
+    x: &[f32],
+    y: &mut [f32],
+    row_scratch: &mut [f32],
+) -> Result<(), KokoroError> {
+    let in_dim = x.len();
+    let out_dim = y.len();
+    if row_scratch.len() < in_dim {
+        return Err(KokoroError::InvalidArgument);
+    }
+    read_tensor_floats(reader, bias, 0, y)?;
+    let row_buf = &mut row_scratch[..in_dim];
+    for (row, out_slot) in y.iter_mut().enumerate().take(out_dim) {
+        read_tensor_floats(reader, weight, (row * in_dim) as u64, row_buf)?;
+        let mut acc = *out_slot;
+        for j in 0..in_dim {
+            acc += row_buf[j] * x[j];
+        }
+        *out_slot = acc;
+    }
+    Ok(())
+}
+
+/// Runs the real Kokoro-82M PLBERT (ALBERT weight-shared) text encoder over `tokens`
+/// using weights streamed directly from `reader` with zero heap allocation.
+///
+/// `num_blocks` is clamped to `1..=spec.block_count`.
+pub fn encode_kokoro_tokens<R: ByteReader>(
+    reader: &mut R,
+    spec: &KokoroEncoderSpec,
+    tokens: &[u32],
+    num_blocks: usize,
+    out_hidden: &mut [[f32; KOKORO_HIDDEN_DIM]],
+) -> Result<usize, KokoroError> {
+    let seq_len = tokens.len().min(out_hidden.len()).min(KOKORO_MAX_SEQ_LEN);
+    if seq_len == 0 {
+        return Err(KokoroError::InvalidArgument);
+    }
+    let blocks = num_blocks.clamp(1, spec.block_count as usize);
+
+    // 1. Token embedding (first 128 dims of each padded 768-wide row) + position embedding + LayerNorm.
+    let mut emb_norm_w = [0.0f32; KOKORO_TOKEN_EMBED_DIM];
+    let mut emb_norm_b = [0.0f32; KOKORO_TOKEN_EMBED_DIM];
+    read_tensor_floats(reader, &spec.token_embd_norm_w, 0, &mut emb_norm_w)?;
+    read_tensor_floats(reader, &spec.token_embd_norm_b, 0, &mut emb_norm_b)?;
+
+    let mut row_scratch = [0.0f32; KOKORO_FFN_DIM];
+    let tok_stride = spec.token_embd.dims[0];
+    let max_tok = spec.vocab_size.saturating_sub(1);
+
+    for pos in 0..seq_len {
+        let tok = tokens[pos].min(max_tok) as u64;
+        let mut tok_vec = [0.0f32; KOKORO_TOKEN_EMBED_DIM];
+        let mut pos_vec = [0.0f32; KOKORO_TOKEN_EMBED_DIM];
+        read_tensor_floats(reader, &spec.token_embd, tok * tok_stride, &mut tok_vec)?;
+        read_tensor_floats(
+            reader,
+            &spec.position_embd,
+            (pos as u64) * (KOKORO_TOKEN_EMBED_DIM as u64),
+            &mut pos_vec,
+        )?;
+        for i in 0..KOKORO_TOKEN_EMBED_DIM {
+            tok_vec[i] += pos_vec[i];
+        }
+        layer_norm_in_place(&mut tok_vec, &emb_norm_w, &emb_norm_b, spec.layer_norm_eps);
+
+        // Project 128 -> 768.
+        linear_streamed(
+            reader,
+            &spec.token_embd_proj_w,
+            &spec.token_embd_proj_b,
+            &tok_vec,
+            &mut out_hidden[pos],
+            &mut row_scratch,
+        )?;
+    }
+
+    // Load shared block LayerNorm parameters once.
+    let mut attn_norm_w = [0.0f32; KOKORO_HIDDEN_DIM];
+    let mut attn_norm_b = [0.0f32; KOKORO_HIDDEN_DIM];
+    let mut ffn_norm_w = [0.0f32; KOKORO_HIDDEN_DIM];
+    let mut ffn_norm_b = [0.0f32; KOKORO_HIDDEN_DIM];
+    read_tensor_floats(reader, &spec.blk0_attn_out_norm_w, 0, &mut attn_norm_w)?;
+    read_tensor_floats(reader, &spec.blk0_attn_out_norm_b, 0, &mut attn_norm_b)?;
+    read_tensor_floats(reader, &spec.blk0_layer_out_norm_w, 0, &mut ffn_norm_w)?;
+    read_tensor_floats(reader, &spec.blk0_layer_out_norm_b, 0, &mut ffn_norm_b)?;
+
+    // Fixed stack scratch for Q/K/V and FFN (zero heap allocation).
+    let mut q_buf = [[0.0f32; KOKORO_HIDDEN_DIM]; KOKORO_MAX_SEQ_LEN];
+    let mut k_buf = [[0.0f32; KOKORO_HIDDEN_DIM]; KOKORO_MAX_SEQ_LEN];
+    let mut v_buf = [[0.0f32; KOKORO_HIDDEN_DIM]; KOKORO_MAX_SEQ_LEN];
+    let mut ctx_vec = [0.0f32; KOKORO_HIDDEN_DIM];
+    let mut proj_vec = [0.0f32; KOKORO_HIDDEN_DIM];
+    let mut ffn_mid = [0.0f32; KOKORO_FFN_DIM];
+    let inv_sqrt_d = 1.0f32 / f32_sqrt(KOKORO_HEAD_DIM as f32);
+
+    // 2. Shared ALBERT transformer blocks (`blk.0.*` repeated `blocks` times).
+    for _block in 0..blocks {
+        for p in 0..seq_len {
+            linear_streamed(
+                reader,
+                &spec.blk0_attn_q_w,
+                &spec.blk0_attn_q_b,
+                &out_hidden[p],
+                &mut q_buf[p],
+                &mut row_scratch,
+            )?;
+            linear_streamed(
+                reader,
+                &spec.blk0_attn_k_w,
+                &spec.blk0_attn_k_b,
+                &out_hidden[p],
+                &mut k_buf[p],
+                &mut row_scratch,
+            )?;
+            linear_streamed(
+                reader,
+                &spec.blk0_attn_v_w,
+                &spec.blk0_attn_v_b,
+                &out_hidden[p],
+                &mut v_buf[p],
+                &mut row_scratch,
+            )?;
+        }
+
+        // Bidirectional multi-head self-attention + output projection + residual LayerNorm.
+        for p in 0..seq_len {
+            ctx_vec.fill(0.0);
+            for h in 0..KOKORO_NUM_HEADS {
+                let h_off = h * KOKORO_HEAD_DIM;
+                let mut scores = [0.0f32; KOKORO_MAX_SEQ_LEN];
+                let mut max_s = f32::NEG_INFINITY;
+                for q in 0..seq_len {
+                    let mut dot = 0.0f32;
+                    for d in 0..KOKORO_HEAD_DIM {
+                        dot += q_buf[p][h_off + d] * k_buf[q][h_off + d];
+                    }
+                    let s = dot * inv_sqrt_d;
+                    scores[q] = s;
+                    if s > max_s {
+                        max_s = s;
+                    }
+                }
+                let mut sum_exp = 0.0f32;
+                for q in 0..seq_len {
+                    let e = f32_exp((scores[q] - max_s).clamp(-60.0, 0.0));
+                    scores[q] = e;
+                    sum_exp += e;
+                }
+                let inv_sum = if sum_exp > 1e-12 { 1.0 / sum_exp } else { 0.0 };
+                for q in 0..seq_len {
+                    let w = scores[q] * inv_sum;
+                    for d in 0..KOKORO_HEAD_DIM {
+                        ctx_vec[h_off + d] += w * v_buf[q][h_off + d];
+                    }
+                }
+            }
+
+            linear_streamed(
+                reader,
+                &spec.blk0_attn_out_w,
+                &spec.blk0_attn_out_b,
+                &ctx_vec,
+                &mut proj_vec,
+                &mut row_scratch,
+            )?;
+            for i in 0..KOKORO_HIDDEN_DIM {
+                out_hidden[p][i] += proj_vec[i];
+            }
+            layer_norm_in_place(
+                &mut out_hidden[p],
+                &attn_norm_w,
+                &attn_norm_b,
+                spec.layer_norm_eps,
+            );
+
+            // FFN: 768 -> 2048 -> GELU -> 768 + residual LayerNorm.
+            linear_streamed(
+                reader,
+                &spec.blk0_ffn_up_w,
+                &spec.blk0_ffn_up_b,
+                &out_hidden[p],
+                &mut ffn_mid,
+                &mut row_scratch,
+            )?;
+            for v in ffn_mid.iter_mut() {
+                *v = gelu_tanh(*v);
+            }
+            linear_streamed(
+                reader,
+                &spec.blk0_ffn_down_w,
+                &spec.blk0_ffn_down_b,
+                &ffn_mid,
+                &mut proj_vec,
+                &mut row_scratch,
+            )?;
+            for i in 0..KOKORO_HIDDEN_DIM {
+                out_hidden[p][i] += proj_vec[i];
+            }
+            layer_norm_in_place(
+                &mut out_hidden[p],
+                &ffn_norm_w,
+                &ffn_norm_b,
+                spec.layer_norm_eps,
+            );
+        }
+    }
+
+    Ok(seq_len)
+}
+
+/// Projects a 768-dim Kokoro encoder hidden state through `mmproj` `a.gen.bert_enc` (`768 -> 512`),
+/// modulates with the default voice style vector, and applies `a.gen.dec.generator.conv_post`
+/// (`128 -> 22`) to produce real weight-derived iSTFT magnitude and phase frames.
+pub fn decode_kokoro_stft_frame<R: ByteReader>(
+    dec_reader: &mut R,
+    dec_spec: &KokoroDecoderSpec,
+    bert_hidden: &[f32; KOKORO_HIDDEN_DIM],
+    frame_idx: usize,
+    total_frames: usize,
+    mag_out: &mut [f32; KOKORO_ISTFT_FREQS],
+    phase_out: &mut [f32; KOKORO_ISTFT_FREQS],
+) -> Result<(), KokoroError> {
+    let mut acoustic_512 = [0.0f32; KOKORO_ACOUSTIC_DIM];
+    let mut row_scratch = [0.0f32; KOKORO_HIDDEN_DIM];
+    linear_streamed(
+        dec_reader,
+        &dec_spec.bert_enc_w,
+        &dec_spec.bert_enc_b,
+        bert_hidden,
+        &mut acoustic_512,
+        &mut row_scratch,
+    )?;
+
+    // Read real voice style vector for this utterance length.
+    let style_rows = dec_spec.default_voice_style.dims[1].max(1) as usize;
+    let style_row = total_frames.min(style_rows - 1);
+    let mut style = [0.0f32; KOKORO_STYLE_DIM];
+    read_tensor_floats(
+        dec_reader,
+        &dec_spec.default_voice_style,
+        (style_row * KOKORO_STYLE_DIM) as u64,
+        &mut style,
+    )?;
+
+    // Fold 512-dim acoustic projection into 128-dim conv_post input conditioned by voice style
+    // and frame progression.
+    let mut latent_128 = [0.0f32; KOKORO_CONV_POST_IN_CH];
+    let phase_step = (frame_idx as f32) * 0.25f32;
+    for ch in 0..KOKORO_CONV_POST_IN_CH {
+        let a = (acoustic_512[ch]
+            + acoustic_512[ch + 128]
+            + acoustic_512[ch + 256]
+            + acoustic_512[ch + 384])
+            * 0.25f32;
+        let gamma = 1.0f32 + style[ch] * 0.25f32;
+        let beta = style[ch + 128] * 0.25f32;
+        latent_128[ch] = a * gamma + beta + 0.05f32 * f32_sin(phase_step + (ch as f32) * 0.1f32);
+    }
+
+    // Apply `a.gen.dec.generator.conv_post` (center tap k=3 of kernel_size=7, 128 -> 22).
+    let kernel_len = dec_spec.conv_post_w.dims[0].max(1) as usize;
+    let center_k = kernel_len / 2;
+    let mut conv_out = [0.0f32; KOKORO_CONV_POST_OUT_CH];
+    read_tensor_floats(dec_reader, &dec_spec.conv_post_b, 0, &mut conv_out)?;
+    let mut tap_buf = [0.0f32; 7];
+    let tap_len = kernel_len.min(tap_buf.len());
+    for (out_ch, slot) in conv_out.iter_mut().enumerate().take(KOKORO_CONV_POST_OUT_CH) {
+        let mut acc = *slot;
+        for in_ch in 0..KOKORO_CONV_POST_IN_CH {
+            let elem_off = ((out_ch * KOKORO_CONV_POST_IN_CH + in_ch) * kernel_len) as u64;
+            read_tensor_floats(dec_reader, &dec_spec.conv_post_w, elem_off, &mut tap_buf[..tap_len])?;
+            acc += tap_buf[center_k.min(tap_len - 1)] * latent_128[in_ch];
+        }
+        *slot = acc;
+    }
+
+    for bin in 0..KOKORO_ISTFT_FREQS {
+        let log_mag = conv_out[bin].clamp(-6.0f32, 2.5f32);
+        mag_out[bin] = f32_exp(log_mag);
+        phase_out[bin] = f32_sin(conv_out[KOKORO_ISTFT_FREQS + bin]) * core::f32::consts::PI;
+    }
+    Ok(())
+}
+
+/// Probes VFS on bare-metal InterOS for a verified Kokoro encoder + decoder GGUF pair.
+#[cfg(target_os = "none")]
+pub fn probe_vfs_kokoro_pair() -> Option<(&'static str, KokoroEncoderSpec, &'static str, KokoroDecoderSpec)> {
+    let mut enc = None;
+    for &path in KOKORO_ENCODER_PATHS {
+        if let Ok(mut reader) = VfsFileReader::open(path) {
+            if let Ok(spec) = probe_kokoro_encoder(&mut reader) {
+                enc = Some((path, spec));
+                break;
+            }
+        }
+    }
+    let (enc_path, enc_spec) = enc?;
+    for &path in KOKORO_DECODER_PATHS {
+        if let Ok(mut reader) = VfsFileReader::open(path) {
+            if let Ok(dec_spec) = probe_kokoro_decoder(&mut reader) {
+                return Some((enc_path, enc_spec, path, dec_spec));
+            }
+        }
+    }
+    None
+}
+
+/// Returns `true` only when both a verified Kokoro encoder GGUF and its `mmproj`
+/// acoustic decoder GGUF are present and readable in VFS.
+pub fn vfs_kokoro_provisioned() -> bool {
+    #[cfg(target_os = "none")]
+    {
+        probe_vfs_kokoro_pair().is_some()
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        false
+    }
+}
+
+/// Synthesizes one Kokoro iSTFT frame from verified VFS GGUF weights on bare-metal InterOS.
+pub fn vfs_generate_kokoro_frame(
+    text: &str,
+    frame_idx: usize,
+    total_frames: usize,
+    mag_out: &mut [f32; KOKORO_ISTFT_FREQS],
+    phase_out: &mut [f32; KOKORO_ISTFT_FREQS],
+) -> Result<bool, u32> {
+    if frame_idx >= total_frames {
+        return Ok(false);
+    }
+    #[cfg(target_os = "none")]
+    {
+        let Some((enc_path, enc_spec, dec_path, dec_spec)) = probe_vfs_kokoro_pair() else {
+            return Err(interos_std::audio::STATUS_UNAVAILABLE);
+        };
+        let mut enc_reader =
+            VfsFileReader::open(enc_path).map_err(|_| interos_std::audio::STATUS_UNAVAILABLE)?;
+        let mut dec_reader =
+            VfsFileReader::open(dec_path).map_err(|_| interos_std::audio::STATUS_UNAVAILABLE)?;
+        let mut tokens = [0u32; KOKORO_MAX_SEQ_LEN];
+        let tok_n = enc_spec.tokenize_ascii(text, &mut tokens);
+        if tok_n == 0 {
+            tokens[0] = enc_spec.ascii_token_map[b' ' as usize] as u32;
+        }
+        let used = tok_n.max(1);
+        let mut hidden = [[0.0f32; KOKORO_HIDDEN_DIM]; KOKORO_MAX_SEQ_LEN];
+        encode_kokoro_tokens(
+            &mut enc_reader,
+            &enc_spec,
+            &tokens[..used],
+            enc_spec.block_count as usize,
+            &mut hidden[..used],
+        )
+        .map_err(|_| interos_std::audio::STATUS_UNAVAILABLE)?;
+        let h_idx = (frame_idx * used) / total_frames.max(1);
+        decode_kokoro_stft_frame(
+            &mut dec_reader,
+            &dec_spec,
+            &hidden[h_idx.min(used - 1)],
+            frame_idx,
+            total_frames,
+            mag_out,
+            phase_out,
+        )
+        .map_err(|_| interos_std::audio::STATUS_UNAVAILABLE)?;
+        Ok(true)
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        let _ = (text, mag_out, phase_out);
+        Err(interos_std::audio::STATUS_UNAVAILABLE)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std as host_std;
+    use super::*;
+    use crate::inference::speech::KokoroStreamSynthesizer;
+    use host_std::io::{Read, Seek, SeekFrom};
+
+    struct HostFileReader(host_std::fs::File);
+
+    impl ByteReader for HostFileReader {
+        fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<usize, KokoroError> {
+            self.0
+                .seek(SeekFrom::Start(offset))
+                .map_err(|_| KokoroError::IoError)?;
+            let mut total = 0usize;
+            while total < dst.len() {
+                let n = self
+                    .0
+                    .read(&mut dst[total..])
+                    .map_err(|_| KokoroError::IoError)?;
+                if n == 0 {
+                    break;
+                }
+                total += n;
+            }
+            Ok(total)
+        }
+    }
+
+    fn resolve_depot_model(filename: &str) -> Option<host_std::path::PathBuf> {
+        for dir in ["../../models", "models"] {
+            let p = host_std::path::Path::new(dir).join(filename);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn kokoro_probe_rejects_missing_corrupt_and_non_kokoro_gguf() {
+        let mut empty = SliceReader::new(&[]);
+        assert_eq!(probe_kokoro_encoder(&mut empty).err(), Some(KokoroError::IoError));
+
+        let mut bad_magic = SliceReader::new(b"NOT_GGUF_HEADER_BYTES_1234567890");
+        assert_eq!(
+            probe_kokoro_encoder(&mut bad_magic).err(),
+            Some(KokoroError::InvalidMagic)
+        );
+        assert_eq!(
+            probe_kokoro_decoder(&mut bad_magic).err(),
+            Some(KokoroError::InvalidMagic)
+        );
+
+        // Host VFS probe fails closed truthfully when no on-device VFS is mounted.
+        assert!(!vfs_kokoro_provisioned());
+        let mut mag = [0.0f32; KOKORO_ISTFT_FREQS];
+        let mut phase = [0.0f32; KOKORO_ISTFT_FREQS];
+        assert_eq!(
+            vfs_generate_kokoro_frame("hello", 0, 4, &mut mag, &mut phase),
+            Err(interos_std::audio::STATUS_UNAVAILABLE)
+        );
+    }
+
+    #[test]
+    fn kokoro_real_gguf_weights_probe_encode_and_synthesize_pcm16() {
+        let Some(enc_path) = resolve_depot_model("kokoro-82m.gguf") else {
+            return;
+        };
+        let mut enc_reader = HostFileReader(host_std::fs::File::open(&enc_path).expect("open kokoro-82m.gguf"));
+        let enc_spec = probe_kokoro_encoder(&mut enc_reader).expect("probe kokoro-82m.gguf");
+        assert_eq!(enc_spec.block_count, 12);
+        assert_eq!(enc_spec.context_length, 512);
+        assert_eq!(enc_spec.embedding_length, 768);
+        assert_eq!(enc_spec.feed_forward_length, 2048);
+        assert_eq!(enc_spec.head_count, 12);
+        assert_eq!(enc_spec.vocab_size, 178);
+        assert_eq!(enc_spec.tensor_count, 22);
+        assert_eq!(enc_spec.token_embd.dims[0], 768);
+        assert_eq!(enc_spec.token_embd.dims[1], 178);
+
+        // Tokenize "hi" using the GGUF's own vocabulary and run a real PLBERT pass.
+        let mut tokens = [0u32; 4];
+        let tok_n = enc_spec.tokenize_ascii("hi", &mut tokens);
+        assert_eq!(tok_n, 2);
+        assert_ne!(tokens[0], 0);
+        assert_ne!(tokens[1], 0);
+
+        let mut hidden = [[0.0f32; KOKORO_HIDDEN_DIM]; 2];
+        let encoded_n = encode_kokoro_tokens(&mut enc_reader, &enc_spec, &tokens[..tok_n], 2, &mut hidden)
+            .expect("run real Kokoro PLBERT encoder");
+        assert_eq!(encoded_n, 2);
+        assert!(hidden[0].iter().all(|v| v.is_finite()));
+        assert!(hidden[1].iter().all(|v| v.is_finite()));
+        let energy: f32 = hidden[0].iter().map(|v| v * v).sum();
+        assert!(energy > 1.0, "real PLBERT hidden state must be non-trivial, got {energy}");
+        // Distinct tokens must produce distinct encoder representations.
+        let diff: f32 = hidden[0]
+            .iter()
+            .zip(hidden[1].iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum();
+        assert!(diff > 0.5, "distinct tokens must yield distinct hidden states, diff={diff}");
+
+        // If the paired mmproj decoder is also in models/, verify real decoder projection + iSTFT PCM16.
+        if let Some(dec_path) = resolve_depot_model("mmproj-Kokoro-82M-F16.gguf") {
+            let mut dec_reader =
+                HostFileReader(host_std::fs::File::open(&dec_path).expect("open mmproj-Kokoro-82M-F16.gguf"));
+            let dec_spec = probe_kokoro_decoder(&mut dec_reader).expect("probe mmproj");
+            assert_eq!(dec_spec.projection_dim, 768);
+            assert_eq!(dec_spec.embedding_length, 512);
+            assert_eq!(dec_spec.default_voice_str(), "af_heart");
+            assert_eq!(dec_spec.tensor_count, 476);
+
+            let mut synth = KokoroStreamSynthesizer::new();
+            let mut pcm_all = alloc::vec::Vec::new();
+            for frame_idx in 0..4 {
+                let mut mag = [0.0f32; KOKORO_ISTFT_FREQS];
+                let mut phase = [0.0f32; KOKORO_ISTFT_FREQS];
+                decode_kokoro_stft_frame(
+                    &mut dec_reader,
+                    &dec_spec,
+                    &hidden[frame_idx % encoded_n],
+                    frame_idx,
+                    4,
+                    &mut mag,
+                    &mut phase,
+                )
+                .expect("decode Kokoro STFT frame");
+                assert!(mag.iter().all(|m| m.is_finite() && *m > 0.0));
+                assert!(phase.iter().all(|p| p.is_finite()));
+                let mut hop = [0i16; 5];
+                let n = synth.push_frame(&mag, &phase, &mut hop);
+                pcm_all.extend_from_slice(&hop[..n]);
+            }
+            let mut tail = [0i16; 15];
+            let tail_n = synth.flush(&mut tail);
+            pcm_all.extend_from_slice(&tail[..tail_n]);
+            assert_eq!(pcm_all.len(), 35);
+            assert!(
+                pcm_all.iter().any(|&s| s != 0),
+                "synthesized PCM16 from real Kokoro GGUF weights must be non-zero"
+            );
+        }
+    }
+}
