@@ -1082,6 +1082,7 @@ fn handle_rapp_command(s: &str) -> bool {
         return true;
     }
 
+    #[cfg(feature = "debug-control-plane")]
     if verb.eq_ignore_ascii_case("APK_STAGE_VFS") {
         let Some(id) = parts.next() else { return true; };
         let Some(vfs_path) = parts.next() else { return true; };
@@ -1108,6 +1109,7 @@ fn handle_rapp_command(s: &str) -> bool {
                 return true;
             };
             if store.reserve_session_exact(h, len).is_err() {
+                let _ = store.discard(h, crate::package::store::CandidateOwner::Platform);
                 serial_println!("[APK_HOST] REJECT candidate session reserve failed");
                 return true;
             }
@@ -1126,6 +1128,9 @@ fn handle_rapp_command(s: &str) -> bool {
                 core::hint::spin_loop();
             }
             let Ok(n) = read_res.unwrap_or(Err(())) else {
+                let _ = crate::package::store::CANDIDATE_ARTIFACT_STORE
+                    .lock()
+                    .discard(handle, crate::package::store::CandidateOwner::Platform);
                 serial_println!("[APK_HOST] REJECT vfs read failed for {}", vfs_path);
                 return true;
             };
@@ -1137,12 +1142,18 @@ fn handle_rapp_command(s: &str) -> bool {
                 .append_chunk(handle, &chunk_buf[..n])
                 .is_err()
             {
+                let _ = crate::package::store::CANDIDATE_ARTIFACT_STORE
+                    .lock()
+                    .discard(handle, crate::package::store::CandidateOwner::Platform);
                 serial_println!("[APK_HOST] REJECT chunk append failed");
                 return true;
             }
             offset += n;
         }
         if offset != len {
+            let _ = crate::package::store::CANDIDATE_ARTIFACT_STORE
+                .lock()
+                .discard(handle, crate::package::store::CandidateOwner::Platform);
             serial_println!("[APK_HOST] REJECT incomplete vfs read for {}", vfs_path);
             return true;
         }

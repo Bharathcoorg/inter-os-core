@@ -118,6 +118,9 @@ pub struct AtaDrive {
     /// data-port path is used from the next request onwards instead of the
     /// guest paying for another refused transfer on every read.
     dma_reads: Option<bool>,
+    /// Consecutive bus-master read timeouts after DMA was confirmed working;
+    /// falls back permanently to PIO after 3 consecutive timeouts.
+    consecutive_dma_timeouts: u8,
 }
 
 impl AtaDrive {
@@ -142,6 +145,7 @@ impl AtaDrive {
             multi_sector_reads: None,
             multi_sector_writes: None,
             dma_reads: None,
+            consecutive_dma_timeouts: 0,
         }
     }
 
@@ -166,6 +170,7 @@ impl AtaDrive {
             multi_sector_reads: None,
             multi_sector_writes: None,
             dma_reads: None,
+            consecutive_dma_timeouts: 0,
         }
     }
 
@@ -204,6 +209,7 @@ impl AtaDrive {
             multi_sector_reads: None,
             multi_sector_writes: None,
             dma_reads: None,
+            consecutive_dma_timeouts: 0,
         }
     }
 
@@ -741,6 +747,7 @@ impl BlockDevice for AtaDrive {
                                 );
                             }
                             self.dma_reads = Some(true);
+                            self.consecutive_dma_timeouts = 0;
                             return Ok(true);
                         }
                         Err(error) => {
@@ -749,6 +756,11 @@ impl BlockDevice for AtaDrive {
                             self.clear_error_state();
                             if self.dma_reads.is_none() || !matches!(error, BusMasterError::Timeout) {
                                 self.dma_reads = Some(false);
+                            } else {
+                                self.consecutive_dma_timeouts = self.consecutive_dma_timeouts.saturating_add(1);
+                                if self.consecutive_dma_timeouts >= 3 {
+                                    self.dma_reads = Some(false);
+                                }
                             }
                             crate::serial_println!(
                                 "[ATA] the bus-master read failed ({}; {}); using the data port.",
