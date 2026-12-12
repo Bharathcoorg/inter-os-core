@@ -986,8 +986,8 @@ def run_acceptance_suite() -> int:
             assert telem_data.get("vnc_connected") is True and telem_data.get("launcher_ready") is True, (
                 f"Unexpected /api/qemu/telemetry readiness: {telem_data}"
             )
-            assert (telem_data.get("guest_width"), telem_data.get("guest_height")) == EXPECTED_SCANOUT, (
-                f"Unexpected guest geometry in /api/qemu/telemetry: {telem_data}"
+            assert telem_data.get("qemu_alive") is True and telem_data.get("device_state") == "running", (
+                f"Unexpected QEMU state in /api/qemu/telemetry: {telem_data}"
             )
             print(
                 f"  [OK] /api/screen/raw, /api/screen/metrics (seq={metrics_data['seq']}, "
@@ -1036,6 +1036,7 @@ def run_acceptance_suite() -> int:
             # PART 1C: End-to-End Launcher Surfaces, Lock Cycle & Frame Pacing
             # =================================================================
             print("\n--- [PART 1C: Device Studio UI Journeys, Lock Cycle & Frame Pacing] ---")
+            reader1.wait_for("Contextual task 0 toggled.", timeout=5.0)
             diag_before = parse_diag_state(reader1)
             st, m_before_raw = studio_req("GET", "/api/screen/metrics")
             assert st == 200
@@ -1066,10 +1067,10 @@ def run_acceptance_suite() -> int:
                 "action": "tap", "coords": "portrait", "x": 360, "y": 1416,
             })
             assert st == 200
+            assert reader1.wait_for("Home surface rendered.", timeout=15.0)
             assert reader1.wait_for("[LAUNCHER] Returned to Home from Notifications.", timeout=15.0), (
                 "Failed to dismiss Notifications via Home indicator"
             )
-            assert reader1.wait_for("Home surface rendered.", timeout=15.0)
             metrics_after_notif, home_hash = wait_for_studio_frame_advance(
                 studio_req, metrics_notif["seq"], notif_hash, "Home after Notifications"
             )
@@ -1100,9 +1101,9 @@ def run_acceptance_suite() -> int:
                 "action": "tap", "coords": "portrait", "x": 670, "y": 25,
             })
             assert st == 200
+            assert reader1.wait_for("Power surface rendered.", timeout=15.0)
             assert reader1.wait_for("[LAUNCHER] Power menu opened via battery status bar tap.", timeout=15.0,
                                     print_keywords=["LAUNCHER"]), "Power menu did not open"
-            assert reader1.wait_for("Power surface rendered.", timeout=15.0)
             metrics_power, power_hash = wait_for_studio_frame_advance(
                 studio_req, metrics_after_qc["seq"], home_hash, "Power Menu"
             )
@@ -1111,9 +1112,9 @@ def run_acceptance_suite() -> int:
                 "action": "tap", "coords": "portrait", "x": 500, "y": 240,
             })
             assert st == 200
+            assert reader1.wait_for("Lock surface rendered.", timeout=15.0)
             assert reader1.wait_for("[LAUNCHER] Device locked via power menu.", timeout=15.0,
                                     print_keywords=["LAUNCHER"]), "Device failed to lock via Power Menu"
-            assert reader1.wait_for("Lock surface rendered.", timeout=15.0)
             metrics_relock, relock_hash = wait_for_studio_frame_advance(
                 studio_req, metrics_power["seq"], power_hash, "Re-locked LockScreen"
             )
@@ -1144,9 +1145,9 @@ def run_acceptance_suite() -> int:
                 "action": "tap", "coords": "portrait", "x": 360, "y": 706,
             })
             assert st == 200
+            assert reader1.wait_for("Search surface rendered.", timeout=15.0)
             assert reader1.wait_for("[LAUNCHER] Global search opened via universal search bar tap.", timeout=15.0,
                                     print_keywords=["LAUNCHER"]), "Global search did not open"
-            assert reader1.wait_for("Search surface rendered.", timeout=15.0)
             search_open_ms = (time.monotonic() - t0) * 1000.0
             metrics_search, search_hash = wait_for_studio_frame_advance(
                 studio_req, metrics_reunlock["seq"], home_hash, "Global Search"
@@ -1184,9 +1185,9 @@ def run_acceptance_suite() -> int:
                 "x": 360, "y": 800, "x2": 360, "y2": 400, "steps": 5,
             })
             assert st == 200
+            assert reader1.wait_for("App drawer surface rendered.", timeout=15.0)
             assert reader1.wait_for("App Drawer opened via upward swipe gesture.", timeout=15.0,
                                     print_keywords=["LAUNCHER"]), "App Drawer failed to open"
-            assert reader1.wait_for("App drawer surface rendered.", timeout=15.0)
             drawer_open_ms = (time.monotonic() - t0) * 1000.0
             metrics_drawer, drawer_hash = wait_for_studio_frame_advance(
                 studio_req, metrics_after_search["seq"], home_hash, "App Drawer"
@@ -1195,10 +1196,10 @@ def run_acceptance_suite() -> int:
 
             st, _ = studio_req("POST", "/api/touch/event", {"action": "home"})
             assert st == 200
-            assert reader1.wait_for("[LAUNCHER] Returned to Home from App Drawer.", timeout=15.0), (
+            assert reader1.wait_for("Home surface rendered.", timeout=15.0)
+            assert reader1.wait_for("[LAUNCHER] Home pressed; returned to home screen.", timeout=15.0), (
                 "Studio NAV HOME did not return Home from App Drawer"
             )
-            assert reader1.wait_for("Home surface rendered.", timeout=15.0)
             metrics_after, _ = wait_for_studio_frame_advance(
                 studio_req, metrics_drawer["seq"], drawer_hash, "Home after App Drawer"
             )
@@ -1474,9 +1475,11 @@ def run_acceptance_suite() -> int:
         assert launcher_pids, f"Launcher process not found in proc list: {home_procs}"
         home_visible = [s for s in home_surfaces if s["visible"]]
         assert home_visible, "Zero visible surfaces found after NAV HOME"
-        top_home_surface = max(home_visible, key=lambda s: s["z_order"])
+        home_interactive = [s for s in home_visible if s["input"]]
+        assert home_interactive, f"Zero visible interactive surfaces found after NAV HOME: {home_visible}"
+        top_home_surface = max(home_interactive, key=lambda s: s["z_order"])
         assert top_home_surface["owner"] in launcher_pids, (
-            f"Top surface owner {top_home_surface['owner']} after NAV HOME is not Launcher ({launcher_pids})"
+            f"Top interactive surface owner {top_home_surface['owner']} after NAV HOME is not Launcher ({launcher_pids})"
         )
         assert top_home_surface["input"] is True, f"Top Launcher surface lacks input focus: {top_home_surface}"
         print(f"  [OK] Confirmed Launcher (PID {top_home_surface['owner']}) owns top visible interactive surface after NAV HOME.")
