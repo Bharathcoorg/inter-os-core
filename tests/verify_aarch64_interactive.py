@@ -20,6 +20,7 @@ Validates the full vertical slice on QEMU AArch64:
 12. Bochs-display PCI scanout screendump verification (P6 PPM) with entropy validation
 """
 
+import argparse
 import socket
 import subprocess
 import time
@@ -424,7 +425,17 @@ def run_glyph_negative_tests():
     print("[OK] Calculator visual negative & positive synthetic tests PASSED: Blank, noise, and incorrect results ('13', '17', '0', '2', bridged) strictly rejected, valid '12' confirmed.")
 
 def main():
-    print("[*] InterOS Core AArch64 Interactive Lifecycle & Graphics Verification...")
+    parser = argparse.ArgumentParser(description="InterOS Core AArch64 Interactive Lifecycle & Graphics Verification")
+    parser.add_argument(
+        "--display",
+        choices=("bochs-display", "virtio-gpu"),
+        default="bochs-display",
+        help="Display backend to attach to QEMU -M virt (default: bochs-display)",
+    )
+    cli_args = parser.parse_args()
+    use_virtio_gpu = cli_args.display == "virtio-gpu"
+
+    print(f"[*] InterOS Core AArch64 Interactive Lifecycle & Graphics Verification (display={cli_args.display})...")
     run_glyph_negative_tests()
     qemu_exe = find_qemu("qemu-system-aarch64.exe")
     kernel_img = WORKSPACE_ROOT / "target" / "kernel-aarch64.img"
@@ -446,11 +457,18 @@ def main():
         "-serial", "chardev:ser0",
         "-chardev", f"socket,id=mon0,host=127.0.0.1,port={mon_port},server=on,wait=off",
         "-mon", "chardev=mon0,mode=readline",
-        "-device", "bochs-display",
-        "-no-reboot"
     ]
+    if use_virtio_gpu:
+        args += [
+            "-device", "virtio-gpu-pci",
+            "-device", "virtio-keyboard-pci",
+            "-device", "virtio-tablet-pci",
+        ]
+    else:
+        args += ["-device", "bochs-display"]
+    args += ["-no-reboot"]
 
-    print(f"[*] Launching QEMU AArch64 on isolated ports ser={ser_port}, mon={mon_port}...")
+    print(f"[*] Launching QEMU AArch64 ({cli_args.display}) on isolated ports ser={ser_port}, mon={mon_port}...")
     proc = subprocess.Popen(args)
     time.sleep(0.5)
 
@@ -467,6 +485,14 @@ def main():
         monitor_sock.settimeout(0.5)
 
         print("[*] Connected to QEMU serial and monitor sockets.")
+
+        if use_virtio_gpu:
+            gpu_ok = reader.wait_for("[OK] Display: VirtIO-GPU 2D scanout active", timeout=25.0)
+            assert gpu_ok, "AArch64 VirtIO-GPU 2D scanout activation not observed"
+            in0_ok = reader.wait_for("[OK] Input: VirtIO-Input PCI bound on eventq slot 0.", timeout=10.0)
+            in1_ok = reader.wait_for("[OK] Input: VirtIO-Input PCI bound on eventq slot 1.", timeout=10.0)
+            assert in0_ok and in1_ok, "AArch64 VirtIO-Input PCI slots 0 and 1 not bound"
+            print("[OK] AArch64 VirtIO-GPU 2D scanout + VirtIO-Input PCI verified.")
 
         # Check kernel boot self-tests
         mem_ok = reader.wait_for("50-Cycle Memory Stability: Free/used frame count returned to baseline", timeout=25.0)
@@ -622,9 +648,15 @@ def main():
         assert home_re_rendered, "HomeScreen failed to re-render after child exit"
         print("[OK] HomeScreen successfully re-presented.")
 
-        print("\n============================================================")
-        print("  [SUCCESS] AArch64 Interactive Smartphone Parity Verified!")
-        print("============================================================")
+        print(f"\n============================================================")
+        print(f"  [SUCCESS] AArch64 Interactive Smartphone Parity Verified ({cli_args.display})!")
+        print(f"============================================================")
+        for ppm in (ppm_lock, ppm_home, ppm_calc, ppm_eval):
+            try:
+                if os.path.exists(ppm):
+                    os.remove(ppm)
+            except OSError:
+                pass
         return 0
 
     finally:
