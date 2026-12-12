@@ -446,6 +446,443 @@ def test_negative_malformed_apks_fail_closed(tmp_path: pathlib.Path):
         audit.audit_apk(corrupt_crc, baseline)
 
 
+def build_minimal_axml(
+    elements: Sequence[Tuple[str, Sequence[Tuple[str, str, int, int]]]],
+    utf8: bool = True,
+) -> bytes:
+    """Build a spec-valid binary AndroidManifest.xml (AXML) buffer.
+
+    `elements` is a list of `(tag_name, attrs)` where each attr is
+    `(attr_name, str_value_or_empty, val_type, int_or_str_data)`.
+    For `AXML_TYPE_STRING` (0x03), `str_value_or_empty` is interned into the
+    string pool automatically; for `AXML_TYPE_INT_DEC` (0x10), `int_or_str_data`
+    is stored as the integer value.
+    """
+    strings: List[str] = []
+
+    def intern(s: str) -> int:
+        if s not in strings:
+            strings.append(s)
+        return strings.index(s)
+
+    encoded_elements: List[Tuple[int, List[Tuple[int, int, int, int]]]] = []
+    for tag, attrs in elements:
+        tag_idx = intern(tag)
+        enc_attrs: List[Tuple[int, int, int, int]] = []
+        for aname, sval, vtype, vdata in attrs:
+            aname_idx = intern(aname)
+            if vtype == audit.AXML_TYPE_STRING:
+                s_idx = intern(sval)
+                enc_attrs.append((aname_idx, s_idx, vtype, s_idx))
+            else:
+                enc_attrs.append((aname_idx, 0xFFFFFFFF, vtype, vdata))
+        encoded_elements.append((tag_idx, enc_attrs))
+
+    # Build string pool chunk
+    sp_data = bytearray()
+    sp_offsets: List[int] = []
+    for s in strings:
+        sp_offsets.append(len(sp_data))
+        if utf8:
+            raw = s.encode("utf-8")
+            sp_data.append(len(s) & 0x7F)
+            sp_data.append(len(raw) & 0x7F)
+            sp_data.extend(raw)
+            sp_data.append(0)
+        else:
+            raw = s.encode("utf-16-le")
+            sp_data.extend(struct.pack("<H", len(s)))
+            sp_data.extend(raw)
+            sp_data.extend(b"\x00\x00")
+    while len(sp_data) % 4 != 0:
+        sp_data.append(0)
+
+    sp_hdr_size = 28
+    strings_start = sp_hdr_size + len(sp_offsets) * 4
+    sp_size = strings_start + len(sp_data)
+    flags = audit.AXML_UTF8_FLAG if utf8 else 0
+    sp_chunk = bytearray()
+    sp_chunk.extend(
+        struct.pack(
+            "<HHIIIIII",
+            audit.AXML_RES_STRING_POOL_TYPE,
+            sp_hdr_size,
+            sp_size,
+            len(strings),
+            0,
+            flags,
+            strings_start,
+            0,
+        )
+    )
+    for off in sp_offsets:
+        sp_chunk.extend(struct.pack("<I", off))
+    sp_chunk.extend(sp_data)
+
+    # Build START_ELEMENT chunks
+    elem_chunks = bytearray()
+    for tag_idx, enc_attrs in encoded_elements:
+        chunk_hdr_size = 16
+        attr_ext_size = 20
+        attr_size = 20
+        chunk_size = chunk_hdr_size + attr_ext_size + len(enc_attrs) * attr_size
+        elem_chunks.extend(
+            struct.pack(
+                "<HHIIIIIHHHHHH",
+                audit.AXML_RES_XML_START_ELEMENT_TYPE,
+                chunk_hdr_size,
+                chunk_size,
+                1,  # line_number
+                0xFFFFFFFF,  # comment
+                0xFFFFFFFF,  # ns
+                tag_idx,
+                attr_ext_size,  # attribute_start
+                attr_size,
+                len(enc_attrs),
+                0,
+                0,
+                0,
+            )
+        )
+        for aname_idx, raw_val, vtype, vdata in enc_attrs:
+            elem_chunks.extend(
+                struct.pack(
+                    "<IIIHBBI",
+                    0xFFFFFFFF,  # ns
+                    aname_idx,
+                    raw_val,
+                    8,  # TypedValue size
+                    0,  # res0
+                    vtype,
+                    vdata,
+                )
+            )
+
+    total_size = 8 + len(sp_chunk) + len(elem_chunks)
+    return (
+        struct.pack("<HHI", audit.AXML_RES_XML_TYPE, 8, total_size)
+        + bytes(sp_chunk)
+        + bytes(elem_chunks)
+    )
+
+
+def build_dex_with_protos(
+    type_descriptors: Sequence[str],
+    defined_class_indices: Sequence[int],
+    protos: Sequence[Tuple[int, Sequence[int]]],
+    method_refs: Sequence[Tuple[int, int, str]],
+    code_units_list: Sequence[Sequence[int]],
+) -> bytes:
+    """Build a minimal DEX 035 binary with explicit `proto_ids` (ret_idx, param_idxs)."""
+    strings_set: List[str] = []
+
+    def intern_str(s: str) -> int:
+        if s not in strings_set:
+            strings_set.append(s)
+        return strings_set.index(s)
+
+    type_str_idxs = [intern_str(d) for d in type_descriptors]
+    proto_shorty_idxs = [intern_str("V") for _ in protos]
+    method_entries = [
+        (cls_idx, proto_idx, intern_str(mname))
+        for cls_idx, proto_idx, mname in method_refs
+    ]
+
+    header_size = 112
+    string_ids_off = header_size
+    string_ids_size = len(strings_set)
+    type_ids_off = string_ids_off + string_ids_size * 4
+    type_ids_size = len(type_str_idxs)
+    proto_ids_off = type_ids_off + type_ids_size * 4
+    proto_ids_size = len(protos)
+    method_ids_off = proto_ids_off + proto_ids_size * 12
+    method_ids_size = len(method_entries)
+    class_defs_off = method_ids_off + method_ids_size * 8
+    class_defs_size = len(defined_class_indices)
+    data_off = class_defs_off + class_defs_size * 32
+    data_buf = bytearray()
+
+    def alloc_data(raw: bytes, align: int = 1) -> int:
+        if align > 1:
+            rem = (data_off + len(data_buf)) % align
+            if rem:
+                data_buf.extend(b"\x00" * (align - rem))
+        off = data_off + len(data_buf)
+        data_buf.extend(raw)
+        return off
+
+    string_data_offs = [
+        alloc_data(_encode_uleb128(len(s)) + s.encode("utf-8") + b"\x00")
+        for s in strings_set
+    ]
+
+    proto_param_offs: List[int] = []
+    for _ret_idx, param_idxs in protos:
+        if not param_idxs:
+            proto_param_offs.append(0)
+        else:
+            tl = struct.pack(f"<I{len(param_idxs)}H", len(param_idxs), *param_idxs)
+            proto_param_offs.append(alloc_data(tl, align=4))
+
+    code_item_offs: List[int] = []
+    for units in code_units_list:
+        insns_bytes = struct.pack(f"<{len(units)}H", *units)
+        code_hdr = struct.pack("<HHHHI", 4, 0, 0, 0, 0) + struct.pack("<I", len(units))
+        code_item_offs.append(alloc_data(code_hdr + insns_bytes, align=4))
+
+    class_data_offs: List[int] = []
+    for idx_in_defs, _cls_idx in enumerate(defined_class_indices):
+        if idx_in_defs == 0 and code_item_offs:
+            cd = bytearray()
+            cd.extend(_encode_uleb128(0))
+            cd.extend(_encode_uleb128(0))
+            cd.extend(_encode_uleb128(len(code_item_offs)))
+            cd.extend(_encode_uleb128(0))
+            for m_i, c_off in enumerate(code_item_offs):
+                cd.extend(_encode_uleb128(1 if m_i > 0 else 0))
+                cd.extend(_encode_uleb128(0x0001))
+                cd.extend(_encode_uleb128(c_off))
+            class_data_offs.append(alloc_data(bytes(cd)))
+        else:
+            class_data_offs.append(0)
+
+    total_file_size = data_off + len(data_buf)
+    out = bytearray()
+    out.extend(b"dex\n035\x00")
+    out.extend(struct.pack("<I", 0))
+    out.extend(b"\x00" * 20)
+    out.extend(
+        struct.pack(
+            "<18I",
+            total_file_size,
+            header_size,
+            0x12345678,
+            0,
+            0,
+            0,
+            string_ids_size,
+            string_ids_off,
+            type_ids_size,
+            type_ids_off,
+            proto_ids_size,
+            proto_ids_off,
+            0,
+            0,
+            method_ids_size,
+            method_ids_off,
+            class_defs_size,
+            class_defs_off,
+        )
+    )
+    out.extend(struct.pack("<II", len(data_buf), data_off))
+    for off in string_data_offs:
+        out.extend(struct.pack("<I", off))
+    for s_idx in type_str_idxs:
+        out.extend(struct.pack("<I", s_idx))
+    for (ret_idx, _), shorty_idx, p_off in zip(protos, proto_shorty_idxs, proto_param_offs):
+        out.extend(struct.pack("<III", shorty_idx, ret_idx, p_off))
+    for cls_idx, proto_idx, name_idx in method_entries:
+        out.extend(struct.pack("<HHI", cls_idx, proto_idx, name_idx))
+    for cls_idx, cd_off in zip(defined_class_indices, class_data_offs):
+        out.extend(struct.pack("<8I", cls_idx, 0x0001, 0xFFFFFFFF, 0, 0xFFFFFFFF, 0, cd_off, 0))
+    out.extend(data_buf)
+    return bytes(out)
+
+
+def test_axml_manifest_extraction_utf8_and_utf16(tmp_path: pathlib.Path):
+    """WHY: Binary AndroidManifest.xml parsing must extract package, SDK levels,
+    permissions, and component counts in both UTF-8 and UTF-16LE AXML string pools."""
+    elements = [
+        (
+            "manifest",
+            [
+                ("package", "org.example.demo", audit.AXML_TYPE_STRING, 0),
+                ("compileSdkVersion", "", audit.AXML_TYPE_INT_DEC, 35),
+            ],
+        ),
+        (
+            "uses-sdk",
+            [
+                ("minSdkVersion", "", audit.AXML_TYPE_INT_DEC, 24),
+                ("targetSdkVersion", "", audit.AXML_TYPE_INT_DEC, 34),
+            ],
+        ),
+        (
+            "uses-permission",
+            [("name", "android.permission.INTERNET", audit.AXML_TYPE_STRING, 0)],
+        ),
+        (
+            "uses-permission",
+            [("name", "android.permission.READ_EXTERNAL_STORAGE", audit.AXML_TYPE_STRING, 0)],
+        ),
+        (
+            "application",
+            [("name", "org.example.demo.App", audit.AXML_TYPE_STRING, 0)],
+        ),
+        (
+            "activity",
+            [("name", "org.example.demo.MainActivity", audit.AXML_TYPE_STRING, 0)],
+        ),
+        (
+            "activity",
+            [("name", "org.example.demo.SettingsActivity", audit.AXML_TYPE_STRING, 0)],
+        ),
+        (
+            "service",
+            [("name", "org.example.demo.SyncService", audit.AXML_TYPE_STRING, 0)],
+        ),
+        (
+            "receiver",
+            [("name", "org.example.demo.BootReceiver", audit.AXML_TYPE_STRING, 0)],
+        ),
+        (
+            "provider",
+            [("name", "org.example.demo.DataProvider", audit.AXML_TYPE_STRING, 0)],
+        ),
+    ]
+
+    for utf8_mode in (True, False):
+        axml = build_minimal_axml(elements, utf8=utf8_mode)
+        parsed = audit.parse_axml(axml)
+        assert parsed["valid"] is True
+        assert parsed["package_name"] == "org.example.demo"
+        assert parsed["min_sdk"] == 24
+        assert parsed["target_sdk"] == 34
+        assert parsed["compile_sdk"] == 35
+        assert parsed["application_name"] == "org.example.demo.App"
+        assert parsed["uses_permissions"] == [
+            "android.permission.INTERNET",
+            "android.permission.READ_EXTERNAL_STORAGE",
+        ]
+        assert parsed["component_counts"] == {
+            "activities": 2,
+            "services": 1,
+            "receivers": 1,
+            "providers": 1,
+        }
+
+    # Verify manifest appears in both JSON and text output of audit_targets
+    dex = build_minimal_dex(["Lorg/example/demo/MainActivity;"], [0], [(0, "<init>")], [[0x000E]])
+    apk = build_apk(
+        tmp_path / "manifest_app.apk",
+        {"AndroidManifest.xml": build_minimal_axml(elements, utf8=True), "classes.dex": dex},
+    )
+    res = audit.audit_targets([apk], repo_root=REPO_ROOT)
+    assert res["apks"][0]["manifest"]["package_name"] == "org.example.demo"
+    txt = audit.format_human_report(res)
+    assert "Manifest: pkg=org.example.demo, minSdk=24, targetSdk=34, compileSdk=35" in txt
+    assert "perms=2, components(act=2, svc=1, rcv=1, prv=1)" in txt
+
+
+def test_negative_malformed_axml_fails_closed():
+    """WHY: Truncated or corrupted binary AndroidManifest.xml payloads must raise
+    ApkAuditError rather than silently returning garbage metadata."""
+    with pytest.raises(audit.ApkAuditError, match="truncated header"):
+        audit.parse_axml(b"AXML")
+
+    with pytest.raises(audit.ApkAuditError, match="invalid root chunk type"):
+        audit.parse_axml(struct.pack("<HHI", 0x9999, 8, 8))
+
+    # Root declares 64 bytes but buffer is only 12 bytes
+    with pytest.raises(audit.ApkAuditError, match="invalid root chunk bounds"):
+        audit.parse_axml(struct.pack("<HHI", audit.AXML_RES_XML_TYPE, 8, 64) + b"\x00" * 4)
+
+
+def test_dex_proto_ids_signatures_and_invoked_methods(tmp_path: pathlib.Path):
+    """WHY: Compatibility depends on exact invoked `Class->method(args)ret` signatures,
+    not just declared `method_ids` or opcode presence."""
+    # Type indices:
+    # 0: Lcom/example/App;
+    # 1: Landroid/app/Activity;
+    # 2: Landroid/os/Bundle;
+    # 3: Landroid/content/Context;
+    # 4: Ljava/lang/String;
+    # 5: I
+    # 6: Landroid/content/SharedPreferences;
+    # 7: Landroid/graphics/Canvas;
+    # 8: V
+    types = [
+        "Lcom/example/App;",
+        "Landroid/app/Activity;",
+        "Landroid/os/Bundle;",
+        "Landroid/content/Context;",
+        "Ljava/lang/String;",
+        "I",
+        "Landroid/content/SharedPreferences;",
+        "Landroid/graphics/Canvas;",
+        "V",
+    ]
+    # Protos:
+    # 0: ()V
+    # 1: (Landroid/os/Bundle;)V
+    # 2: (Ljava/lang/String;I)Landroid/content/SharedPreferences;
+    protos = [
+        (8, []),
+        (8, [2]),
+        (6, [4, 5]),
+    ]
+    # Method IDs:
+    # 0: Lcom/example/App;-><init>()V  (declared/not invoked)
+    # 1: Landroid/app/Activity;->onCreate(Landroid/os/Bundle;)V  (invoked 1x, implemented in ACR)
+    # 2: Landroid/content/Context;->getSharedPreferences(Ljava/lang/String;I)Landroid/content/SharedPreferences; (invoked 1x, implemented in ACR)
+    # 3: Landroid/graphics/Canvas;->translate()V  (invoked 2x, missing in ACR)
+    # 4: Landroid/graphics/Canvas;->save()V  (ONLY declared in method_ids, NEVER invoked!)
+    method_refs = [
+        (0, 0, "<init>"),
+        (1, 1, "onCreate"),
+        (3, 2, "getSharedPreferences"),
+        (7, 0, "translate"),
+        (7, 0, "save"),
+    ]
+    # Bytecode: invoke-super m1, invoke-virtual m2, invoke-virtual m3 (twice), return-void
+    insns = [
+        0x006F, 0x0001, 0x0000,  # invoke-super method_idx=1
+        0x006E, 0x0002, 0x0000,  # invoke-virtual method_idx=2
+        0x006E, 0x0003, 0x0000,  # invoke-virtual method_idx=3
+        0x006E, 0x0003, 0x0000,  # invoke-virtual method_idx=3
+        0x000E,                  # return-void
+    ]
+    dex1 = build_dex_with_protos(types, [0], protos, method_refs, [insns])
+    parsed = audit.parse_dex(dex1, "classes.dex")
+
+    assert parsed["method_signatures"] == [
+        "Lcom/example/App;-><init>()V",
+        "Landroid/app/Activity;->onCreate(Landroid/os/Bundle;)V",
+        "Landroid/content/Context;->getSharedPreferences(Ljava/lang/String;I)Landroid/content/SharedPreferences;",
+        "Landroid/graphics/Canvas;->translate()V",
+        "Landroid/graphics/Canvas;->save()V",
+    ]
+    # save() was declared in method_ids but NEVER invoked!
+    assert "Landroid/graphics/Canvas;->save()V" not in parsed["invoked_method_counts"]
+    assert parsed["invoked_method_counts"]["Landroid/graphics/Canvas;->translate()V"] == 2
+
+    apk1 = build_apk(tmp_path / "app1.apk", {"classes.dex": dex1})
+    apk2 = build_apk(tmp_path / "app2.apk", {"classes.dex": dex1})
+    res = audit.audit_targets([apk1, apk2], repo_root=REPO_ROOT)
+
+    rep1 = res["apks"][0]
+    cov = rep1["aosp_open_api_coverage"]
+    assert "android.app.Activity" in cov["implemented_framework_classes"]
+    assert "android.content.Context" in cov["implemented_framework_classes"]
+    assert "android.graphics.Canvas" in cov["missing_framework_classes"]
+
+    inv = rep1["invoked_external_methods"]
+    assert inv["open_api_invoked_signatures"] == 3
+    assert inv["implemented_in_acr_signatures"] == 2
+    assert inv["missing_from_acr_signatures"] == 1
+    assert inv["top_missing_signatures"][0]["signature"] == "Landroid/graphics/Canvas;->translate()V"
+    assert inv["top_missing_signatures"][0]["call_sites"] == 2
+
+    # Cross-corpus summary ranks by APKs affected & call sites and warns about opcodes
+    cs = res["corpus_summary"]
+    assert cs["top_missing_invoked_signatures"][0]["apks_affected"] == 2
+    assert cs["top_missing_invoked_signatures"][0]["total_call_sites"] == 4
+    txt = audit.format_human_report(res)
+    assert "Cross-Corpus Gap Summary" in txt
+    assert "does NOT imply API/runtime compatibility" in txt
+    assert "Landroid/graphics/Canvas;->translate()V: 2/2 APKs, 4 call sites" in txt
+
+
 def test_cli_json_output_and_directory_scan(tmp_path: pathlib.Path):
     """WHY: CI and corpus pipelines consume `--json-out` over a directory of APKs."""
     dex = build_minimal_dex(

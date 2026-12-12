@@ -340,8 +340,142 @@ class ApkAuditError(ValueError):
 # ---------------------------------------------------------------------------
 # Dynamic ACR Baseline Loader (reads crates/interos-acr & interos-android-format)
 # ---------------------------------------------------------------------------
+def _scan_implemented_framework_methods(text: str) -> Dict[str, Set[str]]:
+    """Extract `(dotted_class, method_name)` dispatch arms from Rust runtime code."""
+    methods_by_class: Dict[str, Set[str]] = defaultdict(set)
+    helper_methods: Dict[str, Set[str]] = {}
+    n = len(text)
+    cls_re = re.compile(
+        r'"((?:android|androidx|java|javax|kotlin|kotlinx|dalvik|org|com|sun)/[A-Za-z0-9_/$]+)"'
+    )
+    m_re = re.compile(r'"(<init>|<clinit>|[A-Za-z0-9_$]+)"')
+    matches_re = re.compile(r"\bmatches!\s*\(\s*method_name\s*,([^)]+)\)")
+    helper_call_re = re.compile(r"\bself\.(dispatch_[a-z0-9_]+)\s*\(")
+
+    def _scan_method_name_blocks(body: str) -> Set[str]:
+        found: Set[str] = set()
+        for gm in matches_re.finditer(body):
+            found.update(m_re.findall(gm.group(1)))
+        for mm in re.finditer(r"\bmatch\s+method_name\s*\{", body):
+            mp = mm.end()
+            mdepth = 1
+            paren_depth = 0
+            marm_start = mp
+            min_str = False
+            blen = len(body)
+            while mp < blen and mdepth > 0:
+                mch = body[mp]
+                if not min_str and mch == "/" and mp + 1 < blen and body[mp + 1] == "/":
+                    nl = body.find("\n", mp + 2)
+                    mp = nl + 1 if nl != -1 else blen
+                    continue
+                if mch == '"' and (mp == 0 or body[mp - 1] != "\\"):
+                    # Avoid toggling on Rust char literals `'"'`
+                    if not (mp > 0 and body[mp - 1] == "'" and mp + 1 < blen and body[mp + 1] == "'"):
+                        min_str = not min_str
+                elif not min_str:
+                    if mch == "(" and mdepth == 1:
+                        paren_depth += 1
+                    elif mch == ")" and mdepth == 1 and paren_depth > 0:
+                        paren_depth -= 1
+                    elif mch == "{":
+                        if mdepth == 1:
+                            mhdr = body[marm_start:mp]
+                            if "=>" in mhdr:
+                                mpat = mhdr.split("=>", 1)[0]
+                                found.update(m_re.findall(mpat))
+                        mdepth += 1
+                    elif mch == "}":
+                        mdepth -= 1
+                        if mdepth == 1:
+                            marm_start = mp + 1
+                    elif mch == "," and mdepth == 1 and paren_depth == 0:
+                        mhdr = body[marm_start:mp]
+                        if "=>" in mhdr:
+                            mpat = mhdr.split("=>", 1)[0]
+                            found.update(m_re.findall(mpat))
+                        marm_start = mp + 1
+                mp += 1
+        return found
+
+    # Pre-scan helper methods like `fn dispatch_context_method(...)`
+    for hm in re.finditer(r"\bfn\s+(dispatch_[a-z0-9_]+)\b[^{]*\{", text):
+        hname = hm.group(1)
+        if hname in ("dispatch_framework_method", "dispatch_framework_method_with_host", "dispatch_framework_method_inner"):
+            continue
+        hp = hm.end()
+        hdepth = 1
+        hin_str = False
+        while hp < n and hdepth > 0:
+            hch = text[hp]
+            if hch == '"' and (hp == 0 or text[hp - 1] != "\\"):
+                hin_str = not hin_str
+            elif not hin_str:
+                if hch == "{":
+                    hdepth += 1
+                elif hch == "}":
+                    hdepth -= 1
+            hp += 1
+        helper_methods[hname] = _scan_method_name_blocks(text[hm.end() : hp])
+
+    # Scan `match class { ... }` blocks
+    for m in re.finditer(r"\bmatch\s+class\s*\{", text):
+        pos = m.end()
+        depth = 1
+        cur_classes: List[str] = []
+        hdr_has_match_method = False
+        hdr_guard_methods: Set[str] = set()
+        arm_start = pos
+        p = pos
+        in_str = False
+        while p < n and depth > 0:
+            ch = text[p]
+            if ch == '"' and (p == 0 or text[p - 1] != "\\"):
+                in_str = not in_str
+            elif not in_str:
+                if ch == "{":
+                    if depth == 1:
+                        hdr = text[arm_start:p]
+                        if "=>" in hdr:
+                            pat_part, rhs_part = hdr.split("=>", 1)
+                            cur_classes = [
+                                c.replace("/", ".") for c in cls_re.findall(pat_part)
+                            ]
+                            hdr_guard_methods = set()
+                            for gm in matches_re.finditer(pat_part):
+                                hdr_guard_methods.update(m_re.findall(gm.group(1)))
+                            hdr_has_match_method = bool(
+                                re.search(r"\bmatch\s+method_name\s*$", rhs_part.strip())
+                            )
+                        else:
+                            cur_classes = []
+                            hdr_guard_methods = set()
+                            hdr_has_match_method = False
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 1:
+                        if cur_classes:
+                            if hdr_has_match_method:
+                                # The arm block itself is `match method_name { ... }`
+                                arm_body = "match method_name {" + text[arm_start:p] + "}"
+                            else:
+                                arm_body = text[arm_start:p]
+                            mnames = set(hdr_guard_methods)
+                            mnames.update(_scan_method_name_blocks(arm_body))
+                            for hcall in helper_call_re.findall(arm_body):
+                                mnames.update(helper_methods.get(hcall, set()))
+                            if mnames:
+                                for c in cur_classes:
+                                    methods_by_class[c].update(mnames)
+                        arm_start = p + 1
+            p += 1
+
+    return dict(methods_by_class)
+
+
 def load_acr_baseline(repo_root: Optional[pathlib.Path] = None) -> Dict[str, Any]:
-    """Extract implemented DEX opcodes, framework classes, and subsystem status.
+    """Extract implemented DEX opcodes, framework classes, methods, and subsystem status.
 
     If `crates/interos-acr/src/runtime.rs` and `crates/interos-android-format/src/dex.rs`
     exist under `repo_root`, parses them live so the audit always reflects the
@@ -353,9 +487,11 @@ def load_acr_baseline(repo_root: Optional[pathlib.Path] = None) -> Dict[str, Any
     dex_rs = repo_root / "crates" / "interos-android-format" / "src" / "dex.rs"
     runtime_rs = repo_root / "crates" / "interos-acr" / "src" / "runtime.rs"
     intent_bundle_rs = repo_root / "crates" / "interos-acr" / "src" / "intent_bundle.rs"
+    framework_rs = repo_root / "crates" / "interos-acr" / "src" / "framework.rs"
 
     implemented_opcodes: Set[int] = set(DEFAULT_IMPLEMENTED_OPCODES)
     implemented_classes: Set[str] = set()
+    implemented_methods: Dict[str, Set[str]] = {}
     source_mode = "builtin_snapshot"
 
     if dex_rs.is_file() and runtime_rs.is_file():
@@ -384,10 +520,15 @@ def load_acr_baseline(repo_root: Optional[pathlib.Path] = None) -> Dict[str, Any
                 implemented_opcodes = parsed_ops
 
         combined = rt_prod
-        if intent_bundle_rs.is_file():
-            combined += "\n" + intent_bundle_rs.read_text(
-                encoding="utf-8", errors="replace"
-            )
+        for extra_rs in (intent_bundle_rs, framework_rs):
+            if extra_rs.is_file():
+                extra_txt = extra_rs.read_text(encoding="utf-8", errors="replace")
+                ex_tests_idx = extra_txt.find("\n#[cfg(test)]")
+                if ex_tests_idx == -1:
+                    ex_tests_idx = extra_txt.find("\nmod tests {")
+                combined += "\n" + (
+                    extra_txt[:ex_tests_idx] if ex_tests_idx != -1 else extra_txt
+                )
 
         slash_re = re.compile(
             r'"((?:android|androidx|java|javax|kotlin|kotlinx|dalvik|org|com|sun)/[A-Za-z0-9_/$]+)"'
@@ -399,6 +540,9 @@ def load_acr_baseline(repo_root: Optional[pathlib.Path] = None) -> Dict[str, Any
             implemented_classes.add(cls.replace("/", "."))
         for cls in ldesc_re.findall(combined):
             implemented_classes.add(cls.replace("/", "."))
+
+        implemented_methods = _scan_implemented_framework_methods(combined)
+        implemented_classes.update(implemented_methods.keys())
 
     subsystems = {
         "dex_vm": {
@@ -469,6 +613,7 @@ def load_acr_baseline(repo_root: Optional[pathlib.Path] = None) -> Dict[str, Any
         "source_mode": source_mode,
         "implemented_opcodes": implemented_opcodes,
         "implemented_classes": implemented_classes,
+        "implemented_methods": implemented_methods,
         "subsystems": subsystems,
     }
 
@@ -529,6 +674,208 @@ def detect_apk_signing_block(apk_bytes: bytes) -> Dict[str, Any]:
 
     result["block_ids"] = block_ids
     return result
+
+
+# ---------------------------------------------------------------------------
+# Binary AndroidManifest.xml (AXML) Parser
+# ---------------------------------------------------------------------------
+AXML_RES_XML_TYPE = 0x0003
+AXML_RES_STRING_POOL_TYPE = 0x0001
+AXML_RES_XML_START_ELEMENT_TYPE = 0x0102
+AXML_UTF8_FLAG = 0x0100
+AXML_TYPE_STRING = 0x03
+AXML_TYPE_INT_DEC = 0x10
+AXML_TYPE_INT_HEX = 0x11
+
+
+def _decode_axml_len8(data: bytes, pos: int, end: int) -> Tuple[int, int]:
+    if pos >= end:
+        raise ApkAuditError("AXML: truncated UTF-8 string length")
+    b = data[pos]
+    pos += 1
+    if b & 0x80:
+        if pos >= end:
+            raise ApkAuditError("AXML: truncated 2-byte UTF-8 string length")
+        val = ((b & 0x7F) << 8) | data[pos]
+        pos += 1
+        return val, pos
+    return b, pos
+
+
+def _decode_axml_len16(data: bytes, pos: int, end: int) -> Tuple[int, int]:
+    if pos + 2 > end:
+        raise ApkAuditError("AXML: truncated UTF-16 string length")
+    val = struct.unpack_from("<H", data, pos)[0]
+    pos += 2
+    if val & 0x8000:
+        if pos + 2 > end:
+            raise ApkAuditError("AXML: truncated 4-byte UTF-16 string length")
+        lo = struct.unpack_from("<H", data, pos)[0]
+        pos += 2
+        return ((val & 0x7FFF) << 16) | lo, pos
+    return val, pos
+
+
+def parse_axml(data: bytes) -> Dict[str, Any]:
+    """Parse a binary AndroidManifest.xml (AXML) buffer without external deps."""
+    if len(data) < 8:
+        raise ApkAuditError(f"AXML: truncated header ({len(data)} bytes < 8)")
+
+    root_type, root_hdr_size, root_size = struct.unpack_from("<HHI", data, 0)
+    if root_type != AXML_RES_XML_TYPE:
+        raise ApkAuditError(
+            f"AXML: invalid root chunk type 0x{root_type:04x} (expected 0x0003)"
+        )
+    if root_hdr_size < 8 or root_size < root_hdr_size or root_size > len(data):
+        raise ApkAuditError(
+            f"AXML: invalid root chunk bounds (hdr={root_hdr_size}, size={root_size}, buf={len(data)})"
+        )
+
+    strings: List[str] = []
+    package_name: Optional[str] = None
+    min_sdk: Optional[int] = None
+    target_sdk: Optional[int] = None
+    compile_sdk: Optional[int] = None
+    application_name: Optional[str] = None
+    uses_permissions: List[str] = []
+    seen_perms: Set[str] = set()
+    component_counts: Dict[str, int] = {
+        "activities": 0,
+        "services": 0,
+        "receivers": 0,
+        "providers": 0,
+    }
+    components: Dict[str, List[str]] = {
+        "activities": [],
+        "services": [],
+        "receivers": [],
+        "providers": [],
+    }
+
+    pos = root_hdr_size
+    while pos + 8 <= root_size:
+        chunk_type, chunk_hdr_size, chunk_size = struct.unpack_from("<HHI", data, pos)
+        if chunk_size < 8 or chunk_hdr_size < 8 or pos + chunk_size > root_size:
+            raise ApkAuditError(
+                f"AXML: malformed chunk at offset {pos} (type=0x{chunk_type:04x}, size={chunk_size})"
+            )
+
+        if chunk_type == AXML_RES_STRING_POOL_TYPE:
+            if chunk_hdr_size < 28 or chunk_size < 28:
+                raise ApkAuditError("AXML: truncated RES_STRING_POOL header")
+            string_count, _style_count, flags, strings_start, _styles_start = (
+                struct.unpack_from("<5I", data, pos + 8)
+            )
+            offsets_pos = pos + chunk_hdr_size
+            if offsets_pos + string_count * 4 > pos + chunk_size:
+                raise ApkAuditError("AXML: string pool offsets out of bounds")
+            str_base = pos + strings_start
+            chunk_end = pos + chunk_size
+            if str_base > chunk_end:
+                raise ApkAuditError("AXML: strings_start out of bounds")
+            is_utf8 = bool(flags & AXML_UTF8_FLAG)
+            str_offsets = struct.unpack_from(f"<{string_count}I", data, offsets_pos)
+            strings = []
+            for soff in str_offsets:
+                sp = str_base + soff
+                if sp >= chunk_end:
+                    raise ApkAuditError("AXML: string offset out of bounds")
+                if is_utf8:
+                    _u16_len, sp = _decode_axml_len8(data, sp, chunk_end)
+                    u8_len, sp = _decode_axml_len8(data, sp, chunk_end)
+                    if sp + u8_len > chunk_end:
+                        raise ApkAuditError("AXML: UTF-8 string bytes out of bounds")
+                    strings.append(data[sp : sp + u8_len].decode("utf-8", errors="replace"))
+                else:
+                    u16_len, sp = _decode_axml_len16(data, sp, chunk_end)
+                    byte_len = u16_len * 2
+                    if sp + byte_len > chunk_end:
+                        raise ApkAuditError("AXML: UTF-16 string bytes out of bounds")
+                    strings.append(
+                        data[sp : sp + byte_len].decode("utf-16-le", errors="replace")
+                    )
+
+        elif chunk_type == AXML_RES_XML_START_ELEMENT_TYPE:
+            attr_ext_off = pos + chunk_hdr_size
+            if attr_ext_off + 20 > pos + chunk_size:
+                raise ApkAuditError("AXML: truncated START_ELEMENT header")
+            _ns, name_idx, attr_start, attr_size, attr_count, _id, _cls, _sty = (
+                struct.unpack_from("<IIHHHHHH", data, attr_ext_off)
+            )
+            tag = strings[name_idx] if name_idx < len(strings) else ""
+            attrs_pos = attr_ext_off + attr_start
+            if attr_count > 0 and attr_size < 20:
+                raise ApkAuditError(f"AXML: invalid attribute_size {attr_size}")
+
+            attrs_str: Dict[str, str] = {}
+            attrs_int: Dict[str, int] = {}
+            for i in range(attr_count):
+                aoff = attrs_pos + i * attr_size
+                if aoff + 20 > pos + chunk_size:
+                    raise ApkAuditError("AXML: attribute entry out of bounds")
+                _ans, aname_idx, araw_val, _vsz, _res0, vtype, vdata = (
+                    struct.unpack_from("<IIIHBBI", data, aoff)
+                )
+                aname = strings[aname_idx] if aname_idx < len(strings) else ""
+                if not aname:
+                    continue
+                if vtype == AXML_TYPE_STRING and vdata < len(strings):
+                    attrs_str[aname] = strings[vdata]
+                elif araw_val != 0xFFFFFFFF and araw_val < len(strings):
+                    attrs_str[aname] = strings[araw_val]
+                if vtype in (AXML_TYPE_INT_DEC, AXML_TYPE_INT_HEX):
+                    attrs_int[aname] = vdata
+
+            if tag == "manifest":
+                if "package" in attrs_str:
+                    package_name = attrs_str["package"]
+                if "compileSdkVersion" in attrs_int:
+                    compile_sdk = attrs_int["compileSdkVersion"]
+            elif tag == "uses-sdk":
+                if "minSdkVersion" in attrs_int:
+                    min_sdk = attrs_int["minSdkVersion"]
+                if "targetSdkVersion" in attrs_int:
+                    target_sdk = attrs_int["targetSdkVersion"]
+            elif tag in ("uses-permission", "uses-permission-sdk-23"):
+                perm = attrs_str.get("name")
+                if perm and perm not in seen_perms:
+                    seen_perms.add(perm)
+                    uses_permissions.append(perm)
+            elif tag == "application":
+                if "name" in attrs_str:
+                    application_name = attrs_str["name"]
+            elif tag in ("activity", "activity-alias"):
+                component_counts["activities"] += 1
+                if "name" in attrs_str:
+                    components["activities"].append(attrs_str["name"])
+            elif tag == "service":
+                component_counts["services"] += 1
+                if "name" in attrs_str:
+                    components["services"].append(attrs_str["name"])
+            elif tag == "receiver":
+                component_counts["receivers"] += 1
+                if "name" in attrs_str:
+                    components["receivers"].append(attrs_str["name"])
+            elif tag == "provider":
+                component_counts["providers"] += 1
+                if "name" in attrs_str:
+                    components["providers"].append(attrs_str["name"])
+
+        pos += chunk_size
+
+    return {
+        "present": True,
+        "valid": True,
+        "package_name": package_name,
+        "min_sdk": min_sdk,
+        "target_sdk": target_sdk,
+        "compile_sdk": compile_sdk,
+        "application_name": application_name,
+        "uses_permissions": uses_permissions,
+        "uses_permission_count": len(uses_permissions),
+        "component_counts": component_counts,
+        "components": components,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -634,27 +981,80 @@ def parse_dex(data: bytes, name: str = "classes.dex") -> Dict[str, Any]:
                 raise ApkAuditError(f"{name}: type_id descriptor_idx {idx} out of bounds")
             type_descriptors.append(strings[idx])
 
-    # 3. proto_ids (validate bounds)
-    if proto_ids_size > 0 and proto_ids_off + proto_ids_size * 12 > len(data):
-        raise ApkAuditError(f"{name}: proto_ids table out of bounds")
+    # 3. proto_ids -> "(arg_types...)ret_type"
+    proto_descriptors: List[str] = []
+    if proto_ids_size > 0:
+        if proto_ids_off + proto_ids_size * 12 > len(data):
+            raise ApkAuditError(f"{name}: proto_ids table out of bounds")
+        for i in range(proto_ids_size):
+            _shorty_idx, ret_type_idx, params_off = struct.unpack_from(
+                "<III", data, proto_ids_off + i * 12
+            )
+            if ret_type_idx >= len(type_descriptors):
+                raise ApkAuditError(
+                    f"{name}: proto_id return_type_idx {ret_type_idx} out of bounds"
+                )
+            ret_desc = type_descriptors[ret_type_idx]
+            param_descs: List[str] = []
+            if params_off != 0:
+                if params_off + 4 > len(data):
+                    raise ApkAuditError(
+                        f"{name}: proto_id parameters_off {params_off} out of bounds"
+                    )
+                param_count = struct.unpack_from("<I", data, params_off)[0]
+                if params_off + 4 + param_count * 2 > len(data):
+                    raise ApkAuditError(
+                        f"{name}: proto_id type_list ({param_count}) out of bounds"
+                    )
+                param_type_idxs = struct.unpack_from(
+                    f"<{param_count}H", data, params_off + 4
+                )
+                for pt_idx in param_type_idxs:
+                    if pt_idx >= len(type_descriptors):
+                        raise ApkAuditError(
+                            f"{name}: proto_id param type_idx {pt_idx} out of bounds"
+                        )
+                    param_descs.append(type_descriptors[pt_idx])
+            proto_descriptors.append(f"({''.join(param_descs)}){ret_desc}")
 
-    # 4. method_ids -> referenced class & method names
+    # 4. method_ids -> referenced class & exact Dalvik signatures
     referenced_method_classes: Counter[str] = Counter()
+    method_signatures: List[str] = []
+    method_meta: List[Tuple[Optional[str], str, str]] = []
     if method_ids_size > 0:
         if method_ids_off + method_ids_size * 8 > len(data):
             raise ApkAuditError(f"{name}: method_ids table out of bounds")
         for i in range(method_ids_size):
-            class_idx, _proto_idx, _name_idx = struct.unpack_from(
+            class_idx, proto_idx, name_idx = struct.unpack_from(
                 "<HHI", data, method_ids_off + i * 8
             )
-            if class_idx < len(type_descriptors):
-                dotted = _descriptor_to_dotted(type_descriptors[class_idx])
-                if dotted:
-                    referenced_method_classes[dotted] += 1
+            cls_desc = (
+                type_descriptors[class_idx]
+                if class_idx < len(type_descriptors)
+                else "<invalid>"
+            )
+            proto_desc = (
+                proto_descriptors[proto_idx]
+                if proto_idx < len(proto_descriptors)
+                else "()?"
+            )
+            m_name = strings[name_idx] if name_idx < len(strings) else "<invalid>"
+            dotted = _descriptor_to_dotted(cls_desc)
+            if dotted:
+                referenced_method_classes[dotted] += 1
+            method_signatures.append(f"{cls_desc}->{m_name}{proto_desc}")
+            method_meta.append((dotted, m_name, proto_desc))
 
     # 5. class_defs & bytecode decoding
     defined_classes: Set[str] = set()
     opcode_counts: Counter[int] = Counter()
+    invoked_method_counts: Counter[str] = Counter()
+    invoked_method_meta: Dict[str, Tuple[Optional[str], str, str]] = {}
+    invoke_method_opcodes = {
+        0x6E, 0x6F, 0x70, 0x71, 0x72,
+        0x74, 0x75, 0x76, 0x77, 0x78,
+        0xFA, 0xFB,
+    }
     methods_with_code = 0
     total_code_units = 0
     pseudo_payloads = Counter()
@@ -744,6 +1144,13 @@ def parse_dex(data: bytes, name: str = "classes.dex") -> Dict[str, Any]:
                             continue
 
                     opcode_counts[op] += 1
+                    if op in invoke_method_opcodes and pc + 1 < insns_size:
+                        m_idx = units[pc + 1]
+                        if m_idx < len(method_signatures):
+                            sig = method_signatures[m_idx]
+                            invoked_method_counts[sig] += 1
+                            if sig not in invoked_method_meta:
+                                invoked_method_meta[sig] = method_meta[m_idx]
                     info = DALVIK_OPCODES.get(op)
                     if info is None:
                         decode_warnings += 1
@@ -777,6 +1184,9 @@ def parse_dex(data: bytes, name: str = "classes.dex") -> Dict[str, Any]:
         "defined_classes": defined_classes,
         "referenced_types": referenced_types,
         "referenced_method_classes": referenced_method_classes,
+        "method_signatures": method_signatures,
+        "invoked_method_counts": invoked_method_counts,
+        "invoked_method_meta": invoked_method_meta,
         "opcode_counts": opcode_counts,
         "pseudo_payloads": dict(pseudo_payloads),
         "decode_warnings": decode_warnings,
@@ -916,14 +1326,55 @@ def audit_apk(
 
         has_manifest = "AndroidManifest.xml" in entry_names
         has_resources_arsc = "resources.arsc" in entry_names
+        zero_crc_warnings: List[str] = []
+
+        manifest_info: Dict[str, Any] = {
+            "present": False,
+            "valid": False,
+            "package_name": None,
+            "min_sdk": None,
+            "target_sdk": None,
+            "compile_sdk": None,
+            "application_name": None,
+            "uses_permissions": [],
+            "uses_permission_count": 0,
+            "component_counts": {
+                "activities": 0,
+                "services": 0,
+                "receivers": 0,
+                "providers": 0,
+            },
+            "components": {
+                "activities": [],
+                "services": [],
+                "receivers": [],
+                "providers": [],
+            },
+        }
+        if has_manifest:
+            manifest_bytes = _read_zip_entry(
+                zf,
+                apk_bytes,
+                "AndroidManifest.xml",
+                apk_path.name,
+                lenient_zero_crc=lenient_zero_crc,
+                zero_crc_warnings=zero_crc_warnings,
+            )
+            try:
+                manifest_info = parse_axml(manifest_bytes)
+            except ApkAuditError as exc:
+                manifest_info["present"] = True
+                manifest_info["valid"] = False
+                manifest_info["error"] = str(exc)
 
         dex_reports: List[Dict[str, Any]] = []
         all_defined_classes: Set[str] = set()
         all_referenced_types: Set[str] = set()
         all_referenced_method_classes: Counter[str] = Counter()
+        all_invoked_method_counts: Counter[str] = Counter()
+        all_invoked_method_meta: Dict[str, Tuple[Optional[str], str, str]] = {}
         total_opcode_counts: Counter[int] = Counter()
         widevine_string_hit = False
-        zero_crc_warnings: List[str] = []
 
         for dex_name in dex_entries:
             dex_bytes = _read_zip_entry(
@@ -950,12 +1401,15 @@ def audit_apk(
             all_defined_classes.update(parsed["defined_classes"])
             all_referenced_types.update(parsed["referenced_types"])
             all_referenced_method_classes.update(parsed["referenced_method_classes"])
+            all_invoked_method_counts.update(parsed["invoked_method_counts"])
+            all_invoked_method_meta.update(parsed["invoked_method_meta"])
             total_opcode_counts.update(parsed["opcode_counts"])
             widevine_string_hit = widevine_string_hit or parsed["widevine_strings_detected"]
 
     # Opcode analysis vs ACR runtime baseline
     implemented_opcodes: Set[int] = baseline["implemented_opcodes"]
     implemented_classes: Set[str] = baseline["implemented_classes"]
+    implemented_methods: Dict[str, Set[str]] = baseline.get("implemented_methods", {})
 
     opcode_histogram: Dict[str, int] = {}
     unimplemented_opcodes: List[Dict[str, Any]] = []
@@ -1040,6 +1494,43 @@ def audit_apk(
         missing_by_package[pkg] += 1
         missing_method_refs_by_package[pkg] += mrefs
 
+    # Invoked method-level analysis (exact proto_ids + method_ids from invoke-* opcodes)
+    total_invoked_call_sites = sum(all_invoked_method_counts.values())
+    external_invoked_sigs = 0
+    external_invoked_calls = 0
+    open_api_invoked_sigs = 0
+    open_api_invoked_calls = 0
+    impl_acr_sigs = 0
+    impl_acr_calls = 0
+    missing_acr_sigs = 0
+    missing_acr_calls = 0
+    missing_open_invoked: List[Tuple[str, str, str, str, int, bool]] = []
+
+    for sig, call_sites in all_invoked_method_counts.items():
+        dotted, m_name, proto_desc = all_invoked_method_meta.get(sig, (None, "", ""))
+        if not dotted:
+            continue
+        bucket = classify_class_namespace(dotted, all_defined_classes)
+        if bucket == "app_internal":
+            continue
+        external_invoked_sigs += 1
+        external_invoked_calls += call_sites
+        if bucket in AOSP_OR_OPEN_BUCKETS:
+            open_api_invoked_sigs += 1
+            open_api_invoked_calls += call_sites
+            cls_in_acr = dotted in implemented_classes
+            if cls_in_acr and m_name in implemented_methods.get(dotted, set()):
+                impl_acr_sigs += 1
+                impl_acr_calls += call_sites
+            else:
+                missing_acr_sigs += 1
+                missing_acr_calls += call_sites
+                missing_open_invoked.append(
+                    (sig, dotted, m_name, proto_desc, call_sites, cls_in_acr)
+                )
+
+    missing_open_invoked.sort(key=lambda item: (-item[4], item[0]))
+
     # Native ABI summary
     abis_present = sorted(native_libs_by_abi.keys())
     has_x86_64 = "x86_64" in native_libs_by_abi
@@ -1049,6 +1540,7 @@ def audit_apk(
     return {
         "apk_path": str(apk_path),
         "apk_name": apk_path.name,
+        "manifest": manifest_info,
         "zip_metadata": {
             "file_size_bytes": file_size,
             "entry_count": len(infos),
@@ -1103,6 +1595,8 @@ def audit_apk(
             "total_open_external_classes": len(open_external_classes),
             "covered_by_acr_count": len(covered_open_classes),
             "missing_from_acr_count": len(missing_open_classes),
+            "implemented_framework_classes": sorted(covered_open_classes),
+            "missing_framework_classes": [c for c, _ in missing_open_classes],
             "top_missing_classes": [
                 {"class": c, "method_refs": m} for c, m in missing_open_classes[:40]
             ],
@@ -1112,7 +1606,32 @@ def audit_apk(
                     "missing_classes": missing_by_package[pkg],
                     "method_refs": mrefs,
                 }
-                for pkg, mrefs in missing_method_refs_by_package.most_common(25)
+                for pkg, mrefs in missing_method_refs_by_package.most_common(50)
+            ],
+        },
+        "invoked_external_methods": {
+            "total_invoked_call_sites": total_invoked_call_sites,
+            "unique_invoked_signatures": len(all_invoked_method_counts),
+            "external_invoked_signatures": external_invoked_sigs,
+            "external_invoked_call_sites": external_invoked_calls,
+            "open_api_invoked_signatures": open_api_invoked_sigs,
+            "open_api_invoked_call_sites": open_api_invoked_calls,
+            "implemented_in_acr_signatures": impl_acr_sigs,
+            "implemented_in_acr_call_sites": impl_acr_calls,
+            "missing_from_acr_signatures": missing_acr_sigs,
+            "missing_from_acr_call_sites": missing_acr_calls,
+            "top_missing_signatures": [
+                {
+                    "signature": sig,
+                    "class": dotted,
+                    "method": m_name,
+                    "proto": proto_desc,
+                    "call_sites": cnt,
+                    "class_in_acr": cls_in_acr,
+                }
+                for sig, dotted, m_name, proto_desc, cnt, cls_in_acr in missing_open_invoked[
+                    :100
+                ]
             ],
         },
         "proprietary_dependencies": {
@@ -1155,8 +1674,12 @@ def audit_targets(
     # Corpus-wide aggregation
     corpus_unimpl_ops: Counter[str] = Counter()
     corpus_missing_pkgs: Counter[str] = Counter()
+    corpus_missing_pkgs_apks: Counter[str] = Counter()
     corpus_missing_cls: Counter[str] = Counter()
     corpus_missing_cls_apks: Counter[str] = Counter()
+    corpus_missing_sigs: Counter[str] = Counter()
+    corpus_missing_sigs_apks: Counter[str] = Counter()
+    corpus_missing_sig_meta: Dict[str, Dict[str, Any]] = {}
     apks_with_native = 0
     apks_with_proprietary = 0
 
@@ -1168,16 +1691,42 @@ def audit_targets(
         if rep["proprietary_dependencies"]["has_proprietary_gms_or_play"]:
             apks_with_proprietary += 1
         for item in rep["aosp_open_api_coverage"]["top_missing_packages"]:
-            corpus_missing_pkgs[item["package"]] += item["method_refs"]
+            pkg = item["package"]
+            corpus_missing_pkgs[pkg] += item["method_refs"]
+            corpus_missing_pkgs_apks[pkg] += 1
         for item in rep["aosp_open_api_coverage"]["top_missing_classes"]:
-            corpus_missing_cls[item["class"]] += item["method_refs"]
-            corpus_missing_cls_apks[item["class"]] += 1
+            cls = item["class"]
+            corpus_missing_cls[cls] += item["method_refs"]
+            corpus_missing_cls_apks[cls] += 1
+        for item in rep["invoked_external_methods"]["top_missing_signatures"]:
+            sig = item["signature"]
+            corpus_missing_sigs[sig] += item["call_sites"]
+            corpus_missing_sigs_apks[sig] += 1
+            if sig not in corpus_missing_sig_meta:
+                corpus_missing_sig_meta[sig] = {
+                    "class": item["class"],
+                    "method": item["method"],
+                    "proto": item["proto"],
+                    "class_in_acr": item["class_in_acr"],
+                }
+
+    ranked_missing_pkgs = sorted(
+        corpus_missing_pkgs.keys(),
+        key=lambda p: (-corpus_missing_pkgs_apks[p], -corpus_missing_pkgs[p], p),
+    )[:20]
+    ranked_missing_sigs = sorted(
+        corpus_missing_sigs.keys(),
+        key=lambda s: (-corpus_missing_sigs_apks[s], -corpus_missing_sigs[s], s),
+    )[:25]
 
     return {
         "acr_baseline": {
             "source_mode": baseline["source_mode"],
             "implemented_opcode_count": len(baseline["implemented_opcodes"]),
             "implemented_framework_class_count": len(baseline["implemented_classes"]),
+            "implemented_framework_method_count": sum(
+                len(v) for v in baseline.get("implemented_methods", {}).values()
+            ),
             "subsystems": baseline["subsystems"],
         },
         "corpus_summary": {
@@ -1185,10 +1734,19 @@ def audit_targets(
             "apks_failed": len(errors),
             "apks_with_native_libs": apks_with_native,
             "apks_with_proprietary_gms_or_play": apks_with_proprietary,
+            "compatibility_note": (
+                "Opcode presence alone does NOT imply API/runtime compatibility: "
+                "missing AOSP/open classes, unimplemented method signatures, native .so "
+                "ABIs, and proprietary GMS/Play dependencies still block execution."
+            ),
             "unimplemented_opcodes_total": dict(corpus_unimpl_ops.most_common()),
             "top_missing_open_packages": [
-                {"package": pkg, "total_method_refs": cnt}
-                for pkg, cnt in corpus_missing_pkgs.most_common(20)
+                {
+                    "package": pkg,
+                    "apks_affected": corpus_missing_pkgs_apks[pkg],
+                    "total_method_refs": corpus_missing_pkgs[pkg],
+                }
+                for pkg in ranked_missing_pkgs
             ],
             "top_missing_open_classes": [
                 {
@@ -1197,6 +1755,18 @@ def audit_targets(
                     "apks_affected": corpus_missing_cls_apks[cls],
                 }
                 for cls, cnt in corpus_missing_cls.most_common(25)
+            ],
+            "top_missing_invoked_signatures": [
+                {
+                    "signature": sig,
+                    "class": corpus_missing_sig_meta[sig]["class"],
+                    "method": corpus_missing_sig_meta[sig]["method"],
+                    "proto": corpus_missing_sig_meta[sig]["proto"],
+                    "class_in_acr": corpus_missing_sig_meta[sig]["class_in_acr"],
+                    "apks_affected": corpus_missing_sigs_apks[sig],
+                    "total_call_sites": corpus_missing_sigs[sig],
+                }
+                for sig in ranked_missing_sigs
             ],
         },
         "apks": reports,
@@ -1215,7 +1785,8 @@ def format_human_report(result: Dict[str, Any]) -> str:
     lines.append(
         f"ACR baseline ({base['source_mode']}): "
         f"{base['implemented_opcode_count']} DEX opcodes, "
-        f"{base['implemented_framework_class_count']} framework classes"
+        f"{base['implemented_framework_class_count']} framework classes, "
+        f"{base.get('implemented_framework_method_count', 0)} framework method handlers"
     )
     cs = result["corpus_summary"]
     lines.append(
@@ -1223,15 +1794,22 @@ def format_human_report(result: Dict[str, Any]) -> str:
         f"{cs['apks_with_native_libs']} with native .so, "
         f"{cs['apks_with_proprietary_gms_or_play']} with proprietary GMS/Play refs"
     )
+    lines.append(
+        "Note: Opcode presence alone does NOT imply API/runtime compatibility "
+        "(missing AOSP/open classes, unimplemented method signatures, native .so ABIs, "
+        "and GMS/Play dependencies still block execution)."
+    )
     lines.append("")
 
     for rep in result["apks"]:
         zm = rep["zip_metadata"]
         sig = zm["signing"]
         sb = sig["apk_sig_block_v2_v3"]
+        mf = rep.get("manifest", {})
         dex = rep["dex_summary"]
         nat = rep["native_libraries"]
         cov = rep["aosp_open_api_coverage"]
+        inv = rep.get("invoked_external_methods", {})
         prop = rep["proprietary_dependencies"]
 
         sig_tags = []
@@ -1248,6 +1826,21 @@ def format_human_report(result: Dict[str, Any]) -> str:
         sig_str = ", ".join(sig_tags) if sig_tags else "unsigned"
 
         lines.append(f"--- {rep['apk_name']} ({zm['file_size_bytes']:,} bytes, {zm['entry_count']} ZIP entries, signing: {sig_str}) ---")
+        if mf.get("valid"):
+            cc = mf.get("component_counts", {})
+            lines.append(
+                f"  Manifest: pkg={mf.get('package_name') or '?'}, "
+                f"minSdk={mf.get('min_sdk')}, targetSdk={mf.get('target_sdk')}, "
+                f"compileSdk={mf.get('compile_sdk')}, "
+                f"perms={mf.get('uses_permission_count', 0)}, "
+                f"components(act={cc.get('activities', 0)}, svc={cc.get('services', 0)}, "
+                f"rcv={cc.get('receivers', 0)}, prv={cc.get('providers', 0)})"
+            )
+        elif mf.get("present"):
+            lines.append(f"  Manifest: present (invalid AXML: {mf.get('error', 'parse error')})")
+        else:
+            lines.append("  Manifest: missing")
+
         lines.append(
             f"  DEX: {dex['multidex_count']} file(s), "
             f"{dex['total_defined_classes']:,} classes, "
@@ -1275,6 +1868,22 @@ def format_human_report(result: Dict[str, Any]) -> str:
             f"  AOSP/Open APIs: {cov['covered_by_acr_count']}/{cov['total_open_external_classes']} "
             f"referenced classes present in ACR ({cov['missing_from_acr_count']} missing)"
         )
+        if inv:
+            lines.append(
+                f"  Invoked AOSP/Open methods: "
+                f"{inv.get('implemented_in_acr_signatures', 0)}/{inv.get('open_api_invoked_signatures', 0)} "
+                f"unique signatures ({inv.get('implemented_in_acr_call_sites', 0):,}/"
+                f"{inv.get('open_api_invoked_call_sites', 0):,} call sites) matched in ACR; "
+                f"{inv.get('missing_from_acr_signatures', 0)} missing/unverified"
+            )
+            top_sigs = inv.get("top_missing_signatures", [])[:5]
+            if top_sigs:
+                lines.append("  Top missing invoked signatures:")
+                for item in top_sigs:
+                    cls_tag = "class-in-ACR" if item["class_in_acr"] else "class-missing"
+                    lines.append(
+                        f"    - {item['signature']} ({item['call_sites']} calls, {cls_tag})"
+                    )
         if cov["top_missing_packages"]:
             top_pkgs = ", ".join(
                 f"{p['package']} ({p['missing_classes']} cls / {p['method_refs']} refs)"
@@ -1289,6 +1898,28 @@ def format_human_report(result: Dict[str, Any]) -> str:
             )
         else:
             lines.append("  Proprietary GMS/Play/Widevine deps: none")
+        lines.append("")
+
+    if cs["apks_audited"] > 1:
+        lines.append("=== Cross-Corpus Gap Summary (Ranked by APKs Affected, Call Sites) ===")
+        lines.append(
+            "NOTE: 100% DEX opcode coverage does NOT imply API/runtime compatibility."
+        )
+        if cs.get("top_missing_open_packages"):
+            lines.append("Top missing AOSP/Open packages:")
+            for p in cs["top_missing_open_packages"][:12]:
+                lines.append(
+                    f"  - {p['package']}: {p['apks_affected']}/{cs['apks_audited']} APKs, "
+                    f"{p['total_method_refs']:,} method_refs"
+                )
+        if cs.get("top_missing_invoked_signatures"):
+            lines.append("Top missing invoked external Class->method signatures:")
+            for s in cs["top_missing_invoked_signatures"][:15]:
+                cls_tag = "class-in-ACR" if s["class_in_acr"] else "class-missing"
+                lines.append(
+                    f"  - {s['signature']}: {s['apks_affected']}/{cs['apks_audited']} APKs, "
+                    f"{s['total_call_sites']:,} call sites ({cls_tag})"
+                )
         lines.append("")
 
     for err in result["errors"]:
