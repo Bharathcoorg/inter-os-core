@@ -7321,6 +7321,11 @@ pub fn sys_package_register_apk(
         store.put_verified(package_id, version, code_digest, &candidate.bytes).is_err()
     };
     if put_err {
+        crate::serial_println!(
+            "[PACKAGE] registration refused for '{}': blob store persistence failed ({} bytes)",
+            package_id,
+            candidate.bytes.len()
+        );
         let _ = crate::package::PACKAGE_REGISTRY.lock().rollback_install(package_id, None);
         return Err(SyscallResult::DeviceError);
     }
