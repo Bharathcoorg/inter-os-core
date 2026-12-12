@@ -488,6 +488,10 @@ pub fn capability_policy(id: ServiceId, parent_id: TaskId) -> Result<Vec<Service
         ServiceId::Voice => {
             policy.push(ServiceCapabilitySpec { cap_type: CapabilityType::AudioStream, rights: Rights::READ | Rights::WRITE, object_id: 0 });
             policy.push(ServiceCapabilitySpec { cap_type: CapabilityType::AudioCapture, rights: Rights::READ | Rights::INVOKE, object_id: 0 });
+            // WHY read-only FileSystemRead: voiced streams verified Kokoro/Whisper
+            // GGUF weights from /data/models/ without holding FileSystemWrite or
+            // MemoryHeap authority.
+            policy.push(ServiceCapabilitySpec { cap_type: CapabilityType::FileSystemRead, rights: Rights::READ, object_id: 0 });
             policy.push(ServiceCapabilitySpec { cap_type: CapabilityType::IpcSend, rights: Rights::WRITE, object_id: 0 });
             policy.push(ServiceCapabilitySpec { cap_type: CapabilityType::VoiceService, rights: Rights::READ | Rights::WRITE | Rights::INVOKE, object_id: 0 });
         }
@@ -2110,13 +2114,18 @@ mod tests {
             "voiced must hold VoiceService authority"
         );
         assert!(
+            policy.iter().any(|c| c.cap_type == CapabilityType::FileSystemRead
+                && c.rights == Rights::READ
+                && c.object_id == 0),
+            "voiced must hold read-only FileSystemRead to stream GGUF speech weights"
+        );
+        assert!(
             policy.iter().any(|c| c.cap_type == CapabilityType::IpcReceive
                 && c.rights.contains(Rights::READ)),
             "voiced must hold IpcReceive"
         );
 
         for denied in [
-            CapabilityType::FileSystemRead,
             CapabilityType::FileSystemWrite,
             CapabilityType::MemoryHeap,
             CapabilityType::SystemControl,
