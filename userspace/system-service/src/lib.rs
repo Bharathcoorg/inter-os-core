@@ -9002,7 +9002,11 @@ fn run_installed_generation(
                 .owner
                 .map(|o| bound_user_unlocked(o.user_id) && task_live_now)
                 .unwrap_or(false);
-            if auth_revoked.get() || !active_auth.is_valid(unlocked_now) {
+            if auth_revoked.get()
+                || !unlocked_now
+                || !task_live_now
+                || (!is_cancelled() && !active_auth.is_valid(unlocked_now))
+            {
                 generated_bytes.fill(0);
                 invalidate_resident_kv_cache();
                 if task_live_now {
@@ -9016,6 +9020,8 @@ fn run_installed_generation(
                     let _ = std::log("[aid] generation aborted: caller task exited during execution.");
                 }
             } else {
+                generated_bytes.fill(0);
+                invalidate_resident_kv_cache();
                 let _ = std::log("[aid] generation cancelled; resources reclaimed.");
             }
             true
