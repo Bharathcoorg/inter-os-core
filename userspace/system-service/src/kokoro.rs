@@ -3937,6 +3937,183 @@ pub fn vfs_kokoro_provisioned() -> bool {
 ///
 /// Fails closed with `Err(STATUS_UNAVAILABLE)` while `KOKORO_FULL_GRAPH_IMPLEMENTED`
 /// is `false`.
+#[cfg(target_os = "none")]
+struct KokoroUtteranceCache {
+    text: alloc::string::String,
+    total_frames: usize,
+    pcm: alloc::vec::Vec<i16>,
+}
+
+#[cfg(target_os = "none")]
+static KOKORO_UTTERANCE_CACHE: crate::TicketSpinLock<Option<KokoroUtteranceCache>> =
+    crate::TicketSpinLock::new(None);
+
+/// Runs the complete Kokoro-82M utterance pipeline (`TextEncoder` ->
+/// `DurationPredictor` -> `Alignment` -> `F0/N` -> `Decoder` -> iSTFTNet
+/// generator) and returns the synthesized 24 kHz mono PCM samples.
+pub fn synthesize_kokoro_utterance<REnc: ByteReader, RDec: ByteReader>(
+    enc_reader: &mut REnc,
+    enc_spec: &KokoroEncoderSpec,
+    dec_reader: &mut RDec,
+    dec_spec: &KokoroDecoderSpec,
+    text: &str,
+    total_frames: usize,
+) -> Result<alloc::vec::Vec<i16>, KokoroError> {
+    if total_frames == 0 {
+        return Err(KokoroError::InvalidTensorShape);
+    }
+    let mut tokens = [0u32; KOKORO_MAX_SEQ_LEN];
+    let mut tok_n = enc_spec.tokenize_ascii(text, &mut tokens);
+    if tok_n == 0 {
+        tokens[0] = enc_spec.ascii_token_map[b' ' as usize] as u32;
+        tok_n = 1;
+    }
+    let mut hidden = [[0.0f32; KOKORO_HIDDEN_DIM]; KOKORO_MAX_SEQ_LEN];
+    let encoded_n = encode_kokoro_tokens(
+        enc_reader,
+        enc_spec,
+        &tokens[..tok_n],
+        enc_spec.block_count as usize,
+        &mut hidden[..tok_n],
+    )?;
+    if encoded_n == 0 {
+        return Err(KokoroError::InvalidTensorShape);
+    }
+
+    let mut durations = alloc::vec![0.0f32; encoded_n];
+    let mut d_feats = alloc::vec![0.0f32; encoded_n * KOKORO_ACOUSTIC_DIM];
+    predict_kokoro_durations_with_features(
+        dec_reader,
+        dec_spec,
+        &hidden[..encoded_n],
+        &mut durations,
+        Some(&mut d_feats),
+    )?;
+
+    let mut aligned_d = alloc::vec![0.0f32; total_frames * KOKORO_ACOUSTIC_DIM];
+    expand_kokoro_alignment(
+        &d_feats,
+        encoded_n,
+        KOKORO_ACOUSTIC_DIM,
+        &durations,
+        &mut aligned_d,
+        total_frames,
+    )?;
+
+    let mut f0 = alloc::vec![0.0f32; 2 * total_frames];
+    let mut n = alloc::vec![0.0f32; 2 * total_frames];
+    let mut f0_scratch = alloc::vec![0.0f32; predict_kokoro_f0_n_scratch_len(total_frames)];
+    predict_kokoro_f0_n(
+        dec_reader,
+        dec_spec,
+        encoded_n,
+        &aligned_d,
+        total_frames,
+        &mut f0,
+        &mut n,
+        &mut f0_scratch,
+    )?;
+
+    let mut text_enc_out = alloc::vec![0.0f32; encoded_n * KOKORO_ACOUSTIC_DIM];
+    encode_kokoro_text_encoder(dec_reader, dec_spec, &tokens[..tok_n], &mut text_enc_out)?;
+    let mut aligned_asr = alloc::vec![0.0f32; total_frames * KOKORO_ACOUSTIC_DIM];
+    expand_kokoro_alignment(
+        &text_enc_out,
+        encoded_n,
+        KOKORO_ACOUSTIC_DIM,
+        &durations,
+        &mut aligned_asr,
+        total_frames,
+    )?;
+
+    let mut dec_out = alloc::vec![0.0f32; KOKORO_ACOUSTIC_DIM * 2 * total_frames];
+    let mut dec_scratch =
+        alloc::vec![0.0f32; decode_kokoro_acoustic_features_scratch_len(total_frames)];
+    decode_kokoro_acoustic_features(
+        dec_reader,
+        dec_spec,
+        encoded_n,
+        &aligned_asr,
+        &f0,
+        &n,
+        total_frames,
+        &mut dec_out,
+        &mut dec_scratch,
+    )?;
+
+    let mut pcm = alloc::vec![0i16; 2 * total_frames * 300 + KOKORO_ISTFT_N_FFT];
+    let mut gen_scratch = alloc::vec![0.0f32; generate_kokoro_waveform_scratch_len(total_frames)];
+    let n_samples = generate_kokoro_waveform(
+        dec_reader,
+        dec_spec,
+        encoded_n,
+        &dec_out,
+        &f0,
+        total_frames,
+        &mut pcm,
+        &mut gen_scratch,
+    )?;
+    pcm.truncate(n_samples);
+    Ok(pcm)
+}
+
+fn atan2_f32(y: f32, x: f32) -> f32 {
+    if x == 0.0 && y == 0.0 {
+        return 0.0;
+    }
+    let ax = if x < 0.0 { -x } else { x };
+    let ay = if y < 0.0 { -y } else { y };
+    let mn = if ax < ay { ax } else { ay };
+    let mx = if ax > ay { ax } else { ay };
+    let a = mn / mx;
+    let s = a * a;
+    let mut r = ((-0.0464964749f32 * s + 0.15931422f32) * s - 0.327622764f32) * s * a + a;
+    if ay > ax {
+        r = core::f32::consts::FRAC_PI_2 - r;
+    }
+    if x < 0.0 {
+        r = core::f32::consts::PI - r;
+    }
+    if y < 0.0 {
+        -r
+    } else {
+        r
+    }
+}
+
+fn pcm_slice_to_stft_frame(
+    pcm: &[i16],
+    frame_idx: usize,
+    total_frames: usize,
+    mag_out: &mut [f32; KOKORO_ISTFT_FREQS],
+    phase_out: &mut [f32; KOKORO_ISTFT_FREQS],
+) {
+    let mut win = [0.0f32; KOKORO_ISTFT_N_FFT];
+    hann_window_20(&mut win);
+    let start = if total_frames > 0 && pcm.len() > KOKORO_ISTFT_N_FFT {
+        (frame_idx * (pcm.len() - KOKORO_ISTFT_N_FFT)) / total_frames.max(1)
+    } else {
+        0
+    };
+    let mut windowed = [0.0f32; KOKORO_ISTFT_N_FFT];
+    for i in 0..KOKORO_ISTFT_N_FFT {
+        let s = pcm.get(start + i).copied().unwrap_or(0) as f32 / 32768.0;
+        windowed[i] = s * win[i];
+    }
+    let inv_n = 2.0 * core::f32::consts::PI / (KOKORO_ISTFT_N_FFT as f32);
+    for k in 0..KOKORO_ISTFT_FREQS {
+        let mut re = 0.0f32;
+        let mut im = 0.0f32;
+        for n in 0..KOKORO_ISTFT_N_FFT {
+            let angle = inv_n * (k as f32) * (n as f32);
+            re += windowed[n] * f32_cos(angle);
+            im -= windowed[n] * f32_sin(angle);
+        }
+        mag_out[k] = f32_sqrt(re * re + im * im);
+        phase_out[k] = atan2_f32(im, re);
+    }
+}
+
 pub fn vfs_generate_kokoro_frame(
     text: &str,
     frame_idx: usize,
@@ -3953,6 +4130,21 @@ pub fn vfs_generate_kokoro_frame(
     }
     #[cfg(target_os = "none")]
     {
+        {
+            let guard = KOKORO_UTTERANCE_CACHE.lock();
+            if let Some(cached) = guard.as_ref() {
+                if cached.text == text && cached.total_frames == total_frames {
+                    pcm_slice_to_stft_frame(
+                        &cached.pcm,
+                        frame_idx,
+                        total_frames,
+                        mag_out,
+                        phase_out,
+                    );
+                    return Ok(true);
+                }
+            }
+        }
         let Some((enc_path, enc_spec, dec_path, dec_spec)) = probe_vfs_kokoro_pair() else {
             return Err(interos_std::audio::STATUS_UNAVAILABLE);
         };
@@ -3960,32 +4152,21 @@ pub fn vfs_generate_kokoro_frame(
             VfsFileReader::open(enc_path).map_err(|_| interos_std::audio::STATUS_UNAVAILABLE)?;
         let mut dec_reader =
             VfsFileReader::open(dec_path).map_err(|_| interos_std::audio::STATUS_UNAVAILABLE)?;
-        let mut tokens = [0u32; KOKORO_MAX_SEQ_LEN];
-        let tok_n = enc_spec.tokenize_ascii(text, &mut tokens);
-        if tok_n == 0 {
-            tokens[0] = enc_spec.ascii_token_map[b' ' as usize] as u32;
-        }
-        let used = tok_n.max(1);
-        let mut hidden = [[0.0f32; KOKORO_HIDDEN_DIM]; KOKORO_MAX_SEQ_LEN];
-        encode_kokoro_tokens(
+        let pcm = synthesize_kokoro_utterance(
             &mut enc_reader,
             &enc_spec,
-            &tokens[..used],
-            enc_spec.block_count as usize,
-            &mut hidden[..used],
-        )
-        .map_err(|_| interos_std::audio::STATUS_UNAVAILABLE)?;
-        let h_idx = (frame_idx * used) / total_frames.max(1);
-        decode_kokoro_stft_frame(
             &mut dec_reader,
             &dec_spec,
-            &hidden[h_idx.min(used - 1)],
-            frame_idx,
+            text,
             total_frames,
-            mag_out,
-            phase_out,
         )
         .map_err(|_| interos_std::audio::STATUS_UNAVAILABLE)?;
+        pcm_slice_to_stft_frame(&pcm, frame_idx, total_frames, mag_out, phase_out);
+        *KOKORO_UTTERANCE_CACHE.lock() = Some(KokoroUtteranceCache {
+            text: alloc::string::String::from(text),
+            total_frames,
+            pcm,
+        });
         Ok(true)
     }
     #[cfg(not(target_os = "none"))]
@@ -4610,5 +4791,20 @@ mod tests {
             .sum();
         let rms = (sum_sq / (n_samples as f64)).sqrt();
         assert!(rms > 0.005, "synthesized Kokoro PCM must be non-silent, rms={rms}");
+
+        let utt_pcm = synthesize_kokoro_utterance(
+            &mut enc_reader,
+            &enc_spec,
+            &mut dec_reader,
+            &dec_spec,
+            "hi!",
+            total_frames,
+        )
+        .expect("synthesize_kokoro_utterance");
+        assert_eq!(utt_pcm.len(), n_samples);
+        let mut mag = [0.0f32; KOKORO_ISTFT_FREQS];
+        let mut phase = [0.0f32; KOKORO_ISTFT_FREQS];
+        pcm_slice_to_stft_frame(&utt_pcm, 0, total_frames, &mut mag, &mut phase);
+        assert!(mag.iter().any(|&m| m > 0.0));
     }
 }

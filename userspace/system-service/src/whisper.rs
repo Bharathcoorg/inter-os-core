@@ -1938,6 +1938,64 @@ pub fn vfs_whisper_provisioned() -> bool {
 ///
 /// Fails closed with `Err(STATUS_UNAVAILABLE)` while `WHISPER_FULL_GRAPH_IMPLEMENTED`
 /// is `false`.
+pub fn transcribe_whisper_mels_scratch_len(
+    spec: &WhisperModelSpec,
+    t_mel: usize,
+    prompt_len: usize,
+    max_tokens: usize,
+) -> usize {
+    let d_model = spec.embedding_length as usize;
+    let t_enc = (t_mel + 1) / 2;
+    let max_dec = (prompt_len + max_tokens).min(64);
+    let enc_need = t_enc * d_model;
+    let dec_need = max_dec * d_model;
+    let blk_need = 4 * enc_need.max(dec_need) + (2 * dec_need + 2 * enc_need) + dec_need.max(enc_need) + 4 * d_model;
+    enc_need + dec_need + blk_need.max(t_mel * d_model)
+}
+
+/// Runs the complete streamed Whisper encoder-decoder pipeline with automatic
+/// scratch sizing and standard Whisper SOT/EOT token selection.
+pub fn transcribe_whisper_mels_streamed_auto<R: ByteReader>(
+    reader: &mut R,
+    spec: &WhisperModelSpec,
+    mel_frames: &[[f32; WHISPER_N_MELS]],
+    text_out: &mut [u8],
+) -> Result<usize, WhisperError> {
+    if mel_frames.is_empty() || text_out.is_empty() {
+        return Ok(0);
+    }
+    let vocab_size = spec.vocab_size as usize;
+    let sot = if vocab_size > 50258 { 50258u32 } else { 0u32 };
+    let eot = if vocab_size > 50257 {
+        50257u32
+    } else {
+        vocab_size.saturating_sub(1) as u32
+    };
+    let max_ctx = (spec.decoder_pos_embd.dims[1] as usize)
+        .saturating_sub(1)
+        .max(1);
+    let max_tokens = 32usize.min(max_ctx);
+    let need = transcribe_whisper_mels_scratch_len(spec, mel_frames.len(), 1, max_tokens);
+    let mut scratch = alloc::vec![0.0f32; need];
+    let mut out_tokens = [0u32; 32];
+    let (_, n_bytes) = transcribe_whisper_mels_streamed(
+        reader,
+        spec,
+        mel_frames,
+        &[sot],
+        eot,
+        max_tokens,
+        &mut out_tokens,
+        text_out,
+        &mut scratch,
+    )?;
+    Ok(n_bytes)
+}
+
+/// Runs Whisper mel-spectrogram decoding on the VFS-provisioned Whisper GGUF model.
+///
+/// Fails closed with `STATUS_UNAVAILABLE` until `WHISPER_FULL_GRAPH_IMPLEMENTED`
+/// is enabled after full real-model ASR verification.
 pub fn vfs_decode_whisper_mels(
     mel_frames: &[[f32; WHISPER_N_MELS]],
     _flushed: bool,
@@ -1954,7 +2012,7 @@ pub fn vfs_decode_whisper_mels(
         };
         let mut reader =
             VfsFileReader::open(path).map_err(|_| interos_std::audio::STATUS_UNAVAILABLE)?;
-        decode_whisper_mels_with_gguf(&mut reader, &spec, mel_frames, text_out)
+        transcribe_whisper_mels_streamed_auto(&mut reader, &spec, mel_frames, text_out)
             .map_err(|_| interos_std::audio::STATUS_UNAVAILABLE)
     }
     #[cfg(not(target_os = "none"))]
@@ -2636,5 +2694,12 @@ mod tests {
         assert!(n_bytes > 0);
         let text = core::str::from_utf8(&text_out[..n_bytes]).expect("utf8 text");
         assert!(!text.is_empty());
+
+        let mut auto_buf = [0u8; 64];
+        let auto_bytes =
+            transcribe_whisper_mels_streamed_auto(&mut reader, &spec, &mels, &mut auto_buf)
+                .expect("auto streamed whisper");
+        assert!(auto_bytes >= n_bytes);
+        assert_eq!(&auto_buf[..n_bytes], &text_out[..n_bytes]);
     }
 }
