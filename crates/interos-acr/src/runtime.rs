@@ -2195,6 +2195,7 @@ pub const DEFAULT_HEAP_MAX_BYTES: usize = 16 * 1024 * 1024; // 16 MB default quo
 pub const MAX_HEAP_CEILING_BYTES: usize = 64 * 1024 * 1024; // 64 MB maximum ceiling
 pub const MAX_REGISTERS_LIMIT: usize = 2048;
 /// Reserved DalvikObject field slots for VM-managed View properties.
+const FIELD_VIEW_OVER_SCROLL_MODE: u16 = 0xFF97;
 const FIELD_VIEW_TOUCH_LISTENER: u16 = 0xFF98;
 const FIELD_VIEW_FOCUS_LISTENER: u16 = 0xFF99;
 const FIELD_VIEW_KEY_LISTENER: u16 = 0xFF9A;
@@ -8077,6 +8078,7 @@ impl DalvikVmState {
                 | "isFocusable"
                 | "setFocusableInTouchMode"
                 | "setOverScrollMode"
+                | "getOverScrollMode"
                 | "setScrollContainer"
                 | "setAccessibilityDelegate"
                 | "setActivated"
@@ -8156,6 +8158,27 @@ impl DalvikVmState {
                 | "layout"
                 | "forceLayout" => {
                     match method_name {
+                        "setOverScrollMode" => {
+                            let mode = arg_values.get(1).copied().unwrap_or(0);
+                            if receiver != 0 {
+                                if let Ok(o) = self.get_object_mut(receiver) {
+                                    o.set_field(FIELD_VIEW_OVER_SCROLL_MODE, mode);
+                                }
+                            }
+                            self.last_return_value = 0;
+                            self.last_return_string = None;
+                            Ok(Some(0))
+                        }
+                        "getOverScrollMode" => {
+                            let mode = self
+                                .get_object(receiver)
+                                .ok()
+                                .map(|o| o.get_field(FIELD_VIEW_OVER_SCROLL_MODE))
+                                .unwrap_or(0);
+                            self.last_return_value = mode;
+                            self.last_return_string = None;
+                            Ok(Some(mode))
+                        }
                         "getDrawable" => {
                             let d = self
                                 .get_object(receiver)
@@ -9110,6 +9133,16 @@ impl DalvikVmState {
                 });
             if let Some((slot, m_idx, reg_sz, ins_sz)) = init_target {
                 let attr_id = self.allocate_object("Landroid/util/AttributeSet;")?;
+                let attrs: Vec<_> = elem.attributes.values().cloned().collect();
+                if let Ok(attr_obj) = self.get_object_mut(attr_id) {
+                    attr_obj.payload = ObjectPayload::XmlParser {
+                        events: alloc::vec![XmlPullEvent::StartTag {
+                            tag: elem.tag.clone(),
+                            attrs,
+                        }],
+                        cursor: 0,
+                    };
+                }
                 match slot {
                     0 => {
                         self.invoke_resolved_dex_method(
@@ -24741,6 +24774,12 @@ impl DalvikVmState {
                     self.last_return_string = None;
                     Ok(400)
                 }
+                "getScaledHorizontalScrollFactor" | "getScaledVerticalScrollFactor" => {
+                    let bits = 64.0f32.to_bits();
+                    self.last_return_value = bits;
+                    self.last_return_string = None;
+                    Ok(bits)
+                }
                 _ => Err(DalvikVmError::UnsupportedFrameworkApi),
             },
             "android/view/View$MeasureSpec" => match method_name {
@@ -35150,6 +35189,83 @@ mod tests {
             Err(DalvikVmError::UnhandledException(id))
                 if vm.describe_exception(id).unwrap().0 == "Ljava/lang/ArrayIndexOutOfBoundsException;"
         ));
+    }
+
+    #[test]
+    fn obtain_styled_attributes_reads_xml_parser_attributes_from_attribute_set() {
+        let mut vm = DalvikVmState::new();
+        let dex_bytes = create_test_dex("Lorg/interos/Test;", "run", "ok");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+
+        let attr_id = vm.allocate_object("Landroid/util/AttributeSet;").unwrap();
+        vm.get_object_mut(attr_id).unwrap().payload = ObjectPayload::XmlParser {
+            events: alloc::vec![XmlPullEvent::StartTag {
+                tag: String::from("com.example.CustomView"),
+                attrs: alloc::vec![interos_android_format::xml::AxmlAttribute {
+                    namespace: Some(String::from("http://schemas.android.com/apk/res/android")),
+                    name: String::from("gravity"),
+                    resource_id: 0x0101_00af,
+                    data_type: 0x10,
+                    data_value: 80, // Gravity.BOTTOM
+                    raw_value: None,
+                }],
+            }],
+            cursor: 0,
+        };
+        let attrs_arr = vm.allocate_array("[I", 1).unwrap();
+        vm.get_object_mut(attrs_arr).unwrap().array_elements = Some(alloc::vec![0x0101_00af]);
+        let ctx_id = vm.allocate_object("Landroid/content/Context;").unwrap();
+        let ta_id = vm
+            .dispatch_framework_method(
+                &dex,
+                "Landroid/content/Context;",
+                "obtainStyledAttributes",
+                &[0, 1, 2],
+                &[ctx_id, attr_id, attrs_arr],
+            )
+            .unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/content/res/TypedArray;", "getInt", &[0, 1, 2], &[ta_id, 0, 0]).unwrap(),
+            80
+        );
+    }
+
+    #[test]
+    fn view_configuration_scroll_factors_return_64_float_bits() {
+        let mut vm = DalvikVmState::new();
+        let dex_bytes = create_test_dex("Lorg/interos/Test;", "run", "ok");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+
+        let ctx_id = vm.allocate_object("Landroid/content/Context;").unwrap();
+        let vc = vm
+            .dispatch_framework_method(&dex, "Landroid/view/ViewConfiguration;", "get", &[0], &[ctx_id])
+            .unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/view/ViewConfiguration;", "getScaledHorizontalScrollFactor", &[0], &[vc]).unwrap(),
+            64.0f32.to_bits()
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/view/ViewConfiguration;", "getScaledVerticalScrollFactor", &[0], &[vc]).unwrap(),
+            64.0f32.to_bits()
+        );
+    }
+
+    #[test]
+    fn view_over_scroll_mode_persists_state() {
+        let mut vm = DalvikVmState::new();
+        let dex_bytes = create_test_dex("Lorg/interos/Test;", "run", "ok");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+
+        let view = vm.allocate_object("Landroid/view/View;").unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/view/View;", "getOverScrollMode", &[0], &[view]).unwrap(),
+            0
+        );
+        vm.dispatch_framework_method(&dex, "Landroid/view/View;", "setOverScrollMode", &[0, 1], &[view, 2]).unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/view/View;", "getOverScrollMode", &[0], &[view]).unwrap(),
+            2
+        );
     }
 }
 
