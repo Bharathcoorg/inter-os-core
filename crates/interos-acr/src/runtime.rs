@@ -9246,6 +9246,37 @@ impl DalvikVmState {
         }
     }
 
+    fn default_shared_preferences_name(&self) -> String {
+        let pkg = if self.package_name.is_empty() {
+            "default"
+        } else {
+            self.package_name.as_str()
+        };
+        alloc::format!("{pkg}_preferences")
+    }
+
+    fn get_or_create_shared_preferences(&mut self, name: String) -> Result<u32, DalvikVmError> {
+        let existing = self
+            .objects
+            .iter()
+            .find(|o| matches!(&o.payload, ObjectPayload::SharedPreferences { name: n, .. } if n == &name))
+            .map(|o| o.id);
+        match existing {
+            Some(id) => Ok(id),
+            None => {
+                let loaded_values = self.load_shared_prefs_from_vfs(&name);
+                let id = self.allocate_object("Landroid/content/SharedPreferences;")?;
+                if let Ok(obj) = self.get_object_mut(id) {
+                    obj.payload = ObjectPayload::SharedPreferences {
+                        name,
+                        values: loaded_values,
+                    };
+                }
+                Ok(id)
+            }
+        }
+    }
+
     fn dispatch_context_method<'h>(
         &mut self,
         dex: &DexPackage,
@@ -9813,28 +9844,7 @@ impl DalvikVmState {
                 } else {
                     String::from("default")
                 };
-                let existing = self.objects.iter().find(|o| {
-                    if let ObjectPayload::SharedPreferences { name: n, .. } = &o.payload {
-                        n == &name
-                    } else {
-                        false
-                    }
-                }).map(|o| o.id);
-
-                let sp_id = match existing {
-                    Some(id) => id,
-                    None => {
-                        let loaded_values = self.load_shared_prefs_from_vfs(&name);
-                        let id = self.allocate_object("Landroid/content/SharedPreferences;")?;
-                        if let Ok(obj) = self.get_object_mut(id) {
-                            obj.payload = ObjectPayload::SharedPreferences {
-                                name,
-                                values: loaded_values,
-                            };
-                        }
-                        id
-                    }
-                };
+                let sp_id = self.get_or_create_shared_preferences(name)?;
                 self.last_return_value = sp_id;
                 self.last_return_string = None;
                 Ok(sp_id)
@@ -14378,6 +14388,40 @@ impl DalvikVmState {
                         self.last_return_string = None;
                         Ok(receiver_id)
                     }
+                    "putStringSet" => {
+                        let receiver_id = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
+                        let key = self.resolve_view_string_arg(dex, arg_registers, arg_values, 1);
+                        let set_id = arg_values.get(2).copied().unwrap_or(0);
+                        let staged_val = if set_id == 0 {
+                            None
+                        } else {
+                            let elem_ids = if let Ok(so) = self.get_object(set_id) {
+                                match &so.payload {
+                                    ObjectPayload::ArrayList(ids) => ids.clone(),
+                                    _ => Vec::new(),
+                                }
+                            } else {
+                                Vec::new()
+                            };
+                            let mut items = Vec::new();
+                            for eid in elem_ids {
+                                if let Some(s) = self.get_string_payload(eid) {
+                                    if !items.contains(&s) {
+                                        items.push(s);
+                                    }
+                                }
+                            }
+                            Some(BundleValue::StringArrayList(items))
+                        };
+                        if let Ok(obj) = self.get_object_mut(receiver_id) {
+                            if let ObjectPayload::SharedPreferencesEditor { staged, .. } = &mut obj.payload {
+                                staged.insert(key, staged_val);
+                            }
+                        }
+                        self.last_return_value = receiver_id;
+                        self.last_return_string = None;
+                        Ok(receiver_id)
+                    }
                     "remove" => {
                         let receiver_id = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
                         if receiver_id == 0 {
@@ -14817,8 +14861,18 @@ impl DalvikVmState {
                                     }
                                     bid
                                 }
+                                BundleValue::StringArrayList(items) => {
+                                    let set_id = self.allocate_object("Ljava/util/HashSet;")?;
+                                    let mut ids = Vec::with_capacity(items.len());
+                                    for item in items {
+                                        ids.push(self.allocate_string(&item)?);
+                                    }
+                                    if let Ok(so) = self.get_object_mut(set_id) {
+                                        so.payload = ObjectPayload::ArrayList(ids);
+                                    }
+                                    set_id
+                                }
                                 BundleValue::Bundle(_)
-                                | BundleValue::StringArrayList(_)
                                 | BundleValue::Parcelable(_)
                                 | BundleValue::Serializable(_) => 0,
                             };
@@ -14830,6 +14884,43 @@ impl DalvikVmState {
                         self.last_return_value = map_id;
                         self.last_return_string = None;
                         Ok(map_id)
+                    }
+                    "getStringSet" => {
+                        let receiver_id = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
+                        let key_shadow = if arg_registers.len() > 1 && arg_registers[1] < self.string_registers.len() {
+                            self.string_registers[arg_registers[1]].as_deref()
+                        } else { None };
+                        let key = self.resolve_string_arg(dex, arg_values.get(1).copied().unwrap_or(0), key_shadow).unwrap_or_default();
+                        let def_id = arg_values.get(2).copied().unwrap_or(0);
+                        let stored = if let Ok(obj) = self.get_object(receiver_id) {
+                            match &obj.payload {
+                                ObjectPayload::SharedPreferences { values, .. } => {
+                                    match values.get(&key) {
+                                        Some(BundleValue::StringArrayList(items)) => Some(items.clone()),
+                                        _ => None,
+                                    }
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        let ret_id = if let Some(items) = stored {
+                            let set_id = self.allocate_object("Ljava/util/HashSet;")?;
+                            let mut ids = Vec::with_capacity(items.len());
+                            for item in items {
+                                ids.push(self.allocate_string(&item)?);
+                            }
+                            if let Ok(so) = self.get_object_mut(set_id) {
+                                so.payload = ObjectPayload::ArrayList(ids);
+                            }
+                            set_id
+                        } else {
+                            def_id
+                        };
+                        self.last_return_value = ret_id;
+                        self.last_return_string = None;
+                        Ok(ret_id)
                     }
                     _ => Err(DalvikVmError::UnsupportedFrameworkApi),
                 }
@@ -14912,6 +15003,40 @@ impl DalvikVmState {
                         if let Ok(obj) = self.get_object_mut(receiver_id) {
                             if let ObjectPayload::SharedPreferencesEditor { staged, .. } = &mut obj.payload {
                                 staged.insert(key, Some(BundleValue::Float(bits)));
+                            }
+                        }
+                        self.last_return_value = receiver_id;
+                        self.last_return_string = None;
+                        Ok(receiver_id)
+                    }
+                    "putStringSet" => {
+                        let receiver_id = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
+                        let key = self.resolve_view_string_arg(dex, arg_registers, arg_values, 1);
+                        let set_id = arg_values.get(2).copied().unwrap_or(0);
+                        let staged_val = if set_id == 0 {
+                            None
+                        } else {
+                            let elem_ids = if let Ok(so) = self.get_object(set_id) {
+                                match &so.payload {
+                                    ObjectPayload::ArrayList(ids) => ids.clone(),
+                                    _ => Vec::new(),
+                                }
+                            } else {
+                                Vec::new()
+                            };
+                            let mut items = Vec::new();
+                            for eid in elem_ids {
+                                if let Some(s) = self.get_string_payload(eid) {
+                                    if !items.contains(&s) {
+                                        items.push(s);
+                                    }
+                                }
+                            }
+                            Some(BundleValue::StringArrayList(items))
+                        };
+                        if let Ok(obj) = self.get_object_mut(receiver_id) {
+                            if let ObjectPayload::SharedPreferencesEditor { staged, .. } = &mut obj.payload {
+                                staged.insert(key, staged_val);
                             }
                         }
                         self.last_return_value = receiver_id;
@@ -22124,11 +22249,68 @@ impl DalvikVmState {
                         self.last_return_string = None;
                         Ok(showing)
                     }
+                    "setCustomView" => {
+                        let arg1 = arg_values.get(1).copied().unwrap_or(0);
+                        let view_id = if self.current_invoke_proto.as_deref() == Some("(I)V") {
+                            match self.try_inflate_layout_resource(dex, arg1, 0, false, 0, host)? {
+                                Some(id) => id,
+                                None => self.allocate_object("Landroid/view/View;")?,
+                            }
+                        } else {
+                            arg1
+                        };
+                        if let Ok(o) = self.get_object_mut(receiver_id) {
+                            o.set_field(4, view_id);
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "getCustomView" => {
+                        let view_id = self.get_object(receiver_id).ok().map(|o| o.get_field(4)).unwrap_or(0);
+                        self.last_return_value = view_id;
+                        self.last_return_string = None;
+                        Ok(view_id)
+                    }
+                    "setDisplayShowCustomEnabled" => {
+                        let enabled = arg_values.get(1).copied().unwrap_or(0) != 0;
+                        if let Ok(o) = self.get_object_mut(receiver_id) {
+                            let cur = o.get_field(5);
+                            o.set_field(5, if enabled { cur | 0x10 } else { cur & !0x10 });
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "setDisplayOptions" => {
+                        let options = arg_values.get(1).copied().unwrap_or(0);
+                        let has_mask = arg_values.len() > 2;
+                        let mask = arg_values.get(2).copied().unwrap_or(0);
+                        if let Ok(o) = self.get_object_mut(receiver_id) {
+                            let next = if has_mask {
+                                (o.get_field(5) & !mask) | (options & mask)
+                            } else {
+                                options
+                            };
+                            o.set_field(5, next);
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "getDisplayOptions" => {
+                        let opts = self.get_object(receiver_id).ok().map(|o| o.get_field(5)).unwrap_or(0);
+                        self.last_return_value = opts;
+                        self.last_return_string = None;
+                        Ok(opts)
+                    }
                     "setHomeButtonEnabled"
                     | "setDisplayShowHomeEnabled"
                     | "setDisplayShowTitleEnabled"
                     | "setDisplayUseLogoEnabled"
-                    | "setDisplayOptions"
+                    | "setIcon"
+                    | "setLogo"
+                    | "setHomeAsUpIndicator"
                     | "setSubtitle" => {
                         self.last_return_value = 0;
                         self.last_return_string = None;
@@ -23850,6 +24032,34 @@ impl DalvikVmState {
                         self.last_return_string = None;
                         Ok(0)
                     }
+                }
+            }
+            "android/preference/PreferenceManager" | "androidx/preference/PreferenceManager" => {
+                let ctx_id = arg_values.first().copied().unwrap_or(0);
+                if ctx_id == 0 {
+                    return Err(self.throw_npe(Some("Null context in PreferenceManager")));
+                }
+                match method_name {
+                    "getDefaultSharedPreferences" => {
+                        let name = self.default_shared_preferences_name();
+                        let sp_id = self.get_or_create_shared_preferences(name)?;
+                        self.last_return_value = sp_id;
+                        self.last_return_string = None;
+                        Ok(sp_id)
+                    }
+                    "getDefaultSharedPreferencesName" => {
+                        let name = self.default_shared_preferences_name();
+                        let sid = self.allocate_string(&name)?;
+                        self.last_return_value = sid;
+                        self.last_return_string = Some(name);
+                        Ok(sid)
+                    }
+                    "setDefaultValues" => {
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    _ => Err(DalvikVmError::UnsupportedFrameworkApi),
                 }
             }
             "android/content/Context"
@@ -31958,6 +32168,143 @@ mod tests {
         // Null Menu.add throws NullPointerException
         let err_menu = vm.dispatch_framework_method(&dex, "Landroid/view/Menu;", "add", &[0, 1], &[0, t1]);
         assert!(matches!(err_menu, Err(DalvikVmError::UnhandledException(id)) if vm.describe_exception(id).unwrap().0 == "Ljava/lang/NullPointerException;"));
+    }
+
+    #[test]
+    fn preference_manager_semantics() {
+        let mut vm = DalvikVmState::new();
+        vm.set_package_name("org.example.app");
+        let dex_bytes = create_test_dex("Lorg/example/App;", "onCreate", "ok");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+        let ctx = vm.allocate_object("Landroid/content/Context;").unwrap();
+
+        let name_id = vm
+            .dispatch_framework_method(
+                &dex,
+                "Landroid/preference/PreferenceManager;",
+                "getDefaultSharedPreferencesName",
+                &[0],
+                &[ctx],
+            )
+            .unwrap();
+        assert_ne!(name_id, 0);
+        assert_eq!(vm.last_return_string.as_deref(), Some("org.example.app_preferences"));
+
+        let sp1 = vm
+            .dispatch_framework_method(
+                &dex,
+                "Landroid/preference/PreferenceManager;",
+                "getDefaultSharedPreferences",
+                &[0],
+                &[ctx],
+            )
+            .unwrap();
+        let sp2 = vm
+            .dispatch_framework_method(
+                &dex,
+                "Landroidx/preference/PreferenceManager;",
+                "getDefaultSharedPreferences",
+                &[0],
+                &[ctx],
+            )
+            .unwrap();
+        let explicit_name = vm.allocate_string("org.example.app_preferences").unwrap();
+        let sp3 = vm
+            .dispatch_framework_method(
+                &dex,
+                "Landroid/content/Context;",
+                "getSharedPreferences",
+                &[0, 1, 2],
+                &[ctx, explicit_name, 0],
+            )
+            .unwrap();
+        assert_eq!(sp1, sp2);
+        assert_eq!(sp1, sp3);
+
+        assert_eq!(
+            vm.dispatch_framework_method(
+                &dex,
+                "Landroid/preference/PreferenceManager;",
+                "setDefaultValues",
+                &[0, 1, 2],
+                &[ctx, 1, 0],
+            )
+            .unwrap(),
+            0
+        );
+
+        let err = vm.dispatch_framework_method(
+            &dex,
+            "Landroid/preference/PreferenceManager;",
+            "getDefaultSharedPreferences",
+            &[0],
+            &[0],
+        );
+        assert!(matches!(err, Err(DalvikVmError::UnhandledException(id)) if vm.describe_exception(id).unwrap().0 == "Ljava/lang/NullPointerException;"));
+    }
+
+    #[test]
+    fn shared_preferences_string_set_semantics() {
+        let mut vm = DalvikVmState::new();
+        let dex_bytes = create_test_dex("Lorg/example/App;", "onCreate", "ok");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+        let sp = vm.allocate_object("Landroid/content/SharedPreferences;").unwrap();
+        let fallback = vm.allocate_object("Ljava/util/HashSet;").unwrap();
+
+        // Missing key returns caller's default set
+        let missing_key = vm.allocate_string("recent").unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(
+                &dex,
+                "Landroid/content/SharedPreferences;",
+                "getStringSet",
+                &[0, 1, 2],
+                &[sp, missing_key, fallback],
+            )
+            .unwrap(),
+            fallback
+        );
+
+        let set_in = vm.allocate_object("Ljava/util/HashSet;").unwrap();
+        let a = vm.allocate_string("a.txt").unwrap();
+        let b = vm.allocate_string("b.txt").unwrap();
+        let a_dup = vm.allocate_string("a.txt").unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/util/HashSet;", "add", &[0, 1], &[set_in, a]).unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/util/HashSet;", "add", &[0, 1], &[set_in, b]).unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/util/HashSet;", "add", &[0, 1], &[set_in, a_dup]).unwrap();
+
+        let ed = vm.dispatch_framework_method(&dex, "Landroid/content/SharedPreferences;", "edit", &[0], &[sp]).unwrap();
+        let key = vm.allocate_string("recent").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/content/SharedPreferences$Editor;", "putStringSet", &[0, 1, 2], &[ed, key, set_in]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/content/SharedPreferences$Editor;", "apply", &[0], &[ed]).unwrap();
+
+        let set_out = vm
+            .dispatch_framework_method(
+                &dex,
+                "Landroid/content/SharedPreferences;",
+                "getStringSet",
+                &[0, 1, 2],
+                &[sp, key, fallback],
+            )
+            .unwrap();
+        assert_ne!(set_out, fallback);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Ljava/util/Set;", "size", &[0], &[set_out]).unwrap(), 2);
+
+        // Passing null removes the key
+        let ed2 = vm.dispatch_framework_method(&dex, "Landroid/content/SharedPreferences;", "edit", &[0], &[sp]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/content/SharedPreferences$Editor;", "putStringSet", &[0, 1, 2], &[ed2, key, 0]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/content/SharedPreferences$Editor;", "apply", &[0], &[ed2]).unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(
+                &dex,
+                "Landroid/content/SharedPreferences;",
+                "getStringSet",
+                &[0, 1, 2],
+                &[sp, key, fallback],
+            )
+            .unwrap(),
+            fallback
+        );
     }
 }
 

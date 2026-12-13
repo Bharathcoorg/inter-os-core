@@ -472,6 +472,19 @@ fn secondary_dex_ordinal(name: &str) -> Option<u32> {
 impl ApkPackage {
     /// Parses an in-memory Android APK container package.
     pub fn parse(apk_bytes: &[u8]) -> Result<Self, ApkError> {
+        Self::parse_with_signature_mode(apk_bytes, true)
+    }
+
+    /// Parses an APK whose cryptographic digest was already verified by `acrd`
+    /// and checked against `self_id.code_digest` in `acr-app-runtime`.
+    ///
+    /// Skips redundant APK Signing Block re-verification to avoid duplicate
+    /// multi-MiB peak heap allocations inside sandboxed app processes.
+    pub fn parse_for_runtime(apk_bytes: &[u8]) -> Result<Self, ApkError> {
+        Self::parse_with_signature_mode(apk_bytes, false)
+    }
+
+    fn parse_with_signature_mode(apk_bytes: &[u8], verify_signatures: bool) -> Result<Self, ApkError> {
         let zip = ZipArchive::parse(apk_bytes)?;
         zip.validate_compression()?;
         let manifest_bytes = zip.extract_file("AndroidManifest.xml").map_err(|_| ApkError::MissingManifest)?;
@@ -529,9 +542,13 @@ impl ApkPackage {
 
         // Verify APK Signing Block (v2/v3/v4). is_signed is true only on genuine
         // cryptographic verification; there is no filename/flag fallback.
-        let (is_signed, signing_details) = match super::signing::verify_apk_signing_block(apk_bytes) {
-            Ok(details) => (true, Some(details)),
-            Err(_) => (false, None),
+        let (is_signed, signing_details) = if verify_signatures {
+            match super::signing::verify_apk_signing_block(apk_bytes) {
+                Ok(details) => (true, Some(details)),
+                Err(_) => (false, None),
+            }
+        } else {
+            (false, None)
         };
 
         // Extract and parse resources.arsc if present

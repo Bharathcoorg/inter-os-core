@@ -1404,7 +1404,7 @@ pub fn run_acr() -> ! {
                                         lnch[0..4].copy_from_slice(b"LNCH");
                                         lnch[4..6].copy_from_slice(&1u16.to_le_bytes());
                                         lnch[6..10].copy_from_slice(&surface_id.to_le_bytes());
-                                        lnch[10..14].copy_from_slice(&(32 * 1024 * 1024u32).to_le_bytes());
+                                        lnch[10..14].copy_from_slice(&(128 * 1024 * 1024u32).to_le_bytes());
                                         lnch[14..18].copy_from_slice(&target_sdk.to_le_bytes());
                                         lnch[18..22].copy_from_slice(&app_uid.to_le_bytes());
                                         lnch[22..54].copy_from_slice(&computed_candidate_digest);
@@ -1479,7 +1479,7 @@ pub fn run_acr() -> ! {
                                                 lnch[0..4].copy_from_slice(b"LNCH");
                                                 lnch[4..6].copy_from_slice(&1u16.to_le_bytes());
                                                 lnch[6..10].copy_from_slice(&surface_id.to_le_bytes());
-                                                lnch[10..14].copy_from_slice(&(32 * 1024 * 1024u32).to_le_bytes());
+                                                lnch[10..14].copy_from_slice(&(128 * 1024 * 1024u32).to_le_bytes());
                                                 lnch[14..18].copy_from_slice(&target_sdk.to_le_bytes());
                                                 lnch[18..22].copy_from_slice(&app_uid.to_le_bytes());
                                                 lnch[22..54].copy_from_slice(&code_digest);
@@ -1638,22 +1638,22 @@ pub fn run_acr_app_runtime() -> ! {
                                     continue;
                                 }
 
-                                // Bounded chunked reader for package artifact respecting memory quota
-                                let mut full_artifact = alloc::vec::Vec::new();
+                                // Bounded two-pass reader: measure exact artifact size first so we
+                                // allocate once (`Vec::with_capacity(total_bytes)`) instead of
+                                // 2x-doubling up to 16+8+4 MiB in `InterOsHeap`.
                                 let mut chunk_buf = [0u8; 4096];
-                                let mut offset = 0u32;
+                                let mut total_bytes = 0usize;
                                 let mut read_failed = false;
                                 loop {
-                                    match std::package_artifact_read(offset, &mut chunk_buf) {
+                                    match std::package_artifact_read(total_bytes as u32, &mut chunk_buf) {
                                         Ok(0) => break,
                                         Ok(n) => {
-                                            if full_artifact.len() + n > memory_quota {
+                                            if total_bytes.saturating_add(n) > memory_quota {
                                                 let _ = std::log("[acr-app-runtime] STATE: Failed - package artifact exceeds memory quota");
                                                 read_failed = true;
                                                 break;
                                             }
-                                            full_artifact.extend_from_slice(&chunk_buf[..n]);
-                                            offset += n as u32;
+                                            total_bytes += n;
                                         }
                                         Err(_) => {
                                             read_failed = true;
@@ -1661,7 +1661,27 @@ pub fn run_acr_app_runtime() -> ! {
                                         }
                                     }
                                 }
-                                if read_failed || full_artifact.is_empty() {
+                                if read_failed || total_bytes == 0 {
+                                    let _ = std::log("[acr-app-runtime] STATE: Failed - unable to read complete package artifact");
+                                    continue;
+                                }
+                                let mut full_artifact = alloc::vec::Vec::with_capacity(total_bytes);
+                                let mut offset = 0u32;
+                                while (offset as usize) < total_bytes {
+                                    match std::package_artifact_read(offset, &mut chunk_buf) {
+                                        Ok(0) => break,
+                                        Ok(n) => {
+                                            let take = n.min(total_bytes - offset as usize);
+                                            full_artifact.extend_from_slice(&chunk_buf[..take]);
+                                            offset += take as u32;
+                                        }
+                                        Err(_) => {
+                                            read_failed = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if read_failed || full_artifact.len() != total_bytes {
                                     let _ = std::log("[acr-app-runtime] STATE: Failed - unable to read complete package artifact");
                                     continue;
                                 }
@@ -1680,7 +1700,7 @@ pub fn run_acr_app_runtime() -> ! {
                                 let pkg_name = self_id.package_name();
                                 let mut primary_dex_bytes = alloc::vec::Vec::new();
                                 let mut parsed_apk: Option<interos_android_format::apk::ApkPackage> = None;
-                                if let Ok(mut apk) = interos_android_format::apk::ApkPackage::parse(&full_artifact) {
+                                if let Ok(mut apk) = interos_android_format::apk::ApkPackage::parse_for_runtime(&full_artifact) {
                                     drop(full_artifact);
                                     primary_dex_bytes = core::mem::take(&mut apk.classes_dex);
                                     parsed_apk = Some(apk);
@@ -1713,12 +1733,11 @@ pub fn run_acr_app_runtime() -> ! {
                                     }
                                 }
                                 let secondary_dexes: Result<alloc::vec::Vec<interos_android_format::dex::DexPackage>, ()> =
-                                    match parsed_apk.as_ref() {
-                                        Some(apk) => apk
-                                            .secondary_dex
-                                            .iter()
+                                    match parsed_apk.as_mut() {
+                                        Some(apk) => core::mem::take(&mut apk.secondary_dex)
+                                            .into_iter()
                                             .map(|bytes| {
-                                                interos_android_format::dex::DexPackage::parse(bytes).map_err(|_| ())
+                                                interos_android_format::dex::DexPackage::parse(&bytes).map_err(|_| ())
                                             })
                                             .collect(),
                                         None => Ok(alloc::vec::Vec::new()),
@@ -1783,10 +1802,10 @@ pub fn run_acr_app_runtime() -> ! {
                                     primary_dex_bytes,
                                 );
 
-                                let primary_copy = parsed_dexes
+                                if let Some(primary) = parsed_dexes
                                     .first()
-                                    .and_then(|dex| interos_android_format::dex::DexPackage::parse(&dex.raw).ok());
-                                if let Some(primary) = primary_copy {
+                                    .and_then(|dex| interos_android_format::dex::DexPackage::parse(&dex.raw).ok())
+                                {
                                     inst.vm.set_primary_dex(primary);
                                 }
                                 let secondary_copies: Result<alloc::vec::Vec<interos_android_format::dex::DexPackage>, ()> = parsed_dexes
