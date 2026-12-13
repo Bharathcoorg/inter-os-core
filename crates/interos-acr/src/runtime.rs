@@ -375,6 +375,106 @@ fn decode_invoke_registers(insns: &[u8], pc: usize) -> Result<([usize; 5], usize
     Ok((regs, count))
 }
 
+/// Returns the number of 32-bit register words occupied by a method's
+/// declared parameters.
+///
+/// DEX method references carry a type shorty (for example, `IJ`), while
+/// direct framework dispatch can carry a full descriptor (for example,
+/// `(IJ)I`). Both forms describe the same register shape: one word for an
+/// `int`, `float`, or reference, and two words for a `long` or `double`.
+fn declared_parameter_word_count(proto: &str) -> Option<usize> {
+    let bytes = proto.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+
+    if bytes[0] == b'(' {
+        let mut cursor = 1usize;
+        let mut words = 0usize;
+        while cursor < bytes.len() && bytes[cursor] != b')' {
+            match bytes[cursor] {
+                b'J' | b'D' => {
+                    cursor += 1;
+                    words = words.checked_add(2)?;
+                }
+                b'Z' | b'B' | b'C' | b'S' | b'I' | b'F' => {
+                    cursor += 1;
+                    words = words.checked_add(1)?;
+                }
+                b'L' => {
+                    let end = bytes[cursor + 1..]
+                        .iter()
+                        .position(|byte| *byte == b';')?;
+                    cursor = cursor.checked_add(end)?.checked_add(2)?;
+                    words = words.checked_add(1)?;
+                }
+                b'[' => {
+                    cursor += 1;
+                    while cursor < bytes.len() && bytes[cursor] == b'[' {
+                        cursor += 1;
+                    }
+                    match bytes.get(cursor).copied()? {
+                        b'Z' | b'B' | b'C' | b'S' | b'I' | b'J' | b'F' | b'D' => {
+                            cursor += 1;
+                        }
+                        b'L' => {
+                            let end = bytes[cursor + 1..]
+                                .iter()
+                                .position(|byte| *byte == b';')?;
+                            cursor = cursor.checked_add(end)?.checked_add(2)?;
+                        }
+                        _ => return None,
+                    }
+                    words = words.checked_add(1)?;
+                }
+                _ => return None,
+            }
+        }
+        if bytes.get(cursor).copied()? != b')' {
+            return None;
+        }
+        return Some(words);
+    }
+
+    if !matches!(
+        bytes[0],
+        b'V' | b'Z' | b'B' | b'C' | b'S' | b'I' | b'J' | b'F' | b'D' | b'L'
+    ) {
+        return None;
+    }
+    let mut words = 0usize;
+    for byte in bytes.iter().skip(1) {
+        words = words.checked_add(match byte {
+            b'J' | b'D' => 2,
+            b'I' | b'Z' | b'B' | b'C' | b'S' | b'F' | b'L' => 1,
+            _ => return None,
+        })?;
+    }
+    Some(words)
+}
+
+/// Rejects an invoke frame whose register-word count does not match the
+/// referenced method's declared prototype.
+///
+/// WHY this happens before framework dispatch: a malformed wide argument can
+/// otherwise look like a different overload after superclass fallback, and a
+/// missing high word can be borrowed from an unrelated register. Neither is
+/// a Java-visible method failure, so both are reported as invalid bytecode.
+fn validate_invoke_frame_shape(
+    proto: &str,
+    register_words: usize,
+    has_receiver: bool,
+) -> Result<(), DalvikVmError> {
+    let parameter_words = declared_parameter_word_count(proto).ok_or(DalvikVmError::InvalidBytecode)?;
+    let expected_words = parameter_words
+        .checked_add(if has_receiver { 1 } else { 0 })
+        .ok_or(DalvikVmError::InvalidBytecode)?;
+    if register_words != expected_words {
+        return Err(DalvikVmError::InvalidBytecode);
+    }
+    Ok(())
+}
+
 /// Typed value stored inside an Android Bundle or Intent extras.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BundleValue {
@@ -7714,6 +7814,10 @@ impl DalvikVmState {
                 | "setSaveEnabled"
                 | "saveHierarchyState"
                 | "setOnTouchListener"
+                | "setOnFocusChangeListener"
+                | "setOnKeyListener"
+                | "setOnEditorActionListener"
+                | "removeCallbacks"
                 | "setElevation"
                 | "getElevation"
                 | "getBackground"
@@ -9454,10 +9558,15 @@ impl DalvikVmState {
                     bag.items
                         .values()
                         .map(|&(vt, vd)| {
-                            if vt == 0x01 {
-                                self.resolve_resource_string(vd).unwrap_or_default()
-                            } else {
-                                String::new()
+                            match vt {
+                                0x01 => self.resolve_resource_string(vd).unwrap_or_default(),
+                                0x03 => self
+                                    .resource_table
+                                    .as_ref()
+                                    .and_then(|t| t.global_strings.get(vd as usize))
+                                    .map(String::from)
+                                    .unwrap_or_default(),
+                                _ => String::new(),
                             }
                         })
                         .collect()
@@ -11210,6 +11319,70 @@ impl DalvikVmState {
                 }
                 self.last_return_value = id;
                 self.last_return_string = None;
+                Ok(id)
+            }
+            "fromFile" => {
+                let file_id = arg_values.first().copied().unwrap_or(0);
+                if file_id == 0 {
+                    return Err(self.throw_npe(Some("Null File in Uri.fromFile")));
+                }
+                let path = match &self.get_object(file_id)?.payload {
+                    ObjectPayload::File { path } => path.clone(),
+                    _ => return Err(DalvikVmError::InvalidBytecode),
+                };
+                let uri_str = if path.starts_with('/') {
+                    alloc::format!("file://{}", path)
+                } else {
+                    alloc::format!("file:///{}", path)
+                };
+                let id = self.allocate_object("Landroid/net/Uri;")?;
+                if let Ok(obj) = self.get_object_mut(id) {
+                    obj.payload = ObjectPayload::Uri { uri_string: uri_str };
+                }
+                self.last_return_value = id;
+                self.last_return_string = None;
+                Ok(id)
+            }
+            "getPath" => {
+                let receiver = arg_values.first().copied().unwrap_or(0);
+                let uri_str = match &self.get_object(receiver)?.payload {
+                    ObjectPayload::Uri { uri_string } => uri_string.clone(),
+                    _ => return Err(DalvikVmError::InvalidBytecode),
+                };
+                let path = if let Some(rest) = uri_str.strip_prefix("file://") {
+                    String::from(rest)
+                } else if let Some((_, rest)) = uri_str.split_once("://") {
+                    if let Some(slash) = rest.find('/') {
+                        String::from(&rest[slash..])
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    uri_str
+                };
+                let id = self.allocate_string(&path)?;
+                self.last_return_value = id;
+                self.last_return_string = Some(path);
+                Ok(id)
+            }
+            "getLastPathSegment" => {
+                let receiver = arg_values.first().copied().unwrap_or(0);
+                let uri_str = match &self.get_object(receiver)?.payload {
+                    ObjectPayload::Uri { uri_string } => uri_string.clone(),
+                    _ => return Err(DalvikVmError::InvalidBytecode),
+                };
+                let seg = String::from(
+                    uri_str
+                        .split('?')
+                        .next()
+                        .unwrap_or("")
+                        .rsplit('/')
+                        .find(|s| !s.is_empty())
+                        .unwrap_or(""),
+                );
+                let id = self.allocate_string(&seg)?;
+                self.last_return_value = id;
+                self.last_return_string = Some(seg);
                 Ok(id)
             }
             "getAuthority" => {
@@ -14276,10 +14449,35 @@ impl DalvikVmState {
                     "indexOf" => {
                         let receiver_id = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
                         let target = arg_values.get(1).copied().unwrap_or(0);
-                        let pos = self.get_object(receiver_id).ok().and_then(|o| match &o.payload {
-                            ObjectPayload::ArrayList(list) => list.iter().position(|&x| x == target).map(|i| i as i32),
-                            _ => None,
-                        }).unwrap_or(-1) as u32;
+                        let target_shadow = if arg_registers.len() > 1 && arg_registers[1] < self.string_registers.len() {
+                            self.string_registers[arg_registers[1]].as_deref()
+                        } else {
+                            None
+                        };
+                        let target_str = self.resolve_string_arg(dex, target, target_shadow);
+                        let items = self
+                            .get_object(receiver_id)
+                            .ok()
+                            .and_then(|o| match &o.payload {
+                                ObjectPayload::ArrayList(list) => Some(list.clone()),
+                                _ => None,
+                            })
+                            .unwrap_or_default();
+                        let pos = items
+                            .iter()
+                            .position(|&x| {
+                                if x == target {
+                                    return true;
+                                }
+                                if let Some(ref ts) = target_str {
+                                    if let Some(xs) = self.get_string_payload(x) {
+                                        return &xs == ts;
+                                    }
+                                }
+                                false
+                            })
+                            .map(|i| i as i32)
+                            .unwrap_or(-1) as u32;
                         self.last_return_value = pos;
                         self.last_return_string = None;
                         Ok(pos)
@@ -21359,6 +21557,55 @@ impl DalvikVmState {
                 }
                 _ => Err(DalvikVmError::UnsupportedFrameworkApi),
             },
+            "android/text/style/BackgroundColorSpan"
+            | "android/text/style/ForegroundColorSpan"
+            | "android/text/style/StyleSpan"
+            | "android/text/style/UnderlineSpan"
+            | "android/text/style/StrikethroughSpan"
+            | "android/text/style/RelativeSizeSpan" => {
+                let receiver = arg_values.first().copied().unwrap_or(0);
+                if receiver == 0 {
+                    return Err(self.throw_npe(Some("Null span receiver")));
+                }
+                match method_name {
+                    "<init>" => {
+                        let arg1 = arg_values.get(1).copied().unwrap_or(0);
+                        if let Ok(obj) = self.get_object_mut(receiver) {
+                            obj.set_field(1, arg1);
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "getBackgroundColor" | "getForegroundColor" | "getStyle" | "getSizeChange" => {
+                        let val = self.get_object(receiver).ok().map(|o| o.get_field(1)).unwrap_or(0);
+                        self.last_return_value = val;
+                        self.last_return_string = None;
+                        Ok(val)
+                    }
+                    _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+                }
+            }
+            "android/text/method/LinkMovementMethod"
+            | "android/text/method/ScrollingMovementMethod" => match method_name {
+                "getInstance" => {
+                    let desc = if class.ends_with("LinkMovementMethod") {
+                        "Landroid/text/method/LinkMovementMethod;"
+                    } else {
+                        "Landroid/text/method/ScrollingMovementMethod;"
+                    };
+                    let id = self.allocate_object(desc)?;
+                    self.last_return_value = id;
+                    self.last_return_string = None;
+                    Ok(id)
+                }
+                "<init>" => {
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+                _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+            },
             "android/graphics/Paint" | "android/text/TextPaint" => match method_name {
                 "<init>" | "setColor" | "setStyle" | "setAntiAlias" | "setStrokeWidth"
                 | "setAlpha" | "setFlags" | "setDither" | "reset" | "set"
@@ -22642,10 +22889,21 @@ impl DalvikVmState {
                 "addOnDrawListener"
                 | "removeOnDrawListener"
                 | "addOnGlobalLayoutListener"
-                | "removeOnGlobalLayoutListener" => {
+                | "removeOnGlobalLayoutListener"
+                | "addOnScrollChangedListener"
+                | "removeOnScrollChangedListener"
+                | "addOnPreDrawListener"
+                | "removeOnPreDrawListener"
+                | "addOnTouchModeChangeListener"
+                | "removeOnTouchModeChangeListener" => {
                     self.last_return_value = 0;
                     self.last_return_string = None;
                     Ok(0)
+                }
+                "isAlive" => {
+                    self.last_return_value = 1;
+                    self.last_return_string = None;
+                    Ok(1)
                 }
                 _ => Err(DalvikVmError::UnsupportedFrameworkApi),
             },
@@ -23141,6 +23399,101 @@ impl DalvikVmState {
                     | "setLogo"
                     | "setHomeAsUpIndicator"
                     | "setSubtitle" => {
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+                }
+            }
+            "android/view/ScaleGestureDetector$SimpleOnScaleGestureListener"
+            | "android/view/ScaleGestureDetector$OnScaleGestureListener" => match method_name {
+                "<init>" | "onScaleEnd" => {
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+                "onScale" | "onScaleBegin" => {
+                    self.last_return_value = 1;
+                    self.last_return_string = None;
+                    Ok(1)
+                }
+                _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+            },
+            "android/view/ScaleGestureDetector" => {
+                let receiver = arg_values.first().copied().unwrap_or(0);
+                if receiver == 0 {
+                    return Err(self.throw_npe(Some("Null ScaleGestureDetector")));
+                }
+                match method_name {
+                    "<init>" => {
+                        let listener = arg_values.get(2).copied().unwrap_or(0);
+                        if let Ok(o) = self.get_object_mut(receiver) {
+                            o.set_field(1, listener);
+                            o.set_field(2, 1.0f32.to_bits());
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "onTouchEvent" => {
+                        self.last_return_value = 1;
+                        self.last_return_string = None;
+                        Ok(1)
+                    }
+                    "getScaleFactor" => {
+                        let sf = self
+                            .get_object(receiver)
+                            .ok()
+                            .map(|o| o.get_field(2))
+                            .filter(|&v| v != 0)
+                            .unwrap_or(1.0f32.to_bits());
+                        self.last_return_value = sf;
+                        self.last_return_string = None;
+                        Ok(sf)
+                    }
+                    "getFocusX" | "getFocusY" | "isInProgress" => {
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "setQuickScaleEnabled" | "setStylusScaleEnabled" => {
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+                }
+            }
+            "android/view/GestureDetector$SimpleOnGestureListener" => match method_name {
+                "<init>" | "onLongPress" | "onShowPress" => {
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+                "onDown" | "onSingleTapUp" | "onSingleTapConfirmed" | "onDoubleTap" | "onScroll" | "onFling" => {
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+                _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+            },
+            "android/view/GestureDetector" => {
+                let receiver = arg_values.first().copied().unwrap_or(0);
+                if receiver == 0 {
+                    return Err(self.throw_npe(Some("Null GestureDetector")));
+                }
+                match method_name {
+                    "<init>" => {
+                        let listener = arg_values.get(2).copied().unwrap_or(0);
+                        if let Ok(o) = self.get_object_mut(receiver) {
+                            o.set_field(1, listener);
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "onTouchEvent" | "setIsLongpressEnabled" | "setOnDoubleTapListener" => {
                         self.last_return_value = 0;
                         self.last_return_string = None;
                         Ok(0)
@@ -26277,12 +26630,14 @@ impl DalvikVmState {
         method_index: usize,
         is_virtual: bool,
         is_super: bool,
+        is_static: bool,
         arg_registers: &[usize],
         mut host: Option<&mut (dyn ComponentHost + 'h)>,
     ) -> Result<Option<usize>, DalvikVmError> {
         let (target_class, target_method, target_proto) =
             Self::resolve_method_id_ref(dex, method_index)
                 .ok_or(DalvikVmError::MethodNotFound)?;
+        validate_invoke_frame_shape(&target_proto, arg_registers.len(), !is_static)?;
         let target_sig = Self::resolve_method_signature(dex, method_index);
         let always_framework = target_class.starts_with("Landroid/")
             || target_class.starts_with("Ljava/")
@@ -26938,6 +27293,7 @@ impl DalvikVmState {
                     let method_index = u16::from_le_bytes([insns[pc + 2], insns[pc + 3]]) as usize;
                     let is_virtual = opcode == OP_INVOKE_VIRTUAL || opcode == OP_INVOKE_INTERFACE;
                     let is_super = opcode == OP_INVOKE_SUPER;
+                    let is_static = opcode == OP_INVOKE_STATIC;
                     if let Some(handler_pc) = self.execute_invoke(
                         dex,
                         code_offset,
@@ -26945,6 +27301,7 @@ impl DalvikVmState {
                         method_index,
                         is_virtual,
                         is_super,
+                        is_static,
                         &arg_registers[..arg_count],
                         host.as_deref_mut(),
                     )? {
@@ -26969,6 +27326,7 @@ impl DalvikVmState {
                     let is_virtual =
                         opcode == OP_INVOKE_VIRTUAL_RANGE || opcode == OP_INVOKE_INTERFACE_RANGE;
                     let is_super = opcode == OP_INVOKE_SUPER_RANGE;
+                    let is_static = opcode == OP_INVOKE_STATIC_RANGE;
                     if let Some(handler_pc) = self.execute_invoke(
                         dex,
                         code_offset,
@@ -26976,6 +27334,7 @@ impl DalvikVmState {
                         method_index,
                         is_virtual,
                         is_super,
+                        is_static,
                         &arg_regs,
                         host.as_deref_mut(),
                     )? {
@@ -31157,7 +31516,7 @@ mod tests {
         }
 
         // Code item for Caller.run():
-        // invoke-static {v0}, method@1 (Lorg/example/Target;->compute() with ins_size=1)
+        // invoke-static {}, method@1 (Lorg/example/Target;->compute()I)
         // move-result v0
         // return v0
         let code_off = dex.len() as u32;
@@ -31167,7 +31526,7 @@ mod tests {
         dex.extend_from_slice(&0u16.to_le_bytes()); // tries_size = 0
         dex.extend_from_slice(&0u32.to_le_bytes()); // debug_info_off = 0
         dex.extend_from_slice(&5u32.to_le_bytes()); // insns_size = 5 code units
-        dex.extend_from_slice(&[OP_INVOKE_STATIC, 0x10, 0x01, 0x00, 0x00, 0x00]); // 3 units
+        dex.extend_from_slice(&[OP_INVOKE_STATIC, 0x00, 0x01, 0x00, 0x00, 0x00]); // 3 units
         dex.extend_from_slice(&[OP_MOVE_RESULT, 0x00]); // 1 unit
         dex.extend_from_slice(&[OP_RETURN, 0x00]); // 1 unit
         while dex.len() % 4 != 0 {
@@ -31258,14 +31617,135 @@ mod tests {
         dex
     }
 
+    /// Builds a valid secondary DEX with one public static method.
+    ///
+    /// The cross-DEX caller invokes this method without arguments. Keeping
+    /// the target's register shape honest prevents the runtime's invoke-frame
+    /// validation from having to tolerate a synthetic static/instance mix.
+    fn build_cross_dex_static_target_dex() -> Vec<u8> {
+        let mut dex = Vec::new();
+        let strings = [
+            "I",                    // 0
+            "Ljava/lang/Object;",   // 1
+            "Lorg/example/Target;", // 2
+            "compute",              // 3
+        ];
+        let string_ids_off = DEX_HEADER_SIZE;
+        let type_ids_off = string_ids_off + strings.len() * 4;
+        let proto_ids_off = type_ids_off + 3 * 4;
+        let method_ids_off = proto_ids_off + 12;
+        let class_defs_off = method_ids_off + 8;
+        let data_off = class_defs_off + 32;
+        dex.resize(data_off, 0);
+
+        let mut string_offsets = Vec::new();
+        for value in strings {
+            let offset = dex.len() as u32;
+            string_offsets.push(offset);
+            dex.push(value.len() as u8);
+            dex.extend_from_slice(value.as_bytes());
+            dex.push(0);
+        }
+        while dex.len() % 4 != 0 {
+            dex.push(0);
+        }
+
+        let code_off = dex.len() as u32;
+        dex.extend_from_slice(&1u16.to_le_bytes()); // registers_size
+        dex.extend_from_slice(&0u16.to_le_bytes()); // ins_size
+        dex.extend_from_slice(&0u16.to_le_bytes()); // outs_size
+        dex.extend_from_slice(&0u16.to_le_bytes()); // tries_size
+        dex.extend_from_slice(&0u32.to_le_bytes()); // debug_info_off
+        dex.extend_from_slice(&3u32.to_le_bytes()); // insns_size
+        dex.extend_from_slice(&[0x12, 0x00]); // const/4 v0, 0
+        dex.extend_from_slice(&[0x0f, 0x00]); // return v0
+        while dex.len() % 4 != 0 {
+            dex.push(0);
+        }
+
+        let class_data_off = dex.len() as u32;
+        dex.push(0); // static fields
+        dex.push(0); // instance fields
+        dex.push(1); // direct methods
+        dex.push(0); // virtual methods
+        dex.push(0); // method index diff
+        dex.push(0x09); // public static
+        let mut encoded_code_off = code_off;
+        loop {
+            let mut byte = (encoded_code_off & 0x7f) as u8;
+            encoded_code_off >>= 7;
+            if encoded_code_off != 0 {
+                byte |= 0x80;
+            }
+            dex.push(byte);
+            if encoded_code_off == 0 {
+                break;
+            }
+        }
+
+        let file_size = dex.len() as u32;
+        let header = DexHeader {
+            magic: *DEX_MAGIC,
+            checksum: 0,
+            signature: [0u8; 20],
+            file_size,
+            header_size: (DEX_HEADER_SIZE as u32).to_le(),
+            endian_tag: ENDIAN_CONSTANT.to_le(),
+            link_size: 0,
+            link_off: 0,
+            map_off: 0,
+            string_ids_size: (strings.len() as u32).to_le(),
+            string_ids_off: (string_ids_off as u32).to_le(),
+            type_ids_size: 3,
+            type_ids_off: (type_ids_off as u32).to_le(),
+            proto_ids_size: 1,
+            proto_ids_off: (proto_ids_off as u32).to_le(),
+            field_ids_size: 0,
+            field_ids_off: 0,
+            method_ids_size: 1,
+            method_ids_off: (method_ids_off as u32).to_le(),
+            class_defs_size: 1,
+            class_defs_off: (class_defs_off as u32).to_le(),
+            data_size: file_size - data_off as u32,
+            data_off: (data_off as u32).to_le(),
+        };
+        let header_bytes: &[u8] = unsafe {
+            core::slice::from_raw_parts(&header as *const DexHeader as *const u8, DEX_HEADER_SIZE)
+        };
+        dex[0..DEX_HEADER_SIZE].copy_from_slice(header_bytes);
+
+        for (index, offset) in string_offsets.iter().enumerate() {
+            let position = string_ids_off + index * 4;
+            dex[position..position + 4].copy_from_slice(&offset.to_le_bytes());
+        }
+        for index in 0..3u32 {
+            let position = type_ids_off + (index as usize) * 4;
+            dex[position..position + 4].copy_from_slice(&index.to_le_bytes());
+        }
+        dex[proto_ids_off..proto_ids_off + 4].copy_from_slice(&0u32.to_le_bytes());
+        dex[proto_ids_off + 4..proto_ids_off + 8].copy_from_slice(&0u32.to_le_bytes());
+        dex[proto_ids_off + 8..proto_ids_off + 12].copy_from_slice(&0u32.to_le_bytes());
+        dex[method_ids_off..method_ids_off + 2].copy_from_slice(&2u16.to_le_bytes());
+        dex[method_ids_off + 2..method_ids_off + 4].copy_from_slice(&0u16.to_le_bytes());
+        dex[method_ids_off + 4..method_ids_off + 8].copy_from_slice(&3u32.to_le_bytes());
+        dex[class_defs_off..class_defs_off + 4].copy_from_slice(&2u32.to_le_bytes());
+        dex[class_defs_off + 4..class_defs_off + 8].copy_from_slice(&1u32.to_le_bytes());
+        dex[class_defs_off + 8..class_defs_off + 12].copy_from_slice(&1u32.to_le_bytes());
+        dex[class_defs_off + 24..class_defs_off + 28].copy_from_slice(&class_data_off.to_le_bytes());
+
+        let checksum = compute_adler32(&dex[12..]);
+        dex[8..12].copy_from_slice(&checksum.to_le_bytes());
+        dex
+    }
+
     #[test]
     fn cross_dex_invoke_dispatches_to_secondary_dex_and_resolves_click_listener() {
         let primary_bytes = build_cross_dex_caller_dex();
         let primary_dex = DexPackage::parse(&primary_bytes).expect("primary DEX");
 
-        // Secondary DEX defines Lorg/example/Target;->compute() (returns 1 via const/4)
-        // AND Lorg/example/SecClickListener;->onClick() at method_index 0.
-        let secondary_bytes = create_test_dex("Lorg/example/Target;", "compute", "computed");
+        // Secondary DEX defines a public static Lorg/example/Target;->compute()
+        // that returns zero. The caller invokes it without arguments.
+        let secondary_bytes = build_cross_dex_static_target_dex();
         let secondary_dex = DexPackage::parse(&secondary_bytes).expect("secondary DEX");
 
         let mut vm = DalvikVmState::new();

@@ -622,6 +622,9 @@ fn numeric_overloads_use_dex_shorties_and_exact_wide_word_offsets() {
     let p_di = b.intern_proto("ID", "I", &["D"]);
     let p_ddi = b.intern_proto("IDD", "I", &["D", "D"]);
     let p_integer_value = b.intern_proto("LI", "Ljava/lang/Integer;", &["I"]);
+    let p_long_value = b.intern_proto("LJ", "Ljava/lang/Long;", &["J"]);
+    let p_float_value = b.intern_proto("LF", "Ljava/lang/Float;", &["F"]);
+    let p_double_value = b.intern_proto("LD", "Ljava/lang/Double;", &["D"]);
 
     let m_int_compare = b.intern_method("Ljava/lang/Integer;", "compare", p_iii);
     let m_int_hash = b.intern_method("Ljava/lang/Integer;", "hashCode", p_ii);
@@ -633,6 +636,12 @@ fn numeric_overloads_use_dex_shorties_and_exact_wide_word_offsets() {
     let m_float_compare = b.intern_method("Ljava/lang/Float;", "compare", p_ffi);
     let m_double_hash = b.intern_method("Ljava/lang/Double;", "hashCode", p_di);
     let m_double_compare = b.intern_method("Ljava/lang/Double;", "compare", p_ddi);
+    let m_long_value = b.intern_method("Ljava/lang/Long;", "valueOf", p_long_value);
+    let m_long_instance_hash = b.intern_method("Ljava/lang/Long;", "hashCode", p_i);
+    let m_float_value = b.intern_method("Ljava/lang/Float;", "valueOf", p_float_value);
+    let m_float_instance_hash = b.intern_method("Ljava/lang/Float;", "hashCode", p_i);
+    let m_double_value = b.intern_method("Ljava/lang/Double;", "valueOf", p_double_value);
+    let m_double_instance_hash = b.intern_method("Ljava/lang/Double;", "hashCode", p_i);
 
     let cls = b.add_class("Lorg/example/numeric/Probe;", "Ljava/lang/Object;");
 
@@ -682,6 +691,70 @@ fn numeric_overloads_use_dex_shorties_and_exact_wide_word_offsets() {
         1,
         2,
         hash_boxed_integer,
+    );
+
+    // The boxed overloads carry no numeric parameter in their DEX shorty;
+    // the receiver is the only argument. This must not be confused with the
+    // static hashCode overload, whose shorty contains the numeric value.
+    let mut hash_boxed_long = encode_invoke_35c(0x71, m_long_value, &[2, 3]);
+    hash_boxed_long.extend_from_slice(&[0x0c, 0x00]); // move-result-object v0
+    hash_boxed_long.extend_from_slice(&encode_invoke_35c(0x6e, m_long_instance_hash, &[0]));
+    hash_boxed_long.extend_from_slice(&[0x0a, 0x00, 0x0f, 0x00]);
+    b.add_method(
+        cls,
+        true,
+        "hashBoxedLong",
+        p_ji,
+        4,
+        2,
+        2,
+        hash_boxed_long,
+    );
+
+    let mut hash_boxed_float = encode_invoke_35c(0x71, m_float_value, &[1]);
+    hash_boxed_float.extend_from_slice(&[0x0c, 0x00]); // move-result-object v0
+    hash_boxed_float.extend_from_slice(&encode_invoke_35c(0x6e, m_float_instance_hash, &[0]));
+    hash_boxed_float.extend_from_slice(&[0x0a, 0x00, 0x0f, 0x00]);
+    b.add_method(
+        cls,
+        true,
+        "hashBoxedFloat",
+        p_fi,
+        2,
+        1,
+        2,
+        hash_boxed_float,
+    );
+
+    let mut hash_boxed_double = encode_invoke_35c(0x71, m_double_value, &[1, 2]);
+    hash_boxed_double.extend_from_slice(&[0x0c, 0x00]); // move-result-object v0
+    hash_boxed_double.extend_from_slice(&encode_invoke_35c(0x6e, m_double_instance_hash, &[0]));
+    hash_boxed_double.extend_from_slice(&[0x0a, 0x00, 0x0f, 0x00]);
+    b.add_method(
+        cls,
+        true,
+        "hashBoxedDouble",
+        p_di,
+        3,
+        2,
+        2,
+        hash_boxed_double,
+    );
+
+    // A malformed invoke supplies only one register word for a declared long
+    // parameter. The runtime must reject the frame rather than borrowing an
+    // unrelated register or silently treating the low word as the value.
+    let mut malformed_long_hash = encode_invoke_35c(0x71, m_long_hash, &[1]);
+    malformed_long_hash.extend_from_slice(&[0x0a, 0x00, 0x0f, 0x00]);
+    b.add_method(
+        cls,
+        true,
+        "malformedLongHash",
+        p_ji,
+        3,
+        2,
+        2,
+        malformed_long_hash,
     );
 
     let dex = DexPackage::parse(&b.build()).expect("numeric fixture DEX");
@@ -824,6 +897,29 @@ fn numeric_overloads_use_dex_shorties_and_exact_wide_word_offsets() {
             .unwrap(),
         (-1i32) as u32,
         "the instance hashCode overload must not be confused with the static one"
+    );
+    assert_eq!(
+        vm.invoke_method_with_args(&dex, class, "hashBoxedLong", &[0, 0x8000_0000])
+            .unwrap(),
+        0x8000_0000,
+        "Long's instance hashCode must hash the boxed i64::MIN value"
+    );
+    assert_eq!(
+        vm.invoke_method_with_args(&dex, class, "hashBoxedFloat", &[(-0.0f32).to_bits()])
+            .unwrap(),
+        0x8000_0000,
+        "Float's instance hashCode must distinguish negative zero"
+    );
+    assert_eq!(
+        vm.invoke_method_with_args(&dex, class, "hashBoxedDouble", &[1, 0x7ff8_0000])
+            .unwrap(),
+        0x7ff8_0000,
+        "Double's instance hashCode must canonicalize a boxed NaN"
+    );
+    assert_eq!(
+        vm.invoke_method_with_args(&dex, class, "malformedLongHash", &[0, 0x8000_0000]),
+        Err(interos_acr::runtime::DalvikVmError::InvalidBytecode),
+        "a truncated wide invoke frame must fail closed before overload fallback"
     );
 
     assert_eq!(
@@ -1520,4 +1616,44 @@ fn fossify_registration_parse_equivalence_tamper_rejection_and_timings() {
             "EOCD tampering must fail closed"
         ),
     }
+}
+
+#[test]
+fn editor_real_apk_host_probe() {
+    let apk_path = std::path::Path::new("../../target/apk_corpus/org.billthefarmer.editor_198.apk");
+    if !apk_path.exists() {
+        eprintln!("SKIPPED: {:?} not found", apk_path);
+        return;
+    }
+    let bytes = std::fs::read(apk_path).unwrap();
+    let apk = ApkPackage::parse(&bytes).unwrap();
+    let dex = interos_android_format::dex::DexPackage::parse(&apk.classes_dex).unwrap();
+    let resources = interos_acr::manager::extract_apk_runtime_resources(&bytes).unwrap();
+    let mut inst = interos_acr::manager::AcrAppInstance::new_with_uid(
+        10000,
+        101,
+        10000,
+        &apk.manifest.package_name,
+        apk.manifest.target_sdk,
+        1,
+        64 * 1024 * 1024,
+        apk.classes_dex.clone(),
+    );
+    inst.attach_runtime_resources(resources);
+    inst.vm.set_package_name(&apk.manifest.package_name);
+    if let Some(table) = apk.resource_table.clone() {
+        inst.vm.set_resource_table(table.clone());
+        inst.resource_table = Some(table);
+    }
+    inst.parsed_dex = Some(dex);
+    inst.bind_storage_context();
+    let mut manager = AcrManager::new();
+    manager.apps.insert(101, inst);
+    let outcome = manager
+        .run_managed_activity_lifecycle(101, "Lorg/billthefarmer/editor/Editor;")
+        .expect("Editor onCreate/onStart/onResume must succeed");
+    assert_eq!(outcome.state, ActivityLifecycleState::Resumed);
+    assert_eq!(outcome.on_create, interos_acr::manager::LifecycleStepOutcome::ApplicationCode);
+    let app = manager.apps.get(&101).unwrap();
+    assert!(app.root_view.is_some(), "Editor must inflate its layout root view");
 }
