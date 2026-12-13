@@ -1473,6 +1473,31 @@ pub enum ObjectPayload {
         buffer: Vec<u8>,
         closed: bool,
     },
+    InputStreamReader {
+        stream_id: u32,
+        closed: bool,
+    },
+    BufferedReader {
+        reader_id: u32,
+        pending_char: Option<char>,
+        closed: bool,
+    },
+    StringReader {
+        data: String,
+        offset: usize,
+        closed: bool,
+    },
+    StringWriter {
+        buffer: String,
+        closed: bool,
+    },
+    PrintWriter {
+        writer_id: Option<u32>,
+        buffer: String,
+        auto_flush: bool,
+        closed: bool,
+        error: bool,
+    },
     Locale {
         language: String,
         country: String,
@@ -1838,6 +1863,32 @@ impl DalvikObject {
                 buffer: Vec::new(),
                 closed: false,
             },
+            "Ljava/io/InputStreamReader;" | "Ljava/io/FileReader;" => ObjectPayload::InputStreamReader {
+                stream_id: 0,
+                closed: false,
+            },
+            "Ljava/io/BufferedReader;" => ObjectPayload::BufferedReader {
+                reader_id: 0,
+                pending_char: None,
+                closed: false,
+            },
+            "Ljava/io/StringReader;" => ObjectPayload::StringReader {
+                data: String::new(),
+                offset: 0,
+                closed: false,
+            },
+            "Ljava/io/StringWriter;" => ObjectPayload::StringWriter {
+                buffer: String::new(),
+                closed: false,
+            },
+            "Ljava/io/PrintWriter;" => ObjectPayload::PrintWriter {
+                writer_id: None,
+                buffer: String::new(),
+                auto_flush: false,
+                closed: false,
+                error: false,
+            },
+            "Landroid/view/Menu;" => ObjectPayload::ArrayList(Vec::new()),
             "Landroid/os/Parcel;" => ObjectPayload::Parcel(Parcel::obtain()),
             "Landroid/content/SharedPreferences;" => ObjectPayload::SharedPreferences {
                 name: String::from("default"),
@@ -1997,6 +2048,10 @@ impl DalvikObject {
             }
             ObjectPayload::ByteArrayInputStream { data, .. } => data.len(),
             ObjectPayload::ByteArrayOutputStream { buffer, .. } => buffer.len(),
+            ObjectPayload::InputStreamReader { .. } | ObjectPayload::BufferedReader { .. } => 0,
+            ObjectPayload::StringReader { data, .. } => data.len(),
+            ObjectPayload::StringWriter { buffer, .. } => buffer.len(),
+            ObjectPayload::PrintWriter { buffer, .. } => buffer.len(),
             ObjectPayload::Locale { language, country, variant } => {
                 language.len() + country.len() + variant.len()
             }
@@ -2164,6 +2219,9 @@ pub struct DalvikVmState {
     /// `Activity.setContentView` at the VM level (distinct from the
     /// fail-closed pure `framework::dispatch`). Rendered by the system service.
     content_view_id: Option<u32>,
+    activity_title: Option<String>,
+    action_bar_id: Option<u32>,
+    options_menu_invalidated: bool,
     activity_lifecycle: super::framework::FrameworkLifecycleManager,
     static_fields: BTreeMap<u16, u32>,
     named_static_fields: BTreeMap<(String, String), u32>,
@@ -3267,6 +3325,15 @@ pub fn get_framework_superclass(class_desc: &str) -> Option<&'static str> {
         "Ljava/io/InputStream;" | "Ljava/io/OutputStream;" | "Ljava/net/URLConnection;" => Some("Ljava/lang/Object;"),
         "Ljava/io/FileInputStream;" | "Ljava/io/ByteArrayInputStream;" => Some("Ljava/io/InputStream;"),
         "Ljava/io/FileOutputStream;" | "Ljava/io/ByteArrayOutputStream;" => Some("Ljava/io/OutputStream;"),
+        "Ljava/io/Reader;" | "Ljava/io/Writer;" => Some("Ljava/lang/Object;"),
+        "Ljava/io/InputStreamReader;" | "Ljava/io/BufferedReader;" | "Ljava/io/StringReader;" => {
+            Some("Ljava/io/Reader;")
+        }
+        "Ljava/io/FileReader;" => Some("Ljava/io/InputStreamReader;"),
+        "Ljava/io/OutputStreamWriter;" | "Ljava/io/StringWriter;" | "Ljava/io/PrintWriter;" => {
+            Some("Ljava/io/Writer;")
+        }
+        "Ljava/io/FileWriter;" => Some("Ljava/io/OutputStreamWriter;"),
         "Ljava/net/HttpURLConnection;" => Some("Ljava/net/URLConnection;"),
         "Ljava/lang/Number;" => Some("Ljava/lang/Object;"),
         "Ljava/lang/Integer;" | "Ljava/lang/Long;" | "Ljava/lang/Float;" | "Ljava/lang/Double;" | "Ljava/lang/Byte;" | "Ljava/lang/Short;" => Some("Ljava/lang/Number;"),
@@ -3365,6 +3432,39 @@ pub fn class_implements_framework_interface(class_desc: &str, iface_desc: &str) 
                 | "Ljava/util/concurrent/ConcurrentHashMap;"
         ),
         "Landroid/os/Parcelable;" => matches!(class_desc, "Landroid/content/Intent;" | "Landroid/os/Bundle;"),
+        "Ljava/io/Closeable;" | "Ljava/lang/AutoCloseable;" => matches!(
+            class_desc,
+            "Ljava/io/InputStream;"
+                | "Ljava/io/OutputStream;"
+                | "Ljava/io/FileInputStream;"
+                | "Ljava/io/FileOutputStream;"
+                | "Ljava/io/ByteArrayInputStream;"
+                | "Ljava/io/ByteArrayOutputStream;"
+                | "Ljava/io/Reader;"
+                | "Ljava/io/InputStreamReader;"
+                | "Ljava/io/FileReader;"
+                | "Ljava/io/BufferedReader;"
+                | "Ljava/io/StringReader;"
+                | "Ljava/io/Writer;"
+                | "Ljava/io/OutputStreamWriter;"
+                | "Ljava/io/FileWriter;"
+                | "Ljava/io/StringWriter;"
+                | "Ljava/io/PrintWriter;"
+                | "Landroid/database/Cursor;"
+                | "Landroid/database/sqlite/SQLiteDatabase;"
+                | "Landroid/database/sqlite/SQLiteOpenHelper;"
+        ),
+        "Ljava/io/Flushable;" => matches!(
+            class_desc,
+            "Ljava/io/OutputStream;"
+                | "Ljava/io/FileOutputStream;"
+                | "Ljava/io/ByteArrayOutputStream;"
+                | "Ljava/io/Writer;"
+                | "Ljava/io/OutputStreamWriter;"
+                | "Ljava/io/FileWriter;"
+                | "Ljava/io/StringWriter;"
+                | "Ljava/io/PrintWriter;"
+        ),
         _ => false,
     }
 }
@@ -3427,6 +3527,9 @@ impl DalvikVmState {
             objects: Vec::new(),
             next_object_id: 1,
             content_view_id: None,
+            activity_title: None,
+            action_bar_id: None,
+            options_menu_invalidated: false,
             activity_lifecycle: super::framework::FrameworkLifecycleManager::new(),
             static_fields: BTreeMap::new(),
             named_static_fields: BTreeMap::new(),
@@ -4487,6 +4590,11 @@ impl DalvikVmState {
                 marked.insert(app_id);
             }
         }
+        if let Some(ab_id) = self.action_bar_id {
+            if ab_id > 0 && ab_id < self.next_object_id {
+                marked.insert(ab_id);
+            }
+        }
 
         // Traverse fields and stateful payloads of marked objects
         let mut queue: Vec<u32> = marked.iter().copied().collect();
@@ -4520,7 +4628,14 @@ impl DalvikVmState {
                         }
                     }
                     ObjectPayload::SqliteOpenHelper { db_id: Some(id), .. }
-                    | ObjectPayload::ByteArrayOutputStream { conn_id: Some(id), .. } => {
+                    | ObjectPayload::ByteArrayOutputStream { conn_id: Some(id), .. }
+                    | ObjectPayload::PrintWriter { writer_id: Some(id), .. } => {
+                        if *id > 0 && *id < self.next_object_id && marked.insert(*id) {
+                            queue.push(*id);
+                        }
+                    }
+                    ObjectPayload::InputStreamReader { stream_id: id, .. }
+                    | ObjectPayload::BufferedReader { reader_id: id, .. } => {
                         if *id > 0 && *id < self.next_object_id && marked.insert(*id) {
                             queue.push(*id);
                         }
@@ -7396,8 +7511,25 @@ impl DalvikVmState {
                     self.last_return_string = None;
                     Ok(Some(found))
                 }
+                "setTitle" => {
+                    let arg1 = arg_values.get(1).copied().unwrap_or(0);
+                    let is_res_id = self.current_invoke_proto.as_deref() == Some("(I)V");
+                    if is_res_id {
+                        self.activity_title = self.resolve_resource_string(arg1);
+                    } else if arg1 == 0 {
+                        self.activity_title = None;
+                    } else {
+                        let title = self.resolve_view_string_arg(dex, arg_registers, arg_values, 1);
+                        self.activity_title = Some(title);
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(Some(0))
+                }
                 "getTitle" => {
-                    let title = if self.package_name.is_empty() {
+                    let title = if let Some(ref t) = self.activity_title {
+                        t.clone()
+                    } else if self.package_name.is_empty() {
                         String::from("Application")
                     } else {
                         self.package_name.clone()
@@ -7407,9 +7539,377 @@ impl DalvikVmState {
                     self.last_return_string = Some(title);
                     Ok(Some(sid))
                 }
+                "getActionBar" | "getSupportActionBar" => {
+                    let ab_id = match self.action_bar_id {
+                        Some(id) if self.get_object(id).is_ok() => id,
+                        _ => {
+                            let id = self.allocate_object("Landroid/app/ActionBar;")?;
+                            if let Ok(obj) = self.get_object_mut(id) {
+                                obj.set_field(1, 0); // displayHomeAsUpEnabled = false
+                                obj.set_field(2, 0); // title = null
+                                obj.set_field(3, 1); // showing = true
+                            }
+                            self.action_bar_id = Some(id);
+                            id
+                        }
+                    };
+                    self.last_return_value = ab_id;
+                    self.last_return_string = None;
+                    Ok(Some(ab_id))
+                }
+                "invalidateOptionsMenu" | "supportInvalidateOptionsMenu" => {
+                    self.options_menu_invalidated = true;
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(Some(0))
+                }
                 _ => Ok(None),
             },
             _ => Ok(None),
+        }
+    }
+
+    /// Reads one byte from a VM-managed `InputStream` (`ByteArrayInputStream` or `FileInputStream`).
+    fn read_byte_from_input_stream(&mut self, stream_id: u32) -> Result<Option<u8>, DalvikVmError> {
+        if stream_id == 0 {
+            return Err(self.throw_npe(Some("Null InputStream")));
+        }
+        enum StreamKind {
+            ByteArray,
+            File(String, usize),
+        }
+        let kind = match &self.get_object(stream_id)?.payload {
+            ObjectPayload::ByteArrayInputStream { closed, .. } => {
+                if *closed {
+                    return Err(self.throw_exception("Ljava/io/IOException;", Some("Stream closed")));
+                }
+                StreamKind::ByteArray
+            }
+            ObjectPayload::FileInputStream { path, offset, closed } => {
+                if *closed {
+                    return Err(self.throw_exception("Ljava/io/IOException;", Some("Stream closed")));
+                }
+                StreamKind::File(path.clone(), *offset)
+            }
+            _ => {
+                return Err(self.throw_exception("Ljava/io/IOException;", Some("Unsupported InputStream")));
+            }
+        };
+        match kind {
+            StreamKind::ByteArray => {
+                if let ObjectPayload::ByteArrayInputStream { data, offset, .. } = &mut self.get_object_mut(stream_id)?.payload {
+                    if *offset < data.len() {
+                        let b = data[*offset];
+                        *offset += 1;
+                        Ok(Some(b))
+                    } else {
+                        Ok(None)
+                    }
+                } else {
+                    Err(DalvikVmError::InvalidBytecode)
+                }
+            }
+            StreamKind::File(path, offset) => {
+                let caller = self.require_caller_context()?;
+                let data = super::vfs::ANDROID_SANDBOX_FS
+                    .lock()
+                    .open_read_as(&caller, &path)
+                    .map(|d| d.to_vec())
+                    .map_err(|_| self.throw_exception("Ljava/io/IOException;", Some("Read failed")))?;
+                if offset < data.len() {
+                    if let ObjectPayload::FileInputStream { offset: off, .. } = &mut self.get_object_mut(stream_id)?.payload {
+                        *off = offset + 1;
+                    }
+                    Ok(Some(data[offset]))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
+
+    /// Reads one Unicode scalar value from a VM-managed `Reader` (`StringReader`, `InputStreamReader`,
+    /// `FileReader`, or `BufferedReader`).
+    fn read_char_from_reader(&mut self, reader_id: u32) -> Result<Option<char>, DalvikVmError> {
+        if reader_id == 0 {
+            return Err(self.throw_npe(Some("Null Reader")));
+        }
+        enum ReaderKind {
+            StringReader,
+            InputStreamReader(u32),
+            BufferedReader(u32, Option<char>),
+        }
+        let kind = match &self.get_object(reader_id)?.payload {
+            ObjectPayload::StringReader { closed, .. } => {
+                if *closed {
+                    return Err(self.throw_exception("Ljava/io/IOException;", Some("Stream closed")));
+                }
+                ReaderKind::StringReader
+            }
+            ObjectPayload::InputStreamReader { stream_id, closed } => {
+                if *closed {
+                    return Err(self.throw_exception("Ljava/io/IOException;", Some("Stream closed")));
+                }
+                ReaderKind::InputStreamReader(*stream_id)
+            }
+            ObjectPayload::BufferedReader { reader_id: inner, pending_char, closed } => {
+                if *closed {
+                    return Err(self.throw_exception("Ljava/io/IOException;", Some("Stream closed")));
+                }
+                ReaderKind::BufferedReader(*inner, *pending_char)
+            }
+            _ => {
+                return Err(self.throw_exception("Ljava/io/IOException;", Some("Unsupported Reader")));
+            }
+        };
+        match kind {
+            ReaderKind::StringReader => {
+                if let ObjectPayload::StringReader { data, offset, .. } = &mut self.get_object_mut(reader_id)?.payload {
+                    if *offset >= data.len() {
+                        Ok(None)
+                    } else if let Some(ch) = data[*offset..].chars().next() {
+                        *offset += ch.len_utf8();
+                        Ok(Some(ch))
+                    } else {
+                        Ok(None)
+                    }
+                } else {
+                    Err(DalvikVmError::InvalidBytecode)
+                }
+            }
+            ReaderKind::InputStreamReader(stream_id) => {
+                let Some(b0) = self.read_byte_from_input_stream(stream_id)? else {
+                    return Ok(None);
+                };
+                if b0 < 0x80 {
+                    return Ok(Some(b0 as char));
+                }
+                let seq_len = if (b0 & 0xE0) == 0xC0 {
+                    2
+                } else if (b0 & 0xF0) == 0xE0 {
+                    3
+                } else if (b0 & 0xF8) == 0xF0 {
+                    4
+                } else {
+                    return Ok(Some('\u{FFFD}'));
+                };
+                let mut buf = [b0, 0, 0, 0];
+                let mut count = 1;
+                while count < seq_len {
+                    match self.read_byte_from_input_stream(stream_id)? {
+                        Some(b) => {
+                            buf[count] = b;
+                            count += 1;
+                        }
+                        None => return Ok(Some('\u{FFFD}')),
+                    }
+                }
+                Ok(Some(
+                    core::str::from_utf8(&buf[..count])
+                        .ok()
+                        .and_then(|s| s.chars().next())
+                        .unwrap_or('\u{FFFD}'),
+                ))
+            }
+            ReaderKind::BufferedReader(inner, pending) => {
+                if let Some(ch) = pending {
+                    if let ObjectPayload::BufferedReader { pending_char, .. } = &mut self.get_object_mut(reader_id)?.payload {
+                        *pending_char = None;
+                    }
+                    return Ok(Some(ch));
+                }
+                self.read_char_from_reader(inner)
+            }
+        }
+    }
+
+    /// Marks a VM-managed `InputStream` or `Reader` (and any wrapped stream/reader) as closed.
+    fn close_reader_or_stream(&mut self, obj_id: u32) {
+        let mut current = obj_id;
+        for _ in 0..8 {
+            if current == 0 {
+                break;
+            }
+            let next = match self.get_object_mut(current) {
+                Ok(obj) => match &mut obj.payload {
+                    ObjectPayload::ByteArrayInputStream { closed, .. }
+                    | ObjectPayload::FileInputStream { closed, .. }
+                    | ObjectPayload::StringReader { closed, .. } => {
+                        *closed = true;
+                        0
+                    }
+                    ObjectPayload::InputStreamReader { stream_id, closed } => {
+                        *closed = true;
+                        *stream_id
+                    }
+                    ObjectPayload::BufferedReader { reader_id, closed, .. } => {
+                        *closed = true;
+                        *reader_id
+                    }
+                    _ => 0,
+                },
+                Err(_) => 0,
+            };
+            current = next;
+        }
+    }
+
+    /// Flushes a `PrintWriter`'s buffered text into its wrapped `Writer` or `OutputStream` (if any).
+    fn flush_print_writer_buffer(&mut self, receiver_id: u32) -> Result<(), DalvikVmError> {
+        let (writer_id, data) = match &mut self.get_object_mut(receiver_id)?.payload {
+            ObjectPayload::PrintWriter { writer_id, buffer, .. } => {
+                if buffer.is_empty() {
+                    return Ok(());
+                }
+                let taken = core::mem::take(buffer);
+                (*writer_id, taken)
+            }
+            _ => return Err(DalvikVmError::InvalidBytecode),
+        };
+        let Some(target_id) = writer_id else {
+            return Ok(());
+        };
+        enum FlushTarget {
+            StringWriter,
+            PrintWriter,
+            ByteArrayOutputStream,
+            FileOutputStream,
+            Other,
+        }
+        let target = match &self.get_object(target_id)?.payload {
+            ObjectPayload::StringWriter { .. } => FlushTarget::StringWriter,
+            ObjectPayload::PrintWriter { .. } => FlushTarget::PrintWriter,
+            ObjectPayload::ByteArrayOutputStream { .. } => FlushTarget::ByteArrayOutputStream,
+            ObjectPayload::FileOutputStream { .. } => FlushTarget::FileOutputStream,
+            _ => FlushTarget::Other,
+        };
+        match target {
+            FlushTarget::StringWriter => {
+                if let ObjectPayload::StringWriter { buffer, closed } = &mut self.get_object_mut(target_id)?.payload {
+                    if !*closed {
+                        buffer.push_str(&data);
+                    }
+                }
+            }
+            FlushTarget::PrintWriter => {
+                if let ObjectPayload::PrintWriter { buffer, closed, .. } = &mut self.get_object_mut(target_id)?.payload {
+                    if !*closed {
+                        buffer.push_str(&data);
+                    }
+                }
+                self.flush_print_writer_buffer(target_id)?;
+            }
+            FlushTarget::ByteArrayOutputStream => {
+                if let ObjectPayload::ByteArrayOutputStream { buffer, closed, .. } = &mut self.get_object_mut(target_id)?.payload {
+                    if !*closed {
+                        buffer.extend_from_slice(data.as_bytes());
+                    }
+                }
+            }
+            FlushTarget::FileOutputStream => {
+                let (path, bytes, is_closed) = if let ObjectPayload::FileOutputStream { path, buffer, closed } = &mut self.get_object_mut(target_id)?.payload {
+                    if !*closed {
+                        buffer.extend_from_slice(data.as_bytes());
+                    }
+                    (path.clone(), buffer.clone(), *closed)
+                } else {
+                    return Ok(());
+                };
+                if !is_closed {
+                    let caller = self.require_caller_context()?;
+                    if super::vfs::ANDROID_SANDBOX_FS
+                        .lock()
+                        .open_write_as(&caller, &path, &bytes)
+                        .is_err()
+                    {
+                        if let ObjectPayload::PrintWriter { error, .. } = &mut self.get_object_mut(receiver_id)?.payload {
+                            *error = true;
+                        }
+                    }
+                }
+            }
+            FlushTarget::Other => {}
+        }
+        Ok(())
+    }
+
+    /// Formats a `PrintWriter.print(...)` / `println(...)` argument using the active invoke prototype
+    /// when available, falling back to object inspection for direct test calls.
+    fn format_print_writer_arg(
+        &mut self,
+        dex: &DexPackage,
+        arg_registers: &[usize],
+        arg_values: &[u32],
+    ) -> String {
+        let arg1 = arg_values.get(1).copied().unwrap_or(0);
+        match self.current_invoke_proto.as_deref() {
+            Some("(Z)V") => String::from(if arg1 != 0 { "true" } else { "false" }),
+            Some("(C)V") => {
+                let ch = char::from_u32(arg1 & 0xFFFF).unwrap_or('\u{FFFD}');
+                let mut s = String::new();
+                s.push(ch);
+                s
+            }
+            Some("(I)V") => alloc::format!("{}", arg1 as i32),
+            Some("(J)V") => {
+                let hi = arg_values.get(2).copied().unwrap_or(0);
+                let val = ((hi as u64) << 32) | (arg1 as u64);
+                alloc::format!("{}", val as i64)
+            }
+            Some("(F)V") => alloc::format!("{}", f32::from_bits(arg1)),
+            Some("(D)V") => {
+                let hi = arg_values.get(2).copied().unwrap_or(0);
+                let val = f64::from_bits(((hi as u64) << 32) | (arg1 as u64));
+                alloc::format!("{}", val)
+            }
+            Some("([C)V") => {
+                if arg1 == 0 {
+                    String::from("null")
+                } else if let Ok(obj) = self.get_object(arg1) {
+                    if let Some(elems) = &obj.array_elements {
+                        elems
+                            .iter()
+                            .filter_map(|&c| char::from_u32(c & 0xFFFF))
+                            .collect()
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    String::new()
+                }
+            }
+            _ => {
+                if arg1 == 0 {
+                    if let Some(s) = arg_registers
+                        .get(1)
+                        .and_then(|&r| self.string_registers.get(r))
+                        .and_then(|opt| opt.as_ref())
+                    {
+                        s.clone()
+                    } else {
+                        String::from("null")
+                    }
+                } else if let Ok(obj) = self.get_object(arg1) {
+                    if let Some(elems) = &obj.array_elements {
+                        elems
+                            .iter()
+                            .filter_map(|&c| char::from_u32(c & 0xFFFF))
+                            .collect()
+                    } else {
+                        match &obj.payload {
+                            ObjectPayload::String(s) | ObjectPayload::StringBuilder(s) => s.clone(),
+                            ObjectPayload::BoxedInteger(v) => alloc::format!("{}", v),
+                            ObjectPayload::BoxedLong(v) => alloc::format!("{}", v),
+                            ObjectPayload::BoxedBoolean(v) => String::from(if *v { "true" } else { "false" }),
+                            ObjectPayload::BoxedFloat(b) => alloc::format!("{}", f32::from_bits(*b)),
+                            ObjectPayload::BoxedDouble(b) => alloc::format!("{}", f64::from_bits(*b)),
+                            _ => self.resolve_view_string_arg(dex, arg_registers, arg_values, 1),
+                        }
+                    }
+                } else {
+                    alloc::format!("{}", arg1 as i32)
+                }
+            }
         }
     }
 
@@ -17476,6 +17976,36 @@ impl DalvikVmState {
             "java/io/ByteArrayInputStream" => {
                 let receiver_id = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
                 match method_name {
+                    "<init>" => {
+                        let arr_id = arg_values.get(1).copied().unwrap_or(0);
+                        if arr_id == 0 {
+                            return Err(self.throw_npe(Some("Null buffer in ByteArrayInputStream.<init>")));
+                        }
+                        let elems = self
+                            .get_object(arr_id)?
+                            .array_elements
+                            .clone()
+                            .ok_or(DalvikVmError::NullPointerDereference)?;
+                        let (off, len) = if arg_values.len() >= 4 {
+                            (arg_values[2] as usize, arg_values[3] as usize)
+                        } else {
+                            (0, elems.len())
+                        };
+                        if off.saturating_add(len) > elems.len() {
+                            return Err(self.throw_oob(Some("Buffer out of bounds in ByteArrayInputStream.<init>")));
+                        }
+                        let bytes: Vec<u8> = elems[off..off + len].iter().map(|&e| (e & 0xFF) as u8).collect();
+                        if let Ok(obj) = self.get_object_mut(receiver_id) {
+                            obj.payload = ObjectPayload::ByteArrayInputStream {
+                                data: bytes,
+                                offset: 0,
+                                closed: false,
+                            };
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
                     "read" => {
                         let ret = if arg_values.len() == 1 {
                             match &mut self.get_object_mut(receiver_id)?.payload {
@@ -17624,6 +18154,472 @@ impl DalvikVmState {
                         self.last_return_value = 0;
                         self.last_return_string = None;
                         Ok(0)
+                    }
+                    _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+                }
+            }
+            "java/io/StringReader"
+            | "java/io/InputStreamReader"
+            | "java/io/FileReader"
+            | "java/io/BufferedReader" => {
+                let receiver_id = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
+                if receiver_id == 0 {
+                    return Err(self.throw_npe(Some("Null Reader")));
+                }
+                match method_name {
+                    "<init>" => {
+                        match class {
+                            "java/io/StringReader" => {
+                                let arg1 = arg_values.get(1).copied().unwrap_or(0);
+                                if arg1 == 0 {
+                                    return Err(self.throw_npe(Some("Null String in StringReader.<init>")));
+                                }
+                                let data = self.resolve_view_string_arg(dex, arg_registers, arg_values, 1);
+                                if let Ok(obj) = self.get_object_mut(receiver_id) {
+                                    obj.payload = ObjectPayload::StringReader {
+                                        data,
+                                        offset: 0,
+                                        closed: false,
+                                    };
+                                }
+                            }
+                            "java/io/FileReader" => {
+                                let arg1 = arg_values.get(1).copied().unwrap_or(0);
+                                if arg1 == 0 {
+                                    return Err(self.throw_npe(Some("Null path/File in FileReader.<init>")));
+                                }
+                                let path = if let Ok(ObjectPayload::File { path }) = self.get_object(arg1).map(|o| &o.payload) {
+                                    path.clone()
+                                } else {
+                                    self.resolve_view_string_arg(dex, arg_registers, arg_values, 1)
+                                };
+                                let caller = self.require_caller_context()?;
+                                {
+                                    let mut fs = super::vfs::ANDROID_SANDBOX_FS.lock();
+                                    match fs.open_read_as(&caller, &path) {
+                                        Ok(_) => {}
+                                        Err(super::vfs::AndroidFsError::NotFound) => {
+                                            return Err(self.throw_exception("Ljava/io/FileNotFoundException;", Some(&path)));
+                                        }
+                                        Err(super::vfs::AndroidFsError::PermissionDenied) => {
+                                            return Err(DalvikVmError::SecurityViolationForbiddenApi);
+                                        }
+                                        Err(_) => {
+                                            return Err(self.throw_exception("Ljava/io/IOException;", Some("Invalid path")));
+                                        }
+                                    }
+                                }
+                                let fis_id = self.allocate_object("Ljava/io/FileInputStream;")?;
+                                if let Ok(fis_obj) = self.get_object_mut(fis_id) {
+                                    fis_obj.payload = ObjectPayload::FileInputStream {
+                                        path,
+                                        offset: 0,
+                                        closed: false,
+                                    };
+                                }
+                                if let Ok(obj) = self.get_object_mut(receiver_id) {
+                                    obj.payload = ObjectPayload::InputStreamReader {
+                                        stream_id: fis_id,
+                                        closed: false,
+                                    };
+                                }
+                            }
+                            "java/io/InputStreamReader" => {
+                                let stream_id = arg_values.get(1).copied().unwrap_or(0);
+                                if stream_id == 0 {
+                                    return Err(self.throw_npe(Some("Null InputStream in InputStreamReader.<init>")));
+                                }
+                                if let Ok(obj) = self.get_object_mut(receiver_id) {
+                                    obj.payload = ObjectPayload::InputStreamReader {
+                                        stream_id,
+                                        closed: false,
+                                    };
+                                }
+                            }
+                            "java/io/BufferedReader" => {
+                                let inner_id = arg_values.get(1).copied().unwrap_or(0);
+                                if inner_id == 0 {
+                                    return Err(self.throw_npe(Some("Null Reader in BufferedReader.<init>")));
+                                }
+                                if let Ok(obj) = self.get_object_mut(receiver_id) {
+                                    obj.payload = ObjectPayload::BufferedReader {
+                                        reader_id: inner_id,
+                                        pending_char: None,
+                                        closed: false,
+                                    };
+                                }
+                            }
+                            _ => {}
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "read" => {
+                        let ret = if arg_values.len() == 1 {
+                            match self.read_char_from_reader(receiver_id)? {
+                                Some(ch) => (ch as u32) & 0xFFFF,
+                                None => (-1i32) as u32,
+                            }
+                        } else {
+                            let arr_id = arg_values.get(1).copied().unwrap_or(0);
+                            if arr_id == 0 {
+                                return Err(self.throw_npe(Some("Null buffer in Reader.read")));
+                            }
+                            let arr_len = self
+                                .get_object(arr_id)?
+                                .array_elements
+                                .as_ref()
+                                .map(|e| e.len())
+                                .unwrap_or(0);
+                            let (dst_off, req_len) = if arg_values.len() >= 4 {
+                                (arg_values[2] as usize, arg_values[3] as usize)
+                            } else {
+                                (0, arr_len)
+                            };
+                            if dst_off.saturating_add(req_len) > arr_len {
+                                return Err(self.throw_oob(Some("Buffer out of bounds in Reader.read")));
+                            }
+                            if req_len == 0 {
+                                0
+                            } else {
+                                let mut read_chars = Vec::new();
+                                for _ in 0..req_len {
+                                    match self.read_char_from_reader(receiver_id)? {
+                                        Some(ch) => read_chars.push((ch as u32) & 0xFFFF),
+                                        None => break,
+                                    }
+                                }
+                                if read_chars.is_empty() {
+                                    (-1i32) as u32
+                                } else {
+                                    let n = read_chars.len();
+                                    if let Ok(arr_obj) = self.get_object_mut(arr_id) {
+                                        if let Some(elems) = arr_obj.array_elements.as_mut() {
+                                            for (i, &c) in read_chars.iter().enumerate() {
+                                                elems[dst_off + i] = c;
+                                            }
+                                        }
+                                    }
+                                    n as u32
+                                }
+                            }
+                        };
+                        self.last_return_value = ret;
+                        self.last_return_string = None;
+                        Ok(ret)
+                    }
+                    "readLine" if class == "java/io/BufferedReader" => {
+                        let first = self.read_char_from_reader(receiver_id)?;
+                        let Some(mut ch) = first else {
+                            self.last_return_value = 0;
+                            self.last_return_string = None;
+                            return Ok(0);
+                        };
+                        let mut line = String::new();
+                        loop {
+                            if ch == '\n' {
+                                break;
+                            }
+                            if ch == '\r' {
+                                if let Some(next_ch) = self.read_char_from_reader(receiver_id)? {
+                                    if next_ch != '\n' {
+                                        if let Ok(obj) = self.get_object_mut(receiver_id) {
+                                            if let ObjectPayload::BufferedReader { pending_char, .. } = &mut obj.payload {
+                                                *pending_char = Some(next_ch);
+                                            }
+                                        }
+                                    }
+                                }
+                                break;
+                            }
+                            line.push(ch);
+                            match self.read_char_from_reader(receiver_id)? {
+                                Some(next_ch) => ch = next_ch,
+                                None => break,
+                            }
+                        }
+                        let sid = self.allocate_string(&line)?;
+                        self.last_return_value = sid;
+                        self.last_return_string = Some(line);
+                        Ok(sid)
+                    }
+                    "ready" => {
+                        let is_closed = match &self.get_object(receiver_id)?.payload {
+                            ObjectPayload::StringReader { closed, .. }
+                            | ObjectPayload::InputStreamReader { closed, .. }
+                            | ObjectPayload::BufferedReader { closed, .. } => *closed,
+                            _ => false,
+                        };
+                        if is_closed {
+                            return Err(self.throw_exception("Ljava/io/IOException;", Some("Stream closed")));
+                        }
+                        self.last_return_value = 1;
+                        self.last_return_string = None;
+                        Ok(1)
+                    }
+                    "close" => {
+                        self.close_reader_or_stream(receiver_id);
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+                }
+            }
+            "java/io/StringWriter" => {
+                let receiver_id = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
+                if receiver_id == 0 {
+                    return Err(self.throw_npe(Some("Null StringWriter")));
+                }
+                match method_name {
+                    "<init>" => {
+                        if let Ok(obj) = self.get_object_mut(receiver_id) {
+                            obj.payload = ObjectPayload::StringWriter {
+                                buffer: String::new(),
+                                closed: false,
+                            };
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "write" => {
+                        let mut to_append = String::new();
+                        if arg_values.len() == 2 {
+                            let arg1 = arg_values[1];
+                            let is_int_proto = self.current_invoke_proto.as_deref() == Some("(I)V");
+                            let is_str_proto = self.current_invoke_proto.as_deref() == Some("(Ljava/lang/String;)V");
+                            let is_arr_proto = self.current_invoke_proto.as_deref() == Some("([C)V");
+                            if is_int_proto {
+                                to_append.push(char::from_u32(arg1 & 0xFFFF).unwrap_or('\u{FFFD}'));
+                            } else if is_str_proto {
+                                if arg1 == 0 {
+                                    return Err(self.throw_npe(Some("Null String in StringWriter.write")));
+                                }
+                                to_append.push_str(&self.resolve_view_string_arg(dex, arg_registers, arg_values, 1));
+                            } else if is_arr_proto {
+                                if arg1 == 0 {
+                                    return Err(self.throw_npe(Some("Null char[] in StringWriter.write")));
+                                }
+                                if let Some(elems) = &self.get_object(arg1)?.array_elements {
+                                    for &c in elems {
+                                        to_append.push(char::from_u32(c & 0xFFFF).unwrap_or('\u{FFFD}'));
+                                    }
+                                }
+                            } else if arg1 != 0 {
+                                if let Ok(obj) = self.get_object(arg1) {
+                                    if let Some(elems) = &obj.array_elements {
+                                        for &c in elems {
+                                            to_append.push(char::from_u32(c & 0xFFFF).unwrap_or('\u{FFFD}'));
+                                        }
+                                    } else if matches!(obj.payload, ObjectPayload::String(_) | ObjectPayload::StringBuilder(_)) {
+                                        to_append.push_str(&self.resolve_view_string_arg(dex, arg_registers, arg_values, 1));
+                                    } else {
+                                        to_append.push(char::from_u32(arg1 & 0xFFFF).unwrap_or('\u{FFFD}'));
+                                    }
+                                } else {
+                                    to_append.push(char::from_u32(arg1 & 0xFFFF).unwrap_or('\u{FFFD}'));
+                                }
+                            } else {
+                                to_append.push('\0');
+                            }
+                        } else if arg_values.len() >= 4 {
+                            let arg1 = arg_values[1];
+                            let off = arg_values[2] as usize;
+                            let len = arg_values[3] as usize;
+                            if arg1 == 0 {
+                                return Err(self.throw_npe(Some("Null argument in StringWriter.write")));
+                            }
+                            let maybe_elems = self.get_object(arg1)?.array_elements.clone();
+                            if let Some(elems) = maybe_elems {
+                                if off.saturating_add(len) > elems.len() {
+                                    return Err(self.throw_oob(Some("Array bounds out of range in StringWriter.write")));
+                                }
+                                for &c in &elems[off..off + len] {
+                                    to_append.push(char::from_u32(c & 0xFFFF).unwrap_or('\u{FFFD}'));
+                                }
+                            } else {
+                                let s = self.resolve_view_string_arg(dex, arg_registers, arg_values, 1);
+                                let chars: Vec<char> = s.chars().collect();
+                                if off.saturating_add(len) > chars.len() {
+                                    return Err(self.throw_oob(Some("String bounds out of range in StringWriter.write")));
+                                }
+                                for &c in &chars[off..off + len] {
+                                    to_append.push(c);
+                                }
+                            }
+                        }
+                        if let ObjectPayload::StringWriter { buffer, .. } = &mut self.get_object_mut(receiver_id)?.payload {
+                            buffer.push_str(&to_append);
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "append" => {
+                        let to_append = if arg_values.len() >= 4 {
+                            let arg1 = arg_values[1];
+                            let start = arg_values[2] as usize;
+                            let end = arg_values[3] as usize;
+                            let s = if arg1 == 0 {
+                                String::from("null")
+                            } else {
+                                self.resolve_view_string_arg(dex, arg_registers, arg_values, 1)
+                            };
+                            let chars: Vec<char> = s.chars().collect();
+                            if start > end || end > chars.len() {
+                                return Err(self.throw_oob(Some("Bounds out of range in StringWriter.append")));
+                            }
+                            chars[start..end].iter().collect()
+                        } else {
+                            let arg1 = arg_values.get(1).copied().unwrap_or(0);
+                            let is_char_proto = self
+                                .current_invoke_proto
+                                .as_deref()
+                                .is_some_and(|p| p.starts_with("(C)"));
+                            if is_char_proto {
+                                let mut s = String::new();
+                                s.push(char::from_u32(arg1 & 0xFFFF).unwrap_or('\u{FFFD}'));
+                                s
+                            } else if arg1 == 0 {
+                                String::from("null")
+                            } else {
+                                self.resolve_view_string_arg(dex, arg_registers, arg_values, 1)
+                            }
+                        };
+                        if let ObjectPayload::StringWriter { buffer, .. } = &mut self.get_object_mut(receiver_id)?.payload {
+                            buffer.push_str(&to_append);
+                        }
+                        self.last_return_value = receiver_id;
+                        self.last_return_string = None;
+                        Ok(receiver_id)
+                    }
+                    "toString" => {
+                        let s = match &self.get_object(receiver_id)?.payload {
+                            ObjectPayload::StringWriter { buffer, .. } => buffer.clone(),
+                            _ => String::new(),
+                        };
+                        let sid = self.allocate_string(&s)?;
+                        self.last_return_value = sid;
+                        self.last_return_string = Some(s);
+                        Ok(sid)
+                    }
+                    "flush" | "close" => {
+                        if method_name == "close" {
+                            if let ObjectPayload::StringWriter { closed, .. } = &mut self.get_object_mut(receiver_id)?.payload {
+                                *closed = true;
+                            }
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+                }
+            }
+            "java/io/PrintWriter" => {
+                let receiver_id = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
+                if receiver_id == 0 {
+                    return Err(self.throw_npe(Some("Null PrintWriter")));
+                }
+                match method_name {
+                    "<init>" => {
+                        let arg1 = arg_values.get(1).copied().unwrap_or(0);
+                        if arg1 == 0 {
+                            return Err(self.throw_npe(Some("Null target in PrintWriter.<init>")));
+                        }
+                        let auto_flush = arg_values.len() >= 3 && arg_values[2] != 0;
+                        if let Ok(obj) = self.get_object_mut(receiver_id) {
+                            obj.payload = ObjectPayload::PrintWriter {
+                                writer_id: Some(arg1),
+                                buffer: String::new(),
+                                auto_flush,
+                                closed: false,
+                                error: false,
+                            };
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "print" | "println" => {
+                        let is_closed = match &self.get_object(receiver_id)?.payload {
+                            ObjectPayload::PrintWriter { closed, .. } => *closed,
+                            _ => return Err(DalvikVmError::InvalidBytecode),
+                        };
+                        if is_closed {
+                            if let ObjectPayload::PrintWriter { error, .. } = &mut self.get_object_mut(receiver_id)?.payload {
+                                *error = true;
+                            }
+                            self.last_return_value = 0;
+                            self.last_return_string = None;
+                            return Ok(0);
+                        }
+                        let mut text = if arg_values.len() >= 2 {
+                            self.format_print_writer_arg(dex, arg_registers, arg_values)
+                        } else {
+                            String::new()
+                        };
+                        if method_name == "println" {
+                            text.push('\n');
+                        }
+                        let should_flush = match &mut self.get_object_mut(receiver_id)?.payload {
+                            ObjectPayload::PrintWriter { buffer, auto_flush, .. } => {
+                                buffer.push_str(&text);
+                                method_name == "println" && *auto_flush
+                            }
+                            _ => false,
+                        };
+                        if should_flush {
+                            self.flush_print_writer_buffer(receiver_id)?;
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "flush" => {
+                        let is_closed = match &self.get_object(receiver_id)?.payload {
+                            ObjectPayload::PrintWriter { closed, .. } => *closed,
+                            _ => false,
+                        };
+                        if !is_closed {
+                            self.flush_print_writer_buffer(receiver_id)?;
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "close" => {
+                        let is_closed = match &self.get_object(receiver_id)?.payload {
+                            ObjectPayload::PrintWriter { closed, .. } => *closed,
+                            _ => false,
+                        };
+                        if !is_closed {
+                            self.flush_print_writer_buffer(receiver_id)?;
+                            if let ObjectPayload::PrintWriter { closed, .. } = &mut self.get_object_mut(receiver_id)?.payload {
+                                *closed = true;
+                            }
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "checkError" => {
+                        let is_closed = match &self.get_object(receiver_id)?.payload {
+                            ObjectPayload::PrintWriter { closed, .. } => *closed,
+                            _ => false,
+                        };
+                        if !is_closed {
+                            let _ = self.flush_print_writer_buffer(receiver_id);
+                        }
+                        let err = match &self.get_object(receiver_id)?.payload {
+                            ObjectPayload::PrintWriter { error, .. } => u32::from(*error),
+                            _ => 0,
+                        };
+                        self.last_return_value = err;
+                        self.last_return_string = None;
+                        Ok(err)
                     }
                     _ => Err(DalvikVmError::UnsupportedFrameworkApi),
                 }
@@ -20743,11 +21739,25 @@ impl DalvikVmState {
                                         let node = stack.remove(0);
                                         if node.tag == "item" {
                                             let mid = node.get_attr("id").map(|a| a.data_value).unwrap_or(0);
+                                            let title_str = node.get_attr("title").and_then(|attr| {
+                                                if attr.data_type == 0x01 {
+                                                    self.resolve_resource_string(attr.data_value)
+                                                } else {
+                                                    attr.raw_value.clone()
+                                                }
+                                            });
+                                            let title_sid = if let Some(ref ts) = title_str {
+                                                self.allocate_string(ts)?
+                                            } else {
+                                                0
+                                            };
                                             let item_obj = self.allocate_object("Landroid/view/MenuItem;")?;
                                             if let Ok(o) = self.get_object_mut(item_obj) {
                                                 o.set_field(1, mid);
                                                 o.set_field(2, 1); // visible
                                                 o.set_field(3, 1); // enabled
+                                                o.set_field(4, 0); // checked
+                                                o.set_field(5, title_sid);
                                             }
                                             item_ids.push(item_obj);
                                         }
@@ -20771,6 +21781,53 @@ impl DalvikVmState {
                 _ => Err(DalvikVmError::UnsupportedFrameworkApi),
             },
             "android/view/Menu" => match method_name {
+                "add" => {
+                    let menu_id = arg_values.first().copied().unwrap_or(0);
+                    if menu_id == 0 {
+                        return Err(self.throw_npe(Some("Null Menu in Menu.add")));
+                    }
+                    let (group_id, item_id, order, title_idx) = if arg_values.len() >= 5 {
+                        (arg_values[1], arg_values[2], arg_values[3], 4)
+                    } else {
+                        (0, 0, 0, 1)
+                    };
+                    let title_arg = arg_values.get(title_idx).copied().unwrap_or(0);
+                    let is_res_id = self
+                        .current_invoke_proto
+                        .as_deref()
+                        .is_some_and(|p| p.starts_with("(I)") || p.starts_with("(IIII)"));
+                    let title_str = if is_res_id {
+                        self.resolve_resource_string(title_arg)
+                    } else if title_arg == 0 {
+                        None
+                    } else {
+                        Some(self.resolve_view_string_arg(dex, arg_registers, arg_values, title_idx))
+                    };
+                    let title_sid = if let Some(ref ts) = title_str {
+                        self.allocate_string(ts)?
+                    } else {
+                        0
+                    };
+                    let item_obj = self.allocate_object("Landroid/view/MenuItem;")?;
+                    if let Ok(o) = self.get_object_mut(item_obj) {
+                        o.set_field(1, item_id);
+                        o.set_field(2, 1); // visible
+                        o.set_field(3, 1); // enabled
+                        o.set_field(4, 0); // checked
+                        o.set_field(5, title_sid);
+                        o.set_field(6, group_id);
+                        o.set_field(7, order);
+                    }
+                    if let Ok(mobj) = self.get_object_mut(menu_id) {
+                        match &mut mobj.payload {
+                            ObjectPayload::ArrayList(items) => items.push(item_obj),
+                            _ => mobj.payload = ObjectPayload::ArrayList(alloc::vec![item_obj]),
+                        }
+                    }
+                    self.last_return_value = item_obj;
+                    self.last_return_string = None;
+                    Ok(item_obj)
+                }
                 "findItem" => {
                     let menu_id = arg_values.first().copied().unwrap_or(0);
                     let target_id = arg_values.get(1).copied().unwrap_or(0);
@@ -20886,11 +21943,90 @@ impl DalvikVmState {
                     self.last_return_string = None;
                     Ok(en)
                 }
-                "setTitle"
-                | "setTitleCondensed"
+                "setTitle" => {
+                    let receiver_id = arg_values.first().copied().unwrap_or(0);
+                    let arg1 = arg_values.get(1).copied().unwrap_or(0);
+                    let is_res_id = self.current_invoke_proto.as_deref() == Some("(I)Landroid/view/MenuItem;");
+                    let title_str = if is_res_id {
+                        self.resolve_resource_string(arg1)
+                    } else if arg1 == 0 {
+                        None
+                    } else {
+                        Some(self.resolve_view_string_arg(dex, arg_registers, arg_values, 1))
+                    };
+                    let title_sid = if let Some(ref ts) = title_str {
+                        self.allocate_string(ts)?
+                    } else {
+                        0
+                    };
+                    if let Ok(o) = self.get_object_mut(receiver_id) {
+                        o.set_field(5, title_sid);
+                    }
+                    self.last_return_value = receiver_id;
+                    self.last_return_string = None;
+                    Ok(receiver_id)
+                }
+                "getTitle" => {
+                    let receiver_id = arg_values.first().copied().unwrap_or(0);
+                    let title_sid = self
+                        .get_object(receiver_id)
+                        .ok()
+                        .map(|o| o.get_field(5))
+                        .unwrap_or(0);
+                    let title_text = if title_sid != 0 {
+                        self.get_object(title_sid).ok().and_then(|o| match &o.payload {
+                            ObjectPayload::String(s) => Some(s.clone()),
+                            _ => None,
+                        })
+                    } else {
+                        None
+                    };
+                    self.last_return_value = title_sid;
+                    self.last_return_string = title_text;
+                    Ok(title_sid)
+                }
+                "setChecked" => {
+                    let receiver_id = arg_values.first().copied().unwrap_or(0);
+                    let chk = u32::from(arg_values.get(1).copied().unwrap_or(0) != 0);
+                    if let Ok(o) = self.get_object_mut(receiver_id) {
+                        o.set_field(4, chk);
+                    }
+                    self.last_return_value = receiver_id;
+                    self.last_return_string = None;
+                    Ok(receiver_id)
+                }
+                "isChecked" => {
+                    let chk = self
+                        .get_object(arg_values.first().copied().unwrap_or(0))
+                        .ok()
+                        .map(|o| u32::from(o.get_field(4) != 0))
+                        .unwrap_or(0);
+                    self.last_return_value = chk;
+                    self.last_return_string = None;
+                    Ok(chk)
+                }
+                "setCheckable" => {
+                    let receiver_id = arg_values.first().copied().unwrap_or(0);
+                    let chk = u32::from(arg_values.get(1).copied().unwrap_or(0) != 0);
+                    if let Ok(o) = self.get_object_mut(receiver_id) {
+                        o.set_field(8, chk);
+                    }
+                    self.last_return_value = receiver_id;
+                    self.last_return_string = None;
+                    Ok(receiver_id)
+                }
+                "isCheckable" => {
+                    let chk = self
+                        .get_object(arg_values.first().copied().unwrap_or(0))
+                        .ok()
+                        .map(|o| u32::from(o.get_field(8) != 0))
+                        .unwrap_or(0);
+                    self.last_return_value = chk;
+                    self.last_return_string = None;
+                    Ok(chk)
+                }
+                "setTitleCondensed"
                 | "setIcon"
-                | "setChecked"
-                | "setCheckable"
                 | "setOnMenuItemClickListener"
                 | "setActionView"
                 | "setContentDescription"
@@ -20911,6 +22047,96 @@ impl DalvikVmState {
                 }
                 _ => Err(DalvikVmError::UnsupportedFrameworkApi),
             },
+            "android/app/ActionBar" | "androidx/appcompat/app/ActionBar" => {
+                let receiver_id = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
+                if receiver_id == 0 {
+                    return Err(self.throw_npe(Some("Null ActionBar")));
+                }
+                match method_name {
+                    "setDisplayHomeAsUpEnabled" => {
+                        let enabled = u32::from(arg_values.get(1).copied().unwrap_or(0) != 0);
+                        if let Ok(o) = self.get_object_mut(receiver_id) {
+                            o.set_field(1, enabled);
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "setTitle" => {
+                        let arg1 = arg_values.get(1).copied().unwrap_or(0);
+                        let is_res_id = self.current_invoke_proto.as_deref() == Some("(I)V");
+                        let title_str = if is_res_id {
+                            self.resolve_resource_string(arg1)
+                        } else if arg1 == 0 {
+                            None
+                        } else {
+                            Some(self.resolve_view_string_arg(dex, arg_registers, arg_values, 1))
+                        };
+                        let title_sid = if let Some(ref ts) = title_str {
+                            self.allocate_string(ts)?
+                        } else {
+                            0
+                        };
+                        if let Ok(o) = self.get_object_mut(receiver_id) {
+                            o.set_field(2, title_sid);
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "getTitle" => {
+                        let title_sid = self.get_object(receiver_id).ok().map(|o| o.get_field(2)).unwrap_or(0);
+                        let title_text = if title_sid != 0 {
+                            self.get_object(title_sid).ok().and_then(|o| match &o.payload {
+                                ObjectPayload::String(s) => Some(s.clone()),
+                                _ => None,
+                            })
+                        } else {
+                            None
+                        };
+                        self.last_return_value = title_sid;
+                        self.last_return_string = title_text;
+                        Ok(title_sid)
+                    }
+                    "show" => {
+                        if let Ok(o) = self.get_object_mut(receiver_id) {
+                            o.set_field(3, 1);
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "hide" => {
+                        if let Ok(o) = self.get_object_mut(receiver_id) {
+                            o.set_field(3, 0);
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "isShowing" => {
+                        let showing = self
+                            .get_object(receiver_id)
+                            .ok()
+                            .map(|o| u32::from(o.get_field(3) != 0))
+                            .unwrap_or(0);
+                        self.last_return_value = showing;
+                        self.last_return_string = None;
+                        Ok(showing)
+                    }
+                    "setHomeButtonEnabled"
+                    | "setDisplayShowHomeEnabled"
+                    | "setDisplayShowTitleEnabled"
+                    | "setDisplayUseLogoEnabled"
+                    | "setDisplayOptions"
+                    | "setSubtitle" => {
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+                }
+            }
             "android/view/ViewConfiguration" => match method_name {
                 "get" => {
                     let vc_id = self.allocate_object("Landroid/view/ViewConfiguration;")?;
@@ -30546,6 +31772,192 @@ mod tests {
         // Invalid count on restoreToCount(0) throws IllegalArgumentException
         let err_rtc = vm.dispatch_framework_method(&dex, "Landroid/graphics/Canvas;", "restoreToCount", &[0, 1], &[canvas, 0]);
         assert!(matches!(err_rtc, Err(DalvikVmError::UnhandledException(id)) if vm.describe_exception(id).unwrap().0 == "Ljava/lang/IllegalArgumentException;"));
+    }
+
+    #[test]
+    fn java_io_readers_and_buffered_reader_semantics() {
+        let mut vm = DalvikVmState::new();
+        let dex_bytes = create_test_dex("Lorg/interos/Main;", "onCreate", "ok");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+
+        // StringReader: read() char by char, EOF -1, close() -> IOException
+        let sr = vm.allocate_object("Ljava/io/StringReader;").unwrap();
+        let src_str = vm.allocate_string("ab").unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/io/StringReader;", "<init>", &[0, 1], &[sr, src_str]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Ljava/io/StringReader;", "read", &[0], &[sr]).unwrap(), 'a' as u32);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Ljava/io/StringReader;", "read", &[0], &[sr]).unwrap(), 'b' as u32);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Ljava/io/StringReader;", "read", &[0], &[sr]).unwrap(), (-1i32) as u32);
+        vm.dispatch_framework_method(&dex, "Ljava/io/StringReader;", "close", &[0], &[sr]).unwrap();
+        let err_sr = vm.dispatch_framework_method(&dex, "Ljava/io/StringReader;", "read", &[0], &[sr]);
+        assert!(matches!(err_sr, Err(DalvikVmError::UnhandledException(id)) if vm.describe_exception(id).unwrap().0 == "Ljava/io/IOException;"));
+
+        // ByteArrayInputStream -> InputStreamReader -> BufferedReader.readLine()
+        let payload = b"first\r\nsecond\nthird";
+        let arr = vm.allocate_array("[B", payload.len()).unwrap();
+        if let Some(elems) = vm.get_object_mut(arr).unwrap().array_elements.as_mut() {
+            for (i, &b) in payload.iter().enumerate() {
+                elems[i] = b as u32;
+            }
+        }
+        let bais = vm.allocate_object("Ljava/io/ByteArrayInputStream;").unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/io/ByteArrayInputStream;", "<init>", &[0, 1], &[bais, arr]).unwrap();
+        let isr = vm.allocate_object("Ljava/io/InputStreamReader;").unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/io/InputStreamReader;", "<init>", &[0, 1], &[isr, bais]).unwrap();
+        let br = vm.allocate_object("Ljava/io/BufferedReader;").unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/io/BufferedReader;", "<init>", &[0, 1], &[br, isr]).unwrap();
+
+        let l1 = vm.dispatch_framework_method(&dex, "Ljava/io/BufferedReader;", "readLine", &[0], &[br]).unwrap();
+        assert_ne!(l1, 0);
+        assert_eq!(vm.last_return_string.as_deref(), Some("first"));
+        let _l2 = vm.dispatch_framework_method(&dex, "Ljava/io/BufferedReader;", "readLine", &[0], &[br]).unwrap();
+        assert_eq!(vm.last_return_string.as_deref(), Some("second"));
+        let _l3 = vm.dispatch_framework_method(&dex, "Ljava/io/BufferedReader;", "readLine", &[0], &[br]).unwrap();
+        assert_eq!(vm.last_return_string.as_deref(), Some("third"));
+        let l4 = vm.dispatch_framework_method(&dex, "Ljava/io/BufferedReader;", "readLine", &[0], &[br]).unwrap();
+        assert_eq!(l4, 0);
+        assert_eq!(vm.last_return_string, None);
+
+        vm.dispatch_framework_method(&dex, "Ljava/io/BufferedReader;", "close", &[0], &[br]).unwrap();
+        let err_br = vm.dispatch_framework_method(&dex, "Ljava/io/BufferedReader;", "readLine", &[0], &[br]);
+        assert!(matches!(err_br, Err(DalvikVmError::UnhandledException(id)) if vm.describe_exception(id).unwrap().0 == "Ljava/io/IOException;"));
+
+        // Negative null checks
+        let bad_isr = vm.allocate_object("Ljava/io/InputStreamReader;").unwrap();
+        let err_isr_null = vm.dispatch_framework_method(&dex, "Ljava/io/InputStreamReader;", "<init>", &[0, 1], &[bad_isr, 0]);
+        assert!(matches!(err_isr_null, Err(DalvikVmError::UnhandledException(id)) if vm.describe_exception(id).unwrap().0 == "Ljava/lang/NullPointerException;"));
+
+        let bad_br = vm.allocate_object("Ljava/io/BufferedReader;").unwrap();
+        let err_br_null = vm.dispatch_framework_method(&dex, "Ljava/io/BufferedReader;", "<init>", &[0, 1], &[bad_br, 0]);
+        assert!(matches!(err_br_null, Err(DalvikVmError::UnhandledException(id)) if vm.describe_exception(id).unwrap().0 == "Ljava/lang/NullPointerException;"));
+    }
+
+    #[test]
+    fn java_io_string_writer_and_print_writer_semantics() {
+        let mut vm = DalvikVmState::new();
+        let dex_bytes = create_test_dex("Lorg/interos/Main;", "onCreate", "ok");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+
+        let sw = vm.allocate_object("Ljava/io/StringWriter;").unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/io/StringWriter;", "<init>", &[0], &[sw]).unwrap();
+        let s1 = vm.allocate_string("hi ").unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/io/StringWriter;", "write", &[0, 1], &[sw, s1]).unwrap();
+        vm.current_invoke_proto = Some(String::from("(I)V"));
+        vm.dispatch_framework_method(&dex, "Ljava/io/StringWriter;", "write", &[0, 1], &[sw, '!' as u32]).unwrap();
+        vm.current_invoke_proto = None;
+        vm.dispatch_framework_method(&dex, "Ljava/io/StringWriter;", "toString", &[0], &[sw]).unwrap();
+        assert_eq!(vm.last_return_string.as_deref(), Some("hi !"));
+
+        // PrintWriter wrapping StringWriter with autoFlush = false, then flush() and close()
+        let sw2 = vm.allocate_object("Ljava/io/StringWriter;").unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/io/StringWriter;", "<init>", &[0], &[sw2]).unwrap();
+        let pw = vm.allocate_object("Ljava/io/PrintWriter;").unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/io/PrintWriter;", "<init>", &[0, 1, 2], &[pw, sw2, 0]).unwrap();
+        let hello = vm.allocate_string("num=").unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/io/PrintWriter;", "print", &[0, 1], &[pw, hello]).unwrap();
+        vm.current_invoke_proto = Some(String::from("(I)V"));
+        vm.dispatch_framework_method(&dex, "Ljava/io/PrintWriter;", "println", &[0, 1], &[pw, 42]).unwrap();
+        vm.current_invoke_proto = None;
+        // Not flushed yet because autoFlush=false
+        vm.dispatch_framework_method(&dex, "Ljava/io/StringWriter;", "toString", &[0], &[sw2]).unwrap();
+        assert_eq!(vm.last_return_string.as_deref(), Some(""));
+
+        vm.dispatch_framework_method(&dex, "Ljava/io/PrintWriter;", "flush", &[0], &[pw]).unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/io/StringWriter;", "toString", &[0], &[sw2]).unwrap();
+        assert_eq!(vm.last_return_string.as_deref(), Some("num=42\n"));
+
+        vm.dispatch_framework_method(&dex, "Ljava/io/PrintWriter;", "close", &[0], &[pw]).unwrap();
+        // Writing after close sets checkError() == 1
+        vm.dispatch_framework_method(&dex, "Ljava/io/PrintWriter;", "println", &[0], &[pw]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Ljava/io/PrintWriter;", "checkError", &[0], &[pw]).unwrap(), 1);
+
+        // Null target throws NullPointerException
+        let bad_pw = vm.allocate_object("Ljava/io/PrintWriter;").unwrap();
+        let err_pw = vm.dispatch_framework_method(&dex, "Ljava/io/PrintWriter;", "<init>", &[0, 1], &[bad_pw, 0]);
+        assert!(matches!(err_pw, Err(DalvikVmError::UnhandledException(id)) if vm.describe_exception(id).unwrap().0 == "Ljava/lang/NullPointerException;"));
+    }
+
+    #[test]
+    fn activity_action_bar_and_title_semantics() {
+        let mut vm = DalvikVmState::new();
+        vm.package_name = String::from("org.interos.sample");
+        let dex_bytes = create_test_dex("Lorg/interos/Main;", "onCreate", "ok");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+        let act = vm.allocate_object("Landroid/app/Activity;").unwrap();
+
+        // Default getTitle falls back to package_name
+        vm.dispatch_framework_method(&dex, "Landroid/app/Activity;", "getTitle", &[0], &[act]).unwrap();
+        assert_eq!(vm.last_return_string.as_deref(), Some("org.interos.sample"));
+
+        // setTitle updates getTitle
+        let new_title = vm.allocate_string("Settings").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/app/Activity;", "setTitle", &[0, 1], &[act, new_title]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/app/Activity;", "getTitle", &[0], &[act]).unwrap();
+        assert_eq!(vm.last_return_string.as_deref(), Some("Settings"));
+
+        // getActionBar returns stable ActionBar
+        let ab1 = vm.dispatch_framework_method(&dex, "Landroid/app/Activity;", "getActionBar", &[0], &[act]).unwrap();
+        let ab2 = vm.dispatch_framework_method(&dex, "Landroid/app/Activity;", "getActionBar", &[0], &[act]).unwrap();
+        assert_ne!(ab1, 0);
+        assert_eq!(ab1, ab2);
+
+        vm.dispatch_framework_method(&dex, "Landroid/app/ActionBar;", "setDisplayHomeAsUpEnabled", &[0, 1], &[ab1, 1]).unwrap();
+        let ab_title = vm.allocate_string("Details").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/app/ActionBar;", "setTitle", &[0, 1], &[ab1, ab_title]).unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/app/ActionBar;", "getTitle", &[0], &[ab1]).unwrap();
+        assert_eq!(vm.last_return_string.as_deref(), Some("Details"));
+
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/app/ActionBar;", "isShowing", &[0], &[ab1]).unwrap(), 1);
+        vm.dispatch_framework_method(&dex, "Landroid/app/ActionBar;", "hide", &[0], &[ab1]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/app/ActionBar;", "isShowing", &[0], &[ab1]).unwrap(), 0);
+        vm.dispatch_framework_method(&dex, "Landroid/app/ActionBar;", "show", &[0], &[ab1]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/app/ActionBar;", "isShowing", &[0], &[ab1]).unwrap(), 1);
+
+        assert!(!vm.options_menu_invalidated);
+        vm.dispatch_framework_method(&dex, "Landroid/app/Activity;", "invalidateOptionsMenu", &[0], &[act]).unwrap();
+        assert!(vm.options_menu_invalidated);
+
+        // Null ActionBar receiver throws NullPointerException
+        let err_ab = vm.dispatch_framework_method(&dex, "Landroid/app/ActionBar;", "setDisplayHomeAsUpEnabled", &[0, 1], &[0, 1]);
+        assert!(matches!(err_ab, Err(DalvikVmError::UnhandledException(id)) if vm.describe_exception(id).unwrap().0 == "Ljava/lang/NullPointerException;"));
+    }
+
+    #[test]
+    fn menu_menu_item_and_menu_inflater_semantics() {
+        let mut vm = DalvikVmState::new();
+        let dex_bytes = create_test_dex("Lorg/interos/Main;", "onCreate", "ok");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+
+        let menu = vm.allocate_object("Landroid/view/Menu;").unwrap();
+        let inflater = vm.allocate_object("Landroid/view/MenuInflater;").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/view/MenuInflater;", "<init>", &[0], &[inflater]).unwrap();
+        // Missing menu resource ID safely no-ops
+        vm.dispatch_framework_method(&dex, "Landroid/view/MenuInflater;", "inflate", &[0, 1, 2], &[inflater, 0x7F080001, menu]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/view/Menu;", "size", &[0], &[menu]).unwrap(), 0);
+
+        let t1 = vm.allocate_string("Refresh").unwrap();
+        let item1 = vm.dispatch_framework_method(&dex, "Landroid/view/Menu;", "add", &[0, 1, 2, 3, 4], &[menu, 0, 101, 1, t1]).unwrap();
+        assert_ne!(item1, 0);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/view/Menu;", "size", &[0], &[menu]).unwrap(), 1);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/view/Menu;", "getItem", &[0, 1], &[menu, 0]).unwrap(), item1);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/view/Menu;", "findItem", &[0, 1], &[menu, 101]).unwrap(), item1);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/view/Menu;", "findItem", &[0, 1], &[menu, 999]).unwrap(), 0);
+
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/view/MenuItem;", "getItemId", &[0], &[item1]).unwrap(), 101);
+        vm.dispatch_framework_method(&dex, "Landroid/view/MenuItem;", "getTitle", &[0], &[item1]).unwrap();
+        assert_eq!(vm.last_return_string.as_deref(), Some("Refresh"));
+
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/view/MenuItem;", "isChecked", &[0], &[item1]).unwrap(), 0);
+        vm.dispatch_framework_method(&dex, "Landroid/view/MenuItem;", "setChecked", &[0, 1], &[item1, 1]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/view/MenuItem;", "isChecked", &[0], &[item1]).unwrap(), 1);
+
+        vm.dispatch_framework_method(&dex, "Landroid/view/MenuItem;", "setVisible", &[0, 1], &[item1, 0]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/view/MenuItem;", "isVisible", &[0], &[item1]).unwrap(), 0);
+        vm.dispatch_framework_method(&dex, "Landroid/view/MenuItem;", "setEnabled", &[0, 1], &[item1, 0]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/view/MenuItem;", "isEnabled", &[0], &[item1]).unwrap(), 0);
+
+        // Null Menu.add throws NullPointerException
+        let err_menu = vm.dispatch_framework_method(&dex, "Landroid/view/Menu;", "add", &[0, 1], &[0, t1]);
+        assert!(matches!(err_menu, Err(DalvikVmError::UnhandledException(id)) if vm.describe_exception(id).unwrap().0 == "Ljava/lang/NullPointerException;"));
     }
 }
 

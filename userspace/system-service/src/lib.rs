@@ -1845,9 +1845,21 @@ pub fn run_acr_app_runtime() -> ! {
                                         let _ = std::log("[acr-app-runtime] STATE: ActivityResumed");
                                     }
                                     Err(err) => {
+                                        let unsupported = inst.vm.last_unsupported_api().map(|u| {
+                                            alloc::format!(
+                                                " unsupported={}.{}({}) from {}.{}@{}",
+                                                u.api_class, u.api_method, u.api_proto,
+                                                u.caller_class, u.caller_method, u.instruction_offset
+                                            )
+                                        }).unwrap_or_default();
+                                        let trace = inst.vm.last_exception_trace().first()
+                                            .map(|t| alloc::format!(" trace={}", t))
+                                            .unwrap_or_default();
                                         let _ = std::log(&alloc::format!(
-                                            "[acr-app-runtime] STATE: Failed(OnCreateFailed) - {:?}",
-                                            err
+                                            "[acr-app-runtime] STATE: Failed(OnCreateFailed) - {:?}{}{}",
+                                            err,
+                                            unsupported,
+                                            trace
                                         ));
                                         continue;
                                     }
