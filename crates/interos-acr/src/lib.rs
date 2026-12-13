@@ -17,3 +17,5 @@ pub mod vfs;
 pub mod bridge;
 pub mod draw;
 pub mod manager;
+pub mod collections;
+pub mod java_text;
