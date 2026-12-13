@@ -2195,6 +2195,8 @@ pub const DEFAULT_HEAP_MAX_BYTES: usize = 16 * 1024 * 1024; // 16 MB default quo
 pub const MAX_HEAP_CEILING_BYTES: usize = 64 * 1024 * 1024; // 64 MB maximum ceiling
 pub const MAX_REGISTERS_LIMIT: usize = 2048;
 /// Reserved DalvikObject field slots for VM-managed View properties.
+const FIELD_VIEW_SHOW_SOFT_INPUT_ON_FOCUS: u16 = 0xFF95;
+const FIELD_VIEW_IMPORTANT_FOR_AUTOFILL: u16 = 0xFF96;
 const FIELD_VIEW_OVER_SCROLL_MODE: u16 = 0xFF97;
 const FIELD_VIEW_TOUCH_LISTENER: u16 = 0xFF98;
 const FIELD_VIEW_FOCUS_LISTENER: u16 = 0xFF99;
@@ -6987,6 +6989,35 @@ impl DalvikVmState {
                     self.last_return_string = None;
                     Ok(Some(bits))
                 }
+                "setShowSoftInputOnFocus" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in TextView.setShowSoftInputOnFocus")));
+                    }
+                    let show = arg_values.get(1).copied().unwrap_or(0) != 0;
+                    if let Ok(obj) = self.get_object_mut(receiver) {
+                        // Store as (1 + bool) so unset (0) defaults to true (1).
+                        obj.set_field(FIELD_VIEW_SHOW_SOFT_INPUT_ON_FOCUS, if show { 2 } else { 1 });
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(Some(0))
+                }
+                "getShowSoftInputOnFocus" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in TextView.getShowSoftInputOnFocus")));
+                    }
+                    let show = self
+                        .get_object(receiver)
+                        .ok()
+                        .map(|o| match o.get_field(FIELD_VIEW_SHOW_SOFT_INPUT_ON_FOCUS) {
+                            1 => 0u32,
+                            _ => 1u32,
+                        })
+                        .unwrap_or(1);
+                    self.last_return_value = show;
+                    self.last_return_string = None;
+                    Ok(Some(show))
+                }
                 "setRawInputType" | "setInputType" => {
                     if receiver == 0 {
                         return Err(self.throw_npe(Some("Null receiver in TextView.setInputType")));
@@ -8079,6 +8110,8 @@ impl DalvikVmState {
                 | "setFocusableInTouchMode"
                 | "setOverScrollMode"
                 | "getOverScrollMode"
+                | "setImportantForAutofill"
+                | "getImportantForAutofill"
                 | "setScrollContainer"
                 | "setAccessibilityDelegate"
                 | "setActivated"
@@ -8158,6 +8191,27 @@ impl DalvikVmState {
                 | "layout"
                 | "forceLayout" => {
                     match method_name {
+                        "setImportantForAutofill" => {
+                            let mode = arg_values.get(1).copied().unwrap_or(0);
+                            if receiver != 0 {
+                                if let Ok(o) = self.get_object_mut(receiver) {
+                                    o.set_field(FIELD_VIEW_IMPORTANT_FOR_AUTOFILL, mode);
+                                }
+                            }
+                            self.last_return_value = 0;
+                            self.last_return_string = None;
+                            Ok(Some(0))
+                        }
+                        "getImportantForAutofill" => {
+                            let mode = self
+                                .get_object(receiver)
+                                .ok()
+                                .map(|o| o.get_field(FIELD_VIEW_IMPORTANT_FOR_AUTOFILL))
+                                .unwrap_or(0);
+                            self.last_return_value = mode;
+                            self.last_return_string = None;
+                            Ok(Some(mode))
+                        }
                         "setOverScrollMode" => {
                             let mode = arg_values.get(1).copied().unwrap_or(0);
                             if receiver != 0 {
@@ -9032,9 +9086,12 @@ impl DalvikVmState {
                                     host,
                                     out_ids,
                                 )?;
-                                if let Some(id_attr) = elem.get_attr("id") {
+                                if let Some(id_attr) = elem
+                                    .get_attr("id")
+                                    .or_else(|| elem.attributes.values().find(|a| a.resource_id == 0x0101_00d0))
+                                {
                                     if id_attr.data_value != 0 {
-                                        if let Some(&first_id) = out_ids.get(start_len) {
+                                        if let Ok(first_id) = out_ids.get(start_len).copied().ok_or(()) {
                                             if let Ok(obj) = self.get_object_mut(first_id) {
                                                 obj.set_field(FIELD_VIEW_HAS_ID, 1);
                                                 obj.set_field(FIELD_VIEW_ID, id_attr.data_value);
@@ -9240,7 +9297,10 @@ impl DalvikVmState {
                     *cur_text = text;
                 }
             }
-            if let Some(id_attr) = elem.get_attr("id") {
+            if let Some(id_attr) = elem
+                .get_attr("id")
+                .or_else(|| elem.attributes.values().find(|a| a.resource_id == 0x0101_00d0))
+            {
                 if id_attr.data_value != 0 {
                     obj.set_field(FIELD_VIEW_HAS_ID, 1);
                     obj.set_field(FIELD_VIEW_ID, id_attr.data_value);
@@ -34893,6 +34953,9 @@ mod tests {
         assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/widget/EditText;", "isTextSelectable", &[0], &[ed]).unwrap(), 0);
         vm.dispatch_framework_method(&dex, "Landroid/widget/EditText;", "setTextIsSelectable", &[0, 1], &[ed, 1]).unwrap();
         assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/widget/EditText;", "isTextSelectable", &[0], &[ed]).unwrap(), 1);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/widget/EditText;", "getShowSoftInputOnFocus", &[0], &[ed]).unwrap(), 1);
+        vm.dispatch_framework_method(&dex, "Landroid/widget/EditText;", "setShowSoftInputOnFocus", &[0, 1], &[ed, 0]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/widget/EditText;", "getShowSoftInputOnFocus", &[0], &[ed]).unwrap(), 0);
         let txt = vm.allocate_string("hello").unwrap();
         vm.dispatch_framework_method(&dex, "Landroid/widget/EditText;", "setText", &[0, 1], &[ed, txt]).unwrap();
         assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/widget/EditText;", "length", &[0], &[ed]).unwrap(), 5);
@@ -35264,6 +35327,24 @@ mod tests {
         vm.dispatch_framework_method(&dex, "Landroid/view/View;", "setOverScrollMode", &[0, 1], &[view, 2]).unwrap();
         assert_eq!(
             vm.dispatch_framework_method(&dex, "Landroid/view/View;", "getOverScrollMode", &[0], &[view]).unwrap(),
+            2
+        );
+    }
+
+    #[test]
+    fn view_important_for_autofill_persists_state() {
+        let mut vm = DalvikVmState::new();
+        let dex_bytes = create_test_dex("Lorg/interos/Test;", "run", "ok");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+
+        let view = vm.allocate_object("Landroid/view/View;").unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/view/View;", "getImportantForAutofill", &[0], &[view]).unwrap(),
+            0
+        );
+        vm.dispatch_framework_method(&dex, "Landroid/view/View;", "setImportantForAutofill", &[0, 1], &[view, 2]).unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/view/View;", "getImportantForAutofill", &[0], &[view]).unwrap(),
             2
         );
     }
