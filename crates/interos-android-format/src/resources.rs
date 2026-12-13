@@ -1035,6 +1035,28 @@ mod tests {
     }
 
     #[test]
+    fn test_resources_arsc_generation_with_layout_resource() {
+        let arsc_data = create_test_resources_arsc_with_layouts(
+            "org.example.layoutapp",
+            &[("app_name", "Layout App")],
+            &[],
+            &[("main", "res/layout/main.xml")],
+        );
+
+        let table = ResourceTable::parse(&arsc_data).expect("parse layout resource table");
+        assert_eq!(
+            table.get_string(0x7F03_0000),
+            Some("res/layout/main.xml"),
+            "a layout entry must resolve through the layout type ID"
+        );
+        assert_eq!(
+            table.get_string(0x7F04_0000),
+            Some("Layout App"),
+            "adding a layout type must not shift the existing string type"
+        );
+    }
+
+    #[test]
     fn test_resources_arsc_bounds_and_error_handling() {
         assert_eq!(
             ResourceTable::parse(&[]).unwrap_err(),

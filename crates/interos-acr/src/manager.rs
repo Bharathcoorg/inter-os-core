@@ -11,7 +11,9 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use interos_android_format::apk::{is_valid_package_name, AcrAuditStatus, ApkPackage, ZipArchive};
+use interos_android_format::apk::{
+    is_valid_package_name, AcrAuditStatus, ApkError, ApkPackage, ZipArchive,
+};
 use interos_android_format::dex::{compute_adler32, DexError, DexPackage};
 use interos_android_format::manifest::AndroidManifest;
 use interos_android_format::resources::ResourceTable;
@@ -1175,28 +1177,51 @@ fn extract_apk_runtime_resources_with_limits(
 ) -> Result<AcrRuntimeResources, AcrError> {
     let zip = ZipArchive::parse(apk_bytes).map_err(|_| AcrError::ApkParseFailed)?;
     let mut layout_xmls = BTreeMap::new();
-    let mut xml_file_count = 0usize;
-    let mut total_bytes = 0usize;
+    let mut xml_entries = Vec::new();
+    let mut resource_table_entry = None;
+    let mut declared_total_bytes = 0usize;
 
+    // Preflight the complete retained resource set before inflating any
+    // member. The archive parser requires every produced size to equal the
+    // central-directory declaration, so these declared sizes bound the final
+    // retained bytes; checking them together also prevents the sum of
+    // individually valid members from exceeding the process budget.
     for entry in &zip.entries {
-        if !entry.name.starts_with("res/") || !entry.name.ends_with(".xml") {
-            continue;
+        if entry.name.starts_with("res/") && entry.name.ends_with(".xml") {
+            if xml_entries.len() >= max_files {
+                return Err(AcrError::ResourceBudgetExceeded);
+            }
+            let declared = entry.uncompressed_size as usize;
+            if declared > max_member_bytes {
+                return Err(AcrError::ResourceBudgetExceeded);
+            }
+            declared_total_bytes = declared_total_bytes
+                .checked_add(declared)
+                .ok_or(AcrError::ResourceBudgetExceeded)?;
+            xml_entries.push(entry);
+        } else if entry.name == "resources.arsc" {
+            let declared = entry.uncompressed_size as usize;
+            if declared > MAX_APK_RUNTIME_RESOURCE_TABLE_BYTES || declared > max_total_bytes {
+                return Err(AcrError::ResourceBudgetExceeded);
+            }
+            declared_total_bytes = declared_total_bytes
+                .checked_add(declared)
+                .ok_or(AcrError::ResourceBudgetExceeded)?;
+            resource_table_entry = Some(entry);
         }
-        xml_file_count = xml_file_count
-            .checked_add(1)
-            .ok_or(AcrError::ResourceBudgetExceeded)?;
-        if xml_file_count > max_files {
-            return Err(AcrError::ResourceBudgetExceeded);
-        }
-        // The central-directory size is checked before inflation so an
-        // oversized member cannot consume the process heap merely to be
-        // rejected afterwards.
-        if entry.uncompressed_size as usize > max_member_bytes {
-            return Err(AcrError::ResourceBudgetExceeded);
-        }
+    }
+    if declared_total_bytes > max_total_bytes {
+        return Err(AcrError::ResourceBudgetExceeded);
+    }
+
+    let mut total_bytes = 0usize;
+    for entry in xml_entries {
         let bytes = zip
-            .extract_file(&entry.name)
-            .map_err(|_| AcrError::ApkParseFailed)?;
+            .extract_file_with_limit(&entry.name, max_member_bytes)
+            .map_err(|error| match error {
+                ApkError::MemberTooLarge { .. } => AcrError::ResourceBudgetExceeded,
+                _ => AcrError::ApkParseFailed,
+            })?;
         if bytes.len() > max_member_bytes {
             return Err(AcrError::ResourceBudgetExceeded);
         }
@@ -1209,23 +1234,15 @@ fn extract_apk_runtime_resources_with_limits(
         layout_xmls.insert(entry.name.clone(), bytes);
     }
 
-    let (resource_table, style_bags) = if let Some(entry) = zip
-        .entries
-        .iter()
-        .find(|entry| entry.name == "resources.arsc")
-    {
-        // Refuse an oversized table from its declared size before inflating
-        // it. The table limit and the process aggregate limit are independent:
-        // either one can make this artifact unsafe for the target process.
-        if entry.uncompressed_size as usize > MAX_APK_RUNTIME_RESOURCE_TABLE_BYTES
-            || entry.uncompressed_size as usize > max_total_bytes
-        {
-            return Err(AcrError::ResourceBudgetExceeded);
-        }
+    let (resource_table, style_bags) = if let Some(entry) = resource_table_entry {
+        let table_limit = core::cmp::min(MAX_APK_RUNTIME_RESOURCE_TABLE_BYTES, max_total_bytes);
         let arsc = zip
-            .extract_file("resources.arsc")
-            .map_err(|_| AcrError::ApkParseFailed)?;
-        if arsc.len() > MAX_APK_RUNTIME_RESOURCE_TABLE_BYTES || arsc.len() > max_total_bytes {
+            .extract_file_with_limit(&entry.name, table_limit)
+            .map_err(|error| match error {
+                ApkError::MemberTooLarge { .. } => AcrError::ResourceBudgetExceeded,
+                _ => AcrError::ApkParseFailed,
+            })?;
+        if arsc.len() > table_limit {
             return Err(AcrError::ResourceBudgetExceeded);
         }
         total_bytes = total_bytes
@@ -6397,6 +6414,50 @@ mod tests {
             Some(AcrError::ResourceBudgetExceeded),
             "a resource set over the aggregate-byte budget must be refused",
         );
+    }
+
+    #[test]
+    fn runtime_resource_preflight_counts_the_table_and_xml_in_one_aggregate_budget() {
+        use interos_android_format::apk::create_test_apk_with_members;
+
+        let arsc = interos_android_format::resources::create_test_resources_arsc(
+            "org.interos.resourcebudget",
+            &[("app_name", "Budget")],
+            &[],
+        );
+        let layout = b"layout";
+        let apk = create_test_apk_with_members(
+            "org.interos.resourcebudget",
+            &[],
+            &[
+                ("resources.arsc", arsc.as_slice()),
+                ("res/layout/main.xml", layout.as_slice()),
+            ],
+            Some(".MainActivity"),
+        );
+        let exact_total = arsc.len() + layout.len();
+
+        assert_eq!(
+            extract_apk_runtime_resources_with_limits(
+                &apk,
+                8,
+                exact_total,
+                arsc.len(),
+            )
+            .err(),
+            Some(AcrError::ResourceBudgetExceeded),
+            "a budget that fits only the table must not silently omit the XML",
+        );
+
+        let resources = extract_apk_runtime_resources_with_limits(
+            &apk,
+            8,
+            exact_total,
+            exact_total,
+        )
+        .expect("the exact aggregate budget retains the complete resource set");
+        assert!(resources.has_resource_table());
+        assert_eq!(resources.layout_xml_count(), 1);
     }
 
     #[test]

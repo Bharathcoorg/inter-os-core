@@ -1610,6 +1610,12 @@ def audit_apk(
             ],
         },
         "invoked_external_methods": {
+            # The live runtime scanner recognizes a class and method name, not
+            # an overload's exact parameter/return descriptor. Keep this
+            # granularity explicit so a coarse name match is never reported as
+            # proof that the invoked prototype is implemented correctly.
+            "matching_granularity": "class_and_method_name_only",
+            "prototype_behavior_verified": False,
             "total_invoked_call_sites": total_invoked_call_sites,
             "unique_invoked_signatures": len(all_invoked_method_counts),
             "external_invoked_signatures": external_invoked_sigs,
@@ -1727,9 +1733,12 @@ def audit_targets(
             "implemented_framework_method_count": sum(
                 len(v) for v in baseline.get("implemented_methods", {}).values()
             ),
+            "implemented_method_matching_granularity": "class_and_method_name_only",
             "subsystems": baseline["subsystems"],
         },
         "corpus_summary": {
+            "method_matching_granularity": "class_and_method_name_only",
+            "prototype_behavior_verified": False,
             "apks_audited": len(reports),
             "apks_failed": len(errors),
             "apks_with_native_libs": apks_with_native,
@@ -1737,7 +1746,9 @@ def audit_targets(
             "compatibility_note": (
                 "Opcode presence alone does NOT imply API/runtime compatibility: "
                 "missing AOSP/open classes, unimplemented method signatures, native .so "
-                "ABIs, and proprietary GMS/Play dependencies still block execution."
+                "ABIs, and proprietary GMS/Play dependencies still block execution. "
+                "Invoked-method coverage is a class+method-name proxy and does not "
+                "verify overload prototypes or Java behavior."
             ),
             "unimplemented_opcodes_total": dict(corpus_unimpl_ops.most_common()),
             "top_missing_open_packages": [
@@ -1786,7 +1797,8 @@ def format_human_report(result: Dict[str, Any]) -> str:
         f"ACR baseline ({base['source_mode']}): "
         f"{base['implemented_opcode_count']} DEX opcodes, "
         f"{base['implemented_framework_class_count']} framework classes, "
-        f"{base.get('implemented_framework_method_count', 0)} framework method handlers"
+        f"{base.get('implemented_framework_method_count', 0)} framework method-name handlers "
+        f"(prototype-insensitive scan)"
     )
     cs = result["corpus_summary"]
     lines.append(
@@ -1797,7 +1809,8 @@ def format_human_report(result: Dict[str, Any]) -> str:
     lines.append(
         "Note: Opcode presence alone does NOT imply API/runtime compatibility "
         "(missing AOSP/open classes, unimplemented method signatures, native .so ABIs, "
-        "and GMS/Play dependencies still block execution)."
+        "and GMS/Play dependencies still block execution). Invoked-method coverage is "
+        "a class+method-name proxy; exact overload/prototype behavior is not proven."
     )
     lines.append("")
 
@@ -1870,15 +1883,17 @@ def format_human_report(result: Dict[str, Any]) -> str:
         )
         if inv:
             lines.append(
-                f"  Invoked AOSP/Open methods: "
+                f"  Invoked AOSP/Open method-name coverage proxy: "
                 f"{inv.get('implemented_in_acr_signatures', 0)}/{inv.get('open_api_invoked_signatures', 0)} "
-                f"unique signatures ({inv.get('implemented_in_acr_call_sites', 0):,}/"
-                f"{inv.get('open_api_invoked_call_sites', 0):,} call sites) matched in ACR; "
-                f"{inv.get('missing_from_acr_signatures', 0)} missing/unverified"
+                f"unique invoked signatures have a class+method name represented in ACR "
+                f"({inv.get('implemented_in_acr_call_sites', 0):,}/"
+                f"{inv.get('open_api_invoked_call_sites', 0):,} call sites); "
+                f"{inv.get('missing_from_acr_signatures', 0)} missing/unverified by this coarse scan. "
+                f"Exact overload/prototype behavior is not proven."
             )
             top_sigs = inv.get("top_missing_signatures", [])[:5]
             if top_sigs:
-                lines.append("  Top missing invoked signatures:")
+                lines.append("  Top invoked signatures without a matching class+method name:")
                 for item in top_sigs:
                     cls_tag = "class-in-ACR" if item["class_in_acr"] else "class-missing"
                     lines.append(
@@ -1903,7 +1918,8 @@ def format_human_report(result: Dict[str, Any]) -> str:
     if cs["apks_audited"] > 1:
         lines.append("=== Cross-Corpus Gap Summary (Ranked by APKs Affected, Call Sites) ===")
         lines.append(
-            "NOTE: 100% DEX opcode coverage does NOT imply API/runtime compatibility."
+            "NOTE: 100% DEX opcode coverage does NOT imply API/runtime compatibility; "
+            "invoked-method matching is by class+method name, not exact prototype."
         )
         if cs.get("top_missing_open_packages"):
             lines.append("Top missing AOSP/Open packages:")
@@ -1913,7 +1929,7 @@ def format_human_report(result: Dict[str, Any]) -> str:
                     f"{p['total_method_refs']:,} method_refs"
                 )
         if cs.get("top_missing_invoked_signatures"):
-            lines.append("Top missing invoked external Class->method signatures:")
+            lines.append("Top invoked external signatures without a matching class+method name:")
             for s in cs["top_missing_invoked_signatures"][:15]:
                 cls_tag = "class-in-ACR" if s["class_in_acr"] else "class-missing"
                 lines.append(

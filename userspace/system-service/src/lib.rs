@@ -1702,14 +1702,19 @@ pub fn run_acr_app_runtime() -> ! {
                                 let mut parsed_apk: Option<interos_android_format::apk::ApkPackage> = None;
                                 let mut runtime_resources: Option<interos_acr::manager::AcrRuntimeResources> = None;
                                 if let Ok(mut apk) = interos_android_format::apk::ApkPackage::parse_for_runtime(&full_artifact) {
+                                    let _ = std::log("[acr-app-runtime] STATE: ApkParsed");
                                     // The runtime resource set is part of the
                                     // same digest-verified artifact as the DEX.
                                     // It is attached before the activity
                                     // lifecycle so setContentView(resource)
                                     // can inflate the application's own layout
                                     // instead of presenting an empty screen.
+                                    let _ = std::log("[acr-app-runtime] STATE: ResourcesPreparing");
                                     match interos_acr::manager::extract_apk_runtime_resources_for_memory_quota(&full_artifact, memory_quota) {
-                                        Ok(resources) => runtime_resources = Some(resources),
+                                        Ok(resources) => {
+                                            let _ = std::log("[acr-app-runtime] STATE: ResourcesReady");
+                                            runtime_resources = Some(resources);
+                                        }
                                         Err(_) => {
                                             let _ = std::log("[acr-app-runtime] STATE: Failed - APK runtime resource budget exceeded");
                                             continue;
@@ -1736,6 +1741,7 @@ pub fn run_acr_app_runtime() -> ! {
                                 // `classes.dex` refuses an application whose entry
                                 // activity was compiled into a later file.
                                 let mut parsed_dexes: alloc::vec::Vec<interos_android_format::dex::DexPackage> = alloc::vec::Vec::new();
+                                let _ = std::log("[acr-app-runtime] STATE: DexParsing");
                                 match interos_android_format::dex::DexPackage::parse(&primary_dex_bytes) {
                                     Ok(d) => {
                                         let _ = std::log("[acr-app-runtime] STATE: DexVerified");

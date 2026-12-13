@@ -867,6 +867,8 @@ def test_dex_proto_ids_signatures_and_invoked_methods(tmp_path: pathlib.Path):
     assert "android.hardware.camera2.CameraDevice" in cov["missing_framework_classes"]
 
     inv = rep1["invoked_external_methods"]
+    assert inv["matching_granularity"] == "class_and_method_name_only"
+    assert inv["prototype_behavior_verified"] is False
     assert inv["open_api_invoked_signatures"] == 3
     assert inv["implemented_in_acr_signatures"] == 2
     assert inv["missing_from_acr_signatures"] == 1
@@ -880,6 +882,7 @@ def test_dex_proto_ids_signatures_and_invoked_methods(tmp_path: pathlib.Path):
     txt = audit.format_human_report(res)
     assert "Cross-Corpus Gap Summary" in txt
     assert "does NOT imply API/runtime compatibility" in txt
+    assert "class+method name, not exact prototype" in txt
     assert "Landroid/hardware/camera2/CameraDevice;->close()V: 2/2 APKs, 4 call sites" in txt
 
 

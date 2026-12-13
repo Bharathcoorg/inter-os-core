@@ -1401,7 +1401,7 @@ pub fn create_ui_test_dex(class_name: &str, text: &str) -> Vec<u8> {
     let mut dex = Vec::new();
 
     // Keep string index 0 as "V" because DexPackage::parse indexes `strings[proto_idx]`.
-    let strings: [&str; 14] = [
+    let strings: [&str; 15] = [
         "V",                         // 0
         "Ljava/lang/Object;",        // 1
         class_name,                  // 2
@@ -1416,6 +1416,7 @@ pub fn create_ui_test_dex(class_name: &str, text: &str) -> Vec<u8> {
         "Landroid/view/View;",       // 11
         "Landroid/os/Bundle;",       // 12
         text,                        // 13
+        "VL",                        // 14
     ];
 
     let string_ids_off = DEX_HEADER_SIZE;
@@ -1426,14 +1427,15 @@ pub fn create_ui_test_dex(class_name: &str, text: &str) -> Vec<u8> {
     let type_ids_size = type_str_indices.len();
 
     let proto_ids_off = type_ids_off + type_ids_size * 4;
-    let proto_ids_size = 1usize;
+    let proto_ids_size = 4usize;
 
-    // Methods: (class_type_idx, proto_idx=0 ("V"), name_string_idx)
+    // Methods: (class_type_idx, proto_idx, name_string_idx). Every prototype
+    // below takes one reference parameter, so its DEX shorty is `VL`.
     let methods: [(u16, u16, u32); 4] = [
-        (2, 0, 3),  // 0: MainActivity.onCreate
-        (3, 0, 5),  // 1: TextView.<init>
-        (3, 0, 7),  // 2: TextView.setText
-        (6, 0, 10), // 3: Activity.setContentView
+        (2, 0, 3),  // 0: MainActivity.onCreate(Bundle)
+        (3, 1, 5),  // 1: TextView.<init>(Context)
+        (3, 2, 7),  // 2: TextView.setText(CharSequence)
+        (6, 3, 10), // 3: Activity.setContentView(View)
     ];
     let method_ids_off = proto_ids_off + proto_ids_size * 12;
     let method_ids_size = methods.len();
@@ -1458,23 +1460,23 @@ pub fn create_ui_test_dex(class_name: &str, text: &str) -> Vec<u8> {
     }
 
     // 2. MainActivity.onCreate code item (14 x 16-bit code units = 28 bytes):
-    // registers_size = 3 (v0, v1, p0=v2), ins_size = 1, outs_size = 2
-    //   0: new-instance v0, type@3 (TextView)              [0x22, 0x00, 0x03, 0x00]
-    //   2: invoke-direct {v0}, method@1 (<init>)             [0x70, 0x10, 0x01, 0x00, 0x00, 0x00]
-    //   5: const-string v1, string@13 (text)                 [0x1A, 0x01, 0x0D, 0x00]
-    //   7: invoke-virtual {v0, v1}, method@2 (setText)       [0x6E, 0x20, 0x02, 0x00, 0x10, 0x00]
-    //  10: invoke-virtual {p0, v0}, method@3 (setContentView)[0x6E, 0x20, 0x03, 0x00, 0x02, 0x00]
-    //  13: return-void                                       [0x0E, 0x00]
+    // registers_size = 4 (v0, v1, p0=v2, p1=v3), ins_size = 2, outs_size = 2
+    //   0: new-instance v0, type@3 (TextView)               [0x22, 0x00, 0x03, 0x00]
+    //   2: invoke-direct {v0, p0}, method@1 (<init>)          [0x70, 0x20, 0x01, 0x00, 0x00, 0x02]
+    //   5: const-string v1, string@13 (text)                  [0x1A, 0x01, 0x0D, 0x00]
+    //   7: invoke-virtual {v0, v1}, method@2 (setText)        [0x6E, 0x20, 0x02, 0x00, 0x10, 0x00]
+    //  10: invoke-virtual {p0, v0}, method@3 (setContentView) [0x6E, 0x20, 0x03, 0x00, 0x02, 0x00]
+    //  13: return-void                                        [0x0E, 0x00]
     let oncreate_code_off = dex.len() as u32;
-    dex.extend_from_slice(&3u16.to_le_bytes()); // registers_size = 3
-    dex.extend_from_slice(&1u16.to_le_bytes()); // ins_size = 1
+    dex.extend_from_slice(&4u16.to_le_bytes()); // registers_size = 4
+    dex.extend_from_slice(&2u16.to_le_bytes()); // ins_size = 2
     dex.extend_from_slice(&2u16.to_le_bytes()); // outs_size = 2
     dex.extend_from_slice(&0u16.to_le_bytes()); // tries_size = 0
     dex.extend_from_slice(&0u32.to_le_bytes()); // debug_info_off = 0
     dex.extend_from_slice(&14u32.to_le_bytes()); // insns_size = 14 u16 units (28 bytes)
     dex.extend_from_slice(&[
         OP_NEW_INSTANCE, 0x00, 0x03, 0x00,
-        OP_INVOKE_DIRECT, 0x10, 0x01, 0x00, 0x00, 0x00,
+        OP_INVOKE_DIRECT, 0x20, 0x01, 0x00, 0x00, 0x02,
         OP_CONST_STRING, 0x01, 0x0D, 0x00,
         OP_INVOKE_VIRTUAL, 0x20, 0x02, 0x00, 0x10, 0x00,
         OP_INVOKE_VIRTUAL, 0x20, 0x03, 0x00, 0x02, 0x00,
@@ -1487,8 +1489,8 @@ pub fn create_ui_test_dex(class_name: &str, text: &str) -> Vec<u8> {
 
     // 3. Stub code item (`return-void`) for framework method_ids listed in class_data
     let stub_code_off = dex.len() as u32;
+    dex.extend_from_slice(&3u16.to_le_bytes());
     dex.extend_from_slice(&2u16.to_le_bytes());
-    dex.extend_from_slice(&1u16.to_le_bytes());
     dex.extend_from_slice(&0u16.to_le_bytes());
     dex.extend_from_slice(&0u16.to_le_bytes());
     dex.extend_from_slice(&0u32.to_le_bytes());
@@ -1514,6 +1516,25 @@ pub fn create_ui_test_dex(class_name: &str, text: &str) -> Vec<u8> {
         push_uleb128(&mut dex, 1);
         push_uleb128(&mut dex, stub_code_off);
     }
+
+    // 5. One-entry type lists referenced by the four proto IDs. The parameter
+    // types are Bundle, Context, CharSequence, and View respectively.
+    let bundle_type_list_off = dex.len() as u32;
+    dex.extend_from_slice(&1u32.to_le_bytes());
+    dex.extend_from_slice(&8u16.to_le_bytes()); // Bundle
+    dex.extend_from_slice(&0u16.to_le_bytes());
+    let context_type_list_off = dex.len() as u32;
+    dex.extend_from_slice(&1u32.to_le_bytes());
+    dex.extend_from_slice(&4u16.to_le_bytes()); // Context
+    dex.extend_from_slice(&0u16.to_le_bytes());
+    let char_sequence_type_list_off = dex.len() as u32;
+    dex.extend_from_slice(&1u32.to_le_bytes());
+    dex.extend_from_slice(&5u16.to_le_bytes()); // CharSequence
+    dex.extend_from_slice(&0u16.to_le_bytes());
+    let view_type_list_off = dex.len() as u32;
+    dex.extend_from_slice(&1u32.to_le_bytes());
+    dex.extend_from_slice(&7u16.to_le_bytes()); // View
+    dex.extend_from_slice(&0u16.to_le_bytes());
 
     let file_size = dex.len() as u32;
     let data_size = file_size - data_off as u32;
@@ -1552,9 +1573,20 @@ pub fn create_ui_test_dex(class_name: &str, text: &str) -> Vec<u8> {
         let pos = type_ids_off + i * 4;
         dex[pos..pos + 4].copy_from_slice(&s_idx.to_le_bytes());
     }
-    dex[proto_ids_off..proto_ids_off + 4].copy_from_slice(&0u32.to_le_bytes());
-    dex[proto_ids_off + 4..proto_ids_off + 8].copy_from_slice(&0u32.to_le_bytes());
-    dex[proto_ids_off + 8..proto_ids_off + 12].copy_from_slice(&0u32.to_le_bytes());
+    for (i, parameter_off) in [
+        bundle_type_list_off,
+        context_type_list_off,
+        char_sequence_type_list_off,
+        view_type_list_off,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let pos = proto_ids_off + i * 12;
+        dex[pos..pos + 4].copy_from_slice(&14u32.to_le_bytes()); // shorty "VL"
+        dex[pos + 4..pos + 8].copy_from_slice(&0u32.to_le_bytes()); // return V
+        dex[pos + 8..pos + 12].copy_from_slice(&parameter_off.to_le_bytes());
+    }
 
     for (i, &(c_idx, p_idx, n_idx)) in methods.iter().enumerate() {
         let pos = method_ids_off + i * 8;
