@@ -2435,6 +2435,59 @@ fn java_long_hash_code(value: u64) -> u32 {
     (value ^ (value >> 32)) as u32
 }
 
+/// Compares two floats with `java.lang.Float.compare(float, float)` semantics.
+///
+/// Java compares the canonical `floatToIntBits` values when the numeric
+/// operands are not ordered. This makes `-0.0f` smaller than `0.0f` and all
+/// NaN payloads equal to one canonical NaN.
+fn java_float_compare(left_bits: u32, right_bits: u32) -> i32 {
+    let left = f32::from_bits(left_bits);
+    let right = f32::from_bits(right_bits);
+    if left < right {
+        return -1;
+    }
+    if left > right {
+        return 1;
+    }
+    let left_bits = java_float_to_int_bits(left_bits) as i32;
+    let right_bits = java_float_to_int_bits(right_bits) as i32;
+    if left_bits == right_bits {
+        0
+    } else if left_bits < right_bits {
+        -1
+    } else {
+        1
+    }
+}
+
+/// Compares two doubles with `java.lang.Double.compare(double, double)`
+/// semantics.
+fn java_double_compare(left_bits: u64, right_bits: u64) -> i32 {
+    let left = f64::from_bits(left_bits);
+    let right = f64::from_bits(right_bits);
+    if left < right {
+        return -1;
+    }
+    if left > right {
+        return 1;
+    }
+    let left_bits = java_double_to_long_bits(left_bits) as i64;
+    let right_bits = java_double_to_long_bits(right_bits) as i64;
+    if left_bits == right_bits {
+        0
+    } else if left_bits < right_bits {
+        -1
+    } else {
+        1
+    }
+}
+
+/// Computes `java.lang.Double.hashCode(double)`.
+fn java_double_hash_code(value: u64) -> u32 {
+    let value = java_double_to_long_bits(value);
+    (value ^ (value >> 32)) as u32
+}
+
 /// Splits a string with Java `String.split(regex, limit)` semantics for literal and common regex delimiters.
 fn split_java_string(s: &str, regex: &str, limit: i32) -> Vec<String> {
     let unescape_literal = |pat: &str| -> String {
@@ -4884,6 +4937,26 @@ impl DalvikVmState {
         }
     }
 
+    /// Reads one wide framework parameter from a Dalvik invoke frame.
+    ///
+    /// Dalvik's invoke register list names the low register of a wide value;
+    /// the high word occupies the following register. `arg_values` therefore
+    /// carries only the low word for an actual bytecode invocation.
+    fn framework_wide_arg(
+        &self,
+        arg_registers: &[usize],
+        arg_values: &[u32],
+        parameter_index: usize,
+    ) -> u64 {
+        let low = arg_values.get(parameter_index).copied().unwrap_or(0) as u64;
+        let high = arg_registers
+            .get(parameter_index)
+            .and_then(|reg| self.registers.get(reg.saturating_add(1)))
+            .copied()
+            .unwrap_or(0) as u64;
+        low | (high << 32)
+    }
+
     pub fn set_wide_reg(&mut self, reg: usize, val: u64) -> Result<(), DalvikVmError> {
         let reg_cap = self.registers.len();
         if reg + 1 >= reg_cap {
@@ -6064,13 +6137,14 @@ impl DalvikVmState {
         }
     }
 
-    fn try_dispatch_view_method(
+    fn try_dispatch_view_method<'h>(
         &mut self,
         dex: &DexPackage,
         class: &str,
         method_name: &str,
         arg_registers: &[usize],
         arg_values: &[u32],
+        mut host: Option<&mut (dyn ComponentHost + 'h)>,
     ) -> Result<Option<u32>, DalvikVmError> {
         let receiver = arg_values.first().copied().unwrap_or(0);
         match class {
@@ -7529,10 +7603,40 @@ impl DalvikVmState {
             | "androidx/appcompat/app/AppCompatActivity"
             | "androidx/fragment/app/FragmentActivity" => match method_name {
                 "setContentView" => {
-                    let view_id = arg_values.get(1).copied().unwrap_or(0);
-                    if view_id == 0 {
-                        return Err(self.throw_npe(Some("Null content view in Activity.setContentView")));
-                    }
+                    let view_or_resource = arg_values.get(1).copied().unwrap_or(0);
+                    let is_resource = self
+                        .current_invoke_proto
+                        .as_deref()
+                        .is_some_and(|proto| proto.starts_with("(I"))
+                        || (self.current_invoke_proto.is_none()
+                            && self.get_object(view_or_resource).is_err()
+                            && self.resolve_resource_string(view_or_resource).is_some());
+                    let view_id = if is_resource {
+                        let ctx_id = self.ensure_application_object()?;
+                        let inflated = self.try_inflate_layout_resource(
+                            dex,
+                            view_or_resource,
+                            0,
+                            false,
+                            ctx_id,
+                            host,
+                        )?;
+                        let Some(inflated) = inflated else {
+                            return Err(self.throw_exception(
+                                "Landroid/content/res/Resources$NotFoundException;",
+                                Some(&alloc::format!(
+                                    "Unable to inflate layout resource 0x{:08x}",
+                                    view_or_resource
+                                )),
+                            ));
+                        };
+                        inflated
+                    } else {
+                        if view_or_resource == 0 {
+                            return Err(self.throw_npe(Some("Null content view in Activity.setContentView")));
+                        }
+                        view_or_resource
+                    };
                     self.content_view_id = Some(view_id);
                     self.last_return_value = 0;
                     self.last_return_string = None;
@@ -9320,7 +9424,7 @@ impl DalvikVmState {
         method_name: &str,
         arg_registers: &[usize],
         arg_values: &[u32],
-        host: Option<&mut (dyn ComponentHost + 'h)>,
+        mut host: Option<&mut (dyn ComponentHost + 'h)>,
     ) -> Result<u32, DalvikVmError> {
         match method_name {
             "openOrCreateDatabase" => {
@@ -10233,7 +10337,7 @@ impl DalvikVmState {
         method_name: &str,
         arg_registers: &[usize],
         arg_values: &[u32],
-        host: Option<&mut (dyn ComponentHost + 'h)>,
+        mut host: Option<&mut (dyn ComponentHost + 'h)>,
     ) -> Result<u32, DalvikVmError> {
         match method_name {
             "query" => {
@@ -10805,6 +10909,35 @@ impl DalvikVmState {
         )
     }
 
+    /// Dispatches a framework method with an explicit Dalvik prototype.
+    ///
+    /// WHY this exists: Java framework classes expose overloads with the same
+    /// name but different argument kinds (`setContentView(int)` versus
+    /// `setContentView(View)`, for example). Callers that exercise a
+    /// framework method directly must be able to state which overload they
+    /// mean instead of relying on a numeric argument that happens to look
+    /// like an object identifier.
+    pub fn dispatch_framework_method_with_proto(
+        &mut self,
+        dex: &DexPackage,
+        class_name: &str,
+        method_name: &str,
+        proto: &str,
+        arg_registers: &[usize],
+        arg_values: &[u32],
+    ) -> Result<u32, DalvikVmError> {
+        let previous = self.current_invoke_proto.replace(String::from(proto));
+        let result = self.dispatch_framework_method(
+            dex,
+            class_name,
+            method_name,
+            arg_registers,
+            arg_values,
+        );
+        self.current_invoke_proto = previous;
+        result
+    }
+
     pub fn dispatch_framework_method_with_host<'h>(
         &mut self,
         dex: &DexPackage,
@@ -10812,7 +10945,7 @@ impl DalvikVmState {
         method_name: &str,
         arg_registers: &[usize],
         arg_values: &[u32],
-        host: Option<&mut (dyn ComponentHost + 'h)>,
+        mut host: Option<&mut (dyn ComponentHost + 'h)>,
     ) -> Result<u32, DalvikVmError> {
         self.last_unsupported_api = None;
         let res = self.dispatch_framework_method_inner(
@@ -10846,12 +10979,19 @@ impl DalvikVmState {
         method_name: &str,
         arg_registers: &[usize],
         arg_values: &[u32],
-        host: Option<&mut (dyn ComponentHost + 'h)>,
+        mut host: Option<&mut (dyn ComponentHost + 'h)>,
     ) -> Result<u32, DalvikVmError> {
         let class = class_name.strip_prefix('L').and_then(|s| s.strip_suffix(';')).unwrap_or(class_name);
         // VM-managed, application-owned UI: real view state recorded by the VM,
         // distinct from the fail-closed pure `framework::dispatch` surface.
-        if let Some(result) = self.try_dispatch_view_method(dex, class, method_name, arg_registers, arg_values)? {
+        if let Some(result) = self.try_dispatch_view_method(
+            dex,
+            class,
+            method_name,
+            arg_registers,
+            arg_values,
+            host.as_deref_mut(),
+        )? {
             return Ok(result);
         }
         // WHY the permission is asked before the service answers: the service
@@ -11877,23 +12017,32 @@ impl DalvikVmState {
                         Ok(id)
                     }
                     "hashCode" => {
-                        let is_static = self
-                            .current_invoke_proto
-                            .as_deref()
-                            .is_some_and(|proto| proto == "(I)I");
+                        let receiver_or_value = arg_values.first().copied().unwrap_or(0);
+                        let proto = self.current_invoke_proto.as_deref();
+                        let is_static = proto.is_some_and(|value| value == "(I)I")
+                            || (proto.is_none()
+                                && !matches!(
+                                    self.get_object(receiver_or_value)
+                                        .map(|obj| obj.payload.clone()),
+                                    Ok(ObjectPayload::BoxedInteger(_))
+                                ));
                         let value = if is_static {
-                            arg_values.first().copied().unwrap_or(0) as i32
+                            receiver_or_value as i32
                         } else {
-                            let receiver_id = arg_values.first().copied().unwrap_or(0);
-                            self.get_object(receiver_id)
-                                .ok()
-                                .and_then(|obj| match obj.payload {
-                                    ObjectPayload::BoxedInteger(value) => Some(value),
-                                    _ => None,
-                                })
-                                .unwrap_or(0)
+                            if receiver_or_value == 0 {
+                                return Err(self.throw_npe(Some("Null receiver in Integer.hashCode")));
+                            }
+                            match self.get_object(receiver_or_value)?.payload {
+                                ObjectPayload::BoxedInteger(value) => value,
+                                _ => {
+                                    return Err(self.throw_npe(Some(
+                                        "Integer.hashCode receiver is not an Integer",
+                                    )))
+                                }
+                            }
                         };
                         self.last_return_value = value as u32;
+                        self.last_return_wide_hi = 0;
                         self.last_return_string = None;
                         Ok(value as u32)
                     }
@@ -11906,37 +12055,9 @@ impl DalvikVmState {
                             core::cmp::Ordering::Greater => 1,
                         };
                         self.last_return_value = result;
+                        self.last_return_wide_hi = 0;
                         self.last_return_string = None;
                         Ok(result)
-                    }
-                    "bitCount" => {
-                        let value = arg_values.first().copied().unwrap_or(0);
-                        let result = value.count_ones();
-                        self.last_return_value = result;
-                        self.last_return_string = None;
-                        Ok(result)
-                    }
-                    "numberOfLeadingZeros" => {
-                        let value = arg_values.first().copied().unwrap_or(0);
-                        let result = value.leading_zeros();
-                        self.last_return_value = result;
-                        self.last_return_string = None;
-                        Ok(result)
-                    }
-                    "numberOfTrailingZeros" => {
-                        let value = arg_values.first().copied().unwrap_or(0);
-                        let result = value.trailing_zeros();
-                        self.last_return_value = result;
-                        self.last_return_string = None;
-                        Ok(result)
-                    }
-                    "toHexString" => {
-                        let value = arg_values.first().copied().unwrap_or(0);
-                        let text = alloc::format!("{:x}", value);
-                        let id = self.allocate_string(&text)?;
-                        self.last_return_value = id;
-                        self.last_return_string = Some(text);
-                        Ok(id)
                     }
                     "parseInt" => {
                         if arg_values.is_empty() {
@@ -12033,6 +12154,50 @@ impl DalvikVmState {
                         self.last_return_value = id;
                         self.last_return_string = None;
                         Ok(id)
+                    }
+                    "hashCode" => {
+                        let receiver_or_value = arg_values.first().copied().unwrap_or(0);
+                        let proto = self.current_invoke_proto.as_deref();
+                        let is_static = proto.is_some_and(|value| value == "(J)I")
+                            || (proto.is_none()
+                                && !matches!(
+                                    self.get_object(receiver_or_value)
+                                        .map(|obj| obj.payload.clone()),
+                                    Ok(ObjectPayload::BoxedLong(_))
+                                ));
+                        let value = if is_static {
+                            self.framework_wide_arg(arg_registers, arg_values, 0)
+                        } else {
+                            if receiver_or_value == 0 {
+                                return Err(self.throw_npe(Some("Null receiver in Long.hashCode")));
+                            }
+                            match self.get_object(receiver_or_value)?.payload {
+                                ObjectPayload::BoxedLong(value) => value as u64,
+                                _ => {
+                                    return Err(self.throw_npe(Some(
+                                        "Long.hashCode receiver is not a Long",
+                                    )))
+                                }
+                            }
+                        };
+                        let hash = java_long_hash_code(value);
+                        self.last_return_value = hash;
+                        self.last_return_wide_hi = 0;
+                        self.last_return_string = None;
+                        Ok(hash)
+                    }
+                    "compare" => {
+                        let left = self.framework_wide_arg(arg_registers, arg_values, 0) as i64;
+                        let right = self.framework_wide_arg(arg_registers, arg_values, 1) as i64;
+                        let result = match left.cmp(&right) {
+                            core::cmp::Ordering::Less => (-1i32) as u32,
+                            core::cmp::Ordering::Equal => 0,
+                            core::cmp::Ordering::Greater => 1,
+                        };
+                        self.last_return_value = result;
+                        self.last_return_wide_hi = 0;
+                        self.last_return_string = None;
+                        Ok(result)
                     }
                     "longValue" => {
                         if arg_values.is_empty() {
@@ -12214,6 +12379,46 @@ impl DalvikVmState {
                         self.last_return_value = id;
                         self.last_return_string = None;
                         Ok(id)
+                    }
+                    "hashCode" => {
+                        let receiver_or_value = arg_values.first().copied().unwrap_or(0);
+                        let proto = self.current_invoke_proto.as_deref();
+                        let is_static = proto.is_some_and(|value| value == "(F)I")
+                            || (proto.is_none()
+                                && !matches!(
+                                    self.get_object(receiver_or_value)
+                                        .map(|obj| obj.payload.clone()),
+                                    Ok(ObjectPayload::BoxedFloat(_))
+                                ));
+                        let bits = if is_static {
+                            receiver_or_value
+                        } else {
+                            if receiver_or_value == 0 {
+                                return Err(self.throw_npe(Some("Null receiver in Float.hashCode")));
+                            }
+                            match self.get_object(receiver_or_value)?.payload {
+                                ObjectPayload::BoxedFloat(bits) => bits,
+                                _ => {
+                                    return Err(self.throw_npe(Some(
+                                        "Float.hashCode receiver is not a Float",
+                                    )))
+                                }
+                            }
+                        };
+                        let hash = java_float_to_int_bits(bits);
+                        self.last_return_value = hash;
+                        self.last_return_wide_hi = 0;
+                        self.last_return_string = None;
+                        Ok(hash)
+                    }
+                    "compare" => {
+                        let left = arg_values.first().copied().unwrap_or(0);
+                        let right = arg_values.get(1).copied().unwrap_or(0);
+                        let result = java_float_compare(left, right) as u32;
+                        self.last_return_value = result;
+                        self.last_return_wide_hi = 0;
+                        self.last_return_string = None;
+                        Ok(result)
                     }
                     "parseFloat" => {
                         if arg_values.is_empty() {
@@ -12455,6 +12660,46 @@ impl DalvikVmState {
                         self.last_return_value = id;
                         self.last_return_string = None;
                         Ok(id)
+                    }
+                    "hashCode" => {
+                        let receiver_or_value = arg_values.first().copied().unwrap_or(0);
+                        let proto = self.current_invoke_proto.as_deref();
+                        let is_static = proto.is_some_and(|value| value == "(D)I")
+                            || (proto.is_none()
+                                && !matches!(
+                                    self.get_object(receiver_or_value)
+                                        .map(|obj| obj.payload.clone()),
+                                    Ok(ObjectPayload::BoxedDouble(_))
+                                ));
+                        let bits = if is_static {
+                            self.framework_wide_arg(arg_registers, arg_values, 0)
+                        } else {
+                            if receiver_or_value == 0 {
+                                return Err(self.throw_npe(Some("Null receiver in Double.hashCode")));
+                            }
+                            match self.get_object(receiver_or_value)?.payload {
+                                ObjectPayload::BoxedDouble(bits) => bits,
+                                _ => {
+                                    return Err(self.throw_npe(Some(
+                                        "Double.hashCode receiver is not a Double",
+                                    )))
+                                }
+                            }
+                        };
+                        let hash = java_double_hash_code(bits);
+                        self.last_return_value = hash;
+                        self.last_return_wide_hi = 0;
+                        self.last_return_string = None;
+                        Ok(hash)
+                    }
+                    "compare" => {
+                        let left = self.framework_wide_arg(arg_registers, arg_values, 0);
+                        let right = self.framework_wide_arg(arg_registers, arg_values, 1);
+                        let result = java_double_compare(left, right) as u32;
+                        self.last_return_value = result;
+                        self.last_return_wide_hi = 0;
+                        self.last_return_string = None;
+                        Ok(result)
                     }
                     "parseDouble" => {
                         if arg_values.is_empty() {
@@ -24776,7 +25021,7 @@ impl DalvikVmState {
         dex: &DexPackage,
         class_name: &str,
         method_name: &str,
-        host: Option<&mut (dyn ComponentHost + 'h)>,
+        mut host: Option<&mut (dyn ComponentHost + 'h)>,
     ) -> Result<u32, DalvikVmError> {
         self.invoke_method_with_host_and_args(dex, class_name, method_name, host, &[])
     }
@@ -24788,7 +25033,7 @@ impl DalvikVmState {
         dex: &DexPackage,
         class_name: &str,
         method_name: &str,
-        host: Option<&mut (dyn ComponentHost + 'h)>,
+        mut host: Option<&mut (dyn ComponentHost + 'h)>,
         args: &[u32],
     ) -> Result<u32, DalvikVmError> {
         self.invoke_method_with_host_proto_and_args(dex, class_name, method_name, None, host, args)
@@ -24802,7 +25047,7 @@ impl DalvikVmState {
         class_name: &str,
         method_name: &str,
         proto_shorty: Option<&str>,
-        host: Option<&mut (dyn ComponentHost + 'h)>,
+        mut host: Option<&mut (dyn ComponentHost + 'h)>,
         args: &[u32],
     ) -> Result<u32, DalvikVmError> {
         if self.call_depth >= 32 {
@@ -24869,7 +25114,7 @@ impl DalvikVmState {
         ins_sz: u16,
         arg_vals: &[u32],
         arg_strs: &[Option<String>],
-        host: Option<&mut (dyn ComponentHost + 'h)>,
+        mut host: Option<&mut (dyn ComponentHost + 'h)>,
     ) -> Result<u32, DalvikVmError> {
         if self.call_depth >= 32 {
             return Err(DalvikVmError::ExecutionStepLimit);
@@ -24917,7 +25162,7 @@ impl DalvikVmState {
         dex: &DexPackage,
         class_name: &str,
         method_name: &str,
-        host: Option<&mut (dyn ComponentHost + 'h)>,
+        mut host: Option<&mut (dyn ComponentHost + 'h)>,
     ) -> Result<u32, DalvikVmError> {
         self.invoke_method_inner_with_proto(dex, class_name, method_name, None, None, host)
     }
@@ -24929,7 +25174,7 @@ impl DalvikVmState {
         method_name: &str,
         proto_shorty: Option<&str>,
         exact_method_index: Option<usize>,
-        host: Option<&mut (dyn ComponentHost + 'h)>,
+        mut host: Option<&mut (dyn ComponentHost + 'h)>,
     ) -> Result<u32, DalvikVmError> {
         // 1. Locate the method definition in the parsed DEX binary
         let method = exact_method_index
@@ -25548,7 +25793,7 @@ impl DalvikVmState {
         is_virtual: bool,
         is_super: bool,
         arg_registers: &[usize],
-        host: Option<&mut (dyn ComponentHost + 'h)>,
+        mut host: Option<&mut (dyn ComponentHost + 'h)>,
     ) -> Result<Option<usize>, DalvikVmError> {
         let (target_class, target_method, target_proto) =
             Self::resolve_method_id_ref(dex, method_index)
@@ -25809,7 +26054,7 @@ impl DalvikVmState {
         registers_size: u16,
         code_offset: usize,
         insns: &[u8],
-        host: Option<&mut (dyn ComponentHost + 'h)>,
+        mut host: Option<&mut (dyn ComponentHost + 'h)>,
     ) -> Result<u32, DalvikVmError> {
         let (_end_pc, result, _yielded) =
             self.interpret_slice_with_host(dex, registers_size, code_offset, insns, 0, SLICE_STEP_LIMIT, host);
