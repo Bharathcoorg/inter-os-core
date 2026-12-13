@@ -2195,6 +2195,9 @@ impl Vfs {
             .find_capability_for_object(CapabilityType::FileSystemWrite, Rights::WRITE, id.0)
             .ok_or(FsError::PermissionDenied)?;
         let inode = self.inodes.get_mut(&id).ok_or(FsError::FileNotFound)?;
+        if inode.block_backed && is_model_namespace(&inode.path) && (inode.mode & 0o222) == 0 {
+            return Err(FsError::ReadOnlyFileSystem);
+        }
         inode.mode = mode & 0o7777;
         inode.ctime = crate::interrupts::get_system_ticks();
         self.bump_metadata_generation();
@@ -3948,6 +3951,10 @@ pub fn read_file_for_task(
             let id = self.create_block_backed_file(path);
             if let Some(inode) = self.inodes.get_mut(&id) {
                 inode.size = size as usize;
+                // Seal provisioned model payloads read-only so verified immutable
+                // model handles can bind cryptographically to (inode, size, sha256)
+                // without risking in-place mutation.
+                inode.mode = 0o444;
             }
         }
     }

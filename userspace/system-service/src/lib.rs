@@ -2569,7 +2569,53 @@ fn installed_embedding_model_observation(model_path: &str) -> Option<ModelFileOb
 /// under both bounds is the one that is legal everywhere. The hash is over
 /// the bytes, not over the windows, so the window size changes the number of
 /// reads and nothing else.
-const MODEL_DIGEST_WINDOW_BYTES: usize = 16 * 1024;
+const MODEL_DIGEST_WINDOW_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VerifiedImmutableSeal {
+    path: alloc::string::String,
+    inode: u64,
+    size: u64,
+    mode: u16,
+    sha256: [u8; 32],
+}
+
+static VERIFIED_IMMUTABLE_SEALS: TicketSpinLock<alloc::vec::Vec<VerifiedImmutableSeal>> =
+    TicketSpinLock::new(alloc::vec::Vec::new());
+
+fn stat_model_path(path: &str) -> Option<std::FileStatRecord> {
+    let mut buf = [0; std::FILE_STAT_BYTES];
+    if std::fs_stat(path, &mut buf).ok()? != std::FILE_STAT_BYTES {
+        return None;
+    }
+    std::FileStatRecord::parse(&buf)
+}
+
+fn record_verified_immutable_seal(path: &str, size: u64, sha256: [u8; 32]) {
+    let Some(st) = stat_model_path(path) else {
+        return;
+    };
+    if (st.file_type != 0 && st.file_type != 2)
+        || (st.mode & 0o222) != 0
+        || st.size != size
+        || (st.sha256 != [0; 32] && st.sha256 != sha256)
+    {
+        return;
+    }
+    let mut seals = VERIFIED_IMMUTABLE_SEALS.lock();
+    seals.retain(|s| s.path != path);
+    seals.push(VerifiedImmutableSeal {
+        path: alloc::string::String::from(path),
+        inode: st.inode,
+        size,
+        mode: st.mode,
+        sha256,
+    });
+}
+
+fn invalidate_verified_immutable_seal(path: &str) {
+    VERIFIED_IMMUTABLE_SEALS.lock().retain(|s| s.path != path);
+}
 
 /// The digest of the embedding model file's bytes, hashed by this service.
 ///
@@ -2598,7 +2644,7 @@ fn hash_exact_model_bytes(
 ) -> Option<[u8; 32]> {
     if size == 0 { return None; }
     let mut hasher = std::crypto::Sha256::new();
-    let mut window = [0u8; MODEL_DIGEST_WINDOW_BYTES];
+    let mut window = alloc::vec![0u8; MODEL_DIGEST_WINDOW_BYTES];
     let mut offset = 0u64;
     while offset < size {
         let want = (size - offset).min(window.len() as u64) as usize;
@@ -2644,15 +2690,52 @@ fn measure_open_model_file(path: &str, fd: u32) -> Option<(u64, [u8; 32])> {
 fn verified_open_model(path: &str, fd: u32) -> Option<(u64, [u8; 32])> {
     let expected = {
         let registry = PROVISIONED_MODELS.lock();
-        if !registry.is_trusted(path) { return None; }
+        if !registry.is_trusted(path) {
+            return None;
+        }
         registry.expected_for(path)?
     };
+    if let Some(before) = stat_model_path(path) {
+        let seal_match = (before.file_type == 0 || before.file_type == 2)
+            && (before.mode & 0o222) == 0
+            && VERIFIED_IMMUTABLE_SEALS.lock().iter().any(|seal| {
+                seal.path == path
+                    && seal.sha256 == expected.0
+                    && seal.size == expected.1
+                    && before.inode == seal.inode
+                    && before.size == seal.size
+                    && before.mode == seal.mode
+                    && (before.sha256 == [0; 32] || before.sha256 == seal.sha256)
+            });
+        if seal_match {
+            if let Some(after) = stat_model_path(path) {
+                let stat_stable = before.inode == after.inode
+                    && before.size == after.size
+                    && before.mtime == after.mtime
+                    && before.ctime == after.ctime
+                    && before.mode == after.mode
+                    && before.file_type == after.file_type
+                    && before.sha256 == after.sha256;
+                if stat_stable {
+                    let registry = PROVISIONED_MODELS.lock();
+                    if registry.is_trusted(path) && registry.expected_for(path) == Some(expected) {
+                        return Some((expected.1, expected.0));
+                    }
+                }
+            }
+        }
+    }
+    invalidate_verified_immutable_seal(path);
     let observed = measure_open_model_file(path, fd)?;
     let registry = PROVISIONED_MODELS.lock();
-    if !registry.is_trusted(path) || registry.expected_for(path) != Some(expected)
-        || observed != (expected.1, expected.0) {
+    if !registry.is_trusted(path)
+        || registry.expected_for(path) != Some(expected)
+        || observed != (expected.1, expected.0)
+    {
         return None;
     }
+    drop(registry);
+    record_verified_immutable_seal(path, observed.0, observed.1);
     Some(observed)
 }
 
@@ -6240,12 +6323,22 @@ fn trust_measured_model_file(path: &str, expected: Option<(u64, [u8; 32])>) -> O
     };
     let mut registry = PROVISIONED_MODELS.lock();
     if !registry.provision(path, sha256, size) { return None; }
-    if registry.mark_trusted(path) { Some(size) } else { None }
+    if registry.mark_trusted(path) {
+        drop(registry);
+        record_verified_immutable_seal(path, size, sha256);
+        Some(size)
+    } else {
+        None
+    }
 }
 
 /// Revokes cryptographic trust for a model source (returns it to user-imported)
 /// without forgetting its provisioned digest. Returns whether an entry exists.
 pub fn revoke_model_trust(source: &str) -> bool {
+    invalidate_verified_immutable_seal(source);
+    invalidate_resident_model_cache();
+    invalidate_resident_tokenizer_cache();
+    invalidate_resident_kv_cache();
     PROVISIONED_MODELS.lock().revoke(source)
 }
 
@@ -6373,6 +6466,7 @@ pub fn reset_broker_ledger(ram: u64, storage: u64, reserve: u64) {
 /// trust standing for every test that runs after it.
 #[cfg(test)]
 pub fn reset_provisioned_models() {
+    VERIFIED_IMMUTABLE_SEALS.lock().clear();
     *PROVISIONED_MODELS.lock() = backend::ProvisionedRegistry::new();
 }
 
