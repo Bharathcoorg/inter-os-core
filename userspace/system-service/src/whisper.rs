@@ -68,6 +68,8 @@ pub const WHISPER_MAX_AUDIO_CTX: usize = 1500;
 pub const WHISPER_TINY_D_MODEL: usize = 384;
 /// OpenAI Whisper End-Of-Transcript (`<|endoftext|>`) token ID.
 pub const WHISPER_EOT_TOKEN: u32 = 50257;
+/// Maximum Whisper transformer layers supported by `WhisperModelSpec` (tiny=4, base=6, small=12).
+pub const WHISPER_MAX_LAYERS: usize = 12;
 
 /// Errors returned by Whisper GGUF probing and decoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +131,238 @@ impl WhisperTensorSlice {
     }
 }
 
+/// Streamed GGUF tensor slices for one multi-head attention sublayer (`key` bias is optional in Whisper).
+#[derive(Debug, Clone, Copy)]
+pub struct WhisperStreamedMha {
+    pub q_w: WhisperTensorSlice,
+    pub q_b: WhisperTensorSlice,
+    pub k_w: WhisperTensorSlice,
+    pub v_w: WhisperTensorSlice,
+    pub v_b: WhisperTensorSlice,
+    pub out_w: WhisperTensorSlice,
+    pub out_b: WhisperTensorSlice,
+}
+
+impl WhisperStreamedMha {
+    pub const EMPTY: Self = Self {
+        q_w: WhisperTensorSlice::EMPTY,
+        q_b: WhisperTensorSlice::EMPTY,
+        k_w: WhisperTensorSlice::EMPTY,
+        v_w: WhisperTensorSlice::EMPTY,
+        v_b: WhisperTensorSlice::EMPTY,
+        out_w: WhisperTensorSlice::EMPTY,
+        out_b: WhisperTensorSlice::EMPTY,
+    };
+
+    fn finalize_if_present(&mut self, data_start: u64) -> Result<(), WhisperError> {
+        for t in [
+            &mut self.q_w,
+            &mut self.q_b,
+            &mut self.k_w,
+            &mut self.v_w,
+            &mut self.v_b,
+            &mut self.out_w,
+            &mut self.out_b,
+        ] {
+            if t.present {
+                t.finalize(data_start)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn is_complete(&self) -> bool {
+        self.q_w.present
+            && self.q_b.present
+            && self.k_w.present
+            && self.v_w.present
+            && self.v_b.present
+            && self.out_w.present
+            && self.out_b.present
+    }
+
+    fn parse_field(&mut self, field: &[u8], slice: WhisperTensorSlice) {
+        match field {
+            b"query.weight" => self.q_w = slice,
+            b"query.bias" => self.q_b = slice,
+            b"key.weight" => self.k_w = slice,
+            b"value.weight" => self.v_w = slice,
+            b"value.bias" => self.v_b = slice,
+            b"out.weight" => self.out_w = slice,
+            b"out.bias" => self.out_b = slice,
+            _ => {}
+        }
+    }
+}
+
+/// Streamed GGUF tensor slices for one Whisper encoder transformer block.
+#[derive(Debug, Clone, Copy)]
+pub struct WhisperStreamedEncoderBlock {
+    pub attn_ln_w: WhisperTensorSlice,
+    pub attn_ln_b: WhisperTensorSlice,
+    pub attn: WhisperStreamedMha,
+    pub mlp_ln_w: WhisperTensorSlice,
+    pub mlp_ln_b: WhisperTensorSlice,
+    pub mlp_fc1_w: WhisperTensorSlice,
+    pub mlp_fc1_b: WhisperTensorSlice,
+    pub mlp_fc2_w: WhisperTensorSlice,
+    pub mlp_fc2_b: WhisperTensorSlice,
+}
+
+impl WhisperStreamedEncoderBlock {
+    pub const EMPTY: Self = Self {
+        attn_ln_w: WhisperTensorSlice::EMPTY,
+        attn_ln_b: WhisperTensorSlice::EMPTY,
+        attn: WhisperStreamedMha::EMPTY,
+        mlp_ln_w: WhisperTensorSlice::EMPTY,
+        mlp_ln_b: WhisperTensorSlice::EMPTY,
+        mlp_fc1_w: WhisperTensorSlice::EMPTY,
+        mlp_fc1_b: WhisperTensorSlice::EMPTY,
+        mlp_fc2_w: WhisperTensorSlice::EMPTY,
+        mlp_fc2_b: WhisperTensorSlice::EMPTY,
+    };
+
+    fn finalize_if_present(&mut self, data_start: u64) -> Result<(), WhisperError> {
+        for t in [
+            &mut self.attn_ln_w,
+            &mut self.attn_ln_b,
+            &mut self.mlp_ln_w,
+            &mut self.mlp_ln_b,
+            &mut self.mlp_fc1_w,
+            &mut self.mlp_fc1_b,
+            &mut self.mlp_fc2_w,
+            &mut self.mlp_fc2_b,
+        ] {
+            if t.present {
+                t.finalize(data_start)?;
+            }
+        }
+        self.attn.finalize_if_present(data_start)
+    }
+
+    fn is_complete(&self) -> bool {
+        self.attn_ln_w.present
+            && self.attn_ln_b.present
+            && self.attn.is_complete()
+            && self.mlp_ln_w.present
+            && self.mlp_ln_b.present
+            && self.mlp_fc1_w.present
+            && self.mlp_fc1_b.present
+            && self.mlp_fc2_w.present
+            && self.mlp_fc2_b.present
+    }
+
+    fn parse_field(&mut self, field: &[u8], slice: WhisperTensorSlice) {
+        if let Some(sub) = field.strip_prefix(b"attn.") {
+            self.attn.parse_field(sub, slice);
+        } else {
+            match field {
+                b"attn_ln.weight" => self.attn_ln_w = slice,
+                b"attn_ln.bias" => self.attn_ln_b = slice,
+                b"mlp_ln.weight" => self.mlp_ln_w = slice,
+                b"mlp_ln.bias" => self.mlp_ln_b = slice,
+                b"mlp.0.weight" => self.mlp_fc1_w = slice,
+                b"mlp.0.bias" => self.mlp_fc1_b = slice,
+                b"mlp.2.weight" => self.mlp_fc2_w = slice,
+                b"mlp.2.bias" => self.mlp_fc2_b = slice,
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Streamed GGUF tensor slices for one Whisper decoder transformer block.
+#[derive(Debug, Clone, Copy)]
+pub struct WhisperStreamedDecoderBlock {
+    pub attn_ln_w: WhisperTensorSlice,
+    pub attn_ln_b: WhisperTensorSlice,
+    pub self_attn: WhisperStreamedMha,
+    pub cross_attn_ln_w: WhisperTensorSlice,
+    pub cross_attn_ln_b: WhisperTensorSlice,
+    pub cross_attn: WhisperStreamedMha,
+    pub mlp_ln_w: WhisperTensorSlice,
+    pub mlp_ln_b: WhisperTensorSlice,
+    pub mlp_fc1_w: WhisperTensorSlice,
+    pub mlp_fc1_b: WhisperTensorSlice,
+    pub mlp_fc2_w: WhisperTensorSlice,
+    pub mlp_fc2_b: WhisperTensorSlice,
+}
+
+impl WhisperStreamedDecoderBlock {
+    pub const EMPTY: Self = Self {
+        attn_ln_w: WhisperTensorSlice::EMPTY,
+        attn_ln_b: WhisperTensorSlice::EMPTY,
+        self_attn: WhisperStreamedMha::EMPTY,
+        cross_attn_ln_w: WhisperTensorSlice::EMPTY,
+        cross_attn_ln_b: WhisperTensorSlice::EMPTY,
+        cross_attn: WhisperStreamedMha::EMPTY,
+        mlp_ln_w: WhisperTensorSlice::EMPTY,
+        mlp_ln_b: WhisperTensorSlice::EMPTY,
+        mlp_fc1_w: WhisperTensorSlice::EMPTY,
+        mlp_fc1_b: WhisperTensorSlice::EMPTY,
+        mlp_fc2_w: WhisperTensorSlice::EMPTY,
+        mlp_fc2_b: WhisperTensorSlice::EMPTY,
+    };
+
+    fn finalize_if_present(&mut self, data_start: u64) -> Result<(), WhisperError> {
+        for t in [
+            &mut self.attn_ln_w,
+            &mut self.attn_ln_b,
+            &mut self.cross_attn_ln_w,
+            &mut self.cross_attn_ln_b,
+            &mut self.mlp_ln_w,
+            &mut self.mlp_ln_b,
+            &mut self.mlp_fc1_w,
+            &mut self.mlp_fc1_b,
+            &mut self.mlp_fc2_w,
+            &mut self.mlp_fc2_b,
+        ] {
+            if t.present {
+                t.finalize(data_start)?;
+            }
+        }
+        self.self_attn.finalize_if_present(data_start)?;
+        self.cross_attn.finalize_if_present(data_start)
+    }
+
+    fn is_complete(&self) -> bool {
+        self.attn_ln_w.present
+            && self.attn_ln_b.present
+            && self.self_attn.is_complete()
+            && self.cross_attn_ln_w.present
+            && self.cross_attn_ln_b.present
+            && self.cross_attn.is_complete()
+            && self.mlp_ln_w.present
+            && self.mlp_ln_b.present
+            && self.mlp_fc1_w.present
+            && self.mlp_fc1_b.present
+            && self.mlp_fc2_w.present
+            && self.mlp_fc2_b.present
+    }
+
+    fn parse_field(&mut self, field: &[u8], slice: WhisperTensorSlice) {
+        if let Some(sub) = field.strip_prefix(b"attn.") {
+            self.self_attn.parse_field(sub, slice);
+        } else if let Some(sub) = field.strip_prefix(b"cross_attn.") {
+            self.cross_attn.parse_field(sub, slice);
+        } else {
+            match field {
+                b"attn_ln.weight" => self.attn_ln_w = slice,
+                b"attn_ln.bias" => self.attn_ln_b = slice,
+                b"cross_attn_ln.weight" => self.cross_attn_ln_w = slice,
+                b"cross_attn_ln.bias" => self.cross_attn_ln_b = slice,
+                b"mlp_ln.weight" => self.mlp_ln_w = slice,
+                b"mlp_ln.bias" => self.mlp_ln_b = slice,
+                b"mlp.0.weight" => self.mlp_fc1_w = slice,
+                b"mlp.0.bias" => self.mlp_fc1_b = slice,
+                b"mlp.2.weight" => self.mlp_fc2_w = slice,
+                b"mlp.2.bias" => self.mlp_fc2_b = slice,
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Verified Whisper GGUF metadata and core tensor locations.
 #[derive(Debug, Clone, Copy)]
 pub struct WhisperModelSpec {
@@ -145,6 +379,13 @@ pub struct WhisperModelSpec {
     pub encoder_conv1_b: WhisperTensorSlice,
     pub encoder_conv2_w: WhisperTensorSlice,
     pub encoder_conv2_b: WhisperTensorSlice,
+    pub encoder_ln_post_w: WhisperTensorSlice,
+    pub encoder_ln_post_b: WhisperTensorSlice,
+    pub encoder_layer_blocks: [WhisperStreamedEncoderBlock; WHISPER_MAX_LAYERS],
+    pub decoder_pos_embd: WhisperTensorSlice,
+    pub decoder_ln_w: WhisperTensorSlice,
+    pub decoder_ln_b: WhisperTensorSlice,
+    pub decoder_layer_blocks: [WhisperStreamedDecoderBlock; WHISPER_MAX_LAYERS],
     pub decoder_token_embd: WhisperTensorSlice,
     /// Bounded prefix of `tokenizer.ggml.tokens` for zero-alloc token text emission.
     pub inline_tokens: [[u8; MAX_TOKEN_TEXT_BYTES]; MAX_INLINE_VOCAB_TOKENS],
@@ -422,6 +663,13 @@ pub fn probe_whisper_gguf<R: ByteReader>(
         encoder_conv1_b: WhisperTensorSlice::EMPTY,
         encoder_conv2_w: WhisperTensorSlice::EMPTY,
         encoder_conv2_b: WhisperTensorSlice::EMPTY,
+        encoder_ln_post_w: WhisperTensorSlice::EMPTY,
+        encoder_ln_post_b: WhisperTensorSlice::EMPTY,
+        encoder_layer_blocks: [WhisperStreamedEncoderBlock::EMPTY; WHISPER_MAX_LAYERS],
+        decoder_pos_embd: WhisperTensorSlice::EMPTY,
+        decoder_ln_w: WhisperTensorSlice::EMPTY,
+        decoder_ln_b: WhisperTensorSlice::EMPTY,
+        decoder_layer_blocks: [WhisperStreamedDecoderBlock::EMPTY; WHISPER_MAX_LAYERS],
         decoder_token_embd: WhisperTensorSlice::EMPTY,
         inline_tokens,
         inline_token_lens,
@@ -463,10 +711,37 @@ pub fn probe_whisper_gguf<R: ByteReader>(
             b"encoder.conv1.bias" => spec.encoder_conv1_b = slice,
             b"encoder.conv2.weight" => spec.encoder_conv2_w = slice,
             b"encoder.conv2.bias" => spec.encoder_conv2_b = slice,
+            b"encoder.ln_post.weight" => spec.encoder_ln_post_w = slice,
+            b"encoder.ln_post.bias" => spec.encoder_ln_post_b = slice,
+            b"decoder.positional_embedding" => spec.decoder_pos_embd = slice,
+            b"decoder.ln.weight" => spec.decoder_ln_w = slice,
+            b"decoder.ln.bias" => spec.decoder_ln_b = slice,
             b"decoder.token_embedding.weight" | b"token_embd.weight" => {
                 spec.decoder_token_embd = slice;
             }
-            _ => {}
+            other => {
+                if let Some(rest) = other.strip_prefix(b"encoder.blocks.") {
+                    if let Some(dot) = rest.iter().position(|&b| b == b'.') {
+                        if let Ok(idx_str) = core::str::from_utf8(&rest[..dot]) {
+                            if let Ok(idx) = idx_str.parse::<usize>() {
+                                if idx < WHISPER_MAX_LAYERS {
+                                    spec.encoder_layer_blocks[idx].parse_field(&rest[dot + 1..], slice);
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(rest) = other.strip_prefix(b"decoder.blocks.") {
+                    if let Some(dot) = rest.iter().position(|&b| b == b'.') {
+                        if let Ok(idx_str) = core::str::from_utf8(&rest[..dot]) {
+                            if let Ok(idx) = idx_str.parse::<usize>() {
+                                if idx < WHISPER_MAX_LAYERS {
+                                    spec.decoder_layer_blocks[idx].parse_field(&rest[dot + 1..], slice);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -490,6 +765,23 @@ pub fn probe_whisper_gguf<R: ByteReader>(
         t.finalize(data_start)?;
     }
 
+    for t in [
+        &mut spec.encoder_ln_post_w,
+        &mut spec.encoder_ln_post_b,
+        &mut spec.decoder_pos_embd,
+        &mut spec.decoder_ln_w,
+        &mut spec.decoder_ln_b,
+    ] {
+        if t.present {
+            t.finalize(data_start)?;
+        }
+    }
+    for blk in &mut spec.encoder_layer_blocks {
+        blk.finalize_if_present(data_start)?;
+    }
+    for blk in &mut spec.decoder_layer_blocks {
+        blk.finalize_if_present(data_start)?;
+    }
     if spec.encoder_conv1_b.dims[0] != embedding_length as u64
         || spec.encoder_conv2_b.dims[0] != embedding_length as u64
         || spec.decoder_token_embd.dims[0] != embedding_length as u64
@@ -1170,6 +1462,448 @@ pub fn whisper_greedy_decode(
     Ok(generated)
 }
 
+/// Streams a linear projection `y[t, o] = dot(W[o, :], x[t, :]) + (b[o] if Some)` across `seq_len` rows.
+fn linear_rows_streamed<R: ByteReader>(
+    reader: &mut R,
+    weight: &WhisperTensorSlice,
+    bias: Option<&WhisperTensorSlice>,
+    x: &[f32],
+    seq_len: usize,
+    in_dim: usize,
+    out_dim: usize,
+    out: &mut [f32],
+    row_buf: &mut [f32],
+) -> Result<(), WhisperError> {
+    if in_dim > MAX_WHISPER_EMBED_DIM * 4
+        || row_buf.len() < in_dim
+        || x.len() < seq_len * in_dim
+        || out.len() < seq_len * out_dim
+    {
+        return Err(WhisperError::InvalidTensorShape);
+    }
+    let mut b_buf = [0.0f32; MAX_WHISPER_EMBED_DIM * 4];
+    if let Some(b_slice) = bias {
+        if out_dim > b_buf.len() {
+            return Err(WhisperError::InvalidTensorShape);
+        }
+        read_tensor_floats(reader, b_slice, 0, &mut b_buf[..out_dim])?;
+    }
+    let w_row = &mut row_buf[..in_dim];
+    for o in 0..out_dim {
+        read_tensor_floats(reader, weight, (o * in_dim) as u64, w_row)?;
+        let b_val = if bias.is_some() { b_buf[o] } else { 0.0f32 };
+        for t in 0..seq_len {
+            let x_row = &x[t * in_dim..(t + 1) * in_dim];
+            let mut acc = b_val;
+            for i in 0..in_dim {
+                acc += w_row[i] * x_row[i];
+            }
+            out[t * out_dim + o] = acc;
+        }
+    }
+    Ok(())
+}
+
+/// Streams Whisper's temporal 2x conv1d stem (`conv1(k=3,s=1,p=1)+GELU -> conv2(k=3,s=2,p=1)+GELU`)
+/// over `mel_frames` (`[T_mel, mel_bins]`), writing `[T_enc, d_model]` (`T_enc = (T_mel + 1) / 2`)
+/// into `out` and returning `T_enc`.
+pub fn encoder_conv_stem_streamed<R: ByteReader>(
+    reader: &mut R,
+    spec: &WhisperModelSpec,
+    mel_frames: &[[f32; WHISPER_N_MELS]],
+    out: &mut [f32],
+    conv1_scratch: &mut [f32],
+) -> Result<usize, WhisperError> {
+    let t_mel = mel_frames.len();
+    if t_mel == 0 {
+        return Ok(0);
+    }
+    let d_model = spec.embedding_length as usize;
+    let mel_bins = spec.mel_bins as usize;
+    let t_enc = (t_mel + 1) / 2;
+    if d_model == 0
+        || d_model > MAX_WHISPER_EMBED_DIM
+        || mel_bins != WHISPER_N_MELS
+        || conv1_scratch.len() < t_mel * d_model
+        || out.len() < t_enc * d_model
+    {
+        return Err(WhisperError::InvalidTensorShape);
+    }
+
+    let mut b_buf = [0.0f32; MAX_WHISPER_EMBED_DIM];
+    let mut w_row = [0.0f32; MAX_WHISPER_EMBED_DIM * 3];
+
+    // 1. `encoder.conv1`: [T_mel, mel_bins] -> [T_mel, d_model] (k=3, stride=1, pad=1, GELU).
+    read_tensor_floats(reader, &spec.encoder_conv1_b, 0, &mut b_buf[..d_model])?;
+    let c1_filter = mel_bins * 3;
+    for oc in 0..d_model {
+        read_tensor_floats(reader, &spec.encoder_conv1_w, (oc * c1_filter) as u64, &mut w_row[..c1_filter])?;
+        let b_val = b_buf[oc];
+        for t in 0..t_mel {
+            let mut acc = b_val;
+            for m in 0..mel_bins {
+                let k_w = &w_row[m * 3..(m + 1) * 3];
+                for k in 0..3 {
+                    let src_t = t as isize + k as isize - 1;
+                    if src_t >= 0 && (src_t as usize) < t_mel {
+                        acc += k_w[k] * mel_frames[src_t as usize][m];
+                    }
+                }
+            }
+            conv1_scratch[t * d_model + oc] = gelu_tanh(acc);
+        }
+    }
+
+    // 2. `encoder.conv2`: [T_mel, d_model] -> [T_enc, d_model] (k=3, stride=2, pad=1, GELU).
+    read_tensor_floats(reader, &spec.encoder_conv2_b, 0, &mut b_buf[..d_model])?;
+    let c2_filter = d_model * 3;
+    for oc in 0..d_model {
+        read_tensor_floats(reader, &spec.encoder_conv2_w, (oc * c2_filter) as u64, &mut w_row[..c2_filter])?;
+        let b_val = b_buf[oc];
+        for te in 0..t_enc {
+            let center = (te * 2) as isize;
+            let mut acc = b_val;
+            for ic in 0..d_model {
+                let k_w = &w_row[ic * 3..(ic + 1) * 3];
+                for k in 0..3 {
+                    let src_t = center + k as isize - 1;
+                    if src_t >= 0 && (src_t as usize) < t_mel {
+                        acc += k_w[k] * conv1_scratch[(src_t as usize) * d_model + ic];
+                    }
+                }
+            }
+            out[te * d_model + oc] = gelu_tanh(acc);
+        }
+    }
+
+    Ok(t_enc)
+}
+
+fn mha_streamed<R: ByteReader>(
+    reader: &mut R,
+    mha: &WhisperStreamedMha,
+    q_in: &[f32],
+    kv_in: &[f32],
+    q_len: usize,
+    kv_len: usize,
+    d_model: usize,
+    n_heads: usize,
+    causal: bool,
+    out: &mut [f32],
+    scratch: &mut [f32],
+) -> Result<(), WhisperError> {
+    if !mha.is_complete() {
+        return Err(WhisperError::MissingTensor);
+    }
+    let need = (q_len + 2 * kv_len) * d_model + q_len * d_model + q_len * kv_len + d_model;
+    if scratch.len() < need {
+        return Err(WhisperError::InvalidTensorShape);
+    }
+    let (q, rest) = scratch.split_at_mut(q_len * d_model);
+    let (k, rest) = rest.split_at_mut(kv_len * d_model);
+    let (v, rest) = rest.split_at_mut(kv_len * d_model);
+    let (attn_out, rest) = rest.split_at_mut(q_len * d_model);
+    let (scores, row_buf) = rest.split_at_mut(q_len * kv_len);
+
+    linear_rows_streamed(reader, &mha.q_w, Some(&mha.q_b), q_in, q_len, d_model, d_model, q, row_buf)?;
+    linear_rows_streamed(reader, &mha.k_w, None, kv_in, kv_len, d_model, d_model, k, row_buf)?;
+    linear_rows_streamed(reader, &mha.v_w, Some(&mha.v_b), kv_in, kv_len, d_model, d_model, v, row_buf)?;
+
+    // Scaled dot-product multi-head attention over pre-projected Q/K/V.
+    let head_dim = d_model / n_heads;
+    let scale = 1.0f32 / f32_sqrt(head_dim as f32);
+    attn_out.fill(0.0f32);
+    for h in 0..n_heads {
+        let h_off = h * head_dim;
+        for qi in 0..q_len {
+            let valid_kv = if causal { (qi + 1).min(kv_len) } else { kv_len };
+            let q_vec = &q[qi * d_model + h_off..qi * d_model + h_off + head_dim];
+            let row_scores = &mut scores[qi * kv_len..qi * kv_len + valid_kv];
+            let mut max_s = f32::NEG_INFINITY;
+            for ki in 0..valid_kv {
+                let k_vec = &k[ki * d_model + h_off..ki * d_model + h_off + head_dim];
+                let mut dot = 0.0f32;
+                for d in 0..head_dim {
+                    dot += q_vec[d] * k_vec[d];
+                }
+                let s = dot * scale;
+                row_scores[ki] = s;
+                if s > max_s {
+                    max_s = s;
+                }
+            }
+            let mut sum_exp = 0.0f32;
+            for s in row_scores.iter_mut() {
+                let e = f32_exp(*s - max_s);
+                *s = e;
+                sum_exp += e;
+            }
+            let inv_sum = if sum_exp > 0.0 { 1.0f32 / sum_exp } else { 0.0f32 };
+            let out_vec = &mut attn_out[qi * d_model + h_off..qi * d_model + h_off + head_dim];
+            for ki in 0..valid_kv {
+                let w = row_scores[ki] * inv_sum;
+                let v_vec = &v[ki * d_model + h_off..ki * d_model + h_off + head_dim];
+                for d in 0..head_dim {
+                    out_vec[d] += w * v_vec[d];
+                }
+            }
+        }
+    }
+
+    linear_rows_streamed(reader, &mha.out_w, Some(&mha.out_b), attn_out, q_len, d_model, d_model, out, row_buf)
+}
+
+/// Runs one streamed Whisper encoder transformer block in-place over `[seq_len, d_model]`.
+pub fn encoder_block_streamed<R: ByteReader>(
+    reader: &mut R,
+    blk: &WhisperStreamedEncoderBlock,
+    x: &mut [f32],
+    seq_len: usize,
+    d_model: usize,
+    n_heads: usize,
+    scratch: &mut [f32],
+) -> Result<(), WhisperError> {
+    if !blk.is_complete() {
+        return Err(WhisperError::MissingTensor);
+    }
+    let sd = seq_len * d_model;
+    let mha_need = 4 * sd + seq_len * seq_len + d_model;
+    let ffn_need = 4 * sd + 4 * d_model;
+    let sub_need = if mha_need > ffn_need { mha_need } else { ffn_need };
+    if x.len() < sd || scratch.len() < 2 * sd + sub_need {
+        return Err(WhisperError::InvalidTensorShape);
+    }
+    let (normed, rest) = scratch.split_at_mut(sd);
+    let (sub_out, sub_scratch) = rest.split_at_mut(sd);
+
+    let mut ln_w = [0.0f32; MAX_WHISPER_EMBED_DIM];
+    let mut ln_b = [0.0f32; MAX_WHISPER_EMBED_DIM];
+
+    read_tensor_floats(reader, &blk.attn_ln_w, 0, &mut ln_w[..d_model])?;
+    read_tensor_floats(reader, &blk.attn_ln_b, 0, &mut ln_b[..d_model])?;
+    layer_norm_rows(&x[..sd], normed, seq_len, d_model, &ln_w[..d_model], &ln_b[..d_model], 1e-5)?;
+    mha_streamed(reader, &blk.attn, normed, normed, seq_len, seq_len, d_model, n_heads, false, sub_out, sub_scratch)?;
+    for i in 0..sd {
+        x[i] += sub_out[i];
+    }
+
+    read_tensor_floats(reader, &blk.mlp_ln_w, 0, &mut ln_w[..d_model])?;
+    read_tensor_floats(reader, &blk.mlp_ln_b, 0, &mut ln_b[..d_model])?;
+    layer_norm_rows(&x[..sd], normed, seq_len, d_model, &ln_w[..d_model], &ln_b[..d_model], 1e-5)?;
+    let (ffn_h, row_buf) = sub_scratch.split_at_mut(4 * sd);
+    linear_rows_streamed(reader, &blk.mlp_fc1_w, Some(&blk.mlp_fc1_b), normed, seq_len, d_model, 4 * d_model, ffn_h, row_buf)?;
+    for v in ffn_h.iter_mut() {
+        *v = gelu_tanh(*v);
+    }
+    linear_rows_streamed(reader, &blk.mlp_fc2_w, Some(&blk.mlp_fc2_b), ffn_h, seq_len, 4 * d_model, d_model, sub_out, row_buf)?;
+    for i in 0..sd {
+        x[i] += sub_out[i];
+    }
+    Ok(())
+}
+
+/// Runs one streamed Whisper decoder transformer block in-place over `[dec_len, d_model]`.
+pub fn decoder_block_streamed<R: ByteReader>(
+    reader: &mut R,
+    blk: &WhisperStreamedDecoderBlock,
+    x: &mut [f32],
+    enc_out: &[f32],
+    dec_len: usize,
+    enc_len: usize,
+    d_model: usize,
+    n_heads: usize,
+    scratch: &mut [f32],
+) -> Result<(), WhisperError> {
+    if !blk.is_complete() {
+        return Err(WhisperError::MissingTensor);
+    }
+    let dd = dec_len * d_model;
+    let self_need = 4 * dd + dec_len * dec_len + d_model;
+    let cross_need = (2 * dec_len + 2 * enc_len) * d_model + dec_len * enc_len + d_model;
+    let ffn_need = 4 * dd + 4 * d_model;
+    let sub_need = self_need.max(cross_need).max(ffn_need);
+    if x.len() < dd || enc_out.len() < enc_len * d_model || scratch.len() < 2 * dd + sub_need {
+        return Err(WhisperError::InvalidTensorShape);
+    }
+    let (normed, rest) = scratch.split_at_mut(dd);
+    let (sub_out, sub_scratch) = rest.split_at_mut(dd);
+
+    let mut ln_w = [0.0f32; MAX_WHISPER_EMBED_DIM];
+    let mut ln_b = [0.0f32; MAX_WHISPER_EMBED_DIM];
+
+    read_tensor_floats(reader, &blk.attn_ln_w, 0, &mut ln_w[..d_model])?;
+    read_tensor_floats(reader, &blk.attn_ln_b, 0, &mut ln_b[..d_model])?;
+    layer_norm_rows(&x[..dd], normed, dec_len, d_model, &ln_w[..d_model], &ln_b[..d_model], 1e-5)?;
+    mha_streamed(reader, &blk.self_attn, normed, normed, dec_len, dec_len, d_model, n_heads, true, sub_out, sub_scratch)?;
+    for i in 0..dd {
+        x[i] += sub_out[i];
+    }
+
+    read_tensor_floats(reader, &blk.cross_attn_ln_w, 0, &mut ln_w[..d_model])?;
+    read_tensor_floats(reader, &blk.cross_attn_ln_b, 0, &mut ln_b[..d_model])?;
+    layer_norm_rows(&x[..dd], normed, dec_len, d_model, &ln_w[..d_model], &ln_b[..d_model], 1e-5)?;
+    mha_streamed(reader, &blk.cross_attn, normed, enc_out, dec_len, enc_len, d_model, n_heads, false, sub_out, sub_scratch)?;
+    for i in 0..dd {
+        x[i] += sub_out[i];
+    }
+
+    read_tensor_floats(reader, &blk.mlp_ln_w, 0, &mut ln_w[..d_model])?;
+    read_tensor_floats(reader, &blk.mlp_ln_b, 0, &mut ln_b[..d_model])?;
+    layer_norm_rows(&x[..dd], normed, dec_len, d_model, &ln_w[..d_model], &ln_b[..d_model], 1e-5)?;
+    let (ffn_h, row_buf) = sub_scratch.split_at_mut(4 * dd);
+    linear_rows_streamed(reader, &blk.mlp_fc1_w, Some(&blk.mlp_fc1_b), normed, dec_len, d_model, 4 * d_model, ffn_h, row_buf)?;
+    for v in ffn_h.iter_mut() {
+        *v = gelu_tanh(*v);
+    }
+    linear_rows_streamed(reader, &blk.mlp_fc2_w, Some(&blk.mlp_fc2_b), ffn_h, dec_len, 4 * d_model, d_model, sub_out, row_buf)?;
+    for i in 0..dd {
+        x[i] += sub_out[i];
+    }
+    Ok(())
+}
+
+/// Runs the full streamed Whisper encoder-decoder transformer over `mel_frames`,
+/// greedily decoding up to `max_tokens` and emitting token text into `text_out`.
+pub fn transcribe_whisper_mels_streamed<R: ByteReader>(
+    reader: &mut R,
+    spec: &WhisperModelSpec,
+    mel_frames: &[[f32; WHISPER_N_MELS]],
+    prompt_tokens: &[u32],
+    eot_token: u32,
+    max_tokens: usize,
+    out_tokens: &mut [u32],
+    text_out: &mut [u8],
+    scratch: &mut [f32],
+) -> Result<(usize, usize), WhisperError> {
+    let enc_layers = spec.encoder_blocks as usize;
+    let dec_layers = spec.decoder_blocks as usize;
+    let d_model = spec.embedding_length as usize;
+    let n_heads = spec.head_count as usize;
+    let vocab_size = spec.vocab_size as usize;
+    if enc_layers == 0
+        || dec_layers == 0
+        || enc_layers > WHISPER_MAX_LAYERS
+        || dec_layers > WHISPER_MAX_LAYERS
+        || d_model == 0
+        || d_model > MAX_WHISPER_EMBED_DIM
+        || prompt_tokens.is_empty()
+    {
+        return Err(WhisperError::InvalidMetadata);
+    }
+    if !spec.encoder_ln_post_w.present
+        || !spec.encoder_ln_post_b.present
+        || !spec.decoder_pos_embd.present
+        || !spec.decoder_ln_w.present
+        || !spec.decoder_ln_b.present
+        || spec.encoder_layer_blocks[..enc_layers].iter().any(|b| !b.is_complete())
+        || spec.decoder_layer_blocks[..dec_layers].iter().any(|b| !b.is_complete())
+    {
+        return Err(WhisperError::MissingTensor);
+    }
+
+    let t_mel = mel_frames.len();
+    let t_enc = (t_mel + 1) / 2;
+    let max_dec = (prompt_tokens.len() + max_tokens).min(64);
+    let enc_need = t_enc * d_model;
+    let dec_need = max_dec * d_model;
+    let blk_need = 4 * enc_need.max(dec_need) + (2 * dec_need + 2 * enc_need) + dec_need.max(enc_need) + 4 * d_model;
+    if scratch.len() < enc_need + dec_need + blk_need.max(t_mel * d_model) {
+        return Err(WhisperError::InvalidTensorShape);
+    }
+    let (enc_out, rest) = scratch.split_at_mut(enc_need);
+    let (dec_hidden, blk_scratch) = rest.split_at_mut(dec_need);
+
+    let enc_len = encoder_conv_stem_streamed(reader, spec, mel_frames, enc_out, blk_scratch)?;
+    add_sinusoidal_pos_emb(enc_out, enc_len, d_model)?;
+    for l in 0..enc_layers {
+        encoder_block_streamed(reader, &spec.encoder_layer_blocks[l], enc_out, enc_len, d_model, n_heads, blk_scratch)?;
+    }
+    let mut ln_w = [0.0f32; MAX_WHISPER_EMBED_DIM];
+    let mut ln_b = [0.0f32; MAX_WHISPER_EMBED_DIM];
+    read_tensor_floats(reader, &spec.encoder_ln_post_w, 0, &mut ln_w[..d_model])?;
+    read_tensor_floats(reader, &spec.encoder_ln_post_b, 0, &mut ln_b[..d_model])?;
+    layer_norm_rows(enc_out, &mut blk_scratch[..enc_len * d_model], enc_len, d_model, &ln_w[..d_model], &ln_b[..d_model], 1e-5)?;
+    enc_out[..enc_len * d_model].copy_from_slice(&blk_scratch[..enc_len * d_model]);
+
+    let mut tok_buf = [0u32; 64];
+    let mut cur_len = prompt_tokens.len().min(64);
+    tok_buf[..cur_len].copy_from_slice(&prompt_tokens[..cur_len]);
+    let mut generated = 0usize;
+    let mut text_written = 0usize;
+    let mut row_buf = [0.0f32; MAX_WHISPER_EMBED_DIM];
+
+    while generated < max_tokens && generated < out_tokens.len() && cur_len < 64 {
+        for pos in 0..cur_len {
+            let tid = tok_buf[pos] as usize;
+            if tid >= vocab_size {
+                return Err(WhisperError::InvalidTensorShape);
+            }
+            let dst = &mut dec_hidden[pos * d_model..(pos + 1) * d_model];
+            read_tensor_floats(reader, &spec.decoder_token_embd, (tid * d_model) as u64, dst)?;
+            read_tensor_floats(reader, &spec.decoder_pos_embd, (pos * d_model) as u64, &mut row_buf[..d_model])?;
+            for i in 0..d_model {
+                dst[i] += row_buf[i];
+            }
+        }
+        for l in 0..dec_layers {
+            decoder_block_streamed(
+                reader,
+                &spec.decoder_layer_blocks[l],
+                &mut dec_hidden[..cur_len * d_model],
+                enc_out,
+                cur_len,
+                enc_len,
+                d_model,
+                n_heads,
+                blk_scratch,
+            )?;
+        }
+        read_tensor_floats(reader, &spec.decoder_ln_w, 0, &mut ln_w[..d_model])?;
+        read_tensor_floats(reader, &spec.decoder_ln_b, 0, &mut ln_b[..d_model])?;
+        layer_norm_rows(
+            &dec_hidden[..cur_len * d_model],
+            &mut blk_scratch[..cur_len * d_model],
+            cur_len,
+            d_model,
+            &ln_w[..d_model],
+            &ln_b[..d_model],
+            1e-5,
+        )?;
+        dec_hidden[..cur_len * d_model].copy_from_slice(&blk_scratch[..cur_len * d_model]);
+
+        let last_h = &dec_hidden[(cur_len - 1) * d_model..cur_len * d_model];
+        let mut best_tok = 0u32;
+        let mut best_logit = f32::NEG_INFINITY;
+        for vid in 0..vocab_size {
+            read_tensor_floats(reader, &spec.decoder_token_embd, (vid * d_model) as u64, &mut row_buf[..d_model])?;
+            let mut dot = 0.0f32;
+            for i in 0..d_model {
+                dot += last_h[i] * row_buf[i];
+            }
+            if dot > best_logit {
+                best_logit = dot;
+                best_tok = vid as u32;
+            }
+        }
+        out_tokens[generated] = best_tok;
+        generated += 1;
+        if best_tok == eot_token {
+            break;
+        }
+        if (best_tok as usize) < spec.inline_token_count {
+            let tlen = spec.inline_token_lens[best_tok as usize] as usize;
+            let piece = &spec.inline_tokens[best_tok as usize][..tlen];
+            let copy_len = piece.len().min(text_out.len().saturating_sub(text_written));
+            text_out[text_written..text_written + copy_len].copy_from_slice(&piece[..copy_len]);
+            text_written += copy_len;
+        }
+        tok_buf[cur_len] = best_tok;
+        cur_len += 1;
+    }
+
+    Ok((generated, text_written))
+}
+
 /// Probes VFS on bare-metal InterOS for a verified Whisper GGUF artifact.
 #[cfg(target_os = "none")]
 #[allow(dead_code)]
@@ -1722,5 +2456,185 @@ mod tests {
         )
         .expect("greedy decode max_tokens=0");
         assert_eq!(n0, 0);
+    }
+
+    fn build_full_synthetic_whisper_gguf(
+        dim: usize,
+        tokens: &[&str],
+        eot_id: usize,
+    ) -> alloc::vec::Vec<u8> {
+        let mut buf = alloc::vec::Vec::new();
+        let mel_bins = WHISPER_N_MELS;
+        let vocab_size = tokens.len();
+
+        // Collect (name, dims, data)
+        let mut tensors: alloc::vec::Vec<(&str, alloc::vec::Vec<u64>, alloc::vec::Vec<f32>)> =
+            alloc::vec::Vec::new();
+
+        tensors.push(("encoder.conv1.weight", alloc::vec![3, mel_bins as u64, dim as u64], alloc::vec![0.02f32; dim * mel_bins * 3]));
+        tensors.push(("encoder.conv1.bias", alloc::vec![dim as u64], alloc::vec![0.0f32; dim]));
+        tensors.push(("encoder.conv2.weight", alloc::vec![3, dim as u64, dim as u64], alloc::vec![0.02f32; dim * dim * 3]));
+        tensors.push(("encoder.conv2.bias", alloc::vec![dim as u64], alloc::vec![0.0f32; dim]));
+        tensors.push(("encoder.ln_post.weight", alloc::vec![dim as u64], alloc::vec![1.0f32; dim]));
+        tensors.push(("encoder.ln_post.bias", alloc::vec![dim as u64], alloc::vec![0.0f32; dim]));
+
+        let eye = make_identity_matrix(dim, 0.5);
+        tensors.push(("encoder.blocks.0.attn_ln.weight", alloc::vec![dim as u64], alloc::vec![1.0f32; dim]));
+        tensors.push(("encoder.blocks.0.attn_ln.bias", alloc::vec![dim as u64], alloc::vec![0.0f32; dim]));
+        tensors.push(("encoder.blocks.0.attn.query.weight", alloc::vec![dim as u64, dim as u64], eye.clone()));
+        tensors.push(("encoder.blocks.0.attn.query.bias", alloc::vec![dim as u64], alloc::vec![0.0f32; dim]));
+        tensors.push(("encoder.blocks.0.attn.key.weight", alloc::vec![dim as u64, dim as u64], eye.clone()));
+        tensors.push(("encoder.blocks.0.attn.value.weight", alloc::vec![dim as u64, dim as u64], eye.clone()));
+        tensors.push(("encoder.blocks.0.attn.value.bias", alloc::vec![dim as u64], alloc::vec![0.0f32; dim]));
+        tensors.push(("encoder.blocks.0.attn.out.weight", alloc::vec![dim as u64, dim as u64], eye.clone()));
+        tensors.push(("encoder.blocks.0.attn.out.bias", alloc::vec![dim as u64], alloc::vec![0.0f32; dim]));
+        tensors.push(("encoder.blocks.0.mlp_ln.weight", alloc::vec![dim as u64], alloc::vec![1.0f32; dim]));
+        tensors.push(("encoder.blocks.0.mlp_ln.bias", alloc::vec![dim as u64], alloc::vec![0.0f32; dim]));
+        tensors.push(("encoder.blocks.0.mlp.0.weight", alloc::vec![dim as u64, (4 * dim) as u64], alloc::vec![0.05f32; 4 * dim * dim]));
+        tensors.push(("encoder.blocks.0.mlp.0.bias", alloc::vec![(4 * dim) as u64], alloc::vec![0.0f32; 4 * dim]));
+        tensors.push(("encoder.blocks.0.mlp.2.weight", alloc::vec![(4 * dim) as u64, dim as u64], alloc::vec![0.05f32; 4 * dim * dim]));
+        tensors.push(("encoder.blocks.0.mlp.2.bias", alloc::vec![dim as u64], alloc::vec![0.0f32; dim]));
+
+        tensors.push(("decoder.positional_embedding", alloc::vec![dim as u64, 16], alloc::vec![0.0f32; 16 * dim]));
+        tensors.push(("decoder.ln.weight", alloc::vec![dim as u64], alloc::vec![1.0f32; dim]));
+        tensors.push(("decoder.ln.bias", alloc::vec![dim as u64], alloc::vec![0.0f32; dim]));
+
+        tensors.push(("decoder.blocks.0.attn_ln.weight", alloc::vec![dim as u64], alloc::vec![1.0f32; dim]));
+        tensors.push(("decoder.blocks.0.attn_ln.bias", alloc::vec![dim as u64], alloc::vec![0.0f32; dim]));
+        tensors.push(("decoder.blocks.0.attn.query.weight", alloc::vec![dim as u64, dim as u64], eye.clone()));
+        tensors.push(("decoder.blocks.0.attn.query.bias", alloc::vec![dim as u64], alloc::vec![0.0f32; dim]));
+        tensors.push(("decoder.blocks.0.attn.key.weight", alloc::vec![dim as u64, dim as u64], eye.clone()));
+        tensors.push(("decoder.blocks.0.attn.value.weight", alloc::vec![dim as u64, dim as u64], eye.clone()));
+        tensors.push(("decoder.blocks.0.attn.value.bias", alloc::vec![dim as u64], alloc::vec![0.0f32; dim]));
+        tensors.push(("decoder.blocks.0.attn.out.weight", alloc::vec![dim as u64, dim as u64], eye.clone()));
+        tensors.push(("decoder.blocks.0.attn.out.bias", alloc::vec![dim as u64], alloc::vec![0.0f32; dim]));
+        tensors.push(("decoder.blocks.0.cross_attn_ln.weight", alloc::vec![dim as u64], alloc::vec![1.0f32; dim]));
+        tensors.push(("decoder.blocks.0.cross_attn_ln.bias", alloc::vec![dim as u64], alloc::vec![0.0f32; dim]));
+        tensors.push(("decoder.blocks.0.cross_attn.query.weight", alloc::vec![dim as u64, dim as u64], eye.clone()));
+        tensors.push(("decoder.blocks.0.cross_attn.query.bias", alloc::vec![dim as u64], alloc::vec![0.0f32; dim]));
+        tensors.push(("decoder.blocks.0.cross_attn.key.weight", alloc::vec![dim as u64, dim as u64], eye.clone()));
+        tensors.push(("decoder.blocks.0.cross_attn.value.weight", alloc::vec![dim as u64, dim as u64], eye.clone()));
+        tensors.push(("decoder.blocks.0.cross_attn.value.bias", alloc::vec![dim as u64], alloc::vec![0.0f32; dim]));
+        tensors.push(("decoder.blocks.0.cross_attn.out.weight", alloc::vec![dim as u64, dim as u64], eye.clone()));
+        tensors.push(("decoder.blocks.0.cross_attn.out.bias", alloc::vec![dim as u64], alloc::vec![0.0f32; dim]));
+        tensors.push(("decoder.blocks.0.mlp_ln.weight", alloc::vec![dim as u64], alloc::vec![1.0f32; dim]));
+        tensors.push(("decoder.blocks.0.mlp_ln.bias", alloc::vec![dim as u64], alloc::vec![0.0f32; dim]));
+        tensors.push(("decoder.blocks.0.mlp.0.weight", alloc::vec![dim as u64, (4 * dim) as u64], alloc::vec![0.05f32; 4 * dim * dim]));
+        tensors.push(("decoder.blocks.0.mlp.0.bias", alloc::vec![(4 * dim) as u64], alloc::vec![0.0f32; 4 * dim]));
+        tensors.push(("decoder.blocks.0.mlp.2.weight", alloc::vec![(4 * dim) as u64, dim as u64], alloc::vec![0.05f32; 4 * dim * dim]));
+        tensors.push(("decoder.blocks.0.mlp.2.bias", alloc::vec![dim as u64], alloc::vec![0.0f32; dim]));
+
+        let mut tok_emb = alloc::vec![0.0f32; vocab_size * dim];
+        for v in 0..vocab_size {
+            for d in 0..dim {
+                tok_emb[v * dim + d] = if v == eot_id { -2.0 } else if d == 0 { (v as f32) + 1.0 } else { 0.1 };
+            }
+        }
+        tensors.push(("decoder.token_embedding.weight", alloc::vec![dim as u64, vocab_size as u64], tok_emb));
+
+        buf.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&7u64.to_le_bytes());
+
+        let push_kv_str = |b: &mut alloc::vec::Vec<u8>, k: &str, v: &str| {
+            push_str(b, k);
+            b.extend_from_slice(&8u32.to_le_bytes());
+            push_str(b, v);
+        };
+        let push_kv_u32 = |b: &mut alloc::vec::Vec<u8>, k: &str, v: u32| {
+            push_str(b, k);
+            b.extend_from_slice(&4u32.to_le_bytes());
+            b.extend_from_slice(&v.to_le_bytes());
+        };
+        push_kv_str(&mut buf, "general.architecture", "whisper");
+        push_kv_u32(&mut buf, "whisper.encoder.block_count", 1);
+        push_kv_u32(&mut buf, "whisper.decoder.block_count", 1);
+        push_kv_u32(&mut buf, "whisper.embedding_length", dim as u32);
+        push_kv_u32(&mut buf, "whisper.attention.head_count", 2);
+        push_kv_u32(&mut buf, "whisper.mel_bins", mel_bins as u32);
+        push_str(&mut buf, "tokenizer.ggml.tokens");
+        buf.extend_from_slice(&9u32.to_le_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        buf.extend_from_slice(&(vocab_size as u64).to_le_bytes());
+        for tok in tokens {
+            push_str(&mut buf, tok);
+        }
+
+        let mut offset = 0u64;
+        for (name, dims, data) in &tensors {
+            push_str(&mut buf, name);
+            buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for d in dims {
+                buf.extend_from_slice(&d.to_le_bytes());
+            }
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&offset.to_le_bytes());
+            offset += (data.len() * 4) as u64;
+        }
+        while buf.len() % 32 != 0 {
+            buf.push(0);
+        }
+        for (_, _, data) in &tensors {
+            for &v in data {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn temporal_conv_stem_downsamples_2x_and_preserves_order() {
+        let gguf = build_full_synthetic_whisper_gguf(8, &["<|sot|>", "hi", "<|eot|>"], 2);
+        let mut reader = SliceReader::new(&gguf);
+        let spec = probe_whisper_gguf(&mut reader).expect("probe synthetic whisper");
+        let mel_a = [[0.25f32; WHISPER_N_MELS]; 6];
+        let mut mel_b = mel_a;
+        mel_b[5] = [1.5f32; WHISPER_N_MELS];
+
+        let mut out_a = [0.0f32; 3 * 8];
+        let mut out_b = [0.0f32; 3 * 8];
+        let mut scratch = [0.0f32; 6 * 8];
+        let enc_a = encoder_conv_stem_streamed(&mut reader, &spec, &mel_a, &mut out_a, &mut scratch)
+            .expect("conv stem a");
+        let enc_b = encoder_conv_stem_streamed(&mut reader, &spec, &mel_b, &mut out_b, &mut scratch)
+            .expect("conv stem b");
+        assert_eq!(enc_a, 3);
+        assert_eq!(enc_b, 3);
+        // Frame 0 only sees t=0..1, so frame 0 must match while frame 2 differs.
+        let diff0: f32 = (0..8).map(|d| (out_a[d] - out_b[d]).abs()).sum();
+        let diff2: f32 = (0..8).map(|d| (out_a[16 + d] - out_b[16 + d]).abs()).sum();
+        assert!(diff0 < 1e-6, "frame 0 should be unaffected by frame 5, diff0={diff0}");
+        assert!(diff2 > 1e-2, "frame 2 should reflect frame 5, diff2={diff2}");
+    }
+
+    #[test]
+    fn streamed_whisper_full_transformer_synthetic_gguf() {
+        let gguf = build_full_synthetic_whisper_gguf(8, &["<|sot|>", "hello", " world", "<|eot|>"], 3);
+        let mut reader = SliceReader::new(&gguf);
+        let spec = probe_whisper_gguf(&mut reader).expect("probe full synthetic whisper");
+        assert!(spec.encoder_layer_blocks[0].is_complete());
+        assert!(spec.decoder_layer_blocks[0].is_complete());
+
+        let mels = [[0.4f32; WHISPER_N_MELS]; 4];
+        let mut out_tokens = [0u32; 4];
+        let mut text_out = [0u8; 64];
+        let mut scratch = alloc::vec![0.0f32; 4096];
+        let (n_tok, n_bytes) = transcribe_whisper_mels_streamed(
+            &mut reader,
+            &spec,
+            &mels,
+            &[0],
+            3,
+            4,
+            &mut out_tokens,
+            &mut text_out,
+            &mut scratch,
+        )
+        .expect("transcribe full synthetic whisper");
+        assert!(n_tok >= 1 && n_tok <= 4);
+        assert!(n_bytes > 0);
+        let text = core::str::from_utf8(&text_out[..n_bytes]).expect("utf8 text");
+        assert!(!text.is_empty());
     }
 }
