@@ -1940,7 +1940,8 @@ impl DalvikObject {
             | "Ljava/util/concurrent/ConcurrentHashMap;"
             | "Ljava/util/Map;"
             | "Ljava/util/WeakHashMap;"
-            | "Ljava/util/LinkedHashMap;" => ObjectPayload::HashMap(BTreeMap::new()),
+            | "Ljava/util/LinkedHashMap;"
+            | "Ljava/util/IdentityHashMap;" => ObjectPayload::HashMap(BTreeMap::new()),
             "Ljava/util/concurrent/atomic/AtomicInteger;"
             | "Ljava/util/concurrent/atomic/AtomicBoolean;"
             | "Ljava/util/concurrent/locks/ReentrantLock;" => ObjectPayload::AtomicInt(0),
@@ -2195,6 +2196,7 @@ pub const DEFAULT_HEAP_MAX_BYTES: usize = 16 * 1024 * 1024; // 16 MB default quo
 pub const MAX_HEAP_CEILING_BYTES: usize = 64 * 1024 * 1024; // 64 MB maximum ceiling
 pub const MAX_REGISTERS_LIMIT: usize = 2048;
 /// Reserved DalvikObject field slots for VM-managed View properties.
+const FIELD_VIEW_LAYOUT_TRANSITION: u16 = 0xFF94;
 const FIELD_VIEW_SHOW_SOFT_INPUT_ON_FOCUS: u16 = 0xFF95;
 const FIELD_VIEW_IMPORTANT_FOR_AUTOFILL: u16 = 0xFF96;
 const FIELD_VIEW_OVER_SCROLL_MODE: u16 = 0xFF97;
@@ -8112,6 +8114,8 @@ impl DalvikVmState {
                 | "getOverScrollMode"
                 | "setImportantForAutofill"
                 | "getImportantForAutofill"
+                | "setLayoutTransition"
+                | "getLayoutTransition"
                 | "setScrollContainer"
                 | "setAccessibilityDelegate"
                 | "setActivated"
@@ -8191,6 +8195,27 @@ impl DalvikVmState {
                 | "layout"
                 | "forceLayout" => {
                     match method_name {
+                        "setLayoutTransition" => {
+                            let transition = arg_values.get(1).copied().unwrap_or(0);
+                            if receiver != 0 {
+                                if let Ok(o) = self.get_object_mut(receiver) {
+                                    o.set_field(FIELD_VIEW_LAYOUT_TRANSITION, transition);
+                                }
+                            }
+                            self.last_return_value = 0;
+                            self.last_return_string = None;
+                            Ok(Some(0))
+                        }
+                        "getLayoutTransition" => {
+                            let transition = self
+                                .get_object(receiver)
+                                .ok()
+                                .map(|o| o.get_field(FIELD_VIEW_LAYOUT_TRANSITION))
+                                .unwrap_or(0);
+                            self.last_return_value = transition;
+                            self.last_return_string = None;
+                            Ok(Some(transition))
+                        }
                         "setImportantForAutofill" => {
                             let mode = arg_values.get(1).copied().unwrap_or(0);
                             if receiver != 0 {
@@ -14493,7 +14518,9 @@ impl DalvikVmState {
                         let tclass = self.get_class_descriptor_for_receiver(arg_values);
                         let field_name = self.resolve_view_string_arg(dex, arg_registers, arg_values, 1);
                         let field_idx = self.find_dex_field_index(dex, &tclass, &field_name);
-                        if field_idx.is_none() {
+                        let is_synthetic_unsafe =
+                            tclass == "Lsun/misc/Unsafe;" && field_name == "theUnsafe";
+                        if field_idx.is_none() && !is_synthetic_unsafe {
                             return Err(self.throw_exception("Ljava/lang/NoSuchFieldException;", Some(&field_name)));
                         }
                         let f_id = self.allocate_object("Ljava/lang/reflect/Field;")?;
@@ -15805,6 +15832,7 @@ impl DalvikVmState {
             | "java/util/concurrent/ConcurrentHashMap"
             | "java/util/WeakHashMap"
             | "java/util/LinkedHashMap"
+            | "java/util/IdentityHashMap"
             | "java/util/Collections$SynchronizedMap"
             | "java/util/Map" => {
                 match method_name {
@@ -22253,6 +22281,153 @@ impl DalvikVmState {
                     Ok(0)
                 }
                 _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+            },
+            "android/animation/LayoutTransition" => {
+                let receiver = arg_values.first().copied().unwrap_or(0);
+                match method_name {
+                "<init>" => {
+                    if receiver != 0 {
+                        if let Ok(o) = self.get_object_mut(receiver) {
+                            // Default enabled: APPEARING(0)|DISAPPEARING(1)|CHANGE_APPEARING(2)|CHANGE_DISAPPEARING(3)
+                            o.set_field(0x01, 0x0F);
+                            // Default durations (300ms) for transition types 0..=4 (lo/hi pairs).
+                            for t in 0u16..=4 {
+                                o.set_field(0x10 + t * 2, 300);
+                                o.set_field(0x11 + t * 2, 0);
+                            }
+                            o.set_field(0x30, 1); // animateParentHierarchy = true
+                        }
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+                "enableTransitionType" | "disableTransitionType" => {
+                    let t = arg_values.get(1).copied().unwrap_or(0);
+                    if receiver != 0 && t <= 4 {
+                        let bit = 1u32 << t;
+                        if let Ok(o) = self.get_object_mut(receiver) {
+                            let cur = o.get_field(0x01);
+                            let next = if method_name == "enableTransitionType" {
+                                cur | bit
+                            } else {
+                                cur & !bit
+                            };
+                            o.set_field(0x01, next);
+                        }
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+                "isTransitionTypeEnabled" => {
+                    let t = arg_values.get(1).copied().unwrap_or(0);
+                    let enabled = if t <= 4 {
+                        self.get_object(receiver)
+                            .ok()
+                            .map(|o| u32::from((o.get_field(0x01) & (1u32 << t)) != 0))
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    self.last_return_value = enabled;
+                    self.last_return_string = None;
+                    Ok(enabled)
+                }
+                "setDuration" => {
+                    if arg_values.len() >= 4 {
+                        let t = arg_values.get(1).copied().unwrap_or(0);
+                        let lo = arg_values.get(2).copied().unwrap_or(0);
+                        let hi = arg_values.get(3).copied().unwrap_or(0);
+                        if receiver != 0 && t <= 4 {
+                            if let Ok(o) = self.get_object_mut(receiver) {
+                                o.set_field(0x10 + (t as u16) * 2, lo);
+                                o.set_field(0x11 + (t as u16) * 2, hi);
+                            }
+                        }
+                    } else {
+                        let lo = arg_values.get(1).copied().unwrap_or(0);
+                        let hi = arg_values.get(2).copied().unwrap_or(0);
+                        if receiver != 0 {
+                            if let Ok(o) = self.get_object_mut(receiver) {
+                                for t in 0u16..=4 {
+                                    o.set_field(0x10 + t * 2, lo);
+                                    o.set_field(0x11 + t * 2, hi);
+                                }
+                            }
+                        }
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+                "getDuration" => {
+                    let t = arg_values.get(1).copied().unwrap_or(0);
+                    let (lo, hi) = if t <= 4 {
+                        self.get_object(receiver)
+                            .ok()
+                            .map(|o| (o.get_field(0x10 + (t as u16) * 2), o.get_field(0x11 + (t as u16) * 2)))
+                            .unwrap_or((300, 0))
+                    } else {
+                        (300, 0)
+                    };
+                    self.last_return_value = lo;
+                    self.last_return_wide_hi = hi;
+                    self.last_return_string = None;
+                    Ok(lo)
+                }
+                "setStartDelay" => {
+                    let t = arg_values.get(1).copied().unwrap_or(0);
+                    let lo = arg_values.get(2).copied().unwrap_or(0);
+                    let hi = arg_values.get(3).copied().unwrap_or(0);
+                    if receiver != 0 && t <= 4 {
+                        if let Ok(o) = self.get_object_mut(receiver) {
+                            o.set_field(0x20 + (t as u16) * 2, lo);
+                            o.set_field(0x21 + (t as u16) * 2, hi);
+                        }
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+                "getStartDelay" => {
+                    let t = arg_values.get(1).copied().unwrap_or(0);
+                    let (lo, hi) = if t <= 4 {
+                        self.get_object(receiver)
+                            .ok()
+                            .map(|o| (o.get_field(0x20 + (t as u16) * 2), o.get_field(0x21 + (t as u16) * 2)))
+                            .unwrap_or((0, 0))
+                    } else {
+                        (0, 0)
+                    };
+                    self.last_return_value = lo;
+                    self.last_return_wide_hi = hi;
+                    self.last_return_string = None;
+                    Ok(lo)
+                }
+                "setAnimateParentHierarchy" => {
+                    let v = u32::from(arg_values.get(1).copied().unwrap_or(0) != 0);
+                    if receiver != 0 {
+                        if let Ok(o) = self.get_object_mut(receiver) {
+                            o.set_field(0x30, v);
+                        }
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+                "isChangingLayout" | "isRunning" => {
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+                "addTransitionListener" | "removeTransitionListener" | "setInterpolator" => {
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+                _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+                }
             },
             "android/animation/AnimatorInflater" => match method_name {
                 "loadStateListAnimator" => {
