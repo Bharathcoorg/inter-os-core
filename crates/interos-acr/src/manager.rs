@@ -1175,15 +1175,22 @@ fn extract_apk_runtime_resources_with_limits(
 ) -> Result<AcrRuntimeResources, AcrError> {
     let zip = ZipArchive::parse(apk_bytes).map_err(|_| AcrError::ApkParseFailed)?;
     let mut layout_xmls = BTreeMap::new();
+    let mut xml_file_count = 0usize;
     let mut total_bytes = 0usize;
 
     for entry in &zip.entries {
         if !entry.name.starts_with("res/") || !entry.name.ends_with(".xml") {
             continue;
         }
-        if layout_xmls.len() >= max_files {
+        xml_file_count = xml_file_count
+            .checked_add(1)
+            .ok_or(AcrError::ResourceBudgetExceeded)?;
+        if xml_file_count > max_files {
             return Err(AcrError::ResourceBudgetExceeded);
         }
+        // The central-directory size is checked before inflation so an
+        // oversized member cannot consume the process heap merely to be
+        // rejected afterwards.
         if entry.uncompressed_size as usize > max_member_bytes {
             return Err(AcrError::ResourceBudgetExceeded);
         }
@@ -1202,15 +1209,23 @@ fn extract_apk_runtime_resources_with_limits(
         layout_xmls.insert(entry.name.clone(), bytes);
     }
 
-    let (resource_table, style_bags) = if zip
+    let (resource_table, style_bags) = if let Some(entry) = zip
         .entries
         .iter()
-        .any(|entry| entry.name == "resources.arsc")
+        .find(|entry| entry.name == "resources.arsc")
     {
+        // Refuse an oversized table from its declared size before inflating
+        // it. The table limit and the process aggregate limit are independent:
+        // either one can make this artifact unsafe for the target process.
+        if entry.uncompressed_size as usize > MAX_APK_RUNTIME_RESOURCE_TABLE_BYTES
+            || entry.uncompressed_size as usize > max_total_bytes
+        {
+            return Err(AcrError::ResourceBudgetExceeded);
+        }
         let arsc = zip
             .extract_file("resources.arsc")
             .map_err(|_| AcrError::ApkParseFailed)?;
-        if arsc.len() > MAX_APK_RUNTIME_RESOURCE_TABLE_BYTES {
+        if arsc.len() > MAX_APK_RUNTIME_RESOURCE_TABLE_BYTES || arsc.len() > max_total_bytes {
             return Err(AcrError::ResourceBudgetExceeded);
         }
         total_bytes = total_bytes
@@ -1463,7 +1478,11 @@ impl AcrManager {
         memory_quota_bytes: usize,
         assigned_task_id: Option<u64>,
     ) -> Result<u32, AcrError> {
-        let apk = ApkPackage::parse(apk_bytes).map_err(|_| AcrError::ApkParseFailed)?;
+        // Verify the package signature here, but defer resource-table parsing
+        // until the process quota is known. The shared runtime resource path
+        // below then applies the same bounds used by the child-runtime launch.
+        let apk = ApkPackage::parse_for_verified_runtime(apk_bytes)
+            .map_err(|_| AcrError::ApkParseFailed)?;
         if !apk.is_signed {
             return Err(AcrError::SignatureVerificationFailed);
         }

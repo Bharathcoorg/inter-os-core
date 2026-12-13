@@ -2499,7 +2499,6 @@ enum FrameworkParameterKind {
     Long,
     Double,
     Object,
-    Other,
 }
 
 /// Splits a string with Java `String.split(regex, limit)` semantics for literal and common regex delimiters.
@@ -5185,10 +5184,7 @@ impl DalvikVmState {
                         cursor += 1;
                         kinds.push(FrameworkParameterKind::Double);
                     }
-                    _ => {
-                        cursor += 1;
-                        kinds.push(FrameworkParameterKind::Other);
-                    }
+                    _ => return None,
                 }
                 if cursor == start {
                     return None;
@@ -5201,16 +5197,26 @@ impl DalvikVmState {
         } else {
             // A DEX shorty starts with the return type. Every parameter is
             // one character, including `J` and `D`, each of which occupies
-            // two Dalvik registers.
+            // two Dalvik registers. A malformed shorty is rejected rather
+            // than interpreted as an unknown numeric type.
+            let bytes = proto.as_bytes();
+            if bytes.is_empty()
+                || !matches!(
+                    bytes[0],
+                    b'V' | b'Z' | b'B' | b'C' | b'S' | b'I' | b'J' | b'F' | b'L'
+                )
+            {
+                return None;
+            }
             let mut kinds = Vec::new();
-            for byte in proto.as_bytes().iter().skip(1) {
+            for byte in bytes.iter().skip(1) {
                 kinds.push(match byte {
                     b'I' => FrameworkParameterKind::Integer,
                     b'F' => FrameworkParameterKind::Float,
                     b'J' => FrameworkParameterKind::Long,
                     b'D' => FrameworkParameterKind::Double,
-                    b'L' | b'[' => FrameworkParameterKind::Object,
-                    _ => FrameworkParameterKind::Other,
+                    b'L' => FrameworkParameterKind::Object,
+                    _ => return None,
                 });
             }
             Some(kinds)
@@ -5233,32 +5239,39 @@ impl DalvikVmState {
     /// Reads one wide framework parameter from a Dalvik invoke frame.
     ///
     /// A real `invoke-*` register list contains one entry per 32-bit word, so
-    /// a long/double parameter occupies two consecutive entries. Direct
-    /// framework calls may instead provide only each logical parameter's low
-    /// word; that form falls back to the high word in the following VM
-    /// register.
+    /// a long/double parameter occupies two consecutive entries. The exact
+    /// parameter kinds determine each logical parameter's word offset. A
+    /// frame whose shape does not match the declared prototype is rejected;
+    /// the runtime never guesses which half of one wide value belongs to the
+    /// next parameter.
     fn framework_wide_arg(
         &self,
         arg_registers: &[usize],
         arg_values: &[u32],
         parameter_index: usize,
-    ) -> u64 {
-        let word_offset = self
-            .framework_parameter_word_offset(parameter_index)
-            .unwrap_or(parameter_index);
-        if arg_registers.len() >= word_offset + 2 && arg_values.len() >= word_offset + 2 {
-            let low = arg_values[word_offset] as u64;
-            let high = arg_values[word_offset + 1] as u64;
-            low | (high << 32)
-        } else {
-            let low = arg_values.get(parameter_index).copied().unwrap_or(0) as u64;
-            let high = arg_registers
-                .get(parameter_index)
-                .and_then(|reg| self.registers.get(reg.saturating_add(1)))
-                .copied()
-                .unwrap_or(0) as u64;
-            low | (high << 32)
+    ) -> Option<u64> {
+        let kinds = self.framework_parameter_kinds()?;
+        let kind = kinds.get(parameter_index).copied()?;
+        if !matches!(kind, FrameworkParameterKind::Long | FrameworkParameterKind::Double) {
+            return None;
         }
+        let expected_words = kinds.iter().try_fold(0usize, |count, kind| {
+            count.checked_add(if matches!(
+                kind,
+                FrameworkParameterKind::Long | FrameworkParameterKind::Double
+            ) {
+                2
+            } else {
+                1
+            })
+        })?;
+        if arg_registers.len() != expected_words || arg_values.len() != expected_words {
+            return None;
+        }
+        let word_offset = self.framework_parameter_word_offset(parameter_index)?;
+        let low = arg_values.get(word_offset).copied()? as u64;
+        let high = arg_values.get(word_offset + 1).copied()? as u64;
+        Some(low | (high << 32))
     }
 
     pub fn set_wide_reg(&mut self, reg: usize, val: u64) -> Result<(), DalvikVmError> {
@@ -7908,13 +7921,15 @@ impl DalvikVmState {
             | "androidx/fragment/app/FragmentActivity" => match method_name {
                 "setContentView" => {
                     let view_or_resource = arg_values.get(1).copied().unwrap_or(0);
-                    let is_resource = self
-                        .current_invoke_proto
-                        .as_deref()
-                        .is_some_and(|proto| proto.starts_with("(I"))
-                        || (self.current_invoke_proto.is_none()
-                            && self.get_object(view_or_resource).is_err()
-                            && self.resolve_resource_string(view_or_resource).is_some());
+                    let parameter_kinds = self.framework_parameter_kinds();
+                    let is_resource = match parameter_kinds.as_deref() {
+                        Some([FrameworkParameterKind::Integer]) => true,
+                        Some(_) => false,
+                        None => {
+                            self.get_object(view_or_resource).is_err()
+                                && self.resolve_resource_string(view_or_resource).is_some()
+                        }
+                    };
                     let view_id = if is_resource {
                         let ctx_id = self.ensure_application_object()?;
                         let inflated = self.try_inflate_layout_resource(
@@ -7958,7 +7973,10 @@ impl DalvikVmState {
                 }
                 "setTitle" => {
                     let arg1 = arg_values.get(1).copied().unwrap_or(0);
-                    let is_res_id = self.current_invoke_proto.as_deref() == Some("(I)V");
+                    let is_res_id = matches!(
+                        self.framework_parameter_kinds().as_deref(),
+                        Some([FrameworkParameterKind::Integer])
+                    );
                     if is_res_id {
                         self.activity_title = self.resolve_resource_string(arg1);
                     } else if arg1 == 0 {
@@ -12321,29 +12339,28 @@ impl DalvikVmState {
                         Ok(id)
                     }
                     "hashCode" => {
-                        let receiver_or_value = arg_values.first().copied().unwrap_or(0);
-                        let proto = self.current_invoke_proto.as_deref();
-                        let is_static = proto.is_some_and(|value| value == "(I)I")
-                            || (proto.is_none()
-                                && !matches!(
-                                    self.get_object(receiver_or_value)
-                                        .map(|obj| obj.payload.clone()),
-                                    Ok(ObjectPayload::BoxedInteger(_))
-                                ));
-                        let value = if is_static {
-                            receiver_or_value as i32
-                        } else {
-                            if receiver_or_value == 0 {
-                                return Err(self.throw_npe(Some("Null receiver in Integer.hashCode")));
-                            }
-                            match self.get_object(receiver_or_value)?.payload {
-                                ObjectPayload::BoxedInteger(value) => value,
-                                _ => {
+                        let parameters = self.framework_parameter_kinds();
+                        let value = match parameters.as_deref() {
+                            Some([]) => {
+                                let receiver = arg_values.first().copied().unwrap_or(0);
+                                if receiver == 0 {
                                     return Err(self.throw_npe(Some(
-                                        "Integer.hashCode receiver is not an Integer",
-                                    )))
+                                        "Null receiver in Integer.hashCode",
+                                    )));
+                                }
+                                match self.get_object(receiver)?.payload {
+                                    ObjectPayload::BoxedInteger(value) => value,
+                                    _ => {
+                                        return Err(self.throw_npe(Some(
+                                            "Integer.hashCode receiver is not an Integer",
+                                        )))
+                                    }
                                 }
                             }
+                            Some([FrameworkParameterKind::Integer]) => {
+                                arg_values.first().copied().unwrap_or(0) as i32
+                            }
+                            _ => return Err(DalvikVmError::UnsupportedFrameworkApi),
                         };
                         self.last_return_value = value as u32;
                         self.last_return_wide_hi = 0;
@@ -12351,6 +12368,16 @@ impl DalvikVmState {
                         Ok(value as u32)
                     }
                     "compare" => {
+                        let parameters = self.framework_parameter_kinds();
+                        if !matches!(
+                            parameters.as_deref(),
+                            Some([
+                                FrameworkParameterKind::Integer,
+                                FrameworkParameterKind::Integer
+                            ])
+                        ) {
+                            return Err(DalvikVmError::UnsupportedFrameworkApi);
+                        }
                         let left = arg_values.first().copied().unwrap_or(0) as i32;
                         let right = arg_values.get(1).copied().unwrap_or(0) as i32;
                         let result = match left.cmp(&right) {
@@ -12460,29 +12487,28 @@ impl DalvikVmState {
                         Ok(id)
                     }
                     "hashCode" => {
-                        let receiver_or_value = arg_values.first().copied().unwrap_or(0);
-                        let proto = self.current_invoke_proto.as_deref();
-                        let is_static = proto.is_some_and(|value| value == "(J)I")
-                            || (proto.is_none()
-                                && !matches!(
-                                    self.get_object(receiver_or_value)
-                                        .map(|obj| obj.payload.clone()),
-                                    Ok(ObjectPayload::BoxedLong(_))
-                                ));
-                        let value = if is_static {
-                            self.framework_wide_arg(arg_registers, arg_values, 0)
-                        } else {
-                            if receiver_or_value == 0 {
-                                return Err(self.throw_npe(Some("Null receiver in Long.hashCode")));
-                            }
-                            match self.get_object(receiver_or_value)?.payload {
-                                ObjectPayload::BoxedLong(value) => value as u64,
-                                _ => {
+                        let parameters = self.framework_parameter_kinds();
+                        let value = match parameters.as_deref() {
+                            Some([]) => {
+                                let receiver = arg_values.first().copied().unwrap_or(0);
+                                if receiver == 0 {
                                     return Err(self.throw_npe(Some(
-                                        "Long.hashCode receiver is not a Long",
-                                    )))
+                                        "Null receiver in Long.hashCode",
+                                    )));
+                                }
+                                match self.get_object(receiver)?.payload {
+                                    ObjectPayload::BoxedLong(value) => value as u64,
+                                    _ => {
+                                        return Err(self.throw_npe(Some(
+                                            "Long.hashCode receiver is not a Long",
+                                        )))
+                                    }
                                 }
                             }
+                            Some([FrameworkParameterKind::Long]) => self
+                                .framework_wide_arg(arg_registers, arg_values, 0)
+                                .ok_or(DalvikVmError::UnsupportedFrameworkApi)?,
+                            _ => return Err(DalvikVmError::UnsupportedFrameworkApi),
                         };
                         let hash = java_long_hash_code(value);
                         self.last_return_value = hash;
@@ -12491,8 +12517,22 @@ impl DalvikVmState {
                         Ok(hash)
                     }
                     "compare" => {
-                        let left = self.framework_wide_arg(arg_registers, arg_values, 0) as i64;
-                        let right = self.framework_wide_arg(arg_registers, arg_values, 1) as i64;
+                        let parameters = self.framework_parameter_kinds();
+                        if !matches!(
+                            parameters.as_deref(),
+                            Some([
+                                FrameworkParameterKind::Long,
+                                FrameworkParameterKind::Long
+                            ])
+                        ) {
+                            return Err(DalvikVmError::UnsupportedFrameworkApi);
+                        }
+                        let left = self
+                            .framework_wide_arg(arg_registers, arg_values, 0)
+                            .ok_or(DalvikVmError::UnsupportedFrameworkApi)? as i64;
+                        let right = self
+                            .framework_wide_arg(arg_registers, arg_values, 1)
+                            .ok_or(DalvikVmError::UnsupportedFrameworkApi)? as i64;
                         let result = match left.cmp(&right) {
                             core::cmp::Ordering::Less => (-1i32) as u32,
                             core::cmp::Ordering::Equal => 0,
@@ -12685,29 +12725,28 @@ impl DalvikVmState {
                         Ok(id)
                     }
                     "hashCode" => {
-                        let receiver_or_value = arg_values.first().copied().unwrap_or(0);
-                        let proto = self.current_invoke_proto.as_deref();
-                        let is_static = proto.is_some_and(|value| value == "(F)I")
-                            || (proto.is_none()
-                                && !matches!(
-                                    self.get_object(receiver_or_value)
-                                        .map(|obj| obj.payload.clone()),
-                                    Ok(ObjectPayload::BoxedFloat(_))
-                                ));
-                        let bits = if is_static {
-                            receiver_or_value
-                        } else {
-                            if receiver_or_value == 0 {
-                                return Err(self.throw_npe(Some("Null receiver in Float.hashCode")));
-                            }
-                            match self.get_object(receiver_or_value)?.payload {
-                                ObjectPayload::BoxedFloat(bits) => bits,
-                                _ => {
+                        let parameters = self.framework_parameter_kinds();
+                        let bits = match parameters.as_deref() {
+                            Some([]) => {
+                                let receiver = arg_values.first().copied().unwrap_or(0);
+                                if receiver == 0 {
                                     return Err(self.throw_npe(Some(
-                                        "Float.hashCode receiver is not a Float",
-                                    )))
+                                        "Null receiver in Float.hashCode",
+                                    )));
+                                }
+                                match self.get_object(receiver)?.payload {
+                                    ObjectPayload::BoxedFloat(bits) => bits,
+                                    _ => {
+                                        return Err(self.throw_npe(Some(
+                                            "Float.hashCode receiver is not a Float",
+                                        )))
+                                    }
                                 }
                             }
+                            Some([FrameworkParameterKind::Float]) => {
+                                arg_values.first().copied().unwrap_or(0)
+                            }
+                            _ => return Err(DalvikVmError::UnsupportedFrameworkApi),
                         };
                         let hash = java_float_to_int_bits(bits);
                         self.last_return_value = hash;
@@ -12716,6 +12755,16 @@ impl DalvikVmState {
                         Ok(hash)
                     }
                     "compare" => {
+                        let parameters = self.framework_parameter_kinds();
+                        if !matches!(
+                            parameters.as_deref(),
+                            Some([
+                                FrameworkParameterKind::Float,
+                                FrameworkParameterKind::Float
+                            ])
+                        ) {
+                            return Err(DalvikVmError::UnsupportedFrameworkApi);
+                        }
                         let left = arg_values.first().copied().unwrap_or(0);
                         let right = arg_values.get(1).copied().unwrap_or(0);
                         let result = java_float_compare(left, right) as u32;
@@ -12966,29 +13015,28 @@ impl DalvikVmState {
                         Ok(id)
                     }
                     "hashCode" => {
-                        let receiver_or_value = arg_values.first().copied().unwrap_or(0);
-                        let proto = self.current_invoke_proto.as_deref();
-                        let is_static = proto.is_some_and(|value| value == "(D)I")
-                            || (proto.is_none()
-                                && !matches!(
-                                    self.get_object(receiver_or_value)
-                                        .map(|obj| obj.payload.clone()),
-                                    Ok(ObjectPayload::BoxedDouble(_))
-                                ));
-                        let bits = if is_static {
-                            self.framework_wide_arg(arg_registers, arg_values, 0)
-                        } else {
-                            if receiver_or_value == 0 {
-                                return Err(self.throw_npe(Some("Null receiver in Double.hashCode")));
-                            }
-                            match self.get_object(receiver_or_value)?.payload {
-                                ObjectPayload::BoxedDouble(bits) => bits,
-                                _ => {
+                        let parameters = self.framework_parameter_kinds();
+                        let bits = match parameters.as_deref() {
+                            Some([]) => {
+                                let receiver = arg_values.first().copied().unwrap_or(0);
+                                if receiver == 0 {
                                     return Err(self.throw_npe(Some(
-                                        "Double.hashCode receiver is not a Double",
-                                    )))
+                                        "Null receiver in Double.hashCode",
+                                    )));
+                                }
+                                match self.get_object(receiver)?.payload {
+                                    ObjectPayload::BoxedDouble(bits) => bits,
+                                    _ => {
+                                        return Err(self.throw_npe(Some(
+                                            "Double.hashCode receiver is not a Double",
+                                        )))
+                                    }
                                 }
                             }
+                            Some([FrameworkParameterKind::Double]) => self
+                                .framework_wide_arg(arg_registers, arg_values, 0)
+                                .ok_or(DalvikVmError::UnsupportedFrameworkApi)?,
+                            _ => return Err(DalvikVmError::UnsupportedFrameworkApi),
                         };
                         let hash = java_double_hash_code(bits);
                         self.last_return_value = hash;
@@ -12997,8 +13045,22 @@ impl DalvikVmState {
                         Ok(hash)
                     }
                     "compare" => {
-                        let left = self.framework_wide_arg(arg_registers, arg_values, 0);
-                        let right = self.framework_wide_arg(arg_registers, arg_values, 1);
+                        let parameters = self.framework_parameter_kinds();
+                        if !matches!(
+                            parameters.as_deref(),
+                            Some([
+                                FrameworkParameterKind::Double,
+                                FrameworkParameterKind::Double
+                            ])
+                        ) {
+                            return Err(DalvikVmError::UnsupportedFrameworkApi);
+                        }
+                        let left = self
+                            .framework_wide_arg(arg_registers, arg_values, 0)
+                            .ok_or(DalvikVmError::UnsupportedFrameworkApi)?;
+                        let right = self
+                            .framework_wide_arg(arg_registers, arg_values, 1)
+                            .ok_or(DalvikVmError::UnsupportedFrameworkApi)?;
                         let result = java_double_compare(left, right) as u32;
                         self.last_return_value = result;
                         self.last_return_wide_hi = 0;
@@ -22837,7 +22899,10 @@ impl DalvikVmState {
                     }
                     "setTitle" => {
                         let arg1 = arg_values.get(1).copied().unwrap_or(0);
-                        let is_res_id = self.current_invoke_proto.as_deref() == Some("(I)V");
+                        let is_res_id = matches!(
+                            self.framework_parameter_kinds().as_deref(),
+                            Some([FrameworkParameterKind::Integer])
+                        );
                         let title_str = if is_res_id {
                             self.resolve_resource_string(arg1)
                         } else if arg1 == 0 {
@@ -22899,7 +22964,10 @@ impl DalvikVmState {
                     }
                     "setCustomView" => {
                         let arg1 = arg_values.get(1).copied().unwrap_or(0);
-                        let view_id = if self.current_invoke_proto.as_deref() == Some("(I)V") {
+                        let view_id = if matches!(
+                            self.framework_parameter_kinds().as_deref(),
+                            Some([FrameworkParameterKind::Integer])
+                        ) {
                             match self.try_inflate_layout_resource(dex, arg1, 0, false, 0, host)? {
                                 Some(id) => id,
                                 None => self.allocate_object("Landroid/view/View;")?,
@@ -24702,11 +24770,11 @@ impl DalvikVmState {
                         self.last_return_string = Some(name);
                         Ok(sid)
                     }
-                    "setDefaultValues" => {
-                        self.last_return_value = 0;
-                        self.last_return_string = None;
-                        Ok(0)
-                    }
+                    // Applying preference defaults requires inflating the
+                    // referenced XML and writing its values into the named
+                    // SharedPreferences file. Until that transaction exists,
+                    // reporting success would claim state the VM never set.
+                    "setDefaultValues" => Err(DalvikVmError::UnsupportedFrameworkApi),
                     _ => Err(DalvikVmError::UnsupportedFrameworkApi),
                 }
             }
@@ -32869,6 +32937,9 @@ mod tests {
         assert_eq!(sp1, sp2);
         assert_eq!(sp1, sp3);
 
+        // The runtime cannot inflate and commit an application preference
+        // default transaction yet. It must report that limitation instead of
+        // claiming success without changing the SharedPreferences state.
         assert_eq!(
             vm.dispatch_framework_method(
                 &dex,
@@ -32876,9 +32947,21 @@ mod tests {
                 "setDefaultValues",
                 &[0, 1, 2],
                 &[ctx, 1, 0],
+            ),
+            Err(DalvikVmError::UnsupportedFrameworkApi)
+        );
+        let default_key = vm.allocate_string("theme").unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(
+                &dex,
+                "Landroid/content/SharedPreferences;",
+                "getInt",
+                &[0, 1, 2],
+                &[sp1, default_key, (-1i32) as u32],
             )
             .unwrap(),
-            0
+            (-1i32) as u32,
+            "an unsupported defaults transaction must not claim to have applied a value"
         );
 
         let err = vm.dispatch_framework_method(

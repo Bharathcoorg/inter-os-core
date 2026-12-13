@@ -476,19 +476,36 @@ fn secondary_dex_ordinal(name: &str) -> Option<u32> {
 impl ApkPackage {
     /// Parses an in-memory Android APK container package.
     pub fn parse(apk_bytes: &[u8]) -> Result<Self, ApkError> {
-        Self::parse_with_signature_mode(apk_bytes, true)
+        Self::parse_with_options(apk_bytes, true, true)
+    }
+
+    /// Parses a cryptographically verified APK for an application launch while
+    /// deferring resource-table preparation to the caller's bounded runtime
+    /// resource path.
+    ///
+    /// WHY this differs from [`ApkPackage::parse`]: a launch quota must be
+    /// applied before `resources.arsc` is inflated or parsed. Verifying the
+    /// signature here does not require allocating the resource table.
+    pub fn parse_for_verified_runtime(apk_bytes: &[u8]) -> Result<Self, ApkError> {
+        Self::parse_with_options(apk_bytes, true, false)
     }
 
     /// Parses an APK whose cryptographic digest was already verified by `acrd`
     /// and checked against `self_id.code_digest` in `acr-app-runtime`.
     ///
     /// Skips redundant APK Signing Block re-verification to avoid duplicate
-    /// multi-MiB peak heap allocations inside sandboxed app processes.
+    /// multi-MiB peak heap allocations inside sandboxed app processes. Resource
+    /// parsing is also deferred so the launch path can apply its process quota
+    /// before inflating `resources.arsc`.
     pub fn parse_for_runtime(apk_bytes: &[u8]) -> Result<Self, ApkError> {
-        Self::parse_with_signature_mode(apk_bytes, false)
+        Self::parse_with_options(apk_bytes, false, false)
     }
 
-    fn parse_with_signature_mode(apk_bytes: &[u8], verify_signatures: bool) -> Result<Self, ApkError> {
+    fn parse_with_options(
+        apk_bytes: &[u8],
+        verify_signatures: bool,
+        parse_resources: bool,
+    ) -> Result<Self, ApkError> {
         let zip = ZipArchive::parse(apk_bytes)?;
         zip.validate_compression()?;
         let manifest_bytes = zip.extract_file("AndroidManifest.xml").map_err(|_| ApkError::MissingManifest)?;
@@ -555,14 +572,15 @@ impl ApkPackage {
             (false, None)
         };
 
-        // Extract and parse resources.arsc if present. A present but
-        // malformed table is an APK parse failure: silently turning it into
-        // `None` would make a damaged application look like one that simply
-        // declared no resources.
-        let resource_table = if zip
-            .entries
-            .iter()
-            .any(|entry| entry.name == "resources.arsc")
+        // Extract and parse resources.arsc when this API promises a complete
+        // package view. Runtime launch paths defer this work until their
+        // process-specific resource budget can be applied. A present but
+        // malformed table is never silently turned into `None`.
+        let resource_table = if parse_resources
+            && zip
+                .entries
+                .iter()
+                .any(|entry| entry.name == "resources.arsc")
         {
             let resource_bytes = zip
                 .extract_file("resources.arsc")

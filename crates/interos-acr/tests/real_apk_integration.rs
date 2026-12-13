@@ -3,7 +3,7 @@
 
 use interos_acr::framework::ActivityLifecycleState;
 use interos_acr::manager::{
-    extract_apk_layout_xmls, extract_apk_style_bags, run_manifest_activity_lifecycle,
+    extract_apk_runtime_resources_for_memory_quota, run_manifest_activity_lifecycle,
     AcrAppInstance, AcrError, AcrManager,
 };
 use interos_acr::runtime::DalvikVmState;
@@ -251,8 +251,8 @@ fn fossify_file_manager_real_apk_parse_attestation_resources_and_framework_apis(
         app.resource_table = Some(table.clone());
         app.vm.set_resource_table(table.clone());
         app.attach_runtime_resources(
-            extract_apk_layout_xmls(&bytes).expect("real APK XML resources must fit the runtime budget"),
-            extract_apk_style_bags(&bytes),
+            extract_apk_runtime_resources_for_memory_quota(&bytes, 64 * 1024 * 1024)
+                .expect("real APK runtime resources must fit the runtime budget"),
         );
         app.vm.set_application_class_name(
             interos_acr::manager::extract_apk_application_class(&bytes, &apk.manifest.package_name),
@@ -585,6 +585,342 @@ impl MiniDexBuilder {
         let csum = (b << 16) | a;
         dex[8..12].copy_from_slice(&csum.to_le_bytes());
         dex
+    }
+}
+
+/// Encodes a Dalvik format-35c invoke instruction for the fixture DEX.
+fn encode_invoke_35c(opcode: u8, method_index: u16, registers: &[u8]) -> Vec<u8> {
+    assert!(!registers.is_empty() && registers.len() <= 5);
+    let mut instruction = vec![opcode, (registers.len() as u8) << 4];
+    instruction.extend_from_slice(&method_index.to_le_bytes());
+    let mut packed = [0u8; 2];
+    for (index, &reg) in registers.iter().enumerate().take(4) {
+        assert!(reg < 16);
+        if index % 2 == 0 {
+            packed[index / 2] = reg & 0x0f;
+        } else {
+            packed[index / 2] |= (reg & 0x0f) << 4;
+        }
+    }
+    if registers.len() == 5 {
+        instruction[1] |= registers[4] & 0x0f;
+    }
+    instruction.extend_from_slice(&packed);
+    instruction
+}
+
+#[test]
+fn numeric_overloads_use_dex_shorties_and_exact_wide_word_offsets() {
+    let mut b = MiniDexBuilder::new();
+    let p_i = b.intern_proto("I", "I", &[]);
+    let p_ii = b.intern_proto("II", "I", &["I"]);
+    let p_iii = b.intern_proto("III", "I", &["I", "I"]);
+    let p_ji = b.intern_proto("IJ", "I", &["J"]);
+    let p_jji = b.intern_proto("IJJ", "I", &["J", "J"]);
+    let p_fi = b.intern_proto("IF", "I", &["F"]);
+    let p_ffi = b.intern_proto("IFF", "I", &["F", "F"]);
+    let p_di = b.intern_proto("ID", "I", &["D"]);
+    let p_ddi = b.intern_proto("IDD", "I", &["D", "D"]);
+    let p_integer_value = b.intern_proto("LI", "Ljava/lang/Integer;", &["I"]);
+
+    let m_int_compare = b.intern_method("Ljava/lang/Integer;", "compare", p_iii);
+    let m_int_hash = b.intern_method("Ljava/lang/Integer;", "hashCode", p_ii);
+    let m_int_value = b.intern_method("Ljava/lang/Integer;", "valueOf", p_integer_value);
+    let m_int_instance_hash = b.intern_method("Ljava/lang/Integer;", "hashCode", p_i);
+    let m_long_hash = b.intern_method("Ljava/lang/Long;", "hashCode", p_ji);
+    let m_long_compare = b.intern_method("Ljava/lang/Long;", "compare", p_jji);
+    let m_float_hash = b.intern_method("Ljava/lang/Float;", "hashCode", p_fi);
+    let m_float_compare = b.intern_method("Ljava/lang/Float;", "compare", p_ffi);
+    let m_double_hash = b.intern_method("Ljava/lang/Double;", "hashCode", p_di);
+    let m_double_compare = b.intern_method("Ljava/lang/Double;", "compare", p_ddi);
+
+    let cls = b.add_class("Lorg/example/numeric/Probe;", "Ljava/lang/Object;");
+
+    let mut compare_ints = encode_invoke_35c(0x71, m_int_compare, &[0, 1]);
+    compare_ints.extend_from_slice(&[0x0a, 0x00, 0x0f, 0x00]);
+    b.add_method(cls, true, "compareInts", p_iii, 2, 2, 2, compare_ints);
+
+    let mut compare_longs = encode_invoke_35c(0x71, m_long_compare, &[0, 1, 2, 3]);
+    compare_longs.extend_from_slice(&[0x0a, 0x00, 0x0f, 0x00]);
+    b.add_method(cls, true, "compareLongs", p_jji, 4, 4, 4, compare_longs);
+
+    let mut compare_doubles = encode_invoke_35c(0x71, m_double_compare, &[0, 1, 2, 3]);
+    compare_doubles.extend_from_slice(&[0x0a, 0x00, 0x0f, 0x00]);
+    b.add_method(cls, true, "compareDoubles", p_ddi, 4, 4, 4, compare_doubles);
+
+    let mut compare_floats = encode_invoke_35c(0x71, m_float_compare, &[0, 1]);
+    compare_floats.extend_from_slice(&[0x0a, 0x00, 0x0f, 0x00]);
+    b.add_method(cls, true, "compareFloats", p_ffi, 2, 2, 2, compare_floats);
+
+    let mut hash_integer = encode_invoke_35c(0x71, m_int_hash, &[0]);
+    hash_integer.extend_from_slice(&[0x0a, 0x00, 0x0f, 0x00]);
+    b.add_method(cls, true, "hashInteger", p_ii, 1, 1, 1, hash_integer);
+
+    let mut hash_long = encode_invoke_35c(0x71, m_long_hash, &[0, 1]);
+    hash_long.extend_from_slice(&[0x0a, 0x00, 0x0f, 0x00]);
+    b.add_method(cls, true, "hashLong", p_ji, 2, 2, 2, hash_long);
+
+    let mut hash_float = encode_invoke_35c(0x71, m_float_hash, &[0]);
+    hash_float.extend_from_slice(&[0x0a, 0x00, 0x0f, 0x00]);
+    b.add_method(cls, true, "hashFloat", p_fi, 1, 1, 1, hash_float);
+
+    let mut hash_double = encode_invoke_35c(0x71, m_double_hash, &[0, 1]);
+    hash_double.extend_from_slice(&[0x0a, 0x00, 0x0f, 0x00]);
+    b.add_method(cls, true, "hashDouble", p_di, 2, 2, 2, hash_double);
+
+    // With two registers and one parameter, p0 is v1 and v0 is local.
+    let mut hash_boxed_integer = encode_invoke_35c(0x71, m_int_value, &[1]);
+    hash_boxed_integer.extend_from_slice(&[0x0c, 0x00]); // move-result-object v0
+    hash_boxed_integer.extend_from_slice(&encode_invoke_35c(0x6e, m_int_instance_hash, &[0]));
+    hash_boxed_integer.extend_from_slice(&[0x0a, 0x00, 0x0f, 0x00]);
+    b.add_method(
+        cls,
+        true,
+        "hashBoxedInteger",
+        p_ii,
+        2,
+        1,
+        2,
+        hash_boxed_integer,
+    );
+
+    let dex = DexPackage::parse(&b.build()).expect("numeric fixture DEX");
+    let mut vm = DalvikVmState::new();
+    let class = "Lorg/example/numeric/Probe;";
+
+    assert_eq!(
+        vm.invoke_method_with_args(&dex, class, "compareInts", &[i32::MIN as u32, i32::MAX as u32])
+            .unwrap(),
+        (-1i32) as u32
+    );
+    let compare_wide = vm.invoke_method_with_args(
+        &dex,
+        class,
+        "compareLongs",
+        &[0, 0, 0, 1], // 0 compared with 1 << 32
+    );
+    if let Err(error) = &compare_wide {
+        let description = match error {
+            interos_acr::runtime::DalvikVmError::UnhandledException(id) => vm.describe_exception(*id),
+            _ => None,
+        };
+        panic!(
+            "wide comparison failed: {error:?}; exception={description:?}; trace={:?}; unsupported={:?}",
+            vm.last_exception_trace(),
+            vm.last_unsupported_api()
+        );
+    }
+    assert_eq!(
+        compare_wide.unwrap(),
+        (-1i32) as u32,
+        "the second long must start at word offset two"
+    );
+    assert_eq!(
+        vm.invoke_method_with_args(
+            &dex,
+            class,
+            "compareLongs",
+            &[0, 0x8000_0000, 0, 0], // i64::MIN compared with 0
+        )
+        .unwrap(),
+        (-1i32) as u32
+    );
+
+    let two_pow_32 = 2.0f64.powi(32).to_bits();
+    assert_eq!(
+        vm.invoke_method_with_args(
+            &dex,
+            class,
+            "compareDoubles",
+            &[0, 0, two_pow_32 as u32, (two_pow_32 >> 32) as u32],
+        )
+        .unwrap(),
+        (-1i32) as u32,
+        "the second double must start at word offset two"
+    );
+    assert_eq!(
+        vm.invoke_method_with_args(
+            &dex,
+            class,
+            "compareDoubles",
+            &[(-0.0f64).to_bits() as u32, ((-0.0f64).to_bits() >> 32) as u32, 0, 0],
+        )
+        .unwrap(),
+        (-1i32) as u32
+    );
+    assert_eq!(
+        vm.invoke_method_with_args(
+            &dex,
+            class,
+            "compareDoubles",
+            &[
+                0x0000_0001,
+                0x7ff8_0000,
+                0,
+                0x7ff8_0000,
+            ],
+        )
+        .unwrap(),
+        0,
+        "all NaN payloads compare equal"
+    );
+
+    assert_eq!(
+        vm.invoke_method_with_args(
+            &dex,
+            class,
+            "compareFloats",
+            &[(-0.0f32).to_bits(), 0],
+        )
+        .unwrap(),
+        (-1i32) as u32
+    );
+    assert_eq!(
+        vm.invoke_method_with_args(&dex, class, "compareFloats", &[0x7fc0_0001, 0x7fc0_0000])
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        vm.invoke_method_with_args(&dex, class, "compareFloats", &[0x7fc0_0000, 0x7f80_0000])
+            .unwrap(),
+        1,
+        "NaN is greater than ordinary values"
+    );
+
+    assert_eq!(
+        vm.invoke_method_with_args(&dex, class, "hashInteger", &[(-1i32) as u32])
+            .unwrap(),
+        (-1i32) as u32
+    );
+    assert_eq!(
+        vm.invoke_method_with_args(&dex, class, "hashLong", &[0, 0x8000_0000])
+            .unwrap(),
+        0x8000_0000
+    );
+    assert_eq!(
+        vm.invoke_method_with_args(&dex, class, "hashFloat", &[(-0.0f32).to_bits()])
+            .unwrap(),
+        0x8000_0000
+    );
+    assert_eq!(
+        vm.invoke_method_with_args(&dex, class, "hashFloat", &[0x7fc0_0001])
+            .unwrap(),
+        0x7fc0_0000,
+        "Float.hashCode canonicalizes NaN"
+    );
+    assert_eq!(
+        vm.invoke_method_with_args(&dex, class, "hashDouble", &[0, 0x8000_0000])
+            .unwrap(),
+        0x8000_0000
+    );
+    assert_eq!(
+        vm.invoke_method_with_args(&dex, class, "hashDouble", &[1, 0x7ff8_0000])
+            .unwrap(),
+        0x7ff8_0000,
+        "Double.hashCode canonicalizes NaN"
+    );
+    assert_eq!(
+        vm.invoke_method_with_args(&dex, class, "hashBoxedInteger", &[(-1i32) as u32])
+            .unwrap(),
+        (-1i32) as u32,
+        "the instance hashCode overload must not be confused with the static one"
+    );
+
+    assert_eq!(
+        vm.dispatch_framework_method(&dex, "Ljava/lang/Integer;", "hashCode", &[0], &[7]),
+        Err(interos_acr::runtime::DalvikVmError::UnsupportedFrameworkApi),
+        "a numeric overload without an exact prototype must fail closed"
+    );
+    assert_eq!(
+        vm.dispatch_framework_method_with_proto(
+            &dex,
+            "Ljava/lang/Long;",
+            "hashCode",
+            "(I)I",
+            &[0],
+            &[7],
+        ),
+        Err(interos_acr::runtime::DalvikVmError::UnsupportedFrameworkApi),
+        "a numeric overload from another class must not be inferred"
+    );
+}
+
+#[test]
+fn apk_layout_resource_is_inflated_by_actual_set_content_view_int_invoke() {
+    let package = "org.example.layoutapp";
+    let activity_class = "Lorg/example/layoutapp/MainActivity;";
+
+    let mut b = MiniDexBuilder::new();
+    let p_on_create = b.intern_proto(
+        "VL",
+        "V",
+        &["Landroid/os/Bundle;"],
+    );
+    let p_set_content = b.intern_proto("VI", "V", &["I"]);
+    let m_set_content = b.intern_method("Landroid/app/Activity;", "setContentView", p_set_content);
+    let cls = b.add_class(activity_class, "Landroid/app/Activity;");
+    let mut on_create = vec![0x14, 0x00, 0x00, 0x00, 0x03, 0x7f]; // const v0, 0x7f030000
+    on_create.extend_from_slice(&encode_invoke_35c(0x6e, m_set_content, &[2, 0]));
+    on_create.extend_from_slice(&[0x0e, 0x00]); // return-void
+    b.add_method(
+        cls,
+        false,
+        "onCreate",
+        p_on_create,
+        4,
+        2,
+        2,
+        on_create,
+    );
+    let dex = b.build();
+    DexPackage::parse(&dex).expect("layout fixture DEX must parse");
+
+    let arsc = interos_android_format::resources::create_test_resources_arsc_with_layouts(
+        package,
+        &[],
+        &[],
+        &[("main", "res/layout/main.xml")],
+    );
+    let layout = interos_android_format::apk::create_test_layout_axml(
+        "LinearLayout",
+        "TextView",
+        "Inflated from APK",
+    );
+    let apk = interos_android_format::apk::create_signed_test_apk_with_members(
+        package,
+        &[],
+        &[
+            ("classes.dex", dex.as_slice()),
+            ("resources.arsc", arsc.as_slice()),
+            ("res/layout/main.xml", layout.as_slice()),
+        ],
+        Some(".MainActivity"),
+    );
+
+    let mut manager = AcrManager::new();
+    let pid = manager
+        .install_and_launch(&apk, 77, 4 * 1024 * 1024)
+        .expect("signed APK with a layout resource must launch");
+    let app = manager.apps.get(&pid).expect("launched application");
+    assert_eq!(app.activity_state, ActivityLifecycleState::Resumed);
+    assert!(app.vm.resource_table.is_some());
+    assert_eq!(app.vm.layout_xml_count(), 1);
+
+    let root = app.root_view.as_ref().expect("inflated root view");
+    match &root.view_type {
+        interos_acr::view::ViewType::ViewGroup {
+            kind: interos_acr::view::ViewGroupKind::LinearLayoutVertical,
+            children,
+        } => {
+            assert_eq!(children.len(), 1);
+            match &children[0].view_type {
+                interos_acr::view::ViewType::TextView { text, .. } => {
+                    assert_eq!(text, "Inflated from APK");
+                }
+                other => panic!("expected inflated TextView, got {other:?}"),
+            }
+        }
+        other => panic!("expected inflated LinearLayout, got {other:?}"),
     }
 }
 

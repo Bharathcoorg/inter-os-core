@@ -697,12 +697,30 @@ pub fn create_test_resources_arsc(
     strings: &[(&str, &str)], // (key_name, string_value)
     colors: &[(&str, u32)],   // (key_name, color_argb)
 ) -> Vec<u8> {
+    create_test_resources_arsc_with_layouts(package_name, strings, colors, &[])
+}
+
+/// Builds a deterministic resource table that also contains layout resources.
+///
+/// Each layout entry is `(key_name, apk_member_path)`. The generated resource
+/// ID is `0x7f03_0000 + entry_index`, matching the package's `layout` type
+/// ID. This lets runtime tests exercise the same resource-table-to-AXML path
+/// as a real APK instead of substituting a string resource for a layout.
+pub fn create_test_resources_arsc_with_layouts(
+    package_name: &str,
+    strings: &[(&str, &str)],
+    colors: &[(&str, u32)],
+    layouts: &[(&str, &str)],
+) -> Vec<u8> {
     let mut arsc = Vec::new();
 
-    // 1. Build Global String Pool: contains all string resource values
+    // 1. Build Global String Pool: contains all string and layout path values
     let mut val_strings = Vec::new();
     for (_, val) in strings {
         val_strings.push(String::from(*val));
+    }
+    for (_, path) in layouts {
+        val_strings.push(String::from(*path));
     }
 
     let mut str_pool = Vec::new();
@@ -814,6 +832,9 @@ pub fn create_test_resources_arsc(
     for (k, _) in colors {
         keys.push(*k);
     }
+    for (k, _) in layouts {
+        keys.push(*k);
+    }
 
     let mut key_pool = Vec::new();
     key_pool.extend_from_slice(&RES_STRING_POOL_TYPE.to_le_bytes());
@@ -844,7 +865,48 @@ pub fn create_test_resources_arsc(
     key_pool[4..8].copy_from_slice(&key_pool_sz.to_le_bytes());
     pkg_chunk.extend_from_slice(&key_pool);
 
-    // 3. Type chunk for String entries (Type ID = 4)
+    // 3. Type chunk for Layout entries (Type ID = 3)
+    if !layouts.is_empty() {
+        let type_start = pkg_chunk.len();
+        let hdr_size = 52u16;
+        pkg_chunk.extend_from_slice(&RES_TABLE_TYPE_TYPE.to_le_bytes());
+        pkg_chunk.extend_from_slice(&hdr_size.to_le_bytes());
+        pkg_chunk.extend_from_slice(&0u32.to_le_bytes()); // placeholder
+        pkg_chunk.push(3u8); // type ID 3 = "layout"
+        pkg_chunk.push(0);
+        pkg_chunk.extend_from_slice(&0u16.to_le_bytes());
+        pkg_chunk.extend_from_slice(&(layouts.len() as u32).to_le_bytes());
+        let entries_start = 52 + layouts.len() * 4;
+        pkg_chunk.extend_from_slice(&(entries_start as u32).to_le_bytes());
+        pkg_chunk.extend_from_slice(&[0u8; 32]); // config (any)
+
+        let mut entry_data = Vec::new();
+        for (idx, _) in layouts.iter().enumerate() {
+            let off = entry_data.len() as u32;
+            pkg_chunk.extend_from_slice(&off.to_le_bytes());
+
+            // ResTable_entry (8 bytes) + Res_value (8 bytes) = 16 bytes
+            entry_data.extend_from_slice(&8u16.to_le_bytes()); // size = 8
+            entry_data.extend_from_slice(&0u16.to_le_bytes()); // flags = 0
+            let key_idx = (strings.len() + colors.len() + idx) as u32;
+            entry_data.extend_from_slice(&key_idx.to_le_bytes());
+
+            // A layout resource stores its APK member path as a string value.
+            entry_data.extend_from_slice(&8u16.to_le_bytes()); // size
+            entry_data.push(0); // res0
+            entry_data.push(TYPE_STRING);
+            let value_idx = (strings.len() + idx) as u32;
+            entry_data.extend_from_slice(&value_idx.to_le_bytes());
+        }
+        pkg_chunk.extend_from_slice(&entry_data);
+        while (pkg_chunk.len() - type_start) % 4 != 0 {
+            pkg_chunk.push(0);
+        }
+        let type_sz = (pkg_chunk.len() - type_start) as u32;
+        pkg_chunk[type_start + 4..type_start + 8].copy_from_slice(&type_sz.to_le_bytes());
+    }
+
+    // 4. Type chunk for String entries (Type ID = 4)
     if !strings.is_empty() {
         let type_start = pkg_chunk.len();
         let hdr_size = 52u16;
