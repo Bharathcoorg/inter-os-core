@@ -20510,6 +20510,36 @@ impl DalvikVmState {
                 }
                 _ => Err(DalvikVmError::UnsupportedFrameworkApi),
             },
+            "android/os/ext/SdkExtensions" => match method_name {
+                "getExtensionVersion" => {
+                    let ext = arg_values.first().copied().unwrap_or(0) as i32;
+                    let ver: u32 = match ext {
+                        30 | 31 | 33 | 34 | 1_000_000 => 7,
+                        _ => 0,
+                    };
+                    self.last_return_value = ver;
+                    self.last_return_string = None;
+                    Ok(ver)
+                }
+                "getAllExtensionVersions" => {
+                    let mut map = alloc::collections::BTreeMap::new();
+                    for ext in [30i32, 31, 33, 34, 1_000_000] {
+                        let boxed = self.allocate_object("Ljava/lang/Integer;")?;
+                        if let Ok(obj) = self.get_object_mut(boxed) {
+                            obj.payload = ObjectPayload::BoxedInteger(7);
+                        }
+                        map.insert(JavaMapKey::Int(ext), boxed);
+                    }
+                    let map_id = self.allocate_object("Ljava/util/HashMap;")?;
+                    if let Ok(obj) = self.get_object_mut(map_id) {
+                        obj.payload = ObjectPayload::HashMap(map);
+                    }
+                    self.last_return_value = map_id;
+                    self.last_return_string = None;
+                    Ok(map_id)
+                }
+                _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+            },
             "android/os/Binder" => match method_name {
                 "<init>" => {
                     self.last_return_value = 0;
@@ -21706,6 +21736,47 @@ impl DalvikVmState {
                 _ => Err(DalvikVmError::UnsupportedFrameworkApi),
             },
             "android/content/res/TypedArray" => match method_name {
+                "getIndexCount" => {
+                    let receiver = arg_values.first().copied().unwrap_or(0);
+                    let count = self
+                        .get_object(receiver)
+                        .ok()
+                        .and_then(|o| match &o.payload {
+                            ObjectPayload::TypedArray { entries } => {
+                                Some(entries.iter().filter(|e| e.is_some()).count() as u32)
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or(0);
+                    self.last_return_value = count;
+                    self.last_return_string = None;
+                    Ok(count)
+                }
+                "getIndex" => {
+                    let receiver = arg_values.first().copied().unwrap_or(0);
+                    let at = arg_values.get(1).copied().unwrap_or(0) as usize;
+                    let attr_idx = self
+                        .get_object(receiver)
+                        .ok()
+                        .and_then(|o| match &o.payload {
+                            ObjectPayload::TypedArray { entries } => entries
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, e)| e.is_some())
+                                .nth(at)
+                                .map(|(idx, _)| idx as u32),
+                            _ => None,
+                        });
+                    let Some(val) = attr_idx else {
+                        return Err(self.throw_exception(
+                            "Ljava/lang/ArrayIndexOutOfBoundsException;",
+                            Some("TypedArray.getIndex out of bounds"),
+                        ));
+                    };
+                    self.last_return_value = val;
+                    self.last_return_string = None;
+                    Ok(val)
+                }
                 "hasValue" => {
                     let receiver = arg_values.first().copied().unwrap_or(0);
                     let idx = arg_values.get(1).copied().unwrap_or(0) as usize;
@@ -35014,6 +35085,71 @@ mod tests {
         // Null receiver in Object.equals must throw NullPointerException.
         let err = vm.dispatch_framework_method(&dex, "Ljava/lang/Object;", "equals", &[0, 1], &[0, i1]);
         assert!(matches!(err, Err(DalvikVmError::UnhandledException(id)) if vm.describe_exception(id).unwrap().0 == "Ljava/lang/NullPointerException;"));
+    }
+
+    #[test]
+    fn sdk_extensions_get_extension_version_and_all_versions() {
+        let mut vm = DalvikVmState::new();
+        let dex_bytes = create_test_dex("Lorg/interos/Test;", "run", "ok");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/os/ext/SdkExtensions;", "getExtensionVersion", &[0], &[30]).unwrap(),
+            7
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/os/ext/SdkExtensions;", "getExtensionVersion", &[0], &[34]).unwrap(),
+            7
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/os/ext/SdkExtensions;", "getExtensionVersion", &[0], &[1_000_000]).unwrap(),
+            7
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/os/ext/SdkExtensions;", "getExtensionVersion", &[0], &[999]).unwrap(),
+            0
+        );
+        let map_id = vm
+            .dispatch_framework_method(&dex, "Landroid/os/ext/SdkExtensions;", "getAllExtensionVersions", &[], &[])
+            .unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/util/Map;", "size", &[0], &[map_id]).unwrap(),
+            5
+        );
+    }
+
+    #[test]
+    fn typed_array_length_get_index_count_and_get_index() {
+        let mut vm = DalvikVmState::new();
+        let dex_bytes = create_test_dex("Lorg/interos/Test;", "run", "ok");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+
+        let ta = vm.allocate_object("Landroid/content/res/TypedArray;").unwrap();
+        vm.get_object_mut(ta).unwrap().payload = ObjectPayload::TypedArray {
+            entries: alloc::vec![None, Some((0x10, 42)), None, Some((0x12, 1))],
+        };
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/content/res/TypedArray;", "length", &[0], &[ta]).unwrap(),
+            4
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/content/res/TypedArray;", "getIndexCount", &[0], &[ta]).unwrap(),
+            2
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/content/res/TypedArray;", "getIndex", &[0, 1], &[ta, 0]).unwrap(),
+            1
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/content/res/TypedArray;", "getIndex", &[0, 1], &[ta, 1]).unwrap(),
+            3
+        );
+        let oob = vm.dispatch_framework_method(&dex, "Landroid/content/res/TypedArray;", "getIndex", &[0, 1], &[ta, 2]);
+        assert!(matches!(
+            oob,
+            Err(DalvikVmError::UnhandledException(id))
+                if vm.describe_exception(id).unwrap().0 == "Ljava/lang/ArrayIndexOutOfBoundsException;"
+        ));
     }
 }
 
