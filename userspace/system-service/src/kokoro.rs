@@ -73,6 +73,14 @@ pub const KOKORO_HEAD_DIM: usize = KOKORO_HIDDEN_DIM / KOKORO_NUM_HEADS;
 pub const KOKORO_ACOUSTIC_DIM: usize = 512;
 /// Kokoro voice style embedding dimension (`voice.<name>`).
 pub const KOKORO_STYLE_DIM: usize = 256;
+/// Kokoro prosody style slice width (`style[128..256]`).
+pub const KOKORO_PROSODY_STYLE_DIM: usize = 128;
+/// Kokoro duration predictor output bins (`a.gen.pred.duration_proj.linear_layer`).
+pub const KOKORO_DURATION_BINS: usize = 50;
+/// Kokoro duration/prosody BiLSTM input width (`512 acoustic + 128 prosody style`).
+pub const KOKORO_PRED_LSTM_IN: usize = KOKORO_ACOUSTIC_DIM + KOKORO_PROSODY_STYLE_DIM;
+/// Kokoro duration/prosody BiLSTM per-direction hidden width (`256`, bidirectional `512`).
+pub const KOKORO_PRED_LSTM_HIDDEN: usize = KOKORO_ACOUSTIC_DIM / 2;
 /// Kokoro `conv_post` input channel width (`dims = (7, 128, 22)`).
 pub const KOKORO_CONV_POST_IN_CH: usize = 128;
 /// Kokoro `conv_post` output channels (`22 = 11 mag + 11 phase`).
@@ -405,6 +413,142 @@ impl KokoroEncoderSpec {
     }
 }
 
+/// Streamed GGUF tensor slices for one bidirectional LSTM layer.
+#[derive(Debug, Clone, Copy)]
+pub struct KokoroStreamedBiLstm {
+    pub w_ih_fwd: KokoroTensorSlice,
+    pub w_hh_fwd: KokoroTensorSlice,
+    pub b_fwd: KokoroTensorSlice,
+    pub w_ih_bwd: KokoroTensorSlice,
+    pub w_hh_bwd: KokoroTensorSlice,
+    pub b_bwd: KokoroTensorSlice,
+}
+
+impl KokoroStreamedBiLstm {
+    pub const EMPTY: Self = Self {
+        w_ih_fwd: KokoroTensorSlice::EMPTY,
+        w_hh_fwd: KokoroTensorSlice::EMPTY,
+        b_fwd: KokoroTensorSlice::EMPTY,
+        w_ih_bwd: KokoroTensorSlice::EMPTY,
+        w_hh_bwd: KokoroTensorSlice::EMPTY,
+        b_bwd: KokoroTensorSlice::EMPTY,
+    };
+
+    fn finalize_if_present(&mut self, data_start: u64) -> Result<(), KokoroError> {
+        for t in [
+            &mut self.w_ih_fwd,
+            &mut self.w_hh_fwd,
+            &mut self.b_fwd,
+            &mut self.w_ih_bwd,
+            &mut self.w_hh_bwd,
+            &mut self.b_bwd,
+        ] {
+            if t.present {
+                t.finalize(data_start)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn is_complete(&self) -> bool {
+        self.w_ih_fwd.present
+            && self.w_hh_fwd.present
+            && self.b_fwd.present
+            && self.w_ih_bwd.present
+            && self.w_hh_bwd.present
+            && self.b_bwd.present
+    }
+}
+
+/// Streamed GGUF tensor slices for one `AdaIN1d` style projection (`fc.weight`, `fc.bias`).
+#[derive(Debug, Clone, Copy)]
+pub struct KokoroStreamedAdaIn {
+    pub fc_w: KokoroTensorSlice,
+    pub fc_b: KokoroTensorSlice,
+}
+
+impl KokoroStreamedAdaIn {
+    pub const EMPTY: Self = Self {
+        fc_w: KokoroTensorSlice::EMPTY,
+        fc_b: KokoroTensorSlice::EMPTY,
+    };
+
+    fn finalize_if_present(&mut self, data_start: u64) -> Result<(), KokoroError> {
+        if self.fc_w.present {
+            self.fc_w.finalize(data_start)?;
+        }
+        if self.fc_b.present {
+            self.fc_b.finalize(data_start)?;
+        }
+        Ok(())
+    }
+
+    fn is_complete(&self) -> bool {
+        self.fc_w.present && self.fc_b.present
+    }
+}
+
+/// Streamed GGUF tensor slices for one `AdainResBlk1d` block in Kokoro's F0/N predictor.
+#[derive(Debug, Clone, Copy)]
+pub struct KokoroStreamedAdainResBlk1d {
+    pub norm1: KokoroStreamedAdaIn,
+    pub conv1_w: KokoroTensorSlice,
+    pub conv1_b: KokoroTensorSlice,
+    pub norm2: KokoroStreamedAdaIn,
+    pub conv2_w: KokoroTensorSlice,
+    pub conv2_b: KokoroTensorSlice,
+    pub pool_w: KokoroTensorSlice,
+    pub pool_b: KokoroTensorSlice,
+    pub conv1x1_w: KokoroTensorSlice,
+}
+
+impl KokoroStreamedAdainResBlk1d {
+    pub const EMPTY: Self = Self {
+        norm1: KokoroStreamedAdaIn::EMPTY,
+        conv1_w: KokoroTensorSlice::EMPTY,
+        conv1_b: KokoroTensorSlice::EMPTY,
+        norm2: KokoroStreamedAdaIn::EMPTY,
+        conv2_w: KokoroTensorSlice::EMPTY,
+        conv2_b: KokoroTensorSlice::EMPTY,
+        pool_w: KokoroTensorSlice::EMPTY,
+        pool_b: KokoroTensorSlice::EMPTY,
+        conv1x1_w: KokoroTensorSlice::EMPTY,
+    };
+
+    fn finalize_if_present(&mut self, data_start: u64) -> Result<(), KokoroError> {
+        self.norm1.finalize_if_present(data_start)?;
+        self.norm2.finalize_if_present(data_start)?;
+        for t in [
+            &mut self.conv1_w,
+            &mut self.conv1_b,
+            &mut self.conv2_w,
+            &mut self.conv2_b,
+            &mut self.pool_w,
+            &mut self.pool_b,
+            &mut self.conv1x1_w,
+        ] {
+            if t.present {
+                t.finalize(data_start)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn is_complete(&self, expect_upsample: bool) -> bool {
+        let base = self.norm1.is_complete()
+            && self.norm2.is_complete()
+            && self.conv1_w.present
+            && self.conv1_b.present
+            && self.conv2_w.present
+            && self.conv2_b.present;
+        if expect_upsample {
+            base && self.pool_w.present && self.pool_b.present && self.conv1x1_w.present
+        } else {
+            base
+        }
+    }
+}
+
 /// Verified Kokoro-82M acoustic decoder (`mmproj-Kokoro-82M-F16.gguf`) specification.
 #[derive(Debug, Clone, Copy)]
 pub struct KokoroDecoderSpec {
@@ -420,6 +564,17 @@ pub struct KokoroDecoderSpec {
     pub bert_enc_w: KokoroTensorSlice,
     pub bert_enc_b: KokoroTensorSlice,
     pub duration_proj_w: KokoroTensorSlice,
+    pub duration_proj_b: KokoroTensorSlice,
+    pub pred_text_enc_lstms: [KokoroStreamedBiLstm; 3],
+    pub pred_text_enc_adains: [KokoroStreamedAdaIn; 3],
+    pub pred_dur_lstm: KokoroStreamedBiLstm,
+    pub pred_shared_lstm: KokoroStreamedBiLstm,
+    pub pred_f0_blocks: [KokoroStreamedAdainResBlk1d; 3],
+    pub pred_n_blocks: [KokoroStreamedAdainResBlk1d; 3],
+    pub pred_f0_proj_w: KokoroTensorSlice,
+    pub pred_f0_proj_b: KokoroTensorSlice,
+    pub pred_n_proj_w: KokoroTensorSlice,
+    pub pred_n_proj_b: KokoroTensorSlice,
     pub conv_post_w: KokoroTensorSlice,
     pub conv_post_b: KokoroTensorSlice,
 }
@@ -782,6 +937,17 @@ pub fn probe_kokoro_decoder<R: ByteReader>(
         bert_enc_w: KokoroTensorSlice::EMPTY,
         bert_enc_b: KokoroTensorSlice::EMPTY,
         duration_proj_w: KokoroTensorSlice::EMPTY,
+        duration_proj_b: KokoroTensorSlice::EMPTY,
+        pred_text_enc_lstms: [KokoroStreamedBiLstm::EMPTY; 3],
+        pred_text_enc_adains: [KokoroStreamedAdaIn::EMPTY; 3],
+        pred_dur_lstm: KokoroStreamedBiLstm::EMPTY,
+        pred_shared_lstm: KokoroStreamedBiLstm::EMPTY,
+        pred_f0_blocks: [KokoroStreamedAdainResBlk1d::EMPTY; 3],
+        pred_n_blocks: [KokoroStreamedAdainResBlk1d::EMPTY; 3],
+        pred_f0_proj_w: KokoroTensorSlice::EMPTY,
+        pred_f0_proj_b: KokoroTensorSlice::EMPTY,
+        pred_n_proj_w: KokoroTensorSlice::EMPTY,
+        pred_n_proj_b: KokoroTensorSlice::EMPTY,
         conv_post_w: KokoroTensorSlice::EMPTY,
         conv_post_b: KokoroTensorSlice::EMPTY,
     };
@@ -825,6 +991,109 @@ pub fn probe_kokoro_decoder<R: ByteReader>(
             spec.bert_enc_b = slice;
         } else if name == b"a.gen.pred.duration_proj.linear_layer.weight" {
             spec.duration_proj_w = slice;
+        } else if name == b"a.gen.pred.duration_proj.linear_layer.bias" {
+            spec.duration_proj_b = slice;
+        } else if name == b"a.gen.pred.lstm.weight_ih_l0" {
+            spec.pred_dur_lstm.w_ih_fwd = slice;
+        } else if name == b"a.gen.pred.lstm.weight_hh_l0" {
+            spec.pred_dur_lstm.w_hh_fwd = slice;
+        } else if name == b"a.gen.pred.lstm.bias_l0" {
+            spec.pred_dur_lstm.b_fwd = slice;
+        } else if name == b"a.gen.pred.lstm.weight_ih_l0_reverse" {
+            spec.pred_dur_lstm.w_ih_bwd = slice;
+        } else if name == b"a.gen.pred.lstm.weight_hh_l0_reverse" {
+            spec.pred_dur_lstm.w_hh_bwd = slice;
+        } else if name == b"a.gen.pred.lstm.bias_l0_reverse" {
+            spec.pred_dur_lstm.b_bwd = slice;
+        } else if name == b"a.gen.pred.shared.weight_ih_l0" {
+            spec.pred_shared_lstm.w_ih_fwd = slice;
+        } else if name == b"a.gen.pred.shared.weight_hh_l0" {
+            spec.pred_shared_lstm.w_hh_fwd = slice;
+        } else if name == b"a.gen.pred.shared.bias_l0" {
+            spec.pred_shared_lstm.b_fwd = slice;
+        } else if name == b"a.gen.pred.shared.weight_ih_l0_reverse" {
+            spec.pred_shared_lstm.w_ih_bwd = slice;
+        } else if name == b"a.gen.pred.shared.weight_hh_l0_reverse" {
+            spec.pred_shared_lstm.w_hh_bwd = slice;
+        } else if name == b"a.gen.pred.shared.bias_l0_reverse" {
+            spec.pred_shared_lstm.b_bwd = slice;
+        } else if name.starts_with(b"a.gen.pred.text_encoder.lstms.") {
+            let suffix = &name[b"a.gen.pred.text_encoder.lstms.".len()..];
+            if suffix.len() >= 2 && suffix[1] == b'.' {
+                let idx = suffix[0];
+                let field = &suffix[2..];
+                if matches!(idx, b'0' | b'2' | b'4') {
+                    let slot = ((idx - b'0') / 2) as usize;
+                    if field == b"weight_ih_l0" {
+                        spec.pred_text_enc_lstms[slot].w_ih_fwd = slice;
+                    } else if field == b"weight_hh_l0" {
+                        spec.pred_text_enc_lstms[slot].w_hh_fwd = slice;
+                    } else if field == b"bias_l0" {
+                        spec.pred_text_enc_lstms[slot].b_fwd = slice;
+                    } else if field == b"weight_ih_l0_reverse" {
+                        spec.pred_text_enc_lstms[slot].w_ih_bwd = slice;
+                    } else if field == b"weight_hh_l0_reverse" {
+                        spec.pred_text_enc_lstms[slot].w_hh_bwd = slice;
+                    } else if field == b"bias_l0_reverse" {
+                        spec.pred_text_enc_lstms[slot].b_bwd = slice;
+                    }
+                } else if matches!(idx, b'1' | b'3' | b'5') {
+                    let slot = ((idx - b'1') / 2) as usize;
+                    if field == b"fc.weight" {
+                        spec.pred_text_enc_adains[slot].fc_w = slice;
+                    } else if field == b"fc.bias" {
+                        spec.pred_text_enc_adains[slot].fc_b = slice;
+                    }
+                }
+            }
+        } else if name == b"a.gen.pred.F0_proj.weight" {
+            spec.pred_f0_proj_w = slice;
+        } else if name == b"a.gen.pred.F0_proj.bias" {
+            spec.pred_f0_proj_b = slice;
+        } else if name == b"a.gen.pred.N_proj.weight" {
+            spec.pred_n_proj_w = slice;
+        } else if name == b"a.gen.pred.N_proj.bias" {
+            spec.pred_n_proj_b = slice;
+        } else if name.starts_with(b"a.gen.pred.F0.") || name.starts_with(b"a.gen.pred.N.") {
+            let is_f0 = name.starts_with(b"a.gen.pred.F0.");
+            let prefix_len = if is_f0 {
+                b"a.gen.pred.F0.".len()
+            } else {
+                b"a.gen.pred.N.".len()
+            };
+            let suffix = &name[prefix_len..];
+            if suffix.len() >= 2 && suffix[1] == b'.' && matches!(suffix[0], b'0' | b'1' | b'2') {
+                let blk_idx = (suffix[0] - b'0') as usize;
+                let field = &suffix[2..];
+                let blk = if is_f0 {
+                    &mut spec.pred_f0_blocks[blk_idx]
+                } else {
+                    &mut spec.pred_n_blocks[blk_idx]
+                };
+                if field == b"norm1.fc.weight" {
+                    blk.norm1.fc_w = slice;
+                } else if field == b"norm1.fc.bias" {
+                    blk.norm1.fc_b = slice;
+                } else if field == b"norm2.fc.weight" {
+                    blk.norm2.fc_w = slice;
+                } else if field == b"norm2.fc.bias" {
+                    blk.norm2.fc_b = slice;
+                } else if field == b"conv1.weight" {
+                    blk.conv1_w = slice;
+                } else if field == b"conv1.bias" {
+                    blk.conv1_b = slice;
+                } else if field == b"conv2.weight" {
+                    blk.conv2_w = slice;
+                } else if field == b"conv2.bias" {
+                    blk.conv2_b = slice;
+                } else if field == b"pool.weight" {
+                    blk.pool_w = slice;
+                } else if field == b"pool.bias" {
+                    blk.pool_b = slice;
+                } else if field == b"conv1x1.weight" {
+                    blk.conv1x1_w = slice;
+                }
+            }
         } else if name == b"a.gen.dec.generator.conv_post.weight" {
             spec.conv_post_w = slice;
         } else if name == b"a.gen.dec.generator.conv_post.bias" {
@@ -852,6 +1121,31 @@ pub fn probe_kokoro_decoder<R: ByteReader>(
         t.finalize(data_start)?;
     }
     spec.duration_proj_w.finalize(data_start)?;
+    spec.duration_proj_b.finalize(data_start)?;
+    for l in &mut spec.pred_text_enc_lstms {
+        l.finalize_if_present(data_start)?;
+    }
+    for a in &mut spec.pred_text_enc_adains {
+        a.finalize_if_present(data_start)?;
+    }
+    spec.pred_dur_lstm.finalize_if_present(data_start)?;
+    spec.pred_shared_lstm.finalize_if_present(data_start)?;
+    for b in &mut spec.pred_f0_blocks {
+        b.finalize_if_present(data_start)?;
+    }
+    for b in &mut spec.pred_n_blocks {
+        b.finalize_if_present(data_start)?;
+    }
+    for t in [
+        &mut spec.pred_f0_proj_w,
+        &mut spec.pred_f0_proj_b,
+        &mut spec.pred_n_proj_w,
+        &mut spec.pred_n_proj_b,
+    ] {
+        if t.present {
+            t.finalize(data_start)?;
+        }
+    }
 
     if spec.bert_enc_w.dims[0] != KOKORO_HIDDEN_DIM as u64
         || spec.bert_enc_w.dims[1] != KOKORO_ACOUSTIC_DIM as u64
@@ -1590,6 +1884,787 @@ pub fn adain_resblock1d(
     Ok(())
 }
 
+fn run_streamed_lstm_direction<R: ByteReader>(
+    reader: &mut R,
+    w_ih: &KokoroTensorSlice,
+    w_hh: &KokoroTensorSlice,
+    bias: &KokoroTensorSlice,
+    x: &[f32],
+    seq_len: usize,
+    in_dim: usize,
+    hidden_size: usize,
+    reverse: bool,
+    out: &mut [f32],
+    out_stride: usize,
+    out_offset: usize,
+) -> Result<(), KokoroError> {
+    let gate_dim = 4 * hidden_size;
+    if in_dim > KOKORO_PRED_LSTM_IN
+        || hidden_size > KOKORO_PRED_LSTM_HIDDEN
+        || gate_dim > 4 * KOKORO_PRED_LSTM_HIDDEN
+    {
+        return Err(KokoroError::InvalidArgument);
+    }
+
+    let mut bias_buf = [0.0f32; 4 * KOKORO_PRED_LSTM_HIDDEN];
+    read_tensor_floats(reader, bias, 0, &mut bias_buf[..gate_dim])?;
+
+    let mut h_state = [0.0f32; KOKORO_PRED_LSTM_HIDDEN];
+    let mut c_state = [0.0f32; KOKORO_PRED_LSTM_HIDDEN];
+    let mut gates = [0.0f32; 4 * KOKORO_PRED_LSTM_HIDDEN];
+    let mut row_buf = [0.0f32; KOKORO_PRED_LSTM_IN];
+
+    for step in 0..seq_len {
+        let t = if reverse { seq_len - 1 - step } else { step };
+        let x_t = &x[t * in_dim..(t + 1) * in_dim];
+
+        for g in 0..gate_dim {
+            let mut acc = bias_buf[g];
+            read_tensor_floats(reader, w_ih, (g * in_dim) as u64, &mut row_buf[..in_dim])?;
+            for i in 0..in_dim {
+                acc += row_buf[i] * x_t[i];
+            }
+            read_tensor_floats(reader, w_hh, (g * hidden_size) as u64, &mut row_buf[..hidden_size])?;
+            for j in 0..hidden_size {
+                acc += row_buf[j] * h_state[j];
+            }
+            gates[g] = acc;
+        }
+
+        let (i_g, rest_g) = gates[..gate_dim].split_at(hidden_size);
+        let (f_g, rest_g) = rest_g.split_at(hidden_size);
+        let (g_g, o_g) = rest_g.split_at(hidden_size);
+
+        for j in 0..hidden_size {
+            let i_t = sigmoid_f32(i_g[j]);
+            let f_t = sigmoid_f32(f_g[j]);
+            let g_t = f32_tanh(g_g[j]);
+            let o_t = sigmoid_f32(o_g[j]);
+            let c_new = f_t * c_state[j] + i_t * g_t;
+            c_state[j] = c_new;
+            h_state[j] = o_t * f32_tanh(c_new);
+        }
+
+        let dst = &mut out[t * out_stride + out_offset..t * out_stride + out_offset + hidden_size];
+        dst.copy_from_slice(&h_state[..hidden_size]);
+    }
+    Ok(())
+}
+
+/// Runs a zero-allocation streamed bidirectional LSTM (`[seq_len, in_dim]` -> `[seq_len, 2 * hidden_size]`).
+pub fn bilstm_layer_streamed<R: ByteReader>(
+    reader: &mut R,
+    lstm: &KokoroStreamedBiLstm,
+    x: &[f32],
+    seq_len: usize,
+    in_dim: usize,
+    hidden_size: usize,
+    out: &mut [f32],
+) -> Result<(), KokoroError> {
+    if !lstm.is_complete() {
+        return Err(KokoroError::MissingTensor);
+    }
+    if seq_len == 0
+        || x.len() < seq_len * in_dim
+        || out.len() < seq_len * 2 * hidden_size
+    {
+        return Err(KokoroError::InvalidArgument);
+    }
+    let out_stride = 2 * hidden_size;
+    run_streamed_lstm_direction(
+        reader,
+        &lstm.w_ih_fwd,
+        &lstm.w_hh_fwd,
+        &lstm.b_fwd,
+        x,
+        seq_len,
+        in_dim,
+        hidden_size,
+        false,
+        out,
+        out_stride,
+        0,
+    )?;
+    run_streamed_lstm_direction(
+        reader,
+        &lstm.w_ih_bwd,
+        &lstm.w_hh_bwd,
+        &lstm.b_bwd,
+        x,
+        seq_len,
+        in_dim,
+        hidden_size,
+        true,
+        out,
+        out_stride,
+        hidden_size,
+    )
+}
+
+/// Applies streamed StyleTTS2 `AdaIN1d` in-place over time-major `[seq_len, channels]` activations.
+pub fn adain1d_time_major_streamed<R: ByteReader>(
+    reader: &mut R,
+    adain: &KokoroStreamedAdaIn,
+    x: &mut [f32],
+    seq_len: usize,
+    channels: usize,
+    style: &[f32],
+    eps: f32,
+) -> Result<(), KokoroError> {
+    if !adain.is_complete() {
+        return Err(KokoroError::MissingTensor);
+    }
+    if seq_len == 0
+        || channels == 0
+        || channels > KOKORO_ACOUSTIC_DIM
+        || style.len() > KOKORO_PROSODY_STYLE_DIM
+        || x.len() < seq_len * channels
+    {
+        return Err(KokoroError::InvalidArgument);
+    }
+
+    let mut gb = [0.0f32; 2 * KOKORO_ACOUSTIC_DIM];
+    let mut row_buf = [0.0f32; KOKORO_PROSODY_STYLE_DIM];
+    linear_streamed(
+        reader,
+        &adain.fc_w,
+        &adain.fc_b,
+        style,
+        &mut gb[..2 * channels],
+        &mut row_buf[..style.len()],
+    )?;
+    let (gamma, beta) = gb[..2 * channels].split_at(channels);
+
+    let inv_t = 1.0f32 / (seq_len as f32);
+    for c in 0..channels {
+        let mut sum = 0.0f32;
+        for t in 0..seq_len {
+            sum += x[t * channels + c];
+        }
+        let mean = sum * inv_t;
+        let mut var = 0.0f32;
+        for t in 0..seq_len {
+            let d = x[t * channels + c] - mean;
+            var += d * d;
+        }
+        let inv_std = 1.0f32 / f32_sqrt(var * inv_t + eps);
+        let scale = (1.0f32 + gamma[c]) * inv_std;
+        let shift = beta[c];
+        for t in 0..seq_len {
+            x[t * channels + c] = (x[t * channels + c] - mean) * scale + shift;
+        }
+    }
+    Ok(())
+}
+
+/// Runs the real Kokoro-82M duration predictor (`bert_enc` -> `pred.text_encoder`
+/// BiLSTM+AdaIN1d stack -> `pred.lstm` -> `pred.duration_proj`) using streamed GGUF weights.
+///
+/// Writes one predicted positive frame duration per token into `durations_out` and
+/// returns the number of tokens processed.
+pub fn predict_kokoro_durations<R: ByteReader>(
+    reader: &mut R,
+    dec_spec: &KokoroDecoderSpec,
+    hidden: &[[f32; KOKORO_HIDDEN_DIM]],
+    durations_out: &mut [f32],
+) -> Result<usize, KokoroError> {
+    predict_kokoro_durations_with_features(reader, dec_spec, hidden, durations_out, None)
+}
+
+/// Runs the real Kokoro-82M duration predictor and optionally writes the `[seq_len, 512]`
+/// `DurationEncoder` hidden states (`d`) into `d_out` for alignment + F0/N prediction.
+pub fn predict_kokoro_durations_with_features<R: ByteReader>(
+    reader: &mut R,
+    dec_spec: &KokoroDecoderSpec,
+    hidden: &[[f32; KOKORO_HIDDEN_DIM]],
+    durations_out: &mut [f32],
+    d_out: Option<&mut [f32]>,
+) -> Result<usize, KokoroError> {
+    let seq_len = hidden.len().min(durations_out.len()).min(KOKORO_MAX_SEQ_LEN);
+    if seq_len == 0 {
+        return Ok(0);
+    }
+    if !dec_spec.default_voice_style.present
+        || !dec_spec.bert_enc_w.present
+        || !dec_spec.bert_enc_b.present
+        || !dec_spec.duration_proj_w.present
+        || !dec_spec.duration_proj_b.present
+        || !dec_spec.pred_dur_lstm.is_complete()
+        || dec_spec.pred_text_enc_lstms.iter().any(|l| !l.is_complete())
+        || dec_spec.pred_text_enc_adains.iter().any(|a| !a.is_complete())
+    {
+        return Err(KokoroError::MissingTensor);
+    }
+
+    // Read the 256-float style row for `seq_len`; prosody style is `style[128..256]`.
+    let style_row = seq_len.saturating_sub(1).min(509);
+    let mut style = [0.0f32; KOKORO_STYLE_DIM];
+    read_tensor_floats(
+        reader,
+        &dec_spec.default_voice_style,
+        (style_row * KOKORO_STYLE_DIM) as u64,
+        &mut style,
+    )?;
+    let s_prosody = &style[KOKORO_PROSODY_STYLE_DIM..KOKORO_STYLE_DIM];
+
+    // 1. Project PLBERT [seq_len, 768] -> [seq_len, 512] via `a.gen.bert_enc`.
+    let mut seq_a = [0.0f32; KOKORO_MAX_SEQ_LEN * KOKORO_ACOUSTIC_DIM];
+    let mut bert_row_scratch = [0.0f32; KOKORO_HIDDEN_DIM];
+    for t in 0..seq_len {
+        let out_t = &mut seq_a[t * KOKORO_ACOUSTIC_DIM..(t + 1) * KOKORO_ACOUSTIC_DIM];
+        linear_streamed(
+            reader,
+            &dec_spec.bert_enc_w,
+            &dec_spec.bert_enc_b,
+            &hidden[t],
+            out_t,
+            &mut bert_row_scratch,
+        )?;
+    }
+
+    // 2. DurationEncoder: 3x (concat s_prosody -> BiLSTM(640->512) -> AdaIN1d(128->512)).
+    let mut lstm_in = [0.0f32; KOKORO_MAX_SEQ_LEN * KOKORO_PRED_LSTM_IN];
+    for layer in 0..3 {
+        for t in 0..seq_len {
+            let dst = &mut lstm_in[t * KOKORO_PRED_LSTM_IN..(t + 1) * KOKORO_PRED_LSTM_IN];
+            dst[..KOKORO_ACOUSTIC_DIM]
+                .copy_from_slice(&seq_a[t * KOKORO_ACOUSTIC_DIM..(t + 1) * KOKORO_ACOUSTIC_DIM]);
+            dst[KOKORO_ACOUSTIC_DIM..].copy_from_slice(s_prosody);
+        }
+        bilstm_layer_streamed(
+            reader,
+            &dec_spec.pred_text_enc_lstms[layer],
+            &lstm_in[..seq_len * KOKORO_PRED_LSTM_IN],
+            seq_len,
+            KOKORO_PRED_LSTM_IN,
+            KOKORO_PRED_LSTM_HIDDEN,
+            &mut seq_a[..seq_len * KOKORO_ACOUSTIC_DIM],
+        )?;
+        adain1d_time_major_streamed(
+            reader,
+            &dec_spec.pred_text_enc_adains[layer],
+            &mut seq_a[..seq_len * KOKORO_ACOUSTIC_DIM],
+            seq_len,
+            KOKORO_ACOUSTIC_DIM,
+            s_prosody,
+            1e-5,
+        )?;
+    }
+
+    // 3. `a.gen.pred.lstm` over [seq_a, s_prosody].
+    for t in 0..seq_len {
+        let dst = &mut lstm_in[t * KOKORO_PRED_LSTM_IN..(t + 1) * KOKORO_PRED_LSTM_IN];
+        dst[..KOKORO_ACOUSTIC_DIM]
+            .copy_from_slice(&seq_a[t * KOKORO_ACOUSTIC_DIM..(t + 1) * KOKORO_ACOUSTIC_DIM]);
+        dst[KOKORO_ACOUSTIC_DIM..].copy_from_slice(s_prosody);
+    }
+    let mut dur_hidden = [0.0f32; KOKORO_MAX_SEQ_LEN * KOKORO_ACOUSTIC_DIM];
+    bilstm_layer_streamed(
+        reader,
+        &dec_spec.pred_dur_lstm,
+        &lstm_in[..seq_len * KOKORO_PRED_LSTM_IN],
+        seq_len,
+        KOKORO_PRED_LSTM_IN,
+        KOKORO_PRED_LSTM_HIDDEN,
+        &mut dur_hidden[..seq_len * KOKORO_ACOUSTIC_DIM],
+    )?;
+
+    // 4. `a.gen.pred.duration_proj.linear_layer` (512 -> 50) + sum(sigmoid(logits)).
+    let mut bins = [0.0f32; KOKORO_DURATION_BINS];
+    let mut proj_scratch = [0.0f32; KOKORO_ACOUSTIC_DIM];
+    for t in 0..seq_len {
+        let h_t = &dur_hidden[t * KOKORO_ACOUSTIC_DIM..(t + 1) * KOKORO_ACOUSTIC_DIM];
+        linear_streamed(
+            reader,
+            &dec_spec.duration_proj_w,
+            &dec_spec.duration_proj_b,
+            h_t,
+            &mut bins,
+            &mut proj_scratch,
+        )?;
+        let mut dur = 0.0f32;
+        for &logit in &bins {
+            dur += sigmoid_f32(logit);
+        }
+        durations_out[t] = dur;
+    }
+    if let Some(out_d) = d_out {
+        let need = seq_len * KOKORO_ACOUSTIC_DIM;
+        if out_d.len() < need {
+            return Err(KokoroError::InvalidArgument);
+        }
+        out_d[..need].copy_from_slice(&seq_a[..need]);
+    }
+
+    Ok(seq_len)
+}
+
+/// Expands `[seq_len, width]` encoder features into `[total_frames, width]` using
+/// rounded positive durations (at least 1 frame per token), capped at `max_frames`.
+pub fn expand_kokoro_alignment(
+    features: &[f32],
+    seq_len: usize,
+    width: usize,
+    durations: &[f32],
+    out_aligned: &mut [f32],
+    max_frames: usize,
+) -> Result<usize, KokoroError> {
+    if seq_len == 0
+        || width == 0
+        || max_frames == 0
+        || features.len() < seq_len * width
+        || durations.len() < seq_len
+        || out_aligned.len() < max_frames * width
+    {
+        return Err(KokoroError::InvalidArgument);
+    }
+    let mut frame = 0usize;
+    for t in 0..seq_len {
+        let d = durations[t];
+        let count = if d.is_finite() && d > 1.0 {
+            let rounded = (d + 0.5) as usize;
+            rounded.max(1)
+        } else {
+            1
+        };
+        let src = &features[t * width..(t + 1) * width];
+        for _ in 0..count {
+            if frame >= max_frames {
+                return Ok(frame);
+            }
+            out_aligned[frame * width..(frame + 1) * width].copy_from_slice(src);
+            frame += 1;
+        }
+    }
+    Ok(frame)
+}
+
+/// Streams a 1D convolution (`dims = (k, in_ch, out_ch)` in GGML) with same-length zero padding.
+fn conv1d_streamed<R: ByteReader>(
+    reader: &mut R,
+    weight: &KokoroTensorSlice,
+    bias: Option<&KokoroTensorSlice>,
+    src: &[f32],
+    in_ch: usize,
+    out_ch: usize,
+    seq_len: usize,
+    kernel_size: usize,
+    dst: &mut [f32],
+    row_buf: &mut [f32],
+) -> Result<(), KokoroError> {
+    let filter_len = in_ch * kernel_size;
+    if kernel_size == 0
+        || src.len() < in_ch * seq_len
+        || dst.len() < out_ch * seq_len
+        || row_buf.len() < filter_len
+    {
+        return Err(KokoroError::InvalidArgument);
+    }
+    let pad = (kernel_size - 1) / 2;
+    if let Some(b_slice) = bias {
+        let mut b_buf = [0.0f32; KOKORO_ACOUSTIC_DIM];
+        if out_ch > b_buf.len() {
+            return Err(KokoroError::InvalidArgument);
+        }
+        read_tensor_floats(reader, b_slice, 0, &mut b_buf[..out_ch])?;
+        for oc in 0..out_ch {
+            let b_val = b_buf[oc];
+            for t in 0..seq_len {
+                dst[oc * seq_len + t] = b_val;
+            }
+        }
+    } else {
+        dst[..out_ch * seq_len].fill(0.0f32);
+    }
+
+    let w_row = &mut row_buf[..filter_len];
+    for oc in 0..out_ch {
+        read_tensor_floats(reader, weight, (oc * filter_len) as u64, w_row)?;
+        let dst_oc = &mut dst[oc * seq_len..(oc + 1) * seq_len];
+        for ic in 0..in_ch {
+            let src_ic = &src[ic * seq_len..(ic + 1) * seq_len];
+            let k_ic = &w_row[ic * kernel_size..(ic + 1) * kernel_size];
+            for t in 0..seq_len {
+                let mut acc = 0.0f32;
+                for k in 0..kernel_size {
+                    let src_t = t as isize + k as isize - pad as isize;
+                    if src_t >= 0 && (src_t as usize) < seq_len {
+                        acc += k_ic[k] * src_ic[src_t as usize];
+                    }
+                }
+                dst_oc[t] += acc;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Streams StyleTTS2 `AdaIN1d` over channels-first `[channels, seq_len]` activations.
+fn adain1d_channels_first_streamed<R: ByteReader>(
+    reader: &mut R,
+    adain: &KokoroStreamedAdaIn,
+    src: &[f32],
+    channels: usize,
+    seq_len: usize,
+    style: &[f32],
+    eps: f32,
+    dst: &mut [f32],
+) -> Result<(), KokoroError> {
+    if !adain.is_complete() {
+        return Err(KokoroError::MissingTensor);
+    }
+    if channels == 0
+        || seq_len == 0
+        || channels > KOKORO_ACOUSTIC_DIM
+        || style.len() > KOKORO_PROSODY_STYLE_DIM
+        || src.len() < channels * seq_len
+        || dst.len() < channels * seq_len
+    {
+        return Err(KokoroError::InvalidArgument);
+    }
+    let mut gb = [0.0f32; 2 * KOKORO_ACOUSTIC_DIM];
+    let mut row_buf = [0.0f32; KOKORO_PROSODY_STYLE_DIM];
+    linear_streamed(
+        reader,
+        &adain.fc_w,
+        &adain.fc_b,
+        style,
+        &mut gb[..2 * channels],
+        &mut row_buf[..style.len()],
+    )?;
+    let (gamma, beta) = gb[..2 * channels].split_at(channels);
+    let inv_t = 1.0f32 / (seq_len as f32);
+    for c in 0..channels {
+        let src_c = &src[c * seq_len..(c + 1) * seq_len];
+        let dst_c = &mut dst[c * seq_len..(c + 1) * seq_len];
+        let mut sum = 0.0f32;
+        for &v in src_c {
+            sum += v;
+        }
+        let mean = sum * inv_t;
+        let mut var = 0.0f32;
+        for &v in src_c {
+            let d = v - mean;
+            var += d * d;
+        }
+        let inv_std = 1.0f32 / f32_sqrt(var * inv_t + eps);
+        let scale = (1.0f32 + gamma[c]) * inv_std;
+        let shift = beta[c];
+        for t in 0..seq_len {
+            dst_c[t] = (src_c[t] - mean) * scale + shift;
+        }
+    }
+    Ok(())
+}
+
+/// Streams depthwise `ConvTranspose1d(channels, k=3, stride=2, padding=1, output_padding=1, groups=channels)`
+/// where GGUF `pool.weight` has `dims = (channels, 3)` (`[k][ch]`).
+fn depthwise_upsample_2x_streamed<R: ByteReader>(
+    reader: &mut R,
+    pool_w: &KokoroTensorSlice,
+    pool_b: &KokoroTensorSlice,
+    src: &[f32],
+    channels: usize,
+    seq_len: usize,
+    dst: &mut [f32],
+    row_buf: &mut [f32],
+) -> Result<(), KokoroError> {
+    let out_len = seq_len * 2;
+    if channels == 0
+        || channels > KOKORO_ACOUSTIC_DIM
+        || src.len() < channels * seq_len
+        || dst.len() < channels * out_len
+        || row_buf.len() < channels * 3
+    {
+        return Err(KokoroError::InvalidArgument);
+    }
+    let mut b_buf = [0.0f32; KOKORO_ACOUSTIC_DIM];
+    read_tensor_floats(reader, pool_b, 0, &mut b_buf[..channels])?;
+    read_tensor_floats(reader, pool_w, 0, &mut row_buf[..channels * 3])?;
+
+    for c in 0..channels {
+        let src_c = &src[c * seq_len..(c + 1) * seq_len];
+        let dst_c = &mut dst[c * out_len..(c + 1) * out_len];
+        dst_c.fill(b_buf[c]);
+        let w0 = row_buf[c];
+        let w1 = row_buf[channels + c];
+        let w2 = row_buf[2 * channels + c];
+        for t in 0..seq_len {
+            let base = t as isize * 2 - 1;
+            let x_val = src_c[t];
+            for (k, wk) in [(0isize, w0), (1, w1), (2, w2)] {
+                let out_t = base + k;
+                if out_t >= 0 && (out_t as usize) < out_len {
+                    dst_c[out_t as usize] += x_val * wk;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Runs one streamed `AdainResBlk1d` block (with optional 2x upsample `pool` + `conv1x1` shortcut).
+fn adain_resblk1d_streamed<R: ByteReader>(
+    reader: &mut R,
+    blk: &KokoroStreamedAdainResBlk1d,
+    src: &[f32],
+    in_ch: usize,
+    out_ch: usize,
+    seq_len: usize,
+    upsample: bool,
+    style: &[f32],
+    dst: &mut [f32],
+    work_a: &mut [f32],
+    work_b: &mut [f32],
+    row_buf: &mut [f32],
+) -> Result<usize, KokoroError> {
+    if !blk.is_complete(upsample) {
+        return Err(KokoroError::MissingTensor);
+    }
+    let out_len = if upsample { seq_len * 2 } else { seq_len };
+    adain1d_channels_first_streamed(reader, &blk.norm1, src, in_ch, seq_len, style, 1e-5, work_a)?;
+    for v in work_a[..in_ch * seq_len].iter_mut() {
+        *v = leaky_relu_f32(*v, 0.2);
+    }
+    if upsample {
+        depthwise_upsample_2x_streamed(
+            reader,
+            &blk.pool_w,
+            &blk.pool_b,
+            &work_a[..in_ch * seq_len],
+            in_ch,
+            seq_len,
+            work_b,
+            row_buf,
+        )?;
+        conv1d_streamed(
+            reader,
+            &blk.conv1_w,
+            Some(&blk.conv1_b),
+            &work_b[..in_ch * out_len],
+            in_ch,
+            out_ch,
+            out_len,
+            3,
+            work_a,
+            row_buf,
+        )?;
+    } else {
+        conv1d_streamed(
+            reader,
+            &blk.conv1_w,
+            Some(&blk.conv1_b),
+            &work_a[..in_ch * seq_len],
+            in_ch,
+            out_ch,
+            out_len,
+            3,
+            work_b,
+            row_buf,
+        )?;
+        work_a[..out_ch * out_len].copy_from_slice(&work_b[..out_ch * out_len]);
+    }
+    adain1d_channels_first_streamed(reader, &blk.norm2, work_a, out_ch, out_len, style, 1e-5, work_b)?;
+    for v in work_b[..out_ch * out_len].iter_mut() {
+        *v = leaky_relu_f32(*v, 0.2);
+    }
+    conv1d_streamed(
+        reader,
+        &blk.conv2_w,
+        Some(&blk.conv2_b),
+        &work_b[..out_ch * out_len],
+        out_ch,
+        out_ch,
+        out_len,
+        3,
+        dst,
+        row_buf,
+    )?;
+
+    if upsample {
+        // Shortcut: nearest-neighbor 2x upsample + 1x1 conv (no bias).
+        for c in 0..in_ch {
+            let s_c = &src[c * seq_len..(c + 1) * seq_len];
+            let u_c = &mut work_a[c * out_len..(c + 1) * out_len];
+            for t in 0..seq_len {
+                u_c[2 * t] = s_c[t];
+                u_c[2 * t + 1] = s_c[t];
+            }
+        }
+        conv1d_streamed(
+            reader,
+            &blk.conv1x1_w,
+            None,
+            &work_a[..in_ch * out_len],
+            in_ch,
+            out_ch,
+            out_len,
+            1,
+            work_b,
+            row_buf,
+        )?;
+        for i in 0..out_ch * out_len {
+            dst[i] += work_b[i];
+        }
+    } else {
+        for i in 0..out_ch * out_len {
+            dst[i] += src[i];
+        }
+    }
+    Ok(out_len)
+}
+
+/// Minimum scratch length (in `f32` elements) needed by `predict_kokoro_f0_n`.
+#[inline]
+pub const fn predict_kokoro_f0_n_scratch_len(total_frames: usize) -> usize {
+    5 * KOKORO_ACOUSTIC_DIM * (2 * total_frames) + KOKORO_ACOUSTIC_DIM * 3
+}
+
+/// Runs `a.gen.pred.shared` BiLSTM + `F0.{0,1,2}` + `F0_proj` and `N.{0,1,2}` + `N_proj`
+/// over aligned `[total_frames, 512]` features, writing `[2 * total_frames]` F0 and N curves.
+pub fn predict_kokoro_f0_n<R: ByteReader>(
+    reader: &mut R,
+    dec_spec: &KokoroDecoderSpec,
+    seq_len_for_style: usize,
+    aligned_d: &[f32],
+    total_frames: usize,
+    f0_out: &mut [f32],
+    n_out: &mut [f32],
+    scratch: &mut [f32],
+) -> Result<usize, KokoroError> {
+    if total_frames == 0 {
+        return Ok(0);
+    }
+    let out_frames = 2 * total_frames;
+    if aligned_d.len() < total_frames * KOKORO_ACOUSTIC_DIM
+        || f0_out.len() < out_frames
+        || n_out.len() < out_frames
+        || scratch.len() < predict_kokoro_f0_n_scratch_len(total_frames)
+    {
+        return Err(KokoroError::InvalidArgument);
+    }
+    if !dec_spec.default_voice_style.present
+        || !dec_spec.pred_shared_lstm.is_complete()
+        || !dec_spec.pred_f0_proj_w.present
+        || !dec_spec.pred_f0_proj_b.present
+        || !dec_spec.pred_n_proj_w.present
+        || !dec_spec.pred_n_proj_b.present
+        || !dec_spec.pred_f0_blocks[0].is_complete(false)
+        || !dec_spec.pred_f0_blocks[1].is_complete(true)
+        || !dec_spec.pred_f0_blocks[2].is_complete(false)
+        || !dec_spec.pred_n_blocks[0].is_complete(false)
+        || !dec_spec.pred_n_blocks[1].is_complete(true)
+        || !dec_spec.pred_n_blocks[2].is_complete(false)
+    {
+        return Err(KokoroError::MissingTensor);
+    }
+
+    let style_row = seq_len_for_style.saturating_sub(1).min(509);
+    let mut style = [0.0f32; KOKORO_STYLE_DIM];
+    read_tensor_floats(
+        reader,
+        &dec_spec.default_voice_style,
+        (style_row * KOKORO_STYLE_DIM) as u64,
+        &mut style,
+    )?;
+    let s_prosody = &style[KOKORO_PROSODY_STYLE_DIM..KOKORO_STYLE_DIM];
+
+    let plane = KOKORO_ACOUSTIC_DIM * out_frames;
+    let (buf_shared_in, rest) = scratch.split_at_mut(plane);
+    let (buf_x, rest) = rest.split_at_mut(plane);
+    let (buf_y, rest) = rest.split_at_mut(plane);
+    let (work_a, rest) = rest.split_at_mut(plane);
+    let (work_b, row_buf) = rest.split_at_mut(plane);
+
+    // 1. `a.gen.pred.shared` BiLSTM over `[aligned_d[f], s_prosody]` (`total_frames * 640`).
+    for f in 0..total_frames {
+        let dst = &mut buf_shared_in[f * KOKORO_PRED_LSTM_IN..(f + 1) * KOKORO_PRED_LSTM_IN];
+        dst[..KOKORO_ACOUSTIC_DIM]
+            .copy_from_slice(&aligned_d[f * KOKORO_ACOUSTIC_DIM..(f + 1) * KOKORO_ACOUSTIC_DIM]);
+        dst[KOKORO_ACOUSTIC_DIM..].copy_from_slice(s_prosody);
+    }
+    bilstm_layer_streamed(
+        reader,
+        &dec_spec.pred_shared_lstm,
+        &buf_shared_in[..total_frames * KOKORO_PRED_LSTM_IN],
+        total_frames,
+        KOKORO_PRED_LSTM_IN,
+        KOKORO_PRED_LSTM_HIDDEN,
+        &mut buf_x[..total_frames * KOKORO_ACOUSTIC_DIM],
+    )?;
+
+    // Transpose [total_frames, 512] -> channels-first [512, total_frames] in `buf_shared_in`.
+    for f in 0..total_frames {
+        for c in 0..KOKORO_ACOUSTIC_DIM {
+            buf_shared_in[c * total_frames + f] = buf_x[f * KOKORO_ACOUSTIC_DIM + c];
+        }
+    }
+
+    // 2. Run F0 and N branches (`[512, total_frames]` -> `[256, 2 * total_frames]` -> `[1, 2 * total_frames]`).
+    for (is_f0, blocks, proj_w, proj_b) in [
+        (true, &dec_spec.pred_f0_blocks, &dec_spec.pred_f0_proj_w, &dec_spec.pred_f0_proj_b),
+        (false, &dec_spec.pred_n_blocks, &dec_spec.pred_n_proj_w, &dec_spec.pred_n_proj_b),
+    ] {
+        adain_resblk1d_streamed(
+            reader,
+            &blocks[0],
+            &buf_shared_in[..KOKORO_ACOUSTIC_DIM * total_frames],
+            512,
+            512,
+            total_frames,
+            false,
+            s_prosody,
+            buf_x,
+            work_a,
+            work_b,
+            row_buf,
+        )?;
+        let up_len = adain_resblk1d_streamed(
+            reader,
+            &blocks[1],
+            &buf_x[..512 * total_frames],
+            512,
+            256,
+            total_frames,
+            true,
+            s_prosody,
+            buf_y,
+            work_a,
+            work_b,
+            row_buf,
+        )?;
+        adain_resblk1d_streamed(
+            reader,
+            &blocks[2],
+            &buf_y[..256 * up_len],
+            256,
+            256,
+            up_len,
+            false,
+            s_prosody,
+            buf_x,
+            work_a,
+            work_b,
+            row_buf,
+        )?;
+        let out_dst = if is_f0 { &mut f0_out[..up_len] } else { &mut n_out[..up_len] };
+        conv1d_streamed(
+            reader,
+            proj_w,
+            Some(proj_b),
+            &buf_x[..256 * up_len],
+            256,
+            1,
+            up_len,
+            1,
+            out_dst,
+            row_buf,
+        )?;
+    }
+
+    Ok(out_frames)
+}
+
 /// Probes VFS on bare-metal InterOS for a verified Kokoro encoder + decoder GGUF pair.
 #[cfg(target_os = "none")]
 #[allow(dead_code)]
@@ -1973,5 +3048,119 @@ mod tests {
             .expect("resblock styled");
         let style_diff: f32 = res_a.iter().zip(res_b.iter()).map(|(a, b)| (a - b).abs()).sum();
         assert!(style_diff > 0.1, "AdaINResBlock1d must condition on style, diff={style_diff}");
+    }
+
+    #[test]
+    fn duration_predictor_real_gguf_weights() {
+        let Some(enc_path) = resolve_depot_model("kokoro-82m.gguf") else {
+            return;
+        };
+        let Some(dec_path) = resolve_depot_model("mmproj-Kokoro-82M-F16.gguf") else {
+            return;
+        };
+        let mut enc_reader =
+            HostFileReader(host_std::fs::File::open(&enc_path).expect("open kokoro-82m.gguf"));
+        let enc_spec = probe_kokoro_encoder(&mut enc_reader).expect("probe kokoro-82m.gguf");
+
+        let mut dec_reader = HostFileReader(
+            host_std::fs::File::open(&dec_path).expect("open mmproj-Kokoro-82M-F16.gguf"),
+        );
+        let dec_spec = probe_kokoro_decoder(&mut dec_reader).expect("probe mmproj");
+        assert!(dec_spec.pred_dur_lstm.is_complete());
+        assert!(dec_spec.pred_shared_lstm.is_complete());
+        assert!(dec_spec.duration_proj_b.present);
+        assert!(dec_spec.pred_text_enc_lstms.iter().all(|l| l.is_complete()));
+        assert!(dec_spec.pred_text_enc_adains.iter().all(|a| a.is_complete()));
+
+        let mut tokens = [0u32; 8];
+        let tok_n = enc_spec.tokenize_ascii("hi!", &mut tokens);
+        assert_eq!(tok_n, 3);
+        let mut hidden = [[0.0f32; KOKORO_HIDDEN_DIM]; 3];
+        let encoded_n =
+            encode_kokoro_tokens(&mut enc_reader, &enc_spec, &tokens[..tok_n], 2, &mut hidden)
+                .expect("encode kokoro tokens");
+        assert_eq!(encoded_n, 3);
+
+        let mut durations = [0.0f32; 3];
+        let dur_n = predict_kokoro_durations(
+            &mut dec_reader,
+            &dec_spec,
+            &hidden[..encoded_n],
+            &mut durations,
+        )
+        .expect("predict Kokoro durations");
+        assert_eq!(dur_n, 3);
+        for &d in &durations {
+            assert!(d.is_finite() && d > 0.0 && d < 50.0, "invalid duration {d}");
+        }
+    }
+
+    #[test]
+    fn f0_n_prosody_predictor_real_gguf_weights() {
+        let Some(enc_path) = resolve_depot_model("kokoro-82m.gguf") else {
+            return;
+        };
+        let Some(dec_path) = resolve_depot_model("mmproj-Kokoro-82M-F16.gguf") else {
+            return;
+        };
+        let mut enc_reader =
+            HostFileReader(host_std::fs::File::open(&enc_path).expect("open kokoro-82m.gguf"));
+        let enc_spec = probe_kokoro_encoder(&mut enc_reader).expect("probe kokoro-82m.gguf");
+        let mut dec_reader = HostFileReader(
+            host_std::fs::File::open(&dec_path).expect("open mmproj-Kokoro-82M-F16.gguf"),
+        );
+        let dec_spec = probe_kokoro_decoder(&mut dec_reader).expect("probe mmproj");
+
+        let mut tokens = [0u32; 4];
+        let tok_n = enc_spec.tokenize_ascii("hi", &mut tokens);
+        assert_eq!(tok_n, 2);
+        let mut hidden = [[0.0f32; KOKORO_HIDDEN_DIM]; 2];
+        let encoded_n =
+            encode_kokoro_tokens(&mut enc_reader, &enc_spec, &tokens[..tok_n], 2, &mut hidden)
+                .expect("encode kokoro tokens");
+
+        let mut durations = [0.0f32; 2];
+        let mut d_feats = alloc::vec![0.0f32; encoded_n * KOKORO_ACOUSTIC_DIM];
+        predict_kokoro_durations_with_features(
+            &mut dec_reader,
+            &dec_spec,
+            &hidden[..encoded_n],
+            &mut durations,
+            Some(&mut d_feats),
+        )
+        .expect("predict durations + features");
+
+        let max_frames = 8usize;
+        let mut aligned = alloc::vec![0.0f32; max_frames * KOKORO_ACOUSTIC_DIM];
+        let total_frames = expand_kokoro_alignment(
+            &d_feats,
+            encoded_n,
+            KOKORO_ACOUSTIC_DIM,
+            &durations,
+            &mut aligned,
+            max_frames,
+        )
+        .expect("expand alignment");
+        assert!(total_frames >= encoded_n && total_frames <= max_frames);
+
+        let mut f0 = alloc::vec![0.0f32; 2 * total_frames];
+        let mut n = alloc::vec![0.0f32; 2 * total_frames];
+        let mut scratch = alloc::vec![0.0f32; predict_kokoro_f0_n_scratch_len(total_frames)];
+        let out_frames = predict_kokoro_f0_n(
+            &mut dec_reader,
+            &dec_spec,
+            encoded_n,
+            &aligned[..total_frames * KOKORO_ACOUSTIC_DIM],
+            total_frames,
+            &mut f0,
+            &mut n,
+            &mut scratch,
+        )
+        .expect("predict F0/N curves");
+        assert_eq!(out_frames, 2 * total_frames);
+        assert!(f0.iter().all(|v| v.is_finite()));
+        assert!(n.iter().all(|v| v.is_finite()));
+        let f0_var: f32 = f0.windows(2).map(|w| (w[0] - w[1]).abs()).sum();
+        assert!(f0_var > 1e-4, "F0 contour must vary over frames, var={f0_var}");
     }
 }
