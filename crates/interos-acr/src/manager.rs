@@ -997,13 +997,13 @@ impl AcrAppInstance {
     /// WHY this is one operation: layouts and style bags belong to the same
     /// verified artifact. A path that attached only one of them could present
     /// an XML view with none of the theme data that view was authored against.
-    pub fn attach_runtime_resources(
-        &mut self,
-        layout_xmls: BTreeMap<String, Vec<u8>>,
-        style_bags: BTreeMap<u32, StyleBag>,
-    ) {
-        self.vm.set_layout_xmls(layout_xmls);
-        self.vm.set_style_bags(style_bags);
+    pub fn attach_runtime_resources(&mut self, resources: AcrRuntimeResources) {
+        if let Some(table) = resources.resource_table {
+            self.resource_table = Some(table.clone());
+            self.vm.set_resource_table(table);
+        }
+        self.vm.set_layout_xmls(resources.layout_xmls);
+        self.vm.set_style_bags(resources.style_bags);
     }
 
     /// Records the permissions the audit granted this application.
@@ -1070,69 +1070,185 @@ impl AcrAppInstance {
 /// Maximum number of compiled XML resources one APK may contribute to the
 /// runtime. The ZIP container itself admits at most 4096 members, so this
 /// ceiling never truncates a container that the format parser accepted.
-pub const MAX_APK_LAYOUT_XML_FILES: usize = 4096;
+pub const MAX_APK_RUNTIME_RESOURCE_FILES: usize = 4096;
 
-/// Maximum aggregate size of compiled XML resources retained for one APK.
+/// Maximum inflated size of one compiled `res/*.xml` resource.
 ///
-/// WHY this is separate from the per-member inflation limit: every XML member
-/// may individually be within the ZIP parser's bound while thousands of them
-/// together exceed an application's memory budget. The aggregate is therefore
-/// checked before the next member is retained.
-pub const MAX_APK_LAYOUT_XML_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+/// WHY this is below the ZIP parser's 128 MiB member ceiling: a valid APK may
+/// carry one very large XML member, but retaining that member in an
+/// application runtime would consume the process budget before the
+/// application executes its first instruction.
+pub const MAX_APK_RUNTIME_RESOURCE_MEMBER_BYTES: usize = 4 * 1024 * 1024;
 
-/// Extracts compiled `res/*.xml` AXML layout buffers from an APK container.
+/// Maximum inflated size of `resources.arsc` retained for runtime use.
+pub const MAX_APK_RUNTIME_RESOURCE_TABLE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum aggregate size of all runtime resources retained for one APK.
 ///
-/// WHY this reports failure instead of returning a partial map: an application
-/// whose resource set was silently truncated can render an incomplete UI while
-/// the platform claims that it launched normally. The caller must either keep
-/// the whole verified resource set or refuse the launch.
-pub fn extract_apk_layout_xmls(
-    apk_bytes: &[u8],
-) -> Result<BTreeMap<String, Vec<u8>>, AcrError> {
-    extract_apk_layout_xmls_with_limits(
-        apk_bytes,
-        MAX_APK_LAYOUT_XML_FILES,
-        MAX_APK_LAYOUT_XML_TOTAL_BYTES,
+/// WHY this is separate from the per-member limit: every member may
+/// individually be within bounds while thousands of them together exceed an
+/// application's memory budget. The aggregate is checked before the next
+/// member is retained.
+pub const MAX_APK_RUNTIME_RESOURCE_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+
+/// The complete, verified runtime resource set extracted from one APK.
+///
+/// WHY the table, XML, and styles travel together: they are three views of
+/// the same artifact. Attaching only one of them can produce a view that was
+/// authored against a theme the runtime never received, or a resource ID that
+/// cannot be resolved to the XML the application intended to inflate.
+#[derive(Debug, Clone)]
+pub struct AcrRuntimeResources {
+    resource_table: Option<ResourceTable>,
+    layout_xmls: BTreeMap<String, Vec<u8>>,
+    style_bags: BTreeMap<u32, StyleBag>,
+}
+
+impl AcrRuntimeResources {
+    /// Number of compiled XML resources in this set.
+    pub fn layout_xml_count(&self) -> usize {
+        self.layout_xmls.len()
+    }
+
+    /// Number of parsed style/theme resources in this set.
+    pub fn style_bag_count(&self) -> usize {
+        self.style_bags.len()
+    }
+
+    /// Whether the verified APK carried a parseable resource table.
+    pub fn has_resource_table(&self) -> bool {
+        self.resource_table.is_some()
+    }
+}
+
+/// Returns the aggregate runtime-resource budget for an application process.
+///
+/// WHY the process quota participates: a fixed platform-wide ceiling can
+/// still exhaust a deliberately small application sandbox. One quarter of
+/// the address-space quota is reserved for compiled resources, leaving room
+/// for DEX objects, stacks, and rendered state.
+pub fn runtime_resource_budget(memory_quota_bytes: usize) -> usize {
+    core::cmp::min(
+        MAX_APK_RUNTIME_RESOURCE_TOTAL_BYTES,
+        memory_quota_bytes / 4,
     )
 }
 
-fn extract_apk_layout_xmls_with_limits(
+/// Extracts the complete bounded runtime resource set from an APK container.
+///
+/// WHY this reports failure instead of returning a partial set: an
+/// application whose resources were silently truncated can render an
+/// incomplete UI while the platform claims that it launched normally. The
+/// caller must either keep the whole verified resource set or refuse the
+/// launch.
+pub fn extract_apk_runtime_resources(
+    apk_bytes: &[u8],
+) -> Result<AcrRuntimeResources, AcrError> {
+    extract_apk_runtime_resources_with_limits(
+        apk_bytes,
+        MAX_APK_RUNTIME_RESOURCE_FILES,
+        MAX_APK_RUNTIME_RESOURCE_MEMBER_BYTES,
+        MAX_APK_RUNTIME_RESOURCE_TOTAL_BYTES,
+    )
+}
+
+/// Extracts runtime resources under the aggregate budget derived from an
+/// application's process memory quota.
+pub fn extract_apk_runtime_resources_for_memory_quota(
+    apk_bytes: &[u8],
+    memory_quota_bytes: usize,
+) -> Result<AcrRuntimeResources, AcrError> {
+    let total_budget = runtime_resource_budget(memory_quota_bytes);
+    extract_apk_runtime_resources_with_limits(
+        apk_bytes,
+        MAX_APK_RUNTIME_RESOURCE_FILES,
+        core::cmp::min(MAX_APK_RUNTIME_RESOURCE_MEMBER_BYTES, total_budget),
+        total_budget,
+    )
+}
+
+fn extract_apk_runtime_resources_with_limits(
     apk_bytes: &[u8],
     max_files: usize,
+    max_member_bytes: usize,
     max_total_bytes: usize,
-) -> Result<BTreeMap<String, Vec<u8>>, AcrError> {
+) -> Result<AcrRuntimeResources, AcrError> {
     let zip = ZipArchive::parse(apk_bytes).map_err(|_| AcrError::ApkParseFailed)?;
-    let mut xmls = BTreeMap::new();
+    let mut layout_xmls = BTreeMap::new();
     let mut total_bytes = 0usize;
+
     for entry in &zip.entries {
         if !entry.name.starts_with("res/") || !entry.name.ends_with(".xml") {
             continue;
         }
-        if xmls.len() >= max_files {
+        if layout_xmls.len() >= max_files {
+            return Err(AcrError::ResourceBudgetExceeded);
+        }
+        if entry.uncompressed_size as usize > max_member_bytes {
             return Err(AcrError::ResourceBudgetExceeded);
         }
         let bytes = zip
             .extract_file(&entry.name)
             .map_err(|_| AcrError::ApkParseFailed)?;
+        if bytes.len() > max_member_bytes {
+            return Err(AcrError::ResourceBudgetExceeded);
+        }
         total_bytes = total_bytes
             .checked_add(bytes.len())
             .ok_or(AcrError::ResourceBudgetExceeded)?;
         if total_bytes > max_total_bytes {
             return Err(AcrError::ResourceBudgetExceeded);
         }
-        xmls.insert(entry.name.clone(), bytes);
+        layout_xmls.insert(entry.name.clone(), bytes);
     }
-    Ok(xmls)
+
+    let (resource_table, style_bags) = if zip
+        .entries
+        .iter()
+        .any(|entry| entry.name == "resources.arsc")
+    {
+        let arsc = zip
+            .extract_file("resources.arsc")
+            .map_err(|_| AcrError::ApkParseFailed)?;
+        if arsc.len() > MAX_APK_RUNTIME_RESOURCE_TABLE_BYTES {
+            return Err(AcrError::ResourceBudgetExceeded);
+        }
+        total_bytes = total_bytes
+            .checked_add(arsc.len())
+            .ok_or(AcrError::ResourceBudgetExceeded)?;
+        if total_bytes > max_total_bytes {
+            return Err(AcrError::ResourceBudgetExceeded);
+        }
+        // The resource table must be a complete, parseable table before any
+        // of its style bags are used. A malformed table is refused rather
+        // than reported as an application with no themes.
+        let table = ResourceTable::parse(&arsc).map_err(|_| AcrError::ApkParseFailed)?;
+        let bags = DalvikVmState::parse_style_bags_from_arsc(&arsc);
+        (Some(table), bags)
+    } else {
+        (None, BTreeMap::new())
+    };
+
+    Ok(AcrRuntimeResources {
+        resource_table,
+        layout_xmls,
+        style_bags,
+    })
 }
 
-/// Extracts parsed `ResTable_map_entry` style/theme bags from an APK's `resources.arsc`.
-pub fn extract_apk_style_bags(apk_bytes: &[u8]) -> BTreeMap<u32, crate::runtime::StyleBag> {
-    if let Ok(zip) = ZipArchive::parse(apk_bytes) {
-        if let Ok(arsc) = zip.extract_file("resources.arsc") {
-            return DalvikVmState::parse_style_bags_from_arsc(&arsc);
-        }
-    }
-    BTreeMap::new()
+/// Extracts compiled `res/*.xml` AXML buffers from an APK container.
+pub fn extract_apk_layout_xmls(
+    apk_bytes: &[u8],
+) -> Result<BTreeMap<String, Vec<u8>>, AcrError> {
+    extract_apk_runtime_resources(apk_bytes).map(|resources| resources.layout_xmls)
+}
+
+/// Extracts parsed `ResTable_map_entry` style/theme bags from an APK's
+/// `resources.arsc`.
+pub fn extract_apk_style_bags(
+    apk_bytes: &[u8],
+) -> Result<BTreeMap<u32, StyleBag>, AcrError> {
+    extract_apk_runtime_resources(apk_bytes).map(|resources| resources.style_bags)
 }
 
 /// Extracts the `<application android:name="...">` class descriptor from an APK's manifest, if any.
@@ -1377,7 +1493,6 @@ impl AcrManager {
         if !apk.has_classes_dex || apk.classes_dex.is_empty() {
             return Err(AcrError::DexNotFound);
         }
-        let resource_table = apk.resource_table.clone();
         let dex_bytes = apk.classes_dex;
 
         // WHY every DEX file is parsed: an application may ship more than one
@@ -1415,15 +1530,8 @@ impl AcrManager {
         vm.set_granted_permissions(profile.granted_permissions.iter().cloned());
         vm.set_private_data_dir(data_dir.clone());
         vm.set_package_name(&profile.package_name);
-        if let Some(ref table) = resource_table {
-            vm.set_resource_table(table.clone());
-        }
-        let layout_xmls = extract_apk_layout_xmls(apk_bytes)?;
-        vm.set_layout_xmls(layout_xmls);
-        let style_bags = extract_apk_style_bags(apk_bytes);
-        if !style_bags.is_empty() {
-            vm.set_style_bags(style_bags);
-        }
+        let runtime_resources =
+            extract_apk_runtime_resources_for_memory_quota(apk_bytes, memory_quota_bytes)?;
         vm.set_application_class_name(extract_apk_application_class(
             apk_bytes,
             &profile.package_name,
@@ -1463,7 +1571,7 @@ impl AcrManager {
         );
         instance.vm = vm;
         instance.vm.pid = pid;
-        instance.resource_table = resource_table;
+        instance.attach_runtime_resources(runtime_resources);
         // WHY the primary DEX is kept apart from the secondary ones: the
         // instance's own `classes.dex` is the one the audit bound, and the
         // secondary files are the rest of the application.
