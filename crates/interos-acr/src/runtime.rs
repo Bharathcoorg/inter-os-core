@@ -2408,6 +2408,33 @@ fn java_string_hash_code(s: &str) -> u32 {
     h as u32
 }
 
+/// Canonicalizes a float to the bit pattern used by `Float.floatToIntBits`.
+///
+/// Java collapses every NaN payload to one canonical NaN for comparison and
+/// hashing while preserving the sign bit of negative zero.
+fn java_float_to_int_bits(bits: u32) -> u32 {
+    if f32::from_bits(bits).is_nan() {
+        0x7FC0_0000
+    } else {
+        bits
+    }
+}
+
+/// Canonicalizes a double to the bit pattern used by
+/// `Double.doubleToLongBits`.
+fn java_double_to_long_bits(bits: u64) -> u64 {
+    if f64::from_bits(bits).is_nan() {
+        0x7FF8_0000_0000_0000
+    } else {
+        bits
+    }
+}
+
+/// Computes `java.lang.Long.hashCode(long)`.
+fn java_long_hash_code(value: u64) -> u32 {
+    (value ^ (value >> 32)) as u32
+}
+
 /// Splits a string with Java `String.split(regex, limit)` semantics for literal and common regex delimiters.
 fn split_java_string(s: &str, regex: &str, limit: i32) -> Vec<String> {
     let unescape_literal = |pat: &str| -> String {
@@ -3656,9 +3683,19 @@ impl DalvikVmState {
         self.layout_xmls = xmls;
     }
 
+    /// Returns the number of compiled XML resources currently attached.
+    pub fn layout_xml_count(&self) -> usize {
+        self.layout_xmls.len()
+    }
+
     /// Attaches parsed `ResTable_map_entry` style/theme bags from `resources.arsc`.
     pub fn set_style_bags(&mut self, bags: BTreeMap<u32, StyleBag>) {
         self.style_bags = bags;
+    }
+
+    /// Returns the number of parsed style/theme resources currently attached.
+    pub fn style_bag_count(&self) -> usize {
+        self.style_bags.len()
     }
 
     /// Parses complex `ResTable_map_entry` style/theme bags from raw `resources.arsc` bytes.
@@ -11837,6 +11874,68 @@ impl DalvikVmState {
                         }
                         self.last_return_value = id;
                         self.last_return_string = None;
+                        Ok(id)
+                    }
+                    "hashCode" => {
+                        let is_static = self
+                            .current_invoke_proto
+                            .as_deref()
+                            .is_some_and(|proto| proto == "(I)I");
+                        let value = if is_static {
+                            arg_values.first().copied().unwrap_or(0) as i32
+                        } else {
+                            let receiver_id = arg_values.first().copied().unwrap_or(0);
+                            self.get_object(receiver_id)
+                                .ok()
+                                .and_then(|obj| match obj.payload {
+                                    ObjectPayload::BoxedInteger(value) => Some(value),
+                                    _ => None,
+                                })
+                                .unwrap_or(0)
+                        };
+                        self.last_return_value = value as u32;
+                        self.last_return_string = None;
+                        Ok(value as u32)
+                    }
+                    "compare" => {
+                        let left = arg_values.first().copied().unwrap_or(0) as i32;
+                        let right = arg_values.get(1).copied().unwrap_or(0) as i32;
+                        let result = match left.cmp(&right) {
+                            core::cmp::Ordering::Less => (-1i32) as u32,
+                            core::cmp::Ordering::Equal => 0,
+                            core::cmp::Ordering::Greater => 1,
+                        };
+                        self.last_return_value = result;
+                        self.last_return_string = None;
+                        Ok(result)
+                    }
+                    "bitCount" => {
+                        let value = arg_values.first().copied().unwrap_or(0);
+                        let result = value.count_ones();
+                        self.last_return_value = result;
+                        self.last_return_string = None;
+                        Ok(result)
+                    }
+                    "numberOfLeadingZeros" => {
+                        let value = arg_values.first().copied().unwrap_or(0);
+                        let result = value.leading_zeros();
+                        self.last_return_value = result;
+                        self.last_return_string = None;
+                        Ok(result)
+                    }
+                    "numberOfTrailingZeros" => {
+                        let value = arg_values.first().copied().unwrap_or(0);
+                        let result = value.trailing_zeros();
+                        self.last_return_value = result;
+                        self.last_return_string = None;
+                        Ok(result)
+                    }
+                    "toHexString" => {
+                        let value = arg_values.first().copied().unwrap_or(0);
+                        let text = alloc::format!("{:x}", value);
+                        let id = self.allocate_string(&text)?;
+                        self.last_return_value = id;
+                        self.last_return_string = Some(text);
                         Ok(id)
                     }
                     "parseInt" => {

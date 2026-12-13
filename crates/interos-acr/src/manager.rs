@@ -21,7 +21,7 @@ pub use interos_android_format::manifest::{
 };
 use crate::runtime::{
     ComponentHost, DalvikVmError, DalvikVmState, HostActivityResult, HostComponentError,
-    HostCursorData, HostIntent, HostProviderOp, SqlValue, UnsupportedFrameworkApiInfo,
+    HostCursorData, HostIntent, HostProviderOp, SqlValue, StyleBag, UnsupportedFrameworkApiInfo,
 };
 use crate::looper::{Choreographer, Looper, TaskRecord};
 use crate::framework::ActivityLifecycleState;
@@ -69,6 +69,10 @@ pub enum AcrError {
     ComponentNotExported,
     /// The caller lacks the permission required by the target component.
     PermissionDenied,
+    /// The APK carries more runtime resources than the bounded resource budget
+    /// admits. The launch is refused instead of dropping resources silently and
+    /// presenting an incomplete application as complete.
+    ResourceBudgetExceeded,
 }
 
 /// The private directory an application keeps its own files in.
@@ -987,6 +991,21 @@ impl AcrAppInstance {
         }
     }
 
+    /// Attaches the verified APK resource set that application bytecode may
+    /// read before its activity lifecycle starts.
+    ///
+    /// WHY this is one operation: layouts and style bags belong to the same
+    /// verified artifact. A path that attached only one of them could present
+    /// an XML view with none of the theme data that view was authored against.
+    pub fn attach_runtime_resources(
+        &mut self,
+        layout_xmls: BTreeMap<String, Vec<u8>>,
+        style_bags: BTreeMap<u32, StyleBag>,
+    ) {
+        self.vm.set_layout_xmls(layout_xmls);
+        self.vm.set_style_bags(style_bags);
+    }
+
     /// Records the permissions the audit granted this application.
     ///
     /// WHY the instance owns this and not the manager: the VM that runs the
@@ -1048,19 +1067,62 @@ impl AcrAppInstance {
     }
 }
 
+/// Maximum number of compiled XML resources one APK may contribute to the
+/// runtime. The ZIP container itself admits at most 4096 members, so this
+/// ceiling never truncates a container that the format parser accepted.
+pub const MAX_APK_LAYOUT_XML_FILES: usize = 4096;
+
+/// Maximum aggregate size of compiled XML resources retained for one APK.
+///
+/// WHY this is separate from the per-member inflation limit: every XML member
+/// may individually be within the ZIP parser's bound while thousands of them
+/// together exceed an application's memory budget. The aggregate is therefore
+/// checked before the next member is retained.
+pub const MAX_APK_LAYOUT_XML_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+
 /// Extracts compiled `res/*.xml` AXML layout buffers from an APK container.
-pub fn extract_apk_layout_xmls(apk_bytes: &[u8]) -> BTreeMap<String, Vec<u8>> {
+///
+/// WHY this reports failure instead of returning a partial map: an application
+/// whose resource set was silently truncated can render an incomplete UI while
+/// the platform claims that it launched normally. The caller must either keep
+/// the whole verified resource set or refuse the launch.
+pub fn extract_apk_layout_xmls(
+    apk_bytes: &[u8],
+) -> Result<BTreeMap<String, Vec<u8>>, AcrError> {
+    extract_apk_layout_xmls_with_limits(
+        apk_bytes,
+        MAX_APK_LAYOUT_XML_FILES,
+        MAX_APK_LAYOUT_XML_TOTAL_BYTES,
+    )
+}
+
+fn extract_apk_layout_xmls_with_limits(
+    apk_bytes: &[u8],
+    max_files: usize,
+    max_total_bytes: usize,
+) -> Result<BTreeMap<String, Vec<u8>>, AcrError> {
+    let zip = ZipArchive::parse(apk_bytes).map_err(|_| AcrError::ApkParseFailed)?;
     let mut xmls = BTreeMap::new();
-    if let Ok(zip) = ZipArchive::parse(apk_bytes) {
-        for entry in &zip.entries {
-            if entry.name.starts_with("res/") && entry.name.ends_with(".xml") {
-                if let Ok(bytes) = zip.extract_file(&entry.name) {
-                    xmls.insert(entry.name.clone(), bytes);
-                }
-            }
+    let mut total_bytes = 0usize;
+    for entry in &zip.entries {
+        if !entry.name.starts_with("res/") || !entry.name.ends_with(".xml") {
+            continue;
         }
+        if xmls.len() >= max_files {
+            return Err(AcrError::ResourceBudgetExceeded);
+        }
+        let bytes = zip
+            .extract_file(&entry.name)
+            .map_err(|_| AcrError::ApkParseFailed)?;
+        total_bytes = total_bytes
+            .checked_add(bytes.len())
+            .ok_or(AcrError::ResourceBudgetExceeded)?;
+        if total_bytes > max_total_bytes {
+            return Err(AcrError::ResourceBudgetExceeded);
+        }
+        xmls.insert(entry.name.clone(), bytes);
     }
-    xmls
+    Ok(xmls)
 }
 
 /// Extracts parsed `ResTable_map_entry` style/theme bags from an APK's `resources.arsc`.
@@ -1356,10 +1418,8 @@ impl AcrManager {
         if let Some(ref table) = resource_table {
             vm.set_resource_table(table.clone());
         }
-        let layout_xmls = extract_apk_layout_xmls(apk_bytes);
-        if !layout_xmls.is_empty() {
-            vm.set_layout_xmls(layout_xmls);
-        }
+        let layout_xmls = extract_apk_layout_xmls(apk_bytes)?;
+        vm.set_layout_xmls(layout_xmls);
         let style_bags = extract_apk_style_bags(apk_bytes);
         if !style_bags.is_empty() {
             vm.set_style_bags(style_bags);
@@ -6170,5 +6230,72 @@ mod tests {
         assert!(vm.shown_toasts.is_empty());
 
         manager.apps.get_mut(&host_pid).unwrap().vm = vm;
+    }
+
+    #[test]
+    fn runtime_resources_are_complete_and_bounded() {
+        use interos_android_format::apk::create_test_apk_with_members;
+
+        let dex = interos_android_format::dex::create_test_dex(
+            "Lorg/interos/resources/MainActivity;",
+            "onCreate",
+            "ok",
+        );
+        let apk = create_test_apk_with_members(
+            "org.interos.resources",
+            &[],
+            &[
+                ("classes.dex", dex.as_slice()),
+                ("res/layout/main.xml", b"layout-a".as_slice()),
+                ("res/xml/preferences.xml", b"preferences".as_slice()),
+                ("assets/ignored.txt", b"not-xml".as_slice()),
+            ],
+            Some(".MainActivity"),
+        );
+
+        let resources = extract_apk_layout_xmls(&apk).expect("verified XML resources are retained");
+        assert_eq!(resources.len(), 2);
+        assert_eq!(resources.get("res/layout/main.xml").map(Vec::as_slice), Some(b"layout-a".as_slice()));
+        assert_eq!(resources.get("res/xml/preferences.xml").map(Vec::as_slice), Some(b"preferences".as_slice()));
+        assert!(!resources.contains_key("assets/ignored.txt"));
+
+        assert_eq!(
+            extract_apk_layout_xmls_with_limits(&apk, 1, 1024),
+            Err(AcrError::ResourceBudgetExceeded),
+            "a resource set over the file-count budget must be refused",
+        );
+        assert_eq!(
+            extract_apk_layout_xmls_with_limits(&apk, 8, 4),
+            Err(AcrError::ResourceBudgetExceeded),
+            "a resource set over the aggregate-byte budget must be refused",
+        );
+    }
+
+    #[test]
+    fn an_instance_attaches_the_same_runtime_resources_its_vm_will_read() {
+        let mut instance = AcrAppInstance::new_with_uid(
+            2001,
+            2001,
+            2001,
+            "org.interos.resources",
+            34,
+            1,
+            1024 * 1024,
+            alloc::vec::Vec::new(),
+        );
+        let mut layouts = BTreeMap::new();
+        layouts.insert(String::from("res/layout/main.xml"), b"layout".to_vec());
+        let mut styles = BTreeMap::new();
+        styles.insert(
+            0x7F01_0001,
+            StyleBag {
+                parent: 0,
+                items: BTreeMap::new(),
+            },
+        );
+
+        instance.attach_runtime_resources(layouts, styles);
+        assert_eq!(instance.vm.layout_xml_count(), 1);
+        assert_eq!(instance.vm.style_bag_count(), 1);
     }
 }

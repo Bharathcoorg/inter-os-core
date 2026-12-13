@@ -2,7 +2,10 @@
 // SPDX-FileCopyrightText: 2026 Bharath B R <https://github.com/Bharathcoorg>
 
 use interos_acr::framework::ActivityLifecycleState;
-use interos_acr::manager::{run_manifest_activity_lifecycle, AcrAppInstance, AcrError, AcrManager};
+use interos_acr::manager::{
+    extract_apk_layout_xmls, extract_apk_style_bags, run_manifest_activity_lifecycle,
+    AcrAppInstance, AcrError, AcrManager,
+};
 use interos_acr::runtime::DalvikVmState;
 use interos_android_format::apk::ApkPackage;
 use interos_android_format::dex::DexPackage;
@@ -247,8 +250,10 @@ fn fossify_file_manager_real_apk_parse_attestation_resources_and_framework_apis(
         app.secondary_dex = secondary_copies;
         app.resource_table = Some(table.clone());
         app.vm.set_resource_table(table.clone());
-        app.vm.set_layout_xmls(interos_acr::manager::extract_apk_layout_xmls(&bytes));
-        app.vm.set_style_bags(interos_acr::manager::extract_apk_style_bags(&bytes));
+        app.attach_runtime_resources(
+            extract_apk_layout_xmls(&bytes).expect("real APK XML resources must fit the runtime budget"),
+            extract_apk_style_bags(&bytes),
+        );
         app.vm.set_application_class_name(
             interos_acr::manager::extract_apk_application_class(&bytes, &apk.manifest.package_name),
         );
@@ -262,6 +267,14 @@ fn fossify_file_manager_real_apk_parse_attestation_resources_and_framework_apis(
 
         let managed_res = host_manager.run_managed_activity_lifecycle(probe_pid, &act.class_name);
         let probe_app = host_manager.apps.get(&probe_pid).unwrap();
+        assert!(
+            probe_app.vm.layout_xml_count() > 0,
+            "the real APK's compiled XML resources must reach the managed VM"
+        );
+        assert!(
+            probe_app.vm.style_bag_count() > 0,
+            "the real APK's style resources must reach the managed VM"
+        );
         let ex_desc = probe_app
             .vm
             .pending_exception
