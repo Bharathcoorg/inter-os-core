@@ -986,6 +986,67 @@ pub fn f32_dot(a: &[f32], b: &[f32]) -> f32 {
     sum
 }
 
+/// Computes `dst[i] += a * src[i]` across `dst.len().min(src.len())` elements using SSE2
+/// on `x86_64`, NEON on `aarch64`, and a 4-way unrolled scalar loop elsewhere.
+#[inline]
+fn f32_axpy(dst: &mut [f32], src: &[f32], a: f32) {
+    let n = dst.len().min(src.len());
+    let chunks = n / 4;
+    #[cfg(target_arch = "x86_64")]
+    if chunks > 0 {
+        // SAFETY: `kernel/src/task/context.rs` initializes SSE2 and preserves XMM state;
+        // `dst` and `src` have at least `chunks * 4` non-overlapping elements.
+        unsafe {
+            core::arch::asm!(
+                "shufps xmm0, xmm0, 0",
+                "2:",
+                "movups xmm1, [{sp}]",
+                "movups xmm2, [{dp}]",
+                "mulps xmm1, xmm0",
+                "addps xmm2, xmm1",
+                "movups [{dp}], xmm2",
+                "add {sp}, 16",
+                "add {dp}, 16",
+                "dec {cnt}",
+                "jnz 2b",
+                sp = inout(reg) src.as_ptr() => _,
+                dp = inout(reg) dst.as_mut_ptr() => _,
+                cnt = inout(reg) chunks => _,
+                inout("xmm0") a => _,
+                out("xmm1") _,
+                out("xmm2") _,
+                options(nostack),
+            );
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if chunks > 0 {
+        use core::arch::aarch64::*;
+        unsafe {
+            let va = vdupq_n_f32(a);
+            let mut i = 0usize;
+            while i < chunks * 4 {
+                let d = vld1q_f32(dst.as_ptr().add(i));
+                let s = vld1q_f32(src.as_ptr().add(i));
+                vst1q_f32(dst.as_mut_ptr().add(i), vmlaq_f32(d, va, s));
+                i += 4;
+            }
+        }
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_feature = "neon")
+    )))]
+    {
+        for i in 0..chunks * 4 {
+            dst[i] += a * src[i];
+        }
+    }
+    for i in (chunks * 4)..n {
+        dst[i] += a * src[i];
+    }
+}
+
 /// Computes the unscaled TQ2_0 super-block dot product (`256` ternary weights in `64` bytes
 /// against `256` `f32` activations) using pure SSE2 inline asm on `x86_64` and a portable
 /// scalar fallback elsewhere.
@@ -999,6 +1060,8 @@ fn tq2_0_block_dot(qs: &[u8; 64], x_blk: &[f32; 256]) -> f32 {
         unsafe {
             core::arch::asm!(
                 "xorps xmm0, xmm0",
+                "xorps xmm9, xmm9",
+                "pxor xmm8, xmm8",
                 "mov {tmp:e}, 0x03030303",
                 "movd xmm4, {tmp:e}",
                 "pshufd xmm4, xmm4, 0",
@@ -1016,40 +1079,71 @@ fn tq2_0_block_dot(qs: &[u8; 64], x_blk: &[f32; 256]) -> f32 {
                 // First 16 weights of this plane (m = 0..15)
                 "movdqa xmm1, xmm6",
                 "pand xmm1, xmm4",
-                "mov {inner:e}, 4",
-                "4:",
                 "movdqa xmm2, xmm1",
-                "punpcklbw xmm2, xmm2",
-                "punpcklwd xmm2, xmm2",
-                "psrld xmm2, 24",
+                "punpcklbw xmm2, xmm8",
+                "movdqa xmm3, xmm1",
+                "punpckhbw xmm3, xmm8",
+                "movdqa xmm10, xmm2",
+                "punpcklwd xmm10, xmm8",
+                "psubd xmm10, xmm5",
+                "cvtdq2ps xmm10, xmm10",
+                "movups xmm11, [{xp}]",
+                "mulps xmm10, xmm11",
+                "addps xmm0, xmm10",
+                "punpckhwd xmm2, xmm8",
                 "psubd xmm2, xmm5",
                 "cvtdq2ps xmm2, xmm2",
-                "movups xmm3, [{xp}]",
-                "mulps xmm2, xmm3",
-                "addps xmm0, xmm2",
-                "psrldq xmm1, 4",
-                "add {xp}, 16",
-                "dec {inner:e}",
-                "jnz 4b",
+                "movups xmm11, [{xp} + 16]",
+                "mulps xmm2, xmm11",
+                "addps xmm9, xmm2",
+                "movdqa xmm10, xmm3",
+                "punpcklwd xmm10, xmm8",
+                "psubd xmm10, xmm5",
+                "cvtdq2ps xmm10, xmm10",
+                "movups xmm11, [{xp} + 32]",
+                "mulps xmm10, xmm11",
+                "addps xmm0, xmm10",
+                "punpckhwd xmm3, xmm8",
+                "psubd xmm3, xmm5",
+                "cvtdq2ps xmm3, xmm3",
+                "movups xmm11, [{xp} + 48]",
+                "mulps xmm3, xmm11",
+                "addps xmm9, xmm3",
                 // Next 16 weights of this plane (m = 16..31)
                 "movdqa xmm1, xmm7",
                 "pand xmm1, xmm4",
-                "mov {inner:e}, 4",
-                "5:",
                 "movdqa xmm2, xmm1",
-                "punpcklbw xmm2, xmm2",
-                "punpcklwd xmm2, xmm2",
-                "psrld xmm2, 24",
+                "punpcklbw xmm2, xmm8",
+                "movdqa xmm3, xmm1",
+                "punpckhbw xmm3, xmm8",
+                "movdqa xmm10, xmm2",
+                "punpcklwd xmm10, xmm8",
+                "psubd xmm10, xmm5",
+                "cvtdq2ps xmm10, xmm10",
+                "movups xmm11, [{xp} + 64]",
+                "mulps xmm10, xmm11",
+                "addps xmm0, xmm10",
+                "punpckhwd xmm2, xmm8",
                 "psubd xmm2, xmm5",
                 "cvtdq2ps xmm2, xmm2",
-                "movups xmm3, [{xp}]",
-                "mulps xmm2, xmm3",
-                "addps xmm0, xmm2",
-                "psrldq xmm1, 4",
-                "add {xp}, 16",
-                "dec {inner:e}",
-                "jnz 5b",
+                "movups xmm11, [{xp} + 80]",
+                "mulps xmm2, xmm11",
+                "addps xmm9, xmm2",
+                "movdqa xmm10, xmm3",
+                "punpcklwd xmm10, xmm8",
+                "psubd xmm10, xmm5",
+                "cvtdq2ps xmm10, xmm10",
+                "movups xmm11, [{xp} + 96]",
+                "mulps xmm10, xmm11",
+                "addps xmm0, xmm10",
+                "punpckhwd xmm3, xmm8",
+                "psubd xmm3, xmm5",
+                "cvtdq2ps xmm3, xmm3",
+                "movups xmm11, [{xp} + 112]",
+                "mulps xmm3, xmm11",
+                "addps xmm9, xmm3",
                 // Advance to next 2-bit plane
+                "add {xp}, 128",
                 "psrlw xmm6, 2",
                 "psrlw xmm7, 2",
                 "dec {plane:e}",
@@ -1057,7 +1151,8 @@ fn tq2_0_block_dot(qs: &[u8; 64], x_blk: &[f32; 256]) -> f32 {
                 "add {qp}, 32",
                 "dec {chunk:e}",
                 "jnz 2b",
-                // Horizontal sum of xmm0
+                // Horizontal sum of xmm0 + xmm9
+                "addps xmm0, xmm9",
                 "movaps xmm1, xmm0",
                 "shufps xmm1, xmm0, 0x4E",
                 "addps xmm0, xmm1",
@@ -1072,7 +1167,6 @@ fn tq2_0_block_dot(qs: &[u8; 64], x_blk: &[f32; 256]) -> f32 {
                 xp = out(reg) _,
                 chunk = out(reg) _,
                 plane = out(reg) _,
-                inner = out(reg) _,
                 tmp = out(reg) _,
                 out("xmm0") _,
                 out("xmm1") _,
@@ -1082,6 +1176,10 @@ fn tq2_0_block_dot(qs: &[u8; 64], x_blk: &[f32; 256]) -> f32 {
                 out("xmm5") _,
                 out("xmm6") _,
                 out("xmm7") _,
+                out("xmm8") _,
+                out("xmm9") _,
+                out("xmm10") _,
+                out("xmm11") _,
                 options(nostack),
             );
         }
@@ -1155,6 +1253,8 @@ fn q4_0_block_dot(qs: &[u8; 16], x_blk: &[f32; 32]) -> f32 {
         unsafe {
             core::arch::asm!(
                 "xorps xmm0, xmm0",
+                "xorps xmm8, xmm8",
+                "pxor xmm7, xmm7",
                 "movdqu xmm1, [{qs}]",
                 "mov {tmp:e}, 0x0F0F0F0F",
                 "movd xmm4, {tmp:e}",
@@ -1165,41 +1265,71 @@ fn q4_0_block_dot(qs: &[u8; 16], x_blk: &[f32; 32]) -> f32 {
                 // Low nibbles -> x_blk[0..16]
                 "movdqa xmm6, xmm1",
                 "pand xmm6, xmm4",
-                "mov {cnt:e}, 4",
-                "mov {xp}, {x}",
-                "2:",
                 "movdqa xmm2, xmm6",
-                "punpcklbw xmm2, xmm2",
-                "punpcklwd xmm2, xmm2",
-                "psrld xmm2, 24",
+                "punpcklbw xmm2, xmm7",
+                "movdqa xmm3, xmm6",
+                "punpckhbw xmm3, xmm7",
+                "movdqa xmm9, xmm2",
+                "punpcklwd xmm9, xmm7",
+                "psubd xmm9, xmm5",
+                "cvtdq2ps xmm9, xmm9",
+                "movups xmm10, [{x}]",
+                "mulps xmm9, xmm10",
+                "addps xmm0, xmm9",
+                "punpckhwd xmm2, xmm7",
                 "psubd xmm2, xmm5",
                 "cvtdq2ps xmm2, xmm2",
-                "movups xmm3, [{xp}]",
-                "mulps xmm2, xmm3",
-                "addps xmm0, xmm2",
-                "psrldq xmm6, 4",
-                "add {xp}, 16",
-                "dec {cnt:e}",
-                "jnz 2b",
+                "movups xmm10, [{x} + 16]",
+                "mulps xmm2, xmm10",
+                "addps xmm8, xmm2",
+                "movdqa xmm9, xmm3",
+                "punpcklwd xmm9, xmm7",
+                "psubd xmm9, xmm5",
+                "cvtdq2ps xmm9, xmm9",
+                "movups xmm10, [{x} + 32]",
+                "mulps xmm9, xmm10",
+                "addps xmm0, xmm9",
+                "punpckhwd xmm3, xmm7",
+                "psubd xmm3, xmm5",
+                "cvtdq2ps xmm3, xmm3",
+                "movups xmm10, [{x} + 48]",
+                "mulps xmm3, xmm10",
+                "addps xmm8, xmm3",
                 // High nibbles -> x_blk[16..32]
                 "psrlw xmm1, 4",
                 "pand xmm1, xmm4",
-                "mov {cnt:e}, 4",
-                "3:",
                 "movdqa xmm2, xmm1",
-                "punpcklbw xmm2, xmm2",
-                "punpcklwd xmm2, xmm2",
-                "psrld xmm2, 24",
+                "punpcklbw xmm2, xmm7",
+                "movdqa xmm3, xmm1",
+                "punpckhbw xmm3, xmm7",
+                "movdqa xmm9, xmm2",
+                "punpcklwd xmm9, xmm7",
+                "psubd xmm9, xmm5",
+                "cvtdq2ps xmm9, xmm9",
+                "movups xmm10, [{x} + 64]",
+                "mulps xmm9, xmm10",
+                "addps xmm0, xmm9",
+                "punpckhwd xmm2, xmm7",
                 "psubd xmm2, xmm5",
                 "cvtdq2ps xmm2, xmm2",
-                "movups xmm3, [{xp}]",
-                "mulps xmm2, xmm3",
-                "addps xmm0, xmm2",
-                "psrldq xmm1, 4",
-                "add {xp}, 16",
-                "dec {cnt:e}",
-                "jnz 3b",
-                // Horizontal sum of xmm0
+                "movups xmm10, [{x} + 80]",
+                "mulps xmm2, xmm10",
+                "addps xmm8, xmm2",
+                "movdqa xmm9, xmm3",
+                "punpcklwd xmm9, xmm7",
+                "psubd xmm9, xmm5",
+                "cvtdq2ps xmm9, xmm9",
+                "movups xmm10, [{x} + 96]",
+                "mulps xmm9, xmm10",
+                "addps xmm0, xmm9",
+                "punpckhwd xmm3, xmm7",
+                "psubd xmm3, xmm5",
+                "cvtdq2ps xmm3, xmm3",
+                "movups xmm10, [{x} + 112]",
+                "mulps xmm3, xmm10",
+                "addps xmm8, xmm3",
+                // Horizontal sum of xmm0 + xmm8
+                "addps xmm0, xmm8",
                 "movaps xmm1, xmm0",
                 "shufps xmm1, xmm0, 0x4E",
                 "addps xmm0, xmm1",
@@ -1210,8 +1340,6 @@ fn q4_0_block_dot(qs: &[u8; 16], x_blk: &[f32; 32]) -> f32 {
                 qs = in(reg) qs.as_ptr(),
                 x = in(reg) x_blk.as_ptr(),
                 out = in(reg) &mut out,
-                xp = out(reg) _,
-                cnt = out(reg) _,
                 tmp = out(reg) _,
                 out("xmm0") _,
                 out("xmm1") _,
@@ -1220,6 +1348,10 @@ fn q4_0_block_dot(qs: &[u8; 16], x_blk: &[f32; 32]) -> f32 {
                 out("xmm4") _,
                 out("xmm5") _,
                 out("xmm6") _,
+                out("xmm7") _,
+                out("xmm8") _,
+                out("xmm9") _,
+                out("xmm10") _,
                 options(nostack),
             );
         }
@@ -1295,29 +1427,73 @@ fn q8_0_block_dot(q_blk: &[u8; 32], x_blk: &[f32; 32]) -> f32 {
         unsafe {
             core::arch::asm!(
                 "xorps xmm0, xmm0",
-                "mov {qp}, {q}",
-                "mov {xp}, {x}",
-                "mov {outer:e}, 2",
-                "2:",
-                "movdqu xmm1, [{qp}]",
-                "mov {inner:e}, 4",
-                "3:",
+                "xorps xmm8, xmm8",
+                // First 16 weights -> x_blk[0..16]
+                "movdqu xmm1, [{q}]",
                 "movdqa xmm2, xmm1",
                 "punpcklbw xmm2, xmm2",
-                "punpcklwd xmm2, xmm2",
+                "movdqa xmm3, xmm1",
+                "punpckhbw xmm3, xmm3",
+                "movdqa xmm4, xmm2",
+                "punpcklwd xmm4, xmm4",
+                "psrad xmm4, 24",
+                "cvtdq2ps xmm4, xmm4",
+                "movups xmm5, [{x}]",
+                "mulps xmm4, xmm5",
+                "addps xmm0, xmm4",
+                "punpckhwd xmm2, xmm2",
                 "psrad xmm2, 24",
                 "cvtdq2ps xmm2, xmm2",
-                "movups xmm3, [{xp}]",
-                "mulps xmm2, xmm3",
-                "addps xmm0, xmm2",
-                "psrldq xmm1, 4",
-                "add {xp}, 16",
-                "dec {inner:e}",
-                "jnz 3b",
-                "add {qp}, 16",
-                "dec {outer:e}",
-                "jnz 2b",
-                // Horizontal sum of xmm0
+                "movups xmm5, [{x} + 16]",
+                "mulps xmm2, xmm5",
+                "addps xmm8, xmm2",
+                "movdqa xmm4, xmm3",
+                "punpcklwd xmm4, xmm4",
+                "psrad xmm4, 24",
+                "cvtdq2ps xmm4, xmm4",
+                "movups xmm5, [{x} + 32]",
+                "mulps xmm4, xmm5",
+                "addps xmm0, xmm4",
+                "punpckhwd xmm3, xmm3",
+                "psrad xmm3, 24",
+                "cvtdq2ps xmm3, xmm3",
+                "movups xmm5, [{x} + 48]",
+                "mulps xmm3, xmm5",
+                "addps xmm8, xmm3",
+                // Second 16 weights -> x_blk[16..32]
+                "movdqu xmm1, [{q} + 16]",
+                "movdqa xmm2, xmm1",
+                "punpcklbw xmm2, xmm2",
+                "movdqa xmm3, xmm1",
+                "punpckhbw xmm3, xmm3",
+                "movdqa xmm4, xmm2",
+                "punpcklwd xmm4, xmm4",
+                "psrad xmm4, 24",
+                "cvtdq2ps xmm4, xmm4",
+                "movups xmm5, [{x} + 64]",
+                "mulps xmm4, xmm5",
+                "addps xmm0, xmm4",
+                "punpckhwd xmm2, xmm2",
+                "psrad xmm2, 24",
+                "cvtdq2ps xmm2, xmm2",
+                "movups xmm5, [{x} + 80]",
+                "mulps xmm2, xmm5",
+                "addps xmm8, xmm2",
+                "movdqa xmm4, xmm3",
+                "punpcklwd xmm4, xmm4",
+                "psrad xmm4, 24",
+                "cvtdq2ps xmm4, xmm4",
+                "movups xmm5, [{x} + 96]",
+                "mulps xmm4, xmm5",
+                "addps xmm0, xmm4",
+                "punpckhwd xmm3, xmm3",
+                "psrad xmm3, 24",
+                "cvtdq2ps xmm3, xmm3",
+                "movups xmm5, [{x} + 112]",
+                "mulps xmm3, xmm5",
+                "addps xmm8, xmm3",
+                // Horizontal sum of xmm0 + xmm8
+                "addps xmm0, xmm8",
                 "movaps xmm1, xmm0",
                 "shufps xmm1, xmm0, 0x4E",
                 "addps xmm0, xmm1",
@@ -1328,14 +1504,13 @@ fn q8_0_block_dot(q_blk: &[u8; 32], x_blk: &[f32; 32]) -> f32 {
                 q = in(reg) q_blk.as_ptr(),
                 x = in(reg) x_blk.as_ptr(),
                 out = in(reg) &mut out,
-                qp = out(reg) _,
-                xp = out(reg) _,
-                outer = out(reg) _,
-                inner = out(reg) _,
                 out("xmm0") _,
                 out("xmm1") _,
                 out("xmm2") _,
                 out("xmm3") _,
+                out("xmm4") _,
+                out("xmm5") _,
+                out("xmm8") _,
                 options(nostack),
             );
         }
@@ -1384,6 +1559,172 @@ fn q8_0_block_dot(q_blk: &[u8; 32], x_blk: &[f32; 32]) -> f32 {
             j += 4;
         }
         (s0 + s1) + (s2 + s3)
+    }
+}
+
+/// Computes `(prod_lo, act_lo, prod_hi, act_hi)` for one 32-byte Q4_K nibble pair
+/// (`64` weights: `32` low-nibble + `32` high-nibble) using SSE2 on `x86_64`.
+#[inline]
+fn q4_k_pair_dot(qs32: &[u8; 32], x_lo: &[f32; 32], x_hi: &[f32; 32]) -> (f32, f32, f32, f32) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut out = [0.0f32; 4];
+        // SAFETY: `kernel/src/task/context.rs` initializes CR0/CR4 for SSE/SSE2 and saves/restores
+        // XMM state via FXSAVE64/FXRSTOR64; `qs32` has 32 bytes and `x_lo`/`x_hi` have 32 f32s.
+        unsafe {
+            core::arch::asm!(
+                "xorps xmm0, xmm0",
+                "xorps xmm1, xmm1",
+                "xorps xmm2, xmm2",
+                "xorps xmm3, xmm3",
+                "pxor xmm7, xmm7",
+                "mov {tmp:e}, 0x0F0F0F0F",
+                "movd xmm4, {tmp:e}",
+                "pshufd xmm4, xmm4, 0",
+                "mov {cnt:e}, 2",
+                "2:",
+                "movdqu xmm5, [{qp}]",
+                "movdqa xmm6, xmm5",
+                "pand xmm6, xmm4",
+                "psrlw xmm5, 4",
+                "pand xmm5, xmm4",
+                // Low nibbles -> x_lo[0..16]
+                "movdqa xmm8, xmm6",
+                "punpcklbw xmm8, xmm7",
+                "movdqa xmm9, xmm6",
+                "punpckhbw xmm9, xmm7",
+                "movdqa xmm10, xmm8",
+                "punpcklwd xmm10, xmm7",
+                "cvtdq2ps xmm10, xmm10",
+                "movups xmm11, [{xlo}]",
+                "mulps xmm10, xmm11",
+                "addps xmm0, xmm10",
+                "addps xmm1, xmm11",
+                "punpckhwd xmm8, xmm7",
+                "cvtdq2ps xmm8, xmm8",
+                "movups xmm11, [{xlo} + 16]",
+                "mulps xmm8, xmm11",
+                "addps xmm0, xmm8",
+                "addps xmm1, xmm11",
+                "movdqa xmm10, xmm9",
+                "punpcklwd xmm10, xmm7",
+                "cvtdq2ps xmm10, xmm10",
+                "movups xmm11, [{xlo} + 32]",
+                "mulps xmm10, xmm11",
+                "addps xmm0, xmm10",
+                "addps xmm1, xmm11",
+                "punpckhwd xmm9, xmm7",
+                "cvtdq2ps xmm9, xmm9",
+                "movups xmm11, [{xlo} + 48]",
+                "mulps xmm9, xmm11",
+                "addps xmm0, xmm9",
+                "addps xmm1, xmm11",
+                // High nibbles -> x_hi[0..16]
+                "movdqa xmm8, xmm5",
+                "punpcklbw xmm8, xmm7",
+                "movdqa xmm9, xmm5",
+                "punpckhbw xmm9, xmm7",
+                "movdqa xmm10, xmm8",
+                "punpcklwd xmm10, xmm7",
+                "cvtdq2ps xmm10, xmm10",
+                "movups xmm11, [{xhi}]",
+                "mulps xmm10, xmm11",
+                "addps xmm2, xmm10",
+                "addps xmm3, xmm11",
+                "punpckhwd xmm8, xmm7",
+                "cvtdq2ps xmm8, xmm8",
+                "movups xmm11, [{xhi} + 16]",
+                "mulps xmm8, xmm11",
+                "addps xmm2, xmm8",
+                "addps xmm3, xmm11",
+                "movdqa xmm10, xmm9",
+                "punpcklwd xmm10, xmm7",
+                "cvtdq2ps xmm10, xmm10",
+                "movups xmm11, [{xhi} + 32]",
+                "mulps xmm10, xmm11",
+                "addps xmm2, xmm10",
+                "addps xmm3, xmm11",
+                "punpckhwd xmm9, xmm7",
+                "cvtdq2ps xmm9, xmm9",
+                "movups xmm11, [{xhi} + 48]",
+                "mulps xmm9, xmm11",
+                "addps xmm2, xmm9",
+                "addps xmm3, xmm11",
+                "add {qp}, 16",
+                "add {xlo}, 64",
+                "add {xhi}, 64",
+                "dec {cnt:e}",
+                "jnz 2b",
+                // Horizontal sums of xmm0..xmm3 -> out[0..4]
+                "movaps xmm4, xmm0",
+                "shufps xmm4, xmm0, 0x4E",
+                "addps xmm0, xmm4",
+                "movaps xmm4, xmm0",
+                "shufps xmm4, xmm0, 0xB1",
+                "addss xmm0, xmm4",
+                "movss [{out}], xmm0",
+                "movaps xmm4, xmm1",
+                "shufps xmm4, xmm1, 0x4E",
+                "addps xmm1, xmm4",
+                "movaps xmm4, xmm1",
+                "shufps xmm4, xmm1, 0xB1",
+                "addss xmm1, xmm4",
+                "movss [{out} + 4], xmm1",
+                "movaps xmm4, xmm2",
+                "shufps xmm4, xmm2, 0x4E",
+                "addps xmm2, xmm4",
+                "movaps xmm4, xmm2",
+                "shufps xmm4, xmm2, 0xB1",
+                "addss xmm2, xmm4",
+                "movss [{out} + 8], xmm2",
+                "movaps xmm4, xmm3",
+                "shufps xmm4, xmm3, 0x4E",
+                "addps xmm3, xmm4",
+                "movaps xmm4, xmm3",
+                "shufps xmm4, xmm3, 0xB1",
+                "addss xmm3, xmm4",
+                "movss [{out} + 12], xmm3",
+                qp = inout(reg) qs32.as_ptr() => _,
+                xlo = inout(reg) x_lo.as_ptr() => _,
+                xhi = inout(reg) x_hi.as_ptr() => _,
+                out = in(reg) out.as_mut_ptr(),
+                cnt = out(reg) _,
+                tmp = out(reg) _,
+                out("xmm0") _,
+                out("xmm1") _,
+                out("xmm2") _,
+                out("xmm3") _,
+                out("xmm4") _,
+                out("xmm5") _,
+                out("xmm6") _,
+                out("xmm7") _,
+                out("xmm8") _,
+                out("xmm9") _,
+                out("xmm10") _,
+                out("xmm11") _,
+                options(nostack),
+            );
+        }
+        (out[0], out[1], out[2], out[3])
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let mut prod_lo = 0.0f32;
+        let mut act_lo = 0.0f32;
+        let mut prod_hi = 0.0f32;
+        let mut act_hi = 0.0f32;
+        for e in 0..32 {
+            let byte = qs32[e];
+            let q_lo = (byte & 0x0f) as f32;
+            let q_hi = (byte >> 4) as f32;
+            let xl = x_lo[e];
+            let xh = x_hi[e];
+            prod_lo += q_lo * xl;
+            act_lo += xl;
+            prod_hi += q_hi * xh;
+            act_hi += xh;
+        }
+        (prod_lo, act_lo, prod_hi, act_hi)
     }
 }
 
@@ -1500,6 +1841,15 @@ pub fn gemv(
                 let row_slice = &w_bytes[i * row_stride_bytes..(i + 1) * row_stride_bytes];
                 let mut sum = 0.0f32;
                 let mut j = 0usize;
+                while j + 32 <= cols {
+                    let mut w_tmp = [0.0f32; 32];
+                    for k in 0..32 {
+                        let h = u16::from_le_bytes([row_slice[(j + k) * 2], row_slice[(j + k) * 2 + 1]]);
+                        w_tmp[k] = f16_to_f32(h);
+                    }
+                    sum += f32_dot(&w_tmp, &x[j..j + 32]);
+                    j += 32;
+                }
                 while j + 8 <= cols {
                     let mut w_tmp = [0.0f32; 8];
                     for k in 0..8 {
@@ -1639,24 +1989,25 @@ pub fn gemv(
                     // of the activations, not times the quant products. Folding
                     // it into one loop keeps the row on the fly -- dequantizing
                     // into a buffer first would cost the whole row's width.
-                    for k in 0..8 {
-                        let (scale, min) = q4_k_scale_min(scales, k);
-                        let group = k / 2;
-                        let hi_half = k % 2;
-                        let x_base = b * Q4_K_WEIGHTS + k * 32;
-                        let mut products = 0.0f32;
-                        let mut activations = 0.0f32;
-                        for e in 0..32 {
-                            let byte = qs[group * 32 + e];
-                            let q = if hi_half == 0 {
-                                (byte & 0x0f) as f32
-                            } else {
-                                (byte >> 4) as f32
-                            };
-                            products += q * x[x_base + e];
-                            activations += x[x_base + e];
-                        }
-                        sum += d * (scale as f32) * products - dmin * (min as f32) * activations;
+                    for group in 0..4 {
+                        let qs32: &[u8; 32] = qs[group * 32..group * 32 + 32]
+                            .try_into()
+                            .map_err(|_| InferenceError::CorruptedWeights)?;
+                        let x_lo_base = b * Q4_K_WEIGHTS + (2 * group) * 32;
+                        let x_hi_base = x_lo_base + 32;
+                        let x_lo: &[f32; 32] = x[x_lo_base..x_lo_base + 32]
+                            .try_into()
+                            .map_err(|_| InferenceError::BufferTooSmall)?;
+                        let x_hi: &[f32; 32] = x[x_hi_base..x_hi_base + 32]
+                            .try_into()
+                            .map_err(|_| InferenceError::BufferTooSmall)?;
+                        let (prod_lo, act_lo, prod_hi, act_hi) = q4_k_pair_dot(qs32, x_lo, x_hi);
+                        let (scale_lo, min_lo) = q4_k_scale_min(scales, 2 * group);
+                        let (scale_hi, min_hi) = q4_k_scale_min(scales, 2 * group + 1);
+                        sum += d * (scale_lo as f32) * prod_lo
+                            - dmin * (min_lo as f32) * act_lo
+                            + d * (scale_hi as f32) * prod_hi
+                            - dmin * (min_hi as f32) * act_hi;
                     }
                 }
                 out[i] = sum;
@@ -5591,10 +5942,7 @@ pub fn run_block_attend(
                 // which the file's own geometry does not describe.
                 return Err(InferenceError::CorruptedWeights);
             }
-            let mut dot = 0.0f32;
-            for d in 0..hd {
-                dot += q[h_base + d] * key_row[d];
-            }
+            let dot = f32_dot(&q[h_base..h_base + hd], key_row);
             scores[t] = dot * scale_att;
         }
         softmax(&mut scores[span_start..span_end]);
@@ -5606,9 +5954,7 @@ pub fn run_block_attend(
                 return Err(InferenceError::CorruptedWeights);
             }
             let weight = scores[t];
-            for d in 0..hd {
-                attn_out[h_base + d] += weight * value_row[d];
-            }
+            f32_axpy(&mut attn_out[h_base..h_base + hd], value_row, weight);
         }
     }
 

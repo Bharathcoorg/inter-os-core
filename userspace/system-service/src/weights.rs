@@ -2890,7 +2890,8 @@ pub fn run_generative_model_with_kv_cache_sampled<S: PositionRead>(
         streamed_step(
             reader, config, prompt_tokens[pos], pos, &mut scratch, kv_cache,
             &final_norm, &mut row, scale, head_source, head_dtype, head_row_bytes,
-            head_rows_per_read, rope_freqs.as_deref(), per_layer, is_cancelled,
+            head_rows_per_read, rope_freqs.as_deref(), per_layer, pos + 1 == prefill_len,
+            is_cancelled,
         )?;
         kv_cache.record_token(pos, prompt_tokens[pos]);
     }
@@ -2940,7 +2941,7 @@ pub fn run_generative_model_with_kv_cache_sampled<S: PositionRead>(
         streamed_step(
             reader, config, next_token, cur_pos, &mut scratch, kv_cache,
             &final_norm, &mut row, scale, head_source, head_dtype, head_row_bytes,
-            head_rows_per_read, rope_freqs.as_deref(), per_layer, is_cancelled,
+            head_rows_per_read, rope_freqs.as_deref(), per_layer, true, is_cancelled,
         )?;
         kv_cache.record_token(cur_pos, next_token);
         cur_pos += 1;
@@ -2975,6 +2976,7 @@ fn streamed_step<S: PositionRead>(
     head_rows_per_read: u32,
     rope_freqs: Option<&[f32]>,
     per_layer: Option<(&PerLayerModel, &mut PerLayerBuffers)>,
+    compute_logits: bool,
     is_cancelled: &impl Fn() -> bool,
 ) -> Result<(), LoadError> {
     let h_dim = config.hidden_dim;
@@ -3060,42 +3062,42 @@ fn streamed_step<S: PositionRead>(
         )?;
     }
 
-    inference::rms_norm(&mut scratch.x[..h_dim], final_norm, config.rms_norm_eps);
-    scratch.hidden[..h_dim].copy_from_slice(&scratch.x[..h_dim]);
+    if compute_logits {
+        inference::rms_norm(&mut scratch.x[..h_dim], final_norm, config.rms_norm_eps);
+        scratch.hidden[..h_dim].copy_from_slice(&scratch.x[..h_dim]);
 
-    // Logits a run of vocabulary rows at a time: the head is never held whole.
-    // Each row is projected against the normalised stream, so the peak is one
-    // run of rows of the head rather than the full `[hidden, vocab]`.
-    let mut first_row = 0u32;
-    while first_row < config.vocab_size as u32 {
-        let rows = head_rows_per_read.min(config.vocab_size as u32 - first_row);
-        let (dtype, row_bytes) =
-            reader.load_head_rows(head_source, first_row, rows, h_dim, row)?;
-        if dtype != head_dtype || row_bytes != head_row_bytes {
-            return Err(InferenceError::CorruptedWeights.into());
-        }
-        let row_bytes = row_bytes;
-        for r in 0..rows as usize {
-            let at = r * row_bytes;
+        // Logits a run of vocabulary rows at a time: the head is never held whole.
+        // Each row is projected against the normalised stream, so the peak is one
+        // run of rows of the head rather than the full `[hidden, vocab]`.
+        let mut first_row = 0u32;
+        while first_row < config.vocab_size as u32 {
+            let rows = head_rows_per_read.min(config.vocab_size as u32 - first_row);
+            let (dtype, row_bytes) =
+                reader.load_head_rows(head_source, first_row, rows, h_dim, row)?;
+            if dtype != head_dtype || row_bytes != head_row_bytes {
+                return Err(InferenceError::CorruptedWeights.into());
+            }
+            let count = rows as usize;
+            let out_start = first_row as usize;
             inference::gemv(
-                &row[at..at + row_bytes],
+                &row[..count * row_bytes],
                 dtype,
                 &scratch.x[..h_dim],
-                &mut scratch.logits[first_row as usize + r..first_row as usize + r + 1],
-                1,
+                &mut scratch.logits[out_start..out_start + count],
+                count,
                 h_dim,
             )?;
+            first_row += rows;
         }
-        first_row += rows;
+        // The cap the file declares on its own logits, applied to the whole
+        // vocabulary once every row is projected. The cap is a property of the
+        // logits, not of the run of rows that projected them, so it is applied
+        // where the vocabulary is complete.
+        inference::softcap_logits(
+            &mut scratch.logits[..config.vocab_size],
+            config.final_logit_softcapping,
+        );
     }
-    // The cap the file declares on its own logits, applied to the whole
-    // vocabulary once every row is projected. The cap is a property of the
-    // logits, not of the run of rows that projected them, so it is applied
-    // where the vocabulary is complete.
-    inference::softcap_logits(
-        &mut scratch.logits[..config.vocab_size],
-        config.final_logit_softcapping,
-    );
     kv_cache.len = pos + 1;
     Ok(())
 }
