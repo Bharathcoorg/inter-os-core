@@ -1473,6 +1473,30 @@ impl Default for CanvasTransformState {
 }
 
 /// VM-managed payload for stateful Java and Android objects.
+/// Type-safe key for `java.util.HashMap` / `Map` entries that preserves
+/// Java `equals`/`hashCode` semantics without stringifying object IDs.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum JavaMapKey {
+    Null,
+    String(String),
+    Boolean(bool),
+    Int(i32),
+    Long(i64),
+    Float(u32),
+    Double(u64),
+    Class(String),
+    Object(u32),
+}
+
+impl JavaMapKey {
+    fn estimated_size_bytes(&self) -> usize {
+        match self {
+            JavaMapKey::String(s) | JavaMapKey::Class(s) => s.len() + 24,
+            _ => 24,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ObjectPayload {
     None,
@@ -1491,7 +1515,7 @@ pub enum ObjectPayload {
         children: Vec<u32>,
     },
     ArrayList(Vec<u32>),
-    HashMap(BTreeMap<String, u32>),
+    HashMap(BTreeMap<JavaMapKey, u32>),
     SharedPreferences {
         name: String,
         values: BTreeMap<String, BundleValue>,
@@ -2109,7 +2133,7 @@ impl DalvikObject {
                 text.len() + children.len() * core::mem::size_of::<u32>()
             }
             ObjectPayload::ArrayList(list) => list.len() * core::mem::size_of::<u32>(),
-            ObjectPayload::HashMap(map) => map.iter().map(|(k, _)| k.len() + 24).sum(),
+            ObjectPayload::HashMap(map) => map.iter().map(|(k, _)| k.estimated_size_bytes()).sum(),
             ObjectPayload::SharedPreferences { name, values } => {
                 name.len() + values.iter().map(|(k, v)| k.len() + v.estimated_size_bytes() + 24).sum::<usize>()
             }
@@ -2193,6 +2217,10 @@ pub const DEFAULT_HEAP_MAX_BYTES: usize = 16 * 1024 * 1024; // 16 MB default quo
 pub const MAX_HEAP_CEILING_BYTES: usize = 64 * 1024 * 1024; // 64 MB maximum ceiling
 pub const MAX_REGISTERS_LIMIT: usize = 2048;
 /// Reserved DalvikObject field slots for VM-managed View properties.
+const FIELD_VIEW_TOUCH_LISTENER: u16 = 0xFF98;
+const FIELD_VIEW_FOCUS_LISTENER: u16 = 0xFF99;
+const FIELD_VIEW_KEY_LISTENER: u16 = 0xFF9A;
+const FIELD_VIEW_EDITOR_ACTION_LISTENER: u16 = 0xFF9B;
 const FIELD_DRAWABLE_LEVEL: u16 = 0xFFB7;
 const FIELD_DRAWABLE_COLOR: u16 = 0xFFB8;
 const FIELD_WIC_BEHAVIOR: u16 = 0xFFB9;
@@ -2376,6 +2404,10 @@ pub struct DalvikVmState {
     pub posted_notifications: Vec<PostedNotification>,
     pub shown_toasts: Vec<ShownToast>,
     pub notification_channels: BTreeSet<String>,
+    pub native_libraries: BTreeMap<String, Vec<u8>>,
+    pub loaded_native_libs: BTreeMap<String, interos_android_format::elf::LoadedElf>,
+    pub jni_env: super::jni::JniEnv,
+    native_handlers: BTreeMap<(String, String), fn(&mut DalvikVmState, &[u32]) -> Result<u32, DalvikVmError>>,
 }
 
 /// Execution state of a managed Java thread.
@@ -3761,7 +3793,103 @@ impl DalvikVmState {
             posted_notifications: Vec::new(),
             shown_toasts: Vec::new(),
             notification_channels: BTreeSet::new(),
+            native_libraries: BTreeMap::new(),
+            loaded_native_libs: BTreeMap::new(),
+            jni_env: super::jni::JniEnv::new(),
+            native_handlers: BTreeMap::new(),
         }
+    }
+
+    /// Registers raw `.so` bytes for a native library so `System.loadLibrary` can load and relocate it.
+    pub fn register_native_library(&mut self, name: &str, bytes: Vec<u8>) {
+        let key = if name.ends_with(".so") {
+            String::from(name)
+        } else {
+            alloc::format!("lib{}.so", name)
+        };
+        self.native_libraries.insert(key, bytes);
+    }
+
+    /// Registers a safe Rust JNI native method implementation for `(class_descriptor, method_name)`.
+    pub fn register_native_handler(
+        &mut self,
+        class_desc: &str,
+        method_name: &str,
+        handler: fn(&mut DalvikVmState, &[u32]) -> Result<u32, DalvikVmError>,
+    ) {
+        self.native_handlers
+            .insert((String::from(class_desc), String::from(method_name)), handler);
+    }
+
+    /// Computes standard JNI symbol mangling (`Java_<pkg>_<Class>_<method>`).
+    pub fn resolve_jni_symbol_name(class_desc: &str, method_name: &str) -> String {
+        let clean = class_desc
+            .strip_prefix('L')
+            .and_then(|s| s.strip_suffix(';'))
+            .unwrap_or(class_desc);
+        let mut out = String::from("Java_");
+        for ch in clean.chars() {
+            match ch {
+                '/' => out.push('_'),
+                '_' => out.push_str("_1"),
+                '$' => out.push_str("_00024"),
+                _ => out.push(ch),
+            }
+        }
+        out.push('_');
+        for ch in method_name.chars() {
+            if ch == '_' {
+                out.push_str("_1");
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    /// Loads and W^X-relocates an ELF `.so` library by name (`System.loadLibrary` semantics).
+    pub fn load_native_library(&mut self, lib_name: &str) -> Result<usize, DalvikVmError> {
+        if lib_name.is_empty()
+            || lib_name.contains("..")
+            || lib_name.contains('/')
+            || lib_name.contains('\\')
+            || lib_name.contains('\0')
+        {
+            return Err(self.throw_exception(
+                "Ljava/lang/UnsatisfiedLinkError;",
+                Some("Invalid native library name"),
+            ));
+        }
+        let so_key = if lib_name.ends_with(".so") {
+            String::from(lib_name)
+        } else {
+            alloc::format!("lib{}.so", lib_name)
+        };
+        if let Some(existing) = self.loaded_native_libs.get(&so_key) {
+            return Ok(existing.exported_symbols.len());
+        }
+        let Some(bytes) = self.native_libraries.get(&so_key).cloned() else {
+            let msg = alloc::format!("dlopen failed: library \"{}\" not found", so_key);
+            return Err(self.throw_exception("Ljava/lang/UnsatisfiedLinkError;", Some(&msg)));
+        };
+        let loaded = interos_android_format::elf::LoadedElf::parse_and_relocate_relative(&bytes, 0x4000_0000)
+            .map_err(|_| {
+                let msg = alloc::format!("dlopen failed: invalid or W^X-violating ELF \"{}\"", so_key);
+                self.throw_exception("Ljava/lang/UnsatisfiedLinkError;", Some(&msg))
+            })?;
+        let sym_count = loaded.exported_symbols.len();
+        self.loaded_native_libs.insert(so_key, loaded);
+        Ok(sym_count)
+    }
+
+    /// Unloads a previously loaded native library from this VM instance.
+    pub fn unload_native_library(&mut self, lib_name: &str) -> bool {
+        let so_key = if lib_name.ends_with(".so") {
+            String::from(lib_name)
+        } else {
+            alloc::format!("lib{}.so", lib_name)
+        };
+        self.loaded_native_libs.remove(&so_key).is_some()
     }
 
     pub fn set_http_transport(&mut self, transport: alloc::boxed::Box<dyn HttpTransport>) {
@@ -4999,9 +5127,9 @@ impl DalvikVmState {
                     }
                     ObjectPayload::HashMap(map) => {
                         for (k, val) in map {
-                            if let Some(kid) = k.strip_prefix("id_").and_then(|s| s.parse::<u32>().ok()) {
-                                if kid > 0 && kid < self.next_object_id && marked.insert(kid) {
-                                    queue.push(kid);
+                            if let JavaMapKey::Object(kid) = k {
+                                if *kid > 0 && *kid < self.next_object_id && marked.insert(*kid) {
+                                    queue.push(*kid);
                                 }
                             }
                             if *val > 0 && *val < self.next_object_id && marked.insert(*val) {
@@ -5521,6 +5649,319 @@ impl DalvikVmState {
             return Some(String::from(s));
         }
         None
+    }
+
+    fn resolve_map_key(
+        &self,
+        dex: &DexPackage,
+        arg_registers: &[usize],
+        arg_values: &[u32],
+        arg_idx: usize,
+    ) -> JavaMapKey {
+        let Some(&val) = arg_values.get(arg_idx) else {
+            return JavaMapKey::Null;
+        };
+        if val == 0 {
+            return JavaMapKey::Null;
+        }
+        if let Ok(obj) = self.get_object(val) {
+            return match &obj.payload {
+                ObjectPayload::String(s) => JavaMapKey::String(s.clone()),
+                ObjectPayload::BoxedBoolean(b) => JavaMapKey::Boolean(*b),
+                ObjectPayload::BoxedInteger(i) => JavaMapKey::Int(*i),
+                ObjectPayload::BoxedLong(l) => JavaMapKey::Long(*l),
+                ObjectPayload::BoxedFloat(f) => JavaMapKey::Float(*f),
+                ObjectPayload::BoxedDouble(d) => JavaMapKey::Double(*d),
+                ObjectPayload::Class { descriptor } => JavaMapKey::Class(descriptor.clone()),
+                _ => JavaMapKey::Object(val),
+            };
+        }
+        let shadow = arg_registers
+            .get(arg_idx)
+            .and_then(|&r| self.string_registers.get(r))
+            .and_then(|o| o.as_deref());
+        if let Some(s) = self.resolve_string_arg(dex, val, shadow) {
+            JavaMapKey::String(s)
+        } else {
+            JavaMapKey::Object(val)
+        }
+    }
+
+    fn materialize_map_key(&mut self, key: &JavaMapKey) -> Result<u32, DalvikVmError> {
+        match key {
+            JavaMapKey::Null => Ok(0),
+            JavaMapKey::String(s) => self.allocate_string(s),
+            JavaMapKey::Boolean(b) => {
+                let id = self.allocate_object("Ljava/lang/Boolean;")?;
+                if let Ok(obj) = self.get_object_mut(id) {
+                    obj.payload = ObjectPayload::BoxedBoolean(*b);
+                }
+                Ok(id)
+            }
+            JavaMapKey::Int(i) => {
+                let id = self.allocate_object("Ljava/lang/Integer;")?;
+                if let Ok(obj) = self.get_object_mut(id) {
+                    obj.payload = ObjectPayload::BoxedInteger(*i);
+                }
+                Ok(id)
+            }
+            JavaMapKey::Long(l) => {
+                let id = self.allocate_object("Ljava/lang/Long;")?;
+                if let Ok(obj) = self.get_object_mut(id) {
+                    obj.payload = ObjectPayload::BoxedLong(*l);
+                }
+                Ok(id)
+            }
+            JavaMapKey::Float(f) => {
+                let id = self.allocate_object("Ljava/lang/Float;")?;
+                if let Ok(obj) = self.get_object_mut(id) {
+                    obj.payload = ObjectPayload::BoxedFloat(*f);
+                }
+                Ok(id)
+            }
+            JavaMapKey::Double(d) => {
+                let id = self.allocate_object("Ljava/lang/Double;")?;
+                if let Ok(obj) = self.get_object_mut(id) {
+                    obj.payload = ObjectPayload::BoxedDouble(*d);
+                }
+                Ok(id)
+            }
+            JavaMapKey::Class(desc) => self.get_or_alloc_class_object(desc),
+            JavaMapKey::Object(id) => Ok(*id),
+        }
+    }
+
+    fn build_decimal_symbols_map(
+        &self,
+        locale_id: Option<u32>,
+    ) -> alloc::collections::BTreeMap<String, BundleValue> {
+        let lang = locale_id
+            .and_then(|id| self.get_object(id).ok())
+            .and_then(|o| match &o.payload {
+                ObjectPayload::Locale { language, .. } => Some(language.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let (decimal, grouping) = match lang.as_str() {
+            "fr" => (',', '\u{00A0}'),
+            "de" | "es" | "it" | "pt" | "nl" | "ru" | "pl" | "tr" => (',', '.'),
+            _ => ('.', ','),
+        };
+        let mut m = alloc::collections::BTreeMap::new();
+        m.insert(String::from("decimal"), BundleValue::Int(decimal as i32));
+        m.insert(String::from("grouping"), BundleValue::Int(grouping as i32));
+        m.insert(String::from("zero"), BundleValue::Int('0' as i32));
+        m.insert(String::from("minus"), BundleValue::Int('-' as i32));
+        m.insert(String::from("percent"), BundleValue::Int('%' as i32));
+        m.insert(String::from("infinity"), BundleValue::String(String::from("∞")));
+        m.insert(String::from("nan"), BundleValue::String(String::from("NaN")));
+        m.insert(String::from("currency"), BundleValue::String(String::from("$")));
+        m
+    }
+
+    fn allocate_decimal_format_symbols(&mut self, locale_id: Option<u32>) -> Result<u32, DalvikVmError> {
+        let m = self.build_decimal_symbols_map(locale_id);
+        let obj_id = self.allocate_object("Ljava/text/DecimalFormatSymbols;")?;
+        if let Ok(obj) = self.get_object_mut(obj_id) {
+            obj.payload = ObjectPayload::Bundle(m);
+        }
+        Ok(obj_id)
+    }
+
+    fn apply_decimal_pattern_to_bundle(
+        pat: &str,
+        m: &mut alloc::collections::BTreeMap<String, BundleValue>,
+    ) {
+        let pos_pat = pat.split(';').next().unwrap_or(pat);
+        let multiplier = if pos_pat.contains('%') { 100 } else { 1 };
+        let clean: String = pos_pat
+            .chars()
+            .filter(|c| matches!(c, '0' | '#' | '.' | ','))
+            .collect();
+        let (int_part, frac_part) = match clean.split_once('.') {
+            Some((a, b)) => (a, b),
+            None => (clean.as_str(), ""),
+        };
+        let grouping_used = int_part.contains(',');
+        let grouping_size = if grouping_used {
+            let after_last_comma = int_part.rsplit(',').next().unwrap_or("");
+            let count = after_last_comma.chars().filter(|c| *c == '0' || *c == '#').count();
+            if count > 0 { count as i32 } else { 3 }
+        } else {
+            3
+        };
+        let min_int = int_part.chars().filter(|c| *c == '0').count().max(1) as i32;
+        let min_frac = frac_part.chars().filter(|c| *c == '0').count() as i32;
+        let max_frac = frac_part.chars().filter(|c| *c == '0' || *c == '#').count() as i32;
+        m.insert(String::from("grouping_used"), BundleValue::Boolean(grouping_used));
+        m.insert(String::from("grouping_size"), BundleValue::Int(grouping_size));
+        m.insert(String::from("min_int"), BundleValue::Int(min_int));
+        m.insert(String::from("min_frac"), BundleValue::Int(min_frac));
+        m.insert(String::from("max_frac"), BundleValue::Int(max_frac));
+        m.insert(String::from("multiplier"), BundleValue::Int(multiplier));
+        m.insert(String::from("pattern"), BundleValue::String(String::from(pat)));
+    }
+
+    fn format_decimal_f64(&self, receiver: u32, raw_val: f64) -> String {
+        let mut sym_id = 0u32;
+        let mut min_frac = 0usize;
+        let mut max_frac = 3usize;
+        let mut min_int = 1usize;
+        let mut grouping_used = true;
+        let mut grouping_size = 3usize;
+        let mut rounding_mode = 6i32;
+        let mut multiplier = 1i32;
+        if let Ok(obj) = self.get_object(receiver) {
+            if let ObjectPayload::Bundle(m) = &obj.payload {
+                if let Some(BundleValue::Int(v)) = m.get("symbols_id") {
+                    sym_id = (*v).max(0) as u32;
+                }
+                if let Some(BundleValue::Int(v)) = m.get("min_frac") {
+                    min_frac = (*v).clamp(0, 12) as usize;
+                }
+                if let Some(BundleValue::Int(v)) = m.get("max_frac") {
+                    max_frac = (*v).clamp(0, 12) as usize;
+                }
+                if let Some(BundleValue::Int(v)) = m.get("min_int") {
+                    min_int = (*v).clamp(0, 16) as usize;
+                }
+                if let Some(BundleValue::Boolean(b)) = m.get("grouping_used") {
+                    grouping_used = *b;
+                }
+                if let Some(BundleValue::Int(v)) = m.get("grouping_size") {
+                    grouping_size = (*v).clamp(1, 9) as usize;
+                }
+                if let Some(BundleValue::Int(v)) = m.get("rounding_mode") {
+                    rounding_mode = *v;
+                }
+                if let Some(BundleValue::Int(v)) = m.get("multiplier") {
+                    multiplier = *v;
+                }
+            }
+        }
+        if max_frac < min_frac {
+            max_frac = min_frac;
+        }
+        let mut decimal_ch = '.';
+        let mut grouping_ch = ',';
+        let mut zero_ch = '0';
+        let mut minus_ch = '-';
+        let mut percent_ch = '%';
+        let mut inf_s = String::from("∞");
+        let mut nan_s = String::from("NaN");
+        if sym_id != 0 {
+            if let Ok(sobj) = self.get_object(sym_id) {
+                if let ObjectPayload::Bundle(sm) = &sobj.payload {
+                    if let Some(BundleValue::Int(c)) = sm.get("decimal") {
+                        if let Some(ch) = char::from_u32(*c as u32) { decimal_ch = ch; }
+                    }
+                    if let Some(BundleValue::Int(c)) = sm.get("grouping") {
+                        if let Some(ch) = char::from_u32(*c as u32) { grouping_ch = ch; }
+                    }
+                    if let Some(BundleValue::Int(c)) = sm.get("zero") {
+                        if let Some(ch) = char::from_u32(*c as u32) { zero_ch = ch; }
+                    }
+                    if let Some(BundleValue::Int(c)) = sm.get("minus") {
+                        if let Some(ch) = char::from_u32(*c as u32) { minus_ch = ch; }
+                    }
+                    if let Some(BundleValue::Int(c)) = sm.get("percent") {
+                        if let Some(ch) = char::from_u32(*c as u32) { percent_ch = ch; }
+                    }
+                    if let Some(BundleValue::String(s)) = sm.get("infinity") {
+                        inf_s = s.clone();
+                    }
+                    if let Some(BundleValue::String(s)) = sm.get("nan") {
+                        nan_s = s.clone();
+                    }
+                }
+            }
+        }
+        let val = raw_val * (multiplier as f64);
+        if val.is_nan() {
+            return nan_s;
+        }
+        let is_neg = val.is_sign_negative() && val != 0.0;
+        if val.is_infinite() {
+            return if is_neg {
+                alloc::format!("{}{}", minus_ch, inf_s)
+            } else {
+                inf_s
+            };
+        }
+        let abs_v = val.abs();
+        let mut pow10 = 1u64;
+        for _ in 0..max_frac {
+            pow10 = pow10.saturating_mul(10);
+        }
+        let scaled = abs_v * (pow10 as f64);
+        let floor_s = soft_floor(scaled);
+        let frac_rem = scaled - floor_s;
+        let round_up = match rounding_mode {
+            0 => frac_rem > 0.0,                                 // UP
+            1 => false,                                          // DOWN
+            2 => !is_neg && frac_rem > 0.0,                      // CEILING
+            3 => is_neg && frac_rem > 0.0,                       // FLOOR
+            4 => frac_rem >= 0.5,                                // HALF_UP
+            5 => frac_rem > 0.5,                                 // HALF_DOWN
+            _ => {                                               // HALF_EVEN (6)
+                if frac_rem > 0.5 {
+                    true
+                } else if frac_rem < 0.5 {
+                    false
+                } else {
+                    ((floor_s as u64) & 1) == 1
+                }
+            }
+        };
+        let rounded_units = (floor_s as u64).saturating_add(u64::from(round_up));
+        let int_units = rounded_units / pow10;
+        let frac_units = rounded_units % pow10;
+        let mut int_digits = alloc::format!("{}", int_units);
+        while int_digits.len() < min_int {
+            int_digits.insert(0, '0');
+        }
+        let mut grouped_int = String::new();
+        if grouping_used && int_digits.len() > grouping_size {
+            let len = int_digits.len();
+            for (idx, ch) in int_digits.chars().enumerate() {
+                if idx > 0 && (len - idx) % grouping_size == 0 {
+                    grouped_int.push(grouping_ch);
+                }
+                grouped_int.push(ch);
+            }
+        } else {
+            grouped_int = int_digits;
+        }
+        let mut out = String::new();
+        if is_neg && rounded_units > 0 {
+            out.push(minus_ch);
+        }
+        let map_digit = |c: char| -> char {
+            if zero_ch != '0' && c.is_ascii_digit() {
+                char::from_u32((zero_ch as u32) + ((c as u32) - ('0' as u32))).unwrap_or(c)
+            } else {
+                c
+            }
+        };
+        for c in grouped_int.chars() {
+            out.push(map_digit(c));
+        }
+        if max_frac > 0 {
+            let mut frac_str = alloc::format!("{:0width$}", frac_units, width = max_frac);
+            while frac_str.len() > min_frac && frac_str.ends_with('0') {
+                frac_str.pop();
+            }
+            if !frac_str.is_empty() {
+                out.push(decimal_ch);
+                for c in frac_str.chars() {
+                    out.push(map_digit(c));
+                }
+            }
+        }
+        if multiplier == 100 {
+            out.push(percent_ch);
+        }
+        out
     }
 
     fn resolve_string_for_receiver(&self, dex: &DexPackage, arg_registers: &[usize], arg_values: &[u32]) -> String {
@@ -7486,7 +7927,7 @@ impl DalvikVmState {
                         };
                         if let Ok(mobj) = self.get_object_mut(map_id) {
                             if let ObjectPayload::HashMap(map) = &mut mobj.payload {
-                                map.insert(alloc::format!("{}", key), tag);
+                                map.insert(JavaMapKey::Int(key), tag);
                             }
                         }
                     } else {
@@ -7515,7 +7956,7 @@ impl DalvikVmState {
                                 .ok()
                                 .and_then(|o| match &o.payload {
                                     ObjectPayload::HashMap(map) => {
-                                        map.get(&alloc::format!("{}", key)).copied()
+                                        map.get(&JavaMapKey::Int(key)).copied()
                                     }
                                     _ => None,
                                 })
@@ -7807,6 +8248,26 @@ impl DalvikVmState {
                     self.last_return_string = None;
                     Ok(Some(0))
                 }
+                "setOnTouchListener"
+                | "setOnFocusChangeListener"
+                | "setOnKeyListener"
+                | "setOnEditorActionListener" => {
+                    let fidx = match method_name {
+                        "setOnTouchListener" => FIELD_VIEW_TOUCH_LISTENER,
+                        "setOnFocusChangeListener" => FIELD_VIEW_FOCUS_LISTENER,
+                        "setOnKeyListener" => FIELD_VIEW_KEY_LISTENER,
+                        _ => FIELD_VIEW_EDITOR_ACTION_LISTENER,
+                    };
+                    let listener_id = arg_values.get(1).copied().unwrap_or(0);
+                    if receiver != 0 {
+                        if let Ok(obj) = self.get_object_mut(receiver) {
+                            obj.set_field(fidx, listener_id);
+                        }
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(Some(0))
+                }
                 "getParent"
                 | "getViewTreeObserver"
                 | "findOnBackInvokedDispatcher"
@@ -7821,10 +8282,6 @@ impl DalvikVmState {
                 | "setSaveFromParentEnabled"
                 | "setSaveEnabled"
                 | "saveHierarchyState"
-                | "setOnTouchListener"
-                | "setOnFocusChangeListener"
-                | "setOnKeyListener"
-                | "setOnEditorActionListener"
                 | "removeCallbacks"
                 | "setElevation"
                 | "getElevation"
@@ -12538,7 +12995,7 @@ impl DalvikVmState {
                 "get" => {
                     let receiver = arg_values.first().copied().unwrap_or(0);
                     let tid = self.current_thread_id;
-                    let key = alloc::format!("t:{}", tid);
+                    let key = JavaMapKey::Long(tid as i64);
                     let val = if receiver != 0 {
                         self.get_object(receiver)
                             .ok()
@@ -12558,7 +13015,7 @@ impl DalvikVmState {
                     let receiver = arg_values.first().copied().unwrap_or(0);
                     let val = arg_values.get(1).copied().unwrap_or(0);
                     let tid = self.current_thread_id;
-                    let key = alloc::format!("t:{}", tid);
+                    let key = JavaMapKey::Long(tid as i64);
                     if receiver != 0 {
                         if let Ok(obj) = self.get_object_mut(receiver) {
                             if !matches!(obj.payload, ObjectPayload::HashMap(_)) {
@@ -12576,7 +13033,7 @@ impl DalvikVmState {
                 "remove" => {
                     let receiver = arg_values.first().copied().unwrap_or(0);
                     let tid = self.current_thread_id;
-                    let key = alloc::format!("t:{}", tid);
+                    let key = JavaMapKey::Long(tid as i64);
                     if receiver != 0 {
                         if let Ok(obj) = self.get_object_mut(receiver) {
                             if let ObjectPayload::HashMap(m) = &mut obj.payload {
@@ -15478,9 +15935,15 @@ impl DalvikVmState {
                                     Ok(ObjectPayload::HashMap(src)) => src.clone(),
                                     Ok(ObjectPayload::ArrayMap(entries)) => {
                                         let mut m = BTreeMap::new();
-                                        for (k, ks, v) in entries {
-                                            let key = ks.clone().unwrap_or_else(|| alloc::format!("id_{}", k));
-                                            m.insert(key, *v);
+                                        for (k, ks, v) in entries.clone() {
+                                            let key = if k == 0 {
+                                                JavaMapKey::Null
+                                            } else if let Some(s) = ks {
+                                                JavaMapKey::String(s)
+                                            } else {
+                                                self.resolve_map_key(dex, &[], &[k], 0)
+                                            };
+                                            m.insert(key, v);
                                         }
                                         m
                                     }
@@ -15506,11 +15969,21 @@ impl DalvikVmState {
                         if other_id == 0 {
                             return Err(self.throw_npe(Some("Null source Map in putAll")));
                         }
-                        let entries: Vec<(String, u32)> = match self.get_object(other_id).map(|o| &o.payload) {
+                        let entries: Vec<(JavaMapKey, u32)> = match self.get_object(other_id).map(|o| &o.payload) {
                             Ok(ObjectPayload::HashMap(src)) => src.iter().map(|(k, v)| (k.clone(), *v)).collect(),
                             Ok(ObjectPayload::ArrayMap(arr)) => arr
-                                .iter()
-                                .map(|(k, ks, v)| (ks.clone().unwrap_or_else(|| alloc::format!("id_{}", k)), *v))
+                                .clone()
+                                .into_iter()
+                                .map(|(k, ks, v)| {
+                                    let key = if k == 0 {
+                                        JavaMapKey::Null
+                                    } else if let Some(s) = ks {
+                                        JavaMapKey::String(s)
+                                    } else {
+                                        self.resolve_map_key(dex, &[], &[k], 0)
+                                    };
+                                    (key, v)
+                                })
                                 .collect(),
                             _ => Vec::new(),
                         };
@@ -15539,23 +16012,7 @@ impl DalvikVmState {
                         if receiver_id == 0 {
                             return Err(self.throw_npe(Some("Null HashMap receiver")));
                         }
-                        let key = if arg_values.len() > 1 {
-                            let is_non_string_obj = self.get_object(arg_values[1]).is_ok()
-                                && self.get_string_payload(arg_values[1]).is_none();
-                            if is_non_string_obj {
-                                alloc::format!("id_{}", arg_values[1])
-                            } else {
-                                let shadow = if arg_registers.len() > 1 && arg_registers[1] < self.string_registers.len() {
-                                    self.string_registers[arg_registers[1]].as_deref()
-                                } else {
-                                    None
-                                };
-                                self.resolve_string_arg(dex, arg_values[1], shadow)
-                                    .unwrap_or_else(|| alloc::format!("id_{}", arg_values[1]))
-                            }
-                        } else {
-                            String::new()
-                        };
+                        let key = self.resolve_map_key(dex, arg_registers, arg_values, 1);
                         let val = arg_values.get(2).copied().unwrap_or(0);
                         let prev = if let Ok(obj) = self.get_object_mut(receiver_id) {
                             match &mut obj.payload {
@@ -15579,23 +16036,7 @@ impl DalvikVmState {
                         if receiver_id == 0 {
                             return Err(self.throw_npe(Some("Null HashMap receiver")));
                         }
-                        let key = if arg_values.len() > 1 {
-                            let is_non_string_obj = self.get_object(arg_values[1]).is_ok()
-                                && self.get_string_payload(arg_values[1]).is_none();
-                            if is_non_string_obj {
-                                alloc::format!("id_{}", arg_values[1])
-                            } else {
-                                let shadow = if arg_registers.len() > 1 && arg_registers[1] < self.string_registers.len() {
-                                    self.string_registers[arg_registers[1]].as_deref()
-                                } else {
-                                    None
-                                };
-                                self.resolve_string_arg(dex, arg_values[1], shadow)
-                                    .unwrap_or_else(|| alloc::format!("id_{}", arg_values[1]))
-                            }
-                        } else {
-                            String::new()
-                        };
+                        let key = self.resolve_map_key(dex, arg_registers, arg_values, 1);
                         let val = if let Ok(obj) = self.get_object(receiver_id) {
                             match &obj.payload {
                                 ObjectPayload::HashMap(map) => map.get(&key).copied().unwrap_or(0),
@@ -15660,23 +16101,7 @@ impl DalvikVmState {
                         if receiver_id == 0 {
                             return Err(self.throw_npe(Some("Null HashMap receiver")));
                         }
-                        let key = if arg_values.len() > 1 {
-                            let is_non_string_obj = self.get_object(arg_values[1]).is_ok()
-                                && self.get_string_payload(arg_values[1]).is_none();
-                            if is_non_string_obj {
-                                alloc::format!("id_{}", arg_values[1])
-                            } else {
-                                let shadow = if arg_registers.len() > 1 && arg_registers[1] < self.string_registers.len() {
-                                    self.string_registers[arg_registers[1]].as_deref()
-                                } else {
-                                    None
-                                };
-                                self.resolve_string_arg(dex, arg_values[1], shadow)
-                                    .unwrap_or_else(|| alloc::format!("id_{}", arg_values[1]))
-                            }
-                        } else {
-                            String::new()
-                        };
+                        let key = self.resolve_map_key(dex, arg_registers, arg_values, 1);
                         let prev = if let Ok(obj) = self.get_object_mut(receiver_id) {
                             match &mut obj.payload {
                                 ObjectPayload::HashMap(map) => map.remove(&key).unwrap_or(0),
@@ -15694,23 +16119,7 @@ impl DalvikVmState {
                         if receiver_id == 0 {
                             return Err(self.throw_npe(Some("Null HashMap receiver")));
                         }
-                        let key = if arg_values.len() > 1 {
-                            let is_non_string_obj = self.get_object(arg_values[1]).is_ok()
-                                && self.get_string_payload(arg_values[1]).is_none();
-                            if is_non_string_obj {
-                                alloc::format!("id_{}", arg_values[1])
-                            } else {
-                                let shadow = if arg_registers.len() > 1 && arg_registers[1] < self.string_registers.len() {
-                                    self.string_registers[arg_registers[1]].as_deref()
-                                } else {
-                                    None
-                                };
-                                self.resolve_string_arg(dex, arg_values[1], shadow)
-                                    .unwrap_or_else(|| alloc::format!("id_{}", arg_values[1]))
-                            }
-                        } else {
-                            String::new()
-                        };
+                        let key = self.resolve_map_key(dex, arg_registers, arg_values, 1);
                         let contains = if let Ok(obj) = self.get_object(receiver_id) {
                             match &obj.payload {
                                 ObjectPayload::HashMap(map) => if map.contains_key(&key) { 1 } else { 0 },
@@ -15849,11 +16258,7 @@ impl DalvikVmState {
                         }).unwrap_or_default();
                         let mut key_ids = Vec::with_capacity(raw_keys.len());
                         for k in raw_keys {
-                            if let Some(id) = k.strip_prefix("id_").and_then(|s| s.parse::<u32>().ok()) {
-                                key_ids.push(id);
-                            } else {
-                                key_ids.push(self.allocate_string(&k)?);
-                            }
+                            key_ids.push(self.materialize_map_key(&k)?);
                         }
                         let set_id = self.allocate_object("Ljava/util/HashSet;")?;
                         if let Ok(obj) = self.get_object_mut(set_id) {
@@ -15871,11 +16276,7 @@ impl DalvikVmState {
                         }).unwrap_or_default();
                         let mut entry_ids = Vec::with_capacity(pairs.len());
                         for (k, v) in pairs {
-                            let kid = if let Some(id) = k.strip_prefix("id_").and_then(|s| s.parse::<u32>().ok()) {
-                                id
-                            } else {
-                                self.allocate_string(&k)?
-                            };
+                            let kid = self.materialize_map_key(&k)?;
                             let eid = self.allocate_object("Ljava/util/Map$Entry;")?;
                             if let Ok(eobj) = self.get_object_mut(eid) {
                                 eobj.payload = ObjectPayload::KotlinPair { first: kid, second: v };
@@ -16076,7 +16477,7 @@ impl DalvikVmState {
                             Vec::new()
                         };
                         let map_id = self.allocate_object("Ljava/util/HashMap;")?;
-                        let mut converted: BTreeMap<String, u32> = BTreeMap::new();
+                        let mut converted: BTreeMap<JavaMapKey, u32> = BTreeMap::new();
                         for (k, v) in entries {
                             let val_id = match v {
                                 BundleValue::String(s) => self.allocate_string(&s)?,
@@ -16123,7 +16524,7 @@ impl DalvikVmState {
                                 | BundleValue::Parcelable(_)
                                 | BundleValue::Serializable(_) => 0,
                             };
-                            converted.insert(k, val_id);
+                            converted.insert(JavaMapKey::String(k), val_id);
                         }
                         if let Ok(mo) = self.get_object_mut(map_id) {
                             mo.payload = ObjectPayload::HashMap(converted);
@@ -17511,6 +17912,18 @@ impl DalvikVmState {
                             }
                             elems[d_pos..d_pos + src_slice.len()].copy_from_slice(&src_slice);
                         }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "loadLibrary" | "load" => {
+                        let name = self.resolve_view_string_arg(dex, arg_registers, arg_values, 0);
+                        let clean_name = if method_name == "load" {
+                            name.rsplit('/').next().unwrap_or(&name)
+                        } else {
+                            name.as_str()
+                        };
+                        self.load_native_library(clean_name)?;
                         self.last_return_value = 0;
                         self.last_return_string = None;
                         Ok(0)
@@ -20657,30 +21070,20 @@ impl DalvikVmState {
             },
             "java/text/DecimalFormatSymbols" => match method_name {
                 "getInstance" => {
-                    let obj_id = self.allocate_object("Ljava/text/DecimalFormatSymbols;")?;
-                    if let Ok(obj) = self.get_object_mut(obj_id) {
-                        let mut m = alloc::collections::BTreeMap::new();
-                        m.insert(String::from("decimal"), BundleValue::Int('.' as i32));
-                        m.insert(String::from("grouping"), BundleValue::Int(',' as i32));
-                        m.insert(String::from("zero"), BundleValue::Int('0' as i32));
-                        m.insert(String::from("minus"), BundleValue::Int('-' as i32));
-                        m.insert(String::from("percent"), BundleValue::Int('%' as i32));
-                        obj.payload = ObjectPayload::Bundle(m);
-                    }
+                    let locale_id = arg_values.first().copied().filter(|&id| id != 0);
+                    let obj_id = self.allocate_decimal_format_symbols(locale_id)?;
                     self.last_return_value = obj_id;
                     self.last_return_string = None;
                     Ok(obj_id)
                 }
                 "<init>" => {
                     let receiver = arg_values.first().copied().unwrap_or(0);
-                    if let Ok(obj) = self.get_object_mut(receiver) {
-                        let mut m = alloc::collections::BTreeMap::new();
-                        m.insert(String::from("decimal"), BundleValue::Int('.' as i32));
-                        m.insert(String::from("grouping"), BundleValue::Int(',' as i32));
-                        m.insert(String::from("zero"), BundleValue::Int('0' as i32));
-                        m.insert(String::from("minus"), BundleValue::Int('-' as i32));
-                        m.insert(String::from("percent"), BundleValue::Int('%' as i32));
-                        obj.payload = ObjectPayload::Bundle(m);
+                    let locale_id = arg_values.get(1).copied().filter(|&id| id != 0);
+                    if receiver != 0 {
+                        let m = self.build_decimal_symbols_map(locale_id);
+                        if let Ok(obj) = self.get_object_mut(receiver) {
+                            obj.payload = ObjectPayload::Bundle(m);
+                        }
                     }
                     self.last_return_value = 0;
                     self.last_return_string = None;
@@ -20712,14 +21115,16 @@ impl DalvikVmState {
                     self.last_return_string = None;
                     Ok(val)
                 }
-                "setDecimalSeparator" | "setGroupingSeparator" | "setZeroDigit" | "setMinusSign" => {
+                "setDecimalSeparator" | "setGroupingSeparator" | "setZeroDigit" | "setMinusSign"
+                | "setPercent" => {
                     let receiver = arg_values.first().copied().unwrap_or(0);
                     let ch = arg_values.get(1).copied().unwrap_or('.' as u32) as i32;
                     let key = match method_name {
                         "setDecimalSeparator" => "decimal",
                         "setGroupingSeparator" => "grouping",
                         "setZeroDigit" => "zero",
-                        _ => "minus",
+                        "setMinusSign" => "minus",
+                        _ => "percent",
                     };
                     if let Ok(obj) = self.get_object_mut(receiver) {
                         if let ObjectPayload::Bundle(m) = &mut obj.payload {
@@ -20731,60 +21136,262 @@ impl DalvikVmState {
                     Ok(0)
                 }
                 "getInfinity" | "getNaN" | "getCurrencySymbol" => {
-                    let s = match method_name {
-                        "getInfinity" => "∞",
-                        "getNaN" => "NaN",
-                        _ => "$",
+                    let receiver = arg_values.first().copied().unwrap_or(0);
+                    let (key, default_s) = match method_name {
+                        "getInfinity" => ("infinity", "∞"),
+                        "getNaN" => ("nan", "NaN"),
+                        _ => ("currency", "$"),
                     };
-                    let sid = self.allocate_string(s)?;
+                    let s = self
+                        .get_object(receiver)
+                        .ok()
+                        .and_then(|o| match &o.payload {
+                            ObjectPayload::Bundle(m) => match m.get(key) {
+                                Some(BundleValue::String(v)) => Some(v.clone()),
+                                _ => None,
+                            },
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| String::from(default_s));
+                    let sid = self.allocate_string(&s)?;
                     self.last_return_value = sid;
-                    self.last_return_string = Some(String::from(s));
+                    self.last_return_string = Some(s);
                     Ok(sid)
                 }
-                _ => Err(DalvikVmError::UnsupportedFrameworkApi),
-            },
-            "java/text/DecimalFormat" | "java/text/NumberFormat" => match method_name {
-                "<init>" | "applyPattern" | "setDecimalFormatSymbols" | "setMaximumFractionDigits"
-                | "setMinimumFractionDigits" | "setGroupingUsed" => {
+                "setInfinity" | "setNaN" | "setCurrencySymbol" => {
+                    let receiver = arg_values.first().copied().unwrap_or(0);
+                    let s = self.resolve_view_string_arg(dex, arg_registers, arg_values, 1);
+                    let key = match method_name {
+                        "setInfinity" => "infinity",
+                        "setNaN" => "nan",
+                        _ => "currency",
+                    };
+                    if let Ok(obj) = self.get_object_mut(receiver) {
+                        if let ObjectPayload::Bundle(m) = &mut obj.payload {
+                            m.insert(String::from(key), BundleValue::String(s));
+                        }
+                    }
                     self.last_return_value = 0;
                     self.last_return_string = None;
                     Ok(0)
                 }
-                "getInstance" | "getNumberInstance" => {
-                    let obj_id = self.allocate_object("Ljava/text/DecimalFormat;")?;
-                    self.last_return_value = obj_id;
-                    self.last_return_string = None;
-                    Ok(obj_id)
-                }
-                "getDecimalFormatSymbols" => {
-                    let obj_id = self.allocate_object("Ljava/text/DecimalFormatSymbols;")?;
-                    if let Ok(obj) = self.get_object_mut(obj_id) {
+                _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+            },
+            "java/text/DecimalFormat" | "java/text/NumberFormat" => match method_name {
+                "<init>" => {
+                    let receiver = arg_values.first().copied().unwrap_or(0);
+                    if receiver != 0 {
+                        let sym_id = if arg_values.len() >= 3 && arg_values[2] != 0 {
+                            arg_values[2]
+                        } else {
+                            self.allocate_decimal_format_symbols(None)?
+                        };
                         let mut m = alloc::collections::BTreeMap::new();
-                        m.insert(String::from("decimal"), BundleValue::Int('.' as i32));
-                        m.insert(String::from("grouping"), BundleValue::Int(',' as i32));
-                        m.insert(String::from("zero"), BundleValue::Int('0' as i32));
-                        m.insert(String::from("minus"), BundleValue::Int('-' as i32));
-                        m.insert(String::from("percent"), BundleValue::Int('%' as i32));
+                        m.insert(String::from("symbols_id"), BundleValue::Int(sym_id as i32));
+                        m.insert(String::from("min_frac"), BundleValue::Int(0));
+                        m.insert(String::from("max_frac"), BundleValue::Int(3));
+                        m.insert(String::from("min_int"), BundleValue::Int(1));
+                        m.insert(String::from("grouping_used"), BundleValue::Boolean(true));
+                        m.insert(String::from("grouping_size"), BundleValue::Int(3));
+                        m.insert(String::from("rounding_mode"), BundleValue::Int(6)); // HALF_EVEN
+                        m.insert(String::from("multiplier"), BundleValue::Int(1));
+                        if arg_values.len() >= 2 && arg_values[1] != 0 {
+                            let pat = self.resolve_view_string_arg(dex, arg_registers, arg_values, 1);
+                            Self::apply_decimal_pattern_to_bundle(&pat, &mut m);
+                        }
+                        if let Ok(obj) = self.get_object_mut(receiver) {
+                            obj.payload = ObjectPayload::Bundle(m);
+                        }
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+                "applyPattern" | "applyLocalizedPattern" => {
+                    let receiver = arg_values.first().copied().unwrap_or(0);
+                    let pat = self.resolve_view_string_arg(dex, arg_registers, arg_values, 1);
+                    if let Ok(obj) = self.get_object_mut(receiver) {
+                        if let ObjectPayload::Bundle(m) = &mut obj.payload {
+                            Self::apply_decimal_pattern_to_bundle(&pat, m);
+                        }
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+                "setDecimalFormatSymbols" => {
+                    let receiver = arg_values.first().copied().unwrap_or(0);
+                    let sym_id = arg_values.get(1).copied().unwrap_or(0);
+                    if let Ok(obj) = self.get_object_mut(receiver) {
+                        if let ObjectPayload::Bundle(m) = &mut obj.payload {
+                            m.insert(String::from("symbols_id"), BundleValue::Int(sym_id as i32));
+                        }
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+                "setMaximumFractionDigits" | "setMinimumFractionDigits" | "setMinimumIntegerDigits"
+                | "setGroupingSize" | "setMultiplier" => {
+                    let receiver = arg_values.first().copied().unwrap_or(0);
+                    let val = (arg_values.get(1).copied().unwrap_or(0) as i32).max(0);
+                    let key = match method_name {
+                        "setMaximumFractionDigits" => "max_frac",
+                        "setMinimumFractionDigits" => "min_frac",
+                        "setMinimumIntegerDigits" => "min_int",
+                        "setGroupingSize" => "grouping_size",
+                        _ => "multiplier",
+                    };
+                    if let Ok(obj) = self.get_object_mut(receiver) {
+                        if let ObjectPayload::Bundle(m) = &mut obj.payload {
+                            m.insert(String::from(key), BundleValue::Int(val));
+                        }
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+                "getMaximumFractionDigits" | "getMinimumFractionDigits" | "getMinimumIntegerDigits"
+                | "getGroupingSize" | "getMultiplier" => {
+                    let receiver = arg_values.first().copied().unwrap_or(0);
+                    let (key, def) = match method_name {
+                        "getMaximumFractionDigits" => ("max_frac", 3),
+                        "getMinimumFractionDigits" => ("min_frac", 0),
+                        "getMinimumIntegerDigits" => ("min_int", 1),
+                        "getGroupingSize" => ("grouping_size", 3),
+                        _ => ("multiplier", 1),
+                    };
+                    let val = self
+                        .get_object(receiver)
+                        .ok()
+                        .and_then(|o| match &o.payload {
+                            ObjectPayload::Bundle(m) => match m.get(key) {
+                                Some(BundleValue::Int(v)) => Some(*v as u32),
+                                _ => None,
+                            },
+                            _ => None,
+                        })
+                        .unwrap_or(def);
+                    self.last_return_value = val;
+                    self.last_return_string = None;
+                    Ok(val)
+                }
+                "setGroupingUsed" => {
+                    let receiver = arg_values.first().copied().unwrap_or(0);
+                    let used = arg_values.get(1).copied().unwrap_or(0) != 0;
+                    if let Ok(obj) = self.get_object_mut(receiver) {
+                        if let ObjectPayload::Bundle(m) = &mut obj.payload {
+                            m.insert(String::from("grouping_used"), BundleValue::Boolean(used));
+                        }
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+                "isGroupingUsed" => {
+                    let receiver = arg_values.first().copied().unwrap_or(0);
+                    let used = self
+                        .get_object(receiver)
+                        .ok()
+                        .and_then(|o| match &o.payload {
+                            ObjectPayload::Bundle(m) => match m.get("grouping_used") {
+                                Some(BundleValue::Boolean(b)) => Some(u32::from(*b)),
+                                _ => None,
+                            },
+                            _ => None,
+                        })
+                        .unwrap_or(1);
+                    self.last_return_value = used;
+                    self.last_return_string = None;
+                    Ok(used)
+                }
+                "setRoundingMode" => {
+                    let receiver = arg_values.first().copied().unwrap_or(0);
+                    let mode_id = arg_values.get(1).copied().unwrap_or(0);
+                    let ordinal = self
+                        .get_object(mode_id)
+                        .ok()
+                        .map(|o| o.get_field(0) as i32)
+                        .unwrap_or(6);
+                    if let Ok(obj) = self.get_object_mut(receiver) {
+                        if let ObjectPayload::Bundle(m) = &mut obj.payload {
+                            m.insert(String::from("rounding_mode"), BundleValue::Int(ordinal));
+                        }
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(0)
+                }
+                "getInstance" | "getNumberInstance" | "getIntegerInstance" | "getPercentInstance" => {
+                    let locale_id = arg_values.first().copied().filter(|&id| id != 0);
+                    let sym_id = self.allocate_decimal_format_symbols(locale_id)?;
+                    let obj_id = self.allocate_object("Ljava/text/DecimalFormat;")?;
+                    let mut m = alloc::collections::BTreeMap::new();
+                    m.insert(String::from("symbols_id"), BundleValue::Int(sym_id as i32));
+                    m.insert(String::from("min_frac"), BundleValue::Int(0));
+                    m.insert(
+                        String::from("max_frac"),
+                        BundleValue::Int(if method_name == "getIntegerInstance" { 0 } else { 3 }),
+                    );
+                    m.insert(String::from("min_int"), BundleValue::Int(1));
+                    m.insert(String::from("grouping_used"), BundleValue::Boolean(true));
+                    m.insert(String::from("grouping_size"), BundleValue::Int(3));
+                    m.insert(String::from("rounding_mode"), BundleValue::Int(6));
+                    m.insert(
+                        String::from("multiplier"),
+                        BundleValue::Int(if method_name == "getPercentInstance" { 100 } else { 1 }),
+                    );
+                    if let Ok(obj) = self.get_object_mut(obj_id) {
                         obj.payload = ObjectPayload::Bundle(m);
                     }
                     self.last_return_value = obj_id;
                     self.last_return_string = None;
                     Ok(obj_id)
                 }
+                "getDecimalFormatSymbols" => {
+                    let receiver = arg_values.first().copied().unwrap_or(0);
+                    let existing = self.get_object(receiver).ok().and_then(|o| match &o.payload {
+                        ObjectPayload::Bundle(m) => match m.get("symbols_id") {
+                            Some(BundleValue::Int(id)) if *id > 0 => Some(*id as u32),
+                            _ => None,
+                        },
+                        _ => None,
+                    });
+                    let sym_id = match existing {
+                        Some(id) => id,
+                        None => self.allocate_decimal_format_symbols(None)?,
+                    };
+                    self.last_return_value = sym_id;
+                    self.last_return_string = None;
+                    Ok(sym_id)
+                }
                 "format" => {
+                    let receiver = arg_values.first().copied().unwrap_or(0);
                     let shorty = self.current_invoke_proto.as_deref().unwrap_or("");
                     let s = if shorty.contains('D') {
                         let lo = arg_values.get(1).copied().unwrap_or(0) as u64;
                         let hi = arg_values.get(2).copied().unwrap_or(0) as u64;
                         let v = f64::from_bits((hi << 32) | lo);
-                        alloc::format!("{}", v)
+                        self.format_decimal_f64(receiver, v)
                     } else if shorty.contains('J') {
                         let lo = arg_values.get(1).copied().unwrap_or(0) as u64;
                         let hi = arg_values.get(2).copied().unwrap_or(0) as u64;
                         let v = ((hi << 32) | lo) as i64;
-                        alloc::format!("{}", v)
+                        self.format_decimal_f64(receiver, v as f64)
                     } else {
-                        alloc::format!("{}", arg_values.get(1).copied().unwrap_or(0) as i32)
+                        let arg1 = arg_values.get(1).copied().unwrap_or(0);
+                        let num = if let Ok(o) = self.get_object(arg1) {
+                            match o.payload {
+                                ObjectPayload::BoxedDouble(bits) => f64::from_bits(bits),
+                                ObjectPayload::BoxedFloat(bits) => f32::from_bits(bits) as f64,
+                                ObjectPayload::BoxedLong(v) => v as f64,
+                                ObjectPayload::BoxedInteger(v) => v as f64,
+                                _ => (arg1 as i32) as f64,
+                            }
+                        } else {
+                            (arg1 as i32) as f64
+                        };
+                        self.format_decimal_f64(receiver, num)
                     };
                     let sid = self.allocate_string(&s)?;
                     self.last_return_value = sid;
@@ -23249,28 +23856,59 @@ impl DalvikVmState {
                 }
                 _ => Err(DalvikVmError::UnsupportedFrameworkApi),
             },
-            "android/view/ViewTreeObserver" => match method_name {
-                "addOnDrawListener"
-                | "removeOnDrawListener"
-                | "addOnGlobalLayoutListener"
-                | "removeOnGlobalLayoutListener"
-                | "addOnScrollChangedListener"
-                | "removeOnScrollChangedListener"
-                | "addOnPreDrawListener"
-                | "removeOnPreDrawListener"
-                | "addOnTouchModeChangeListener"
-                | "removeOnTouchModeChangeListener" => {
-                    self.last_return_value = 0;
-                    self.last_return_string = None;
-                    Ok(0)
+            "android/view/ViewTreeObserver" => {
+                let receiver = arg_values.first().copied().unwrap_or(0);
+                match method_name {
+                    "addOnDrawListener"
+                    | "addOnGlobalLayoutListener"
+                    | "addOnScrollChangedListener"
+                    | "addOnPreDrawListener"
+                    | "addOnTouchModeChangeListener" => {
+                        let listener_id = arg_values.get(1).copied().unwrap_or(0);
+                        if receiver != 0 && listener_id != 0 {
+                            if let Ok(obj) = self.get_object_mut(receiver) {
+                                match &mut obj.payload {
+                                    ObjectPayload::ArrayList(list) => {
+                                        if !list.contains(&listener_id) {
+                                            list.push(listener_id);
+                                        }
+                                    }
+                                    _ => {
+                                        obj.payload = ObjectPayload::ArrayList(alloc::vec![listener_id]);
+                                    }
+                                }
+                            }
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "removeOnDrawListener"
+                    | "removeOnGlobalLayoutListener"
+                    | "removeOnScrollChangedListener"
+                    | "removeOnPreDrawListener"
+                    | "removeOnTouchModeChangeListener" => {
+                        let listener_id = arg_values.get(1).copied().unwrap_or(0);
+                        if receiver != 0 && listener_id != 0 {
+                            if let Ok(obj) = self.get_object_mut(receiver) {
+                                if let ObjectPayload::ArrayList(list) = &mut obj.payload {
+                                    list.retain(|&id| id != listener_id);
+                                }
+                            }
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "isAlive" => {
+                        let alive = u32::from(receiver != 0);
+                        self.last_return_value = alive;
+                        self.last_return_string = None;
+                        Ok(alive)
+                    }
+                    _ => Err(DalvikVmError::UnsupportedFrameworkApi),
                 }
-                "isAlive" => {
-                    self.last_return_value = 1;
-                    self.last_return_string = None;
-                    Ok(1)
-                }
-                _ => Err(DalvikVmError::UnsupportedFrameworkApi),
-            },
+            }
             "android/view/View$AccessibilityDelegate" => match method_name {
                 "<init>"
                 | "onInitializeAccessibilityEvent"
@@ -23625,22 +24263,107 @@ impl DalvikVmState {
                     return Err(self.throw_npe(Some("Null Toolbar")));
                 }
                 match method_name {
-                    "<init>" | "setNavigationIcon" | "setNavigationContentDescription"
-                    | "setNavigationOnClickListener" | "setTitle" | "setSubtitle"
-                    | "inflateMenu" | "setOnMenuItemClickListener" | "setOverflowIcon"
-                    | "setLogo" | "setTitleTextColor" | "setSubtitleTextColor" => {
+                    "<init>" => {
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "setTitle" | "setSubtitle" => {
+                        let arg1 = arg_values.get(1).copied().unwrap_or(0);
+                        let is_res_id = matches!(
+                            self.framework_parameter_kinds().as_deref(),
+                            Some([FrameworkParameterKind::Integer])
+                        );
+                        let text = if is_res_id {
+                            self.resolve_resource_string(arg1).unwrap_or_default()
+                        } else if arg1 == 0 {
+                            String::new()
+                        } else {
+                            self.resolve_view_string_arg(dex, arg_registers, arg_values, 1)
+                        };
+                        let sid = self.allocate_string(&text)?;
+                        let fidx = if method_name == "setTitle" { 0xFFA0 } else { 0xFFA1 };
+                        if let Ok(obj) = self.get_object_mut(receiver_id) {
+                            obj.set_field(fidx, sid);
+                        }
                         self.last_return_value = 0;
                         self.last_return_string = None;
                         Ok(0)
                     }
                     "getTitle" | "getSubtitle" => {
-                        let sid = self.allocate_string("")?;
+                        let fidx = if method_name == "getTitle" { 0xFFA0 } else { 0xFFA1 };
+                        let existing = self
+                            .get_object(receiver_id)
+                            .ok()
+                            .map(|o| o.get_field(fidx))
+                            .filter(|&id| id != 0);
+                        let (sid, txt) = if let Some(id) = existing {
+                            (id, self.get_string_payload(id).unwrap_or_default())
+                        } else {
+                            (self.allocate_string("")?, String::new())
+                        };
                         self.last_return_value = sid;
-                        self.last_return_string = Some(String::new());
+                        self.last_return_string = Some(txt);
                         Ok(sid)
                     }
+                    "setNavigationIcon" | "setNavigationContentDescription"
+                    | "setNavigationOnClickListener" | "setOnMenuItemClickListener"
+                    | "setOverflowIcon" | "setLogo" | "setTitleTextColor"
+                    | "setSubtitleTextColor" => {
+                        let fidx = match method_name {
+                            "setNavigationIcon" => 0xFFA2,
+                            "setNavigationContentDescription" => 0xFFA3,
+                            "setNavigationOnClickListener" => 0xFFA4,
+                            "setOnMenuItemClickListener" => 0xFFA5,
+                            "setOverflowIcon" => 0xFFA6,
+                            "setLogo" => 0xFFA7,
+                            "setTitleTextColor" => 0xFFA8,
+                            _ => 0xFFA9,
+                        };
+                        let val = arg_values.get(1).copied().unwrap_or(0);
+                        if let Ok(obj) = self.get_object_mut(receiver_id) {
+                            obj.set_field(fidx, val);
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "getNavigationIcon" | "getNavigationContentDescription" | "getOverflowIcon" => {
+                        let fidx = match method_name {
+                            "getNavigationIcon" => 0xFFA2,
+                            "getNavigationContentDescription" => 0xFFA3,
+                            _ => 0xFFA6,
+                        };
+                        let val = self.get_object(receiver_id).ok().map(|o| o.get_field(fidx)).unwrap_or(0);
+                        self.last_return_value = val;
+                        self.last_return_string = self.get_string_payload(val);
+                        Ok(val)
+                    }
+                    "inflateMenu" => {
+                        let menu_res_id = arg_values.get(1).copied().unwrap_or(0);
+                        if let Ok(obj) = self.get_object_mut(receiver_id) {
+                            obj.set_field(0xFFAA, menu_res_id);
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
                     "getMenu" => {
-                        let menu_id = self.allocate_object("Landroid/view/Menu;")?;
+                        let existing = self
+                            .get_object(receiver_id)
+                            .ok()
+                            .map(|o| o.get_field(0xFFAB))
+                            .filter(|&id| id != 0);
+                        let menu_id = match existing {
+                            Some(id) => id,
+                            None => {
+                                let mid = self.allocate_object("Landroid/view/Menu;")?;
+                                if let Ok(obj) = self.get_object_mut(receiver_id) {
+                                    obj.set_field(0xFFAB, mid);
+                                }
+                                mid
+                            }
+                        };
                         self.last_return_value = menu_id;
                         self.last_return_string = None;
                         Ok(menu_id)
@@ -23885,15 +24608,212 @@ impl DalvikVmState {
                         let listener = arg_values.get(2).copied().unwrap_or(0);
                         if let Ok(o) = self.get_object_mut(receiver) {
                             o.set_field(1, listener);
+                            o.set_field(2, 1); // isLongpressEnabled default true
                         }
                         self.last_return_value = 0;
                         self.last_return_string = None;
                         Ok(0)
                     }
-                    "onTouchEvent" | "setIsLongpressEnabled" | "setOnDoubleTapListener" => {
+                    "setIsLongpressEnabled" => {
+                        let enabled = u32::from(arg_values.get(1).copied().unwrap_or(0) != 0);
+                        if let Ok(o) = self.get_object_mut(receiver) {
+                            o.set_field(2, enabled);
+                        }
                         self.last_return_value = 0;
                         self.last_return_string = None;
                         Ok(0)
+                    }
+                    "isLongpressEnabled" => {
+                        let enabled = self
+                            .get_object(receiver)
+                            .ok()
+                            .map(|o| u32::from(o.get_field(2) != 0))
+                            .unwrap_or(1);
+                        self.last_return_value = enabled;
+                        self.last_return_string = None;
+                        Ok(enabled)
+                    }
+                    "setOnDoubleTapListener" => {
+                        let listener = arg_values.get(1).copied().unwrap_or(0);
+                        if let Ok(o) = self.get_object_mut(receiver) {
+                            o.set_field(3, listener);
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "onTouchEvent" => {
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+                }
+            }
+            "sun/misc/Unsafe" => {
+                let receiver = arg_values.first().copied().unwrap_or(0);
+                if receiver == 0 && method_name != "getUnsafe" {
+                    return Err(self.throw_npe(Some("Null Unsafe receiver")));
+                }
+                match method_name {
+                    "getUnsafe" => {
+                        let u_id = self.allocate_object("Lsun/misc/Unsafe;")?;
+                        self.last_return_value = u_id;
+                        self.last_return_string = None;
+                        Ok(u_id)
+                    }
+                    "objectFieldOffset" => {
+                        let field_id = arg_values.get(1).copied().unwrap_or(0);
+                        let fidx = if field_id != 0 {
+                            match &self.get_object(field_id)?.payload {
+                                ObjectPayload::ReflectField { field_idx: Some(idx), .. } => (*idx as u64) + 1,
+                                ObjectPayload::ReflectField { .. } => 1,
+                                _ => return Err(self.throw_exception("Ljava/lang/IllegalArgumentException;", Some("Invalid Field in objectFieldOffset"))),
+                            }
+                        } else {
+                            return Err(self.throw_npe(Some("Null Field in objectFieldOffset")));
+                        };
+                        self.last_return_value = (fidx & 0xFFFF_FFFF) as u32;
+                        self.last_return_wide_hi = ((fidx >> 32) & 0xFFFF_FFFF) as u32;
+                        self.last_return_string = None;
+                        Ok(self.last_return_value)
+                    }
+                    "arrayBaseOffset" => {
+                        self.last_return_value = 16;
+                        self.last_return_string = None;
+                        Ok(16)
+                    }
+                    "arrayIndexScale" => {
+                        let cls_id = arg_values.get(1).copied().unwrap_or(0);
+                        let desc = self.get_class_descriptor_for_receiver(&[cls_id]);
+                        let scale = if desc == "[J" || desc == "[D" { 8 } else { 4 };
+                        self.last_return_value = scale;
+                        self.last_return_string = None;
+                        Ok(scale)
+                    }
+                    "getInt" | "getIntVolatile" | "getObject" | "getObjectVolatile" => {
+                        let target_id = arg_values.get(1).copied().unwrap_or(0);
+                        if target_id == 0 {
+                            return Err(self.throw_npe(Some("Null target in Unsafe.get")));
+                        }
+                        let offset = (arg_values.get(2).copied().unwrap_or(0) as u64)
+                            | ((arg_values.get(3).copied().unwrap_or(0) as u64) << 32);
+                        let res: Result<u32, (&'static str, &'static str)> = {
+                            let obj = self.get_object(target_id)?;
+                            if let Some(elems) = &obj.array_elements {
+                                if offset < 16 {
+                                    Err(("Ljava/lang/IllegalArgumentException;", "Array offset out of bounds"))
+                                } else {
+                                    let idx = ((offset - 16) / 4) as usize;
+                                    elems.get(idx).copied().ok_or((
+                                        "Ljava/lang/ArrayIndexOutOfBoundsException;",
+                                        "Unsafe array index out of bounds",
+                                    ))
+                                }
+                            } else {
+                                match offset.checked_sub(1).and_then(|v| u16::try_from(v).ok()) {
+                                    Some(fidx) => Ok(obj.get_field(fidx)),
+                                    None => Err(("Ljava/lang/IllegalArgumentException;", "Invalid field offset")),
+                                }
+                            }
+                        };
+                        let val = match res {
+                            Ok(v) => v,
+                            Err((exc, msg)) => return Err(self.throw_exception(exc, Some(msg))),
+                        };
+                        self.last_return_value = val;
+                        self.last_return_string = self.get_string_payload(val);
+                        Ok(val)
+                    }
+                    "putInt" | "putIntVolatile" | "putObject" | "putObjectVolatile" => {
+                        let target_id = arg_values.get(1).copied().unwrap_or(0);
+                        if target_id == 0 {
+                            return Err(self.throw_npe(Some("Null target in Unsafe.put")));
+                        }
+                        let offset = (arg_values.get(2).copied().unwrap_or(0) as u64)
+                            | ((arg_values.get(3).copied().unwrap_or(0) as u64) << 32);
+                        let val = arg_values.get(4).copied().unwrap_or(0);
+                        let res: Result<(), (&'static str, &'static str)> = {
+                            let obj = self.get_object_mut(target_id)?;
+                            if let Some(elems) = &mut obj.array_elements {
+                                if offset < 16 {
+                                    Err(("Ljava/lang/IllegalArgumentException;", "Array offset out of bounds"))
+                                } else {
+                                    let idx = ((offset - 16) / 4) as usize;
+                                    if let Some(slot) = elems.get_mut(idx) {
+                                        *slot = val;
+                                        Ok(())
+                                    } else {
+                                        Err((
+                                            "Ljava/lang/ArrayIndexOutOfBoundsException;",
+                                            "Unsafe array index out of bounds",
+                                        ))
+                                    }
+                                }
+                            } else {
+                                match offset.checked_sub(1).and_then(|v| u16::try_from(v).ok()) {
+                                    Some(fidx) => {
+                                        obj.set_field(fidx, val);
+                                        Ok(())
+                                    }
+                                    None => Err(("Ljava/lang/IllegalArgumentException;", "Invalid field offset")),
+                                }
+                            }
+                        };
+                        if let Err((exc, msg)) = res {
+                            return Err(self.throw_exception(exc, Some(msg)));
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "compareAndSwapInt" | "compareAndSwapObject" => {
+                        let target_id = arg_values.get(1).copied().unwrap_or(0);
+                        if target_id == 0 {
+                            return Err(self.throw_npe(Some("Null target in Unsafe.compareAndSwap")));
+                        }
+                        let offset = (arg_values.get(2).copied().unwrap_or(0) as u64)
+                            | ((arg_values.get(3).copied().unwrap_or(0) as u64) << 32);
+                        let expected = arg_values.get(4).copied().unwrap_or(0);
+                        let update = arg_values.get(5).copied().unwrap_or(0);
+                        let obj = self.get_object_mut(target_id)?;
+                        let swapped = if let Some(elems) = &mut obj.array_elements {
+                            if offset < 16 {
+                                false
+                            } else {
+                                let idx = ((offset - 16) / 4) as usize;
+                                if let Some(slot) = elems.get_mut(idx) {
+                                    if *slot == expected {
+                                        *slot = update;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            }
+                        } else if let Some(fidx) = offset.checked_sub(1).and_then(|v| u16::try_from(v).ok()) {
+                            if obj.get_field(fidx) == expected {
+                                obj.set_field(fidx, update);
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        let res = u32::from(swapped);
+                        self.last_return_value = res;
+                        self.last_return_string = None;
+                        Ok(res)
+                    }
+                    "allocateMemory" | "reallocateMemory" | "freeMemory" | "getByte" | "putByte"
+                    | "getAddress" | "putAddress" | "copyMemory" => {
+                        Err(self.throw_exception(
+                            "Ljava/lang/UnsupportedOperationException;",
+                            Some("Native memory access via sun.misc.Unsafe is disabled in InterOS sandbox"),
+                        ))
                     }
                     _ => Err(DalvikVmError::UnsupportedFrameworkApi),
                 }
@@ -24289,7 +25209,7 @@ impl DalvikVmState {
                         .get_object(receiver_id)
                         .ok()
                         .and_then(|o| match &o.payload {
-                            ObjectPayload::HashMap(map) => map.get(&tag).copied(),
+                            ObjectPayload::HashMap(map) => map.get(&JavaMapKey::String(tag.clone())).copied(),
                             _ => None,
                         })
                         .unwrap_or(0);
@@ -24336,11 +25256,11 @@ impl DalvikVmState {
                     if let Ok(obj) = self.get_object_mut(tx_id) {
                         match &mut obj.payload {
                             ObjectPayload::HashMap(map) => {
-                                map.insert(tag, frag_id);
+                                map.insert(JavaMapKey::String(tag), frag_id);
                             }
                             _ => {
                                 let mut map = BTreeMap::new();
-                                map.insert(tag, frag_id);
+                                map.insert(JavaMapKey::String(tag), frag_id);
                                 obj.payload = ObjectPayload::HashMap(map);
                             }
                         }
@@ -26434,10 +27354,34 @@ impl DalvikVmState {
             })
             .ok_or(DalvikVmError::MethodNotFound)?;
 
+        if method.code_offset == 0 {
+            if let Some(handler) = self
+                .native_handlers
+                .get(&(String::from(class_name), String::from(method_name)))
+                .copied()
+            {
+                let args_copy = self.registers.clone();
+                let res = handler(self, &args_copy)?;
+                self.last_return_value = res;
+                self.last_return_string = None;
+                return Ok(res);
+            }
+            let sym = Self::resolve_jni_symbol_name(class_name, method_name);
+            let has_elf_sym = self
+                .loaded_native_libs
+                .values()
+                .any(|elf| elf.exported_symbols.contains_key(&sym));
+            let msg = if has_elf_sym {
+                alloc::format!("JNI native symbol '{}' resolved in ELF but requires host ABI bridge", sym)
+            } else {
+                alloc::format!("No implementation found for native {}->{}", class_name, method_name)
+            };
+            return Err(self.throw_exception("Ljava/lang/UnsatisfiedLinkError;", Some(&msg)));
+        }
         let Some(code_header_end) = method.code_offset.checked_add(16) else {
             return Err(DalvikVmError::InvalidBytecode);
         };
-        if method.code_offset == 0 || code_header_end > dex.raw.len() {
+        if code_header_end > dex.raw.len() {
             return Err(DalvikVmError::InvalidBytecode);
         }
 
@@ -34057,6 +35001,209 @@ mod tests {
         assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/widget/EditText;", "getSelectionStart", &[0], &[ed]).unwrap(), 5);
         assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/widget/EditText;", "getSelectionEnd", &[0], &[ed]).unwrap(), 5);
         assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/widget/EditText;", "getLayout", &[0], &[ed]).unwrap(), 0);
+    }
+
+    #[test]
+    fn hashmap_type_safe_keys_prevent_string_id_collisions_and_preserve_class_null_and_gc() {
+        let mut vm = DalvikVmState::new();
+        let dex_bytes = create_test_dex("Lorg/interos/Test;", "run", "ok");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+
+        let map = vm.allocate_object("Ljava/util/HashMap;").unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/util/HashMap;", "<init>", &[0], &[map]).unwrap();
+
+        let obj_key = vm.allocate_object("Ljava/lang/Object;").unwrap();
+        let synthetic_str = vm.allocate_string(&alloc::format!("id_{}", obj_key)).unwrap();
+        let v1 = vm.allocate_string("obj-val").unwrap();
+        let v2 = vm.allocate_string("str-val").unwrap();
+        let v_null = vm.allocate_string("null-val").unwrap();
+
+        vm.dispatch_framework_method(&dex, "Ljava/util/HashMap;", "put", &[0, 1, 2], &[map, obj_key, v1]).unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/util/HashMap;", "put", &[0, 1, 2], &[map, synthetic_str, v2]).unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/util/HashMap;", "put", &[0, 1, 2], &[map, 0, v_null]).unwrap();
+
+        assert_eq!(vm.dispatch_framework_method(&dex, "Ljava/util/HashMap;", "size", &[0], &[map]).unwrap(), 3);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Ljava/util/HashMap;", "get", &[0, 1], &[map, obj_key]).unwrap(), v1);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Ljava/util/HashMap;", "get", &[0, 1], &[map, synthetic_str]).unwrap(), v2);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Ljava/util/HashMap;", "get", &[0, 1], &[map, 0]).unwrap(), v_null);
+
+        // Class key must materialize as a Class object in entrySet(), never a String.
+        let cls_key = vm.get_or_alloc_class_object("Ljava/lang/Integer;").unwrap();
+        let cls_map = vm.allocate_object("Ljava/util/HashMap;").unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/util/HashMap;", "<init>", &[0], &[cls_map]).unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/util/HashMap;", "put", &[0, 1, 2], &[cls_map, cls_key, v1]).unwrap();
+        let eset = vm.dispatch_framework_method(&dex, "Ljava/util/HashMap;", "entrySet", &[0], &[cls_map]).unwrap();
+        let iter = vm.dispatch_framework_method(&dex, "Ljava/util/Set;", "iterator", &[0], &[eset]).unwrap();
+        let entry = vm.dispatch_framework_method(&dex, "Ljava/util/Iterator;", "next", &[0], &[iter]).unwrap();
+        let got_key = vm.dispatch_framework_method(&dex, "Ljava/util/Map$Entry;", "getKey", &[0], &[entry]).unwrap();
+        assert_eq!(vm.get_object(got_key).unwrap().class_descriptor, "Ljava/lang/Class;");
+
+        // BoxedInteger key equality by value, and GC retention of Object key.
+        let i1 = vm.allocate_object("Ljava/lang/Integer;").unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/lang/Integer;", "<init>", &[0, 1], &[i1, 42]).unwrap();
+        let i2 = vm.allocate_object("Ljava/lang/Integer;").unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/lang/Integer;", "<init>", &[0, 1], &[i2, 42]).unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/util/HashMap;", "put", &[0, 1, 2], &[map, i1, v1]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Ljava/util/HashMap;", "get", &[0, 1], &[map, i2]).unwrap(), v1);
+
+        vm.registers[0] = map;
+        vm.gc_mark_and_sweep();
+        assert!(vm.get_object(obj_key).is_ok(), "GC must retain Object keys referenced by HashMap");
+    }
+
+    #[test]
+    fn decimal_format_and_symbols_respect_patterns_fraction_digits_grouping_and_locale() {
+        let mut vm = DalvikVmState::new();
+        let dex_bytes = create_test_dex("Lorg/interos/Test;", "run", "ok");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+
+        let df = vm.allocate_object("Ljava/text/DecimalFormat;").unwrap();
+        let pat = vm.allocate_string("#,##0.00").unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/text/DecimalFormat;", "<init>", &[0, 1], &[df, pat]).unwrap();
+
+        let bits = 1234.5f64.to_bits();
+        vm.current_invoke_proto = Some(String::from("LD"));
+        let sid = vm.dispatch_framework_method(
+            &dex,
+            "Ljava/text/DecimalFormat;",
+            "format",
+            &[0, 1, 2],
+            &[df, (bits & 0xFFFF_FFFF) as u32, (bits >> 32) as u32],
+        ).unwrap();
+        assert_eq!(vm.get_string_payload(sid).as_deref(), Some("1,234.50"));
+
+        // Disable grouping and change max fraction digits to 1.
+        vm.dispatch_framework_method(&dex, "Ljava/text/DecimalFormat;", "setGroupingUsed", &[0, 1], &[df, 0]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Ljava/text/DecimalFormat;", "isGroupingUsed", &[0], &[df]).unwrap(), 0);
+        vm.dispatch_framework_method(&dex, "Ljava/text/DecimalFormat;", "setMaximumFractionDigits", &[0, 1], &[df, 1]).unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/text/DecimalFormat;", "setMinimumFractionDigits", &[0, 1], &[df, 0]).unwrap();
+        let bits2 = 1234.56f64.to_bits();
+        vm.current_invoke_proto = Some(String::from("LD"));
+        let sid2 = vm.dispatch_framework_method(
+            &dex,
+            "Ljava/text/DecimalFormat;",
+            "format",
+            &[0, 1, 2],
+            &[df, (bits2 & 0xFFFF_FFFF) as u32, (bits2 >> 32) as u32],
+        ).unwrap();
+        assert_eq!(vm.get_string_payload(sid2).as_deref(), Some("1234.6"));
+
+        // Locale-specific symbols (de -> ',' decimal, '.' grouping).
+        let loc_de = vm.allocate_object("Ljava/util/Locale;").unwrap();
+        let de_s = vm.allocate_string("de").unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/util/Locale;", "<init>", &[0, 1], &[loc_de, de_s]).unwrap();
+        let sym_de = vm.dispatch_framework_method(&dex, "Ljava/text/DecimalFormatSymbols;", "getInstance", &[0], &[loc_de]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Ljava/text/DecimalFormatSymbols;", "getDecimalSeparator", &[0], &[sym_de]).unwrap(), ',' as u32);
+        vm.dispatch_framework_method(&dex, "Ljava/text/DecimalFormat;", "setDecimalFormatSymbols", &[0, 1], &[df, sym_de]).unwrap();
+        let sid3 = vm.dispatch_framework_method(
+            &dex,
+            "Ljava/text/DecimalFormat;",
+            "format",
+            &[0, 1, 2],
+            &[df, (bits2 & 0xFFFF_FFFF) as u32, (bits2 >> 32) as u32],
+        ).unwrap();
+        assert_eq!(vm.get_string_payload(sid3).as_deref(), Some("1234,6"));
+    }
+
+    #[test]
+    fn toolbar_persists_title_navigation_icon_and_cached_menu() {
+        let mut vm = DalvikVmState::new();
+        let dex_bytes = create_test_dex("Lorg/interos/Test;", "run", "ok");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+
+        let tb = vm.allocate_object("Landroid/widget/Toolbar;").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/Toolbar;", "<init>", &[0], &[tb]).unwrap();
+        let title = vm.allocate_string("Tuner").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/Toolbar;", "setTitle", &[0, 1], &[tb, title]).unwrap();
+        let got_title = vm.dispatch_framework_method(&dex, "Landroid/widget/Toolbar;", "getTitle", &[0], &[tb]).unwrap();
+        assert_eq!(vm.get_string_payload(got_title).as_deref(), Some("Tuner"));
+
+        vm.dispatch_framework_method(&dex, "Landroid/widget/Toolbar;", "setNavigationIcon", &[0, 1], &[tb, 0x7f04_0019]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/widget/Toolbar;", "getNavigationIcon", &[0], &[tb]).unwrap(), 0x7f04_0019);
+
+        let m1 = vm.dispatch_framework_method(&dex, "Landroid/widget/Toolbar;", "getMenu", &[0], &[tb]).unwrap();
+        let m2 = vm.dispatch_framework_method(&dex, "Landroid/widget/Toolbar;", "getMenu", &[0], &[tb]).unwrap();
+        assert_ne!(m1, 0);
+        assert_eq!(m1, m2);
+    }
+
+    #[test]
+    fn unsafe_allows_validated_vm_fields_and_arrays_and_rejects_raw_native_memory() {
+        let mut vm = DalvikVmState::new();
+        let dex_bytes = create_test_dex("Lorg/interos/Test;", "run", "ok");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+
+        let unsafe_id = vm.dispatch_framework_method(&dex, "Lsun/misc/Unsafe;", "getUnsafe", &[], &[]).unwrap();
+        let arr_id = vm.allocate_array("[I", 4).unwrap();
+        let base = vm.dispatch_framework_method(&dex, "Lsun/misc/Unsafe;", "arrayBaseOffset", &[0, 1], &[unsafe_id, 0]).unwrap();
+        assert_eq!(base, 16);
+
+        // putInt + getInt + compareAndSwapInt on element 2 (offset = 16 + 2*4 = 24)
+        vm.dispatch_framework_method(&dex, "Lsun/misc/Unsafe;", "putInt", &[0, 1, 2, 3, 4], &[unsafe_id, arr_id, 24, 0, 77]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Lsun/misc/Unsafe;", "getInt", &[0, 1, 2, 3], &[unsafe_id, arr_id, 24, 0]).unwrap(), 77);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Lsun/misc/Unsafe;", "compareAndSwapInt", &[0, 1, 2, 3, 4, 5], &[unsafe_id, arr_id, 24, 0, 77, 99]).unwrap(), 1);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Lsun/misc/Unsafe;", "getInt", &[0, 1, 2, 3], &[unsafe_id, arr_id, 24, 0]).unwrap(), 99);
+
+        // Out-of-bounds array access must throw ArrayIndexOutOfBoundsException.
+        let oob = vm.dispatch_framework_method(&dex, "Lsun/misc/Unsafe;", "getInt", &[0, 1, 2, 3], &[unsafe_id, arr_id, 64, 0]);
+        assert!(matches!(oob, Err(DalvikVmError::UnhandledException(id)) if vm.describe_exception(id).unwrap().0 == "Ljava/lang/ArrayIndexOutOfBoundsException;"));
+
+        // Raw native memory allocation must be rejected.
+        let raw_err = vm.dispatch_framework_method(&dex, "Lsun/misc/Unsafe;", "allocateMemory", &[0, 1, 2], &[unsafe_id, 64, 0]);
+        assert!(matches!(raw_err, Err(DalvikVmError::UnhandledException(id)) if vm.describe_exception(id).unwrap().0 == "Ljava/lang/UnsupportedOperationException;"));
+    }
+
+    #[test]
+    fn system_load_library_elf_relocation_jni_symbol_mangling_and_unload() {
+        let mut vm = DalvikVmState::new();
+        let dex_bytes = create_test_dex("Lorg/interos/Test;", "run", "ok");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+
+        // Missing library must throw UnsatisfiedLinkError.
+        let missing = vm.allocate_string("missing_lib").unwrap();
+        let err = vm.dispatch_framework_method(&dex, "Ljava/lang/System;", "loadLibrary", &[0], &[missing]);
+        assert!(matches!(err, Err(DalvikVmError::UnhandledException(id)) if vm.describe_exception(id).unwrap().0 == "Ljava/lang/UnsatisfiedLinkError;"));
+
+        // Standard JNI symbol mangling.
+        assert_eq!(
+            DalvikVmState::resolve_jni_symbol_name("Lorg/interos/my_pkg/Test;", "native_add"),
+            "Java_org_interos_my_1pkg_Test_native_1add"
+        );
+
+        // Minimal valid 64-bit ET_DYN EM_X86_64 ELF with 1 PT_LOAD RX segment.
+        let mut elf = alloc::vec![0u8; 128];
+        elf[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        elf[4] = 2; // ELFCLASS64
+        elf[5] = 1; // ELFDATA2LSB
+        elf[6] = 1; // EV_CURRENT
+        elf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        elf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        elf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+        // PT_LOAD (1), PF_R | PF_X (5)
+        elf[64..68].copy_from_slice(&1u32.to_le_bytes());
+        elf[68..72].copy_from_slice(&5u32.to_le_bytes());
+        elf[72..80].copy_from_slice(&0u64.to_le_bytes()); // p_offset
+        elf[80..88].copy_from_slice(&0u64.to_le_bytes()); // p_vaddr
+        elf[96..104].copy_from_slice(&128u64.to_le_bytes()); // p_filesz
+        elf[104..112].copy_from_slice(&128u64.to_le_bytes()); // p_memsz
+        elf[112..120].copy_from_slice(&0x1000u64.to_le_bytes()); // p_align
+
+        vm.register_native_library("testjni", elf);
+        let lib_str = vm.allocate_string("testjni").unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/lang/System;", "loadLibrary", &[0], &[lib_str]).unwrap();
+        assert!(vm.loaded_native_libs.contains_key("libtestjni.so"));
+
+        // Safe native handler registration & unloading.
+        fn add_handler(_vm: &mut DalvikVmState, args: &[u32]) -> Result<u32, DalvikVmError> {
+            Ok(args.first().copied().unwrap_or(0).wrapping_add(args.get(1).copied().unwrap_or(0)))
+        }
+        vm.register_native_handler("Lorg/interos/Test;", "nativeAdd", add_handler);
+        assert!(vm.unload_native_library("testjni"));
+        assert!(!vm.loaded_native_libs.contains_key("libtestjni.so"));
     }
 }
 
