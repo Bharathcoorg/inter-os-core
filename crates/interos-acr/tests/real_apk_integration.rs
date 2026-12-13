@@ -1657,3 +1657,81 @@ fn editor_real_apk_host_probe() {
     let app = manager.apps.get(&101).unwrap();
     assert!(app.root_view.is_some(), "Editor must inflate its layout root view");
 }
+
+#[test]
+fn corpus_apks_host_probe() {
+    for (idx, (filename, activity_opt)) in [
+        ("org.billthefarmer.tuner_158.apk", None),
+        ("com.darkempire78.opencalculator_53.apk", Some("Lcom/darkempire78/opencalculator/activities/MainActivity;")),
+        ("com.bnyro.translate_57.apk", Some("Lcom/bnyro/translate/ui/MainActivity;")),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let apk_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("apk_corpus")
+            .join(filename);
+        if !apk_path.exists() {
+            eprintln!("skipping corpus probe {}: not present", filename);
+            continue;
+        }
+        let bytes = std::fs::read(&apk_path).unwrap();
+        let apk = ApkPackage::parse(&bytes).unwrap();
+        let resolved_activity = match activity_opt {
+            Some(a) => a.to_string(),
+            None => {
+                let raw = apk.manifest.activities.first().map(|a| a.name.as_str()).unwrap_or("");
+                if raw.starts_with('L') && raw.ends_with(';') {
+                    raw.to_string()
+                } else {
+                    format!("L{};", raw.replace('.', "/"))
+                }
+            }
+        };
+        let dex = interos_android_format::dex::DexPackage::parse(&apk.classes_dex).unwrap();
+        let secondary_dex: Vec<_> = apk
+            .secondary_dex
+            .iter()
+            .map(|b| interos_android_format::dex::DexPackage::parse(b).unwrap())
+            .collect();
+        let resources = interos_acr::manager::extract_apk_runtime_resources(&bytes).unwrap();
+        let pid = 300 + idx as u32;
+        let uid = 10200 + idx as u32;
+        let mut instance = interos_acr::manager::AcrAppInstance::new_with_uid(
+            uid,
+            pid as u64,
+            uid,
+            &apk.manifest.package_name,
+            apk.manifest.target_sdk,
+            2,
+            64 * 1024 * 1024,
+            apk.classes_dex.clone(),
+        );
+        instance.attach_runtime_resources(resources);
+        instance.vm.set_package_name(&apk.manifest.package_name);
+        if let Some(table) = apk.resource_table.clone() {
+            instance.vm.set_resource_table(table.clone());
+            instance.resource_table = Some(table);
+        }
+        instance.parsed_dex = Some(dex);
+        instance.secondary_dex = secondary_dex;
+        instance.bind_storage_context();
+        let mut manager = AcrManager::new();
+        manager.apps.insert(pid, instance);
+        let res = manager.run_managed_activity_lifecycle(pid, &resolved_activity);
+        let app = manager.apps.get(&pid).unwrap();
+        let exc = app.vm.pending_exception.and_then(|id| app.vm.describe_exception(id));
+        eprintln!(
+            "CORPUS {} ({}) => {:?} | exc={:?} | unsupported={:?} | trace={:?}",
+            filename,
+            apk.manifest.package_name,
+            res,
+            exc,
+            app.vm.last_unsupported_api(),
+            app.vm.last_exception_trace()
+        );
+    }
+}
