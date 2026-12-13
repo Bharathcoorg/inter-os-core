@@ -1486,6 +1486,7 @@ pub enum JavaMapKey {
     Double(u64),
     Class(String),
     Object(u32),
+    Custom { hash: u32, obj_id: u32 },
 }
 
 impl JavaMapKey {
@@ -5127,7 +5128,7 @@ impl DalvikVmState {
                     }
                     ObjectPayload::HashMap(map) => {
                         for (k, val) in map {
-                            if let JavaMapKey::Object(kid) = k {
+                            if let JavaMapKey::Object(kid) | JavaMapKey::Custom { obj_id: kid, .. } = k {
                                 if *kid > 0 && *kid < self.next_object_id && marked.insert(*kid) {
                                     queue.push(*kid);
                                 }
@@ -5651,6 +5652,125 @@ impl DalvikVmState {
         None
     }
 
+    fn builtin_objects_equal(&self, a: u32, b: u32) -> bool {
+        if a == b {
+            return true;
+        }
+        let (Ok(oa), Ok(ob)) = (self.get_object(a), self.get_object(b)) else {
+            return false;
+        };
+        match (&oa.payload, &ob.payload) {
+            (ObjectPayload::String(s1), ObjectPayload::String(s2)) => s1 == s2,
+            (ObjectPayload::BoxedBoolean(x), ObjectPayload::BoxedBoolean(y)) => x == y,
+            (ObjectPayload::BoxedInteger(x), ObjectPayload::BoxedInteger(y)) => x == y,
+            (ObjectPayload::BoxedLong(x), ObjectPayload::BoxedLong(y)) => x == y,
+            (ObjectPayload::BoxedFloat(x), ObjectPayload::BoxedFloat(y)) => x == y,
+            (ObjectPayload::BoxedDouble(x), ObjectPayload::BoxedDouble(y)) => x == y,
+            (ObjectPayload::Class { descriptor: d1 }, ObjectPayload::Class { descriptor: d2 }) => d1 == d2,
+            (
+                ObjectPayload::Locale { language: l1, country: c1, variant: v1 },
+                ObjectPayload::Locale { language: l2, country: c2, variant: v2 },
+            ) => l1 == l2 && c1 == c2 && v1 == v2,
+            _ => false,
+        }
+    }
+
+    fn builtin_object_hash_code(&self, id: u32) -> u32 {
+        let Ok(obj) = self.get_object(id) else {
+            return id;
+        };
+        match &obj.payload {
+            ObjectPayload::String(s) => java_string_hash_code(s),
+            ObjectPayload::BoxedBoolean(b) => if *b { 1231 } else { 1237 },
+            ObjectPayload::BoxedInteger(i) => *i as u32,
+            ObjectPayload::BoxedLong(l) => ((*l as u64) ^ ((*l as u64) >> 32)) as u32,
+            ObjectPayload::BoxedFloat(f) => *f,
+            ObjectPayload::BoxedDouble(d) => (*d ^ (*d >> 32)) as u32,
+            ObjectPayload::Class { descriptor } => java_string_hash_code(descriptor),
+            ObjectPayload::Locale { language, country, variant } => {
+                java_string_hash_code(&alloc::format!("{}_{}_{}", language, country, variant))
+            }
+            _ => id,
+        }
+    }
+
+    fn has_dex_method(&self, dex: &DexPackage, class_name: &str, method_name: &str, proto: &str) -> bool {
+        let mut curr = String::from(class_name);
+        for _ in 0..16 {
+            if curr == "Ljava/lang/Object;" {
+                break;
+            }
+            if Self::find_method_in_dex(dex, &curr, method_name, proto, None, None, false, false).is_some()
+                || self.secondary_dexes.iter().any(|sd| {
+                    Self::find_method_in_dex(sd, &curr, method_name, proto, None, None, false, false).is_some()
+                })
+            {
+                return true;
+            }
+            if let Some(sup) = self.find_superclass_across_dexes(dex, &curr) {
+                if sup != curr {
+                    curr = sup;
+                    continue;
+                }
+            }
+            break;
+        }
+        false
+    }
+
+    fn java_objects_equal<'h>(
+        &mut self,
+        dex: &DexPackage,
+        a: u32,
+        b: u32,
+        mut host: Option<&mut (dyn ComponentHost + 'h)>,
+    ) -> Result<bool, DalvikVmError> {
+        if a == b {
+            return Ok(true);
+        }
+        if a == 0 || b == 0 {
+            return Ok(false);
+        }
+        if let Ok(cls) = self.get_object(a).map(|o| o.class_descriptor.clone()) {
+            if self.has_dex_method(dex, &cls, "equals", "ZL") {
+                let res = self.invoke_method_with_host_proto_and_args(
+                    dex,
+                    &cls,
+                    "equals",
+                    Some("ZL"),
+                    host.as_deref_mut(),
+                    &[a, b],
+                )?;
+                return Ok(res != 0);
+            }
+        }
+        Ok(self.builtin_objects_equal(a, b))
+    }
+
+    fn java_object_hash_code<'h>(
+        &mut self,
+        dex: &DexPackage,
+        id: u32,
+        mut host: Option<&mut (dyn ComponentHost + 'h)>,
+    ) -> Result<u32, DalvikVmError> {
+        if id == 0 {
+            return Ok(0);
+        }
+        if let Ok(cls) = self.get_object(id).map(|o| o.class_descriptor.clone()) {
+            if self.has_dex_method(dex, &cls, "hashCode", "I") {
+                return self.invoke_method_with_host_proto_and_args(
+                    dex,
+                    &cls,
+                    "hashCode",
+                    Some("I"),
+                    host.as_deref_mut(),
+                    &[id],
+                );
+            }
+        }
+        Ok(self.builtin_object_hash_code(id))
+    }
+
     fn resolve_map_key(
         &self,
         dex: &DexPackage,
@@ -5727,8 +5847,53 @@ impl DalvikVmState {
                 Ok(id)
             }
             JavaMapKey::Class(desc) => self.get_or_alloc_class_object(desc),
-            JavaMapKey::Object(id) => Ok(*id),
+            JavaMapKey::Object(id) | JavaMapKey::Custom { obj_id: id, .. } => Ok(*id),
         }
+    }
+
+    fn resolve_hashmap_key_with_custom<'h>(
+        &mut self,
+        dex: &DexPackage,
+        receiver_id: u32,
+        arg_registers: &[usize],
+        arg_values: &[u32],
+        arg_idx: usize,
+        mut host: Option<&mut (dyn ComponentHost + 'h)>,
+    ) -> Result<JavaMapKey, DalvikVmError> {
+        let base = self.resolve_map_key(dex, arg_registers, arg_values, arg_idx);
+        let JavaMapKey::Object(id) = base else {
+            return Ok(base);
+        };
+        let Ok(cls) = self.get_object(id).map(|o| o.class_descriptor.clone()) else {
+            return Ok(base);
+        };
+        let has_eq = self.has_dex_method(dex, &cls, "equals", "ZL");
+        let has_hc = self.has_dex_method(dex, &cls, "hashCode", "I");
+        if !has_eq && !has_hc {
+            return Ok(base);
+        }
+        let h = self.java_object_hash_code(dex, id, host.as_deref_mut())?;
+        let candidates: Vec<(u32, u32)> = self
+            .get_object(receiver_id)
+            .ok()
+            .and_then(|o| match &o.payload {
+                ObjectPayload::HashMap(map) => Some(
+                    map.keys()
+                        .filter_map(|k| match k {
+                            JavaMapKey::Custom { hash, obj_id } if *hash == h => Some((*hash, *obj_id)),
+                            _ => None,
+                        })
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .unwrap_or_default();
+        for (ch, existing_id) in candidates {
+            if self.java_objects_equal(dex, existing_id, id, host.as_deref_mut())? {
+                return Ok(JavaMapKey::Custom { hash: ch, obj_id: existing_id });
+            }
+        }
+        Ok(JavaMapKey::Custom { hash: h, obj_id: id })
     }
 
     fn build_decimal_symbols_map(
@@ -12126,24 +12291,28 @@ impl DalvikVmState {
                         self.monitor_notify(receiver_id, true)
                     }
                     "equals" => {
-                        let a = arg_values.get(0).copied().unwrap_or(0);
+                        let a = arg_values.first().copied().unwrap_or(0);
+                        if a == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in Object.equals")));
+                        }
                         let b = arg_values.get(1).copied().unwrap_or(0);
-                        let eq = if a == b { 1 } else { 0 };
+                        let eq = if a == b {
+                            1
+                        } else if b == 0 {
+                            0
+                        } else {
+                            u32::from(self.builtin_objects_equal(a, b))
+                        };
                         self.last_return_value = eq;
                         self.last_return_string = None;
                         Ok(eq)
                     }
                     "hashCode" => {
                         let a = arg_values.first().copied().unwrap_or(0);
-                        let hash = if let Ok(obj) = self.get_object(a) {
-                            if let ObjectPayload::String(ref s) = obj.payload {
-                                java_string_hash_code(s)
-                            } else {
-                                a
-                            }
-                        } else {
-                            a
-                        };
+                        if a == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in Object.hashCode")));
+                        }
+                        let hash = self.builtin_object_hash_code(a);
                         self.last_return_value = hash;
                         self.last_return_string = None;
                         Ok(hash)
@@ -16012,7 +16181,7 @@ impl DalvikVmState {
                         if receiver_id == 0 {
                             return Err(self.throw_npe(Some("Null HashMap receiver")));
                         }
-                        let key = self.resolve_map_key(dex, arg_registers, arg_values, 1);
+                        let key = self.resolve_hashmap_key_with_custom(dex, receiver_id, arg_registers, arg_values, 1, host)?;
                         let val = arg_values.get(2).copied().unwrap_or(0);
                         let prev = if let Ok(obj) = self.get_object_mut(receiver_id) {
                             match &mut obj.payload {
@@ -16036,7 +16205,7 @@ impl DalvikVmState {
                         if receiver_id == 0 {
                             return Err(self.throw_npe(Some("Null HashMap receiver")));
                         }
-                        let key = self.resolve_map_key(dex, arg_registers, arg_values, 1);
+                        let key = self.resolve_hashmap_key_with_custom(dex, receiver_id, arg_registers, arg_values, 1, host)?;
                         let val = if let Ok(obj) = self.get_object(receiver_id) {
                             match &obj.payload {
                                 ObjectPayload::HashMap(map) => map.get(&key).copied().unwrap_or(0),
@@ -16101,7 +16270,7 @@ impl DalvikVmState {
                         if receiver_id == 0 {
                             return Err(self.throw_npe(Some("Null HashMap receiver")));
                         }
-                        let key = self.resolve_map_key(dex, arg_registers, arg_values, 1);
+                        let key = self.resolve_hashmap_key_with_custom(dex, receiver_id, arg_registers, arg_values, 1, host)?;
                         let prev = if let Ok(obj) = self.get_object_mut(receiver_id) {
                             match &mut obj.payload {
                                 ObjectPayload::HashMap(map) => map.remove(&key).unwrap_or(0),
@@ -16119,7 +16288,7 @@ impl DalvikVmState {
                         if receiver_id == 0 {
                             return Err(self.throw_npe(Some("Null HashMap receiver")));
                         }
-                        let key = self.resolve_map_key(dex, arg_registers, arg_values, 1);
+                        let key = self.resolve_hashmap_key_with_custom(dex, receiver_id, arg_registers, arg_values, 1, host)?;
                         let contains = if let Ok(obj) = self.get_object(receiver_id) {
                             match &obj.payload {
                                 ObjectPayload::HashMap(map) => if map.contains_key(&key) { 1 } else { 0 },
@@ -35204,6 +35373,28 @@ mod tests {
         vm.register_native_handler("Lorg/interos/Test;", "nativeAdd", add_handler);
         assert!(vm.unload_native_library("testjni"));
         assert!(!vm.loaded_native_libs.contains_key("libtestjni.so"));
+    }
+
+    #[test]
+    fn object_equals_hashcode_and_hashmap_collision_semantics() {
+        let mut vm = DalvikVmState::new();
+        let dex_bytes = create_test_dex("Lorg/interos/Test;", "run", "ok");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+
+        // BoxedInteger equals & hashCode by value.
+        let i1 = vm.allocate_object("Ljava/lang/Integer;").unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/lang/Integer;", "<init>", &[0, 1], &[i1, 123]).unwrap();
+        let i2 = vm.allocate_object("Ljava/lang/Integer;").unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/lang/Integer;", "<init>", &[0, 1], &[i2, 123]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Ljava/lang/Object;", "equals", &[0, 1], &[i1, i2]).unwrap(), 1);
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/lang/Object;", "hashCode", &[0], &[i1]).unwrap(),
+            vm.dispatch_framework_method(&dex, "Ljava/lang/Object;", "hashCode", &[0], &[i2]).unwrap()
+        );
+
+        // Null receiver in Object.equals must throw NullPointerException.
+        let err = vm.dispatch_framework_method(&dex, "Ljava/lang/Object;", "equals", &[0, 1], &[0, i1]);
+        assert!(matches!(err, Err(DalvikVmError::UnhandledException(id)) if vm.describe_exception(id).unwrap().0 == "Ljava/lang/NullPointerException;"));
     }
 }
 

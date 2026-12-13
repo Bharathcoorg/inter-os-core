@@ -367,6 +367,138 @@ impl<'a> ZipArchive<'a> {
         }
         Ok(())
     }
+
+    /// Returns the central-directory entries for direct `.so` children under
+    /// `lib/<abi>/` in archive order, paired with their library filename
+    /// (e.g., `"libtest.so"`).
+    pub fn native_library_entries_for_abi<'b>(
+        &'b self,
+        abi: NativeAbi,
+    ) -> Vec<(&'b ZipFileEntry, &'b str)> {
+        let dir = abi.dir_name();
+        let mut matched = Vec::new();
+        for entry in &self.entries {
+            let Some(rest) = entry.name.strip_prefix("lib/") else {
+                continue;
+            };
+            let Some(abi_rest) = rest.strip_prefix(dir) else {
+                continue;
+            };
+            let Some(lib_name) = abi_rest.strip_prefix('/') else {
+                continue;
+            };
+            if lib_name.is_empty()
+                || !lib_name.ends_with(".so")
+                || lib_name.contains('/')
+                || lib_name.contains('\\')
+                || lib_name.contains("..")
+                || lib_name.contains('\0')
+            {
+                continue;
+            }
+            matched.push((entry, lib_name));
+        }
+        matched
+    }
+
+    /// Extracts ABI-matched `lib/<abi>/*.so` members under strict per-member
+    /// and aggregate byte budgets.
+    pub fn extract_native_libraries_with_limits(
+        &self,
+        abi: NativeAbi,
+        max_files: usize,
+        max_member_bytes: usize,
+        max_total_bytes: usize,
+    ) -> Result<BTreeMap<String, Vec<u8>>, ApkError> {
+        let matched = self.native_library_entries_for_abi(abi);
+        if matched.len() > max_files {
+            return Err(ApkError::MemberTooLarge {
+                bytes: matched.len(),
+                limit: max_files,
+            });
+        }
+        let mut declared_total = 0usize;
+        for (entry, _) in &matched {
+            let declared = entry.uncompressed_size as usize;
+            if declared > max_member_bytes {
+                return Err(ApkError::MemberTooLarge {
+                    bytes: declared,
+                    limit: max_member_bytes,
+                });
+            }
+            declared_total = declared_total
+                .checked_add(declared)
+                .ok_or(ApkError::MemberTooLarge {
+                    bytes: usize::MAX,
+                    limit: max_total_bytes,
+                })?;
+            if declared_total > max_total_bytes {
+                return Err(ApkError::MemberTooLarge {
+                    bytes: declared_total,
+                    limit: max_total_bytes,
+                });
+            }
+        }
+
+        let mut libs = BTreeMap::new();
+        let mut total_bytes = 0usize;
+        for (entry, lib_name) in matched {
+            let bytes = self.extract_file_with_limit(&entry.name, max_member_bytes)?;
+            if bytes.len() > max_member_bytes {
+                return Err(ApkError::MemberTooLarge {
+                    bytes: bytes.len(),
+                    limit: max_member_bytes,
+                });
+            }
+            total_bytes = total_bytes
+                .checked_add(bytes.len())
+                .ok_or(ApkError::MemberTooLarge {
+                    bytes: usize::MAX,
+                    limit: max_total_bytes,
+                })?;
+            if total_bytes > max_total_bytes {
+                return Err(ApkError::MemberTooLarge {
+                    bytes: total_bytes,
+                    limit: max_total_bytes,
+                });
+            }
+            libs.insert(String::from(lib_name), bytes);
+        }
+        Ok(libs)
+    }
+}
+
+/// Target ABI directory name inside an APK's `lib/<abi>/` hierarchy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeAbi {
+    X86_64,
+    Arm64V8a,
+}
+
+impl NativeAbi {
+    /// Returns the compile-time target ABI for this InterOS build.
+    pub const fn current() -> Option<Self> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            Some(Self::X86_64)
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            Some(Self::Arm64V8a)
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            None
+        }
+    }
+
+    /// Returns the APK `lib/<abi>/` subdirectory name for this ABI.
+    pub const fn dir_name(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64",
+            Self::Arm64V8a => "arm64-v8a",
+        }
+    }
 }
 
 /// Decodes binary `AndroidManifest.xml` into a strongly typed `AndroidManifest`.

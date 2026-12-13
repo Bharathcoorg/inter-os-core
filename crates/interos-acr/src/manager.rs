@@ -12,7 +12,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use interos_android_format::apk::{
-    is_valid_package_name, AcrAuditStatus, ApkError, ApkPackage, ZipArchive,
+    is_valid_package_name, AcrAuditStatus, ApkError, ApkPackage, NativeAbi, ZipArchive,
 };
 use interos_android_format::dex::{compute_adler32, DexError, DexPackage};
 use interos_android_format::manifest::AndroidManifest;
@@ -1006,6 +1006,9 @@ impl AcrAppInstance {
         }
         self.vm.set_layout_xmls(resources.layout_xmls);
         self.vm.set_style_bags(resources.style_bags);
+        for (lib_name, bytes) in resources.native_libraries {
+            self.vm.register_native_library(&lib_name, bytes);
+        }
     }
 
     /// Records the permissions the audit granted this application.
@@ -1104,6 +1107,7 @@ pub struct AcrRuntimeResources {
     resource_table: Option<ResourceTable>,
     layout_xmls: BTreeMap<String, Vec<u8>>,
     style_bags: BTreeMap<u32, StyleBag>,
+    native_libraries: BTreeMap<String, Vec<u8>>,
 }
 
 impl AcrRuntimeResources {
@@ -1115,6 +1119,11 @@ impl AcrRuntimeResources {
     /// Number of parsed style/theme resources in this set.
     pub fn style_bag_count(&self) -> usize {
         self.style_bags.len()
+    }
+
+    /// Number of ABI-matched native `.so` libraries in this set.
+    pub fn native_library_count(&self) -> usize {
+        self.native_libraries.len()
     }
 
     /// Whether the verified APK carried a parseable resource table.
@@ -1210,6 +1219,21 @@ fn extract_apk_runtime_resources_with_limits(
             resource_table_entry = Some(entry);
         }
     }
+    if let Some(abi) = NativeAbi::current() {
+        let native_entries = zip.native_library_entries_for_abi(abi);
+        if native_entries.len() > max_files {
+            return Err(AcrError::ResourceBudgetExceeded);
+        }
+        for (entry, _) in native_entries {
+            let declared = entry.uncompressed_size as usize;
+            if declared > max_member_bytes {
+                return Err(AcrError::ResourceBudgetExceeded);
+            }
+            declared_total_bytes = declared_total_bytes
+                .checked_add(declared)
+                .ok_or(AcrError::ResourceBudgetExceeded)?;
+        }
+    }
     if declared_total_bytes > max_total_bytes {
         return Err(AcrError::ResourceBudgetExceeded);
     }
@@ -1262,10 +1286,37 @@ fn extract_apk_runtime_resources_with_limits(
         (None, BTreeMap::new())
     };
 
+    let native_libraries = if let Some(abi) = NativeAbi::current() {
+        let remaining_budget = max_total_bytes.saturating_sub(total_bytes);
+        let libs = zip
+            .extract_native_libraries_with_limits(
+                abi,
+                max_files,
+                max_member_bytes,
+                remaining_budget,
+            )
+            .map_err(|error| match error {
+                ApkError::MemberTooLarge { .. } => AcrError::ResourceBudgetExceeded,
+                _ => AcrError::ApkParseFailed,
+            })?;
+        for bytes in libs.values() {
+            total_bytes = total_bytes
+                .checked_add(bytes.len())
+                .ok_or(AcrError::ResourceBudgetExceeded)?;
+            if total_bytes > max_total_bytes {
+                return Err(AcrError::ResourceBudgetExceeded);
+            }
+        }
+        libs
+    } else {
+        BTreeMap::new()
+    };
+
     Ok(AcrRuntimeResources {
         resource_table,
         layout_xmls,
         style_bags,
+        native_libraries,
     })
 }
 
@@ -6487,8 +6538,133 @@ mod tests {
             resource_table: None,
             layout_xmls: layouts,
             style_bags: styles,
+            native_libraries: BTreeMap::new(),
         });
         assert_eq!(instance.vm.layout_xml_count(), 1);
         assert_eq!(instance.vm.style_bag_count(), 1);
+    }
+
+    fn minimal_valid_x86_64_so_elf() -> Vec<u8> {
+        let mut elf = alloc::vec![0u8; 128];
+        elf[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        elf[4] = 2; // ELFCLASS64
+        elf[5] = 1; // ELFDATA2LSB
+        elf[6] = 1; // EV_CURRENT
+        elf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        elf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        elf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+        // PT_LOAD (1), PF_R | PF_X (5)
+        elf[64..68].copy_from_slice(&1u32.to_le_bytes());
+        elf[68..72].copy_from_slice(&5u32.to_le_bytes());
+        elf[72..80].copy_from_slice(&0u64.to_le_bytes()); // p_offset
+        elf[80..88].copy_from_slice(&0u64.to_le_bytes()); // p_vaddr
+        elf[96..104].copy_from_slice(&128u64.to_le_bytes()); // p_filesz
+        elf[104..112].copy_from_slice(&128u64.to_le_bytes()); // p_memsz
+        elf[112..120].copy_from_slice(&0x1000u64.to_le_bytes()); // p_align
+        elf
+    }
+
+    #[test]
+    fn install_and_launch_extracts_abi_matched_native_library_for_system_load_library() {
+        use interos_android_format::apk::create_signed_test_apk_with_members;
+
+        let package = "org.interos.nativetest";
+        let main_class = alloc::format!("L{}/MainActivity;", package.replace('.', "/"));
+        let dex_bytes = interos_android_format::dex::create_lifecycle_test_dex(&main_class, None);
+        let elf = minimal_valid_x86_64_so_elf();
+        let apk = create_signed_test_apk_with_members(
+            package,
+            &[],
+            &[
+                ("classes.dex", dex_bytes.as_slice()),
+                ("lib/x86_64/libtest.so", elf.as_slice()),
+            ],
+            Some(".MainActivity"),
+        );
+
+        let mut manager = AcrManager::new();
+        let pid = manager
+            .install_and_launch(&apk, 1, 1024 * 1024)
+            .expect("launch with x86_64 .so");
+        let app = manager.apps.get_mut(&pid).expect("launched app");
+        app.vm
+            .load_native_library("test")
+            .expect("System.loadLibrary(\"test\") should succeed for lib/x86_64/libtest.so");
+        assert!(app.vm.loaded_native_libs.contains_key("libtest.so"));
+    }
+
+    #[test]
+    fn install_and_launch_ignores_abi_mismatched_native_library_and_fails_closed() {
+        use interos_android_format::apk::create_signed_test_apk_with_members;
+
+        let package = "org.interos.abi.mismatch";
+        let main_class = alloc::format!("L{}/MainActivity;", package.replace('.', "/"));
+        let dex_bytes = interos_android_format::dex::create_lifecycle_test_dex(&main_class, None);
+        let elf = minimal_valid_x86_64_so_elf();
+        let apk = create_signed_test_apk_with_members(
+            package,
+            &[],
+            &[
+                ("classes.dex", dex_bytes.as_slice()),
+                ("lib/armeabi-v7a/libtest.so", elf.as_slice()),
+            ],
+            Some(".MainActivity"),
+        );
+
+        let mut manager = AcrManager::new();
+        let pid = manager
+            .install_and_launch(&apk, 1, 1024 * 1024)
+            .expect("launch with mismatched ABI .so");
+        let app = manager.apps.get_mut(&pid).expect("launched app");
+        let err = app.vm.load_native_library("test");
+        assert!(
+            matches!(
+                err,
+                Err(DalvikVmError::UnhandledException(id))
+                    if app.vm.describe_exception(id).unwrap().0 == "Ljava/lang/UnsatisfiedLinkError;"
+            ),
+            "ABI-mismatched lib/armeabi-v7a/libtest.so must not be registered on x86_64; got {err:?}"
+        );
+    }
+
+    #[test]
+    fn oversized_native_library_exceeding_resource_budget_is_rejected() {
+        use interos_android_format::apk::create_signed_test_apk_with_members;
+
+        let package = "org.interos.nativebudget";
+        let main_class = alloc::format!("L{}/MainActivity;", package.replace('.', "/"));
+        let dex_bytes = interos_android_format::dex::create_lifecycle_test_dex(&main_class, None);
+        let huge_so = alloc::vec![0x7fu8; 4096];
+        let apk = create_signed_test_apk_with_members(
+            package,
+            &[],
+            &[
+                ("classes.dex", dex_bytes.as_slice()),
+                ("lib/x86_64/libhuge.so", huge_so.as_slice()),
+            ],
+            Some(".MainActivity"),
+        );
+
+        assert_eq!(
+            extract_apk_runtime_resources_with_limits(&apk, 16, 1024, 16 * 1024).err(),
+            Some(AcrError::ResourceBudgetExceeded),
+            "per-member budget exceeded by .so must be rejected"
+        );
+        assert_eq!(
+            extract_apk_runtime_resources_with_limits(&apk, 16, 8192, 2048).err(),
+            Some(AcrError::ResourceBudgetExceeded),
+            "aggregate budget exceeded by .so must be rejected"
+        );
+
+        let mut manager = AcrManager::new();
+        assert_eq!(
+            manager.install_and_launch(&apk, 1, 4096).err(),
+            Some(AcrError::ResourceBudgetExceeded),
+            "install_and_launch must reject .so exceeding process resource quota"
+        );
     }
 }
