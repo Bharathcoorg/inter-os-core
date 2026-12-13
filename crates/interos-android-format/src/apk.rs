@@ -95,6 +95,10 @@ pub enum ApkError {
     MemberTooLarge { bytes: usize, limit: usize },
     /// The container carries more DEX files than the runtime admits.
     TooManyDexFiles,
+    /// The APK carries a resource table that cannot be parsed as a complete
+    /// Android resource table. The artifact is refused instead of being
+    /// presented as an application with no resources.
+    MalformedResourceTable,
 }
 
 /// Audit decision status for Android APK packages.
@@ -551,11 +555,25 @@ impl ApkPackage {
             (false, None)
         };
 
-        // Extract and parse resources.arsc if present
-        let resource_table = zip
-            .extract_file("resources.arsc")
-            .ok()
-            .and_then(|res_data| super::resources::ResourceTable::parse(&res_data).ok());
+        // Extract and parse resources.arsc if present. A present but
+        // malformed table is an APK parse failure: silently turning it into
+        // `None` would make a damaged application look like one that simply
+        // declared no resources.
+        let resource_table = if zip
+            .entries
+            .iter()
+            .any(|entry| entry.name == "resources.arsc")
+        {
+            let resource_bytes = zip
+                .extract_file("resources.arsc")
+                .map_err(|_| ApkError::MalformedResourceTable)?;
+            Some(
+                super::resources::ResourceTable::parse(&resource_bytes)
+                    .map_err(|_| ApkError::MalformedResourceTable)?,
+            )
+        } else {
+            None
+        };
 
         Ok(Self {
             manifest,

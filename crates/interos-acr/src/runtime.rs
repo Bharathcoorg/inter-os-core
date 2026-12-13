@@ -17,7 +17,10 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use crate::binder::Parcel;
 use interos_android_format::dex::*;
-use interos_android_format::resources::{ResourceTable, ResourceValue};
+use interos_android_format::resources::{
+    ResourceError, ResourceTable, ResourceValue, RES_TABLE_PACKAGE_TYPE, RES_TABLE_TYPE,
+    RES_TABLE_TYPE_TYPE,
+};
 use interos_android_format::xml::{AxmlDocument, AxmlElement};
 
 /// Diagnostic metadata recorded when [`DalvikVmError::UnsupportedFrameworkApi`] occurs.
@@ -2488,6 +2491,17 @@ fn java_double_hash_code(value: u64) -> u32 {
     (value ^ (value >> 32)) as u32
 }
 
+/// Parameter kind used to distinguish overloaded framework methods exactly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameworkParameterKind {
+    Integer,
+    Float,
+    Long,
+    Double,
+    Object,
+    Other,
+}
+
 /// Splits a string with Java `String.split(regex, limit)` semantics for literal and common regex delimiters.
 fn split_java_string(s: &str, regex: &str, limit: i32) -> Vec<String> {
     let unescape_literal = |pat: &str| -> String {
@@ -3752,88 +3766,259 @@ impl DalvikVmState {
     }
 
     /// Parses complex `ResTable_map_entry` style/theme bags from raw `resources.arsc` bytes.
-    pub fn parse_style_bags_from_arsc(arsc: &[u8]) -> BTreeMap<u32, StyleBag> {
-        let mut bags = BTreeMap::new();
+    ///
+    /// WHY this returns a result: a truncated map or an escaped chunk bound is
+    /// a malformed resource table, not a table with fewer themes. Treating it
+    /// as an empty style set would make an application appear to launch while
+    /// silently discarding the theme its views were authored against.
+    pub fn parse_style_bags_from_arsc(
+        arsc: &[u8],
+    ) -> Result<BTreeMap<u32, StyleBag>, ResourceError> {
         if arsc.len() < 12 {
-            return bags;
+            return Err(ResourceError::TooSmall);
         }
         let table_type = u16::from_le_bytes([arsc[0], arsc[1]]);
-        let table_hdr = u16::from_le_bytes([arsc[2], arsc[3]]) as usize;
-        if table_type != 0x0002 || table_hdr < 12 || table_hdr > arsc.len() {
-            return bags;
+        if table_type != RES_TABLE_TYPE {
+            return Err(ResourceError::InvalidHeader);
         }
-        let mut p = table_hdr;
-        while p + 8 <= arsc.len() {
-            let ct = u16::from_le_bytes([arsc[p], arsc[p + 1]]);
-            let ch = u16::from_le_bytes([arsc[p + 2], arsc[p + 3]]) as usize;
-            let cs = u32::from_le_bytes([arsc[p + 4], arsc[p + 5], arsc[p + 6], arsc[p + 7]]) as usize;
-            if cs < 8 || p + cs > arsc.len() {
-                break;
+        let table_header_size = u16::from_le_bytes([arsc[2], arsc[3]]) as usize;
+        let table_size =
+            u32::from_le_bytes([arsc[4], arsc[5], arsc[6], arsc[7]]) as usize;
+        let package_count = u32::from_le_bytes([arsc[8], arsc[9], arsc[10], arsc[11]]) as usize;
+        if table_header_size < 12
+            || table_header_size > table_size
+            || table_size != arsc.len()
+        {
+            return Err(ResourceError::MalformedChunk);
+        }
+
+        let mut bags = BTreeMap::new();
+        let mut cursor = table_header_size;
+        let mut parsed_packages = 0usize;
+        while cursor < table_size {
+            let header_end = cursor.checked_add(8).ok_or(ResourceError::MalformedChunk)?;
+            if header_end > table_size {
+                return Err(ResourceError::MalformedChunk);
             }
-            if ct == 0x0200 && ch >= 12 && p + ch <= p + cs {
-                let pkg_id = u32::from_le_bytes([arsc[p + 8], arsc[p + 9], arsc[p + 10], arsc[p + 11]]);
-                let mut q = p + ch;
-                while q + 8 <= p + cs {
-                    let sct = u16::from_le_bytes([arsc[q], arsc[q + 1]]);
-                    let sch = u16::from_le_bytes([arsc[q + 2], arsc[q + 3]]) as usize;
-                    let scs = u32::from_le_bytes([arsc[q + 4], arsc[q + 5], arsc[q + 6], arsc[q + 7]]) as usize;
-                    if scs < 8 || q + scs > p + cs {
-                        break;
+            let chunk_type = u16::from_le_bytes([arsc[cursor], arsc[cursor + 1]]);
+            let chunk_header_size = u16::from_le_bytes([arsc[cursor + 2], arsc[cursor + 3]]) as usize;
+            let chunk_size = u32::from_le_bytes([
+                arsc[cursor + 4],
+                arsc[cursor + 5],
+                arsc[cursor + 6],
+                arsc[cursor + 7],
+            ]) as usize;
+            let chunk_end = cursor
+                .checked_add(chunk_size)
+                .ok_or(ResourceError::MalformedChunk)?;
+            if chunk_size < 8 || chunk_end > table_size {
+                return Err(ResourceError::MalformedChunk);
+            }
+
+            if chunk_type == RES_TABLE_PACKAGE_TYPE {
+                parsed_packages = parsed_packages
+                    .checked_add(1)
+                    .ok_or(ResourceError::MalformedChunk)?;
+                if chunk_header_size < 288 || cursor + chunk_header_size > chunk_end {
+                    return Err(ResourceError::MalformedChunk);
+                }
+                let package_id = u32::from_le_bytes([
+                    arsc[cursor + 8],
+                    arsc[cursor + 9],
+                    arsc[cursor + 10],
+                    arsc[cursor + 11],
+                ]);
+                let mut package_cursor = cursor + chunk_header_size;
+                while package_cursor < chunk_end {
+                    let type_header_end = package_cursor
+                        .checked_add(8)
+                        .ok_or(ResourceError::MalformedChunk)?;
+                    if type_header_end > chunk_end {
+                        return Err(ResourceError::MalformedChunk);
                     }
-                    if sct == 0x0201 && sch >= 20 && q + sch <= q + scs {
-                        let tid = arsc[q + 8] as u32;
-                        let ecnt = u32::from_le_bytes([arsc[q + 12], arsc[q + 13], arsc[q + 14], arsc[q + 15]]) as usize;
-                        let estart = u32::from_le_bytes([arsc[q + 16], arsc[q + 17], arsc[q + 18], arsc[q + 19]]) as usize;
-                        let off_base = q + sch;
-                        let data_base = q + estart;
-                        if off_base + ecnt.saturating_mul(4) <= data_base && data_base <= q + scs {
-                            for idx in 0..ecnt {
-                                let eoff = u32::from_le_bytes([
-                                    arsc[off_base + idx * 4],
-                                    arsc[off_base + idx * 4 + 1],
-                                    arsc[off_base + idx * 4 + 2],
-                                    arsc[off_base + idx * 4 + 3],
-                                ]);
-                                if eoff == 0xFFFF_FFFF {
-                                    continue;
-                                }
-                                let ep = data_base.saturating_add(eoff as usize);
-                                if ep + 16 > q + scs {
-                                    continue;
-                                }
-                                let eflags = u16::from_le_bytes([arsc[ep + 2], arsc[ep + 3]]);
-                                if (eflags & 1) == 0 {
-                                    continue;
-                                }
-                                let rid = ((pkg_id & 0xFF) << 24) | ((tid & 0xFF) << 16) | ((idx as u32) & 0xFFFF);
-                                if bags.contains_key(&rid) {
-                                    continue;
-                                }
-                                let parent = u32::from_le_bytes([arsc[ep + 8], arsc[ep + 9], arsc[ep + 10], arsc[ep + 11]]);
-                                let mcnt = u32::from_le_bytes([arsc[ep + 12], arsc[ep + 13], arsc[ep + 14], arsc[ep + 15]]) as usize;
-                                let mut items = BTreeMap::new();
-                                let mut mp = ep + 16;
-                                for _ in 0..mcnt.min(2048) {
-                                    if mp + 12 > q + scs {
-                                        break;
-                                    }
-                                    let attr_id = u32::from_le_bytes([arsc[mp], arsc[mp + 1], arsc[mp + 2], arsc[mp + 3]]);
-                                    let vsz = u16::from_le_bytes([arsc[mp + 4], arsc[mp + 5]]) as usize;
-                                    let vtype = arsc[mp + 7];
-                                    let vdata = u32::from_le_bytes([arsc[mp + 8], arsc[mp + 9], arsc[mp + 10], arsc[mp + 11]]);
-                                    items.insert(attr_id, (vtype, vdata));
-                                    mp = mp.saturating_add(4 + vsz.max(8));
-                                }
-                                bags.insert(rid, StyleBag { parent, items });
+                    let type_chunk_type =
+                        u16::from_le_bytes([arsc[package_cursor], arsc[package_cursor + 1]]);
+                    let type_header_size = u16::from_le_bytes([
+                        arsc[package_cursor + 2],
+                        arsc[package_cursor + 3],
+                    ]) as usize;
+                    let type_chunk_size = u32::from_le_bytes([
+                        arsc[package_cursor + 4],
+                        arsc[package_cursor + 5],
+                        arsc[package_cursor + 6],
+                        arsc[package_cursor + 7],
+                    ]) as usize;
+                    let type_end = package_cursor
+                        .checked_add(type_chunk_size)
+                        .ok_or(ResourceError::MalformedChunk)?;
+                    if type_chunk_size < 8 || type_end > chunk_end {
+                        return Err(ResourceError::MalformedChunk);
+                    }
+
+                    if type_chunk_type == RES_TABLE_TYPE_TYPE {
+                        if type_header_size < 20 || type_header_size > type_chunk_size {
+                            return Err(ResourceError::MalformedChunk);
+                        }
+                        let type_id = arsc[package_cursor + 8] as u32;
+                        let entry_count = u32::from_le_bytes([
+                            arsc[package_cursor + 12],
+                            arsc[package_cursor + 13],
+                            arsc[package_cursor + 14],
+                            arsc[package_cursor + 15],
+                        ]) as usize;
+                        let entries_start = u32::from_le_bytes([
+                            arsc[package_cursor + 16],
+                            arsc[package_cursor + 17],
+                            arsc[package_cursor + 18],
+                            arsc[package_cursor + 19],
+                        ]) as usize;
+                        let offsets_start = package_cursor
+                            .checked_add(type_header_size)
+                            .ok_or(ResourceError::MalformedChunk)?;
+                        let offsets_bytes = entry_count
+                            .checked_mul(4)
+                            .ok_or(ResourceError::MalformedChunk)?;
+                        let offsets_end = offsets_start
+                            .checked_add(offsets_bytes)
+                            .ok_or(ResourceError::MalformedChunk)?;
+                        let data_start = package_cursor
+                            .checked_add(entries_start)
+                            .ok_or(ResourceError::MalformedChunk)?;
+                        if entries_start < type_header_size
+                            || offsets_end > data_start
+                            || data_start > type_end
+                        {
+                            return Err(ResourceError::MalformedChunk);
+                        }
+
+                        for entry_index in 0..entry_count {
+                            let offset_pos = offsets_start
+                                .checked_add(entry_index * 4)
+                                .ok_or(ResourceError::MalformedChunk)?;
+                            let entry_offset = u32::from_le_bytes([
+                                arsc[offset_pos],
+                                arsc[offset_pos + 1],
+                                arsc[offset_pos + 2],
+                                arsc[offset_pos + 3],
+                            ]);
+                            if entry_offset == 0xFFFF_FFFF {
+                                continue;
                             }
+                            let entry_start = data_start
+                                .checked_add(entry_offset as usize)
+                                .ok_or(ResourceError::MalformedChunk)?;
+                            let entry_header_end = entry_start
+                                .checked_add(8)
+                                .ok_or(ResourceError::MalformedChunk)?;
+                            if entry_header_end > type_end {
+                                return Err(ResourceError::MalformedChunk);
+                            }
+                            let entry_size = u16::from_le_bytes([
+                                arsc[entry_start],
+                                arsc[entry_start + 1],
+                            ]) as usize;
+                            let flags = u16::from_le_bytes([
+                                arsc[entry_start + 2],
+                                arsc[entry_start + 3],
+                            ]);
+                            if entry_size < 8 {
+                                return Err(ResourceError::MalformedChunk);
+                            }
+                            let entry_end = entry_start
+                                .checked_add(entry_size)
+                                .ok_or(ResourceError::MalformedChunk)?;
+                            if entry_end > type_end {
+                                return Err(ResourceError::MalformedChunk);
+                            }
+
+                            if (flags & 0x0001) == 0 {
+                                // A simple entry carries a Res_value directly
+                                // after its fixed header. Validate it even
+                                // though it is not a style bag.
+                                let value_end = entry_end
+                                    .checked_add(8)
+                                    .ok_or(ResourceError::MalformedChunk)?;
+                                if value_end > type_end {
+                                    return Err(ResourceError::MalformedChunk);
+                                }
+                                continue;
+                            }
+
+                            let map_header_end = entry_start
+                                .checked_add(16)
+                                .ok_or(ResourceError::MalformedChunk)?;
+                            if map_header_end > type_end {
+                                return Err(ResourceError::MalformedChunk);
+                            }
+                            let parent = u32::from_le_bytes([
+                                arsc[entry_start + 8],
+                                arsc[entry_start + 9],
+                                arsc[entry_start + 10],
+                                arsc[entry_start + 11],
+                            ]);
+                            let map_count = u32::from_le_bytes([
+                                arsc[entry_start + 12],
+                                arsc[entry_start + 13],
+                                arsc[entry_start + 14],
+                                arsc[entry_start + 15],
+                            ]) as usize;
+                            let mut items = BTreeMap::new();
+                            let mut map_pos = map_header_end;
+                            for _ in 0..map_count {
+                                let map_header_end = map_pos
+                                    .checked_add(12)
+                                    .ok_or(ResourceError::MalformedChunk)?;
+                                if map_header_end > type_end {
+                                    return Err(ResourceError::MalformedChunk);
+                                }
+                                let attr_id = u32::from_le_bytes([
+                                    arsc[map_pos],
+                                    arsc[map_pos + 1],
+                                    arsc[map_pos + 2],
+                                    arsc[map_pos + 3],
+                                ]);
+                                let value_size = u16::from_le_bytes([
+                                    arsc[map_pos + 4],
+                                    arsc[map_pos + 5],
+                                ]) as usize;
+                                if !(8..=64).contains(&value_size) {
+                                    return Err(ResourceError::MalformedChunk);
+                                }
+                                let map_end = map_pos
+                                    .checked_add(4 + value_size)
+                                    .ok_or(ResourceError::MalformedChunk)?;
+                                if map_end > type_end {
+                                    return Err(ResourceError::MalformedChunk);
+                                }
+                                let value_type = arsc[map_pos + 7];
+                                let value_data = u32::from_le_bytes([
+                                    arsc[map_pos + 8],
+                                    arsc[map_pos + 9],
+                                    arsc[map_pos + 10],
+                                    arsc[map_pos + 11],
+                                ]);
+                                items.insert(attr_id, (value_type, value_data));
+                                map_pos = map_end;
+                            }
+
+                            let resource_id = ((package_id & 0xFF) << 24)
+                                | ((type_id & 0xFF) << 16)
+                                | ((entry_index as u32) & 0xFFFF);
+                            bags.entry(resource_id).or_insert(StyleBag { parent, items });
                         }
                     }
-                    q += scs;
+                    package_cursor = type_end;
+                }
+                if package_cursor != chunk_end {
+                    return Err(ResourceError::MalformedChunk);
                 }
             }
-            p += cs;
+            cursor = chunk_end;
         }
-        bags
+        if cursor != table_size || parsed_packages != package_count {
+            return Err(ResourceError::MalformedChunk);
+        }
+        Ok(bags)
     }
 
     fn resolve_attr_in_styles(
@@ -4937,24 +5122,143 @@ impl DalvikVmState {
         }
     }
 
+    /// Returns the parameter kinds of the active framework invoke.
+    ///
+    /// Dalvik bytecode identifies methods by a type shorty such as `JJI`,
+    /// while direct framework tests may provide a full descriptor such as
+    /// `(JJ)I`. Both forms are normalized here so overload dispatch never
+    /// guesses from a numeric value that could also be an object identifier.
+    fn framework_parameter_kinds(&self) -> Option<Vec<FrameworkParameterKind>> {
+        let proto = self.current_invoke_proto.as_deref()?;
+        if proto.is_empty() {
+            return None;
+        }
+        if proto.starts_with('(') {
+            let bytes = proto.as_bytes();
+            let mut cursor = 1usize;
+            let mut kinds = Vec::new();
+            while cursor < bytes.len() && bytes[cursor] != b')' {
+                let start = cursor;
+                match bytes[cursor] {
+                    b'[' => {
+                        while cursor < bytes.len() && bytes[cursor] == b'[' {
+                            cursor += 1;
+                        }
+                        if cursor < bytes.len() && bytes[cursor] == b'L' {
+                            while cursor < bytes.len() && bytes[cursor] != b';' {
+                                cursor += 1;
+                            }
+                            if cursor >= bytes.len() {
+                                return None;
+                            }
+                            cursor += 1;
+                        } else if cursor < bytes.len() {
+                            cursor += 1;
+                        } else {
+                            return None;
+                        }
+                        kinds.push(FrameworkParameterKind::Object);
+                    }
+                    b'L' => {
+                        while cursor < bytes.len() && bytes[cursor] != b';' {
+                            cursor += 1;
+                        }
+                        if cursor >= bytes.len() {
+                            return None;
+                        }
+                        cursor += 1;
+                        kinds.push(FrameworkParameterKind::Object);
+                    }
+                    b'I' => {
+                        cursor += 1;
+                        kinds.push(FrameworkParameterKind::Integer);
+                    }
+                    b'F' => {
+                        cursor += 1;
+                        kinds.push(FrameworkParameterKind::Float);
+                    }
+                    b'J' => {
+                        cursor += 1;
+                        kinds.push(FrameworkParameterKind::Long);
+                    }
+                    b'D' => {
+                        cursor += 1;
+                        kinds.push(FrameworkParameterKind::Double);
+                    }
+                    _ => {
+                        cursor += 1;
+                        kinds.push(FrameworkParameterKind::Other);
+                    }
+                }
+                if cursor == start {
+                    return None;
+                }
+            }
+            if cursor >= bytes.len() || bytes[cursor] != b')' {
+                return None;
+            }
+            Some(kinds)
+        } else {
+            // A DEX shorty starts with the return type. Every parameter is
+            // one character, including `J` and `D`, each of which occupies
+            // two Dalvik registers.
+            let mut kinds = Vec::new();
+            for byte in proto.as_bytes().iter().skip(1) {
+                kinds.push(match byte {
+                    b'I' => FrameworkParameterKind::Integer,
+                    b'F' => FrameworkParameterKind::Float,
+                    b'J' => FrameworkParameterKind::Long,
+                    b'D' => FrameworkParameterKind::Double,
+                    b'L' | b'[' => FrameworkParameterKind::Object,
+                    _ => FrameworkParameterKind::Other,
+                });
+            }
+            Some(kinds)
+        }
+    }
+
+    /// Returns the first register-word offset of one framework parameter.
+    fn framework_parameter_word_offset(&self, parameter_index: usize) -> Option<usize> {
+        let kinds = self.framework_parameter_kinds()?;
+        let mut offset = 0usize;
+        for kind in kinds.iter().take(parameter_index) {
+            offset = offset.checked_add(match kind {
+                FrameworkParameterKind::Long | FrameworkParameterKind::Double => 2,
+                _ => 1,
+            })?;
+        }
+        Some(offset)
+    }
+
     /// Reads one wide framework parameter from a Dalvik invoke frame.
     ///
-    /// Dalvik's invoke register list names the low register of a wide value;
-    /// the high word occupies the following register. `arg_values` therefore
-    /// carries only the low word for an actual bytecode invocation.
+    /// A real `invoke-*` register list contains one entry per 32-bit word, so
+    /// a long/double parameter occupies two consecutive entries. Direct
+    /// framework calls may instead provide only each logical parameter's low
+    /// word; that form falls back to the high word in the following VM
+    /// register.
     fn framework_wide_arg(
         &self,
         arg_registers: &[usize],
         arg_values: &[u32],
         parameter_index: usize,
     ) -> u64 {
-        let low = arg_values.get(parameter_index).copied().unwrap_or(0) as u64;
-        let high = arg_registers
-            .get(parameter_index)
-            .and_then(|reg| self.registers.get(reg.saturating_add(1)))
-            .copied()
-            .unwrap_or(0) as u64;
-        low | (high << 32)
+        let word_offset = self
+            .framework_parameter_word_offset(parameter_index)
+            .unwrap_or(parameter_index);
+        if arg_registers.len() >= word_offset + 2 && arg_values.len() >= word_offset + 2 {
+            let low = arg_values[word_offset] as u64;
+            let high = arg_values[word_offset + 1] as u64;
+            low | (high << 32)
+        } else {
+            let low = arg_values.get(parameter_index).copied().unwrap_or(0) as u64;
+            let high = arg_registers
+                .get(parameter_index)
+                .and_then(|reg| self.registers.get(reg.saturating_add(1)))
+                .copied()
+                .unwrap_or(0) as u64;
+            low | (high << 32)
+        }
     }
 
     pub fn set_wide_reg(&mut self, reg: usize, val: u64) -> Result<(), DalvikVmError> {

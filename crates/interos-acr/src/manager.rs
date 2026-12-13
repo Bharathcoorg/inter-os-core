@@ -1223,7 +1223,8 @@ fn extract_apk_runtime_resources_with_limits(
         // of its style bags are used. A malformed table is refused rather
         // than reported as an application with no themes.
         let table = ResourceTable::parse(&arsc).map_err(|_| AcrError::ApkParseFailed)?;
-        let bags = DalvikVmState::parse_style_bags_from_arsc(&arsc);
+        let bags = DalvikVmState::parse_style_bags_from_arsc(&arsc)
+            .map_err(|_| AcrError::ApkParseFailed)?;
         (Some(table), bags)
     } else {
         (None, BTreeMap::new())
@@ -6368,13 +6369,13 @@ mod tests {
         assert!(!resources.contains_key("assets/ignored.txt"));
 
         assert_eq!(
-            extract_apk_layout_xmls_with_limits(&apk, 1, 1024),
-            Err(AcrError::ResourceBudgetExceeded),
+            extract_apk_runtime_resources_with_limits(&apk, 1, 1024, 1024).err(),
+            Some(AcrError::ResourceBudgetExceeded),
             "a resource set over the file-count budget must be refused",
         );
         assert_eq!(
-            extract_apk_layout_xmls_with_limits(&apk, 8, 4),
-            Err(AcrError::ResourceBudgetExceeded),
+            extract_apk_runtime_resources_with_limits(&apk, 8, 4, 4).err(),
+            Some(AcrError::ResourceBudgetExceeded),
             "a resource set over the aggregate-byte budget must be refused",
         );
     }
@@ -6402,7 +6403,11 @@ mod tests {
             },
         );
 
-        instance.attach_runtime_resources(layouts, styles);
+        instance.attach_runtime_resources(AcrRuntimeResources {
+            resource_table: None,
+            layout_xmls: layouts,
+            style_bags: styles,
+        });
         assert_eq!(instance.vm.layout_xml_count(), 1);
         assert_eq!(instance.vm.style_bag_count(), 1);
     }

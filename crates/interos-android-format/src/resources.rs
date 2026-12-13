@@ -20,7 +20,6 @@
 //! - EEEE: Entry Index (0-based)
 
 use alloc::collections::BTreeMap;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -369,14 +368,21 @@ impl ResourceTable {
 
         let header_size = u16::from_le_bytes(data[2..4].try_into().unwrap()) as usize;
         let chunk_size = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
-        let _package_count = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+        let package_count = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
 
-        if chunk_size < 12 || chunk_size > data.len() || header_size < 12 || header_size > chunk_size {
+        if chunk_size < 12
+            || chunk_size != data.len()
+            || header_size < 12
+            || header_size > chunk_size
+        {
             return Err(ResourceError::MalformedChunk);
         }
 
         // Global String Pool
         let (global_strings, mut cursor) = StringPool::parse(data, header_size)?;
+        if cursor > chunk_size {
+            return Err(ResourceError::MalformedChunk);
+        }
         let mut packages = BTreeMap::new();
 
         while cursor < chunk_size {
@@ -385,6 +391,8 @@ impl ResourceTable {
                 return Err(ResourceError::MalformedChunk);
             }
             let sub_type = u16::from_le_bytes(data[cursor..cursor + 2].try_into().unwrap());
+            let sub_size_header_size =
+                u16::from_le_bytes(data[cursor + 2..cursor + 4].try_into().unwrap()) as usize;
             let sub_size =
                 u32::from_le_bytes(data[cursor + 4..cursor + 8].try_into().unwrap()) as usize;
 
@@ -396,11 +404,20 @@ impl ResourceTable {
             }
 
             if sub_type == RES_TABLE_PACKAGE_TYPE {
-                let pkg = parse_package_chunk(data, cursor, sub_size, &global_strings)?;
+                let pkg = parse_package_chunk(
+                    data,
+                    cursor,
+                    sub_size,
+                    sub_size_header_size,
+                    &global_strings,
+                )?;
                 packages.insert(pkg.id, pkg);
             }
 
             cursor = sub_end;
+        }
+        if cursor != chunk_size || packages.len() != package_count {
+            return Err(ResourceError::MalformedChunk);
         }
 
         Ok(Self {
@@ -466,12 +483,13 @@ fn parse_package_chunk(
     data: &[u8],
     offset: usize,
     chunk_size: usize,
+    header_size: usize,
     global_strings: &StringPool,
 ) -> Result<ResourcePackage, ResourceError> {
     let end = offset
         .checked_add(chunk_size)
         .ok_or(ResourceError::MalformedChunk)?;
-    if chunk_size < 288 || end > data.len() {
+    if chunk_size < 288 || header_size < 288 || header_size > chunk_size || end > data.len() {
         return Err(ResourceError::MalformedChunk);
     }
 
@@ -501,10 +519,14 @@ fn parse_package_chunk(
         let type_pool_off = offset
             .checked_add(type_strings_off)
             .ok_or(ResourceError::MalformedChunk)?;
-        if type_pool_off < end {
-            let (pool, _) = StringPool::parse(data, type_pool_off)?;
-            pkg.type_strings = pool.strings;
+        if type_pool_off >= end {
+            return Err(ResourceError::MalformedChunk);
         }
+        let (pool, pool_end) = StringPool::parse(data, type_pool_off)?;
+        if pool_end > end {
+            return Err(ResourceError::MalformedChunk);
+        }
+        pkg.type_strings = pool.strings;
     }
 
     // Key strings pool
@@ -512,15 +534,19 @@ fn parse_package_chunk(
         let key_pool_off = offset
             .checked_add(key_strings_off)
             .ok_or(ResourceError::MalformedChunk)?;
-        if key_pool_off < end {
-            let (pool, _) = StringPool::parse(data, key_pool_off)?;
-            pkg.key_strings = pool.strings;
+        if key_pool_off >= end {
+            return Err(ResourceError::MalformedChunk);
         }
+        let (pool, pool_end) = StringPool::parse(data, key_pool_off)?;
+        if pool_end > end {
+            return Err(ResourceError::MalformedChunk);
+        }
+        pkg.key_strings = pool.strings;
     }
 
     // Parse TYPE and TYPE_SPEC chunks
     let mut cur = offset
-        .checked_add(288)
+        .checked_add(header_size)
         .ok_or(ResourceError::MalformedChunk)?;
     while cur < end {
         let hdr_end = cur.checked_add(8).ok_or(ResourceError::MalformedChunk)?;
@@ -606,7 +632,7 @@ fn parse_type_chunk(
             .checked_add(8)
             .ok_or(ResourceError::MalformedChunk)?;
         if entry_hdr_end > chunk_end {
-            continue;
+            return Err(ResourceError::MalformedChunk);
         }
 
         let entry_size =
@@ -622,7 +648,7 @@ fn parse_type_chunk(
             .key_strings
             .get(key_idx)
             .cloned()
-            .unwrap_or_else(|| format!("res_0x{:04x}", entry_idx));
+            .ok_or(ResourceError::MalformedChunk)?;
 
         let is_complex = (flags & 0x0001) != 0;
         if !is_complex {
@@ -632,30 +658,33 @@ fn parse_type_chunk(
             let val_end = val_pos
                 .checked_add(8)
                 .ok_or(ResourceError::MalformedChunk)?;
-            if val_end <= chunk_end {
-                let data_type = data[val_pos + 3];
-                let raw_data =
-                    u32::from_le_bytes(data[val_pos + 4..val_pos + 8].try_into().unwrap());
-
-                let value = match data_type {
-                    TYPE_STRING => {
-                        let s = global_strings.get(raw_data as usize).unwrap_or("");
-                        ResourceValue::String(String::from(s))
-                    }
-                    TYPE_INT_COLOR_ARGB8 | TYPE_INT_COLOR_RGB8 | TYPE_INT_COLOR_ARGB4
-                    | TYPE_INT_COLOR_RGB4 => ResourceValue::Color(raw_data),
-                    TYPE_INT_DEC | TYPE_INT_HEX => ResourceValue::Integer(raw_data as i32),
-                    TYPE_INT_BOOLEAN => ResourceValue::Boolean(raw_data != 0),
-                    TYPE_DIMENSION => ResourceValue::Dimension(raw_data),
-                    TYPE_REFERENCE => ResourceValue::Reference(raw_data),
-                    _ => ResourceValue::Null,
-                };
-
-                pkg.entries.insert(
-                    (type_id, entry_id),
-                    ResourceEntry { key_name, value },
-                );
+            if val_end > chunk_end {
+                return Err(ResourceError::MalformedChunk);
             }
+            let data_type = data[val_pos + 3];
+            let raw_data =
+                u32::from_le_bytes(data[val_pos + 4..val_pos + 8].try_into().unwrap());
+
+            let value = match data_type {
+                TYPE_STRING => {
+                    let s = global_strings
+                        .get(raw_data as usize)
+                        .ok_or(ResourceError::MalformedStringPool)?;
+                    ResourceValue::String(String::from(s))
+                }
+                TYPE_INT_COLOR_ARGB8 | TYPE_INT_COLOR_RGB8 | TYPE_INT_COLOR_ARGB4
+                | TYPE_INT_COLOR_RGB4 => ResourceValue::Color(raw_data),
+                TYPE_INT_DEC | TYPE_INT_HEX => ResourceValue::Integer(raw_data as i32),
+                TYPE_INT_BOOLEAN => ResourceValue::Boolean(raw_data != 0),
+                TYPE_DIMENSION => ResourceValue::Dimension(raw_data),
+                TYPE_REFERENCE => ResourceValue::Reference(raw_data),
+                _ => ResourceValue::Null,
+            };
+
+            pkg.entries.insert(
+                (type_id, entry_id),
+                ResourceEntry { key_name, value },
+            );
         }
     }
 
