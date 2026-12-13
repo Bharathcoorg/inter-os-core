@@ -2098,6 +2098,8 @@ const FIELD_DRAWABLE_COLOR: u16 = 0xFFB8;
 const FIELD_WIC_BEHAVIOR: u16 = 0xFFB9;
 const FIELD_WIC_APPEARANCE: u16 = 0xFFBA;
 const FIELD_WINDOW_INSETS_CONTROLLER: u16 = 0xFFBB;
+const FIELD_VIEW_IME_OPTIONS: u16 = 0xFFB5;
+const FIELD_VIEW_INPUT_TYPE: u16 = 0xFFB6;
 const FIELD_VIEW_HAS_LAYOUT: u16 = 0xFFB7;
 const FIELD_VIEW_LEFT: u16 = 0xFFB8;
 const FIELD_VIEW_TOP: u16 = 0xFFB9;
@@ -6649,6 +6651,56 @@ impl DalvikVmState {
                     self.last_return_value = bits;
                     self.last_return_string = None;
                     Ok(Some(bits))
+                }
+                "setRawInputType" | "setInputType" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in TextView.setInputType")));
+                    }
+                    let input_type = arg_values.get(1).copied().unwrap_or(0);
+                    if let Ok(obj) = self.get_object_mut(receiver) {
+                        obj.set_field(FIELD_VIEW_INPUT_TYPE, input_type);
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(Some(0))
+                }
+                "getInputType" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in TextView.getInputType")));
+                    }
+                    let input_type = self
+                        .get_object(receiver)
+                        .ok()
+                        .map(|o| o.get_field(FIELD_VIEW_INPUT_TYPE))
+                        .unwrap_or(0);
+                    self.last_return_value = input_type;
+                    self.last_return_string = None;
+                    Ok(Some(input_type))
+                }
+                "setImeOptions" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in TextView.setImeOptions")));
+                    }
+                    let opts = arg_values.get(1).copied().unwrap_or(0);
+                    if let Ok(obj) = self.get_object_mut(receiver) {
+                        obj.set_field(FIELD_VIEW_IME_OPTIONS, opts);
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(Some(0))
+                }
+                "getImeOptions" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in TextView.getImeOptions")));
+                    }
+                    let opts = self
+                        .get_object(receiver)
+                        .ok()
+                        .map(|o| o.get_field(FIELD_VIEW_IME_OPTIONS))
+                        .unwrap_or(0);
+                    self.last_return_value = opts;
+                    self.last_return_string = None;
+                    Ok(Some(opts))
                 }
                 "getTransformationMethod" => {
                     self.last_return_value = 0;
@@ -33036,6 +33088,27 @@ mod tests {
             .unwrap(),
             fallback
         );
+    }
+
+    #[test]
+    fn text_view_input_type_and_ime_options_semantics() {
+        let mut vm = DalvikVmState::new();
+        let dex_bytes = create_test_dex("Lorg/example/App;", "onCreate", "ok");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+        let ed = vm.allocate_object("Landroid/widget/EditText;").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/EditText;", "<init>", &[0], &[ed]).unwrap();
+
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/widget/EditText;", "getInputType", &[0], &[ed]).unwrap(), 0);
+        vm.dispatch_framework_method(&dex, "Landroid/widget/EditText;", "setRawInputType", &[0, 1], &[ed, 0x20001]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/widget/EditText;", "getInputType", &[0], &[ed]).unwrap(), 0x20001);
+        vm.dispatch_framework_method(&dex, "Landroid/widget/EditText;", "setInputType", &[0, 1], &[ed, 0x81]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/widget/EditText;", "getInputType", &[0], &[ed]).unwrap(), 0x81);
+
+        vm.dispatch_framework_method(&dex, "Landroid/widget/EditText;", "setImeOptions", &[0, 1], &[ed, 0x06]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/widget/EditText;", "getImeOptions", &[0], &[ed]).unwrap(), 0x06);
+
+        let err = vm.dispatch_framework_method(&dex, "Landroid/widget/EditText;", "setRawInputType", &[0, 1], &[0, 1]);
+        assert!(matches!(err, Err(DalvikVmError::UnhandledException(id)) if vm.describe_exception(id).unwrap().0 == "Ljava/lang/NullPointerException;"));
     }
 }
 

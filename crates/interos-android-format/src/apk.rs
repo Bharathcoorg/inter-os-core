@@ -272,6 +272,28 @@ impl<'a> ZipArchive<'a> {
 
     /// Extracts a file payload by filename, decompressing raw DEFLATE streams on-demand.
     pub fn extract_file(&self, filename: &str) -> Result<Vec<u8>, ApkError> {
+        self.extract_file_inner(filename, None)
+    }
+
+    /// Extracts a file payload while enforcing a caller-owned output budget.
+    ///
+    /// The central-directory size is attacker-declared and therefore cannot
+    /// size an allocation. This method bounds the actual output buffer itself,
+    /// including the inflater's initial capacity, so a caller may safely use a
+    /// smaller process-specific limit than the archive-wide member ceiling.
+    pub fn extract_file_with_limit(
+        &self,
+        filename: &str,
+        max_output_bytes: usize,
+    ) -> Result<Vec<u8>, ApkError> {
+        self.extract_file_inner(filename, Some(max_output_bytes))
+    }
+
+    fn extract_file_inner(
+        &self,
+        filename: &str,
+        max_output_bytes: Option<usize>,
+    ) -> Result<Vec<u8>, ApkError> {
         for entry in &self.entries {
             if entry.name == filename {
                 let end = entry.data_offset.checked_add(entry.compressed_size as usize)
@@ -281,8 +303,16 @@ impl<'a> ZipArchive<'a> {
                 }
                 let compressed = &self.data[entry.data_offset..end];
                 if entry.compression_method == 0 {
-                    if entry.uncompressed_size != entry.compressed_size || compressed.len() != entry.uncompressed_size as usize {
+                    if entry.uncompressed_size != entry.compressed_size || compressed.len() != entry.compressed_size as usize {
                         return Err(ApkError::InvalidCentralDirectory);
+                    }
+                    if let Some(limit) = max_output_bytes {
+                        if compressed.len() > limit {
+                            return Err(ApkError::MemberTooLarge {
+                                bytes: compressed.len(),
+                                limit,
+                            });
+                        }
                     }
                     record_member_buffer(compressed.len());
                     let mut out = Vec::with_capacity(compressed.len());
@@ -293,7 +323,11 @@ impl<'a> ZipArchive<'a> {
                     // attacker-controlled u32. The budget comes from the compressed
                     // bytes actually present, and the buffer grows geometrically
                     // toward that budget, so a zip bomb is refused by number.
-                    let limit = member_output_limit(compressed.len());
+                    let archive_limit = member_output_limit(compressed.len());
+                    let limit = match max_output_bytes {
+                        Some(caller_limit) => core::cmp::min(archive_limit, caller_limit),
+                        None => archive_limit,
+                    };
                     let declared = entry.uncompressed_size as usize;
                     if declared > limit {
                         return Err(ApkError::MemberTooLarge { bytes: declared, limit });
@@ -1940,6 +1974,57 @@ mod tests {
         let zip = ZipArchive::parse(&apk).expect("legit deflate APK must parse");
         let out = zip.extract_file("classes.dex").expect("legit deflate member must extract");
         assert_eq!(out, payload);
+    }
+
+    #[test]
+    fn apk_bounds_caller_owned_member_limit_applies_to_stored_and_deflated_data() {
+        let payload = b"bounded runtime resource";
+        let stored_apk = build_zip(&[
+            TestMember {
+                name: "res/layout/main.xml",
+                method: 0,
+                payload,
+                declared: payload.len() as u32,
+            },
+        ]);
+        let stored = ZipArchive::parse(&stored_apk).expect("stored APK must parse");
+        assert_eq!(
+            stored.extract_file_with_limit("res/layout/main.xml", payload.len() - 1),
+            Err(ApkError::MemberTooLarge {
+                bytes: payload.len(),
+                limit: payload.len() - 1,
+            })
+        );
+        assert_eq!(
+            stored
+                .extract_file_with_limit("res/layout/main.xml", payload.len())
+                .expect("stored member at its exact limit must extract"),
+            payload
+        );
+
+        let stream = deflate_literals(payload);
+        let deflated_apk = build_zip(&[
+            TestMember {
+                name: "res/layout/main.xml",
+                method: 8,
+                payload: &stream,
+                declared: payload.len() as u32,
+            },
+        ]);
+        let deflated = ZipArchive::parse(&deflated_apk).expect("deflated APK must parse");
+        assert_eq!(
+            deflated.extract_file_with_limit("res/layout/main.xml", payload.len() - 1),
+            Err(ApkError::MemberTooLarge {
+                bytes: payload.len(),
+                limit: payload.len() - 1,
+            })
+        );
+        assert_eq!(
+            deflated
+                .extract_file_with_limit("res/layout/main.xml", payload.len())
+                .expect("deflated member at its exact limit must extract"),
+            payload
+        );
     }
 
     /// The fixture manifest states the activity the launcher starts.
