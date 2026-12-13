@@ -924,7 +924,7 @@ pub fn f32_dot(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
     let mut sum = 0.0f32;
     let chunks = n / 4;
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if chunks > 0 {
         // SAFETY: `kernel/src/task/context.rs` initializes SSE2 and preserves XMM state;
         // `a` and `b` have at least `chunks * 4` elements.
@@ -972,7 +972,7 @@ pub fn f32_dot(a: &[f32], b: &[f32]) -> f32 {
         }
     }
     #[cfg(not(any(
-        target_arch = "x86_64",
+        all(target_arch = "x86_64", target_feature = "sse2"),
         all(target_arch = "aarch64", target_feature = "neon")
     )))]
     {
@@ -992,7 +992,7 @@ pub fn f32_dot(a: &[f32], b: &[f32]) -> f32 {
 fn f32_axpy(dst: &mut [f32], src: &[f32], a: f32) {
     let n = dst.len().min(src.len());
     let chunks = n / 4;
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if chunks > 0 {
         // SAFETY: `kernel/src/task/context.rs` initializes SSE2 and preserves XMM state;
         // `dst` and `src` have at least `chunks * 4` non-overlapping elements.
@@ -1034,7 +1034,7 @@ fn f32_axpy(dst: &mut [f32], src: &[f32], a: f32) {
         }
     }
     #[cfg(not(any(
-        target_arch = "x86_64",
+        all(target_arch = "x86_64", target_feature = "sse2"),
         all(target_arch = "aarch64", target_feature = "neon")
     )))]
     {
@@ -1052,7 +1052,7 @@ fn f32_axpy(dst: &mut [f32], src: &[f32], a: f32) {
 /// scalar fallback elsewhere.
 #[inline]
 fn tq2_0_block_dot(qs: &[u8; 64], x_blk: &[f32; 256]) -> f32 {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     {
         let mut out = 0.0f32;
         // SAFETY: `kernel/src/task/context.rs` initializes CR0/CR4 for SSE/SSE2 and saves/restores
@@ -1222,7 +1222,7 @@ fn tq2_0_block_dot(qs: &[u8; 64], x_blk: &[f32; 256]) -> f32 {
         }
     }
     #[cfg(not(any(
-        target_arch = "x86_64",
+        all(target_arch = "x86_64", target_feature = "sse2"),
         all(target_arch = "aarch64", target_feature = "neon")
     )))]
     {
@@ -1245,7 +1245,7 @@ fn tq2_0_block_dot(qs: &[u8; 64], x_blk: &[f32; 256]) -> f32 {
 /// using SSE2 4-lane vector arithmetic on `x86_64` and a 4-way unrolled scalar fallback elsewhere.
 #[inline]
 fn q4_0_block_dot(qs: &[u8; 16], x_blk: &[f32; 32]) -> f32 {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     {
         let mut out = 0.0f32;
         // SAFETY: `kernel/src/task/context.rs` initializes CR0/CR4 for SSE/SSE2 and saves/restores
@@ -1387,7 +1387,7 @@ fn q4_0_block_dot(qs: &[u8; 16], x_blk: &[f32; 32]) -> f32 {
         }
     }
     #[cfg(not(any(
-        target_arch = "x86_64",
+        all(target_arch = "x86_64", target_feature = "sse2"),
         all(target_arch = "aarch64", target_feature = "neon")
     )))]
     {
@@ -1419,7 +1419,7 @@ fn q4_0_block_dot(qs: &[u8; 16], x_blk: &[f32; 32]) -> f32 {
 /// activations) using SSE2 4-lane vector arithmetic on `x86_64` and 4-way unrolling elsewhere.
 #[inline]
 fn q8_0_block_dot(q_blk: &[u8; 32], x_blk: &[f32; 32]) -> f32 {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     {
         let mut out = 0.0f32;
         // SAFETY: `kernel/src/task/context.rs` initializes CR0/CR4 for SSE/SSE2 and saves/restores
@@ -1542,7 +1542,7 @@ fn q8_0_block_dot(q_blk: &[u8; 32], x_blk: &[f32; 32]) -> f32 {
         }
     }
     #[cfg(not(any(
-        target_arch = "x86_64",
+        all(target_arch = "x86_64", target_feature = "sse2"),
         all(target_arch = "aarch64", target_feature = "neon")
     )))]
     {
@@ -1566,7 +1566,7 @@ fn q8_0_block_dot(q_blk: &[u8; 32], x_blk: &[f32; 32]) -> f32 {
 /// (`64` weights: `32` low-nibble + `32` high-nibble) using SSE2 on `x86_64`.
 #[inline]
 fn q4_k_pair_dot(qs32: &[u8; 32], x_lo: &[f32; 32], x_hi: &[f32; 32]) -> (f32, f32, f32, f32) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     {
         let mut out = [0.0f32; 4];
         // SAFETY: `kernel/src/task/context.rs` initializes CR0/CR4 for SSE/SSE2 and saves/restores
@@ -1759,7 +1759,7 @@ pub fn gemv(
                 crate::report_inference_liveness();
                 let row_slice = &w_bytes[i * row_stride_bytes..(i + 1) * row_stride_bytes];
                 // SAFETY: `row_slice` has `cols * 4` bytes; unaligned reads via `f32_dot` / `from_le_bytes`.
-                #[cfg(target_arch = "x86_64")]
+                #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
                 let sum = {
                     let mut acc = 0.0f32;
                     let chunks = cols / 4;
