@@ -1091,6 +1091,24 @@ impl FixtureAxmlWriter {
     }
 }
 
+/// Builds a deterministic compiled layout document for runtime tests.
+///
+/// WHY this is a production-crate fixture helper: the runtime inflater parses
+/// the same Android binary XML format as a real APK. A plain-text fixture
+/// would exercise a different path and could report layout support that the
+/// real resource loader does not provide.
+pub fn create_test_layout_axml(root_tag: &str, child_tag: &str, child_text: &str) -> Vec<u8> {
+    let mut writer = FixtureAxmlWriter::new();
+    writer.start(root_tag, &[]);
+    writer.start(
+        child_tag,
+        &[("text", FixtureAttrValue::Str(child_text))],
+    );
+    writer.end(child_tag);
+    writer.end(root_tag);
+    writer.finish()
+}
+
 /// Builds the binary manifest of a fixture APK.
 ///
 /// WHY the launcher activity is declared here: the manifest is the only place

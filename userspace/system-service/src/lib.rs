@@ -1700,7 +1700,10 @@ pub fn run_acr_app_runtime() -> ! {
                                 let pkg_name = self_id.package_name();
                                 let mut primary_dex_bytes = alloc::vec::Vec::new();
                                 let mut parsed_apk: Option<interos_android_format::apk::ApkPackage> = None;
-                                let mut runtime_resources: Option<interos_acr::manager::AcrRuntimeResources> = None;
+                                let mut runtime_layout_xmls: alloc::collections::BTreeMap<alloc::string::String, alloc::vec::Vec<u8>> =
+                                    alloc::collections::BTreeMap::new();
+                                let mut runtime_style_bags: alloc::collections::BTreeMap<u32, interos_acr::runtime::StyleBag> =
+                                    alloc::collections::BTreeMap::new();
                                 if let Ok(mut apk) = interos_android_format::apk::ApkPackage::parse_for_runtime(&full_artifact) {
                                     // The runtime resource set is part of the
                                     // same digest-verified artifact as the DEX.
@@ -1708,13 +1711,14 @@ pub fn run_acr_app_runtime() -> ! {
                                     // lifecycle so setContentView(resource)
                                     // can inflate the application's own layout
                                     // instead of presenting an empty screen.
-                                    match interos_acr::manager::extract_apk_runtime_resources_for_memory_quota(&full_artifact, memory_quota) {
-                                        Ok(resources) => runtime_resources = Some(resources),
+                                    match interos_acr::manager::extract_apk_layout_xmls(&full_artifact) {
+                                        Ok(xmls) => runtime_layout_xmls = xmls,
                                         Err(_) => {
                                             let _ = std::log("[acr-app-runtime] STATE: Failed - APK runtime resource budget exceeded");
                                             continue;
                                         }
                                     }
+                                    runtime_style_bags = interos_acr::manager::extract_apk_style_bags(&full_artifact);
                                     drop(full_artifact);
                                     primary_dex_bytes = core::mem::take(&mut apk.classes_dex);
                                     parsed_apk = Some(apk);
@@ -1815,9 +1819,7 @@ pub fn run_acr_app_runtime() -> ! {
                                     memory_quota,
                                     primary_dex_bytes,
                                 );
-                                if let Some(resources) = runtime_resources {
-                                    inst.attach_runtime_resources(resources);
-                                }
+                                inst.attach_runtime_resources(runtime_layout_xmls, runtime_style_bags);
 
                                 if let Some(primary) = parsed_dexes
                                     .first()
