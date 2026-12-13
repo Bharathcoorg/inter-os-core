@@ -2867,33 +2867,38 @@ pub fn run_generative_model_with_kv_cache_sampled<S: PositionRead>(
         reuse_len -= 1;
     }
     kv_cache.truncate_to(reuse_len);
-    for pos in reuse_len..prefill_len {
-        if is_cancelled() {
-            return Err(InferenceError::Cancelled.into());
-        }
-        // WHY the pre-fill counts its positions: each position steps the whole
-        // graph over the file's own bytes, and on an emulated phone that is
-        // minutes per position. The count is the only thing that says how far
-        // the run has come while it is still going.
+    if reuse_len < prefill_len {
         #[cfg(not(test))]
-        if pos % 8 == 0 {
-            let _ = interos_std::log(&alloc::format!(
-                "[aid] transformer: the pre-fill is on position {} of {}.",
-                pos,
-                prefill_len
-            ));
-        }
-        let per_layer = match per_layer.as_mut() {
-            Some((model, buffers)) => Some((&*model, &mut *buffers)),
-            None => None,
-        };
-        streamed_step(
-            reader, config, prompt_tokens[pos], pos, &mut scratch, kv_cache,
-            &final_norm, &mut row, scale, head_source, head_dtype, head_row_bytes,
-            head_rows_per_read, rope_freqs.as_deref(), per_layer, pos + 1 == prefill_len,
+        let _ = interos_std::log(&alloc::format!(
+            "[aid] transformer: batched pre-fill for positions {}..{} ({} tokens).",
+            reuse_len,
+            prefill_len,
+            prefill_len - reuse_len
+        ));
+        let per_layer_ref = per_layer
+            .as_mut()
+            .map(|(model, buffers)| (&*model, &mut *buffers));
+        streamed_prefill_batch(
+            reader,
+            config,
+            &prompt_tokens[reuse_len..prefill_len],
+            reuse_len,
+            &mut scratch,
+            kv_cache,
+            &final_norm,
+            &mut row,
+            scale,
+            head_source,
+            head_dtype,
+            head_row_bytes,
+            head_rows_per_read,
+            rope_freqs.as_deref(),
+            per_layer_ref,
             is_cancelled,
         )?;
-        kv_cache.record_token(pos, prompt_tokens[pos]);
+        for pos in reuse_len..prefill_len {
+            kv_cache.record_token(pos, prompt_tokens[pos]);
+        }
     }
     #[cfg(not(test))]
     let _ = interos_std::log("[aid] transformer: the pre-fill has finished.");
@@ -2952,6 +2957,201 @@ pub fn run_generative_model_with_kv_cache_sampled<S: PositionRead>(
         );
     }
     Ok(generated_count)
+}
+
+/// Projects the final normalized hidden state in `scratch.x[..h_dim]` onto the
+/// streamed output head rows and applies final logit softcapping.
+#[allow(clippy::too_many_arguments)]
+fn project_streamed_logits<S: PositionRead>(
+    reader: &mut WeightReader<S>,
+    config: &ModelConfig,
+    scratch: &mut Scratch,
+    final_norm: &[f32],
+    row: &mut Vec<u8>,
+    head_source: OutputHeadSource,
+    head_dtype: u32,
+    head_row_bytes: usize,
+    head_rows_per_read: u32,
+) -> Result<(), LoadError> {
+    let h_dim = config.hidden_dim;
+    inference::rms_norm(&mut scratch.x[..h_dim], final_norm, config.rms_norm_eps);
+    scratch.hidden[..h_dim].copy_from_slice(&scratch.x[..h_dim]);
+
+    // Logits a run of vocabulary rows at a time: the head is never held whole.
+    // Each row is projected against the normalised stream, so the peak is one
+    // run of rows of the head rather than the full `[hidden, vocab]`.
+    let mut first_row = 0u32;
+    while first_row < config.vocab_size as u32 {
+        let rows = head_rows_per_read.min(config.vocab_size as u32 - first_row);
+        let (dtype, row_bytes) =
+            reader.load_head_rows(head_source, first_row, rows, h_dim, row)?;
+        if dtype != head_dtype || row_bytes != head_row_bytes {
+            return Err(InferenceError::CorruptedWeights.into());
+        }
+        let count = rows as usize;
+        let out_start = first_row as usize;
+        inference::gemv(
+            &row[..count * row_bytes],
+            dtype,
+            &scratch.x[..h_dim],
+            &mut scratch.logits[out_start..out_start + count],
+            count,
+            h_dim,
+        )?;
+        first_row += rows;
+    }
+    // The cap the file declares on its own logits, applied to the whole
+    // vocabulary once every row is projected. The cap is a property of the
+    // logits, not of the run of rows that projected them, so it is applied
+    // where the vocabulary is complete.
+    inference::softcap_logits(
+        &mut scratch.logits[..config.vocab_size],
+        config.final_logit_softcapping,
+    );
+    Ok(())
+}
+
+/// Batched streamed prefill: reads each transformer block from storage ONCE per
+/// chunk of up to `MAX_PREFILL_CHUNK` prompt positions, eliminating `(N - 1)`
+/// redundant full-model VFS/ATA PIO passes over QEMU storage while keeping the
+/// causal KV-cache updates and arithmetic identical to sequential `streamed_step`.
+#[allow(clippy::too_many_arguments)]
+fn streamed_prefill_batch<S: PositionRead>(
+    reader: &mut WeightReader<S>,
+    config: &ModelConfig,
+    tokens: &[u32],
+    start_pos: usize,
+    scratch: &mut Scratch,
+    kv_cache: &mut KvCache,
+    final_norm: &[f32],
+    row: &mut Vec<u8>,
+    scale: f32,
+    head_source: OutputHeadSource,
+    head_dtype: u32,
+    head_row_bytes: usize,
+    head_rows_per_read: u32,
+    rope_freqs: Option<&[f32]>,
+    mut per_layer: Option<(&PerLayerModel, &mut PerLayerBuffers)>,
+    is_cancelled: &impl Fn() -> bool,
+) -> Result<(), LoadError> {
+    if tokens.is_empty() {
+        return Ok(());
+    }
+    let h_dim = config.hidden_dim;
+    let last_pos = start_pos
+        .checked_add(tokens.len() - 1)
+        .ok_or(InferenceError::ContextLengthExceeded)?;
+    if last_pos >= kv_cache.seq_len {
+        return Err(InferenceError::ContextLengthExceeded.into());
+    }
+    config.check_attention_shape()?;
+    if kv_cache.head_dim != config.head_dim
+        || kv_cache.num_kv_heads != config.num_kv_heads
+        || kv_cache.num_layers < config.kv_owning_layers()
+        || kv_cache.seq_len < config.seq_len
+    {
+        return Err(InferenceError::BufferTooSmall.into());
+    }
+    if final_norm.len() < h_dim {
+        return Err(InferenceError::CorruptedWeights.into());
+    }
+
+    const MAX_PREFILL_CHUNK: usize = 64;
+    let chunk_cap = tokens.len().min(MAX_PREFILL_CHUNK);
+    let mut x_batch = zeroed_floats(chunk_cap.saturating_mul(h_dim))?;
+    let per_layer_width = config.per_layer_input.unwrap_or(0);
+    let per_layer_stride = config.num_layers.saturating_mul(per_layer_width);
+    let mut per_layer_batch = if per_layer.is_some() {
+        if per_layer_width == 0 {
+            return Err(InferenceError::CorruptedWeights.into());
+        }
+        zeroed_floats(chunk_cap.saturating_mul(per_layer_stride))?
+    } else {
+        Vec::new()
+    };
+
+    reader.set_shared_kv_layers(config.kv_owning_layers());
+
+    let mut chunk_start = 0usize;
+    while chunk_start < tokens.len() {
+        let chunk_end = (chunk_start + MAX_PREFILL_CHUNK).min(tokens.len());
+        let chunk_len = chunk_end - chunk_start;
+        let is_final_chunk = chunk_end == tokens.len();
+
+        for i in 0..chunk_len {
+            if is_cancelled() {
+                return Err(InferenceError::Cancelled.into());
+            }
+            let token = tokens[chunk_start + i];
+            let x_slice = &mut x_batch[i * h_dim..(i + 1) * h_dim];
+            let (dtype, row_bytes) = reader.load_embedding_row(token, h_dim, row)?;
+            embedding_row_into(&row[..row_bytes as usize], dtype, scale, x_slice)?;
+            if let Some((model, buffers)) = per_layer.as_mut() {
+                let pl_slice =
+                    &mut per_layer_batch[i * per_layer_stride..(i + 1) * per_layer_stride];
+                model.build_token(
+                    reader,
+                    config,
+                    token,
+                    x_slice,
+                    &mut buffers.token_bytes,
+                    &mut buffers.token_values,
+                    &mut buffers.projection_values,
+                    pl_slice,
+                )?;
+            }
+        }
+
+        for block in 0..config.num_layers {
+            if is_cancelled() {
+                return Err(InferenceError::Cancelled.into());
+            }
+            reader.load_block(block)?;
+            let lw = reader.block();
+            for i in 0..chunk_len {
+                let pos = start_pos + chunk_start + i;
+                let x_slice = &mut x_batch[i * h_dim..(i + 1) * h_dim];
+                scratch.x[..h_dim].copy_from_slice(x_slice);
+                let block_per_layer = match per_layer.as_ref() {
+                    Some(_) => {
+                        let base = i * per_layer_stride + block * per_layer_width;
+                        Some(reader.per_layer_weights(&per_layer_batch[base..base + per_layer_width]))
+                    }
+                    None => None,
+                };
+                run_block(
+                    block,
+                    &lw,
+                    block_per_layer.as_ref(),
+                    rope_freqs,
+                    pos,
+                    config,
+                    kv_cache,
+                    scratch,
+                )?;
+                x_slice.copy_from_slice(&scratch.x[..h_dim]);
+            }
+        }
+
+        if is_final_chunk {
+            let last_i = chunk_len - 1;
+            scratch.x[..h_dim].copy_from_slice(&x_batch[last_i * h_dim..(last_i + 1) * h_dim]);
+            project_streamed_logits(
+                reader,
+                config,
+                scratch,
+                final_norm,
+                row,
+                head_source,
+                head_dtype,
+                head_row_bytes,
+                head_rows_per_read,
+            )?;
+        }
+        kv_cache.len = start_pos + chunk_end;
+        chunk_start = chunk_end;
+    }
+    Ok(())
 }
 
 /// One forward step over streamed weights: embedding row, every block read-run-
@@ -3063,40 +3263,17 @@ fn streamed_step<S: PositionRead>(
     }
 
     if compute_logits {
-        inference::rms_norm(&mut scratch.x[..h_dim], final_norm, config.rms_norm_eps);
-        scratch.hidden[..h_dim].copy_from_slice(&scratch.x[..h_dim]);
-
-        // Logits a run of vocabulary rows at a time: the head is never held whole.
-        // Each row is projected against the normalised stream, so the peak is one
-        // run of rows of the head rather than the full `[hidden, vocab]`.
-        let mut first_row = 0u32;
-        while first_row < config.vocab_size as u32 {
-            let rows = head_rows_per_read.min(config.vocab_size as u32 - first_row);
-            let (dtype, row_bytes) =
-                reader.load_head_rows(head_source, first_row, rows, h_dim, row)?;
-            if dtype != head_dtype || row_bytes != head_row_bytes {
-                return Err(InferenceError::CorruptedWeights.into());
-            }
-            let count = rows as usize;
-            let out_start = first_row as usize;
-            inference::gemv(
-                &row[..count * row_bytes],
-                dtype,
-                &scratch.x[..h_dim],
-                &mut scratch.logits[out_start..out_start + count],
-                count,
-                h_dim,
-            )?;
-            first_row += rows;
-        }
-        // The cap the file declares on its own logits, applied to the whole
-        // vocabulary once every row is projected. The cap is a property of the
-        // logits, not of the run of rows that projected them, so it is applied
-        // where the vocabulary is complete.
-        inference::softcap_logits(
-            &mut scratch.logits[..config.vocab_size],
-            config.final_logit_softcapping,
-        );
+        project_streamed_logits(
+            reader,
+            config,
+            scratch,
+            final_norm,
+            row,
+            head_source,
+            head_dtype,
+            head_row_bytes,
+            head_rows_per_read,
+        )?;
     }
     kv_cache.len = pos + 1;
     Ok(())
