@@ -91,7 +91,10 @@ def test_the_app_runtime_runs_the_manifest_activity_across_every_dex_file():
     # The activity an application is started through is the one its own
     # manifest declares, and the manifest is read from the artifact the
     # platform verified -- not from a name the runtime invented.
-    assert "interos_android_format::apk::ApkPackage::parse(" in service_lib
+    assert (
+        "interos_android_format::apk::ApkPackage::parse(" in service_lib
+        or "interos_android_format::apk::ApkPackage::parse_for_runtime(" in service_lib
+    )
     assert "interos_acr::manager::resolve_manifest_activity_reporting(" in service_lib
     assert "manager.run_managed_activity_lifecycle(pid, &entry_activity)" in service_lib
     assert "inst.bind_storage_context();" in service_lib
