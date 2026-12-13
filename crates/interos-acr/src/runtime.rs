@@ -2098,6 +2098,7 @@ const FIELD_DRAWABLE_COLOR: u16 = 0xFFB8;
 const FIELD_WIC_BEHAVIOR: u16 = 0xFFB9;
 const FIELD_WIC_APPEARANCE: u16 = 0xFFBA;
 const FIELD_WINDOW_INSETS_CONTROLLER: u16 = 0xFFBB;
+const FIELD_VIEW_TEXT_SELECTABLE: u16 = 0xFFB4;
 const FIELD_VIEW_IME_OPTIONS: u16 = 0xFFB5;
 const FIELD_VIEW_INPUT_TYPE: u16 = 0xFFB6;
 const FIELD_VIEW_HAS_LAYOUT: u16 = 0xFFB7;
@@ -6724,7 +6725,67 @@ impl DalvikVmState {
                     self.last_return_string = None;
                     Ok(Some(arr_id))
                 }
-                "addTextChangedListener"
+                "setTextIsSelectable" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in TextView.setTextIsSelectable")));
+                    }
+                    let selectable = u32::from(arg_values.get(1).copied().unwrap_or(0) != 0);
+                    if let Ok(obj) = self.get_object_mut(receiver) {
+                        obj.set_field(FIELD_VIEW_TEXT_SELECTABLE, selectable);
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(Some(0))
+                }
+                "isTextSelectable" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in TextView.isTextSelectable")));
+                    }
+                    let selectable = self
+                        .get_object(receiver)
+                        .ok()
+                        .map(|o| u32::from(o.get_field(FIELD_VIEW_TEXT_SELECTABLE) != 0))
+                        .unwrap_or(0);
+                    self.last_return_value = selectable;
+                    self.last_return_string = None;
+                    Ok(Some(selectable))
+                }
+                "length" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in TextView.length")));
+                    }
+                    let len = match self.get_object(receiver) {
+                        Ok(obj) => match &obj.payload {
+                            ObjectPayload::View { text, .. } => text.encode_utf16().count() as u32,
+                            _ => 0,
+                        },
+                        Err(_) => 0,
+                    };
+                    self.last_return_value = len;
+                    self.last_return_string = None;
+                    Ok(Some(len))
+                }
+                "getSelectionStart" | "getSelectionEnd" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in TextView.getSelection")));
+                    }
+                    let sel = match self.get_object(receiver) {
+                        Ok(obj) => match &obj.payload {
+                            ObjectPayload::View { text, .. } => text.encode_utf16().count() as u32,
+                            _ => 0,
+                        },
+                        Err(_) => 0,
+                    };
+                    self.last_return_value = sel;
+                    self.last_return_string = None;
+                    Ok(Some(sel))
+                }
+                "getLayout" => {
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(Some(0))
+                }
+                "setMovementMethod" | "addTextChangedListener"
                 | "removeTextChangedListener"
                 | "setMaxLines"
                 | "setAllCaps"
@@ -33109,6 +33170,16 @@ mod tests {
 
         let err = vm.dispatch_framework_method(&dex, "Landroid/widget/EditText;", "setRawInputType", &[0, 1], &[0, 1]);
         assert!(matches!(err, Err(DalvikVmError::UnhandledException(id)) if vm.describe_exception(id).unwrap().0 == "Ljava/lang/NullPointerException;"));
+
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/widget/EditText;", "isTextSelectable", &[0], &[ed]).unwrap(), 0);
+        vm.dispatch_framework_method(&dex, "Landroid/widget/EditText;", "setTextIsSelectable", &[0, 1], &[ed, 1]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/widget/EditText;", "isTextSelectable", &[0], &[ed]).unwrap(), 1);
+        let txt = vm.allocate_string("hello").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/EditText;", "setText", &[0, 1], &[ed, txt]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/widget/EditText;", "length", &[0], &[ed]).unwrap(), 5);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/widget/EditText;", "getSelectionStart", &[0], &[ed]).unwrap(), 5);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/widget/EditText;", "getSelectionEnd", &[0], &[ed]).unwrap(), 5);
+        assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/widget/EditText;", "getLayout", &[0], &[ed]).unwrap(), 0);
     }
 }
 
