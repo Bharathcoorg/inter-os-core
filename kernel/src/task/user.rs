@@ -851,7 +851,11 @@ pub(crate) fn capabilities_from_rapp_with_trust(
             6 => (CapabilityType::IpcReceive, Rights::READ, ipc_target),
             9 => (CapabilityType::FileSystemRead, Rights::READ, 0),
             10 => (CapabilityType::FileSystemWrite, Rights::WRITE, 0),
-            11 => (CapabilityType::StorageRawBlock, Rights::READ | Rights::WRITE, 0),
+            // Raw-block access is read-only for every manifest. The kernel's
+            // artifact lifecycle protects published model bytes by refusing
+            // ordinary filesystem mutation; a manifest-held raw write right
+            // would be a second route around that boundary.
+            11 => (CapabilityType::StorageRawBlock, Rights::READ, 0),
             12 => (CapabilityType::NetworkSocket, Rights::WRITE, 0),
             13 => (CapabilityType::NetworkSend, Rights::WRITE, 0),
             14 => (CapabilityType::NetworkReceive, Rights::READ, 0),
@@ -2944,13 +2948,28 @@ mod tests {
     }
 
     #[test]
+    fn manifest_raw_block_access_is_read_only() {
+        use crate::capability::{CapabilityType, Rights};
+        let table = capabilities_from_rapp_with_trust(&[11], 0x1234, true)
+            .expect("raw-block read authority remains declarable");
+        let cap = table.get(0).expect("raw-block slot");
+        assert_eq!(cap.cap_type, CapabilityType::StorageRawBlock);
+        assert_eq!(cap.rights, Rights::READ);
+        assert!(
+            !cap.rights.contains(Rights::WRITE),
+            "a manifest must not receive raw-block write authority"
+        );
+    }
+
+    #[test]
     fn the_minter_refuses_every_id_the_manifest_may_not_declare() {
-        // WHY these ids: 33..=39 and 43 are audited per-app grants,
-        // consent-gated authority or authority with no consumer. The kernel
-        // mints the first two kinds itself for the clients it audited, and a
-        // manifest must not be a second route to them -- so the minter has no
-        // arm for any of them and refuses them for every publisher.
-        for id in [33u16, 34, 35, 36, 37, 38, 39, 43] {
+        // WHY these ids: 33..=39, 43 and 44 are audited per-app grants,
+        // consent-gated authority, platform-only authority or authority with
+        // no manifest consumer. The kernel mints the first two kinds itself
+        // for the clients it audited, and a manifest must not be a second route
+        // to them -- so the minter has no arm for any of them and refuses them
+        // for every publisher.
+        for id in [33u16, 34, 35, 36, 37, 38, 39, 43, 44] {
             assert!(
                 capabilities_from_rapp(&[id], 0x1234).is_err(),
                 "id {} must be refused for an ordinary publisher",

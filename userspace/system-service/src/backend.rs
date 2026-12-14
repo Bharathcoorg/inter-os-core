@@ -410,6 +410,13 @@ pub struct ProvisionedModel {
     pub source_len: usize,
     pub sha256: [u8; 32],
     pub artifact_bytes: u64,
+    /// The kernel publication generation covered by this trust decision.
+    ///
+    /// A digest alone names bytes, not one immutable publication of them. The
+    /// generation binds the decision to the descriptor-bound identity the
+    /// kernel issued, so a later publication cannot inherit an earlier trust
+    /// decision merely because it happens to contain the same bytes.
+    pub generation: u64,
     /// Explicit cryptographic trust state. Provisioning records the digest but
     /// does NOT imply trust; see [`ProvisionedRegistry::mark_trusted`].
     pub trust: TrustState,
@@ -466,6 +473,7 @@ impl ProvisionedModel {
             source_len: 0,
             sha256: [0u8; 32],
             artifact_bytes: 0,
+            generation: 0,
             trust: TrustState::UserImported,
             active: false,
         }
@@ -497,6 +505,30 @@ impl ProvisionedRegistry {
     /// lowered only when the digest actually changes, because then the bytes are
     /// not the ones the user trusted.
     pub fn provision(&mut self, source: &str, sha256: [u8; 32], artifact_bytes: u64) -> bool {
+        self.provision_generation(source, sha256, artifact_bytes, 0)
+    }
+
+    /// Records the expected bytes and kernel publication generation for an
+    /// installed model. A different generation is a different immutable
+    /// artifact identity and therefore requires a fresh explicit trust
+    /// decision.
+    pub fn provision_artifact(
+        &mut self,
+        source: &str,
+        sha256: [u8; 32],
+        artifact_bytes: u64,
+        generation: u64,
+    ) -> bool {
+        self.provision_generation(source, sha256, artifact_bytes, generation)
+    }
+
+    fn provision_generation(
+        &mut self,
+        source: &str,
+        sha256: [u8; 32],
+        artifact_bytes: u64,
+        generation: u64,
+    ) -> bool {
         let bytes = source.as_bytes();
         if bytes.is_empty() || bytes.len() > 128 || bytes.contains(&0) { return false; }
         let len = bytes.len();
@@ -507,9 +539,12 @@ impl ProvisionedRegistry {
             .iter_mut()
             .find(|e| e.active && &e.source[..e.source_len] == bytes)
         {
-            let changed = slot.sha256 != sha256 || slot.artifact_bytes != artifact_bytes;
+            let changed = slot.sha256 != sha256
+                || slot.artifact_bytes != artifact_bytes
+                || slot.generation != generation;
             slot.sha256 = sha256;
             slot.artifact_bytes = artifact_bytes;
+            slot.generation = generation;
             if changed {
                 slot.trust = TrustState::UserImported;
             }
@@ -523,6 +558,7 @@ impl ProvisionedRegistry {
                     source_len: len,
                     sha256,
                     artifact_bytes,
+                    generation,
                     trust: TrustState::UserImported,
                     active: true,
                 };
@@ -538,6 +574,15 @@ impl ProvisionedRegistry {
             .iter()
             .find(|e| e.active && &e.source[..e.source_len] == source.as_bytes())
             .map(|e| (e.sha256, e.artifact_bytes))
+    }
+
+    /// The digest, length, and kernel publication generation covered by the
+    /// trust record for `source`.
+    pub fn expected_identity_for(&self, source: &str) -> Option<([u8; 32], u64, u64)> {
+        self.entries
+            .iter()
+            .find(|e| e.active && &e.source[..e.source_len] == source.as_bytes())
+            .map(|e| (e.sha256, e.artifact_bytes, e.generation))
     }
 
     /// Explicitly grants cryptographic trust to a provisioned source. The only

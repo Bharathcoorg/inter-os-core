@@ -71,6 +71,7 @@ use crate::capability::{CapError, CapHandle, CapabilityType, Rights};
 use crate::drivers::{BlockDevice, ATA_PRIMARY, SECTOR_SIZE};
 use crate::drivers::display::DisplayDriver;
 use crate::hal::traits::PowerController;
+use crate::fs::vfs::{ArtifactIdentity, ArtifactStatus};
 use crate::fs::{FileDescriptor, FileStat, FileType, FsError, VFS};
 use crate::ipc::{IpcError, IpcMessage, IPC_ROUTER};
 use crate::net::NetError;
@@ -372,7 +373,70 @@ pub enum SyscallNumber {
     AudioCaptureRead = 183,
     AudioCaptureStatus = 184,
     AudioCaptureClose = 185,
+    /// Queries the immutable artifact identity captured by an open descriptor.
+    FsArtifactIdentity = 186,
+    /// Transactionally replaces a model artifact with a verified candidate.
+    FsArtifactReplace = 187,
+    /// Explicitly revokes and removes a published model artifact.
+    FsArtifactRemove = 188,
 }
+
+/// Current version of the immutable model-artifact syscall records.
+pub const ARTIFACT_RECORD_VERSION: u32 = 1;
+
+/// ABI status values used by [`ArtifactIdentityRecord`].
+pub const ARTIFACT_STATUS_PUBLISHED: u32 = 0;
+pub const ARTIFACT_STATUS_RETIRED: u32 = 1;
+pub const ARTIFACT_STATUS_REVOKED: u32 = 2;
+
+/// Fixed-size identity returned for a descriptor-bound artifact generation.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArtifactIdentityRecord {
+    pub version: u32,
+    pub status: u32,
+    pub inode: u64,
+    pub generation: u64,
+    pub size: u64,
+    pub payload_id: [u8; 32],
+}
+
+/// Fixed-size request for a transactional model-artifact replacement.
+///
+/// The listed fields occupy 360 bytes. `repr(C, align(16))` adds the eight
+/// bytes of tail padding required by the 368-byte ABI contract without moving
+/// any field or changing its offset.
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArtifactReplaceRequest {
+    pub version: u32,
+    pub flags: u32,
+    pub candidate_fd: u32,
+    pub reserved: u32,
+    pub expected_old_generation: u64,
+    pub expected_payload_size: u64,
+    pub expected_old_payload_id: [u8; 32],
+    pub expected_payload_id: [u8; 32],
+    pub target_path_len: u32,
+    pub reserved2: u32,
+    pub target_path: [u8; 256],
+}
+
+/// Fixed-size request for explicit model-artifact removal.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArtifactRemoveRequest {
+    pub version: u32,
+    pub flags: u32,
+    pub fd: u32,
+    pub reserved: u32,
+    pub expected_generation: u64,
+    pub expected_payload_id: [u8; 32],
+}
+
+const _: [(); 64] = [(); core::mem::size_of::<ArtifactIdentityRecord>()];
+const _: [(); 368] = [(); core::mem::size_of::<ArtifactReplaceRequest>()];
+const _: [(); 56] = [(); core::mem::size_of::<ArtifactRemoveRequest>()];
 
 /// Kernel-authenticated task security identity descriptor.
 #[repr(C)]
@@ -1520,6 +1584,105 @@ pub fn sys_fs_mkdir(cap_slot: usize, path: &str) -> Result<(), SyscallResult> {
     Ok(())
 }
 
+/// Maps artifact-lifecycle filesystem failures onto the stable syscall ABI.
+fn map_artifact_fs_error(error: FsError) -> SyscallResult {
+    match error {
+        FsError::CapabilityError(_) | FsError::PermissionDenied => SyscallResult::PermissionDenied,
+        FsError::FileNotFound => SyscallResult::FileNotFound,
+        FsError::InvalidFd => SyscallResult::InvalidFd,
+        FsError::ReadOnlyFileSystem => SyscallResult::ReadOnlyFs,
+        FsError::IntegrityViolation => SyscallResult::IntegrityViolation,
+        _ => SyscallResult::InvalidArguments,
+    }
+}
+
+/// Encodes the immutable identity captured by an artifact descriptor.
+fn encode_artifact_identity_record(
+    identity: &ArtifactIdentity,
+    status: ArtifactStatus,
+) -> ArtifactIdentityRecord {
+    ArtifactIdentityRecord {
+        version: ARTIFACT_RECORD_VERSION,
+        status: status.tag() as u32,
+        inode: identity.inode.0,
+        generation: identity.generation,
+        size: identity.size,
+        payload_id: identity.payload_id,
+    }
+}
+
+/// Serializes an artifact identity record in the fixed little-endian ABI.
+fn artifact_identity_record_bytes(record: &ArtifactIdentityRecord) -> [u8; 64] {
+    let mut bytes = [0u8; 64];
+    bytes[0..4].copy_from_slice(&record.version.to_le_bytes());
+    bytes[4..8].copy_from_slice(&record.status.to_le_bytes());
+    bytes[8..16].copy_from_slice(&record.inode.to_le_bytes());
+    bytes[16..24].copy_from_slice(&record.generation.to_le_bytes());
+    bytes[24..32].copy_from_slice(&record.size.to_le_bytes());
+    bytes[32..64].copy_from_slice(&record.payload_id);
+    bytes
+}
+
+/// Decodes a replacement request without ever forming a reference to
+/// userspace memory. The source is a kernel-owned byte copy.
+fn decode_artifact_replace_request(raw: &[u8; 368]) -> ArtifactReplaceRequest {
+    let mut expected_old_payload_id = [0u8; 32];
+    expected_old_payload_id.copy_from_slice(&raw[32..64]);
+    let mut expected_payload_id = [0u8; 32];
+    expected_payload_id.copy_from_slice(&raw[64..96]);
+    let mut target_path = [0u8; 256];
+    target_path.copy_from_slice(&raw[104..360]);
+
+    ArtifactReplaceRequest {
+        version: u32::from_le_bytes(raw[0..4].try_into().expect("fixed request slice")),
+        flags: u32::from_le_bytes(raw[4..8].try_into().expect("fixed request slice")),
+        candidate_fd: u32::from_le_bytes(raw[8..12].try_into().expect("fixed request slice")),
+        reserved: u32::from_le_bytes(raw[12..16].try_into().expect("fixed request slice")),
+        expected_old_generation: u64::from_le_bytes(raw[16..24].try_into().expect("fixed request slice")),
+        expected_payload_size: u64::from_le_bytes(raw[24..32].try_into().expect("fixed request slice")),
+        expected_old_payload_id,
+        expected_payload_id,
+        target_path_len: u32::from_le_bytes(raw[96..100].try_into().expect("fixed request slice")),
+        reserved2: u32::from_le_bytes(raw[100..104].try_into().expect("fixed request slice")),
+        target_path,
+    }
+}
+
+/// Validates and decodes the target path carried by a replacement request.
+fn artifact_replace_target_path(request: &ArtifactReplaceRequest) -> Result<&str, SyscallResult> {
+    if request.version != ARTIFACT_RECORD_VERSION
+        || request.flags != 0
+        || request.reserved != 0
+        || request.reserved2 != 0
+    {
+        return Err(SyscallResult::InvalidArguments);
+    }
+    let path_len = request.target_path_len as usize;
+    if path_len == 0 || path_len > request.target_path.len() {
+        return Err(SyscallResult::InvalidArguments);
+    }
+    let path_bytes = &request.target_path[..path_len];
+    if path_bytes.contains(&0) {
+        return Err(SyscallResult::InvalidArguments);
+    }
+    core::str::from_utf8(path_bytes).map_err(|_| SyscallResult::InvalidArguments)
+}
+
+/// Decodes a removal request without forming a reference to userspace memory.
+fn decode_artifact_remove_request(raw: &[u8; 56]) -> ArtifactRemoveRequest {
+    let mut expected_payload_id = [0u8; 32];
+    expected_payload_id.copy_from_slice(&raw[24..56]);
+
+    ArtifactRemoveRequest {
+        version: u32::from_le_bytes(raw[0..4].try_into().expect("fixed request slice")),
+        flags: u32::from_le_bytes(raw[4..8].try_into().expect("fixed request slice")),
+        fd: u32::from_le_bytes(raw[8..12].try_into().expect("fixed request slice")),
+        reserved: u32::from_le_bytes(raw[12..16].try_into().expect("fixed request slice")),
+        expected_generation: u64::from_le_bytes(raw[16..24].try_into().expect("fixed request slice")),
+        expected_payload_id,
+    }
+}
+
 /// Reads a 512-byte physical disk sector by LBA from the primary ATA drive.
 ///
 /// Requires the caller to hold a `StorageRawBlock` capability with `Rights::READ`.
@@ -2268,6 +2431,123 @@ pub extern "C" fn sys_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
             Ok(()) => 0,
             Err(e) => e as i64,
         },
+        186 => {
+            // FsArtifactIdentity: a1 = fd, a2 = out_ptr, a3 = out_len.
+            let fd = FileDescriptor(a1 as u32);
+            let out_len = a3 as usize;
+            if out_len < core::mem::size_of::<ArtifactIdentityRecord>() || a2 == 0 {
+                return SyscallResult::InvalidArguments as i64;
+            }
+
+            let sched = SCHEDULER.lock();
+            let current = match sched.current_task() {
+                Some(task) => task,
+                None => return SyscallResult::PermissionDenied as i64,
+            };
+            let task_id = current.id;
+            let cap_table = current.cap_table.clone();
+            drop(sched);
+
+            let identity_status = {
+                let mut vfs = VFS.lock();
+                vfs.artifact_identity_for_task(task_id, &cap_table, 0, fd)
+            };
+            let (identity, status) = match identity_status {
+                Ok(value) => value,
+                Err(error) => return map_artifact_fs_error(error) as i64,
+            };
+            let record = encode_artifact_identity_record(&identity, status);
+            let bytes = artifact_identity_record_bytes(&record);
+            if copy_to_user(a2, &bytes).is_err() {
+                return SyscallResult::InvalidArguments as i64;
+            }
+            SyscallResult::Success as i64
+        }
+        187 => {
+            // FsArtifactReplace: a1 = request_ptr, a2 = request_len.
+            if a2 != core::mem::size_of::<ArtifactReplaceRequest>() as u64 {
+                return SyscallResult::InvalidArguments as i64;
+            }
+            let mut raw = [0u8; core::mem::size_of::<ArtifactReplaceRequest>()];
+            if copy_from_user(&mut raw, a1, core::mem::size_of::<ArtifactReplaceRequest>()).is_err() {
+                return SyscallResult::InvalidArguments as i64;
+            }
+            let request = decode_artifact_replace_request(&raw);
+            let target_path = match artifact_replace_target_path(&request) {
+                Ok(path) => path,
+                Err(error) => return error as i64,
+            };
+
+            let sched = SCHEDULER.lock();
+            let current = match sched.current_task() {
+                Some(task) => task,
+                None => return SyscallResult::PermissionDenied as i64,
+            };
+            let task_id = current.id;
+            let cap_table = current.cap_table.clone();
+            drop(sched);
+
+            let result = {
+                let mut vfs = VFS.lock();
+                vfs.replace_artifact_for_task(
+                    task_id,
+                    &cap_table,
+                    0,
+                    FileDescriptor(request.candidate_fd),
+                    target_path,
+                    request.expected_old_generation,
+                    &request.expected_old_payload_id,
+                    request.expected_payload_size,
+                    &request.expected_payload_id,
+                )
+            };
+            match result {
+                Ok(_) => SyscallResult::Success as i64,
+                Err(error) => map_artifact_fs_error(error) as i64,
+            }
+        }
+        188 => {
+            // FsArtifactRemove: a1 = request_ptr, a2 = request_len.
+            if a2 != core::mem::size_of::<ArtifactRemoveRequest>() as u64 {
+                return SyscallResult::InvalidArguments as i64;
+            }
+            let mut raw = [0u8; core::mem::size_of::<ArtifactRemoveRequest>()];
+            if copy_from_user(&mut raw, a1, core::mem::size_of::<ArtifactRemoveRequest>()).is_err() {
+                return SyscallResult::InvalidArguments as i64;
+            }
+            let request = decode_artifact_remove_request(&raw);
+            if request.version != ARTIFACT_RECORD_VERSION
+                || request.flags != 0
+                || request.reserved != 0
+            {
+                return SyscallResult::InvalidArguments as i64;
+            }
+
+            let sched = SCHEDULER.lock();
+            let current = match sched.current_task() {
+                Some(task) => task,
+                None => return SyscallResult::PermissionDenied as i64,
+            };
+            let task_id = current.id;
+            let cap_table = current.cap_table.clone();
+            drop(sched);
+
+            let result = {
+                let mut vfs = VFS.lock();
+                vfs.remove_artifact_for_task(
+                    task_id,
+                    &cap_table,
+                    0,
+                    FileDescriptor(request.fd),
+                    request.expected_generation,
+                    &request.expected_payload_id,
+                )
+            };
+            match result {
+                Ok(()) => SyscallResult::Success as i64,
+                Err(error) => map_artifact_fs_error(error) as i64,
+            }
+        }
         10 => {
             // FsWrite: a1 = cap_slot, a2 = fd, a3 = buf_ptr, a4 = buf_len
             //
@@ -10156,6 +10436,107 @@ mod tests {
         assert_eq!(out[48], 1, "read_only is carried in the first byte of its field");
         assert_eq!(&out[56..88], &[0xA5u8; 32]);
         assert_eq!(&out[88..96], &0x1234_5678_9ABC_DEF0u64.to_le_bytes());
+    }
+
+    #[test]
+    fn artifact_identity_record_layout_is_pinned() {
+        let identity = ArtifactIdentity {
+            inode: crate::fs::InodeId(0x0102_0304_0506_0708),
+            payload_id: [0xA5; 32],
+            generation: 0x1112_1314_1516_1718,
+            size: 0x2122_2324_2526_2728,
+        };
+        let record = encode_artifact_identity_record(&identity, ArtifactStatus::Published);
+        let bytes = artifact_identity_record_bytes(&record);
+
+        assert_eq!(core::mem::size_of::<ArtifactIdentityRecord>(), 64);
+        assert_eq!(&bytes[0..4], &ARTIFACT_RECORD_VERSION.to_le_bytes());
+        assert_eq!(&bytes[4..8], &ARTIFACT_STATUS_PUBLISHED.to_le_bytes());
+        assert_eq!(&bytes[8..16], &0x0102_0304_0506_0708u64.to_le_bytes());
+        assert_eq!(&bytes[16..24], &0x1112_1314_1516_1718u64.to_le_bytes());
+        assert_eq!(&bytes[24..32], &0x2122_2324_2526_2728u64.to_le_bytes());
+        assert_eq!(&bytes[32..64], &[0xA5u8; 32]);
+    }
+
+    #[test]
+    fn artifact_lifecycle_syscalls_reject_wrong_request_sizes() {
+        for request_len in [367u64, 369u64] {
+            assert_eq!(
+                sys_dispatch(187, 0, request_len, 0, 0, 0),
+                SyscallResult::InvalidArguments as i64
+            );
+        }
+        for request_len in [55u64, 57u64] {
+            assert_eq!(
+                sys_dispatch(188, 0, request_len, 0, 0, 0),
+                SyscallResult::InvalidArguments as i64
+            );
+        }
+    }
+
+    #[test]
+    fn artifact_lifecycle_syscalls_reject_bad_versions_and_flags() {
+        let user_addr = 0x2600u64;
+
+        let mut replace = [0u8; 368];
+        replace[0..4].copy_from_slice(&2u32.to_le_bytes());
+        register_test_user_buffer(user_addr, &replace);
+        assert_eq!(
+            sys_dispatch(187, user_addr, replace.len() as u64, 0, 0, 0),
+            SyscallResult::InvalidArguments as i64
+        );
+        clear_test_user_buffers();
+
+        replace[0..4].copy_from_slice(&ARTIFACT_RECORD_VERSION.to_le_bytes());
+        replace[4..8].copy_from_slice(&1u32.to_le_bytes());
+        register_test_user_buffer(user_addr, &replace);
+        assert_eq!(
+            sys_dispatch(187, user_addr, replace.len() as u64, 0, 0, 0),
+            SyscallResult::InvalidArguments as i64
+        );
+        clear_test_user_buffers();
+
+        let mut remove = [0u8; 56];
+        remove[0..4].copy_from_slice(&2u32.to_le_bytes());
+        register_test_user_buffer(user_addr, &remove);
+        assert_eq!(
+            sys_dispatch(188, user_addr, remove.len() as u64, 0, 0, 0),
+            SyscallResult::InvalidArguments as i64
+        );
+        clear_test_user_buffers();
+
+        remove[0..4].copy_from_slice(&ARTIFACT_RECORD_VERSION.to_le_bytes());
+        remove[4..8].copy_from_slice(&1u32.to_le_bytes());
+        register_test_user_buffer(user_addr, &remove);
+        assert_eq!(
+            sys_dispatch(188, user_addr, remove.len() as u64, 0, 0, 0),
+            SyscallResult::InvalidArguments as i64
+        );
+        clear_test_user_buffers();
+    }
+
+    #[test]
+    fn artifact_replace_path_must_be_strict_utf8_without_nul() {
+        let mut raw = [0u8; 368];
+        raw[0..4].copy_from_slice(&ARTIFACT_RECORD_VERSION.to_le_bytes());
+        raw[96..100].copy_from_slice(&3u32.to_le_bytes());
+        raw[104..107].copy_from_slice(b"/x\0");
+        let request = decode_artifact_replace_request(&raw);
+        assert_eq!(
+            artifact_replace_target_path(&request),
+            Err(SyscallResult::InvalidArguments)
+        );
+
+        raw[104..107].copy_from_slice(&[0xFF, b'x', b'/']);
+        let request = decode_artifact_replace_request(&raw);
+        assert_eq!(
+            artifact_replace_target_path(&request),
+            Err(SyscallResult::InvalidArguments)
+        );
+
+        raw[104..107].copy_from_slice(b"/ok");
+        let request = decode_artifact_replace_request(&raw);
+        assert_eq!(artifact_replace_target_path(&request), Ok("/ok"));
     }
 
     /// The `FileType` tags are part of the ABI, so their order is load-bearing.

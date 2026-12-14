@@ -65,6 +65,8 @@ const DATA_ENTRY_EXTERNAL: u32 = 0x8000_0000;
 const DATA_ENTRY_STREAMED: u32 = 0x4000_0000;
 /// The prefix of every block-backed payload name.
 const SPILL_PREFIX: &str = "/data/.vfs.s.";
+/// The prefix of every content-addressed published-artifact payload.
+const ARTIFACT_SPILL_PREFIX: &str = "/data/.vfs.a.";
 /// The namespace whose files live on the device instead of in the kernel heap.
 ///
 /// WHY a namespace and not a size: a weight file is known in advance to be
@@ -140,6 +142,79 @@ pub enum FileType {
     DeviceNode,
 }
 
+/// The lifecycle state of a kernel-published model artifact.
+///
+/// WHY this is separate from the file type and mode bits: a mode says who may
+/// ask to change a node, while publication says that the bytes behind a node
+/// are a frozen generation that ordinary filesystem operations must never
+/// change. A privileged caller, an already-open writable descriptor, or a
+/// `chmod` that makes the mode writable again must not be able to cross that
+/// line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArtifactStatus {
+    /// The inode is the current publication at its path.
+    Published,
+    /// A newer publication replaced this inode's path. Existing descriptors may
+    /// still read exactly these bytes until they are closed.
+    Retired,
+    /// The publication was explicitly revoked. Existing descriptors fail
+    /// closed rather than being redirected to another artifact.
+    Revoked,
+}
+
+/// The immutable identity of one published artifact generation.
+///
+/// The inode id identifies the kernel object, the payload id is the SHA-256 of
+/// its bytes, and the generation distinguishes two publications of the same
+/// bytes. A trust decision is made against this tuple and the opened
+/// descriptor that captured it, never against a mutable path lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArtifactIdentity {
+    pub inode: InodeId,
+    pub payload_id: [u8; 32],
+    pub generation: u64,
+    pub size: u64,
+}
+
+/// Kernel-owned immutable state for a published model artifact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArtifactState {
+    pub payload_id: [u8; 32],
+    pub generation: u64,
+    pub size: u64,
+    pub status: ArtifactStatus,
+}
+
+impl ArtifactStatus {
+    pub const fn tag(self) -> u8 {
+        match self {
+            ArtifactStatus::Published => 0,
+            ArtifactStatus::Retired => 1,
+            ArtifactStatus::Revoked => 2,
+        }
+    }
+
+    pub const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(ArtifactStatus::Published),
+            1 => Some(ArtifactStatus::Retired),
+            2 => Some(ArtifactStatus::Revoked),
+            _ => None,
+        }
+    }
+}
+
+impl ArtifactState {
+    pub const fn identity(&self, inode: InodeId) -> ArtifactIdentity {
+        ArtifactIdentity {
+            inode,
+            payload_id: self.payload_id,
+            generation: self.generation,
+            size: self.size,
+        }
+    }
+}
+
 /// Filesystem metadata structure.
 #[derive(Debug, Clone)]
 pub struct FileStat {
@@ -204,7 +279,18 @@ pub struct Inode {
     /// those sites say that the payload is on the device and has to be
     /// streamed, rather than reporting it as a file with no contents.
     pub block_backed: bool,
+    /// The block-store name that owns this inode's bytes.
+    ///
+    /// WHY it is captured on the inode instead of derived from `path`: a
+    /// publication replaces the path with a fresh inode while the retired
+    /// generation keeps its bytes. Deriving the backing name from the mutable
+    /// path would let the replacement overwrite the bytes an existing
+    /// descriptor still reads.
+    pub payload_storage_path: String,
     pub sha256_digest: [u8; 32],
+    /// Immutable publication state, present only for kernel-published model
+    /// artifacts. Its presence, not the mode bits, makes the bytes frozen.
+    pub artifact: Option<ArtifactState>,
     pub children: Vec<InodeId>,
 }
 
@@ -215,6 +301,10 @@ pub struct OpenFileHandle {
     pub inode_id: InodeId,
     pub offset: usize,
     pub rights: Rights,
+    /// The immutable artifact generation this descriptor captured at open (or
+    /// when a staged candidate was published). `None` means the descriptor was
+    /// never bound to a kernel-published artifact.
+    pub artifact_identity: Option<ArtifactIdentity>,
 }
 
 /// Filesystem errors.
@@ -277,6 +367,16 @@ pub struct SpillStore {
     /// places a publish asks the device to hold bytes, and a test that can only
     /// inject one of them cannot show what a refusal of the other leaves behind.
     pub journal: fn(&[u8]) -> bool,
+    /// Encrypts one commit-container payload.
+    ///
+    /// WHY the store owns this step: the production device store uses the
+    /// platform keystore, while the in-memory test store uses an identity
+    /// envelope. Keeping the boundary in the store lets the same transactional
+    /// publish and restore code run in both settings without weakening the
+    /// production path.
+    pub seal: fn(&[u8], &mut Vec<u8>) -> bool,
+    /// Decrypts one commit-container payload.
+    pub open: fn(&[u8], &mut [u8]) -> Option<usize>,
 }
 
 /// Commits the data half to the legacy journal slot the restore falls back to.
@@ -284,9 +384,29 @@ fn device_journal(sealed: &[u8]) -> bool {
     crate::storage::persistent::commit_kind(&sealed,4).is_ok()
 }
 
+/// Encrypts a commit container with the platform storage key.
+fn device_seal(plain: &[u8], out: &mut Vec<u8>) -> bool {
+    crate::storage::encrypted::seal(plain, out).is_ok()
+}
+
+/// Decrypts a commit container with the platform storage key.
+fn device_open(sealed: &[u8], out: &mut [u8]) -> Option<usize> {
+    crate::storage::encrypted::open(sealed, out).ok()
+}
+
 /// Writes a whole payload into a block-store file.
+///
+/// WHY the artifact prefix is dispatched here: the backing namespace is
+/// deliberately closed to generic filesystem mutations. The VFS still uses
+/// one spill-store interface for ordinary and artifact payloads, so this
+/// narrow adapter is the one place where the reserved namespace selects the
+/// dedicated, prefix-checking backend API.
 fn device_write(name: &str, data: &[u8]) -> bool {
-    crate::storage::filesystem::store_data_file(name, data).is_ok()
+    if name.starts_with(ARTIFACT_SPILL_PREFIX) {
+        crate::storage::filesystem::store_artifact_file(name, data).is_ok()
+    } else {
+        crate::storage::filesystem::store_data_file(name, data).is_ok()
+    }
 }
 
 /// Reads up to `out.len()` bytes from `offset` of a block-store file.
@@ -301,22 +421,38 @@ fn device_file_len(name: &str) -> Option<u64> {
 
 /// Removes a block-store file.
 fn device_remove(name: &str) -> bool {
-    crate::storage::filesystem::remove_data_file(name).is_ok()
+    if name.starts_with(ARTIFACT_SPILL_PREFIX) {
+        crate::storage::filesystem::remove_artifact_file(name).is_ok()
+    } else {
+        crate::storage::filesystem::remove_data_file(name).is_ok()
+    }
 }
 
 /// Makes a block-store file exist with room for `capacity` bytes.
 fn device_reserve(name: &str, capacity: u64) -> bool {
-    crate::storage::filesystem::reserve_data_file(name, capacity).is_ok()
+    if name.starts_with(ARTIFACT_SPILL_PREFIX) {
+        crate::storage::filesystem::reserve_artifact_file(name, capacity).is_ok()
+    } else {
+        crate::storage::filesystem::reserve_data_file(name, capacity).is_ok()
+    }
 }
 
 /// Writes `data` at `offset` inside a block-store file.
 fn device_write_at(name: &str, offset: u64, data: &[u8]) -> bool {
-    crate::storage::filesystem::store_data_file_range(name, offset, data).is_ok()
+    if name.starts_with(ARTIFACT_SPILL_PREFIX) {
+        crate::storage::filesystem::store_artifact_file_range(name, offset, data).is_ok()
+    } else {
+        crate::storage::filesystem::store_data_file_range(name, offset, data).is_ok()
+    }
 }
 
 /// Publishes a new length for a block-store file.
 fn device_truncate(name: &str, new_size: u64) -> bool {
-    crate::storage::filesystem::truncate_data_file(name, new_size).is_ok()
+    if name.starts_with(ARTIFACT_SPILL_PREFIX) {
+        crate::storage::filesystem::truncate_artifact_file(name, new_size).is_ok()
+    } else {
+        crate::storage::filesystem::truncate_data_file(name, new_size).is_ok()
+    }
 }
 
 impl SpillStore {
@@ -331,6 +467,8 @@ impl SpillStore {
             write_at: device_write_at,
             truncate: device_truncate,
             journal: device_journal,
+            seal: device_seal,
+            open: device_open,
         }
     }
 }
@@ -635,6 +773,14 @@ pub struct Vfs {
     path_to_inode: BTreeMap<String, InodeId>,
     hard_links: BTreeMap<String, InodeId>,
     next_inode: u64,
+    /// The next publication generation the kernel may assign.
+    ///
+    /// WHY it is device-wide and durable: a generation has to distinguish two
+    /// publications even when a path is removed and later reused. A per-path
+    /// counter would restart at one and make an old descriptor's identity
+    /// ambiguous after a removal, so the counter is persisted with the inode
+    /// tree and only moves forward.
+    next_artifact_generation: u64,
     task_file_tables: BTreeMap<TaskId, Vec<Option<OpenFileHandle>>>,
     /// Set the first time a persistence attempt is refused, and never reset.
     ///
@@ -834,6 +980,14 @@ fn protected_read_check(inode: &Inode, data: &[u8]) -> Result<(), FsError> {
 /// `ReadOnlySystem` inode must have its digest attested by the signed manifest.
 /// Mutable user data is unaffected.
 fn protected_read_gate(inode: &Inode) -> Result<(), FsError> {
+    if let Some(artifact) = inode.artifact.as_ref() {
+        // A retired generation is still readable through the descriptor that
+        // captured it. Revocation is different: it invalidates every open
+        // session, so even a live descriptor must fail closed.
+        if artifact.status == ArtifactStatus::Revoked {
+            return Err(FsError::IntegrityViolation);
+        }
+    }
     if inode.file_type == FileType::ReadOnlySystem
         && crate::storage::verified::provisioned_root().is_some()
     {
@@ -854,6 +1008,7 @@ impl Vfs {
             path_to_inode: BTreeMap::new(),
             hard_links: BTreeMap::new(),
             next_inode: 1,
+            next_artifact_generation: 1,
             task_file_tables: BTreeMap::new(),
             persist_unavailable: core::cell::Cell::new(false),
             storage_generation: 0,
@@ -879,6 +1034,7 @@ impl Vfs {
             path_to_inode: BTreeMap::new(),
             hard_links: BTreeMap::new(),
             next_inode: 1,
+            next_artifact_generation: 1,
             task_file_tables: BTreeMap::new(),
             persist_unavailable: core::cell::Cell::new(false),
             storage_generation: 0,
@@ -915,6 +1071,7 @@ impl Vfs {
             path_to_inode: BTreeMap::new(),
             hard_links: BTreeMap::new(),
             next_inode: 1,
+            next_artifact_generation: 1,
             task_file_tables: BTreeMap::new(),
             persist_unavailable: core::cell::Cell::new(false),
             storage_generation: 0,
@@ -981,7 +1138,9 @@ impl Vfs {
             size: 0,
             data: InodeData::Static(&[]),
             block_backed: false,
+            payload_storage_path: String::new(),
             sha256_digest: [0u8; 32],
+            artifact: None,
             children: Vec::new(),
         };
 
@@ -1019,10 +1178,21 @@ impl Vfs {
     /// Atomically renames a regular file or empty directory within the VFS.
     pub fn rename(&mut self, old_path: &str, new_path: &str) -> Result<(), FsError> {
         let old = normalize_path(old_path); let new = normalize_path(new_path);
+        if is_model_artifact_path(&new) { return Err(FsError::PermissionDenied); }
         if old == "/" || new == "/" || old == new { return Err(FsError::InvalidPath); }
         let id = self.lookup(&old).ok_or(FsError::FileNotFound)?;
         if self.path_to_inode.contains_key(&new) || self.hard_links.contains_key(&new) { return Err(FsError::InvalidPath); }
         let src_type = self.inodes.get(&id).map(|i| i.file_type).ok_or(FsError::FileNotFound)?;
+        if self.inodes.get(&id).and_then(|inode| inode.artifact.as_ref()).is_some() {
+            return Err(FsError::ReadOnlyFileSystem);
+        }
+        // A legacy ordinary file at a final model path is still a model
+        // namespace name, not an ordinary document. Moving it out would let
+        // the generic namespace API bypass the lifecycle transaction that
+        // establishes the publication identity.
+        if is_model_artifact_path(&old) {
+            return Err(FsError::PermissionDenied);
+        }
         if src_type == FileType::ReadOnlySystem { return Err(FsError::ReadOnlyFileSystem); }
         if src_type == FileType::DeviceNode { return Err(FsError::PermissionDenied); }
         if src_type == FileType::Directory && new.starts_with(&(old.clone() + "/")) {
@@ -1038,7 +1208,11 @@ impl Vfs {
         // exactly the kind of file that does not fit in memory.
         let backed = self.inodes.get(&id).map(|i| i.block_backed).unwrap_or(false);
         if backed {
-            let from = spill_path_for(&old);
+            let from = self
+                .inodes
+                .get(&id)
+                .map(payload_storage_name)
+                .unwrap_or_else(|| spill_path_for(&old));
             let to = spill_path_for(&new);
             let size = self.inodes.get(&id).map(|i| i.size).unwrap_or(0);
             if size > 0 && !self.move_block_store_payload(&from, &to, size) {
@@ -1047,7 +1221,13 @@ impl Vfs {
             (self.spill.remove)(&from);
         }
         self.path_to_inode.remove(&old);
-        if let Some(inode) = self.inodes.get_mut(&id) { inode.path=new.clone(); inode.name=path_filename(&new); }
+        if let Some(inode) = self.inodes.get_mut(&id) {
+            inode.path=new.clone();
+            inode.name=path_filename(&new);
+            if backed {
+                inode.payload_storage_path = spill_path_for(&new);
+            }
+        }
         self.path_to_inode.insert(new,id); self.rebuild_children();
         self.bump_data_generation();
         self.bump_metadata_generation();
@@ -1086,6 +1266,584 @@ impl Vfs {
         matches!((self.spill.file_len)(to), Some(len) if len as usize >= size)
     }
 
+    /// Copies a device-held payload to a fresh backing name without removing
+    /// the source.
+    ///
+    /// WHY the destination is reserved and truncated exactly: a copied model
+    /// must not inherit a tail from an interrupted earlier attempt, and the
+    /// source must remain readable until the publication commit succeeds.
+    fn copy_block_store_payload(&self, from: &str, to: &str, size: usize) -> bool {
+        let _ = (self.spill.remove)(to);
+        if size == 0 {
+            return (self.spill.file_len)(to).is_none();
+        }
+        if !(self.spill.reserve)(to, size as u64) {
+            return false;
+        }
+        let mut chunk = alloc::vec![0u8; core::cmp::min(SPILL_CHUNK_SIZE, size)];
+        let mut offset = 0usize;
+        while offset < size {
+            let want = core::cmp::min(chunk.len(), size - offset);
+            if (self.spill.read_at)(from, offset as u64, &mut chunk[..want]) != Some(want) {
+                let _ = (self.spill.remove)(to);
+                return false;
+            }
+            if !(self.spill.write_at)(to, offset as u64, &chunk[..want]) {
+                let _ = (self.spill.remove)(to);
+                return false;
+            }
+            offset += want;
+        }
+        if !(self.spill.truncate)(to, size as u64) {
+            let _ = (self.spill.remove)(to);
+            return false;
+        }
+        matches!((self.spill.file_len)(to), Some(length) if length == size as u64)
+    }
+
+    /// Counts the descriptors that still name one inode.
+    fn artifact_descriptor_count(&self, inode_id: InodeId) -> usize {
+        self.task_file_tables
+            .values()
+            .flat_map(|table| table.iter())
+            .filter(|slot| {
+                slot.as_ref()
+                    .map(|handle| handle.inode_id == inode_id)
+                    .unwrap_or(false)
+            })
+            .count()
+    }
+
+    /// Validates the immutable generation captured by an open descriptor.
+    ///
+    /// WHY this runs on every read: a descriptor is a capability to reach one
+    /// inode, while an artifact identity is authority to reach one exact
+    /// generation of that inode. Replacement must not redirect an old handle,
+    /// and revocation must stop it even though the descriptor is still open.
+    fn validate_artifact_descriptor(
+        &self,
+        inode_id: InodeId,
+        identity: Option<ArtifactIdentity>,
+    ) -> Result<(), FsError> {
+        let inode = self.inodes.get(&inode_id).ok_or(FsError::FileNotFound)?;
+        let Some(artifact) = inode.artifact.as_ref() else {
+            return if identity.is_some() {
+                Err(FsError::IntegrityViolation)
+            } else {
+                Ok(())
+            };
+        };
+        let Some(identity) = identity else {
+            return Err(FsError::IntegrityViolation);
+        };
+        if artifact.status == ArtifactStatus::Revoked
+            || artifact.identity(inode_id) != identity
+        {
+            return Err(FsError::IntegrityViolation);
+        }
+        Ok(())
+    }
+
+    /// Binds every descriptor for a newly published inode to its identity and
+    /// removes write authority from those descriptors.
+    ///
+    /// WHY the write bit has to be removed here: a descriptor opened for the
+    /// candidate before publication is a pre-open writable descriptor. Leaving
+    /// its write bit set would let the holder mutate the bytes after the
+    /// kernel had declared the publication immutable.
+    fn bind_artifact_descriptors(&mut self, inode_id: InodeId, identity: ArtifactIdentity) {
+        for table in self.task_file_tables.values_mut() {
+            for slot in table.iter_mut() {
+                let Some(handle) = slot.as_mut() else { continue; };
+                if handle.inode_id != inode_id {
+                    continue;
+                }
+                handle.artifact_identity = Some(identity);
+                handle.rights = Rights(handle.rights.0 & !Rights::WRITE.0);
+            }
+        }
+    }
+
+    /// Releases retired and revoked publications that no descriptor still
+    /// names.
+    ///
+    /// WHY the descriptor count decides reclamation: a retired generation's
+    /// bytes are still a live reader's bytes until that reader closes it. A
+    /// revoked generation may be released immediately, but keeping the same
+    /// rule avoids a race between revocation and a final read.
+    fn reclaim_inactive_artifacts(&mut self) {
+        let candidates: Vec<InodeId> = self
+            .inodes
+            .iter()
+            .filter_map(|(id, inode)| {
+                let status = inode.artifact.as_ref()?.status;
+                if matches!(status, ArtifactStatus::Retired | ArtifactStatus::Revoked)
+                    && self.artifact_descriptor_count(*id) == 0
+                {
+                    Some(*id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for id in candidates {
+            let Some(inode) = self.inodes.get(&id) else { continue; };
+            let Some(artifact) = inode.artifact.as_ref() else { continue; };
+            if matches!(artifact.status, ArtifactStatus::Published) {
+                continue;
+            }
+            let storage_name = payload_storage_name(inode);
+            if inode.block_backed && !storage_name.is_empty() && !(self.spill.remove)(&storage_name) {
+                // Keep the inode so a later close can retry the reclamation; an
+                // orphaned payload is safer than pretending it was released.
+                continue;
+            }
+            self.inodes.remove(&id);
+            self.page_cache.borrow_mut().invalidate(id.0);
+        }
+        self.rebuild_children();
+    }
+
+    /// Hashes a device-held payload and reports its exact length.
+    ///
+    /// WHY the length and digest are checked together: an artifact identity is
+    /// only meaningful when the bytes behind the opaque backing name still
+    /// hash to the digest recorded for that publication. A length-only check
+    /// would let a different payload of the same size inherit the trusted
+    /// identity.
+    fn hash_block_store_payload(
+        &self,
+        name: &str,
+        expected_size: u64,
+    ) -> Result<([u8; 32], u64), FsError> {
+        let size = (self.spill.file_len)(name).ok_or(FsError::IntegrityViolation)?;
+        if size != expected_size {
+            return Err(FsError::IntegrityViolation);
+        }
+        let mut hasher = Sha256::new();
+        let mut chunk = alloc::vec![0u8; SPILL_CHUNK_SIZE];
+        let mut offset = 0u64;
+        while offset < size {
+            let want = core::cmp::min(chunk.len() as u64, size - offset) as usize;
+            let read = (self.spill.read_at)(name, offset, &mut chunk[..want])
+                .ok_or(FsError::IntegrityViolation)?;
+            if read != want {
+                return Err(FsError::IntegrityViolation);
+            }
+            hasher.update(&chunk[..read]);
+            offset += read as u64;
+        }
+        Ok((hasher.finalize(), size))
+    }
+
+    /// Hashes the bytes an inode currently owns and reports their exact
+    /// length.
+    fn hash_inode_payload(&self, inode: &Inode) -> Result<([u8; 32], u64), FsError> {
+        if inode.block_backed {
+            let name = payload_storage_name(inode);
+            self.hash_block_store_payload(&name, inode.size as u64)
+        } else {
+            let data = inode.data.as_slice();
+            Ok((Sha256::digest(data), data.len() as u64))
+        }
+    }
+
+    /// Returns the immutable identity captured by an open descriptor.
+    pub fn artifact_identity_for_task(
+        &mut self,
+        task_id: TaskId,
+        task_caps: &CapabilityTable,
+        _cap_slot: usize,
+        fd: FileDescriptor,
+    ) -> Result<(ArtifactIdentity, ArtifactStatus), FsError> {
+        let handle = self
+            .task_file_tables
+            .get(&task_id)
+            .and_then(|table| table.get(fd.0 as usize))
+            .and_then(|slot| slot.as_ref())
+            .ok_or(FsError::InvalidFd)?;
+        if !handle.rights.contains(Rights::READ) {
+            return Err(FsError::PermissionDenied);
+        }
+        let inode_id = handle.inode_id;
+        let identity = handle.artifact_identity.ok_or(FsError::FileNotFound)?;
+        let authorized = task_caps
+            .authorize_capability_object(
+                CapabilityType::FileSystemRead,
+                Rights::READ,
+                inode_id.0,
+            )
+            || task_caps.authorize_capability_object(
+                CapabilityType::FileSystemWrite,
+                Rights::READ,
+                inode_id.0,
+            );
+        if !authorized {
+            return Err(no_filesystem_authority(task_caps));
+        }
+        self.validate_artifact_descriptor(inode_id, Some(identity))?;
+        let status = self
+            .inodes
+            .get(&inode_id)
+            .and_then(|inode| inode.artifact.as_ref())
+            .map(|artifact| artifact.status)
+            .ok_or(FsError::IntegrityViolation)?;
+        Ok((identity, status))
+    }
+
+    /// Publishes a verified candidate as the current generation at `target_path`.
+    ///
+    /// The candidate is read and hashed before the path changes. Its bytes are
+    /// copied to a fresh content-addressed payload, the inode tree is changed,
+    /// and the whole state is published as one durable commit. A failure before
+    /// that commit restores the old path and removes the new payload.
+    pub fn replace_artifact_for_task(
+        &mut self,
+        task_id: TaskId,
+        task_caps: &CapabilityTable,
+        _cap_slot: usize,
+        candidate_fd: FileDescriptor,
+        target_path: &str,
+        expected_old_generation: u64,
+        expected_old_payload_id: &[u8; 32],
+        expected_payload_size: u64,
+        expected_payload_id: &[u8; 32],
+    ) -> Result<ArtifactIdentity, FsError> {
+        if !task_caps.authorize_capability_object(
+            CapabilityType::ModelArtifactLifecycle,
+            Rights::WRITE,
+            0,
+        ) {
+            return Err(FsError::PermissionDenied);
+        }
+        let target = normalize_path(target_path);
+        if target != target_path || !is_model_artifact_path(&target) {
+            return Err(FsError::InvalidPath);
+        }
+        if expected_payload_size == 0 || expected_payload_id == &[0u8; 32] {
+            return Err(FsError::IntegrityViolation);
+        }
+
+        let (candidate_id, candidate_rights) = self
+            .task_file_tables
+            .get(&task_id)
+            .and_then(|table| table.get(candidate_fd.0 as usize))
+            .and_then(|slot| slot.as_ref())
+            .map(|handle| (handle.inode_id, handle.rights))
+            .ok_or(FsError::InvalidFd)?;
+        if !candidate_rights.contains(Rights::WRITE) {
+            return Err(FsError::PermissionDenied);
+        }
+        let candidate_before = self
+            .inodes
+            .get(&candidate_id)
+            .cloned()
+            .ok_or(FsError::FileNotFound)?;
+        if candidate_before.artifact.is_some()
+            || candidate_before.file_type != FileType::RegularFile
+            || candidate_before.nlink != 1
+            || !candidate_before.block_backed
+            || !is_model_artifact_staging_path(&candidate_before.path)
+        {
+            return Err(FsError::PermissionDenied);
+        }
+        let candidate_path = candidate_before.path.clone();
+        let candidate_storage = payload_storage_name(&candidate_before);
+
+        let old_id = self.path_to_inode.get(&target).copied();
+        let old_before = old_id
+            .and_then(|id| self.inodes.get(&id).cloned());
+        let replacing_ordinary = if let Some(old) = old_before.as_ref() {
+            if old.nlink != 1
+                || self.hard_links.values().any(|id| *id == old.id)
+                || old.file_type != FileType::RegularFile
+            {
+                return Err(FsError::IntegrityViolation);
+            }
+            if let Some(artifact) = old.artifact.as_ref() {
+                if artifact.status != ArtifactStatus::Published
+                    || artifact.generation != expected_old_generation
+                    || !crate::crypto::constant_time_eq_32(
+                        &artifact.payload_id,
+                        expected_old_payload_id,
+                    )
+                {
+                    return Err(FsError::IntegrityViolation);
+                }
+                false
+            } else {
+                // An ordinary file at a final model path is legacy state, not a
+                // publication. The lifecycle operation may replace it in the
+                // same durable commit that installs the first immutable
+                // generation; requiring an ordinary unlink first would leave a
+                // window in which neither the old file nor the new publication
+                // existed. Zero generation and the zero payload id are the
+                // explicit statement that no publication is being replaced.
+                if expected_old_generation != 0
+                    || expected_old_payload_id != &[0u8; 32]
+                {
+                    return Err(FsError::IntegrityViolation);
+                }
+                true
+            }
+        } else {
+            if expected_old_generation != 0
+                || expected_old_payload_id != &[0u8; 32]
+            {
+                return Err(FsError::IntegrityViolation);
+            }
+            false
+        };
+
+        let (measured_payload_id, measured_size) = self.hash_inode_payload(&candidate_before)?;
+        if measured_size != expected_payload_size
+            || !crate::crypto::constant_time_eq_32(&measured_payload_id, expected_payload_id)
+        {
+            return Err(FsError::IntegrityViolation);
+        }
+
+        let generation = self.next_artifact_generation;
+        if generation == 0 || generation == u64::MAX {
+            return Err(FsError::IntegrityViolation);
+        }
+        let new_storage = artifact_storage_name(&measured_payload_id, generation);
+        let _ = (self.spill.remove)(&new_storage);
+        if !self.copy_block_store_payload(
+            &candidate_storage,
+            &new_storage,
+            measured_size as usize,
+        ) {
+            let _ = (self.spill.remove)(&new_storage);
+            return Err(FsError::IntegrityViolation);
+        }
+        let (copied_payload_id, copied_size) = match self.hash_block_store_payload(
+            &new_storage,
+            measured_size,
+        ) {
+            Ok(value) => value,
+            Err(error) => {
+                let _ = (self.spill.remove)(&new_storage);
+                return Err(error);
+            }
+        };
+        if copied_size != measured_size
+            || !crate::crypto::constant_time_eq_32(
+                &copied_payload_id,
+                &measured_payload_id,
+            )
+        {
+            let _ = (self.spill.remove)(&new_storage);
+            return Err(FsError::IntegrityViolation);
+        }
+
+        let identity = ArtifactIdentity {
+            inode: candidate_id,
+            payload_id: measured_payload_id,
+            generation,
+            size: measured_size,
+        };
+        let artifact = ArtifactState {
+            payload_id: measured_payload_id,
+            generation,
+            size: measured_size,
+            status: ArtifactStatus::Published,
+        };
+        let old_generation = self.next_artifact_generation;
+        if let Some(candidate) = self.inodes.get_mut(&candidate_id) {
+            candidate.path = target.clone();
+            candidate.name = path_filename(&target);
+            candidate.file_type = FileType::RegularFile;
+            candidate.mode = 0o444;
+            candidate.size = measured_size as usize;
+            candidate.data = InodeData::Dynamic(Vec::new());
+            candidate.block_backed = true;
+            candidate.sha256_digest = measured_payload_id;
+            candidate.payload_storage_path = new_storage.clone();
+            candidate.artifact = Some(artifact);
+        }
+        self.path_to_inode.remove(&candidate_path);
+        self.path_to_inode.insert(target.clone(), candidate_id);
+        if let Some(old) = old_before.as_ref() {
+            let retired_payload_id = old.sha256_digest;
+            let retired_size = old.size as u64;
+            if let Some(inode) = self.inodes.get_mut(&old.id) {
+                if let Some(artifact) = inode.artifact.as_mut() {
+                    artifact.status = ArtifactStatus::Retired;
+                } else if replacing_ordinary {
+                    // The ordinary inode is made non-publishable before the
+                    // commit snapshot is written. That keeps two durable
+                    // records from naming the same public path, and every
+                    // descriptor that still names the old inode fails closed
+                    // once the new generation is current.
+                    inode.artifact = Some(ArtifactState {
+                        payload_id: retired_payload_id,
+                        generation: 0,
+                        size: retired_size,
+                        status: ArtifactStatus::Retired,
+                    });
+                }
+            }
+        }
+        self.next_artifact_generation = generation + 1;
+        self.bump_storage_generation(&target);
+        self.bump_data_generation();
+        self.bump_metadata_generation();
+        self.rebuild_children();
+
+        if let Err(error) = self.publish_commit() {
+            self.inodes.insert(candidate_id, candidate_before);
+            if let Some(old) = old_before {
+                let old_id = old.id;
+                self.inodes.insert(old_id, old);
+                self.path_to_inode.insert(target.clone(), old_id);
+            } else {
+                self.path_to_inode.remove(&target);
+            }
+            self.path_to_inode.insert(candidate_path, candidate_id);
+            self.next_artifact_generation = old_generation;
+            let _ = (self.spill.remove)(&new_storage);
+            self.rebuild_children();
+            return Err(error);
+        }
+
+        self.bind_artifact_descriptors(candidate_id, identity);
+        if candidate_storage != new_storage {
+            let _ = (self.spill.remove)(&candidate_storage);
+        }
+        self.reclaim_inactive_artifacts();
+        Ok(identity)
+    }
+
+    /// Revokes the publication named by an open descriptor.
+    ///
+    /// A legacy ordinary file at a final model path has no publication
+    /// generation. It is still removed only through this lifecycle operation:
+    /// generation zero and the zero payload id state explicitly that no
+    /// publication is being revoked. The ordinary namespace APIs refuse the
+    /// same path, so an upgraded device cannot lose that file through a
+    /// generic unlink between the migration and the first lifecycle install.
+    pub fn remove_artifact_for_task(
+        &mut self,
+        task_id: TaskId,
+        task_caps: &CapabilityTable,
+        _cap_slot: usize,
+        fd: FileDescriptor,
+        expected_generation: u64,
+        expected_payload_id: &[u8; 32],
+    ) -> Result<(), FsError> {
+        if !task_caps.authorize_capability_object(
+            CapabilityType::ModelArtifactLifecycle,
+            Rights::WRITE,
+            0,
+        ) {
+            return Err(FsError::PermissionDenied);
+        }
+        let (inode_id, descriptor_identity) = {
+            let handle = self
+                .task_file_tables
+                .get(&task_id)
+                .and_then(|table| table.get(fd.0 as usize))
+                .and_then(|slot| slot.as_ref())
+                .ok_or(FsError::InvalidFd)?;
+            (handle.inode_id, handle.artifact_identity)
+        };
+        let before = self.inodes.get(&inode_id).cloned().ok_or(FsError::FileNotFound)?;
+        if before.file_type != FileType::RegularFile
+            || before.nlink != 1
+            || self.hard_links.values().any(|id| *id == inode_id)
+            || !is_model_artifact_path(&before.path)
+            || self.path_to_inode.get(&before.path) != Some(&inode_id)
+        {
+            return Err(FsError::IntegrityViolation);
+        }
+
+        let affected: Vec<(InodeId, ArtifactStatus)> = if let Some(identity) = descriptor_identity {
+            if identity.generation != expected_generation
+                || !crate::crypto::constant_time_eq_32(&identity.payload_id, expected_payload_id)
+            {
+                return Err(FsError::IntegrityViolation);
+            }
+            let artifact = before.artifact.as_ref().ok_or(FsError::IntegrityViolation)?;
+            if artifact.status != ArtifactStatus::Published
+                || artifact.generation != expected_generation
+                || !crate::crypto::constant_time_eq_32(&artifact.payload_id, expected_payload_id)
+            {
+                return Err(FsError::IntegrityViolation);
+            }
+            self.inodes
+                .iter()
+                .filter_map(|(id, inode)| {
+                    let artifact = inode.artifact.as_ref()?;
+                    if inode.path == before.path {
+                        Some((*id, artifact.status))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        } else {
+            // The descriptor names a legacy ordinary inode. It is removable
+            // only when the request says that no publication is expected; a
+            // generation or digest here would claim to remove an identity the
+            // descriptor never carried.
+            if before.artifact.is_some()
+                || expected_generation != 0
+                || expected_payload_id != &[0u8; 32]
+            {
+                return Err(FsError::IntegrityViolation);
+            }
+            Vec::new()
+        };
+
+        let path = before.path.clone();
+        self.path_to_inode.remove(&path);
+        // Revocation covers every generation that still has a descriptor for
+        // this publication path. A retired descriptor must not remain a live
+        // reader of bytes the storage service has just revoked.
+        for (id, _) in affected.iter().copied() {
+            if let Some(inode) = self.inodes.get_mut(&id) {
+                if let Some(artifact) = inode.artifact.as_mut() {
+                    artifact.status = ArtifactStatus::Revoked;
+                }
+            }
+        }
+        if affected.is_empty() {
+            // The legacy inode is marked revoked rather than removed outright.
+            // Its open descriptor must fail closed immediately, while the
+            // backing payload remains reachable until that descriptor closes.
+            if let Some(inode) = self.inodes.get_mut(&inode_id) {
+                inode.artifact = Some(ArtifactState {
+                    payload_id: inode.sha256_digest,
+                    generation: 0,
+                    size: inode.size as u64,
+                    status: ArtifactStatus::Revoked,
+                });
+            }
+        }
+        self.bump_storage_generation(&path);
+        self.bump_data_generation();
+        self.bump_metadata_generation();
+        self.rebuild_children();
+
+        if let Err(error) = self.publish_commit() {
+            self.inodes.insert(inode_id, before);
+            for (id, status) in affected {
+                if id != inode_id {
+                    if let Some(inode) = self.inodes.get_mut(&id) {
+                        if let Some(artifact) = inode.artifact.as_mut() {
+                            artifact.status = status;
+                        }
+                    }
+                }
+            }
+            self.path_to_inode.insert(path, inode_id);
+            self.rebuild_children();
+            return Err(error);
+        }
+        self.reclaim_inactive_artifacts();
+        Ok(())
+    }
+
     /// Truncates a writable regular file and publishes the mutation immediately.
     pub fn truncate(&mut self, task_id: TaskId, fd: FileDescriptor, length: usize) -> Result<(), FsError> {
         // Artificial per-file size limits removed; quota and capability checks preserved.
@@ -1104,6 +1862,16 @@ impl Vfs {
         if !handle.rights.contains(Rights::WRITE) { return Err(FsError::PermissionDenied); }
         let inode_id=handle.inode_id;
         let inode_type = self.inodes.get(&inode_id).map(|i| i.file_type).ok_or(FsError::FileNotFound)?;
+        let final_model_path = self
+            .inodes
+            .get(&inode_id)
+            .map(|inode| is_model_artifact_path(&inode.path))
+            .unwrap_or(false);
+        if self.inodes.get(&inode_id).and_then(|inode| inode.artifact.as_ref()).is_some()
+            || final_model_path
+        {
+            return Err(FsError::ReadOnlyFileSystem);
+        }
         if inode_type == FileType::Directory { return Err(FsError::IsADirectory); }
         if inode_type == FileType::ReadOnlySystem { return Err(FsError::ReadOnlyFileSystem); }
         if inode_type == FileType::DeviceNode { return Err(FsError::PermissionDenied); }
@@ -1120,8 +1888,11 @@ impl Vfs {
             // publishes. Dropping the whole inode is the simple, always-correct
             // answer for a resize.
             self.page_cache.borrow_mut().invalidate(inode_id.0);
-            let path = self.inodes.get(&inode_id).map(|i| i.path.clone()).unwrap_or_default();
-            let name = spill_path_for(&path);
+            let name = self
+                .inodes
+                .get(&inode_id)
+                .map(payload_storage_name)
+                .unwrap_or_default();
             if length == 0 {
                 (self.spill.remove)(&name);
             } else {
@@ -1262,7 +2033,7 @@ impl Vfs {
         let inode = self.inodes.get(&inode_id).ok_or(FsError::FileNotFound)?;
         protected_read_gate(inode)?;
         if inode.block_backed {
-            let name = spill_path_for(&inode.path);
+            let name = payload_storage_name(inode);
             let size = inode.size;
             return self.stream_read(inode_id, &name, offset, size, out);
         }
@@ -1290,7 +2061,7 @@ impl Vfs {
         let inode = self.inodes.get(&inode_id).ok_or(FsError::FileNotFound)?;
         protected_read_gate(inode)?;
         if inode.block_backed {
-            let name = spill_path_for(&inode.path);
+            let name = payload_storage_name(inode);
             let size = inode.size;
             return self.stream_read(inode_id, &name, 0, size, out);
         }
@@ -1325,14 +2096,21 @@ impl Vfs {
         let norm_path = normalize_path(path);
         let digest = Sha256::digest(&content);
         let content_size = content.len();
-        self.bump_storage_generation(&norm_path);
 
         if let Some(&existing_id) = self.path_to_inode.get(&norm_path) {
             if let Some(inode) = self.inodes.get(&existing_id) {
                 if inode.file_type == FileType::Directory || inode.file_type == FileType::DeviceNode {
                     return existing_id;
                 }
+                // A published artifact is immutable independently of its mode.
+                // Returning the existing inode keeps the call from replacing
+                // the bytes; the ordinary descriptor paths refuse writes to it
+                // as well.
+                if inode.artifact.is_some() {
+                    return existing_id;
+                }
             }
+            self.bump_storage_generation(&norm_path);
             let was_backed = self
                 .inodes
                 .get(&existing_id)
@@ -1343,10 +2121,16 @@ impl Vfs {
                 .get(&existing_id)
                 .map(|inode| inode.size > SNAPSHOT_FILE_LIMIT)
                 .unwrap_or(false);
+            let old_storage_name = self
+                .inodes
+                .get(&existing_id)
+                .map(payload_storage_name)
+                .unwrap_or_default();
             if let Some(inode) = self.inodes.get_mut(&existing_id) {
                 inode.data = InodeData::Dynamic(content);
                 inode.size = content_size;
                 inode.block_backed = false;
+                inode.payload_storage_path = String::new();
                 inode.sha256_digest = digest;
                 if read_only {
                     inode.file_type = FileType::ReadOnlySystem;
@@ -1356,14 +2140,14 @@ impl Vfs {
             // its block-store copy behind: nothing would name that copy
             // again, and it would hold blocks no file can reach.
             if was_spilled && content_size <= SNAPSHOT_FILE_LIMIT {
-                (self.spill.remove)(&spill_path_for(&norm_path));
+                (self.spill.remove)(&old_storage_name);
             }
             // WHY this is a separate case: a backed inode's device copy was the
             // whole file, and the caller has just replaced the whole file with
             // bytes it handed over. However large those are, the copy on the
             // device now describes a payload nothing points at.
             if was_backed {
-                (self.spill.remove)(&spill_path_for(&norm_path));
+                (self.spill.remove)(&old_storage_name);
             }
             // WHY the cache is dropped for the whole inode: the path now holds
             // bytes the kernel itself owns, so any page cached from the old
@@ -1375,6 +2159,7 @@ impl Vfs {
             return existing_id;
         }
 
+        self.bump_storage_generation(&norm_path);
         let inode_id = self.allocate_inode();
         let name = path_filename(&norm_path);
         let (owner_uid, owner_gid, file_mode) = ownership_for(&norm_path, false);
@@ -1394,7 +2179,9 @@ impl Vfs {
             size: content_size,
             data: InodeData::Dynamic(content),
             block_backed: false,
+            payload_storage_path: String::new(),
             sha256_digest: digest,
+            artifact: None,
             children: Vec::new(),
         };
 
@@ -1433,6 +2220,7 @@ impl Vfs {
                 if inode.file_type == FileType::Directory
                     || inode.file_type == FileType::DeviceNode
                     || inode.file_type == FileType::ReadOnlySystem
+                    || inode.artifact.is_some()
                 {
                     return existing_id;
                 }
@@ -1453,6 +2241,7 @@ impl Vfs {
                 inode.data = InodeData::Dynamic(Vec::new());
                 inode.size = 0;
                 inode.block_backed = true;
+                inode.payload_storage_path = spill_path_for(&norm_path);
                 inode.sha256_digest = [0u8; 32];
                 // WHY the cache is dropped here: the path is now device-held
                 // again with length zero, and a page cached from the resident
@@ -1483,7 +2272,9 @@ impl Vfs {
             size: 0,
             data: InodeData::Dynamic(Vec::new()),
             block_backed: true,
+            payload_storage_path: spill_path_for(&norm_path),
             sha256_digest: [0u8; 32],
+            artifact: None,
             children: Vec::new(),
         };
         self.inodes.insert(inode_id, inode);
@@ -1535,7 +2326,7 @@ impl Vfs {
     ) -> Result<usize, FsError> {
         let name = {
             let inode = self.inodes.get(&inode_id).ok_or(FsError::FileNotFound)?;
-            spill_path_for(&inode.path)
+            payload_storage_name(inode)
         };
         let fresh = self
             .inodes
@@ -1728,10 +2519,19 @@ impl Vfs {
         let digest = Sha256::digest(content);
 
         if let Some(&existing_id) = self.path_to_inode.get(&norm_path) {
+            if self
+                .inodes
+                .get(&existing_id)
+                .and_then(|inode| inode.artifact.as_ref())
+                .is_some()
+            {
+                return existing_id;
+            }
             if let Some(inode) = self.inodes.get_mut(&existing_id) {
                 inode.data = InodeData::Static(content);
                 inode.size = content.len();
                 inode.block_backed = false;
+                inode.payload_storage_path = String::new();
                 inode.sha256_digest = digest;
                 inode.file_type = FileType::ReadOnlySystem;
             }
@@ -1757,7 +2557,9 @@ impl Vfs {
             size: content.len(),
             data: InodeData::Static(content),
             block_backed: false,
+            payload_storage_path: String::new(),
             sha256_digest: digest,
+            artifact: None,
             children: Vec::new(),
         };
 
@@ -1798,7 +2600,9 @@ impl Vfs {
             size: 0,
             data: InodeData::Static(&[]),
             block_backed: false,
+            payload_storage_path: String::new(),
             sha256_digest: [0u8; 32],
+            artifact: None,
             children: Vec::new(),
         };
 
@@ -1849,7 +2653,11 @@ impl Vfs {
         impl<'a> Write for W<'a>{fn write_str(&mut self,s:&str)->core::fmt::Result{let k=s.len().min(self.b.len().saturating_sub(self.n));self.b[self.n..self.n+k].copy_from_slice(&s.as_bytes()[..k]);self.n+=k;Ok(())}}
         let capacity=out.len();
         let mut w=W{b:out,n:0};
-        for child in self.inodes.values().filter(|n| n.path.starts_with(&(normalize_path(path)+"/")) && n.path[normalize_path(path).len()+1..].contains('/')==false) {
+        for child in self.inodes.values().filter(|n| {
+            n.path.starts_with(&(normalize_path(path)+"/"))
+                && n.path[normalize_path(path).len()+1..].contains('/') == false
+                && n.artifact.as_ref().map_or(true, |artifact| artifact.status == ArtifactStatus::Published)
+        }) {
             let _=write!(w,"{}|{}|{}\n",child.name,child.size,match child.file_type{FileType::Directory=>"dir",FileType::DeviceNode=>"dev",_=>"file"});
             if w.n>=capacity{break;}
         }
@@ -1891,6 +2699,13 @@ impl Vfs {
             if inode.file_type != FileType::RegularFile {
                 continue;
             }
+            if inode
+                .artifact
+                .as_ref()
+                .map_or(false, |artifact| artifact.status != ArtifactStatus::Published)
+            {
+                continue;
+            }
             if !inode.path.starts_with(&prefix) {
                 continue;
             }
@@ -1899,7 +2714,7 @@ impl Vfs {
                 // its type, and a device-held payload has no bytes in the inode
                 // to take, so the head is streamed from the device.
                 let mut head = alloc::vec![0u8; head_len];
-                let name = spill_path_for(&inode.path);
+                let name = payload_storage_name(inode);
                 let read = self.stream_read(inode.id, &name, 0, inode.size, &mut head).unwrap_or(0);
                 head.truncate(read);
                 head
@@ -1990,7 +2805,8 @@ impl Vfs {
             ctime: inode.ctime,
             file_type: inode.file_type,
             size: inode.size,
-            read_only: inode.file_type == FileType::ReadOnlySystem,
+            read_only: inode.file_type == FileType::ReadOnlySystem
+                || inode.artifact.is_some(),
             sha256_digest: inode.sha256_digest,
         })
     }
@@ -1998,6 +2814,9 @@ impl Vfs {
     pub fn link(&mut self, old_path: &str, new_path: &str) -> Result<(), FsError> {
         let old = normalize_path(old_path);
         let new = normalize_path(new_path);
+        if is_model_artifact_path(&new) {
+            return Err(FsError::PermissionDenied);
+        }
         if old == "/" || new == "/" || old == new
             || self.path_to_inode.contains_key(&new)
             || self.hard_links.contains_key(&new)
@@ -2007,6 +2826,10 @@ impl Vfs {
 
         let inode_id = self.lookup(&old).ok_or(FsError::FileNotFound)?;
         let inode = self.inodes.get(&inode_id).ok_or(FsError::FileNotFound)?;
+        if inode.artifact.is_some() { return Err(FsError::ReadOnlyFileSystem); }
+        if is_model_artifact_path(&old) {
+            return Err(FsError::PermissionDenied);
+        }
         if inode.file_type != FileType::RegularFile { return Err(FsError::InvalidPath); }
 
         let parent_id = self.path_to_inode.get(parent_path(&new)).copied().ok_or(FsError::FileNotFound)?;
@@ -2039,6 +2862,14 @@ impl Vfs {
         self.bump_storage_generation(&norm);
         if let Some(inode_id) = self.hard_links.remove(&norm) {
             let previous = self.inodes.get(&inode_id).cloned().ok_or(FsError::FileNotFound)?;
+            if previous.artifact.is_some() {
+                self.hard_links.insert(norm, inode_id);
+                return Err(FsError::ReadOnlyFileSystem);
+            }
+            if is_model_artifact_path(&previous.path) {
+                self.hard_links.insert(norm, inode_id);
+                return Err(FsError::PermissionDenied);
+            }
             if previous.file_type == FileType::Directory {
                 self.hard_links.insert(norm, inode_id);
                 return Err(FsError::IsADirectory);
@@ -2057,7 +2888,7 @@ impl Vfs {
             }
             if self.inodes.get(&inode_id).map(|i| i.nlink == 0).unwrap_or(false) {
                 if let Some(inode) = self.inodes.remove(&inode_id) {
-                    (self.spill.remove)(&spill_path_for(&inode.path));
+                    (self.spill.remove)(&payload_storage_name(&inode));
                     // WHY the cache is dropped with the inode: the id is never
                     // reused, so this only reclaims slots; it keeps a removed
                     // file's pages from occupying the fixed budget.
@@ -2077,6 +2908,8 @@ impl Vfs {
 
         let inode_id = self.path_to_inode.get(&norm).copied().ok_or(FsError::FileNotFound)?;
         let previous = self.inodes.get(&inode_id).cloned().ok_or(FsError::FileNotFound)?;
+        if previous.artifact.is_some() { return Err(FsError::ReadOnlyFileSystem); }
+        if is_model_artifact_path(&norm) { return Err(FsError::PermissionDenied); }
         if previous.file_type == FileType::Directory { return Err(FsError::IsADirectory); }
         if previous.file_type == FileType::ReadOnlySystem { return Err(FsError::ReadOnlyFileSystem); }
         if previous.file_type == FileType::DeviceNode { return Err(FsError::PermissionDenied); }
@@ -2090,7 +2923,7 @@ impl Vfs {
             if let Some(inode) = self.inodes.remove(&inode_id) {
                 // A payload that no path names must not outlive the path: leaving it
                 // would hold disk blocks no file can reach.
-                (self.spill.remove)(&spill_path_for(&inode.path));
+                (self.spill.remove)(&payload_storage_name(&inode));
                 // WHY the cache is dropped with the inode: the id is never
                 // reused, so this only reclaims slots; it keeps a removed
                 // file's pages from occupying the fixed budget.
@@ -2194,6 +3027,12 @@ impl Vfs {
         let _cap = task_caps
             .find_capability_for_object(CapabilityType::FileSystemWrite, Rights::WRITE, id.0)
             .ok_or(FsError::PermissionDenied)?;
+        if self.inodes.get(&id).and_then(|inode| inode.artifact.as_ref()).is_some() {
+            return Err(FsError::ReadOnlyFileSystem);
+        }
+        if is_model_artifact_path(path) {
+            return Err(FsError::ReadOnlyFileSystem);
+        }
         let inode = self.inodes.get_mut(&id).ok_or(FsError::FileNotFound)?;
         if inode.block_backed && is_model_namespace(&inode.path) && (inode.mode & 0o222) == 0 {
             return Err(FsError::ReadOnlyFileSystem);
@@ -2211,6 +3050,12 @@ impl Vfs {
         let _cap = task_caps
             .find_capability_for_object(CapabilityType::FileSystemWrite, Rights::WRITE, id.0)
             .ok_or(FsError::PermissionDenied)?;
+        if self.inodes.get(&id).and_then(|inode| inode.artifact.as_ref()).is_some() {
+            return Err(FsError::ReadOnlyFileSystem);
+        }
+        if is_model_artifact_path(path) {
+            return Err(FsError::ReadOnlyFileSystem);
+        }
         let inode = self.inodes.get_mut(&id).ok_or(FsError::FileNotFound)?;
         inode.uid = uid;
         inode.gid = gid;
@@ -2486,6 +3331,14 @@ impl Vfs {
             }
 
             let normalized = normalize_path(path);
+            // A model artifact's final path is published only by the
+            // transactional lifecycle operation. Ordinary filesystem write
+            // authority cannot create or replace one, even for a privileged
+            // service, because the lifecycle operation is what verifies the
+            // bytes and publishes their immutable identity.
+            if is_model_artifact_path(&normalized) {
+                return Err(FsError::PermissionDenied);
+            }
             let caller = Self::caller_identity(task_id)?;
             let (inode_id, newly_created) = if let Some(existing) = self.lookup(&normalized) {
                 (existing, false)
@@ -2534,6 +3387,27 @@ impl Vfs {
                 self.persist_data_snapshot().map_err(|_| FsError::IntegrityViolation)?;
                 (created, true)
             };
+            if !newly_created && is_model_artifact_staging_path(&normalized) {
+                let storage_name = self
+                    .inodes
+                    .get(&inode_id)
+                    .map(payload_storage_name)
+                    .unwrap_or_default();
+                if (self.spill.file_len)(&storage_name).is_some() {
+                    if !(self.spill.truncate)(&storage_name, 0) {
+                        return Err(FsError::ReadOnlyFileSystem);
+                    }
+                }
+                if let Some(inode) = self.inodes.get_mut(&inode_id) {
+                    inode.size = 0;
+                    inode.data = InodeData::Dynamic(Vec::new());
+                    inode.block_backed = true;
+                    inode.payload_storage_path = storage_name;
+                }
+                self.page_cache.borrow_mut().invalidate(inode_id.0);
+                self.bump_data_generation();
+                self.bump_metadata_generation();
+            }
             let inode = match self.inodes.get(&inode_id) {
                 Some(i) => i,
                 None => {
@@ -2724,7 +3598,7 @@ pub fn read_file_for_task(
         // inode's bytes: a device-held inode holds no bytes, so `data.len()`
         // would be zero for a two-gigabyte file and this call would answer an
         // empty document the caller then trusts.
-        let name = spill_path_for(&inode.path);
+        let name = payload_storage_name(inode);
         let size = inode.size;
         if size > max_len {
             return Err(FsError::FileTooLarge);
@@ -2766,11 +3640,18 @@ pub fn read_file_for_task(
         for (idx, slot) in table.iter_mut().enumerate() {
             if slot.is_none() {
                 let fd = FileDescriptor(idx as u32);
+                let artifact_identity = self
+                    .inodes
+                    .get(&inode_id)
+                    .and_then(|inode| inode.artifact.as_ref())
+                    .filter(|artifact| artifact.status != ArtifactStatus::Revoked)
+                    .map(|artifact| artifact.identity(inode_id));
                 *slot = Some(OpenFileHandle {
                     fd,
                     inode_id,
                     offset: 0,
                     rights,
+                    artifact_identity,
                 });
                 return Ok(fd);
             }
@@ -2847,15 +3728,24 @@ pub fn read_file_for_task(
         if let Some(inode_id) = mode_inode {
             self.enforce_mode(task_id, inode_id, false)?;
         }
+        let (descriptor_inode, descriptor_identity, descriptor_rights) = {
+            let table = self.task_file_tables.get(&task_id).ok_or(FsError::InvalidFd)?;
+            let handle = table
+                .get(fd.0 as usize)
+                .and_then(|opt| opt.as_ref())
+                .ok_or(FsError::InvalidFd)?;
+            (handle.inode_id, handle.artifact_identity, handle.rights)
+        };
+        if !descriptor_rights.contains(Rights::READ) {
+            return Err(FsError::PermissionDenied);
+        }
+        self.validate_artifact_descriptor(descriptor_inode, descriptor_identity)?;
+
         let table = self.task_file_tables.get_mut(&task_id).ok_or(FsError::InvalidFd)?;
         let handle = table
             .get_mut(fd.0 as usize)
             .and_then(|opt| opt.as_mut())
             .ok_or(FsError::InvalidFd)?;
-
-        if !handle.rights.contains(Rights::READ) {
-            return Err(FsError::PermissionDenied);
-        }
 
         // WHY the capability is matched to the object: a capability scoped
         // to one inode is not authority over another, and a task may hold
@@ -2888,7 +3778,7 @@ pub fn read_file_for_task(
         }
 
         if inode.block_backed {
-            let name = spill_path_for(&inode.path);
+            let name = payload_storage_name(inode);
             let size = inode.size;
             // The inode borrow above has to be over before this call: streaming
             // from the device is a call on the filesystem, not on one field of
@@ -2987,6 +3877,23 @@ pub fn read_file_for_task(
         let inode_id = handle.inode_id;
         let offset = handle.offset;
 
+        // A descriptor opened before publication is still a writable
+        // descriptor. The inode's immutable state, not the mode bit or the
+        // descriptor's age, decides whether these bytes may change.
+        let final_model_path = self
+            .inodes
+            .get(&inode_id)
+            .map(|inode| is_model_artifact_path(&inode.path))
+            .unwrap_or(false);
+        if self
+            .inodes
+            .get(&inode_id)
+            .and_then(|inode| inode.artifact.as_ref())
+            .is_some()
+            || final_model_path
+        {
+            return Err(FsError::ReadOnlyFileSystem);
+        }
         let block_backed = self.inodes.get(&inode_id).map(|i| i.block_backed).unwrap_or(false);
         let inode = self.inodes.get_mut(&inode_id).ok_or(FsError::FileNotFound)?;
 
@@ -3160,16 +4067,18 @@ pub fn read_file_for_task(
         // leaves the previous container authoritative and complete.
         if data_dirty {
             let mut sealed = Vec::new();
-            crate::storage::encrypted::seal(&plain[data_start..total], &mut sealed)
-                .map_err(|_| FsError::IntegrityViolation)?;
+            if !(self.spill.seal)(&plain[data_start..total], &mut sealed) {
+                return Err(FsError::IntegrityViolation);
+            }
             if !(self.spill.journal)(&sealed) {
                 return Err(FsError::IntegrityViolation);
             }
         }
 
         let mut container = Vec::new();
-        crate::storage::encrypted::seal(&plain[..total], &mut container)
-            .map_err(|_| FsError::IntegrityViolation)?;
+        if !(self.spill.seal)(&plain[..total], &mut container) {
+            return Err(FsError::IntegrityViolation);
+        }
         // One InterFS transaction: intent, extent, payload, then the inode
         // publication that is its commit point. Both halves become visible
         // together or not at all.
@@ -3281,6 +4190,10 @@ pub fn read_file_for_task(
         let mut count=0u16;
         for inode in self.inodes.values() {
             if inode.file_type != FileType::RegularFile || !is_persistent_data_path(&inode.path) { continue; }
+            // Published artifacts name an opaque backing payload in the metadata
+            // half. Re-encoding them by path would derive a different name and
+            // make a reboot restore the wrong bytes.
+            if inode.artifact.is_some() { continue; }
             let path=inode.path.as_bytes();
             let data=inode.data.as_slice();
             if inode.block_backed {
@@ -3342,15 +4255,25 @@ pub fn read_file_for_task(
     /// Encodes the persistent inode tree into `buf` and returns the used length.
     ///
     /// Directories and regular files under `/data`, `/user` and `/storage` are
-    /// durable, together with hard-link aliases. Entries are in inode id order
-    /// and only committed once their complete record fits.
+    /// durable, together with hard-link aliases. Published model artifacts add
+    /// a second record that carries their immutable generation, payload digest
+    /// and opaque backing-store name. Retired and revoked generations are not
+    /// encoded: no descriptor survives a reboot, and a revoked path must not be
+    /// resurrected by a later restore.
     fn encode_metadata_snapshot(&self, buf: &mut [u8]) -> usize {
-        if buf.len() < 6 { return 0; }
-        buf[..4].copy_from_slice(b"IVM2");
-        let mut pos = 6usize;
+        if buf.len() < 14 { return 0; }
+        buf[..4].copy_from_slice(b"IVM3");
+        let mut pos = 14usize;
         let mut count = 0u16;
         for inode in self.inodes.values() {
             if !is_persistent_metadata_path(&inode.path) { continue; }
+            if inode
+                .artifact
+                .as_ref()
+                .is_some_and(|artifact| artifact.status != ArtifactStatus::Published)
+            {
+                continue;
+            }
             let path = inode.path.as_bytes();
             if path.len() > 255 || pos + 8 + 1 + 2 + path.len() + 4 + 32 + 4 + 4 + 2 + 2 + 24 > buf.len() { continue; }
             buf[pos..pos + 8].copy_from_slice(&inode.id.0.to_le_bytes()); pos += 8;
@@ -3378,7 +4301,36 @@ pub fn read_file_for_task(
             buf[pos..pos+path.len()].copy_from_slice(path); pos += path.len();
             count = count.saturating_add(1);
         }
+        for inode in self.inodes.values() {
+            let Some(artifact) = inode.artifact.as_ref() else { continue; };
+            if artifact.status != ArtifactStatus::Published { continue; }
+            let path = inode.path.as_bytes();
+            let backing = inode.payload_storage_path.as_bytes();
+            if path.len() > 255
+                || backing.len() > 255
+                || !backing.starts_with(ARTIFACT_SPILL_PREFIX.as_bytes())
+                || pos + 8 + 1 + 1 + 8 + 8 + 32 + 2 + backing.len() + 2 + path.len() > buf.len()
+            {
+                continue;
+            }
+            buf[pos..pos + 8].copy_from_slice(&inode.id.0.to_le_bytes()); pos += 8;
+            // Record kind 4 identifies the artifact envelope. The lifecycle
+            // status is a separate field: using the status tag as the record
+            // kind made a published artifact (tag 0) decode as an unknown
+            // regular record and silently disappear on reboot.
+            buf[pos] = 4; pos += 1;
+            buf[pos] = artifact.status.tag(); pos += 1;
+            buf[pos..pos + 8].copy_from_slice(&artifact.generation.to_le_bytes()); pos += 8;
+            buf[pos..pos + 8].copy_from_slice(&artifact.size.to_le_bytes()); pos += 8;
+            buf[pos..pos + 32].copy_from_slice(&artifact.payload_id); pos += 32;
+            buf[pos..pos + 2].copy_from_slice(&(backing.len() as u16).to_le_bytes()); pos += 2;
+            buf[pos..pos + backing.len()].copy_from_slice(backing); pos += backing.len();
+            buf[pos..pos + 2].copy_from_slice(&(path.len() as u16).to_le_bytes()); pos += 2;
+            buf[pos..pos + path.len()].copy_from_slice(path); pos += path.len();
+            count = count.saturating_add(1);
+        }
         buf[4..6].copy_from_slice(&count.to_le_bytes());
+        buf[6..14].copy_from_slice(&self.next_artifact_generation.to_le_bytes());
         pos
     }
 
@@ -3399,7 +4351,7 @@ pub fn read_file_for_task(
             return None;
         }
         let mut plain = alloc::vec![0u8; capacity];
-        let n = crate::storage::encrypted::open(&sealed, &mut plain).ok()?;
+        let n = (self.spill.open)(&sealed, &mut plain)?;
         if n < COMMIT_HEADER_LEN || &plain[..4] != COMMIT_MAGIC {
             return None;
         }
@@ -3415,7 +4367,9 @@ pub fn read_file_for_task(
         if data_len < 6 || data_len > DATA_SNAPSHOT_LIMIT {
             return None;
         }
-        if &plain[COMMIT_HEADER_LEN..COMMIT_HEADER_LEN + 4] != b"IVM2" {
+        if &plain[COMMIT_HEADER_LEN..COMMIT_HEADER_LEN + 4] != b"IVM2"
+            && &plain[COMMIT_HEADER_LEN..COMMIT_HEADER_LEN + 4] != b"IVM3"
+        {
             return None;
         }
         if &plain[data_start..data_start + 4] != b"DTA1" {
@@ -3454,7 +4408,8 @@ pub fn read_file_for_task(
                 "[VFS RESTORE] Commit container carries {} bytes of inode metadata.",
                 meta_len
             );
-            self.decode_metadata_snapshot(&plain[COMMIT_HEADER_LEN..COMMIT_HEADER_LEN + meta_len], meta_len, true);
+            let version = if &plain[COMMIT_HEADER_LEN..COMMIT_HEADER_LEN + 4] == b"IVM3" { 3 } else { 2 };
+            self.decode_metadata_snapshot(&plain[COMMIT_HEADER_LEN..COMMIT_HEADER_LEN + meta_len], meta_len, version);
             return;
         }
         if self.commit_container_rejected() {
@@ -3485,25 +4440,68 @@ pub fn read_file_for_task(
                 if len <= buf.len() { buf[..len].copy_from_slice(&sealed[..len]); len } else { return; }
             }
         };
-        if len < 6 || (&buf[..4] != b"IVM2" && &buf[..4] != b"IVM1") {
+        if len < 6
+            || (&buf[..4] != b"IVM1" && &buf[..4] != b"IVM2" && &buf[..4] != b"IVM3")
+        {
             crate::serial_println!("[VFS RESTORE] Invalid metadata header magic.");
             return;
         }
-        let v2 = &buf[..4] == b"IVM2";
-        self.decode_metadata_snapshot(&buf, len, v2);
+        let version = match &buf[..4] {
+            b"IVM1" => 1,
+            b"IVM2" => 2,
+            _ => 3,
+        };
+        self.decode_metadata_snapshot(&buf, len, version);
     }
 
     /// Decodes a validated metadata snapshot into the inode tree.
-    fn decode_metadata_snapshot(&mut self, buf: &[u8], len: usize, v2: bool) {
+    fn decode_metadata_snapshot(&mut self, buf: &[u8], len: usize, version: u8) {
         if len < 6 { return; }
         let count = u16::from_le_bytes([buf[4], buf[5]]) as usize;
         let mut pos = 6usize;
+        if version >= 3 {
+            if len < 14 { return; }
+            let next_generation = u64::from_le_bytes(
+                buf[6..14].try_into().unwrap_or([0; 8]),
+            );
+            if next_generation != 0 {
+                self.next_artifact_generation = self.next_artifact_generation.max(next_generation);
+            }
+            pos = 14;
+        }
         for _ in 0..count {
-            if pos + 11 > len { break; }
+            if pos + 9 > len { break; }
             let id = match buf[pos..pos+8].try_into() { Ok(b) => u64::from_le_bytes(b), Err(_) => break }; pos += 8;
             let kind = buf[pos]; pos += 1;
+
+            if kind == 4 {
+                if version < 3 || pos + 1 + 8 + 8 + 32 + 2 > len { break; }
+                let status = match ArtifactStatus::from_tag(buf[pos]) { Some(status) => status, None => break }; pos += 1;
+                let generation = match buf[pos..pos+8].try_into() { Ok(b) => u64::from_le_bytes(b), Err(_) => break }; pos += 8;
+                let size = match buf[pos..pos+8].try_into() { Ok(b) => u64::from_le_bytes(b), Err(_) => break }; pos += 8;
+                let mut payload_id = [0u8; 32];
+                payload_id.copy_from_slice(&buf[pos..pos+32]); pos += 32;
+                let backing_len = u16::from_le_bytes([buf[pos],buf[pos+1]]) as usize; pos += 2;
+                if backing_len == 0 || backing_len > 255 || pos + backing_len + 2 > len { break; }
+                let backing = match core::str::from_utf8(&buf[pos..pos+backing_len]).ok() { Some(value) => value, None => break }; pos += backing_len;
+                let path_len = u16::from_le_bytes([buf[pos],buf[pos+1]]) as usize; pos += 2;
+                if path_len == 0 || path_len > 255 || pos + path_len > len { break; }
+                let path = match core::str::from_utf8(&buf[pos..pos+path_len]).ok() { Some(value) => value, None => break }; pos += path_len;
+                self.restore_artifact_record(
+                    InodeId(id),
+                    path,
+                    generation,
+                    size,
+                    payload_id,
+                    backing,
+                    status,
+                );
+                continue;
+            }
+
+            if pos + 2 > len { break; }
             let plen = u16::from_le_bytes([buf[pos],buf[pos+1]]) as usize; pos += 2;
-            let extra = if v2 { 68 } else { 36 };
+            let extra = if version >= 2 { 72 } else { 36 };
             if plen == 0 || plen > 255 || pos + plen + extra > len { break; }
             let path = match core::str::from_utf8(&buf[pos..pos+plen]).ok() { Some(v) => v, None => break };
             pos += plen;
@@ -3522,7 +4520,7 @@ pub fn read_file_for_task(
             // applied to the inode here.
             pos += 4;
             let mut persisted_digest=[0u8;32]; persisted_digest.copy_from_slice(&buf[pos..pos+32]); pos += 32;
-            let (uid,gid,mode,nlink,atime,mtime,ctime) = if v2 {
+            let (uid,gid,mode,nlink,atime,mtime,ctime) = if version >= 2 {
                 let uid = match buf[pos..pos+4].try_into() { Ok(b) => u32::from_le_bytes(b), Err(_) => break }; pos += 4;
                 let gid = match buf[pos..pos+4].try_into() { Ok(b) => u32::from_le_bytes(b), Err(_) => break }; pos += 4;
                 let mode = match buf[pos..pos+2].try_into() { Ok(b) => u16::from_le_bytes(b), Err(_) => break }; pos += 2;
@@ -3574,7 +4572,7 @@ pub fn read_file_for_task(
                         }
                     }
                 } else {
-                    let created=self.create_file(path,&[],false);
+                    let created=self.create_file_owned(path, Vec::new(), false);
                     let target = if id != created.0 && !self.inodes.contains_key(&InodeId(id)) {
                         InodeId(id)
                     } else {
@@ -3592,6 +4590,99 @@ pub fn read_file_for_task(
             }
             if id>=self.next_inode { self.next_inode=id.saturating_add(1); }
         }
+    }
+
+    /// Restores one published artifact record and binds it to its opaque
+    /// backing payload.
+    ///
+    /// WHY the backing length is checked before the path is exposed: a record
+    /// that names bytes the device does not hold is not an artifact, and
+    /// publishing the path anyway would let a loader mistake an empty file for
+    /// the model the durable record named.
+    fn restore_artifact_record(
+        &mut self,
+        id: InodeId,
+        path: &str,
+        generation: u64,
+        size: u64,
+        payload_id: [u8; 32],
+        backing: &str,
+        status: ArtifactStatus,
+    ) {
+        if status != ArtifactStatus::Published
+            || generation == 0
+            || size == 0
+            || normalize_path(path) != path
+            || !is_model_artifact_path(path)
+            || !backing.starts_with(ARTIFACT_SPILL_PREFIX)
+        {
+            crate::serial_println!("[VFS RESTORE] an artifact record is not a published model artifact; it was refused.");
+            return;
+        }
+        let backing_len = match (self.spill.file_len)(backing) {
+            Some(length) => length,
+            None => {
+                crate::serial_println!("[VFS RESTORE] {} names a backing payload the device does not hold; it was not restored.", path);
+                return;
+            }
+        };
+        if backing_len != size {
+            crate::serial_println!("[VFS RESTORE] {} names a backing payload of the wrong length; it was not restored.", path);
+            return;
+        }
+        let measured = self.hash_block_store_payload(backing, size);
+        let digest_matches = matches!(
+            measured,
+            Ok((measured_id, measured_size))
+                if measured_size == size
+                    && crate::crypto::constant_time_eq_32(
+                        &measured_id,
+                        &payload_id,
+                    )
+        );
+        if !digest_matches {
+            crate::serial_println!("[VFS RESTORE] {} does not name the payload its durable digest records; it was not restored.", path);
+            return;
+        }
+        let parent = parent_path(path);
+        if parent != "/" { self.ensure_dir_path(parent); }
+        let created = self.create_file_owned(path, Vec::new(), false);
+        let target = if id.0 != created.0 && !self.inodes.contains_key(&id) { id } else { created };
+        if target != created {
+            if let Some(mut inode) = self.inodes.remove(&created) {
+                inode.id = target;
+                self.inodes.insert(target, inode);
+                self.path_to_inode.insert(path.to_string(), target);
+            }
+        }
+        let old_storage = self
+            .inodes
+            .get(&target)
+            .map(payload_storage_name)
+            .unwrap_or_default();
+        if let Some(inode) = self.inodes.get_mut(&target) {
+            inode.file_type = FileType::RegularFile;
+            inode.mode = 0o444;
+            inode.nlink = 1;
+            inode.size = size as usize;
+            inode.data = InodeData::Dynamic(Vec::new());
+            inode.block_backed = true;
+            inode.payload_storage_path = backing.to_string();
+            inode.sha256_digest = payload_id;
+            inode.artifact = Some(ArtifactState {
+                payload_id,
+                generation,
+                size,
+                status: ArtifactStatus::Published,
+            });
+        }
+        if !old_storage.is_empty() && old_storage != backing && old_storage.starts_with(SPILL_PREFIX) {
+            let _ = (self.spill.remove)(&old_storage);
+        }
+        self.path_to_inode.insert(path.to_string(), target);
+        self.next_artifact_generation = self.next_artifact_generation.max(generation.saturating_add(1));
+        if target.0 >= self.next_inode { self.next_inode = target.0.saturating_add(1); }
+        self.rebuild_children();
     }
 
     /// Restores mutable /data files from the block-backed filesystem first.
@@ -3942,6 +5033,7 @@ pub fn read_file_for_task(
                     claimed_bytes,
                     size
                 );
+                continue;
             }
             let parent = parent_path(path);
             if parent != "/" {
@@ -3951,10 +5043,70 @@ pub fn read_file_for_task(
             let id = self.create_block_backed_file(path);
             if let Some(inode) = self.inodes.get_mut(&id) {
                 inode.size = size as usize;
-                // Seal provisioned model payloads read-only so verified immutable
-                // model handles can bind cryptographically to (inode, size, sha256)
-                // without risking in-place mutation.
+            }
+            let Some(candidate) = self.inodes.get(&id).cloned() else { continue; };
+            if !is_model_artifact_path(path) {
+                if let Some(inode) = self.inodes.get_mut(&id) {
+                    inode.mode = 0o444;
+                }
+                continue;
+            }
+            let Ok((payload_id, measured_size)) = self.hash_inode_payload(&candidate) else {
+                crate::serial_println!("[VFS PROVISION] {} could not be measured; it is not published as an artifact.", path);
+                let _ = self.unlink(path);
+                continue;
+            };
+            if measured_size != size || payload_id == [0u8; 32] {
+                crate::serial_println!("[VFS PROVISION] {} did not verify as a model payload; it is not published as an artifact.", path);
+                let _ = self.unlink(path);
+                continue;
+            }
+            let generation = self.next_artifact_generation;
+            if generation == 0 || generation == u64::MAX {
+                crate::serial_println!("[VFS PROVISION] the artifact generation counter is exhausted; {} is not published.", path);
+                let _ = self.unlink(path);
+                continue;
+            }
+            let old_storage = payload_storage_name(&candidate);
+            let new_storage = artifact_storage_name(&payload_id, generation);
+            let _ = (self.spill.remove)(&new_storage);
+            if !self.copy_block_store_payload(&old_storage, &new_storage, measured_size as usize) {
+                let _ = (self.spill.remove)(&new_storage);
+                crate::serial_println!("[VFS PROVISION] {} could not be copied to an immutable backing name; it is not published.", path);
+                let _ = self.unlink(path);
+                continue;
+            }
+            let copied = self.hash_block_store_payload(&new_storage, measured_size);
+            let copied_matches = matches!(
+                copied,
+                Ok((copied_id, copied_size))
+                    if copied_size == measured_size
+                        && crate::crypto::constant_time_eq_32(
+                            &copied_id,
+                            &payload_id,
+                        )
+            );
+            if !copied_matches {
+                let _ = (self.spill.remove)(&new_storage);
+                crate::serial_println!("[VFS PROVISION] {} did not verify after its immutable copy; it is not published.", path);
+                let _ = self.unlink(path);
+                continue;
+            }
+            if let Some(inode) = self.inodes.get_mut(&id) {
                 inode.mode = 0o444;
+                inode.size = measured_size as usize;
+                inode.sha256_digest = payload_id;
+                inode.payload_storage_path = new_storage.clone();
+                inode.artifact = Some(ArtifactState {
+                    payload_id,
+                    generation,
+                    size: measured_size,
+                    status: ArtifactStatus::Published,
+                });
+            }
+            self.next_artifact_generation = generation + 1;
+            if old_storage != new_storage {
+                let _ = (self.spill.remove)(&old_storage);
             }
         }
     }
@@ -3979,6 +5131,14 @@ pub fn read_file_for_task(
         for child_id in ids {
             if child_id == InodeId(1) { continue; }
             let Some(path) = self.inodes.get(&child_id).map(|i| i.path.clone()) else { continue; };
+            if self
+                .inodes
+                .get(&child_id)
+                .and_then(|inode| inode.artifact.as_ref())
+                .map_or(false, |artifact| artifact.status != ArtifactStatus::Published)
+            {
+                continue;
+            }
             let parent = path.rsplit_once('/').map(|(p, _)| if p.is_empty() { "/" } else { p }).unwrap_or("/");
             if let Some(parent_id) = self.path_to_inode.get(parent).copied() {
                 if let Some(parent_inode) = self.inodes.get_mut(&parent_id) { parent_inode.children.push(child_id); }
@@ -3999,6 +5159,7 @@ pub fn read_file_for_task(
                     crate::task::process::release_open_file(process);
                 }
             }
+            self.reclaim_inactive_artifacts();
         }
         closed
     }
@@ -4027,6 +5188,7 @@ pub fn read_file_for_task(
         if let Some(process) = crate::task::process::process_for_task(task_id) {
             crate::task::process::release_open_file(process);
         }
+        self.reclaim_inactive_artifacts();
         if self.persist_data_snapshot().is_err() {
             // Write-behind refused; failure is latched inside persist_data_snapshot
         }
@@ -4121,6 +5283,68 @@ fn spill_path_for(vfs_path: &str) -> String {
     out
 }
 
+/// The block-store name that owns an inode's bytes.
+///
+/// WHY the inode keeps the name: a publication can move the VFS path to a new
+/// inode while the retired inode keeps serving the bytes captured by existing
+/// descriptors. Deriving the name from the path at read time would make both
+/// generations resolve to the same backing file and let the replacement
+/// overwrite the bytes the old descriptor still names.
+fn payload_storage_name(inode: &Inode) -> String {
+    if inode.payload_storage_path.is_empty() {
+        spill_path_for(&inode.path)
+    } else {
+        inode.payload_storage_path.clone()
+    }
+}
+
+/// The content-addressed block-store name for one published artifact.
+///
+/// WHY the generation is mixed into the digest: the bytes may be published
+/// again, and a descriptor for the retired generation must still name the
+/// retired bytes. A name derived from the payload digest alone would make the
+/// second publication overwrite the first generation's backing file.
+fn artifact_storage_name(payload_id: &[u8; 32], generation: u64) -> String {
+    let mut material = [0u8; 40];
+    material[..32].copy_from_slice(payload_id);
+    material[32..].copy_from_slice(&generation.to_le_bytes());
+    let digest = Sha256::digest(&material);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::from(ARTIFACT_SPILL_PREFIX);
+    for byte in &digest[..16] {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Whether a path names a model artifact eligible for the lifecycle API.
+///
+/// WHY the extension is part of the decision: the model namespace also holds
+/// mutable platform state such as `registry.state`. Publication is authority
+/// over bytes, not over that state, so only the model file formats this
+/// platform serves are eligible.
+fn is_model_artifact_path(path: &str) -> bool {
+    let normalized = normalize_path(path);
+    if !is_model_namespace(&normalized) || normalized.contains("/.staging/") {
+        return false;
+    }
+    let name = path_filename(&normalized);
+    name.ends_with(".gguf") || name.ends_with(".bin")
+}
+
+/// Whether a path is the private staging area used for a candidate payload.
+///
+/// WHY staging is writable through ordinary filesystem calls: the storage
+/// service has to put bytes on the device before the kernel can hash and
+/// publish them. The staged bytes are not a publication, and the lifecycle
+/// operation refuses to publish any candidate whose digest or length does not
+/// match the request.
+fn is_model_artifact_staging_path(path: &str) -> bool {
+    let normalized = normalize_path(path);
+    is_model_namespace(&normalized) && normalized.contains("/.staging/")
+}
+
 /// Whether a path names a file the device holds and the kernel never does.
 fn is_model_namespace(path: &str) -> bool {
     path.starts_with(MODEL_NAMESPACE) || path.starts_with(MODEL_STORAGE_NAMESPACE)
@@ -4184,6 +5408,7 @@ pub static VFS: Mutex<Vfs> = Mutex::new(Vfs {
     path_to_inode: BTreeMap::new(),
     hard_links: BTreeMap::new(),
     next_inode: 1,
+    next_artifact_generation: 1,
     task_file_tables: BTreeMap::new(),
     persist_unavailable: core::cell::Cell::new(false),
     storage_generation: 0,
@@ -4253,6 +5478,12 @@ pub fn init() {
     vfs.mkdir("/packages");
     vfs.mkdir("/data");
     vfs.mkdir("/data/models");
+    // WHY staging is created by the kernel: the storage service must put
+    // candidate bytes somewhere ordinary write authority can reach before the
+    // lifecycle publisher can hash and commit them. A directory created only
+    // by the first install would make the first install depend on a path that
+    // does not exist yet.
+    vfs.mkdir("/data/models/.staging");
     // WHY the platform creates the folder a model file arrives in: the inference
     // service only takes a file from a directory the device already holds, and a
     // directory nothing ever creates is a place no file can ever be put. The
@@ -4273,6 +5504,7 @@ pub fn init() {
     // lands here, and the File Manager lists it beside the photos it took. A
     // directory nothing ever creates is a place no import can put a file.
     vfs.mkdir("/storage/models");
+    vfs.mkdir("/storage/models/.staging");
     vfs.mkdir("/system/models");
 
     // The model catalogue the platform publishes to its own services.
@@ -4394,7 +5626,6 @@ pub fn init() {
     // enforcement; an empty inventory leaves it inert (NOT IMPLEMENTED). The
     // anchor is the kernel image (software-trusted), not a disk-supplied value.
     {
-        use alloc::string::String as _;
         let mut entries: alloc::vec::Vec<(alloc::string::String, [u8; 32])> = alloc::vec::Vec::new();
         for inode in vfs.inodes.values() {
             if inode.file_type == FileType::ReadOnlySystem {
@@ -4541,6 +5772,27 @@ mod tests {
         true
     }
 
+    /// The identity envelope used by the in-memory commit store.
+    ///
+    /// WHY this is not production encryption: it exists only inside the unit
+    /// test store. The production store installs the platform-keystore seal and
+    /// open callbacks, so a passing transaction test does not turn into a
+    /// claim that a test key protects a device payload.
+    fn memory_seal(plain: &[u8], out: &mut Vec<u8>) -> bool {
+        out.clear();
+        out.extend_from_slice(plain);
+        true
+    }
+
+    /// Opens the in-memory commit store's identity envelope.
+    fn memory_open(sealed: &[u8], out: &mut [u8]) -> Option<usize> {
+        if sealed.len() > out.len() {
+            return None;
+        }
+        out[..sealed.len()].copy_from_slice(sealed);
+        Some(sealed.len())
+    }
+
     /// The store the spill tests install in place of the block device.
     fn memory_store() -> SpillStore {
         SpillStore {
@@ -4552,6 +5804,8 @@ mod tests {
             write_at: memory_write_at,
             truncate: memory_truncate,
             journal: memory_journal,
+            seal: memory_seal,
+            open: memory_open,
         }
     }
 
@@ -4873,14 +6127,14 @@ mod tests {
         let metadata_len = source.encode_metadata_snapshot(&mut metadata);
         let mut data = alloc::vec![0u8; DATA_SNAPSHOT_LIMIT];
         let data_len = source.encode_data_snapshot(&mut data);
-        assert_eq!(&metadata[..4], b"IVM2");
+        assert_eq!(&metadata[..4], b"IVM3");
         assert_eq!(&data[..4], b"DTA1");
         assert!(metadata_len > 6, "the /storage directory must be persisted");
         assert!(data_len > 6, "the /storage payload must be persisted");
 
         // Metadata first, then payloads, as init() restores them.
         let mut restored = Vfs::new();
-        restored.decode_metadata_snapshot(&metadata[..metadata_len], metadata_len, true);
+        restored.decode_metadata_snapshot(&metadata[..metadata_len], metadata_len, 3);
         restored.decode_data_snapshot(&data[..data_len], data_len);
         restored.rebuild_children();
 
@@ -5198,7 +6452,7 @@ mod tests {
         let mut vfs = Vfs::with_spill_store(memory_store());
         vfs.mkdir("/data");
         vfs.mkdir("/data/models");
-        let id = vfs.create_block_backed_file("/data/models/gemma-mini.gguf");
+        let id = vfs.create_block_backed_file("/data/models/.staging/gemma-mini.gguf");
 
         let task_id = TaskId(1301);
         let caps = stream_caps(task_id);
@@ -5211,7 +6465,7 @@ mod tests {
         assert_eq!(vfs.inodes[&id].size, total, "the inode reports the streamed length");
 
         // The store, not the inode, holds the bytes.
-        let name = spill_path_for("/data/models/gemma-mini.gguf");
+        let name = spill_path_for("/data/models/.staging/gemma-mini.gguf");
         assert_eq!(
             memory_file_len(&name),
             Some(total as u64),
@@ -5242,7 +6496,7 @@ mod tests {
         let mut source = Vfs::with_spill_store(memory_store());
         source.mkdir("/data");
         source.mkdir("/data/models");
-        let id = source.create_block_backed_file("/data/models/gemma-tiny.gguf");
+        let id = source.create_block_backed_file("/data/models/.staging/gemma-tiny.gguf");
         let task_id = TaskId(1302);
         let caps = stream_caps(task_id);
         let fd = source
@@ -5258,7 +6512,7 @@ mod tests {
         assert!(spilled.is_empty(), "nothing is spilled for a file the kernel never held");
         let mut data = alloc::vec![0u8; DATA_SNAPSHOT_LIMIT];
         let len = source.encode_data_snapshot_with(&mut data, &spilled);
-        let path = b"/data/models/gemma-tiny.gguf";
+        let path = b"/data/models/.staging/gemma-tiny.gguf";
         assert_eq!(
             len,
             6 + 2 + path.len() + 4,
@@ -5274,7 +6528,7 @@ mod tests {
         let mut restored = Vfs::with_spill_store(memory_store());
         restored.decode_data_snapshot_with(&data[..len], len, memory_store());
         let file = restored
-            .lookup("/data/models/gemma-tiny.gguf")
+            .lookup("/data/models/.staging/gemma-tiny.gguf")
             .expect("the model file is restored");
         let inode = &restored.inodes[&file];
         assert!(inode.block_backed, "the restored file stays device-held");
@@ -5298,7 +6552,7 @@ mod tests {
         let mut vfs = Vfs::with_spill_store(memory_store());
         vfs.mkdir("/data");
         vfs.mkdir("/data/models");
-        let id = vfs.create_block_backed_file("/data/models/lost.gguf");
+        let id = vfs.create_block_backed_file("/data/models/.staging/lost.gguf");
         let task_id = TaskId(1304);
         let caps = stream_caps(task_id);
         let fd = vfs.allocate_fd(task_id, id, Rights::READ | Rights::WRITE).expect("fd");
@@ -5308,7 +6562,7 @@ mod tests {
 
         // The payload disappears under the inode -- the case a corrupt or
         // re-formatted data region produces.
-        memory_remove(&spill_path_for("/data/models/lost.gguf"));
+        memory_remove(&spill_path_for("/data/models/.staging/lost.gguf"));
 
         let mut buf = alloc::vec![0u8; 4096];
         assert_eq!(
@@ -5326,7 +6580,7 @@ mod tests {
         vfs.set_page_cache_slots_for_test(4);
         vfs.mkdir("/data");
         vfs.mkdir("/data/models");
-        let path = "/data/models/cached.gguf";
+        let path = "/data/models/.staging/cached.gguf";
         let id = vfs.create_block_backed_file(path);
         let task_id = TaskId(1401);
         let caps = stream_caps(task_id);
@@ -5363,7 +6617,7 @@ mod tests {
         vfs.set_page_cache_slots_for_test(2);
         vfs.mkdir("/data");
         vfs.mkdir("/data/models");
-        let path = "/data/models/ring.gguf";
+        let path = "/data/models/.staging/ring.gguf";
         let id = vfs.create_block_backed_file(path);
         let task_id = TaskId(1402);
         let caps = stream_caps(task_id);
@@ -5407,7 +6661,7 @@ mod tests {
         vfs.set_page_cache_slots_for_test(4);
         vfs.mkdir("/data");
         vfs.mkdir("/data/models");
-        let path = "/data/models/straddle.gguf";
+        let path = "/data/models/.staging/straddle.gguf";
         let id = vfs.create_block_backed_file(path);
         let task_id = TaskId(1410);
         let caps = stream_caps(task_id);
@@ -5439,7 +6693,7 @@ mod tests {
         vfs.set_page_cache_slots_for_test(4);
         vfs.mkdir("/data");
         vfs.mkdir("/data/models");
-        let path = "/data/models/midpage.gguf";
+        let path = "/data/models/.staging/midpage.gguf";
         let id = vfs.create_block_backed_file(path);
         let task_id = TaskId(1411);
         let caps = stream_caps(task_id);
@@ -5475,7 +6729,7 @@ mod tests {
         vfs.set_page_cache_slots_for_test(4);
         vfs.mkdir("/data");
         vfs.mkdir("/data/models");
-        let path = "/data/models/shortened.gguf";
+        let path = "/data/models/.staging/shortened.gguf";
         let id = vfs.create_block_backed_file(path);
         let task_id = TaskId(1412);
         let caps = stream_caps(task_id);
@@ -5516,8 +6770,8 @@ mod tests {
         vfs.set_page_cache_slots_for_test(4);
         vfs.mkdir("/data");
         vfs.mkdir("/data/models");
-        let first = "/data/models/first.gguf";
-        let second = "/data/models/second.gguf";
+        let first = "/data/models/.staging/first.gguf";
+        let second = "/data/models/.staging/second.gguf";
         let payload: Vec<u8> = (0..PAGE_CACHE_PAGE_SIZE).map(|i| (i % 229) as u8).collect();
 
         let first_id = vfs.create_block_backed_file(first);
@@ -5549,7 +6803,7 @@ mod tests {
         vfs.set_page_cache_slots_for_test(4);
         vfs.mkdir("/data");
         vfs.mkdir("/data/models");
-        let path = "/data/models/redeclared.gguf";
+        let path = "/data/models/.staging/redeclared.gguf";
         let id = vfs.create_block_backed_file(path);
         let task_id = TaskId(1414);
         let caps = stream_caps(task_id);
@@ -5611,7 +6865,7 @@ mod tests {
         let mut vfs = Vfs::with_spill_store(memory_store());
         vfs.mkdir("/data");
         vfs.mkdir("/data/models");
-        let path = "/data/models/rewritten.gguf";
+        let path = "/data/models/.staging/rewritten.gguf";
         let id = vfs.create_block_backed_file(path);
         let task_id = TaskId(1403);
         let caps = stream_caps(task_id);
@@ -5657,14 +6911,14 @@ mod tests {
         let mut vfs = Vfs::with_spill_store(memory_store());
         vfs.mkdir("/data");
         vfs.mkdir("/data/models");
-        let id = vfs.create_block_backed_file("/data/models/resized.gguf");
+        let id = vfs.create_block_backed_file("/data/models/.staging/resized.gguf");
         let task_id = TaskId(1305);
         let caps = stream_caps(task_id);
         let fd = vfs.allocate_fd(task_id, id, Rights::READ | Rights::WRITE).expect("fd");
         vfs.write(task_id, &caps, 0, fd, &alloc::vec![0x77u8; 512 * 1024]).expect("payload");
 
         vfs.truncate(task_id, fd, 128 * 1024).expect("truncate below the written length");
-        let name = spill_path_for("/data/models/resized.gguf");
+        let name = spill_path_for("/data/models/.staging/resized.gguf");
         assert_eq!(memory_file_len(&name), Some(128 * 1024), "the store was resized, not the copy in memory");
         assert_eq!(vfs.inodes[&id].size, 128 * 1024);
 
@@ -5702,17 +6956,23 @@ mod tests {
         let payload: Vec<u8> = (0..200 * 1024usize).map(|i| (i % 199) as u8).collect();
         vfs.write(task_id, &caps, 0, fd, &payload).expect("payload");
 
-        vfs.rename("/data/models/downloading.tmp", "/data/models/installed.gguf").expect("rename");
+        // A final model-artifact name is reserved for the lifecycle publisher.
+        // An ordinary rename cannot turn staged bytes into a publication.
+        assert_eq!(
+            vfs.rename("/data/models/downloading.tmp", "/data/models/installed.gguf"),
+            Err(FsError::PermissionDenied)
+        );
+        vfs.rename("/data/models/downloading.tmp", "/data/models/renamed.tmp").expect("rename");
 
         assert_eq!(vfs.lookup("/data/models/downloading.tmp"), None);
-        let moved = vfs.lookup("/data/models/installed.gguf").expect("the renamed file");
+        let moved = vfs.lookup("/data/models/renamed.tmp").expect("the renamed file");
         let inode = &vfs.inodes[&moved];
         assert!(inode.block_backed, "the renamed file is still device-held");
         assert_eq!(inode.size, payload.len());
         assert!(inode.data.as_slice().is_empty(), "the rename did not stage the payload");
 
         let mut out = alloc::vec![0u8; payload.len()];
-        let read = vfs.read_file_by_path("/data/models/installed.gguf", &mut out).expect("read the renamed file");
+        let read = vfs.read_file_by_path("/data/models/renamed.tmp", &mut out).expect("read the renamed file");
         assert_eq!(read, payload.len());
         assert_eq!(out, payload, "the bytes moved with the name");
         assert!(
@@ -5728,7 +6988,7 @@ mod tests {
         let mut vfs = Vfs::with_spill_store(memory_store());
         vfs.mkdir("/data");
         vfs.mkdir("/data/models");
-        let id = vfs.create_block_backed_file("/data/models/bounded.gguf");
+        let id = vfs.create_block_backed_file("/data/models/.staging/bounded.gguf");
         let task_id = TaskId(1307);
         let caps = stream_caps(task_id);
         let fd = vfs.allocate_fd(task_id, id, Rights::READ | Rights::WRITE).expect("fd");
@@ -5736,13 +6996,13 @@ mod tests {
         vfs.write(task_id, &caps, 0, fd, &payload).expect("payload");
 
         assert_eq!(
-            vfs.read_file_for_task(&caps, 0, "/data/models/bounded.gguf", 4096).err(),
+            vfs.read_file_for_task(&caps, 0, "/data/models/.staging/bounded.gguf", 4096).err(),
             Some(FsError::FileTooLarge),
             "a caller that cannot hold the file is told so before any copy"
         );
 
         let whole = vfs
-            .read_file_for_task(&caps, 0, "/data/models/bounded.gguf", payload.len())
+            .read_file_for_task(&caps, 0, "/data/models/.staging/bounded.gguf", payload.len())
             .expect("a caller that named the whole file gets it");
         assert_eq!(whole, payload);
     }
@@ -5759,15 +7019,24 @@ mod tests {
         let (task_id, _leader) = crate::task::process::OwnedLeader::fresh();
         let caps = stream_caps(task_id);
 
+        // Model bytes are staged under the private staging namespace. The
+        // final artifact name is published only by the lifecycle operation.
+        vfs.mkdir("/data/models/.staging");
+        vfs.create_block_backed_file("/data/models/.staging/opened.gguf");
         let model_fd = vfs
-            .open(task_id, &caps, 0, "/data/models/opened.gguf", Rights::READ | Rights::WRITE)
-            .expect("open a model file for writing");
-        let model = vfs.lookup("/data/models/opened.gguf").expect("the model file");
-        assert!(vfs.inodes[&model].block_backed, "a model file is created device-held");
+            .open(task_id, &caps, 0, "/data/models/.staging/opened.gguf", Rights::READ | Rights::WRITE)
+            .expect("open a staged model file for writing");
+        assert_eq!(
+            vfs.open(task_id, &caps, 0, "/data/models/opened.gguf", Rights::READ | Rights::WRITE),
+            Err(FsError::PermissionDenied),
+            "ordinary write authority cannot create the final publication path"
+        );
+        let model = vfs.lookup("/data/models/.staging/opened.gguf").expect("the staged model file");
+        assert!(vfs.inodes[&model].block_backed, "a staged model file is device-held");
 
         let chunk = alloc::vec![0x41u8; 1024];
         vfs.write(task_id, &caps, 0, model_fd, &chunk).expect("the first chunk of an install");
-        assert_eq!(memory_file_len(&spill_path_for("/data/models/opened.gguf")), Some(1024));
+        assert_eq!(memory_file_len(&spill_path_for("/data/models/.staging/opened.gguf")), Some(1024));
         assert!(vfs.inodes[&model].data.as_slice().is_empty());
 
         let download_fd = vfs
@@ -5885,7 +7154,7 @@ mod tests {
         let mut metadata = alloc::vec![0u8; METADATA_SNAPSHOT_LIMIT];
         let metadata_len = source.encode_metadata_snapshot(&mut metadata);
 
-        restored.decode_metadata_snapshot(&metadata[..metadata_len], metadata_len, true);
+        restored.decode_metadata_snapshot(&metadata[..metadata_len], metadata_len, 3);
         let inode_id = restored.lookup("/storage/music/ambient_chill.wav").expect("seed path survives metadata restore");
         let inode = &restored.inodes[&inode_id];
         assert_eq!(inode.data.as_slice(), seed, "metadata restore must not empty a seeded file");
@@ -5922,7 +7191,7 @@ mod tests {
         let mut metadata = alloc::vec![0u8; METADATA_SNAPSHOT_LIMIT];
         let metadata_len = source.encode_metadata_snapshot(&mut metadata);
 
-        restored.decode_metadata_snapshot(&metadata[..metadata_len], metadata_len, true);
+        restored.decode_metadata_snapshot(&metadata[..metadata_len], metadata_len, 3);
         let keep_after = restored.lookup("/storage/keep.bin").expect("existing path must survive");
         let other = restored.lookup("/storage/other.bin").expect("incoming path must survive");
         assert_ne!(keep_after, other, "two paths must not share one inode");
@@ -5947,7 +7216,7 @@ mod tests {
         let data_len = source.encode_data_snapshot(&mut data);
 
         let mut restored = Vfs::new();
-        restored.decode_metadata_snapshot(&metadata[..metadata_len], metadata_len, true);
+        restored.decode_metadata_snapshot(&metadata[..metadata_len], metadata_len, 3);
         restored.decode_data_snapshot(&data[..data_len], data_len);
         let audit = restored.lookup("/data/audit.log").expect("/data payload restored");
         assert_eq!(restored.inodes[&audit].data.as_slice(), b"audit entry\n");
@@ -6730,7 +7999,7 @@ mod tests {
         assert!(meta_len > 0, "metadata snapshot must encode");
 
         let mut restored = Vfs::new();
-        restored.decode_metadata_snapshot(&meta_buf[..meta_len], meta_len, true);
+        restored.decode_metadata_snapshot(&meta_buf[..meta_len], meta_len, 3);
         let restored_inode = restored.lookup("/storage/persisted_dir");
         assert!(restored_inode.is_some(), "persisted directory must exist in restored VFS");
         assert_eq!(restored_inode.unwrap(), created_id);
@@ -6788,23 +8057,21 @@ mod tests {
     }
 
     #[test]
-    fn vfs_provisioning_takes_the_length_the_device_publishes_over_the_length_claimed() {
+    fn vfs_provisioning_refuses_a_copy_whose_device_length_disagrees() {
         let mut vfs = Vfs::with_spill_store(memory_store());
         // The copy a tool meant to write was 1 MiB; the extent the disk holds
-        // is 4 KiB of it. The tree must describe the bytes that are there.
+        // is 4 KiB of it. Publishing either length would make the model name
+        // bytes the installation did not complete, so the entry is refused.
         provision_payload("/data/models/provision_short.gguf", 4096);
         vfs.apply_provisioned_manifest(
             b"/data/models/provision_short.gguf|1048576\n",
             memory_store(),
         );
 
-        let file = vfs
-            .lookup("/data/models/provision_short.gguf")
-            .expect("the interrupted copy is still the file the device holds");
         assert_eq!(
-            vfs.inodes[&file].size,
-            4096,
-            "a length no bytes back is never reported to a reader"
+            vfs.lookup("/data/models/provision_short.gguf"),
+            None,
+            "an interrupted copy is not exposed as a usable model artifact"
         );
     }
 
@@ -6984,7 +8251,7 @@ mod tests {
         const SIZE: usize = 64 * 1024;
         let task_id = TaskId(1401);
         let (mut vfs, id, payload, caps) =
-            device_held_read_target("/data/models/readat_window.gguf", task_id, SIZE);
+            device_held_read_target("/data/models/.staging/readat_window.gguf", task_id, SIZE);
         let fd = vfs
             .allocate_fd(task_id, id, Rights::READ)
             .expect("a descriptor to read the device-held file");
@@ -7046,7 +8313,7 @@ mod tests {
         const CHUNK: usize = 1024;
         let task_id = TaskId(1402);
         let (mut vfs, id, payload, caps) =
-            device_held_read_target("/data/models/readat_cursor.gguf", task_id, SIZE);
+            device_held_read_target("/data/models/.staging/readat_cursor.gguf", task_id, SIZE);
         let fd = vfs
             .allocate_fd(task_id, id, Rights::READ)
             .expect("a descriptor on the device-held file");
@@ -7137,7 +8404,7 @@ mod tests {
         const CHUNK: usize = 2048;
         let task_id = TaskId(1403);
         let (mut vfs, id, payload, caps) =
-            device_held_read_target("/data/models/readat_sequential.gguf", task_id, SIZE);
+            device_held_read_target("/data/models/.staging/readat_sequential.gguf", task_id, SIZE);
         let fd = vfs
             .allocate_fd(task_id, id, Rights::READ)
             .expect("a descriptor on the device-held file");
@@ -7193,7 +8460,7 @@ mod tests {
         const SIZE: usize = 64 * 1024;
         let task_id = TaskId(1404);
         let (mut vfs, id, _payload, caps) =
-            device_held_read_target("/data/models/readat_end.gguf", task_id, SIZE);
+            device_held_read_target("/data/models/.staging/readat_end.gguf", task_id, SIZE);
         let fd = vfs
             .allocate_fd(task_id, id, Rights::READ)
             .expect("a descriptor on the device-held file");
@@ -7830,18 +9097,21 @@ mod tests {
             inode_id: dir_id,
             offset: 0,
             rights: Rights::WRITE,
+            artifact_identity: None,
         });
         table[1] = Some(OpenFileHandle {
             fd: FileDescriptor(1),
             inode_id: sys_id,
             offset: 0,
             rights: Rights::WRITE,
+            artifact_identity: None,
         });
         table[2] = Some(OpenFileHandle {
             fd: FileDescriptor(2),
             inode_id: dev_id,
             offset: 0,
             rights: Rights::WRITE,
+            artifact_identity: None,
         });
         vfs.task_file_tables.insert(task_id, table.to_vec());
 
@@ -7868,6 +9138,745 @@ mod tests {
             !vfs.path_to_inode.contains_key(target_path),
             "VFS must rollback newly-created inode if capability check or fd reservation fails"
         );
+    }
+
+    /// Builds the one capability shape the storage service needs for a model
+    /// publication: ordinary read/write authority for the candidate and the
+    /// published descriptor, plus the non-manifest lifecycle authority.
+    fn artifact_lifecycle_caps(task_id: TaskId, id_base: u64) -> CapabilityTable {
+        let mut caps = CapabilityTable::new_for_task(task_id, 8);
+        caps.insert(Capability {
+            id: CapabilityId(id_base),
+            cap_type: CapabilityType::FileSystemRead,
+            rights: Rights::READ,
+            object_id: 0,
+        })
+        .expect("insert filesystem read authority");
+        caps.insert(Capability {
+            id: CapabilityId(id_base + 1),
+            cap_type: CapabilityType::FileSystemWrite,
+            rights: Rights::WRITE | Rights::READ,
+            object_id: 0,
+        })
+        .expect("insert filesystem write authority");
+        caps.insert(Capability {
+            id: CapabilityId(id_base + 2),
+            cap_type: CapabilityType::ModelArtifactLifecycle,
+            rights: Rights::WRITE,
+            object_id: 0,
+        })
+        .expect("insert artifact lifecycle authority");
+        caps
+    }
+
+    /// Builds a filesystem whose commits and payloads land in the in-memory
+    /// device store used by the spill tests.
+    fn artifact_test_vfs() -> Vfs {
+        let mut vfs = Vfs::with_spill_store(memory_store());
+        vfs.test_backing_device.set(Some(true));
+        vfs.mkdir("/data");
+        vfs.mkdir("/data/models");
+        vfs.mkdir("/data/models/.staging");
+        vfs
+    }
+
+    /// Opens a staging candidate and writes its complete payload.
+    fn stage_artifact_candidate(
+        vfs: &mut Vfs,
+        task_id: TaskId,
+        caps: &CapabilityTable,
+        path: &str,
+        payload: &[u8],
+    ) -> FileDescriptor {
+        // The staging inode is created before the descriptor is opened so the
+        // host test does not need a platform keystore merely to enter the
+        // ordinary open path. Production still creates it through the same
+        // VFS open call.
+        vfs.create_block_backed_file(path);
+        let fd = vfs
+            .open(task_id, caps, 0, path, Rights::READ | Rights::WRITE)
+            .expect("open a staging candidate");
+        let written = vfs
+            .write(task_id, caps, 1, fd, payload)
+            .expect("write the staging candidate");
+        assert_eq!(written, payload.len());
+        fd
+    }
+
+    /// Publishes a staged candidate as the first generation at `target`.
+    fn publish_artifact_candidate(
+        vfs: &mut Vfs,
+        task_id: TaskId,
+        caps: &CapabilityTable,
+        candidate_fd: FileDescriptor,
+        target: &str,
+        payload: &[u8],
+    ) -> ArtifactIdentity {
+        let digest = Sha256::digest(payload);
+        vfs.replace_artifact_for_task(
+            task_id,
+            caps,
+            0,
+            candidate_fd,
+            target,
+            0,
+            &[0u8; 32],
+            payload.len() as u64,
+            &digest,
+        )
+        .expect("publish the staged artifact")
+    }
+
+    /// Reads an exact descriptor range without changing the descriptor cursor.
+    fn read_artifact_fd(
+        vfs: &mut Vfs,
+        task_id: TaskId,
+        caps: &CapabilityTable,
+        fd: FileDescriptor,
+        len: usize,
+    ) -> Result<Vec<u8>, FsError> {
+        let mut bytes = alloc::vec![0u8; len];
+        let read = vfs.read_at(task_id, caps, 0, fd, 0, &mut bytes)?;
+        bytes.truncate(read);
+        Ok(bytes)
+    }
+
+    #[test]
+    fn published_artifact_rejects_every_ordinary_mutation_path() {
+        let mut vfs = artifact_test_vfs();
+        let (task_id, _leader) = crate::task::process::OwnedLeader::fresh();
+        let caps = artifact_lifecycle_caps(task_id, 820_000);
+        let staging = "/data/models/.staging/ordinary-guards.gguf";
+        let target = "/data/models/ordinary-guards.gguf";
+        let alias = "/storage/ordinary-guards.gguf";
+        let payload = b"ordinary-guards-model-v1";
+
+        // A staging file cannot be renamed or linked onto the final publication
+        // path. The ordinary namespace must not have a side door into the
+        // lifecycle's public name.
+        assert_eq!(
+            vfs.rename(staging, target),
+            Err(FsError::PermissionDenied)
+        );
+        assert_eq!(
+            vfs.link(staging, target),
+            Err(FsError::PermissionDenied)
+        );
+
+        let candidate = stage_artifact_candidate(
+            &mut vfs,
+            task_id,
+            &caps,
+            staging,
+            payload,
+        );
+        let identity = publish_artifact_candidate(
+            &mut vfs,
+            task_id,
+            &caps,
+            candidate,
+            target,
+            payload,
+        );
+        assert_eq!(identity.generation, 1);
+        assert_eq!(identity.size, payload.len() as u64);
+
+        // The descriptor opened before publication is now a read-only handle
+        // on the exact published generation. It cannot write or truncate the
+        // bytes after the kernel declared them immutable.
+        assert!(vfs
+            .write(task_id, &caps, 0, candidate, b"x")
+            .is_err());
+        assert!(vfs.truncate(task_id, candidate, 0).is_err());
+        assert_eq!(
+            vfs.open(task_id, &caps, 0, target, Rights::WRITE),
+            Err(FsError::PermissionDenied)
+        );
+
+        // Metadata and namespace mutation are refused independently of the
+        // mode bits, and no alias can give the publication another name.
+        assert_eq!(
+            vfs.chmod(&caps, 0, target, 0o666),
+            Err(FsError::ReadOnlyFileSystem)
+        );
+        assert_eq!(
+            vfs.chown(&caps, 0, target, 123, 456),
+            Err(FsError::ReadOnlyFileSystem)
+        );
+        assert_eq!(
+            vfs.rename(target, alias),
+            Err(FsError::ReadOnlyFileSystem)
+        );
+        assert_eq!(
+            vfs.link(target, alias),
+            Err(FsError::ReadOnlyFileSystem)
+        );
+        assert_eq!(
+            vfs.unlink(target),
+            Err(FsError::ReadOnlyFileSystem)
+        );
+
+        // A kernel create call aimed at the same public name returns the
+        // published inode instead of replacing its bytes.
+        let published_id = vfs.lookup(target).expect("published inode");
+        let returned = vfs.create_file(target, b"replacement", false);
+        assert_eq!(returned, published_id);
+        assert_eq!(
+            read_artifact_fd(&mut vfs, task_id, &caps, candidate, payload.len()),
+            Ok(payload.to_vec())
+        );
+        let stat = vfs.stat(&caps, 0, target).expect("published stat");
+        assert!(stat.read_only, "a published artifact reports read-only metadata");
+
+        // Explicit lifecycle removal is the only operation that can revoke the
+        // publication, and every descriptor on the revoked generation fails
+        // closed instead of being redirected.
+        let target_fd = vfs
+            .open(task_id, &caps, 0, target, Rights::READ)
+            .expect("open the published artifact");
+        vfs.remove_artifact_for_task(
+            task_id,
+            &caps,
+            0,
+            target_fd,
+            identity.generation,
+            &identity.payload_id,
+        )
+        .expect("revoke the published artifact");
+        assert_eq!(vfs.lookup(target), None);
+        assert_eq!(
+            read_artifact_fd(&mut vfs, task_id, &caps, target_fd, payload.len()),
+            Err(FsError::IntegrityViolation)
+        );
+        assert_eq!(
+            read_artifact_fd(&mut vfs, task_id, &caps, candidate, payload.len()),
+            Err(FsError::IntegrityViolation)
+        );
+    }
+
+    #[test]
+    fn replacement_keeps_old_descriptor_bytes_and_revocation_invalidates_all_generations() {
+        let mut vfs = artifact_test_vfs();
+        let (task_id, _leader) = crate::task::process::OwnedLeader::fresh();
+        let caps = artifact_lifecycle_caps(task_id, 821_000);
+        let target = "/data/models/replacement.gguf";
+        let first_payload = b"replacement-generation-one";
+        let second_payload = b"replacement-generation-two";
+
+        let first_stage = stage_artifact_candidate(
+            &mut vfs,
+            task_id,
+            &caps,
+            "/data/models/.staging/replacement-one.gguf",
+            first_payload,
+        );
+        let first = publish_artifact_candidate(
+            &mut vfs,
+            task_id,
+            &caps,
+            first_stage,
+            target,
+            first_payload,
+        );
+        let old_fd = vfs
+            .open(task_id, &caps, 0, target, Rights::READ)
+            .expect("open generation one");
+
+        let second_stage = stage_artifact_candidate(
+            &mut vfs,
+            task_id,
+            &caps,
+            "/data/models/.staging/replacement-two.gguf",
+            second_payload,
+        );
+        let second_digest = Sha256::digest(second_payload);
+        let second = vfs
+            .replace_artifact_for_task(
+                task_id,
+                &caps,
+                0,
+                second_stage,
+                target,
+                first.generation,
+                &first.payload_id,
+                second_payload.len() as u64,
+                &second_digest,
+            )
+            .expect("replace generation one");
+        assert_eq!(second.generation, first.generation + 1);
+
+        // The old descriptor keeps generation one; the public path names
+        // generation two. Neither read is redirected to the other.
+        assert_eq!(
+            read_artifact_fd(&mut vfs, task_id, &caps, old_fd, first_payload.len()),
+            Ok(first_payload.to_vec())
+        );
+        let new_fd = vfs
+            .open(task_id, &caps, 0, target, Rights::READ)
+            .expect("open generation two");
+        assert_eq!(
+            read_artifact_fd(&mut vfs, task_id, &caps, new_fd, second_payload.len()),
+            Ok(second_payload.to_vec())
+        );
+        let (old_identity, old_status) = vfs
+            .artifact_identity_for_task(task_id, &caps, 0, old_fd)
+            .expect("query the retired identity");
+        assert_eq!(old_identity, first);
+        assert_eq!(old_status, ArtifactStatus::Retired);
+        let (new_identity, new_status) = vfs
+            .artifact_identity_for_task(task_id, &caps, 0, new_fd)
+            .expect("query the published identity");
+        assert_eq!(new_identity, second);
+        assert_eq!(new_status, ArtifactStatus::Published);
+
+        // Revocation covers every generation that still has a live session for
+        // the revoked public path.
+        vfs.remove_artifact_for_task(
+            task_id,
+            &caps,
+            0,
+            new_fd,
+            second.generation,
+            &second.payload_id,
+        )
+        .expect("revoke the current generation");
+        assert_eq!(
+            read_artifact_fd(&mut vfs, task_id, &caps, old_fd, first_payload.len()),
+            Err(FsError::IntegrityViolation)
+        );
+        assert_eq!(
+            read_artifact_fd(&mut vfs, task_id, &caps, new_fd, second_payload.len()),
+            Err(FsError::IntegrityViolation)
+        );
+        assert_eq!(vfs.lookup(target), None);
+    }
+
+    #[test]
+    fn ordinary_final_model_is_replaced_in_one_publication_commit() {
+        let mut vfs = artifact_test_vfs();
+        let (task_id, _leader) = crate::task::process::OwnedLeader::fresh();
+        let caps = artifact_lifecycle_caps(task_id, 825_000);
+        let target = "/data/models/legacy-final.gguf";
+        let old_payload = b"legacy-ordinary-model";
+        let new_payload = b"published-generation-for-legacy-model";
+
+        // This is the state a device upgraded from the ordinary-write model
+        // namespace carries: a regular file at the final path with no kernel
+        // publication identity.
+        let old_id = vfs.create_file(target, old_payload, false);
+        let old_fd = vfs
+            .allocate_fd(task_id, old_id, Rights::READ | Rights::WRITE)
+            .expect("open the ordinary legacy file");
+
+        let candidate = stage_artifact_candidate(
+            &mut vfs,
+            task_id,
+            &caps,
+            "/data/models/.staging/legacy-final.gguf",
+            new_payload,
+        );
+        let digest = Sha256::digest(new_payload);
+        let identity = vfs
+            .replace_artifact_for_task(
+                task_id,
+                &caps,
+                0,
+                candidate,
+                target,
+                0,
+                &[0u8; 32],
+                new_payload.len() as u64,
+                &digest,
+            )
+            .expect("replace the ordinary final file transactionally");
+        assert_eq!(identity.generation, 1);
+
+        // The public path names the publication, and the ordinary descriptor
+        // cannot read or rewrite the bytes it named before the commit.
+        assert_eq!(
+            read_artifact_fd(&mut vfs, task_id, &caps, old_fd, old_payload.len()),
+            Err(FsError::IntegrityViolation)
+        );
+        assert!(vfs
+            .write(task_id, &caps, 0, old_fd, b"!")
+            .is_err());
+        let current = vfs.lookup(target).expect("the published path");
+        assert!(vfs.inodes.get(&current).unwrap().artifact.is_some());
+
+        // The durable metadata names one public inode, not both the ordinary
+        // file and the publication that replaced it.
+        let mut metadata = alloc::vec![0u8; METADATA_SNAPSHOT_LIMIT];
+        let metadata_len = vfs.encode_metadata_snapshot(&mut metadata);
+        let mut restored = Vfs::with_spill_store(memory_store());
+        restored.decode_metadata_snapshot(&metadata[..metadata_len], metadata_len, 3);
+        let restored_id = restored.lookup(target).expect("the published path is restored");
+        assert_eq!(restored_id, current);
+        assert!(restored.inodes.get(&restored_id).unwrap().artifact.is_some());
+    }
+
+    #[test]
+    fn ordinary_final_model_is_mutable_only_through_the_lifecycle() {
+        let mut vfs = artifact_test_vfs();
+        let (task_id, _leader) = crate::task::process::OwnedLeader::fresh();
+        let caps = artifact_lifecycle_caps(task_id, 826_000);
+        let target = "/data/models/ordinary-only.gguf";
+        let alias = "/storage/ordinary-only.gguf";
+
+        // This is the legacy state an upgraded device can carry: an ordinary
+        // final-path file with no publication identity.
+        let inode_id = vfs.create_block_backed_file(target);
+        let writable = vfs
+            .allocate_fd(task_id, inode_id, Rights::READ | Rights::WRITE)
+            .expect("open the legacy file through an internal descriptor");
+        assert!(vfs.write(task_id, &caps, 0, writable, b"legacy").is_err());
+        assert!(vfs.truncate(task_id, writable, 0).is_err());
+        assert_eq!(
+            vfs.open(task_id, &caps, 0, target, Rights::WRITE),
+            Err(FsError::PermissionDenied)
+        );
+
+        // Generic namespace and metadata operations cannot move, alias, remove,
+        // or relax the legacy file. Only the lifecycle operation may retire it.
+        assert_eq!(
+            vfs.rename(target, alias),
+            Err(FsError::PermissionDenied)
+        );
+        assert_eq!(vfs.link(target, alias), Err(FsError::PermissionDenied));
+        assert_eq!(vfs.unlink(target), Err(FsError::PermissionDenied));
+        assert_eq!(
+            vfs.chmod(&caps, 0, target, 0o666),
+            Err(FsError::ReadOnlyFileSystem)
+        );
+        assert_eq!(
+            vfs.chown(&caps, 0, target, 123, 456),
+            Err(FsError::ReadOnlyFileSystem)
+        );
+        assert!(vfs.lookup(target).is_some());
+    }
+
+    #[test]
+    fn ordinary_final_model_is_removed_transactionally_by_the_lifecycle() {
+        let mut vfs = artifact_test_vfs();
+        let (task_id, _leader) = crate::task::process::OwnedLeader::fresh();
+        let caps = artifact_lifecycle_caps(task_id, 827_000);
+        let target = "/data/models/legacy-remove.gguf";
+        let payload = b"legacy-model-to-remove";
+
+        let inode_id = vfs.create_file(target, payload, false);
+        let fd = vfs
+            .allocate_fd(task_id, inode_id, Rights::READ | Rights::WRITE)
+            .expect("open the legacy file");
+
+        vfs.remove_artifact_for_task(task_id, &caps, 0, fd, 0, &[0u8; 32])
+            .expect("remove the legacy file through the lifecycle");
+        assert_eq!(vfs.lookup(target), None);
+        assert_eq!(
+            read_artifact_fd(&mut vfs, task_id, &caps, fd, payload.len()),
+            Err(FsError::IntegrityViolation)
+        );
+
+        // The durable metadata does not resurrect the removed path.
+        let mut metadata = alloc::vec![0u8; METADATA_SNAPSHOT_LIMIT];
+        let metadata_len = vfs.encode_metadata_snapshot(&mut metadata);
+        let mut restored = Vfs::with_spill_store(memory_store());
+        restored.decode_metadata_snapshot(&metadata[..metadata_len], metadata_len, 3);
+        assert_eq!(restored.lookup(target), None);
+    }
+
+    #[test]
+    fn failed_ordinary_removal_keeps_the_legacy_file_readable() {
+        let mut vfs = artifact_test_vfs();
+        let (task_id, _leader) = crate::task::process::OwnedLeader::fresh();
+        let caps = artifact_lifecycle_caps(task_id, 828_000);
+        let target = "/data/models/legacy-remove-rollback.gguf";
+        let payload = b"legacy-model-removal-rollback";
+
+        let inode_id = vfs.create_file(target, payload, false);
+        let fd = vfs
+            .allocate_fd(task_id, inode_id, Rights::READ | Rights::WRITE)
+            .expect("open the legacy file");
+
+        vfs.test_backing_device.set(Some(false));
+        assert_eq!(
+            vfs.remove_artifact_for_task(task_id, &caps, 0, fd, 0, &[0u8; 32]),
+            Err(FsError::NotDurable)
+        );
+        vfs.test_backing_device.set(Some(true));
+
+        assert!(vfs.lookup(target).is_some());
+        assert_eq!(
+            read_artifact_fd(&mut vfs, task_id, &caps, fd, payload.len()),
+            Ok(payload.to_vec())
+        );
+    }
+
+    #[test]
+    fn failed_replacement_rolls_back_the_old_publication_and_candidate() {
+        let mut vfs = artifact_test_vfs();
+        let (task_id, _leader) = crate::task::process::OwnedLeader::fresh();
+        let caps = artifact_lifecycle_caps(task_id, 822_000);
+        let target = "/data/models/rollback.gguf";
+        let first_payload = b"rollback-generation-one";
+        let second_payload = b"rollback-generation-two";
+
+        let first_stage = stage_artifact_candidate(
+            &mut vfs,
+            task_id,
+            &caps,
+            "/data/models/.staging/rollback-one.gguf",
+            first_payload,
+        );
+        let first = publish_artifact_candidate(
+            &mut vfs,
+            task_id,
+            &caps,
+            first_stage,
+            target,
+            first_payload,
+        );
+        let old_fd = vfs
+            .open(task_id, &caps, 0, target, Rights::READ)
+            .expect("open generation one");
+        let second_stage = stage_artifact_candidate(
+            &mut vfs,
+            task_id,
+            &caps,
+            "/data/models/.staging/rollback-two.gguf",
+            second_payload,
+        );
+        let second_digest = Sha256::digest(second_payload);
+        let generation_floor = vfs.next_artifact_generation;
+
+        // With no durable backing device the commit cannot happen. The
+        // candidate copy is discarded and the prior publication remains the
+        // public path.
+        vfs.test_backing_device.set(Some(false));
+        assert_eq!(
+            vfs.replace_artifact_for_task(
+                task_id,
+                &caps,
+                0,
+                second_stage,
+                target,
+                first.generation,
+                &first.payload_id,
+                second_payload.len() as u64,
+                &second_digest,
+            ),
+            Err(FsError::NotDurable)
+        );
+        vfs.test_backing_device.set(Some(true));
+
+        let current = vfs.lookup(target).expect("the old publication remains");
+        let current_artifact = vfs.inodes.get(&current).unwrap().artifact.unwrap();
+        assert_eq!(current_artifact.generation, first.generation);
+        assert_eq!(current_artifact.payload_id, first.payload_id);
+        assert_eq!(vfs.next_artifact_generation, generation_floor);
+        assert_eq!(
+            read_artifact_fd(&mut vfs, task_id, &caps, old_fd, first_payload.len()),
+            Ok(first_payload.to_vec())
+        );
+
+        // The candidate is still an ordinary staging file and its descriptor
+        // still has the write authority it held before the failed transaction.
+        let candidate_id = vfs
+            .lookup("/data/models/.staging/rollback-two.gguf")
+            .expect("the candidate path remains");
+        let candidate_inode = vfs
+            .inodes
+            .get(&candidate_id)
+            .expect("the candidate inode remains");
+        assert!(candidate_inode.artifact.is_none());
+        assert!(vfs
+            .write(task_id, &caps, 0, second_stage, b"!")
+            .is_ok());
+        let unpublished_backing = artifact_storage_name(&second_digest, generation_floor);
+        assert_eq!(memory_file_len(&unpublished_backing), None);
+    }
+
+    #[test]
+    fn ivm3_restores_the_artifact_identity_and_omits_a_revoked_path() {
+        let mut vfs = artifact_test_vfs();
+        let (task_id, _leader) = crate::task::process::OwnedLeader::fresh();
+        let caps = artifact_lifecycle_caps(task_id, 823_000);
+        let target = "/data/models/persistent.gguf";
+        let payload = b"persistent-artifact-generation";
+        let stage = stage_artifact_candidate(
+            &mut vfs,
+            task_id,
+            &caps,
+            "/data/models/.staging/persistent.gguf",
+            payload,
+        );
+        let identity = publish_artifact_candidate(
+            &mut vfs,
+            task_id,
+            &caps,
+            stage,
+            target,
+            payload,
+        );
+        let target_fd = vfs
+            .open(task_id, &caps, 0, target, Rights::READ)
+            .expect("open the published artifact");
+
+        let mut metadata = alloc::vec![0u8; METADATA_SNAPSHOT_LIMIT];
+        let metadata_len = vfs.encode_metadata_snapshot(&mut metadata);
+        assert!(metadata_len >= 14);
+        assert_eq!(&metadata[..4], b"IVM3");
+
+        let mut restored = Vfs::with_spill_store(memory_store());
+        restored.decode_metadata_snapshot(&metadata[..metadata_len], metadata_len, 3);
+        let restored_id = restored.lookup(target).expect("the artifact path is restored");
+        let restored_artifact = restored
+            .inodes
+            .get(&restored_id)
+            .unwrap()
+            .artifact
+            .expect("the artifact state is restored");
+        assert_eq!(restored_artifact.generation, identity.generation);
+        assert_eq!(restored_artifact.payload_id, identity.payload_id);
+        assert_eq!(restored_artifact.size, identity.size);
+        assert_eq!(restored_artifact.status, ArtifactStatus::Published);
+        assert!(restored
+            .inodes
+            .get(&restored_id)
+            .unwrap()
+            .payload_storage_path
+            .starts_with(ARTIFACT_SPILL_PREFIX));
+        assert!(restored.next_artifact_generation > identity.generation);
+        let mut restored_bytes = [0u8; 64];
+        let restored_read = restored
+            .read_file_by_path(target, &mut restored_bytes)
+            .expect("read the restored artifact");
+        assert_eq!(&restored_bytes[..restored_read], payload);
+
+        // A revoked publication is absent from the next durable snapshot, so a
+        // reboot cannot resurrect its public path.
+        vfs.remove_artifact_for_task(
+            task_id,
+            &caps,
+            0,
+            target_fd,
+            identity.generation,
+            &identity.payload_id,
+        )
+        .expect("revoke the published artifact");
+        let mut revoked_metadata = alloc::vec![0u8; METADATA_SNAPSHOT_LIMIT];
+        let revoked_len = vfs.encode_metadata_snapshot(&mut revoked_metadata);
+        let mut after_revoke = Vfs::with_spill_store(memory_store());
+        after_revoke.decode_metadata_snapshot(
+            &revoked_metadata[..revoked_len],
+            revoked_len,
+            3,
+        );
+        assert_eq!(after_revoke.lookup(target), None);
+    }
+
+    #[test]
+    fn artifact_generation_exhaustion_refuses_publication() {
+        let mut vfs = artifact_test_vfs();
+        let (task_id, _leader) = crate::task::process::OwnedLeader::fresh();
+        let caps = artifact_lifecycle_caps(task_id, 824_000);
+        let target = "/data/models/exhausted.gguf";
+        let payload = b"artifact-generation-exhaustion";
+        let candidate = stage_artifact_candidate(
+            &mut vfs,
+            task_id,
+            &caps,
+            "/data/models/.staging/exhausted.gguf",
+            payload,
+        );
+        let digest = Sha256::digest(payload);
+        vfs.next_artifact_generation = u64::MAX;
+        assert_eq!(
+            vfs.replace_artifact_for_task(
+                task_id,
+                &caps,
+                0,
+                candidate,
+                target,
+                0,
+                &[0u8; 32],
+                payload.len() as u64,
+                &digest,
+            ),
+            Err(FsError::IntegrityViolation)
+        );
+        assert_eq!(vfs.lookup(target), None);
+        assert_eq!(memory_file_len(&artifact_storage_name(&digest, u64::MAX)), None);
+    }
+
+    #[test]
+    fn artifact_lifecycle_capability_is_required_for_publish_and_remove() {
+        let mut vfs = artifact_test_vfs();
+        let (task_id, _leader) = crate::task::process::OwnedLeader::fresh();
+        let caps = artifact_lifecycle_caps(task_id, 825_000);
+        let target = "/data/models/lifecycle-capability.gguf";
+        let payload = b"lifecycle-capability-model";
+        let candidate = stage_artifact_candidate(
+            &mut vfs,
+            task_id,
+            &caps,
+            "/data/models/.staging/lifecycle-capability.gguf",
+            payload,
+        );
+
+        let mut without_lifecycle = CapabilityTable::new_for_task(task_id, 8);
+        without_lifecycle.insert(Capability {
+            id: CapabilityId(825_100),
+            cap_type: CapabilityType::FileSystemRead,
+            rights: Rights::READ,
+            object_id: 0,
+        })
+        .expect("insert read authority");
+        without_lifecycle.insert(Capability {
+            id: CapabilityId(825_101),
+            cap_type: CapabilityType::FileSystemWrite,
+            rights: Rights::WRITE | Rights::READ,
+            object_id: 0,
+        })
+        .expect("insert write authority");
+        let digest = Sha256::digest(payload);
+        assert_eq!(
+            vfs.replace_artifact_for_task(
+                task_id,
+                &without_lifecycle,
+                0,
+                candidate,
+                target,
+                0,
+                &[0u8; 32],
+                payload.len() as u64,
+                &digest,
+            ),
+            Err(FsError::PermissionDenied)
+        );
+        assert_eq!(vfs.lookup(target), None);
+
+        let identity = publish_artifact_candidate(
+            &mut vfs,
+            task_id,
+            &caps,
+            candidate,
+            target,
+            payload,
+        );
+        let target_fd = vfs
+            .open(task_id, &caps, 0, target, Rights::READ)
+            .expect("open the published artifact");
+        assert_eq!(
+            vfs.remove_artifact_for_task(
+                task_id,
+                &without_lifecycle,
+                0,
+                target_fd,
+                identity.generation,
+                &identity.payload_id,
+            ),
+            Err(FsError::PermissionDenied)
+        );
+        assert!(vfs.lookup(target).is_some());
     }
 }
 

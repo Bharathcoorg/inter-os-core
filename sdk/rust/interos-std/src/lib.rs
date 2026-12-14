@@ -324,6 +324,12 @@ pub enum SyscallNumber {
     AudioCaptureRead = 183,
     AudioCaptureStatus = 184,
     AudioCaptureClose = 185,
+    /// Queries the immutable artifact identity captured by an open descriptor.
+    FsArtifactIdentity = 186,
+    /// Transactionally replaces a model artifact with a verified candidate.
+    FsArtifactReplace = 187,
+    /// Explicitly revokes and removes a published model artifact.
+    FsArtifactRemove = 188,
 }
 
 // -----------------------------------------------------------------------------
@@ -2213,6 +2219,12 @@ pub mod cap_type {
     /// this capability from the caller's own table with [`capability_handle`]
     /// and refuses every mutating verb when it is absent.
     pub const OTA_MANAGEMENT: u64 = 43;
+    /// Kernel-only authority to publish, replace, and revoke model artifacts.
+    ///
+    /// This authority is not declarable by a RAPP manifest. The storage service
+    /// receives it from the kernel so it can drive the transactional lifecycle
+    /// syscalls without granting applications a second route to model bytes.
+    pub const MODEL_ARTIFACT_LIFECYCLE: u64 = 44;
 }
 
 /// Dynamically discovers the slot index of an active capability matching `cap_type`
@@ -2885,6 +2897,202 @@ pub fn surface_physics(action: u32, y: i32, viewport_h: i32, content_h: i32) -> 
 
 pub const FS_READ: u32 = 1;
 pub const FS_WRITE: u32 = 2;
+
+/// Current version of the immutable model-artifact syscall records.
+pub const ARTIFACT_RECORD_VERSION: u32 = 1;
+
+/// ABI status values used by [`ArtifactIdentityRecord`].
+pub const ARTIFACT_STATUS_PUBLISHED: u32 = 0;
+pub const ARTIFACT_STATUS_RETIRED: u32 = 1;
+pub const ARTIFACT_STATUS_REVOKED: u32 = 2;
+
+/// Maximum UTF-8 target-path length carried by an artifact replacement.
+pub const ARTIFACT_TARGET_PATH_CAPACITY: usize = 256;
+
+/// Fixed-size identity returned for a descriptor-bound artifact generation.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArtifactIdentityRecord {
+    pub version: u32,
+    pub status: u32,
+    pub inode: u64,
+    pub generation: u64,
+    pub size: u64,
+    pub payload_id: [u8; 32],
+}
+
+/// Fixed-size request for a transactional model-artifact replacement.
+///
+/// The listed fields occupy 360 bytes. `repr(C, align(16))` supplies the eight
+/// bytes of tail padding required by the 368-byte ABI contract without moving
+/// any field or changing its offset.
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArtifactReplaceRequest {
+    pub version: u32,
+    pub flags: u32,
+    pub candidate_fd: u32,
+    pub reserved: u32,
+    pub expected_old_generation: u64,
+    pub expected_payload_size: u64,
+    pub expected_old_payload_id: [u8; 32],
+    pub expected_payload_id: [u8; 32],
+    pub target_path_len: u32,
+    pub reserved2: u32,
+    pub target_path: [u8; 256],
+}
+
+impl ArtifactReplaceRequest {
+    /// Returns the address of the ABI record.
+    pub const fn as_ptr(&self) -> *const Self {
+        self
+    }
+
+    /// Builds a canonical version-1 replacement request without allocating.
+    pub fn new(
+        candidate_fd: u32,
+        expected_old_generation: u64,
+        expected_payload_size: u64,
+        expected_old_payload_id: [u8; 32],
+        expected_payload_id: [u8; 32],
+        target_path: &str,
+    ) -> Result<Self, i64> {
+        let path = target_path.as_bytes();
+        if path.is_empty()
+            || path.len() > ARTIFACT_TARGET_PATH_CAPACITY
+            || path.contains(&0)
+        {
+            return Err(-3);
+        }
+        let mut target_path_bytes = [0u8; ARTIFACT_TARGET_PATH_CAPACITY];
+        target_path_bytes[..path.len()].copy_from_slice(path);
+
+        Ok(Self {
+            version: ARTIFACT_RECORD_VERSION,
+            flags: 0,
+            candidate_fd,
+            reserved: 0,
+            expected_old_generation,
+            expected_payload_size,
+            expected_old_payload_id,
+            expected_payload_id,
+            target_path_len: path.len() as u32,
+            reserved2: 0,
+            target_path: target_path_bytes,
+        })
+    }
+}
+
+/// Fixed-size request for explicit model-artifact removal.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArtifactRemoveRequest {
+    pub version: u32,
+    pub flags: u32,
+    pub fd: u32,
+    pub reserved: u32,
+    pub expected_generation: u64,
+    pub expected_payload_id: [u8; 32],
+}
+
+impl ArtifactRemoveRequest {
+    /// Returns the address of the ABI record.
+    pub const fn as_ptr(&self) -> *const Self {
+        self
+    }
+
+    /// Builds a canonical version-1 removal request without allocating.
+    pub fn new(fd: u32, expected_generation: u64, expected_payload_id: [u8; 32]) -> Self {
+        Self {
+            version: ARTIFACT_RECORD_VERSION,
+            flags: 0,
+            fd,
+            reserved: 0,
+            expected_generation,
+            expected_payload_id,
+        }
+    }
+}
+
+const _: [(); 64] = [(); core::mem::size_of::<ArtifactIdentityRecord>()];
+const _: [(); 368] = [(); core::mem::size_of::<ArtifactReplaceRequest>()];
+const _: [(); 56] = [(); core::mem::size_of::<ArtifactRemoveRequest>()];
+
+fn decode_artifact_identity_record(bytes: &[u8; 64]) -> Result<ArtifactIdentityRecord, i64> {
+    let version = u32::from_le_bytes(bytes[0..4].try_into().expect("fixed identity record"));
+    let status = u32::from_le_bytes(bytes[4..8].try_into().expect("fixed identity record"));
+    if version != ARTIFACT_RECORD_VERSION
+        || !matches!(
+            status,
+            ARTIFACT_STATUS_PUBLISHED | ARTIFACT_STATUS_RETIRED | ARTIFACT_STATUS_REVOKED
+        )
+    {
+        return Err(-3);
+    }
+    let mut payload_id = [0u8; 32];
+    payload_id.copy_from_slice(&bytes[32..64]);
+
+    Ok(ArtifactIdentityRecord {
+        version,
+        status,
+        inode: u64::from_le_bytes(bytes[8..16].try_into().expect("fixed identity record")),
+        generation: u64::from_le_bytes(bytes[16..24].try_into().expect("fixed identity record")),
+        size: u64::from_le_bytes(bytes[24..32].try_into().expect("fixed identity record")),
+        payload_id,
+    })
+}
+
+/// Queries the immutable identity captured by an open artifact descriptor.
+pub fn fs_artifact_identity(fd: u32) -> Result<ArtifactIdentityRecord, i64> {
+    let mut bytes = [0u8; 64];
+    let ret = unsafe {
+        syscall3(
+            SyscallNumber::FsArtifactIdentity,
+            fd as u64,
+            bytes.as_mut_ptr() as u64,
+            bytes.len() as u64,
+        )
+    };
+    if ret < 0 {
+        return Err(ret);
+    }
+    if ret != 0 {
+        return Err(-3);
+    }
+    decode_artifact_identity_record(&bytes)
+}
+
+/// Transactionally replaces a model artifact with a verified candidate.
+pub fn fs_artifact_replace(request: &ArtifactReplaceRequest) -> Result<(), i64> {
+    let ret = unsafe {
+        syscall2(
+            SyscallNumber::FsArtifactReplace,
+            request.as_ptr() as u64,
+            core::mem::size_of::<ArtifactReplaceRequest>() as u64,
+        )
+    };
+    if ret == 0 {
+        Ok(())
+    } else {
+        Err(ret)
+    }
+}
+
+/// Explicitly revokes and removes a published model artifact.
+pub fn fs_artifact_remove(request: &ArtifactRemoveRequest) -> Result<(), i64> {
+    let ret = unsafe {
+        syscall2(
+            SyscallNumber::FsArtifactRemove,
+            request.as_ptr() as u64,
+            core::mem::size_of::<ArtifactRemoveRequest>() as u64,
+        )
+    };
+    if ret == 0 {
+        Ok(())
+    } else {
+        Err(ret)
+    }
+}
 
 /// Opens a file in the Virtual Filesystem with requested rights.
 pub fn fs_open(path: &str, rights: u32) -> Result<u32, i64> {
@@ -4790,6 +4998,129 @@ pub fn poll(fds: &mut [PollFd], timeout_ms: i32) -> Result<usize, i64> {
 #[cfg(test)]
 mod abi_tests {
     use super::*;
+
+    #[test]
+    fn artifact_record_sizes_and_field_offsets_are_pinned() {
+        assert_eq!(core::mem::size_of::<ArtifactIdentityRecord>(), 64);
+        assert_eq!(core::mem::offset_of!(ArtifactIdentityRecord, version), 0);
+        assert_eq!(core::mem::offset_of!(ArtifactIdentityRecord, status), 4);
+        assert_eq!(core::mem::offset_of!(ArtifactIdentityRecord, inode), 8);
+        assert_eq!(core::mem::offset_of!(ArtifactIdentityRecord, generation), 16);
+        assert_eq!(core::mem::offset_of!(ArtifactIdentityRecord, size), 24);
+        assert_eq!(core::mem::offset_of!(ArtifactIdentityRecord, payload_id), 32);
+
+        assert_eq!(core::mem::size_of::<ArtifactReplaceRequest>(), 368);
+        assert_eq!(core::mem::align_of::<ArtifactReplaceRequest>(), 16);
+        assert_eq!(core::mem::offset_of!(ArtifactReplaceRequest, version), 0);
+        assert_eq!(core::mem::offset_of!(ArtifactReplaceRequest, flags), 4);
+        assert_eq!(core::mem::offset_of!(ArtifactReplaceRequest, candidate_fd), 8);
+        assert_eq!(core::mem::offset_of!(ArtifactReplaceRequest, reserved), 12);
+        assert_eq!(
+            core::mem::offset_of!(ArtifactReplaceRequest, expected_old_generation),
+            16
+        );
+        assert_eq!(
+            core::mem::offset_of!(ArtifactReplaceRequest, expected_payload_size),
+            24
+        );
+        assert_eq!(
+            core::mem::offset_of!(ArtifactReplaceRequest, expected_old_payload_id),
+            32
+        );
+        assert_eq!(
+            core::mem::offset_of!(ArtifactReplaceRequest, expected_payload_id),
+            64
+        );
+        assert_eq!(
+            core::mem::offset_of!(ArtifactReplaceRequest, target_path_len),
+            96
+        );
+        assert_eq!(
+            core::mem::offset_of!(ArtifactReplaceRequest, reserved2),
+            100
+        );
+        assert_eq!(
+            core::mem::offset_of!(ArtifactReplaceRequest, target_path),
+            104
+        );
+
+        assert_eq!(core::mem::size_of::<ArtifactRemoveRequest>(), 56);
+        assert_eq!(core::mem::offset_of!(ArtifactRemoveRequest, version), 0);
+        assert_eq!(core::mem::offset_of!(ArtifactRemoveRequest, flags), 4);
+        assert_eq!(core::mem::offset_of!(ArtifactRemoveRequest, fd), 8);
+        assert_eq!(core::mem::offset_of!(ArtifactRemoveRequest, reserved), 12);
+        assert_eq!(
+            core::mem::offset_of!(ArtifactRemoveRequest, expected_generation),
+            16
+        );
+        assert_eq!(
+            core::mem::offset_of!(ArtifactRemoveRequest, expected_payload_id),
+            24
+        );
+    }
+
+    #[test]
+    fn artifact_identity_decoder_rejects_unknown_versions_and_statuses() {
+        let mut bytes = [0u8; 64];
+        bytes[0..4].copy_from_slice(&ARTIFACT_RECORD_VERSION.to_le_bytes());
+        bytes[4..8].copy_from_slice(&ARTIFACT_STATUS_PUBLISHED.to_le_bytes());
+        bytes[8..16].copy_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+        bytes[16..24].copy_from_slice(&9u64.to_le_bytes());
+        bytes[24..32].copy_from_slice(&4096u64.to_le_bytes());
+        bytes[32..64].copy_from_slice(&[0xA5u8; 32]);
+
+        let record = decode_artifact_identity_record(&bytes).expect("valid identity record");
+        assert_eq!(record.inode, 0x0102_0304_0506_0708);
+        assert_eq!(record.generation, 9);
+        assert_eq!(record.size, 4096);
+        assert_eq!(record.payload_id, [0xA5u8; 32]);
+
+        bytes[0..4].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(decode_artifact_identity_record(&bytes), Err(-3));
+        bytes[0..4].copy_from_slice(&ARTIFACT_RECORD_VERSION.to_le_bytes());
+        bytes[4..8].copy_from_slice(&3u32.to_le_bytes());
+        assert_eq!(decode_artifact_identity_record(&bytes), Err(-3));
+    }
+
+    #[test]
+    fn artifact_request_constructors_produce_canonical_records() {
+        let replace = ArtifactReplaceRequest::new(
+            7,
+            3,
+            4096,
+            [0x11; 32],
+            [0x22; 32],
+            "/data/models/example.gguf",
+        )
+        .expect("valid replacement request");
+        assert_eq!(replace.version, ARTIFACT_RECORD_VERSION);
+        assert_eq!(replace.flags, 0);
+        assert_eq!(replace.reserved, 0);
+        assert_eq!(replace.reserved2, 0);
+        assert_eq!(replace.candidate_fd, 7);
+        assert_eq!(replace.expected_old_generation, 3);
+        assert_eq!(replace.expected_payload_size, 4096);
+        assert_eq!(replace.target_path_len, 25);
+        assert_eq!(&replace.target_path[..25], b"/data/models/example.gguf");
+
+        assert!(ArtifactReplaceRequest::new(
+            7,
+            3,
+            4096,
+            [0x11; 32],
+            [0x22; 32],
+            "/data/models/bad\0.gguf",
+        )
+        .is_err());
+
+        let remove = ArtifactRemoveRequest::new(9, 4, [0x33; 32]);
+        assert_eq!(remove.version, ARTIFACT_RECORD_VERSION);
+        assert_eq!(remove.flags, 0);
+        assert_eq!(remove.reserved, 0);
+        assert_eq!(remove.fd, 9);
+        assert_eq!(remove.expected_generation, 4);
+        assert_eq!(remove.expected_payload_id, [0x33u8; 32]);
+    }
 
     /// Pins the `FsStat` record the kernel writes, byte for byte.
     ///

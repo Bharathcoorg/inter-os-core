@@ -256,6 +256,14 @@ pub enum CapabilityType {
     /// id 43 is absent from the manifest ladder and nothing on a device is
     /// minted it.
     OtaManagement,
+    /// Permission to publish, replace, and revoke immutable model artifacts.
+    ///
+    /// WHY no manifest may declare it: this authority changes which bytes the
+    /// device will execute. Only the storage service receives it, and it uses
+    /// the authority through the kernel's transactional lifecycle operations;
+    /// an installed application cannot turn a file write capability into this
+    /// authority by naming it in a manifest.
+    ModelArtifactLifecycle,
 }
 
 /// Convenience alias matching system architecture specifications.
@@ -302,6 +310,7 @@ impl CapabilityType {
             CapabilityType::PackageInstall => 41,
             CapabilityType::SurfaceCreate => 42,
             CapabilityType::OtaManagement => 43,
+            CapabilityType::ModelArtifactLifecycle => 44,
         }
     }
 
@@ -345,6 +354,7 @@ impl CapabilityType {
             41 => Some(CapabilityType::PackageInstall),
             42 => Some(CapabilityType::SurfaceCreate),
             43 => Some(CapabilityType::OtaManagement),
+            44 => Some(CapabilityType::ModelArtifactLifecycle),
             _ => None,
         }
     }
@@ -390,6 +400,7 @@ impl CapabilityType {
             CapabilityType::PackageInstall => "package.install",
             CapabilityType::SurfaceCreate => "surface.create",
             CapabilityType::OtaManagement => "ota.management",
+            CapabilityType::ModelArtifactLifecycle => "model.artifact_lifecycle",
         }
     }
 
@@ -434,6 +445,7 @@ impl CapabilityType {
             "package.install" => Some(CapabilityType::PackageInstall),
             "surface.create" => Some(CapabilityType::SurfaceCreate),
             "ota.management" => Some(CapabilityType::OtaManagement),
+            "model.artifact_lifecycle" => Some(CapabilityType::ModelArtifactLifecycle),
             _ => None,
         }
     }
@@ -1955,7 +1967,7 @@ mod tests {
     fn capability_type_raw_encoding_roundtrips() {
         for val in [
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 24, 25, 26, 27, 28, 29, 30,
-            31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
+            31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
         ] {
             let cap_type = CapabilityType::from_raw(val).expect("valid capability type");
             assert_eq!(cap_type.to_raw(), val);
@@ -1976,6 +1988,13 @@ mod tests {
         // it round-trips here and is minted from a manifest as well.
         assert_eq!(CapabilityType::AiResourceDiscovery.as_str(), "ai.resource_discovery");
         assert_eq!(CapabilityType::from_name("ai.resource_discovery"), Some(CapabilityType::AiResourceDiscovery));
+        // 44 is the kernel-only model-artifact lifecycle authority. It has a
+        // stable raw id and name, but the manifest ladder never reaches it.
+        assert_eq!(CapabilityType::ModelArtifactLifecycle.as_str(), "model.artifact_lifecycle");
+        assert_eq!(
+            CapabilityType::from_name("model.artifact_lifecycle"),
+            Some(CapabilityType::ModelArtifactLifecycle)
+        );
     }
 
     #[test]

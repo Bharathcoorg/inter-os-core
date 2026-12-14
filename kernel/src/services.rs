@@ -393,6 +393,12 @@ pub fn capability_policy(id: ServiceId, parent_id: TaskId) -> Result<Vec<Service
             policy.push(ServiceCapabilitySpec { cap_type: CapabilityType::FileSystemRead, rights: Rights::READ, object_id: 0 });
             policy.push(ServiceCapabilitySpec { cap_type: CapabilityType::FileSystemWrite, rights: Rights::WRITE, object_id: 0 });
             policy.push(ServiceCapabilitySpec { cap_type: CapabilityType::StorageRawBlock, rights: Rights::READ, object_id: 0 });
+            // WHY only the storage service receives this authority: publication
+            // decides which model bytes the device will execute. The storage
+            // service performs the copy and the kernel-enforced transaction;
+            // no application receives lifecycle authority merely for holding
+            // ordinary filesystem write access.
+            policy.push(ServiceCapabilitySpec { cap_type: CapabilityType::ModelArtifactLifecycle, rights: Rights::WRITE, object_id: 0 });
         }
         ServiceId::Network => {
             policy.push(ServiceCapabilitySpec { cap_type: CapabilityType::NetworkSocket, rights: Rights::READ | Rights::WRITE, object_id: ServiceId::Network as u64 });
@@ -1518,6 +1524,44 @@ mod tests {
     /// service would count each other's refusal. The lock makes each case's
     /// count its own, whatever order the runner picks.
     static SERVICE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Model-artifact lifecycle authority belongs to the storage service and
+    /// to no other service.
+    #[test]
+    fn only_storage_holds_model_artifact_lifecycle_authority() {
+        let storage = capability_policy(ServiceId::Storage, TaskId(1)).expect("storage policy");
+        assert!(storage.iter().any(|cap| {
+            cap.cap_type == CapabilityType::ModelArtifactLifecycle
+                && cap.rights.contains(Rights::WRITE)
+                && cap.object_id == 0
+        }));
+
+        for id in [
+            ServiceId::Display,
+            ServiceId::Input,
+            ServiceId::Network,
+            ServiceId::Power,
+            ServiceId::Modem,
+            ServiceId::Audio,
+            ServiceId::Camera,
+            ServiceId::Compositor,
+            ServiceId::Sensor,
+            ServiceId::Inference,
+            ServiceId::Search,
+            ServiceId::Agent,
+            ServiceId::Voice,
+            ServiceId::Launcher,
+        ] {
+            let policy = capability_policy(id, TaskId(1)).expect("service policy");
+            assert!(
+                !policy
+                    .iter()
+                    .any(|cap| cap.cap_type == CapabilityType::ModelArtifactLifecycle),
+                "{:?} must not hold model-artifact lifecycle authority",
+                id
+            );
+        }
+    }
 
     /// The launcher must be able to read the clock, and only the clock.
     ///

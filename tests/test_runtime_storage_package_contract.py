@@ -308,7 +308,8 @@ def test_vfs_persists_ownership_and_mode_metadata():
     source = (ROOT / "kernel/src/fs/vfs.rs").read_text(encoding="utf-8")
     assert "pub uid: u32" in source
     assert "pub mode: u16" in source
-    assert 'buf[..4].copy_from_slice(b"IVM2")' in source
+    assert 'buf[..4].copy_from_slice(b"IVM3")' in source
+    assert 'b"IVM2" => 2' in source
     assert "pub fn chmod" in source
     assert "pub fn chown" in source
 

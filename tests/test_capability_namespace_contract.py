@@ -124,6 +124,7 @@ NEVER_GRANTED_FROM_A_MANIFEST = frozenset({
     "CryptoEntropyRead",
     "TlsTrustRead",
     "OtaManagement",
+    "ModelArtifactLifecycle",
 })
 
 # Manifest ids whose grant is the scoped consent shape rather than the raw

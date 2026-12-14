@@ -31,6 +31,34 @@ pub const BLOCK_FS_TAIL_RESERVED: u32 =
 /// region, so the only bound left is the one the geometry itself imposes.
 pub const MIN_INTERFS_REGION_SECTORS: u32 = super::interfs::MIN_REGION_SECTORS;
 
+/// Exact prefix reserved for published artifact backing payloads.
+///
+/// Generic data-file mutation APIs refuse this namespace. The crate-visible
+/// artifact APIs are the only supported path allowed to mutate it.
+pub(crate) const ARTIFACT_PAYLOAD_PREFIX: &str = "/data/.vfs.a.";
+
+fn is_artifact_payload_path(path: &str) -> bool {
+    path.starts_with(ARTIFACT_PAYLOAD_PREFIX)
+}
+
+/// Refuse a generic mutation aimed at the artifact backing namespace.
+fn reject_artifact_payload_path(path: &str) -> Result<(), FsBackendError> {
+    if is_artifact_payload_path(path) {
+        Err(FsBackendError::ReadOnly)
+    } else {
+        Ok(())
+    }
+}
+
+/// Require a dedicated artifact mutation to name the reserved namespace.
+fn require_artifact_payload_path(path: &str) -> Result<(), FsBackendError> {
+    if is_artifact_payload_path(path) {
+        Ok(())
+    } else {
+        Err(FsBackendError::InvalidPath)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FilesystemLayout {
     pub base_lba: u32,
@@ -285,7 +313,7 @@ pub fn load_data_file(path: &str, out: &mut [u8]) -> Result<usize, FsBackendErro
     load_data_file_with_device(device, path, out)
 }
 
-pub fn store_data_file_with_device(device: &mut dyn BlockDevice, path: &str, data: &[u8]) -> Result<(), FsBackendError> {
+fn store_data_file_with_device_inner(device: &mut dyn BlockDevice, path: &str, data: &[u8]) -> Result<(), FsBackendError> {
     let region = filesystem_region_sectors(device.sector_count())?;
     guard_region(device, BLOCK_FS_BASE_LBA, region, "InterFS write")?;
     let mut fs = InterFs::mount_region(device, BLOCK_FS_BASE_LBA, region)?;
@@ -296,26 +324,41 @@ pub fn store_data_file_with_device(device: &mut dyn BlockDevice, path: &str, dat
     }
 }
 
+/// Stores a whole data file on `device`.
+///
+/// Artifact backing payloads are excluded from this generic API. Use
+/// `store_artifact_file_with_device` for that reserved namespace.
+pub fn store_data_file_with_device(device: &mut dyn BlockDevice, path: &str, data: &[u8]) -> Result<(), FsBackendError> {
+    reject_artifact_payload_path(path)?;
+    store_data_file_with_device_inner(device, path, data)
+}
+
+/// Stores a whole data file.
+///
+/// Artifact backing payloads are excluded from this generic API. Use
+/// `store_artifact_file` for that reserved namespace.
 pub fn store_data_file(path: &str, data: &[u8]) -> Result<(), FsBackendError> {
+    reject_artifact_payload_path(path)?;
     let mut guard = ATA_PRIMARY.lock();
     let device = guard.as_mut().ok_or(FsBackendError::NoSpace)?;
     store_data_file_with_device(device, path, data)
 }
 
-/// Reserves room for `capacity` bytes in a data file, creating it if needed.
-///
-/// WHY a reservation rather than a plain write: a file that is larger than the
-/// kernel heap is written a chunk at a time, and each chunk has to land
-/// inside an extent that is already allocated. Reserving the extent once
-/// means the chunks are in-place sector writes.
-pub fn reserve_data_file(path: &str, capacity: u64) -> Result<(), FsBackendError> {
-    let mut guard = ATA_PRIMARY.lock();
-    let device = guard.as_mut().ok_or(FsBackendError::NoSpace)?;
-    reserve_data_file_with_device(device, path, capacity)
+/// Stores a whole artifact backing payload on `device`.
+pub(crate) fn store_artifact_file_with_device(device: &mut dyn BlockDevice, path: &str, data: &[u8]) -> Result<(), FsBackendError> {
+    require_artifact_payload_path(path)?;
+    store_data_file_with_device_inner(device, path, data)
 }
 
-/// Reserves room for `capacity` bytes in a data file on `device`.
-pub fn reserve_data_file_with_device(
+/// Stores a whole artifact backing payload.
+pub(crate) fn store_artifact_file(path: &str, data: &[u8]) -> Result<(), FsBackendError> {
+    require_artifact_payload_path(path)?;
+    let mut guard = ATA_PRIMARY.lock();
+    let device = guard.as_mut().ok_or(FsBackendError::NoSpace)?;
+    store_artifact_file_with_device(device, path, data)
+}
+
+fn reserve_data_file_with_device_inner(
     device: &mut dyn BlockDevice,
     path: &str,
     capacity: u64,
@@ -324,6 +367,53 @@ pub fn reserve_data_file_with_device(
     guard_region(device, BLOCK_FS_BASE_LBA, region, "InterFS write")?;
     let mut fs = InterFs::mount_region(device, BLOCK_FS_BASE_LBA, region)?;
     fs.reserve_stream(path, capacity)
+}
+
+/// Reserves room for `capacity` bytes in a data file, creating it if needed.
+///
+/// WHY a reservation rather than a plain write: a file that is larger than the
+/// kernel heap is written a chunk at a time, and each chunk has to land
+/// inside an extent that is already allocated. Reserving the extent once
+/// means the chunks are in-place sector writes.
+///
+/// Artifact backing payloads are excluded from this generic API. Use
+/// `reserve_artifact_file` for that reserved namespace.
+pub fn reserve_data_file(path: &str, capacity: u64) -> Result<(), FsBackendError> {
+    reject_artifact_payload_path(path)?;
+    let mut guard = ATA_PRIMARY.lock();
+    let device = guard.as_mut().ok_or(FsBackendError::NoSpace)?;
+    reserve_data_file_with_device(device, path, capacity)
+}
+
+/// Reserves room for `capacity` bytes in a data file on `device`.
+///
+/// Artifact backing payloads are excluded from this generic API. Use
+/// `reserve_artifact_file_with_device` for that reserved namespace.
+pub fn reserve_data_file_with_device(
+    device: &mut dyn BlockDevice,
+    path: &str,
+    capacity: u64,
+) -> Result<(), FsBackendError> {
+    reject_artifact_payload_path(path)?;
+    reserve_data_file_with_device_inner(device, path, capacity)
+}
+
+/// Reserves room for an artifact backing payload on `device`.
+pub(crate) fn reserve_artifact_file_with_device(
+    device: &mut dyn BlockDevice,
+    path: &str,
+    capacity: u64,
+) -> Result<(), FsBackendError> {
+    require_artifact_payload_path(path)?;
+    reserve_data_file_with_device_inner(device, path, capacity)
+}
+
+/// Reserves room for an artifact backing payload.
+pub(crate) fn reserve_artifact_file(path: &str, capacity: u64) -> Result<(), FsBackendError> {
+    require_artifact_payload_path(path)?;
+    let mut guard = ATA_PRIMARY.lock();
+    let device = guard.as_mut().ok_or(FsBackendError::NoSpace)?;
+    reserve_artifact_file_with_device(device, path, capacity)
 }
 
 /// Reserves `capacity` bytes for `path` only if the disk is measured to hold
@@ -350,6 +440,7 @@ pub fn reserve_data_file_checked(
     path: &str,
     capacity: u64,
 ) -> Result<SpaceReport, FsBackendError> {
+    reject_artifact_payload_path(path)?;
     let mut guard = ATA_PRIMARY.lock();
     let device = guard.as_mut().ok_or(FsBackendError::NoSpace)?;
     reserve_data_file_checked_with_device(device, path, capacity)
@@ -362,6 +453,7 @@ pub fn reserve_data_file_checked_with_device(
     path: &str,
     capacity: u64,
 ) -> Result<SpaceReport, FsBackendError> {
+    reject_artifact_payload_path(path)?;
     let region = filesystem_region_sectors(device.sector_count())?;
     guard_region(device, BLOCK_FS_BASE_LBA, region, "InterFS write")?;
     let mut fs = InterFs::mount_region(device, BLOCK_FS_BASE_LBA, region)?;
@@ -378,15 +470,7 @@ pub fn reserve_data_file_checked_with_device(
     Ok(report)
 }
 
-/// Writes `data` at `offset` inside a data file, growing the file if needed.
-pub fn store_data_file_range(path: &str, offset: u64, data: &[u8]) -> Result<usize, FsBackendError> {
-    let mut guard = ATA_PRIMARY.lock();
-    let device = guard.as_mut().ok_or(FsBackendError::NoSpace)?;
-    store_data_file_range_with_device(device, path, offset, data)
-}
-
-/// Writes `data` at `offset` inside a data file on `device`.
-pub fn store_data_file_range_with_device(
+fn store_data_file_range_with_device_inner(
     device: &mut dyn BlockDevice,
     path: &str,
     offset: u64,
@@ -396,6 +480,50 @@ pub fn store_data_file_range_with_device(
     guard_region(device, BLOCK_FS_BASE_LBA, region, "InterFS write")?;
     let mut fs = InterFs::mount_region(device, BLOCK_FS_BASE_LBA, region)?;
     fs.write_at(path, offset, data)
+}
+
+/// Writes `data` at `offset` inside a data file, growing the file if needed.
+///
+/// Artifact backing payloads are excluded from this generic API. Use
+/// `store_artifact_file_range` for that reserved namespace.
+pub fn store_data_file_range(path: &str, offset: u64, data: &[u8]) -> Result<usize, FsBackendError> {
+    reject_artifact_payload_path(path)?;
+    let mut guard = ATA_PRIMARY.lock();
+    let device = guard.as_mut().ok_or(FsBackendError::NoSpace)?;
+    store_data_file_range_with_device(device, path, offset, data)
+}
+
+/// Writes `data` at `offset` inside a data file on `device`.
+///
+/// Artifact backing payloads are excluded from this generic API. Use
+/// `store_artifact_file_range_with_device` for that reserved namespace.
+pub fn store_data_file_range_with_device(
+    device: &mut dyn BlockDevice,
+    path: &str,
+    offset: u64,
+    data: &[u8],
+) -> Result<usize, FsBackendError> {
+    reject_artifact_payload_path(path)?;
+    store_data_file_range_with_device_inner(device, path, offset, data)
+}
+
+/// Writes `data` at `offset` inside an artifact backing payload on `device`.
+pub(crate) fn store_artifact_file_range_with_device(
+    device: &mut dyn BlockDevice,
+    path: &str,
+    offset: u64,
+    data: &[u8],
+) -> Result<usize, FsBackendError> {
+    require_artifact_payload_path(path)?;
+    store_data_file_range_with_device_inner(device, path, offset, data)
+}
+
+/// Writes `data` at `offset` inside an artifact backing payload.
+pub(crate) fn store_artifact_file_range(path: &str, offset: u64, data: &[u8]) -> Result<usize, FsBackendError> {
+    require_artifact_payload_path(path)?;
+    let mut guard = ATA_PRIMARY.lock();
+    let device = guard.as_mut().ok_or(FsBackendError::NoSpace)?;
+    store_artifact_file_range_with_device(device, path, offset, data)
 }
 
 /// Reads up to `out.len()` bytes from a data file at `offset`.
@@ -417,20 +545,7 @@ pub fn load_data_file_range_with_device(
     fs.read_at(path, offset, out)
 }
 
-/// Resizes a data file to `new_size` bytes, keeping the bytes it still holds.
-///
-/// WHY this is not "write the first `new_size` bytes back": a file that is
-/// larger than the kernel heap cannot be read into memory to be resized, which
-/// is the same reason the payload is streamed in the first place. The block
-/// backend resizes the published length in place.
-pub fn truncate_data_file(path: &str, new_size: u64) -> Result<(), FsBackendError> {
-    let mut guard = ATA_PRIMARY.lock();
-    let device = guard.as_mut().ok_or(FsBackendError::NoSpace)?;
-    truncate_data_file_with_device(device, path, new_size)
-}
-
-/// Resizes a data file on `device` to `new_size` bytes.
-pub fn truncate_data_file_with_device(
+fn truncate_data_file_with_device_inner(
     device: &mut dyn BlockDevice,
     path: &str,
     new_size: u64,
@@ -439,6 +554,53 @@ pub fn truncate_data_file_with_device(
     guard_region(device, BLOCK_FS_BASE_LBA, region, "InterFS write")?;
     let mut fs = InterFs::mount_region(device, BLOCK_FS_BASE_LBA, region)?;
     fs.truncate_file(path, new_size)
+}
+
+/// Resizes a data file to `new_size` bytes, keeping the bytes it still holds.
+///
+/// WHY this is not "write the first `new_size` bytes back": a file that is
+/// larger than the kernel heap cannot be read into memory to be resized, which
+/// is the same reason the payload is streamed in the first place. The block
+/// backend resizes the published length in place.
+///
+/// Artifact backing payloads are excluded from this generic API. Use
+/// `truncate_artifact_file` for that reserved namespace.
+pub fn truncate_data_file(path: &str, new_size: u64) -> Result<(), FsBackendError> {
+    reject_artifact_payload_path(path)?;
+    let mut guard = ATA_PRIMARY.lock();
+    let device = guard.as_mut().ok_or(FsBackendError::NoSpace)?;
+    truncate_data_file_with_device(device, path, new_size)
+}
+
+/// Resizes a data file on `device` to `new_size` bytes.
+///
+/// Artifact backing payloads are excluded from this generic API. Use
+/// `truncate_artifact_file_with_device` for that reserved namespace.
+pub fn truncate_data_file_with_device(
+    device: &mut dyn BlockDevice,
+    path: &str,
+    new_size: u64,
+) -> Result<(), FsBackendError> {
+    reject_artifact_payload_path(path)?;
+    truncate_data_file_with_device_inner(device, path, new_size)
+}
+
+/// Resizes an artifact backing payload on `device`.
+pub(crate) fn truncate_artifact_file_with_device(
+    device: &mut dyn BlockDevice,
+    path: &str,
+    new_size: u64,
+) -> Result<(), FsBackendError> {
+    require_artifact_payload_path(path)?;
+    truncate_data_file_with_device_inner(device, path, new_size)
+}
+
+/// Resizes an artifact backing payload.
+pub(crate) fn truncate_artifact_file(path: &str, new_size: u64) -> Result<(), FsBackendError> {
+    require_artifact_payload_path(path)?;
+    let mut guard = ATA_PRIMARY.lock();
+    let device = guard.as_mut().ok_or(FsBackendError::NoSpace)?;
+    truncate_artifact_file_with_device(device, path, new_size)
 }
 
 /// The published size of a data file, in bytes.
@@ -464,20 +626,7 @@ pub fn data_file_len_with_device(
     fs.file_len(path)
 }
 
-/// Removes a data file and the blocks it held.
-pub fn remove_data_file(path: &str) -> Result<(), FsBackendError> {
-    let mut guard = ATA_PRIMARY.lock();
-    let device = guard.as_mut().ok_or(FsBackendError::NoSpace)?;
-    remove_data_file_with_device(device, path)
-}
-
-/// Removes a data file on `device` and the blocks it held.
-///
-/// WHY the `_with_device` twin exists: the rest of this module's helpers all have
-/// one, and the bound this layer enforces is only testable if the fragmentation
-/// that exercises it can be built without the real disk. Removing a file is the
-/// half that hands the sectors back.
-pub fn remove_data_file_with_device(
+fn remove_data_file_with_device_inner(
     device: &mut dyn BlockDevice,
     path: &str,
 ) -> Result<(), FsBackendError> {
@@ -489,6 +638,51 @@ pub fn remove_data_file_with_device(
         Err(FsBackendError::FileNotFound) => Ok(()),
         Err(e) => Err(e),
     }
+}
+
+/// Removes a data file and the blocks it held.
+///
+/// Artifact backing payloads are excluded from this generic API. Use
+/// `remove_artifact_file` for that reserved namespace.
+pub fn remove_data_file(path: &str) -> Result<(), FsBackendError> {
+    reject_artifact_payload_path(path)?;
+    let mut guard = ATA_PRIMARY.lock();
+    let device = guard.as_mut().ok_or(FsBackendError::NoSpace)?;
+    remove_data_file_with_device(device, path)
+}
+
+/// Removes a data file on `device` and the blocks it held.
+///
+/// WHY the `_with_device` twin exists: the rest of this module's helpers all have
+/// one, and the bound this layer enforces is only testable if the fragmentation
+/// that exercises it can be built without the real disk. Removing a file is the
+/// half that hands the sectors back.
+///
+/// Artifact backing payloads are excluded from this generic API. Use
+/// `remove_artifact_file_with_device` for that reserved namespace.
+pub fn remove_data_file_with_device(
+    device: &mut dyn BlockDevice,
+    path: &str,
+) -> Result<(), FsBackendError> {
+    reject_artifact_payload_path(path)?;
+    remove_data_file_with_device_inner(device, path)
+}
+
+/// Removes an artifact backing payload on `device` and the blocks it held.
+pub(crate) fn remove_artifact_file_with_device(
+    device: &mut dyn BlockDevice,
+    path: &str,
+) -> Result<(), FsBackendError> {
+    require_artifact_payload_path(path)?;
+    remove_data_file_with_device_inner(device, path)
+}
+
+/// Removes an artifact backing payload and the blocks it held.
+pub(crate) fn remove_artifact_file(path: &str) -> Result<(), FsBackendError> {
+    require_artifact_payload_path(path)?;
+    let mut guard = ATA_PRIMARY.lock();
+    let device = guard.as_mut().ok_or(FsBackendError::NoSpace)?;
+    remove_artifact_file_with_device(device, path)
 }
 
 /// The device-side file a provisioning tool leaves the list of model payloads at.
@@ -809,6 +1003,133 @@ mod tests {
         );
         assert_eq!(dev.writes, 0);
         assert_eq!(dev.sectors, before);
+    }
+
+    /// Generic mutation cannot reach the artifact backing namespace, and the
+    /// refusal happens before any filesystem or device write.
+    #[test]
+    fn generic_mutators_refuse_the_reserved_artifact_payload_namespace() {
+        let path = "/data/.vfs.a.model.gguf";
+        let mut dev = MockDevice::blank(PACKAGED_SECTORS);
+        init_block_filesystem_with_device(&mut dev).expect("format a data device");
+        let writes = dev.writes;
+
+        assert_eq!(
+            store_data_file_with_device(&mut dev, path, b"artifact"),
+            Err(FsBackendError::ReadOnly),
+        );
+        assert_eq!(
+            reserve_data_file_with_device(&mut dev, path, 512),
+            Err(FsBackendError::ReadOnly),
+        );
+        assert_eq!(
+            reserve_data_file_checked_with_device(&mut dev, path, 512),
+            Err(FsBackendError::ReadOnly),
+        );
+        assert_eq!(
+            store_data_file_range_with_device(&mut dev, path, 0, b"artifact"),
+            Err(FsBackendError::ReadOnly),
+        );
+        assert_eq!(
+            truncate_data_file_with_device(&mut dev, path, 0),
+            Err(FsBackendError::ReadOnly),
+        );
+        assert_eq!(
+            remove_data_file_with_device(&mut dev, path),
+            Err(FsBackendError::ReadOnly),
+        );
+
+        // The device-free wrappers make the same decision before they look for
+        // a disk, so the reserved namespace cannot be reached by changing which
+        // entry point a caller chooses.
+        assert_eq!(store_data_file(path, b"artifact"), Err(FsBackendError::ReadOnly));
+        assert_eq!(reserve_data_file(path, 512), Err(FsBackendError::ReadOnly));
+        assert_eq!(reserve_data_file_checked(path, 512), Err(FsBackendError::ReadOnly));
+        assert_eq!(store_data_file_range(path, 0, b"artifact"), Err(FsBackendError::ReadOnly));
+        assert_eq!(truncate_data_file(path, 0), Err(FsBackendError::ReadOnly));
+        assert_eq!(remove_data_file(path), Err(FsBackendError::ReadOnly));
+
+        assert_eq!(dev.writes, writes, "a refused artifact mutation writes nothing");
+        assert_eq!(
+            data_file_len_with_device(&mut dev, path).err(),
+            Some(FsBackendError::FileNotFound),
+            "the generic refusals did not create a backing file",
+        );
+    }
+
+    /// The dedicated artifact APIs are the mutation path into the reserved
+    /// namespace, while the ordinary read APIs remain usable there.
+    #[test]
+    fn dedicated_artifact_mutators_accept_the_reserved_namespace() {
+        let mut dev = MockDevice::blank(PACKAGED_SECTORS);
+        init_block_filesystem_with_device(&mut dev).expect("format a data device");
+
+        let whole = "/data/.vfs.a.whole";
+        assert_eq!(
+            store_artifact_file_with_device(&mut dev, whole, b"abc"),
+            Ok(()),
+        );
+        let mut out = [0u8; 3];
+        assert_eq!(load_data_file_with_device(&mut dev, whole, &mut out), Ok(3));
+        assert_eq!(&out, b"abc", "the generic read API can read an artifact payload");
+
+        let streamed = "/data/.vfs.a.streamed";
+        assert_eq!(
+            reserve_artifact_file_with_device(&mut dev, streamed, 512),
+            Ok(()),
+        );
+        assert_eq!(
+            store_artifact_file_range_with_device(&mut dev, streamed, 0, b"xy"),
+            Ok(2),
+        );
+        assert_eq!(
+            truncate_artifact_file_with_device(&mut dev, streamed, 1),
+            Ok(()),
+        );
+        assert_eq!(data_file_len_with_device(&mut dev, streamed), Ok(1));
+        assert_eq!(remove_artifact_file_with_device(&mut dev, streamed), Ok(()));
+        assert_eq!(
+            data_file_len_with_device(&mut dev, streamed).err(),
+            Some(FsBackendError::FileNotFound),
+        );
+    }
+
+    /// The dedicated APIs cannot be used as a second ordinary data-file API:
+    /// every one of them requires the reserved prefix.
+    #[test]
+    fn dedicated_artifact_mutators_refuse_paths_outside_the_reserved_namespace() {
+        let path = "/data/models/not-an-artifact.gguf";
+        let mut dev = MockDevice::blank(PACKAGED_SECTORS);
+        init_block_filesystem_with_device(&mut dev).expect("format a data device");
+        let writes = dev.writes;
+
+        assert_eq!(
+            store_artifact_file_with_device(&mut dev, path, b"artifact"),
+            Err(FsBackendError::InvalidPath),
+        );
+        assert_eq!(
+            reserve_artifact_file_with_device(&mut dev, path, 512),
+            Err(FsBackendError::InvalidPath),
+        );
+        assert_eq!(
+            store_artifact_file_range_with_device(&mut dev, path, 0, b"artifact"),
+            Err(FsBackendError::InvalidPath),
+        );
+        assert_eq!(
+            truncate_artifact_file_with_device(&mut dev, path, 0),
+            Err(FsBackendError::InvalidPath),
+        );
+        assert_eq!(
+            remove_artifact_file_with_device(&mut dev, path),
+            Err(FsBackendError::InvalidPath),
+        );
+
+        assert_eq!(store_artifact_file(path, b"artifact"), Err(FsBackendError::InvalidPath));
+        assert_eq!(reserve_artifact_file(path, 512), Err(FsBackendError::InvalidPath));
+        assert_eq!(store_artifact_file_range(path, 0, b"artifact"), Err(FsBackendError::InvalidPath));
+        assert_eq!(truncate_artifact_file(path, 0), Err(FsBackendError::InvalidPath));
+        assert_eq!(remove_artifact_file(path), Err(FsBackendError::InvalidPath));
+        assert_eq!(dev.writes, writes, "an out-of-namespace refusal writes nothing");
     }
 
     /// A device that stores only the sectors that were written.

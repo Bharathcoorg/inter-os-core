@@ -80,7 +80,8 @@ def main() -> None:
     must(vfs, 'crate::storage::persistent::commit_kind(&sealed,4)', "VFS snapshot persistence")
     must(vfs, 'path.starts_with("/data/")', "persistent mutable-data boundary")
     # VFS persists and reconstructs the mutable inode tree, not only payload bytes.
-    must(vfs, 'buf[..4].copy_from_slice(b"IVM2")', "persistent inode metadata format")
+    must(vfs, 'buf[..4].copy_from_slice(b"IVM3")', "persistent inode metadata format")
+    must(vfs, 'b"IVM2" => 2', "legacy IVM2 inode metadata restore")
     must(vfs, 'persist_metadata_snapshot', "inode metadata persistence routine")
     must(vfs, 'restore_metadata_snapshot', "inode metadata restore routine")
     must(vfs, 'vfs.restore_metadata_snapshot();', "inode metadata restoration before payload restoration")
