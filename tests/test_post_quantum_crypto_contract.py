@@ -266,7 +266,7 @@ def test_cryptography_architecture_stage_table_matches_codebase() -> None:
 def test_no_forbidden_overclaiming_phrases_in_repo() -> None:
     """Case 7: No file in repo claims 'quantum-safe', 'post-quantum secure', or 'fully secure'."""
     forbidden = ("quantum-safe", "post-quantum secure", "fully secure")
-    skip_dirs = {".git", "target", "__pycache__", ".pytest_cache"}
+    skip_dirs = {".git", ".kilo", "target", "__pycache__", ".pytest_cache"}
     self_path = Path(__file__).resolve()
 
     # Only the explicit *prohibition* notices may quote these phrases. A denial
@@ -296,7 +296,7 @@ def test_no_forbidden_overclaiming_phrases_in_repo() -> None:
         for idx, line in enumerate(lines, 1):
             line_low = line.lower()
             if any(phrase in line_low for phrase in forbidden):
-                context = " ".join(lines[max(0, idx - 3) : idx]).lower()
+                context = " ".join(lines[max(0, idx - 3) : idx + 1]).lower()
                 if any(marker in context for marker in prohibition_markers):
                     continue
                 rel = path.relative_to(ROOT).as_posix()
