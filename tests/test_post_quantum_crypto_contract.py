@@ -596,6 +596,137 @@ def test_each_journal_kind_has_exactly_one_writer() -> None:
         )
 
 
+def test_the_verification_table_names_only_verifiers_that_verify() -> None:
+    """Case 15: Every row of the Section 6 verification table names a path that really
+    verifies, and the document cannot claim an authority a path does not exercise."""
+    doc_text = _read("docs/CRYPTOGRAPHY_ARCHITECTURE.md")
+    table_match = re.search(
+        r"## 6\. Verification order per artifact\s*(.*?)\n## 7\.", doc_text, flags=re.S
+    )
+    assert table_match, "Section 6 (Verification order per artifact) not found"
+
+    rows = re.findall(
+        r"^\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|$",
+        table_match.group(1),
+        flags=re.M,
+    )
+    artifact_rows = {
+        artifact: (where, binding, authority)
+        for artifact, where, binding, authority in rows
+        if artifact != "Artifact" and not artifact.startswith(":")
+    }
+
+    # A row may not be dropped silently: every artifact class the standing
+    # requirement names must still have a row of its own.
+    for required in (
+        "native `.rapp`",
+        "OTA package",
+        "OTA metadata",
+        "boot image (slot package)",
+        "boot image (task images inside the kernel)",
+        "recovery artifact",
+        "update record",
+    ):
+        assert required in artifact_rows, (
+            f"the verification table has no row for {required!r}"
+        )
+
+    # Every path a row names must exist: a row that names a file as its
+    # verifier must name a file that is there.
+    for artifact, (where, _binding, _authority) in artifact_rows.items():
+        paths = re.findall(r"`([^`]+)`", where)
+        assert paths, f"the {artifact!r} row must name the path that verifies it"
+        for path in paths:
+            assert (ROOT / path).exists(), (
+                f"the {artifact!r} row names {path!r}, which does not exist in the repository"
+            )
+
+    # A row that claims the hybrid policy must be backed by a call into the
+    # kernel's envelope seam, under the artifact class the row names.
+    expected_class = {
+        "OTA package": "Update",
+        "boot image (slot package)": "BootImage",
+        "update record": "Update",
+    }
+    for artifact, artifact_class in expected_class.items():
+        where, _binding, authority = artifact_rows[artifact]
+        assert artifact_class in authority, (
+            f"the {artifact!r} row must name the {artifact_class!r} policy it enforces"
+        )
+        sources = [
+            (ROOT / path).read_text(encoding="utf-8")
+            for path in re.findall(r"`([^`]+)`", where)
+            if path.endswith(".rs")
+        ]
+        assert sources, f"the {artifact!r} row must name a Rust source that verifies it"
+        assert any(
+            "verify_package_envelope" in source
+            or "verify_envelope_with_policy" in source
+            for source in sources
+        ), (
+            f"the {artifact!r} row claims the hybrid policy, but none of its named "
+            "paths calls the kernel's envelope seam"
+        )
+        assert any(
+            f"ArtifactClass::{artifact_class}" in source for source in sources
+        ), (
+            f"the {artifact!r} row claims the {artifact_class!r} policy, but none of "
+            "its named paths selects that artifact class"
+        )
+
+    # Two rows name a path that verifies no signature, and they must say so
+    # rather than borrowing the authority of a neighbouring row.
+    no_signature_markers = (
+        "SignatureEnvelope",
+        "verify_signature",
+        "verify_package_envelope",
+        "verify_envelope_with_policy",
+        "ed25519::verify",
+    )
+    for artifact in ("recovery artifact", "boot image (task images inside the kernel)"):
+        where, _binding, authority = artifact_rows[artifact]
+        assert (
+            "no authenticity" in authority.lower()
+            or "verifies no signature" in authority.lower()
+        ), (
+            f"the {artifact!r} row must state that its path verifies no signature"
+        )
+        for path in re.findall(r"`([^`]+)`", where):
+            source = _code_only((ROOT / path).read_text(encoding="utf-8"))
+            for marker in no_signature_markers:
+                assert marker not in source, (
+                    f"the {artifact!r} row says {path!r} verifies no signature, but "
+                    f"that file contains {marker!r}"
+                )
+
+    # The recovery artifact and the OTA metadata record have no trust-store
+    # authority: the first has no signature verification path at all, and the
+    # second's digest is unkeyed.
+    assert "trust store" not in artifact_rows["recovery artifact"][2].lower(), (
+        "the recovery artifact row must not claim a trust store authority: "
+        "kernel/src/recovery.rs verifies no signature"
+    )
+    assert "trust store" not in artifact_rows["OTA metadata"][2].lower(), (
+        "the OTA metadata row must not claim a trust store authority: its digest is unkeyed"
+    )
+    assert "unkeyed SHA-256" in _read("crates/interos-ota/src/lib.rs"), (
+        "the OTA crate must keep stating that its metadata digest is unkeyed"
+    )
+
+    # `ArtifactClass::Recovery` may name a target policy in the seam, but no
+    # path outside the seam may verify a recovery artifact with it.
+    outside_seam = []
+    for path in sorted((ROOT / "kernel/src").rglob("*.rs")):
+        if path.name == "signature_envelope.rs":
+            continue
+        if "ArtifactClass::Recovery" in _code_only(path.read_text(encoding="utf-8")):
+            outside_seam.append(path.relative_to(ROOT).as_posix())
+    assert not outside_seam, (
+        "a path outside the kernel seam now verifies a recovery artifact under "
+        f"the Recovery policy: {outside_seam}; the document must be updated to match"
+    )
+
+
 def main() -> int:
     tests = [value for name, value in sorted(globals().items()) if name.startswith("test_")]
     failures = 0

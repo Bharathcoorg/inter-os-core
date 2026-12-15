@@ -266,12 +266,17 @@ and `tests/test_rapp_hybrid_envelope_contract.py` checks the host's offsets
 against the kernel's, checks that a flipped capability byte changes the
 covered-package digest and is refused, that removing the ML-DSA-65 entry is
 refused, that a swapped algorithm identifier is refused, and that a v5
-container is not accepted by the legacy reader. The OTA package, the update
-record, the recovery artifact and the boot image have **not** been migrated:
-they still carry the classical signature they carried before, so the standing
-requirement in Section 3.4 is met for native `.rapp` packages and not yet for
-the other five artifact classes. No claim of end-to-end post-quantum
-protection, audit or review is made for any of them.
+container is not accepted by the legacy reader. The other artifact classes
+stand at different stages, and this document names each one where it stands
+(Section 6). The OTA package, the update record and the boot slot package
+carry the envelope as a trailer over the bytes they already carried, and the
+kernel enforces the hybrid policy on each of them when the device holds the
+matching post-quantum roots; their *wire formats* have not been migrated to a
+new versioned container. The recovery artifact has no signature verification
+path at all, and the OTA metadata record's digest is unkeyed, so no policy can
+be enforced on either of them until a format and a verifier exist for them. No
+claim of end-to-end post-quantum protection, audit or review is made for any
+of them.
 
 ## 4. The device-owned signature policy
 
@@ -332,8 +337,17 @@ other:
 | :--- | :--- | :--- | :--- |
 | `Package` | native `.rapp` | publisher trust store | Ed25519 + ML-DSA-65 |
 | `Update` | OTA package, update record | update trust store | Ed25519 + ML-DSA-65 |
-| `Recovery` | recovery artifact | update trust store | Ed25519 + ML-DSA-65 |
+| `Recovery` | recovery artifact | **policy only; no verification path yet** | Ed25519 + ML-DSA-65 |
 | `BootImage` | boot image | update trust store | Ed25519 + ML-DSA-65 |
+
+The `Recovery` row names a policy the device holds and a path the device does
+not yet have. `kernel/src/recovery.rs` is the durable boot-state machine and
+verifies no signature, so no artifact is admitted or refused under the
+`Recovery` policy today; the class exists in the seam so a recovery artifact
+can be brought under the same device-owned policy when a format and a
+verifier exist for it (Section 6). The `BootImage` row is reached by the boot
+slot path (`kernel/src/boot/mod.rs`); the task images compiled into the kernel
+image are a separate path with no authenticity check.
 
 The package and update trust stores are separate
 (`kernel/src/package/revocation.rs`: `is_key_trusted` for packages,
@@ -476,15 +490,33 @@ then admit.
 | Artifact | Where it is verified today | Payload binding | Authority |
 | :--- | :--- | :--- | :--- |
 | native `.rapp` | `kernel/src/package/rapp.rs` | v2-v4: SHA-256 payload digest; v5: SHA-256 digest of the covered package bytes (Section 3.5) | publisher trust store, then signature, then trust; v5 additionally requires Ed25519 **and** ML-DSA-65 over the same covered digest |
-| OTA package | `crates/interos-ota/src/package.rs`, `userspace/update-agent` | signed header | update trust store |
-| OTA metadata | `crates/interos-ota/src/lib.rs` | SHA-256 digest, currently unkeyed | update trust store |
-| boot image | `kernel/src/task/images.rs` | build-time SHA-256 manifest | **no authenticity** |
-| recovery artifact | `kernel/src/recovery.rs` | journal record | update trust store |
-| update record | `kernel/src/update.rs` | journal record | update trust store |
+| OTA package | `crates/interos-ota/src/package.rs` (classical manifest check), `kernel/src/ota.rs` (ring-3 staging) | Ed25519 over the signed manifest; hybrid envelope over `SHA-256(manifest.signed_bytes())` | update trust store; the kernel additionally requires Ed25519 **and** ML-DSA-65 under the `Update` policy when the device holds update post-quantum roots or the package carries an `IOSQ` envelope |
+| OTA metadata | `crates/interos-ota/src/state.rs` | SHA-256 over the record's own bytes, **unkeyed** | **none**: the digest detects a torn write, not a forged record; an attacker who can write the whole disk can forge a record and its digest, which `crates/interos-ota/src/lib.rs` states in the crate's own words |
+| boot image (slot package) | `kernel/src/boot/mod.rs` | SHA-256 over the package manifest; hybrid envelope over `SHA-256(manifest.signed_bytes())` | update trust store; the kernel requires Ed25519 **and** ML-DSA-65 under the `BootImage` policy when the device holds update post-quantum roots or the slot carries an `IOSQ` envelope |
+| boot image (task images inside the kernel) | `kernel/src/task/images.rs` | compiled into the kernel image | **no authenticity**: nothing in this path checks a signature |
+| recovery artifact | `kernel/src/recovery.rs` | a durable boot-state journal record (`BootRecord`), not a signed artifact | **none — this path verifies no signature at all** |
+| update record | `kernel/src/update.rs` | `SHA-256(manifest.canonical_bytes())` | update trust store; `verify_hybrid_envelope` requires Ed25519 **and** ML-DSA-65 under the `Update` policy, and `commit` refuses a transaction that is not hybrid-verified |
 | APK | `kernel/src/compat/android/signing.rs` | AOSP chunked Merkle digest | certificate chain + revocation |
 | TLS server | `sdk/rust/interos-std/src/tls/` | transcript (`X25519MLKEM768` `0x11EC` hybrid key exchange, `X25519` `0x001D` fallback) | anchor set, chain, clock, CRL |
 
-The envelope is the target format for the first six rows, and the kernel
+**What the table does not claim.** Two rows name a path that verifies no
+signature, and they say so rather than borrowing the authority of a
+neighbouring row. `kernel/src/recovery.rs` is the durable boot-state machine:
+it records which slot is active, how many boot attempts are left and which
+slot was last good, and it commits that record to the journal. It never checks
+a signature, and it is not a verifier for a signed recovery artifact.
+`ArtifactClass::Recovery` carries a target hybrid policy in
+`kernel/src/crypto/signature_envelope.rs`, but no production path verifies a
+recovery artifact with it, so that policy is a target and not a reached check.
+The task images embedded in the kernel image are covered by whatever protects
+the kernel image itself; nothing in `kernel/src/task/images.rs` checks a
+signature. Naming a file in the second column means that file verifies: a row
+that names a verifier which verifies nothing is a defect in this table, not a
+way of describing a limit.
+
+The envelope is the target format for the six artifact classes named in
+Section 3.4 — the native `.rapp`, the OTA package, the OTA metadata, the boot
+image, the recovery artifact and the update record — and the kernel
 verification seam (`kernel/src/crypto/signature_envelope.rs`) implements
 device-owned `ArtifactClass` policy checks over it, verifying Ed25519,
 ML-DSA-65 and ML-DSA-87. It has no verifier for SLH-DSA-SHA2-128s or
@@ -505,7 +537,7 @@ built.
 | 4 | FIPS 205 SLH-DSA-SHA2-128s (long-lived offline roots) | Specified, not implemented; the kernel envelope path refuses to verify it, and a policy that requires it fails closed with no classical fallback |
 | 5 | Versioned hybrid envelope + device-owned policy | **Implemented and tested** (`crates/interos-pqc/src/envelope.rs`, Sections 3, 4) |
 | 6 | Kernel verification seam over the envelope | **Implemented and tested** (`kernel/src/crypto/signature_envelope.rs`; verifies Ed25519, ML-DSA-65 and ML-DSA-87 against the owner-installed roots; refuses to verify SLH-DSA-SHA2-128s and ECDSA-P256-SHA256, and fails closed for a device on which the owner installed no post-quantum root) |
-| 7 | Wire-format migration: RAPP v5, OTA v2, update record v2 | **RAPP v5 implemented and tested** (`kernel/src/package/rapp.rs`, `kernel/src/crypto/signature_envelope.rs`, `tools/interos.py`, `tests/test_rapp_hybrid_envelope_contract.py`; Section 3.5). OTA v2 and update record v2 specified, not implemented |
+| 7 | Wire-format migration: RAPP v5, OTA v2, update record v2 | **RAPP v5 implemented and tested** (`kernel/src/package/rapp.rs`, `kernel/src/crypto/signature_envelope.rs`, `tools/interos.py`, `tests/test_rapp_hybrid_envelope_contract.py`; Section 3.5). OTA v2 and update record v2 specified, not implemented. The kernel already enforces the hybrid policy on the OTA package (`kernel/src/ota.rs`), the update record (`kernel/src/update.rs`) and the boot slot package (`kernel/src/boot/mod.rs`) through an envelope carried alongside the bytes those formats already carried; what is still missing for them is a new versioned container format |
 | 8 | TLS 1.3 hybrid key exchange X25519MLKEM768 | **Implemented and tested in the SDK client** (`sdk/rust/interos-std/src/tls/handshake.rs`, `0x11EC` preferred with an `X25519` `0x001D` fallback still offered; see Section 8) |
 | 9 | Boot-chain post-quantum verification (requires a boot component that can be measured) | Specified, not implemented; blocked on the absence of a repository-owned bootloader |
 | 10 | Independent review of the end-to-end path | Not started |
@@ -513,10 +545,15 @@ built.
 The order matters. Stage 6 lands before Stage 7 on purpose: the seam and its
 fail-closed behaviour can be proved while the wire formats still carry the
 classical signature they carry today. Stage 7 has now landed for native
-`.rapp` packages, which are the only artifact class whose format carries the
-envelope; the OTA package, the update record, the recovery artifact and the
-boot image still carry a classical signature only, and a policy that demands
-a signature their formats cannot carry would refuse every such artifact.
+`.rapp` packages, which are the only artifact class whose *format* carries the
+envelope. The OTA package, the update record and the boot slot package have
+moved onto the seam without a new format: each carries an `IOSQ` envelope
+alongside the bytes it already carried, and the kernel enforces the hybrid
+policy on it when the device holds the matching post-quantum roots
+(`kernel/src/ota.rs`, `kernel/src/update.rs`, `kernel/src/boot/mod.rs`). The
+recovery artifact has no signature verification path, and the OTA metadata
+record's digest is unkeyed, so no policy can be enforced on either of them
+until a format and a verifier exist for them.
 
 ## 8. TLS 1.3 hybrid key exchange
 
