@@ -381,7 +381,8 @@ pub fn init() {
     let audio_hal = KernelAudioHal::new_absent();
     let sensor_hal = KernelSensorHal::new_absent();
     let modem_hal = KernelModemHal::new_absent();
-    let cam_hal = CAMERA.lock();
+    // NOTE: `cam` above is still held; `spin::Mutex` is not reentrant, so the
+    // camera entry reuses that guard rather than locking the singleton again.
     let pmic_hal = FuelGaugePmicHal::new(crate::drivers::pmic::PmicFuelGauge::new(), DriverKind::VirtualQemu);
 
     let (active_count, absent_count) = {
@@ -401,7 +402,7 @@ pub fn init() {
         // "camera sensor backend unavailable", so the inventory advertised a
         // working driver whose only entry point refuses. Provenance now comes
         // from the HAL, so the inventory cannot disagree with the entry point.
-        reg.register(HalSubsystem::Camera, cam_hal.driver_kind(), HalLifecycleState::Absent);
+        reg.register(HalSubsystem::Camera, cam.driver_kind(), HalLifecycleState::Absent);
         reg.register(HalSubsystem::Sensor, sensor_hal.driver_kind(), HalLifecycleState::Absent);
         reg.register(HalSubsystem::Modem, modem_hal.driver_kind(), HalLifecycleState::Absent);
         reg.register(HalSubsystem::Pmic, pmic_hal.driver_kind(), HalLifecycleState::Online);

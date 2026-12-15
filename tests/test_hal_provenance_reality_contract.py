@@ -291,9 +291,25 @@ class HalProvenanceRealityTests(unittest.TestCase):
         mod = self.read("kernel/src/hal/mod.rs")
         block = registration_block(mod)
         self.assertRegex(
-            block, r"HalSubsystem::Camera,\s*cam_hal\.driver_kind\(\)",
+            block, r"HalSubsystem::Camera,\s*cam\.driver_kind\(\)",
             "the Camera entry must be registered from the camera HAL's own "
             "driver_kind() report, not from a literal at the call site",
+        )
+        # The provenance report must be read from the one guard `init()` already
+        # holds. `spin::Mutex` is not reentrant, so taking a second CAMERA lock
+        # while the first is live deadlocks the boot -- this is the fault the
+        # first version of this fix introduced and the reason the check reads
+        # the whole init() preamble, not just the registration block: the
+        # second lock was acquired just above the block, outside it.
+        init_body = mod[mod.index("pub fn init()"):mod.index("\n}\n", mod.index("pub fn init()"))]
+        lock_calls = re.findall(r"CAMERA\.lock\(\)", init_body)
+        self.assertEqual(
+            len(lock_calls), 1,
+            "hal::init() takes the CAMERA lock more than once ("
+            f"{len(lock_calls)} calls) while the boot self-test's guard is still "
+            "live; spin::Mutex is not reentrant, so the second lock deadlocks "
+            "the kernel before it can register anything. Read provenance from "
+            "the guard the self-test already holds",
         )
 
     def test_05_camera_provenance_report_matches_the_refusing_entry_point(self):
