@@ -327,7 +327,10 @@ pub fn registry_state_for(model_id: &str) -> Option<u8> {
     }
     let fd = std::fs_open(PATH_REGISTRY_STATE, std::FS_READ).ok()?;
     let mut buf = [0u8; MAX_STATE_BYTES];
-    let read = std::fs_read(fd, &mut buf).ok()?;
+    // WHY the read result is folded in instead of returned early: a read
+    // error that returns with the descriptor still open leaks it, and this
+    // reader is called in a poll loop that can ask hundreds of times.
+    let read = std::fs_read(fd, &mut buf).unwrap_or(0);
     let _ = std::fs_close(fd);
     if read == 0 || read > MAX_STATE_BYTES {
         return None;

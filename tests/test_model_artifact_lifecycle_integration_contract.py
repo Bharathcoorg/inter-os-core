@@ -129,8 +129,46 @@ def test_embedding_runs_use_the_verified_descriptor():
     native = backend[backend.index("impl InferenceBackend for NativeGgufBackend") :]
     embed = function_body(native, "fn embed(")
     assert "std::fs_artifact_identity(fd)" in embed
-    assert "identity.generation == model.artifact_generation" in embed
+    assert "artifact_still_admitted(" in embed
     assert "run_installed_embedding_with_fd(source_path, fd" in embed
+
+    # WHY the rule is checked where it is written: a per-call check that
+    # wildcards the generation lets a later publication inherit an earlier
+    # trust decision, and a check that cannot run is not a check.
+    admitted = function_body(backend, "pub fn artifact_still_admitted(")
+    assert "identity.generation == model.artifact_generation" in admitted
+    assert "identity.generation != 0" in admitted
+    assert "None => model.artifact_generation == 0" in admitted
+
+
+def test_every_model_read_is_bound_to_the_generation_it_was_admitted_for():
+    backend = read(BACKEND)
+    native = backend[backend.index("impl InferenceBackend for NativeGgufBackend") :]
+    for signature in ("fn generate(", "fn embed("):
+        body = function_body(native, signature)
+        assert "artifact_still_admitted(" in body, f"{signature} does not re-check the identity"
+        assert "model.artifact_generation == 0 ||" not in body, (
+            f"{signature} treats an unbound generation as a match for any generation"
+        )
+
+
+def test_the_trust_gate_rechecks_a_publication_a_legacy_record_never_covered():
+    lib = read(LIB)
+    gate = function_body(lib, "pub fn model_trust_refusal(")
+    assert "artifact_lifecycle::observe_published(source)" in gate
+    assert "generation != 0" in gate
+    assert "revoke_model_trust(source)" in gate
+
+
+def test_the_registry_reader_does_not_leak_a_descriptor_on_a_read_error():
+    catalogue = read(ROOT / "userspace" / "system-service" / "src" / "catalogue.rs")
+    reader = function_body(catalogue, "pub fn registry_state_for(")
+    close = reader.index("std::fs_close(fd)")
+    read_at = reader.index("std::fs_read(fd")
+    assert close > read_at, "the reader returns before it closes the descriptor"
+    assert "std::fs_read(fd, &mut buf).ok()?" not in reader, (
+        "a read error returns with the descriptor still open"
+    )
 
 
 def test_replacement_and_revocation_invalidate_runtime_state():
@@ -196,6 +234,16 @@ def test_agent_manager_provider_state_requires_a_kernel_publication():
     assert "pub struct PublishedModelState" in agent
     assert "PublishedModelState::from_registry(&registry::ModelRegistry::measure())" in agent
     assert "install_state_from_publication(" in agent
+    # WHY this case: an active package is the platform's own software, and a
+    # badge that said "installed" because of it would claim model bytes the
+    # device does not hold.
+    for provider in ("EmbeddingGemma2", "LocalGenerative"):
+        body = function_body(agent, f"impl Provider for {provider} {{")
+        state = function_body(body, "fn install_state(&self, device: &DeviceState) -> InstallState")
+        assert "install_state_from_publication(" in state
+        assert "return InstallState::Installed;" not in state.split("install_state_from_publication(")[0], (
+            f"{provider} claims an installed model before the publication was consulted"
+        )
     assert "device.models.has_embedding_weights" not in function_body(
         agent, "impl Provider for EmbeddingGemma2"
     )
@@ -256,3 +304,24 @@ def test_the_contract_detects_optimistic_agent_manager_state():
     assert mutated != registry, "the Agent Manager lifecycle arm moved; this fixture is stale"
     faults = _optimistic_agent_manager_faults(mutated)
     assert faults, "the optimistic Agent Manager mutation was not detected"
+
+
+def test_a_guest_acceptance_test_proves_the_publication_survives_a_reboot():
+    """WHY this case: a publication the kernel does not restore is not durable.
+
+    The acceptance test asks the device for the model's state across three
+    boots of the same writable data disk, and the runner keeps it out of the
+    contract gate because it needs a live guest.
+    """
+    test_path = ROOT / "tests" / "qemu" / "test_model_publication_reboot.py"
+    test = read(test_path)
+    assert "MODEL UNINSTALL" in test
+    assert "MODEL INSTALL" in test
+    assert '!= "installed"' in test
+    assert '!= "absent"' in test
+    # The disk is written, not snapshotted: a snapshot would prove nothing
+    # about what the next boot reads.
+    assert "snapshot=on" in test
+    assert "-drive\", f\"format=raw,file={DATA},if=none,id=datad" in test
+    runner = read(ROOT / "tests" / "run_all_contracts.py")
+    assert '"tests/qemu/test_model_publication_reboot.py"' in runner

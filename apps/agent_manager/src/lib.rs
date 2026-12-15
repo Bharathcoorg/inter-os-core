@@ -1104,15 +1104,27 @@ impl Provider for EmbeddingGemma2 {
     }
 
     fn install_state(&self, device: &DeviceState) -> InstallState {
-        if let Some(pkg_id) = self.package_id() {
-            if device.packages.is_active(pkg_id) {
-                return InstallState::Installed;
-            }
-        }
-        install_state_from_publication(
+        // WHY the publication decides: an active package is the platform's own
+        // software, not the model's bytes. A badge that says "installed" because
+        // a package is active would claim a model the device does not hold.
+        let publication = install_state_from_publication(
             device.models.publication.stage_for_provider(self.id()),
             device.models.publication.status,
-        )
+        );
+        if publication == InstallState::Installed {
+            return publication;
+        }
+        // WHY an active package does not make the state installed: the model's
+        // bytes are named by the kernel's publication, and a registry that
+        // could not be read says nothing about them.
+        if let Some(pkg_id) = self.package_id() {
+            if device.packages.is_active(pkg_id)
+                && publication == InstallState::Unavailable
+            {
+                return InstallState::Unavailable;
+            }
+        }
+        publication
     }
 
     fn runtime_binding(&self, device: &DeviceState) -> RuntimeBinding {
@@ -1160,15 +1172,27 @@ impl Provider for LocalGenerative {
     }
 
     fn install_state(&self, device: &DeviceState) -> InstallState {
-        if let Some(pkg_id) = self.package_id() {
-            if device.packages.is_active(pkg_id) {
-                return InstallState::Installed;
-            }
-        }
-        install_state_from_publication(
+        // WHY the publication decides: an active package is the platform's own
+        // software, not the model's bytes. A badge that says "installed" because
+        // a package is active would claim a model the device does not hold.
+        let publication = install_state_from_publication(
             device.models.publication.stage_for_provider(self.id()),
             device.models.publication.status,
-        )
+        );
+        if publication == InstallState::Installed {
+            return publication;
+        }
+        // WHY an active package does not make the state installed: the model's
+        // bytes are named by the kernel's publication, and a registry that
+        // could not be read says nothing about them.
+        if let Some(pkg_id) = self.package_id() {
+            if device.packages.is_active(pkg_id)
+                && publication == InstallState::Unavailable
+            {
+                return InstallState::Unavailable;
+            }
+        }
+        publication
     }
 
     /// WHY this one installs from the device: its weights arrive as a file the
@@ -6549,7 +6573,30 @@ mod tests {
             provider.package_lifecycle_state(&device),
             Some(RegistryPackageState::Active)
         );
-        assert_eq!(provider.install_state(&device), InstallState::Installed);
+        // WHY an active package is not an installed model: the package is the
+        // platform's own software, and the model's bytes are named by the
+        // kernel's publication. A badge that said "installed" here would claim
+        // bytes the device does not hold.
+        assert_eq!(provider.install_state(&device), InstallState::NotInstalled);
+
+        // WHY the second measurement exists: the same active package with a
+        // published generation behind it is an installed model, and the badge
+        // has to say so.
+        let published_device = DeviceState {
+            models: ModelInventory {
+                publication: PublishedModelState {
+                    status: registry::RegistryStatus::Listed,
+                    embedding: None,
+                    generative: Some(registry::ModelLifecycleStage::Installed),
+                },
+                ..device.models
+            },
+            ..device
+        };
+        assert_eq!(
+            provider.install_state(&published_device),
+            InstallState::Installed
+        );
     }
 
     // ---------------------------------------------------------------------------

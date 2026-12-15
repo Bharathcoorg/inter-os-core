@@ -6508,21 +6508,21 @@ pub fn model_trust_refusal(source: &str) -> Option<backend::TrustRefusal> {
         state
     ));
     if state == Some(backend::TrustState::Trusted) {
-        if let Some((_, _, generation)) = expected {
-            if generation != 0 {
-                let current = artifact_lifecycle::observe_published(source);
-                let matches = current.is_some_and(|identity| {
-                    identity.generation == generation
-                        && expected
-                            .map(|(digest, size, _)| {
-                                identity.payload_id == digest && identity.size == size
-                            })
-                            .unwrap_or(false)
-                });
-                if !matches {
-                    let _ = revoke_model_trust(source);
-                    return Some(backend::TrustRefusal::UserImported);
-                }
+        // WHY the current publication is asked about even when the trust record
+        // names no generation: a record that predates the lifecycle names
+        // generation zero, and a publication that appeared at that path later
+        // is an artifact that record never covered. The decision has to be made
+        // again for it.
+        if let Some(current) = artifact_lifecycle::observe_published(source) {
+            let matches = expected.is_some_and(|(digest, size, generation)| {
+                generation != 0
+                    && generation == current.generation
+                    && current.payload_id == digest
+                    && current.size == size
+            });
+            if !matches {
+                let _ = revoke_model_trust(source);
+                return Some(backend::TrustRefusal::UserImported);
             }
         }
     }

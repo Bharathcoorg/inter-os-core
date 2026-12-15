@@ -1326,7 +1326,6 @@ impl NativeGgufBackend {
             .find(|m| m.active && &m.source[..m.source_len] == source.as_bytes())
             .map(|m| (m.handle, m.sha256, m.artifact_bytes, m.artifact_generation))
     }
-
     /// Binds a loaded model to the kernel publication generation admitted by
     /// the caller. Returns whether an active model with that handle exists.
     pub fn bind_active_model_generation(&mut self, handle: u64, generation: u64) -> bool {
@@ -1339,6 +1338,35 @@ impl NativeGgufBackend {
         };
         model.artifact_generation = generation;
         true
+    }
+
+    /// Whether the bytes behind an open descriptor are still the artifact the
+    /// loaded model was admitted for.
+    ///
+    /// WHY the generation has to match exactly: a published generation is an
+    /// immutable artifact, and the trust decision that admitted one generation
+    /// does not admit the next one. A model admitted without a publication (the
+    /// legacy signed-manifest path) may not keep running against a publication
+    /// it was never admitted for.
+    ///
+    /// WHY an identity that cannot be read refuses a published model: this
+    /// check exists to catch a file that changed under the model, and a check
+    /// that cannot run is not a check. A model admitted without a publication
+    /// has no identity to read, and its digest was measured when it was loaded.
+    pub fn artifact_still_admitted(
+        identity: Option<interos_std::ArtifactIdentityRecord>,
+        model: &LoadedModelRecord,
+    ) -> bool {
+        match identity {
+            Some(identity) => {
+                identity.status == interos_std::ARTIFACT_STATUS_PUBLISHED
+                    && identity.generation != 0
+                    && identity.generation == model.artifact_generation
+                    && identity.size == model.artifact_bytes
+                    && identity.payload_id == model.sha256
+            }
+            None => model.artifact_generation == 0,
+        }
     }
 
     /// Unloads a model and every session bound to it. Returns whether a model
@@ -1524,17 +1552,9 @@ impl InferenceBackend for NativeGgufBackend {
             Ok(fd) => fd,
             Err(_) => return Err(BackendError::Unavailable),
         };
-        if let Some(identity) = std::fs_artifact_identity(fd).ok() {
-            let generation_matches =
-                model.artifact_generation == 0 || identity.generation == model.artifact_generation;
-            if identity.status != std::ARTIFACT_STATUS_PUBLISHED
-                || !generation_matches
-                || identity.size != model.artifact_bytes
-                || identity.payload_id != model.sha256
-            {
-                let _ = std::fs_close(fd);
-                return Err(BackendError::InvalidModel);
-            }
+        if !Self::artifact_still_admitted(std::fs_artifact_identity(fd).ok(), &model) {
+            let _ = std::fs_close(fd);
+            return Err(BackendError::InvalidModel);
         }
         let source = crate::weights::ModelFileDescriptor { fd };
         let (table, info) = match crate::get_resident_model_cache(source_path) {
@@ -1718,17 +1738,9 @@ impl InferenceBackend for NativeGgufBackend {
             Ok(fd) => fd,
             Err(_) => return Err(BackendError::Unavailable),
         };
-        if let Some(identity) = std::fs_artifact_identity(fd).ok() {
-            let generation_matches =
-                model.artifact_generation == 0 || identity.generation == model.artifact_generation;
-            if identity.status != std::ARTIFACT_STATUS_PUBLISHED
-                || !generation_matches
-                || identity.size != model.artifact_bytes
-                || identity.payload_id != model.sha256
-            {
-                let _ = std::fs_close(fd);
-                return Err(BackendError::InvalidModel);
-            }
+        if !Self::artifact_still_admitted(std::fs_artifact_identity(fd).ok(), &model) {
+            let _ = std::fs_close(fd);
+            return Err(BackendError::InvalidModel);
         }
 
         match crate::run_installed_embedding_with_fd(source_path, fd, tokens_slice, output) {
@@ -2304,6 +2316,67 @@ impl InferenceBackend for NativeLiteRtLmBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A loaded model may only keep running against the generation it was
+    /// admitted for.
+    ///
+    /// WHY these cases: the check that runs on every call is the one that
+    /// catches a file that changed under the model, and it has to fail closed.
+    /// A wildcard generation would let a later publication inherit an earlier
+    /// trust decision, and an identity that cannot be read would skip the check
+    /// entirely.
+    #[test]
+    fn a_loaded_model_may_only_run_against_its_own_generation() {
+        let digest = [3u8; 32];
+        let model = LoadedModelRecord {
+            handle: 1,
+            sha256: digest,
+            artifact_bytes: 4096,
+            artifact_generation: 7,
+            active: true,
+            ..LoadedModelRecord::default()
+        };
+        let identity = |generation: u64, status: u32| interos_std::ArtifactIdentityRecord {
+            version: 1,
+            status,
+            inode: 42,
+            generation,
+            size: 4096,
+            payload_id: digest,
+        };
+
+        assert!(
+            NativeGgufBackend::artifact_still_admitted(Some(identity(7, interos_std::ARTIFACT_STATUS_PUBLISHED)), &model),
+            "the generation the model was admitted for was refused"
+        );
+        assert!(
+            !NativeGgufBackend::artifact_still_admitted(Some(identity(8, interos_std::ARTIFACT_STATUS_PUBLISHED)), &model),
+            "a later publication inherited the earlier trust decision"
+        );
+        assert!(
+            !NativeGgufBackend::artifact_still_admitted(Some(identity(7, interos_std::ARTIFACT_STATUS_REVOKED)), &model),
+            "a revoked generation was still admitted"
+        );
+        assert!(
+            !NativeGgufBackend::artifact_still_admitted(None, &model),
+            "an identity that cannot be read skipped the check"
+        );
+
+        // A model admitted without a publication (the legacy signed-manifest
+        // path) may not keep running against a publication it never covered.
+        let legacy = LoadedModelRecord {
+            artifact_generation: 0,
+            ..model
+        };
+        assert!(
+            NativeGgufBackend::artifact_still_admitted(None, &legacy),
+            "a legacy model without a publication was refused"
+        );
+        assert!(
+            !NativeGgufBackend::artifact_still_admitted(Some(identity(7, interos_std::ARTIFACT_STATUS_PUBLISHED)), &legacy),
+            "a legacy model inherited a publication it was never admitted for"
+        );
+    }
 
     /// The user's trust decision is about a digest, and re-observing the same
     /// digest must not undo it.
