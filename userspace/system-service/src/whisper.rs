@@ -1952,11 +1952,12 @@ pub fn vfs_whisper_provisioned() -> bool {
     }
 }
 
-/// Decodes Whisper log-mel frames using a verified Whisper GGUF in VFS on bare-metal InterOS.
+/// The exact number of `f32` scratch slots the full streamed pipeline needs.
 ///
-/// Fails closed with `Err(STATUS_UNAVAILABLE)` while `WHISPER_FULL_GRAPH_IMPLEMENTED`
-/// is `false`: no reader is opened, no scratch is allocated, and `text_out` is left
-/// exactly as the caller held it.
+/// WHAT it is for: this computes the size only, so a caller that owns a
+/// statically sized buffer can ask for the length without running the graph,
+/// and so `transcribe_whisper_mels_streamed_auto` knows what to allocate. It
+/// does no I/O and allocates nothing itself.
 pub fn transcribe_whisper_mels_scratch_len(
     spec: &WhisperModelSpec,
     t_mel: usize,
@@ -2020,7 +2021,8 @@ pub fn transcribe_whisper_mels_streamed_auto<R: ByteReader>(
 /// Runs Whisper mel-spectrogram decoding on the VFS-provisioned Whisper GGUF model.
 ///
 /// Fails closed with `STATUS_UNAVAILABLE` until `WHISPER_FULL_GRAPH_IMPLEMENTED`
-/// is enabled after full real-model ASR verification.
+/// is enabled after full real-model ASR verification: no reader is opened, no
+/// scratch is allocated, and `text_out` is left exactly as the caller held it.
 pub fn vfs_decode_whisper_mels(
     mel_frames: &[[f32; WHISPER_N_MELS]],
     _flushed: bool,

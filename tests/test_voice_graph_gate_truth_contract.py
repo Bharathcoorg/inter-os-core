@@ -42,27 +42,6 @@ VOICE = "userspace/system-service/src/voice.rs"
 KERNEL_SERVICES = "kernel/src/services.rs"
 
 
-def test_voiced_holds_no_memory_heap_capability():
-    """The kernel gives `voiced` no `MemoryHeap` capability.
-
-    WHY this is the load-bearing half of the fix: the allocating code is kept
-    because it is real and tested, and it is safe to keep *only* because the
-    service whose backend holds it was never granted heap authority. If a
-    `MemoryHeap` capability is ever added to the `ServiceId::Voice` policy
-    without the graph gate being lifted at the same time, the two facts the
-    headers state as coupled (`voiced` cannot allocate; the gated code would)
-    have quietly come apart, and this contract says so.
-    """
-    services = code_only(read(KERNEL_SERVICES))
-    policy = services[services.find("ServiceId::Voice => {") :]
-    policy = policy[: policy.find("ServiceId::Keystore")]
-    assert "MemoryHeap" not in policy, (
-        "voiced must hold no MemoryHeap capability while the full-graph gates "
-        "are false; a heap-holding voice service makes every gated allocation "
-        "reachable and the module headers wrong."
-    )
-
-
 def read(rel: str) -> str:
     return (ROOT / rel).read_text(encoding="utf-8")
 
@@ -453,3 +432,23 @@ def test_no_undocumented_alloc_site_outside_the_test_modules():
             "function must be named in its module header and in its own doc "
             "before it can pass."
         )
+
+
+def test_voiced_holds_no_memory_heap_capability():
+    """The kernel gives `voiced` no `MemoryHeap` capability.
+
+    WHY this is the load-bearing half of the fix: the allocating code is kept
+    because it is real and tested, and it is safe to keep *only* because the
+    service holding it was never granted heap authority. If a `MemoryHeap`
+    capability is ever added to the `ServiceId::Voice` policy without the graph
+    gate being lifted at the same time, the two facts the headers state as
+    coupled have quietly come apart, and this contract says so.
+    """
+    services = code_only(read(KERNEL_SERVICES))
+    policy = services[services.find("ServiceId::Voice => {") :]
+    policy = policy[: policy.find("ServiceId::Keystore")]
+    assert "MemoryHeap" not in policy, (
+        "voiced must hold no MemoryHeap capability while the full-graph gates "
+        "are false; a heap-holding voice service makes every gated allocation "
+        "reachable and the module headers wrong."
+    )
