@@ -1275,8 +1275,18 @@ impl<'a, D: BlockDevice + ?Sized> InterFs<'a, D> {
             let _=self.free_extent(start,sectors);
             return Err(e);
         }
-        self.free_extent(old.start_sector,old.sector_count)?;
-        self.clear_transaction()?;
+        // WHY the cleanup does not fail the write: the inode is durable, so
+        // the file was written. Reporting a failure here would tell the
+        // caller to undo a write the device already kept, and the caller would
+        // delete the payload the durable record names. The recovery path
+        // finishes this bookkeeping: it sees the new inode, frees the old
+        // extent, and clears the transaction record.
+        if self.free_extent(old.start_sector,old.sector_count).is_err() {
+            crate::serial_println!("[INTERFS] the old extent of {} could not be freed; the write stands.", path);
+        }
+        if self.clear_transaction().is_err() {
+            crate::serial_println!("[INTERFS] the transaction record of {} could not be cleared; the write stands.", path);
+        }
         Ok(())
     }
 
