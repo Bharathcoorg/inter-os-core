@@ -809,6 +809,13 @@ pub struct Vfs {
     /// back, release it with the path that owns it -- and that lifecycle has
     /// to be observable without a block device.
     spill: SpillStore,
+    /// The generic payloads a publication replaced, waiting for the commit that
+    /// records the publication.
+    ///
+    /// WHY they wait: a copy that is not yet in the durable record is the only
+    /// copy the device holds. Removing the source before that commit leaves a
+    /// payload the device cannot restore and cannot retry from.
+    pending_artifact_cleanup: Mutex<Vec<String>>,
     pub data_generation: core::cell::Cell<u64>,
     pub persisted_data_generation: core::cell::Cell<u64>,
     pub metadata_generation: core::cell::Cell<u64>,
@@ -1013,6 +1020,7 @@ impl Vfs {
             persist_unavailable: core::cell::Cell::new(false),
             storage_generation: 0,
             spill: SpillStore::device(),
+            pending_artifact_cleanup: Mutex::new(Vec::new()),
             data_generation: core::cell::Cell::new(0),
             persisted_data_generation: core::cell::Cell::new(0),
             metadata_generation: core::cell::Cell::new(0),
@@ -1039,6 +1047,7 @@ impl Vfs {
             persist_unavailable: core::cell::Cell::new(false),
             storage_generation: 0,
             spill: SpillStore::device(),
+            pending_artifact_cleanup: Mutex::new(Vec::new()),
             data_generation: core::cell::Cell::new(0),
             persisted_data_generation: core::cell::Cell::new(0),
             metadata_generation: core::cell::Cell::new(0),
@@ -1076,6 +1085,7 @@ impl Vfs {
             persist_unavailable: core::cell::Cell::new(false),
             storage_generation: 0,
             spill,
+            pending_artifact_cleanup: Mutex::new(Vec::new()),
             data_generation: core::cell::Cell::new(0),
             persisted_data_generation: core::cell::Cell::new(0),
             metadata_generation: core::cell::Cell::new(0),
@@ -4087,6 +4097,13 @@ pub fn read_file_for_task(
         }
         self.persisted_data_generation.set(self.data_generation.get());
         self.persisted_metadata_generation.set(self.metadata_generation.get());
+        // WHY the replaced sources are released here: the durable record now
+        // names the publication, so the generic payload it replaced is a copy
+        // the device no longer needs. Before this point it was the only copy.
+        let mut pending = self.pending_artifact_cleanup.lock();
+        for name in pending.drain(..) {
+            let _ = (self.spill.remove)(&name);
+        }
         Ok(())
     }
 
@@ -5089,18 +5106,18 @@ pub fn read_file_for_task(
             }
             let Ok((payload_id, measured_size)) = self.hash_inode_payload(&candidate) else {
                 crate::serial_println!("[VFS PROVISION] {} could not be measured; it is not published as an artifact.", path);
-                let _ = self.unlink(path);
+                self.remove_unpublished_model_file(path);
                 continue;
             };
             if measured_size != size || payload_id == [0u8; 32] {
                 crate::serial_println!("[VFS PROVISION] {} did not verify as a model payload; it is not published as an artifact.", path);
-                let _ = self.unlink(path);
+                self.remove_unpublished_model_file(path);
                 continue;
             }
             let generation = self.next_artifact_generation;
             if generation == 0 || generation == u64::MAX {
                 crate::serial_println!("[VFS PROVISION] the artifact generation counter is exhausted; {} is not published.", path);
-                let _ = self.unlink(path);
+                self.remove_unpublished_model_file(path);
                 continue;
             }
             let old_storage = payload_storage_name(&candidate);
@@ -5109,7 +5126,7 @@ pub fn read_file_for_task(
             if !self.copy_block_store_payload(&old_storage, &new_storage, measured_size as usize) {
                 let _ = (self.spill.remove)(&new_storage);
                 crate::serial_println!("[VFS PROVISION] {} could not be copied to an immutable backing name; it is not published.", path);
-                let _ = self.unlink(path);
+                self.remove_unpublished_model_file(path);
                 continue;
             }
             let copied = self.hash_block_store_payload(&new_storage, measured_size);
@@ -5125,7 +5142,7 @@ pub fn read_file_for_task(
             if !copied_matches {
                 let _ = (self.spill.remove)(&new_storage);
                 crate::serial_println!("[VFS PROVISION] {} did not verify after its immutable copy; it is not published.", path);
-                let _ = self.unlink(path);
+                self.remove_unpublished_model_file(path);
                 continue;
             }
             if let Some(inode) = self.inodes.get_mut(&id) {
@@ -5142,9 +5159,45 @@ pub fn read_file_for_task(
             }
             self.next_artifact_generation = generation + 1;
             if old_storage != new_storage {
-                let _ = (self.spill.remove)(&old_storage);
+                // WHY the source waits for the commit: until the durable record
+                // names the new backing, the source is the only copy of the
+                // payload the device holds. A power loss in this window must
+                // leave something the device can publish from again.
+                self.pending_artifact_cleanup
+                    .lock()
+                    .push(old_storage.clone());
             }
         }
+    }
+
+    /// Removes an ordinary file the kernel itself created at a model path.
+    ///
+    /// WHY this exists and is not `unlink`: the ordinary unlink refuses a model
+    /// artifact path, because a person must not remove a publication with an
+    /// ordinary namespace operation. This is the kernel's own cleanup of a file
+    /// it created moments ago and never published, and leaving it behind would
+    /// make every later boot skip that path as an ordinary file.
+    fn remove_unpublished_model_file(&mut self, path: &str) {
+        let norm = normalize_path(path);
+        let Some(inode_id) = self.path_to_inode.get(&norm).copied() else {
+            return;
+        };
+        let published = self
+            .inodes
+            .get(&inode_id)
+            .map(|inode| inode.artifact.is_some())
+            .unwrap_or(false);
+        if published {
+            // A published artifact is never removed here.
+            return;
+        }
+        self.path_to_inode.remove(&norm);
+        if let Some(inode) = self.inodes.remove(&inode_id) {
+            (self.spill.remove)(&payload_storage_name(&inode));
+            self.page_cache.borrow_mut().invalidate(inode_id.0);
+        }
+        self.rebuild_children();
+        self.bump_metadata_generation();
     }
 
     /// Creates each missing directory along `dir`, one component at a time.
@@ -5449,6 +5502,7 @@ pub static VFS: Mutex<Vfs> = Mutex::new(Vfs {
     persist_unavailable: core::cell::Cell::new(false),
     storage_generation: 0,
     spill: SpillStore::device(),
+    pending_artifact_cleanup: Mutex::new(Vec::new()),
     data_generation: core::cell::Cell::new(0),
     persisted_data_generation: core::cell::Cell::new(0),
     metadata_generation: core::cell::Cell::new(0),
@@ -9275,6 +9329,38 @@ mod tests {
         let read = vfs.read_at(task_id, caps, 0, fd, 0, &mut bytes)?;
         bytes.truncate(read);
         Ok(bytes)
+    }
+
+    /// The kernel's own cleanup removes an ordinary model file and never a
+    /// publication.
+    ///
+    /// WHY this case: the ordinary unlink refuses a model artifact path, so a
+    /// provisioning that failed left an ordinary file that every later boot
+    /// would skip as if it were already there.
+    #[test]
+    fn the_kernels_own_cleanup_removes_an_unpublished_model_file() {
+        let mut vfs = artifact_test_vfs();
+        let leftover = "/data/models/provisioning-leftover.gguf";
+        vfs.create_block_backed_file(leftover);
+        assert!(vfs.lookup(leftover).is_some());
+        vfs.remove_unpublished_model_file(leftover);
+        assert!(
+            vfs.lookup(leftover).is_none(),
+            "the ordinary file survived the kernel's own cleanup"
+        );
+
+        let (task_id, _leader) = crate::task::process::OwnedLeader::fresh();
+        let caps = artifact_lifecycle_caps(task_id, 828_200);
+        let staging = "/data/models/.staging/cleanup-published.gguf";
+        let target = "/data/models/cleanup-published.gguf";
+        let payload = b"cleanup-published-model";
+        let candidate = stage_artifact_candidate(&mut vfs, task_id, &caps, staging, payload);
+        publish_artifact_candidate(&mut vfs, task_id, &caps, candidate, target, payload);
+        vfs.remove_unpublished_model_file(target);
+        assert!(
+            vfs.lookup(target).is_some(),
+            "the cleanup removed a published artifact"
+        );
     }
 
     /// A published artifact whose envelope cannot be written fails the commit.
