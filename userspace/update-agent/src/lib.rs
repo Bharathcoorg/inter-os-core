@@ -1216,6 +1216,14 @@ impl UpdatePlatform for SyscallPlatform {
     }
 }
 
+/// The kernel's service slot this daemon occupies.
+///
+/// WHY the number lives here and not behind a kernel type import: this crate is a
+/// library with no allocator and no dependency on kernel types, and the id is the
+/// one number the kernel and the daemon must agree on for the heartbeat below to
+/// be accepted. `kernel/src/task/images.rs` embeds this daemon under the same slot.
+pub const SERVICE_UPDATE: u8 = 17;
+
 /// Entrypoint for the standalone Ring-3 `update-agent` service loop.
 pub fn run_service() -> ! {
     let _ = ios::log("[update-agent] Ring-3 OTA update service online.");
@@ -1229,6 +1237,17 @@ pub fn run_service() -> ! {
 
     let mut rx_buf = [0u8; 64];
     loop {
+        // WHY the heartbeat is the first thing in the loop and not a consequence of
+        // the work below: this service was declared always-on without one, so the
+        // supervisor's own timeout marked it `Failed` 500 ticks after it started,
+        // and PID 1's retry then refused it for the rest of the boot -- `start`
+        // answers "failed service requires recovery" for a failed record that still
+        // owns a task, and the recovery arm is not what the service manager reaches
+        // for. The daemon stayed alive and served nothing, which is worse than
+        // either outcome: a live process the platform reports as dead. Every other
+        // always-on daemon heartbeats at the top of its loop for exactly this
+        // reason, so the omission is the defect and not the policy.
+        let _ = ios::service_heartbeat(SERVICE_UPDATE);
         if caps.ipc_recv.is_some() {
             while let Ok((sender, msg_type, len)) = ios::ipc::receive_any(&mut rx_buf) {
                 if msg_type == OTA_MSG_REQUEST {

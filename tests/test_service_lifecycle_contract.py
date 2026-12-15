@@ -56,6 +56,20 @@ def main() -> None:
     must(services, "CapabilityType::FileSystemRead", "storaged read capability")
     must(services, "CapabilityType::FileSystemWrite", "storaged write capability")
 
+    # The update daemon joined the always-on set, and a daemon that joins it must
+    # heartbeat: the supervisor marks a service `Failed` after
+    # HEARTBEAT_TIMEOUT_TICKS of silence, PID 1's retry then answers "failed
+    # service requires recovery" for a failed record that still owns a task, and
+    # nothing in the service manager reaches the recovery arm. A live process the
+    # platform reports as dead is the outcome this pins against.
+    update_agent = (ROOT / "userspace/update-agent/src/lib.rs").read_text(encoding="utf-8")
+    images = (ROOT / "kernel/src/task/images.rs").read_text(encoding="utf-8")
+    must(images, '17 => UserImage { name: "updated"', "updated embedded service image slot")
+    must(update_agent, "pub const SERVICE_UPDATE: u8 = 17;", "updated service slot matches the kernel's")
+    must(update_agent, "ios::service_heartbeat(SERVICE_UPDATE)", "updated lifecycle heartbeat")
+    must(system_service, "pub fn run_update_agent() -> !", "updated daemon entry")
+    must(system_service, "update_agent::run_service()", "updated daemon delegates to the one implementation")
+
     syscall = KERNEL_SYSCALL.read_text(encoding="utf-8")
     sdk = SDK.read_text(encoding="utf-8")
     pid1 = PID1.read_text(encoding="utf-8")
@@ -100,7 +114,15 @@ def main() -> None:
     must(services, "state: ServiceState::Failed", "failed state")
     must(services, "SERVICE_RETRY_AFTER[idx].store",
          "restart backoff reservation")
-    must(services, "scheduler.reap_child(parent_id, task)",
+    # WHY both reaping calls are pinned and not one: the failed-service record
+    # still owns its task, and both the stop path and the recovery path have to
+    # reap it before the slot can be started again. The needle names the
+    # variables the code uses, because a needle written against a variable that
+    # was renamed drifts silently -- this one did, when the stop path started
+    # carrying `record.task` instead of a local `task`.
+    must(services, "scheduler.reap_child(parent_id, record.task)",
+         "service stop child reaping")
+    must(services, 'scheduler.reap_child(parent_id, record.task).map_err(|_| "failed service reaping failed")',
          "recovery child reaping")
     must(services, 'record.state == ServiceState::Failed && record.task != TaskId(0)',
          "failed worker cannot be started twice")
