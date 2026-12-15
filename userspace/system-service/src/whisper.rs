@@ -18,11 +18,22 @@
 //! truthfully with `STATUS_UNAVAILABLE`.
 //!
 //! Platform Truth Contract:
-//! - Missing: full temporal 2x conv1d over the sequence, sinusoidal positional
-//!   embeddings, encoder transformer layers, decoder transformer layers with
-//!   causal self-attention + cross-attention, and autoregressive decoding loop
-//!   (`decode_whisper_mels_with_gguf` only pools mel frames into a mean frame
-//!   and projects against `decoder.token_embedding.weight`).
+//! - What the reachable model-backed function is: `decode_whisper_mels_with_gguf`
+//!   averages every mel frame into one mean frame, runs conv1 and conv2 taking
+//!   only the centre kernel tap, and scores that vector against the first
+//!   `min(inline_token_count, vocab_size)` rows of
+//!   `decoder.token_embedding.weight`. No positional embedding, no transformer,
+//!   no sequence, no decode loop -- it is a projection, not transcription.
+//! - What the gated graph is: the full encoder-decoder transformer
+//!   (`transcribe_whisper_mels_streamed` and the streamed block helpers) is
+//!   written and unit-tested end to end against a synthetic full-graph GGUF, and
+//!   is unreachable while `WHISPER_FULL_GRAPH_IMPLEMENTED` is `false`. Standing
+//!   between it and a real transcript is not the constant alone: there is no
+//!   verified Whisper GGUF artifact in the depot, nothing its output has ever
+//!   been compared against, only the first 64 vocabulary tokens carry text, the
+//!   `voiced` IPC loop hands the graph at most 8 mel frames where Whisper's
+//!   window is 30 s, and `voiced` holds no `MemoryHeap`.
+//!   `docs/WHISPER_GAP_ANALYSIS.md` numbers all of it.
 //! - Repository artifact note: `models/ggml-tiny.en.bin` is a legacy GGML
 //!   binary (`LEGACY_GGML_MAGIC = 0x67676d6c`), not a verified Whisper GGUF.
 //! - Allocating, gated region: while `WHISPER_FULL_GRAPH_IMPLEMENTED` is `false`,
@@ -46,12 +57,19 @@ use super::kokoro::{ByteReader, KokoroError, SliceReader};
 #[cfg(target_os = "none")]
 use super::kokoro::VfsFileReader;
 
-/// Whether the complete Whisper encoder-decoder transformer transcription graph is implemented.
+/// Whether the complete Whisper encoder-decoder transformer transcription graph is
+/// wired to the device's VFS entry points and reachable by the `voiced` daemon.
 ///
-/// Missing stages: temporal 2x conv1d, sinusoidal positional embeddings,
-/// encoder transformer layers, decoder transformer layers with causal
-/// self-attention + cross-attention, and autoregressive decoding loop.
-/// Additionally, `models/ggml-tiny.en.bin` is a legacy GGML binary.
+/// The graph itself is written and unit-tested behind this gate, so the constant is
+/// not a claim that the code is missing -- it is a claim that the platform does not
+/// run it. What it withholds is not only code: no verified Whisper GGUF artifact
+/// exists in the depot (`models/ggml-tiny.en.bin` is a legacy GGML binary), nothing
+/// this graph produces has been compared against a real Whisper output, the inline
+/// vocabulary carries text for the first 64 tokens only, the `voiced` IPC loop
+/// supplies at most 8 mel frames where the graph expects a 30 s window, and
+/// `voiced` holds no `MemoryHeap` capability for the scratch the streamed path
+/// allocates. Each of those has to arrive with the gate; see
+/// `docs/WHISPER_GAP_ANALYSIS.md`.
 pub const WHISPER_FULL_GRAPH_IMPLEMENTED: bool = false;
 
 /// Returns `true` only when the full Whisper transcription graph is implemented.
@@ -663,6 +681,20 @@ pub fn probe_whisper_gguf<R: ByteReader>(
         || embedding_length as usize > MAX_WHISPER_EMBED_DIM
         || mel_bins as usize != WHISPER_N_MELS
         || vocab_size == 0
+    {
+        return Err(WhisperError::InvalidMetadata);
+    }
+    // WHY the head split is checked here and not at the attention step: the block
+    // graph divides `d_model` by `head_count` on every attention head it runs, so a
+    // file that omits the key, or states a count the residual width does not divide,
+    // reaches a division by zero with a shape the probe has already accepted. Every
+    // other shape fault the graph could hit is refused here instead -- this is the
+    // one that was not, and it is refused by the same rule the in-memory
+    // `multi_head_attention` applies, so the two formulations cannot disagree about
+    // the same file.
+    if head_count == 0
+        || head_count as usize > embedding_length as usize
+        || embedding_length % head_count != 0
     {
         return Err(WhisperError::InvalidMetadata);
     }
@@ -1610,6 +1642,23 @@ fn mha_streamed<R: ByteReader>(
     out: &mut [f32],
     scratch: &mut [f32],
 ) -> Result<(), WhisperError> {
+    // WHY this guard runs before the tensor check: the probe refuses a file whose
+    // head split cannot divide, and that is what keeps a real artifact out of the
+    // division below. This function still takes `n_heads` as an argument, so a
+    // caller that computes it some other way would divide by zero on a `no_std`
+    // service where a panic is a dead daemon. The in-memory `multi_head_attention`
+    // has always carried the same check; a streamed formulation without one is the
+    // formulation that can fault.
+    if q_len == 0
+        || kv_len == 0
+        || d_model == 0
+        || n_heads == 0
+        || d_model % n_heads != 0
+        || q_in.len() < q_len * d_model
+        || kv_in.len() < kv_len * d_model
+    {
+        return Err(WhisperError::InvalidTensorShape);
+    }
     if !mha.is_complete() {
         return Err(WhisperError::MissingTensor);
     }
@@ -2094,7 +2143,7 @@ mod tests {
         out.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
         out.extend_from_slice(&3u32.to_le_bytes()); // version 3
         out.extend_from_slice(&5u64.to_le_bytes()); // 5 tensors
-        out.extend_from_slice(&6u64.to_le_bytes()); // 6 KV pairs
+        out.extend_from_slice(&7u64.to_le_bytes()); // 7 KV pairs
 
         // 1. general.architecture = "whisper"
         push_str(&mut out, "general.architecture");
@@ -2115,6 +2164,15 @@ mod tests {
         push_str(&mut out, "whisper.encoder.embedding_length");
         out.extend_from_slice(&4u32.to_le_bytes());
         out.extend_from_slice(&(dim as u32).to_le_bytes());
+
+        // 4b. whisper.attention.head_count = 2. WHY the fixture states it: the
+        // attention step divides the residual width by the head count, so a file
+        // that omits the key reaches a division by zero with a shape the probe has
+        // already accepted. The fixture carries it because the real format does,
+        // and the count has to divide `dim`.
+        push_str(&mut out, "whisper.attention.head_count");
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&2u32.to_le_bytes());
 
         // 5. whisper.mel_bins = 80
         push_str(&mut out, "whisper.mel_bins");
@@ -2286,7 +2344,86 @@ mod tests {
         assert_eq!(&out[..len], b"hello");
     }
 
-    fn make_identity_matrix(d: usize, scale: f32) -> alloc::vec::Vec<f32> {
+    /// Rewrites the `whisper.attention.head_count` value in a built fixture.
+///
+/// WHY the value is patched rather than a fixture rebuilt per case: the refusal
+/// under test is about one number, and a fixture that could omit the key, state a
+/// count the residual width does not divide, and state a count wider than the
+/// width is three fixtures where one byte patch over a known offset is exact.
+fn patch_head_count(gguf: &mut [u8], value: u32) {
+    let key = b"whisper.attention.head_count";
+    let at = gguf
+        .windows(key.len())
+        .position(|window| window == key)
+        .expect("the fixture states a head count");
+    // After the key: its u64 length is before it, its u32 type and u32 value
+    // follow it.
+    let value_at = at + key.len() + 4 /* GGML type word */;
+    gguf[value_at..value_at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+#[test]
+fn whisper_probe_refuses_a_head_count_the_residual_width_cannot_split() {
+    /// The attention step divides the residual width by the head count, so a file
+    /// that omits the key, states a count the width does not divide, or states a
+    /// count wider than the width reaches a division by zero with a shape the
+    /// probe has already accepted. It is refused here instead, by the rule the
+    /// in-memory `multi_head_attention` applies, so the two formulations cannot
+    /// disagree about the same file.
+    let base = build_synthetic_whisper_gguf(8, &["<pad>", "hello", "world"]);
+    // The fixture as built probes, so each case below is one changed number.
+    assert!(probe_whisper_gguf(&mut SliceReader::new(&base)).is_ok());
+
+    for bad in [0u32, 3, 9] {
+        let mut gguf = base.clone();
+        patch_head_count(&mut gguf, bad);
+        assert_eq!(
+            probe_whisper_gguf(&mut SliceReader::new(&gguf)).err(),
+            Some(WhisperError::InvalidMetadata),
+            "head_count = {bad} must be refused by the probe, not reached by the attention step"
+        );
+    }
+}
+
+#[test]
+fn whisper_mha_streamed_refuses_a_head_count_it_cannot_split() {
+    /// The probe is the gate that keeps a real artifact out of the division; this
+    /// is the belt under it. `mha_streamed` takes `n_heads` as an argument, so a
+    /// caller that computes it some other way would divide by zero on a service
+    /// where a panic is a dead daemon -- which is why the guard reads its
+    /// arguments before it looks at the tensors.
+    let gguf = build_synthetic_whisper_gguf(8, &["<pad>", "hello", "world"]);
+    let mut reader = SliceReader::new(&gguf);
+    let spec = probe_whisper_gguf(&mut reader).expect("probe synthetic whisper GGUF");
+    let d_model = spec.embedding_length as usize;
+    let mha = WhisperStreamedMha::EMPTY;
+
+    let seq_len = 1usize;
+    let x = alloc::vec![0.0f32; seq_len * d_model];
+    let mut out = alloc::vec![0.0f32; seq_len * d_model];
+    let mut scratch = alloc::vec![0.0f32; mha_scratch_len(seq_len, seq_len, d_model)];
+    for n_heads in [0usize, 3, 9] {
+        assert_eq!(
+            mha_streamed(
+                &mut reader,
+                &mha,
+                &x,
+                &x,
+                seq_len,
+                seq_len,
+                d_model,
+                n_heads,
+                false,
+                &mut out,
+                &mut scratch,
+            ),
+            Err(WhisperError::InvalidTensorShape),
+            "n_heads = {n_heads} must be refused before the head split, not divided by"
+        );
+    }
+}
+
+fn make_identity_matrix(d: usize, scale: f32) -> alloc::vec::Vec<f32> {
         let mut w = alloc::vec![0.0f32; d * d];
         for i in 0..d {
             w[i * d + i] = scale;
