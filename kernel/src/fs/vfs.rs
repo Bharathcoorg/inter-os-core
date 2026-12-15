@@ -4052,7 +4052,7 @@ pub fn read_file_for_task(
         // buffer is sized for.
         let meta_len = self.encode_metadata_snapshot(
             &mut plain[COMMIT_HEADER_LEN..COMMIT_HEADER_LEN + METADATA_SNAPSHOT_LIMIT],
-        );
+        )?;
         let data_start = COMMIT_HEADER_LEN + meta_len;
         let data_len = self.encode_data_snapshot_with(
             &mut plain[data_start..data_start + DATA_SNAPSHOT_LIMIT],
@@ -4260,8 +4260,14 @@ pub fn read_file_for_task(
     /// and opaque backing-store name. Retired and revoked generations are not
     /// encoded: no descriptor survives a reboot, and a revoked path must not be
     /// resurrected by a later restore.
-    fn encode_metadata_snapshot(&self, buf: &mut [u8]) -> usize {
-        if buf.len() < 14 { return 0; }
+    ///
+    /// WHY an artifact envelope that does not fit fails the encoding: the same
+    /// inode is also written as an ordinary record, so a skipped envelope would
+    /// restore as an ordinary file with no immutable identity. The commit has to
+    /// fail instead, because a model path that exists without its publication
+    /// is a path the device cannot honour.
+    fn encode_metadata_snapshot(&self, buf: &mut [u8]) -> Result<usize, FsError> {
+        if buf.len() < 14 { return Err(FsError::TableFull); }
         buf[..4].copy_from_slice(b"IVM3");
         let mut pos = 14usize;
         let mut count = 0u16;
@@ -4309,9 +4315,15 @@ pub fn read_file_for_task(
             if path.len() > 255
                 || backing.len() > 255
                 || !backing.starts_with(ARTIFACT_SPILL_PREFIX.as_bytes())
-                || pos + 8 + 1 + 1 + 8 + 8 + 32 + 2 + backing.len() + 2 + path.len() > buf.len()
             {
-                continue;
+                // WHY the encoding fails here: an artifact whose envelope
+                // cannot be written would be restored as an ordinary file, and
+                // the path would exist without the immutable identity that
+                // makes it a publication.
+                return Err(FsError::IntegrityViolation);
+            }
+            if pos + 8 + 1 + 1 + 8 + 8 + 32 + 2 + backing.len() + 2 + path.len() > buf.len() {
+                return Err(FsError::TableFull);
             }
             buf[pos..pos + 8].copy_from_slice(&inode.id.0.to_le_bytes()); pos += 8;
             // Record kind 4 identifies the artifact envelope. The lifecycle
@@ -4331,7 +4343,7 @@ pub fn read_file_for_task(
         }
         buf[4..6].copy_from_slice(&count.to_le_bytes());
         buf[6..14].copy_from_slice(&self.next_artifact_generation.to_le_bytes());
-        pos
+        Ok(pos)
     }
 
     /// Loads and validates the combined commit container.
@@ -4592,6 +4604,21 @@ pub fn read_file_for_task(
         }
     }
 
+    /// Removes the ordinary file that stood where a refused artifact record
+    /// named a publication.
+    ///
+    /// WHY the path goes and not just the identity: the durable record says
+    /// this path is an immutable publication, and a file that is not that
+    /// publication must not stand at the path a caller will open.
+    fn remove_unrestored_artifact_path(&mut self, path: &str) {
+        if !is_model_artifact_path(path) {
+            return;
+        }
+        if let Some(inode_id) = self.path_to_inode.remove(path) {
+            self.inodes.remove(&inode_id);
+        }
+    }
+
     /// Restores one published artifact record and binds it to its opaque
     /// backing payload.
     ///
@@ -4599,6 +4626,11 @@ pub fn read_file_for_task(
     /// that names bytes the device does not hold is not an artifact, and
     /// publishing the path anyway would let a loader mistake an empty file for
     /// the model the durable record named.
+    ///
+    /// WHY a refused record takes the path with it: the same path was also
+    /// written as an ordinary record, and an ordinary file standing where the
+    /// durable record names an immutable publication is a path the device would
+    /// present as present and cannot honour.
     fn restore_artifact_record(
         &mut self,
         id: InodeId,
@@ -4617,17 +4649,20 @@ pub fn read_file_for_task(
             || !backing.starts_with(ARTIFACT_SPILL_PREFIX)
         {
             crate::serial_println!("[VFS RESTORE] an artifact record is not a published model artifact; it was refused.");
+            self.remove_unrestored_artifact_path(path);
             return;
         }
         let backing_len = match (self.spill.file_len)(backing) {
             Some(length) => length,
             None => {
                 crate::serial_println!("[VFS RESTORE] {} names a backing payload the device does not hold; it was not restored.", path);
+                self.remove_unrestored_artifact_path(path);
                 return;
             }
         };
         if backing_len != size {
             crate::serial_println!("[VFS RESTORE] {} names a backing payload of the wrong length; it was not restored.", path);
+            self.remove_unrestored_artifact_path(path);
             return;
         }
         let measured = self.hash_block_store_payload(backing, size);
@@ -4642,6 +4677,7 @@ pub fn read_file_for_task(
         );
         if !digest_matches {
             crate::serial_println!("[VFS RESTORE] {} does not name the payload its durable digest records; it was not restored.", path);
+            self.remove_unrestored_artifact_path(path);
             return;
         }
         let parent = parent_path(path);
@@ -6124,7 +6160,7 @@ mod tests {
         source.create_file("/storage/downloads/file.bin", payload, false);
 
         let mut metadata = alloc::vec![0u8; METADATA_SNAPSHOT_LIMIT];
-        let metadata_len = source.encode_metadata_snapshot(&mut metadata);
+        let metadata_len = source.encode_metadata_snapshot(&mut metadata).expect("the metadata snapshot encodes");
         let mut data = alloc::vec![0u8; DATA_SNAPSHOT_LIMIT];
         let data_len = source.encode_data_snapshot(&mut data);
         assert_eq!(&metadata[..4], b"IVM3");
@@ -7152,7 +7188,7 @@ mod tests {
         source.mkdir("/storage/music");
         source.create_file("/storage/music/ambient_chill.wav", &[], false);
         let mut metadata = alloc::vec![0u8; METADATA_SNAPSHOT_LIMIT];
-        let metadata_len = source.encode_metadata_snapshot(&mut metadata);
+        let metadata_len = source.encode_metadata_snapshot(&mut metadata).expect("the metadata snapshot encodes");
 
         restored.decode_metadata_snapshot(&metadata[..metadata_len], metadata_len, 3);
         let inode_id = restored.lookup("/storage/music/ambient_chill.wav").expect("seed path survives metadata restore");
@@ -7189,7 +7225,7 @@ mod tests {
         source.mkdir("/storage");
         source.create_file("/storage/other.bin", b"other", false);
         let mut metadata = alloc::vec![0u8; METADATA_SNAPSHOT_LIMIT];
-        let metadata_len = source.encode_metadata_snapshot(&mut metadata);
+        let metadata_len = source.encode_metadata_snapshot(&mut metadata).expect("the metadata snapshot encodes");
 
         restored.decode_metadata_snapshot(&metadata[..metadata_len], metadata_len, 3);
         let keep_after = restored.lookup("/storage/keep.bin").expect("existing path must survive");
@@ -7211,7 +7247,7 @@ mod tests {
         source.create_file("/user/profile.bin", b"profile bytes", false);
 
         let mut metadata = alloc::vec![0u8; METADATA_SNAPSHOT_LIMIT];
-        let metadata_len = source.encode_metadata_snapshot(&mut metadata);
+        let metadata_len = source.encode_metadata_snapshot(&mut metadata).expect("the metadata snapshot encodes");
         let mut data = alloc::vec![0u8; DATA_SNAPSHOT_LIMIT];
         let data_len = source.encode_data_snapshot(&mut data);
 
@@ -7995,7 +8031,7 @@ mod tests {
 
         // Encode metadata snapshot and verify recovery
         let mut meta_buf = alloc::vec![0u8; METADATA_SNAPSHOT_LIMIT];
-        let meta_len = vfs.encode_metadata_snapshot(&mut meta_buf);
+        let meta_len = vfs.encode_metadata_snapshot(&mut meta_buf).expect("the metadata snapshot encodes");
         assert!(meta_len > 0, "metadata snapshot must encode");
 
         let mut restored = Vfs::new();
@@ -9241,6 +9277,70 @@ mod tests {
         Ok(bytes)
     }
 
+    /// A published artifact whose envelope cannot be written fails the commit.
+    ///
+    /// WHY this case: the same inode is also written as an ordinary record, so
+    /// a skipped envelope would restore as an ordinary file with no immutable
+    /// identity. The commit has to fail instead.
+    #[test]
+    fn an_artifact_envelope_that_does_not_fit_fails_the_metadata_encoding() {
+        let mut vfs = artifact_test_vfs();
+        let (task_id, _leader) = crate::task::process::OwnedLeader::fresh();
+        let caps = artifact_lifecycle_caps(task_id, 828_000);
+        let staging = "/data/models/.staging/envelope-fits.gguf";
+        let target = "/data/models/envelope-fits.gguf";
+        let payload = b"envelope-fits-model";
+
+        let candidate = stage_artifact_candidate(&mut vfs, task_id, &caps, staging, payload);
+        publish_artifact_candidate(&mut vfs, task_id, &caps, candidate, target, payload);
+
+        // A window too small for the envelope must fail the encoding rather
+        // than drop the envelope and keep the ordinary record.
+        let mut narrow = alloc::vec![0u8; 64];
+        assert!(
+            vfs.encode_metadata_snapshot(&mut narrow).is_err(),
+            "an artifact envelope that did not fit was skipped instead of failing the commit"
+        );
+    }
+
+    /// A refused artifact restore takes the ordinary file with it.
+    ///
+    /// WHY this case: the durable record names an immutable publication, and an
+    /// ordinary file standing at that path is a path the device would present
+    /// as present and cannot honour.
+    #[test]
+    fn a_refused_artifact_restore_removes_the_ordinary_file_at_the_path() {
+        fn no_backing(_name: &str) -> Option<u64> {
+            None
+        }
+
+        let mut vfs = artifact_test_vfs();
+        let (task_id, _leader) = crate::task::process::OwnedLeader::fresh();
+        let caps = artifact_lifecycle_caps(task_id, 828_100);
+        let staging = "/data/models/.staging/refused-restore.gguf";
+        let target = "/data/models/refused-restore.gguf";
+        let payload = b"refused-restore-model";
+
+        let candidate = stage_artifact_candidate(&mut vfs, task_id, &caps, staging, payload);
+        publish_artifact_candidate(&mut vfs, task_id, &caps, candidate, target, payload);
+
+        let mut metadata = alloc::vec![0u8; METADATA_SNAPSHOT_LIMIT];
+        let metadata_len = vfs
+            .encode_metadata_snapshot(&mut metadata)
+            .expect("the metadata snapshot encodes");
+
+        // A device that holds no backing payload cannot restore the artifact,
+        // and the path must not survive as an ordinary file.
+        let mut store = memory_store();
+        store.file_len = no_backing;
+        let mut restored = Vfs::with_spill_store(store);
+        restored.decode_metadata_snapshot(&metadata[..metadata_len], metadata_len, 3);
+        assert!(
+            restored.lookup(target).is_none(),
+            "the ordinary file survived a refused artifact restore"
+        );
+    }
+
     #[test]
     fn published_artifact_rejects_every_ordinary_mutation_path() {
         let mut vfs = artifact_test_vfs();
@@ -9506,7 +9606,7 @@ mod tests {
         // The durable metadata names one public inode, not both the ordinary
         // file and the publication that replaced it.
         let mut metadata = alloc::vec![0u8; METADATA_SNAPSHOT_LIMIT];
-        let metadata_len = vfs.encode_metadata_snapshot(&mut metadata);
+        let metadata_len = vfs.encode_metadata_snapshot(&mut metadata).expect("the metadata snapshot encodes");
         let mut restored = Vfs::with_spill_store(memory_store());
         restored.decode_metadata_snapshot(&metadata[..metadata_len], metadata_len, 3);
         let restored_id = restored.lookup(target).expect("the published path is restored");
@@ -9577,7 +9677,7 @@ mod tests {
 
         // The durable metadata does not resurrect the removed path.
         let mut metadata = alloc::vec![0u8; METADATA_SNAPSHOT_LIMIT];
-        let metadata_len = vfs.encode_metadata_snapshot(&mut metadata);
+        let metadata_len = vfs.encode_metadata_snapshot(&mut metadata).expect("the metadata snapshot encodes");
         let mut restored = Vfs::with_spill_store(memory_store());
         restored.decode_metadata_snapshot(&metadata[..metadata_len], metadata_len, 3);
         assert_eq!(restored.lookup(target), None);
@@ -9721,7 +9821,7 @@ mod tests {
             .expect("open the published artifact");
 
         let mut metadata = alloc::vec![0u8; METADATA_SNAPSHOT_LIMIT];
-        let metadata_len = vfs.encode_metadata_snapshot(&mut metadata);
+        let metadata_len = vfs.encode_metadata_snapshot(&mut metadata).expect("the metadata snapshot encodes");
         assert!(metadata_len >= 14);
         assert_eq!(&metadata[..4], b"IVM3");
 
@@ -9763,7 +9863,7 @@ mod tests {
         )
         .expect("revoke the published artifact");
         let mut revoked_metadata = alloc::vec![0u8; METADATA_SNAPSHOT_LIMIT];
-        let revoked_len = vfs.encode_metadata_snapshot(&mut revoked_metadata);
+        let revoked_len = vfs.encode_metadata_snapshot(&mut revoked_metadata).expect("the metadata snapshot encodes");
         let mut after_revoke = Vfs::with_spill_store(memory_store());
         after_revoke.decode_metadata_snapshot(
             &revoked_metadata[..revoked_len],
