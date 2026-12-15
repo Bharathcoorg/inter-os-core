@@ -4,9 +4,15 @@
 //! Android Compatibility Runtime & Zone 4 Isolation
 //!
 //! Provides APK parsing, security auditing, intent/Binder mediation, sandbox metadata,
-//! and a bounded Dalvik interpreter for the implemented opcode/API subset. The current
-//! interpreter is kernel-mediated; this module is not a full Android framework/ART port
-//! and does not yet provide a separate Ring-3 Android app process for arbitrary APKs.
+//! and a bounded Dalvik interpreter for the implemented opcode/API subset. This module
+//! holds the kernel-side pieces of that path -- spawning an Android application as an
+//! isolated ring-3 process, the W^X enforcement on any native library, and the JNI
+//! pointer validation that a ring-3 caller must not bypass.
+//!
+//! It is not a full Android framework/ART port, and the bounded interpreter itself
+//! lives in `crates/interos-acr` where the Ring-3 application process runs
+//! (`userspace/system-service`: `run_acr` / `run_acr_app_runtime`). This module does
+//! not execute Dalvik bytecode itself.
 pub use interos_android_shared;
 pub mod apk;
 pub mod binder;
