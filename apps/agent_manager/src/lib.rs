@@ -2866,7 +2866,7 @@ fn parse_u64_ascii(s: &[u8]) -> Option<u64> {
 /// no lock and no heap. The release/acquire pair is what makes the bytes of
 /// the identifier visible to whoever takes the command.
 struct StashedModelCommand {
-    ready: core::sync::atomic::AtomicBool,
+    filled: core::sync::atomic::AtomicBool,
     verb: core::sync::atomic::AtomicU8,
     id_len: core::sync::atomic::AtomicU8,
     id: [core::sync::atomic::AtomicU8; interos_std::ai::MODEL_REQUEST_ID_BYTES],
@@ -2875,7 +2875,7 @@ struct StashedModelCommand {
 impl StashedModelCommand {
     const fn new() -> Self {
         Self {
-            ready: core::sync::atomic::AtomicBool::new(false),
+            filled: core::sync::atomic::AtomicBool::new(false),
             verb: core::sync::atomic::AtomicU8::new(0),
             id_len: core::sync::atomic::AtomicU8::new(0),
             id: [const { core::sync::atomic::AtomicU8::new(0) }; interos_std::ai::MODEL_REQUEST_ID_BYTES],
@@ -2890,13 +2890,13 @@ impl StashedModelCommand {
         self.id_len
             .store(command.id_len, core::sync::atomic::Ordering::Relaxed);
         self.verb.store(command.verb, core::sync::atomic::Ordering::Relaxed);
-        self.ready
+        self.filled
             .store(true, core::sync::atomic::Ordering::Release);
     }
 
     fn take(&self) -> Option<interos_std::ai::ModelCommand> {
         use core::sync::atomic::Ordering;
-        if !self.ready.load(Ordering::Acquire) {
+        if !self.filled.load(Ordering::Acquire) {
             return None;
         }
         let id_len = self.id_len.load(Ordering::Relaxed) as usize;
@@ -2909,7 +2909,7 @@ impl StashedModelCommand {
         for index in 0..len {
             command.id[index] = self.id[index].load(Ordering::Relaxed);
         }
-        self.ready.store(false, Ordering::Release);
+        self.filled.store(false, Ordering::Release);
         Some(command)
     }
 }
@@ -4658,7 +4658,7 @@ mod tests {
         // the platform's model command, and a command that a reader dropped
         // would leave the platform waiting for an answer that never comes.
         let mut wire = [0u8; 64];
-        let command = interos_std::ai::ModelCommand::for_id(2, "kokoro-82m").expect("a command is built");
+        let command = interos_std::ai::ModelCommand::for_id(2, "example-model").expect("a command is built");
         let len = command.to_bytes(&mut wire);
         assert!(stash_model_command(
             interos_std::ai::MSG_TYPE_MODEL_COMMAND,
@@ -4666,7 +4666,7 @@ mod tests {
         ));
         let taken = take_stashed_model_command().expect("the command is kept");
         assert_eq!(taken.verb, 2);
-        assert_eq!(taken.id_str(), "kokoro-82m");
+        assert_eq!(taken.id_str(), "example-model");
         assert!(take_stashed_model_command().is_none(), "the slot holds one command");
     }
 

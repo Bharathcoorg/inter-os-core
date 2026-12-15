@@ -152,12 +152,12 @@ does not mint them to that application.
 
 | SDK entry point | Capability checked by the kernel | Evidence |
 | --- | --- | --- |
-| `service_list` | `system.control` | `apps/agent_manager/src/lib.rs:2218` |
-| `ipc_send` | `ai.inference`, `ai.resource_discovery`, `ipc.send`, `search.service` | `apps/agent_manager/src/lib.rs:2929` |
+| `service_list` | `system.control` | `apps/agent_manager/src/lib.rs:2242` |
+| `ipc_send` | `ai.inference`, `ai.resource_discovery`, `ipc.send`, `search.service` | `apps/agent_manager/src/lib.rs:2953` |
 | `receive_any` | `ipc.receive` | `apps/agent_manager/src/main.rs:2068` |
-| `settings_get` | `fs.read`, `fs.write` | `apps/agent_manager/src/lib.rs:2992` |
-| `rtc_get_time` | `rtc.read` | `apps/agent_manager/src/lib.rs:3065` |
-| `storage_query` | `fs.read`, `storage.raw_block` | `apps/agent_manager/src/lib.rs:3077` |
+| `settings_get` | `fs.read`, `fs.write` | `apps/agent_manager/src/lib.rs:3016` |
+| `rtc_get_time` | `rtc.read` | `apps/agent_manager/src/lib.rs:3089` |
+| `storage_query` | `fs.read`, `storage.raw_block` | `apps/agent_manager/src/lib.rs:3101` |
 | `shm_pipe_receive` | `shm.consumer` | `apps/agent_manager/src/main.rs:917` |
 | `log` | `serial.output` | `apps/agent_manager/src/main.rs:1531` |
 | `package_install` | `fs.read`, `fs.write` | `apps/agent_manager/src/main.rs:1716` |

@@ -223,7 +223,16 @@ def test_agent_manager_reads_the_complete_publication_registry_record():
     catalogue = read(ROOT / "userspace" / "system-service" / "src" / "catalogue.rs")
     assert "pub const MAX_RECORD_BYTES: usize = 8192;" in registry
     assert "pub const MAX_STATE_BYTES: usize = 8192;" in catalogue
-    assert "pub const MAX_MODELS: usize = 16;" in registry
+    # WHY the reader holds as many models as the catalogue can name: a reader
+    # narrower than the publisher would omit a model the device really holds.
+    assert "pub const MAX_MODELS: usize = 32;" in registry
+    assert "pub const MAX_MODELS: usize = 32;" in catalogue
+    # WHY a record that still does not fit is refused and not cut: a list that
+    # holds fewer models than the device has makes the screen's absence claim
+    # false.
+    parse = function_body(registry, "pub fn parse(bytes: &[u8]) -> Self")
+    assert "registry.status = RegistryStatus::Refused;" in parse
+    assert "if registry.count >= MAX_MODELS {" in parse
 
 
 def test_agent_manager_provider_state_requires_a_kernel_publication():
