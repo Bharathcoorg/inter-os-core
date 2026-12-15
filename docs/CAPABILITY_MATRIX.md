@@ -146,27 +146,28 @@ does not mint them to that application.
 
 ## `agent_manager`
 
-**Declared** (`apps/agent_manager/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_CONTENT_INDEX`, `CAP_SHM_CONSUMER`, `CAP_FILESYSTEM_WRITE`, `CAP_IPC_SEND`, `CAP_REALTIME_CLOCK`, `CAP_STORAGE_RAW`, `CAP_SURFACE_CREATE`, `CAP_SYSTEM_CONTROL`, `CAP_TIMER`, `CAP_AI_INFERENCE`, `CAP_SEARCH_SERVICE`
+**Declared** (`apps/agent_manager/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_CONTENT_INDEX`, `CAP_SHM_CONSUMER`, `CAP_FILESYSTEM_WRITE`, `CAP_IPC_SEND`, `CAP_IPC_RECEIVE`, `CAP_REALTIME_CLOCK`, `CAP_STORAGE_RAW`, `CAP_SURFACE_CREATE`, `CAP_SYSTEM_CONTROL`, `CAP_TIMER`, `CAP_AI_INFERENCE`, `CAP_AI_RESOURCE_DISCOVERY`, `CAP_SEARCH_SERVICE`
 
 **Exercised at runtime**:
 
 | SDK entry point | Capability checked by the kernel | Evidence |
 | --- | --- | --- |
-| `service_list` | `system.control` | `apps/agent_manager/src/lib.rs:2172` |
-| `ipc_send` | `ai.inference`, `ipc.send`, `search.service` | `apps/agent_manager/src/lib.rs:2798` |
-| `settings_get` | `fs.read`, `fs.write` | `apps/agent_manager/src/lib.rs:2855` |
-| `rtc_get_time` | `rtc.read` | `apps/agent_manager/src/lib.rs:2928` |
-| `storage_query` | `fs.read`, `storage.raw_block` | `apps/agent_manager/src/lib.rs:2940` |
-| `shm_pipe_receive` | `shm.consumer` | `apps/agent_manager/src/main.rs:916` |
-| `log` | `serial.output` | `apps/agent_manager/src/main.rs:1512` |
-| `package_install` | `fs.read`, `fs.write` | `apps/agent_manager/src/main.rs:1697` |
-| `get_ticks` | `timer.tick` | `apps/agent_manager/src/main.rs:1775` |
-| `event_poll` | `event.poll` | `apps/agent_manager/src/main.rs:1805` |
-| `package_uninstall` | `fs.write` | `apps/agent_manager/src/main.rs:2506` |
-| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/agent_manager/src/main.rs:6521` |
-| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/agent_manager/src/main.rs:6534` |
-| `input_event_poll` | `event.poll` | `apps/agent_manager/src/main.rs:6565` |
-| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/agent_manager/src/main.rs:6613` |
+| `service_list` | `system.control` | `apps/agent_manager/src/lib.rs:2218` |
+| `ipc_send` | `ai.inference`, `ai.resource_discovery`, `ipc.send`, `search.service` | `apps/agent_manager/src/lib.rs:2844` |
+| `receive_any` | `ipc.receive` | `apps/agent_manager/src/main.rs:2044` |
+| `settings_get` | `fs.read`, `fs.write` | `apps/agent_manager/src/lib.rs:2901` |
+| `rtc_get_time` | `rtc.read` | `apps/agent_manager/src/lib.rs:2974` |
+| `storage_query` | `fs.read`, `storage.raw_block` | `apps/agent_manager/src/lib.rs:2986` |
+| `shm_pipe_receive` | `shm.consumer` | `apps/agent_manager/src/main.rs:917` |
+| `log` | `serial.output` | `apps/agent_manager/src/main.rs:1513` |
+| `package_install` | `fs.read`, `fs.write` | `apps/agent_manager/src/main.rs:1698` |
+| `get_ticks` | `timer.tick` | `apps/agent_manager/src/main.rs:1776` |
+| `event_poll` | `event.poll` | `apps/agent_manager/src/main.rs:1806` |
+| `package_uninstall` | `fs.write` | `apps/agent_manager/src/main.rs:2513` |
+| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/agent_manager/src/main.rs:6528` |
+| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/agent_manager/src/main.rs:6541` |
+| `input_event_poll` | `event.poll` | `apps/agent_manager/src/main.rs:6572` |
+| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/agent_manager/src/main.rs:6620` |
 
 **Declared but not exercised**: `CAP_CONTENT_INDEX`
 

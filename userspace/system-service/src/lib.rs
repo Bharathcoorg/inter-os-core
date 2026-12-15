@@ -28,6 +28,7 @@ static HEAP: interos_std::heap::InterOsHeap = interos_std::heap::InterOsHeap::ne
 
 use interos_std as std;
 
+pub mod artifact_lifecycle;
 pub mod embedding;
 pub mod backend;
 pub mod catalogue;
@@ -604,69 +605,147 @@ pub fn run_update_agent() -> ! {
     }
 }
 
-/// How many bytes of a model file an install moves per filesystem call.
-///
-/// WHY the copy steps rather than taking the whole file at once: the kernel's
-/// per-call ceiling is far below a model file, and a copy that stopped at that
-/// ceiling would report a fragment as a whole model.
-const INSTALL_CHUNK_BYTES: usize = 2048;
-
-/// Moves the model file the device already holds as a document into the model
-/// namespace, and reports the bytes that reached the device.
+/// Publishes the model file the device already holds as a document into the
+/// platform's local model slot.
 ///
 /// WHY this service does the copy: `aid` is the service a model's words reach
 /// and it is given the filesystem read-only, so an install that widened that
 /// authority would put a write door in front of everything the model is fed.
 /// The storage service is the one service the platform grants filesystem write
-/// to, and it holds no IPC send authority, so it can neither be told an
-/// arbitrary path nor answer anyone -- which is what keeps this operation to
-/// moving one named file out of the person's own documents.
+/// and model-artifact lifecycle authority to, and it holds no IPC send
+/// authority, so it can neither be told an arbitrary path nor answer anyone.
 ///
-/// WHY nothing is reported as installed unless the whole file moved: the record
-/// the model loader reads is a length, and a length that stops part-way through
-/// a copy claims bytes the device never received.
+/// WHY the copy goes through staging: a direct write to the final path would
+/// leave ordinary mutable bytes at a name the platform later treats as an
+/// immutable publication. Staging first lets the kernel hash the complete
+/// candidate and publish it in one durable transaction.
 pub fn install_local_model() -> Option<u64> {
     let mut source = [0u8; 96];
-    let (path_len, stated_size) = gguf::find_installable_model(&mut source)?;
-    let Ok(path) = core::str::from_utf8(&source[..path_len]) else {
-        return None;
-    };
-    let Ok(source_fd) = std::fs_open(path, std::FS_READ) else {
-        return None;
-    };
-    let Ok(target_fd) = std::fs_open(gguf::PATH_LOCAL_MODEL_DATA, std::FS_WRITE) else {
-        let _ = std::fs_close(source_fd);
-        let _ = std::log("[storaged] the model namespace would not open for writing.");
-        return None;
-    };
-
-    let mut copied = 0u64;
-    loop {
-        let mut chunk = [0u8; INSTALL_CHUNK_BYTES];
-        let read = match std::fs_read(source_fd, &mut chunk) {
-            Ok(n) => n,
-            Err(_) => break,
+    if let Some((path_len, stated_size)) = gguf::find_installable_model(&mut source) {
+        let path = core::str::from_utf8(&source[..path_len]).ok()?;
+        return match artifact_lifecycle::publish_source(
+            path,
+            gguf::PATH_LOCAL_MODEL_DATA,
+            if stated_size == 0 { None } else { Some(stated_size) },
+            None,
+        ) {
+            Ok(published) => Some(published.size),
+            Err(_) => None,
         };
-        if read == 0 {
-            break;
-        }
-        match std::fs_write(target_fd, &chunk[..read]) {
-            Ok(written) if written == read => copied += written as u64,
-            _ => break,
-        }
     }
-    let _ = std::fs_close(source_fd);
-    // WHY the close is where the file becomes visible: the record naming a
-    // device-held payload carries no bytes of its own, and the snapshot that
-    // publishes it is written as the descriptor closes.
-    let _ = std::fs_close(target_fd);
 
-    if copied == 0 || copied < stated_size {
-        let _ = std::log("[storaged] the install stopped part-way through the copy.");
-        return None;
+    // There is no document in the import trees. The local slot may still hold
+    // a legacy ordinary file from an older device; publishing that file is the
+    // only honest adoption available. An already-published slot needs no new
+    // generation, but it still needs the registry refresh the caller performs.
+    if let Some(current) = artifact_lifecycle::observe_published(gguf::PATH_LOCAL_MODEL_DATA) {
+        return Some(current.size);
     }
-    let _ = std::log("[storaged] installed the model file the device holds.");
-    Some(copied)
+    match artifact_lifecycle::publish_source(
+        gguf::PATH_LOCAL_MODEL_DATA,
+        gguf::PATH_LOCAL_MODEL_DATA,
+        None,
+        None,
+    ) {
+        Ok(published) => Some(published.size),
+        Err(_) => None,
+    }
+}
+
+/// Publishes one candidate only when its measured bytes are the catalogue's.
+///
+/// The candidate is hashed while it is copied into private staging. The
+/// publication syscall is reached only after that digest and length match, so
+/// a wrong import is discarded without ever becoming a public generation.
+fn publish_catalogue_candidate(entry: &catalogue::ModelEntry, source: &str) -> bool {
+    artifact_lifecycle::publish_source(
+        source,
+        entry.device_path_str(),
+        Some(entry.size_bytes),
+        Some(entry.digest),
+    )
+    .is_ok()
+}
+
+/// Publishes the catalogue's named model from bytes already on the device.
+///
+/// WHY the catalogue digest and size are mandatory: the request names a model,
+/// not a path, and the only bytes that may become that model's publication are
+/// the bytes the catalogue measured and described.
+///
+/// WHY the fixed import trees are searched: an imported model can arrive in
+/// the person's download or incoming directory before it occupies the
+/// catalogue's final path. Every candidate is hashed while it is staged;
+/// matching a length alone never publishes bytes.
+pub fn install_catalogue_model(model_id: &[u8]) -> bool {
+    let id = match core::str::from_utf8(model_id) {
+        Ok(id) if !id.is_empty() => id,
+        _ => return false,
+    };
+    let mut entries = [catalogue::ModelEntry::EMPTY; catalogue::MAX_MODELS];
+    let count = catalogue::load(&mut entries);
+    let Some(entry) = entries[..count].iter().find(|entry| entry.id_str() == id) else {
+        let _ = std::log("[storaged] the install named a model the catalogue does not hold.");
+        return false;
+    };
+    let path = entry.device_path_str();
+    if !artifact_lifecycle::is_model_artifact_target(path) {
+        let _ = std::log("[storaged] the catalogue named a path outside the model trees; the install was refused.");
+        return false;
+    }
+    if let Some(current) = artifact_lifecycle::observe_published(path) {
+        if current.size == entry.size_bytes && current.payload_id == entry.digest {
+            return true;
+        }
+    } else if publish_catalogue_candidate(entry, path) {
+        // The final path is one candidate when it is still an ordinary legacy
+        // file. A published mismatch already has a measured digest and is not
+        // hashed a second time; only an import can replace it.
+        return true;
+    }
+
+    let mut listing = [0u8; 512];
+    for tree in gguf::MODEL_SOURCE_TREES {
+        let Ok(read) = std::fs_list(tree, &mut listing) else {
+            continue;
+        };
+        for line in listing[..read.min(listing.len())].split(|byte| *byte == b'\n') {
+            let mut fields = line.split(|byte| *byte == b'|');
+            let Some(name) = fields.next() else { continue };
+            let Some(size) = fields.next() else { continue };
+            if name.len() < 5
+                || name.contains(&b'/')
+                || name.contains(&b'\\')
+                || name.contains(&b'\0')
+                || !(name.ends_with(b".gguf") || name.ends_with(b".bin"))
+            {
+                continue;
+            }
+            let listed = core::str::from_utf8(size)
+                .ok()
+                .and_then(|text| text.parse::<u64>().ok());
+            if listed != Some(entry.size_bytes) {
+                continue;
+            }
+            let mut path_bytes = [0u8; 128];
+            let path_len = tree.len() + 1 + name.len();
+            if path_len > path_bytes.len() {
+                continue;
+            }
+            path_bytes[..tree.len()].copy_from_slice(tree.as_bytes());
+            path_bytes[tree.len()] = b'/';
+            path_bytes[tree.len() + 1..path_len].copy_from_slice(name);
+            let Ok(candidate) = core::str::from_utf8(&path_bytes[..path_len]) else {
+                continue;
+            };
+            if publish_catalogue_candidate(entry, candidate) {
+                return true;
+            }
+        }
+    }
+
+    let _ = std::log("[storaged] no imported bytes matched the catalogue; no publication was made.");
+    false
 }
 
 /// Removes the file the catalogue gave one named model.
@@ -676,9 +755,8 @@ pub fn install_local_model() -> Option<u64> {
 /// device. A request that could name a path could ask the storage service to
 /// remove any file it can write.
 ///
-/// WHY the namespace is checked as well: the catalogue is published data, and a
-/// catalogue that named a file outside the model trees would turn a removal
-/// request into a removal of something that is not a model.
+/// WHY the removal is a lifecycle operation: an ordinary unlink would leave
+/// retired generations readable and would not revoke the public publication.
 pub fn remove_catalogue_model(model_id: &[u8]) -> bool {
     let id = match core::str::from_utf8(model_id) {
         Ok(id) if !id.is_empty() => id,
@@ -693,17 +771,18 @@ pub fn remove_catalogue_model(model_id: &[u8]) -> bool {
             return false;
         }
     };
-    if !path.starts_with("/storage/models/") && !path.starts_with("/data/models/") {
+    if !artifact_lifecycle::is_model_artifact_target(path) {
         let _ = std::log("[storaged] the catalogue named a path outside the model trees; the removal was refused.");
         return false;
     }
-    match std::fs_unlink(path) {
+    match artifact_lifecycle::remove_target(path) {
         Ok(()) => {
-            let _ = std::log("[storaged] removed the model file the catalogue named.");
+            let _ = std::log("[storaged] revoked the model publication the catalogue named.");
             true
         }
+        Err(artifact_lifecycle::ArtifactError::NotPublished) => true,
         Err(_) => {
-            let _ = std::log("[storaged] the model file could not be removed.");
+            let _ = std::log("[storaged] the model publication could not be revoked.");
             false
         }
     }
@@ -844,15 +923,13 @@ pub fn publish_model_registry() {
             }
         }
     }
-    // WHY the bytes are not hashed here: the kernel keeps no digest for a
-    // payload whose bytes live on the device, so settling the state means
-    // reading the whole file. A 318 MiB model read through the device's own
-    // read path did not finish within six minutes of guest CPU time on the
-    // QEMU x86_64 profile, and a storage service that cannot answer its
-    // callers for that long is a service that has stopped serving. The bytes
-    // are hashed where they are already read: the inference service verifies
-    // an artifact against its manifest as it loads it
-    // (`backend.rs::verify_artifact`) and refuses a mismatch there.
+    // WHY ordinary bytes are not hashed here: a current kernel publication
+    // already carries the digest the kernel measured in its durable commit,
+    // so the registry can compare that identity without another full read. An
+    // ordinary device-held file has no publication identity, and hashing every
+    // such file at startup would make the storage service unavailable for
+    // minutes. The install route stages such a file and lets the kernel hash
+    // it in the publication transaction.
     let mut installed = 0usize;
     let mut refused = 0usize;
     let mut present = 0usize;
@@ -866,9 +943,9 @@ pub fn publish_model_registry() {
     }
     let _ = std::log("[storaged] model registry written: ");
     log_number("", count as u64, " model(s) described, ");
-    log_number("", installed as u64, " present with the catalogue's digest, ");
+    log_number("", installed as u64, " published with the catalogue's digest, ");
     log_number("", refused as u64, " refused by the platform, ");
-    log_number("", present as u64, " present but not hashed.");
+    log_number("", present as u64, " present without a current publication.");
     // WHY the unread count is said out loud: a catalogue entry this device
     // could not read is a model the registry does not list, and a model that
     // is not on the list is a model the screen cannot say is absent.
@@ -929,11 +1006,24 @@ pub fn run_storage() -> ! {
     let mut health = [0u8; 48];
     let mut request = [0u8; 64];
 
+    // WHY stale staging is swept before the registry is written: a power loss
+    // can leave a partial import candidate below `.staging`, but publication
+    // itself is one durable kernel transaction and leaves no partial final
+    // path. Releasing those candidates now keeps an interrupted import from
+    // becoming permanent device state.
+    artifact_lifecycle::cleanup_staging();
+
     // WHY the registry is written at startup: the record is what the host and
     // the apps read to learn which models this device holds, and a device that
     // only publishes it after the next install would have nothing to show for
     // the models it was given at build time.
     publish_model_registry();
+    // WHY the startup work reports again: the registry publication may include
+    // reading model headers and device-held metadata. If that work outlives one
+    // heartbeat interval, the kernel marks this worker failed while it is still
+    // running. The report after the completed work is the worker's direct
+    // evidence of life and revives the record.
+    let _ = std::service_heartbeat(3);
 
     loop {
         let _ = std::service_heartbeat(3);
@@ -953,6 +1043,15 @@ pub fn run_storage() -> ! {
                     // changed what the device holds, and a record that still
                     // describes the device as it was before the copy is a
                     // record about a device that no longer exists.
+                    publish_model_registry();
+                }
+                if msg_type == std::ai::MSG_TYPE_MODEL_INSTALL
+                    && std::service_peer_matches(std::ai::SERVICE_INFERENCE, sender)
+                {
+                    let _ = install_catalogue_model(&request[..len]);
+                    // WHY the registry is written again after a publication:
+                    // the kernel has changed which bytes are current, and the
+                    // record must describe the device that now exists.
                     publish_model_registry();
                 }
                 if msg_type == std::ai::MSG_TYPE_MODEL_UNINSTALL
@@ -2533,14 +2632,14 @@ fn installed_embedding_model_path() -> Option<&'static str> {
     gguf::probe_all_models().embedding.map(|(_header, path)| path)
 }
 
-/// What the device can say about the model file without reading it.
+/// What the device can say about the model file without hashing it again.
 ///
-/// WHY this is separate from the digest: the kernel keeps no SHA-256 for a
-/// payload whose bytes live on the device, so the stat record hands back a
-/// zero digest for the model file, and a zero digest names nothing. The
-/// inode, the length and the modification time are what the device can read
-/// cheaply, and they are what says "this file may have changed since the
-/// corpus was built".
+/// WHY this is separate from the digest: a kernel publication replaces the
+/// inode, so the inode already detects that the corpus belongs to an earlier
+/// generation. The length and modification time remain useful for an ordinary
+/// legacy file, which has no publication identity yet. Together they are the
+/// cheap detector that says "this corpus may have been built from another
+/// model".
 #[derive(Clone, Copy)]
 struct ModelFileObservation {
     inode: u64,
@@ -2571,50 +2670,12 @@ fn installed_embedding_model_observation(model_path: &str) -> Option<ModelFileOb
 /// reads and nothing else.
 const MODEL_DIGEST_WINDOW_BYTES: usize = 64 * 1024;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct VerifiedImmutableSeal {
-    path: alloc::string::String,
-    inode: u64,
-    size: u64,
-    mode: u16,
-    sha256: [u8; 32],
-}
-
-static VERIFIED_IMMUTABLE_SEALS: TicketSpinLock<alloc::vec::Vec<VerifiedImmutableSeal>> =
-    TicketSpinLock::new(alloc::vec::Vec::new());
-
 fn stat_model_path(path: &str) -> Option<std::FileStatRecord> {
     let mut buf = [0; std::FILE_STAT_BYTES];
     if std::fs_stat(path, &mut buf).ok()? != std::FILE_STAT_BYTES {
         return None;
     }
     std::FileStatRecord::parse(&buf)
-}
-
-fn record_verified_immutable_seal(path: &str, size: u64, sha256: [u8; 32]) {
-    let Some(st) = stat_model_path(path) else {
-        return;
-    };
-    if (st.file_type != 0 && st.file_type != 2)
-        || (st.mode & 0o222) != 0
-        || st.size != size
-        || (st.sha256 != [0; 32] && st.sha256 != sha256)
-    {
-        return;
-    }
-    let mut seals = VERIFIED_IMMUTABLE_SEALS.lock();
-    seals.retain(|s| s.path != path);
-    seals.push(VerifiedImmutableSeal {
-        path: alloc::string::String::from(path),
-        inode: st.inode,
-        size,
-        mode: st.mode,
-        sha256,
-    });
-}
-
-fn invalidate_verified_immutable_seal(path: &str) {
-    VERIFIED_IMMUTABLE_SEALS.lock().retain(|s| s.path != path);
 }
 
 /// The digest of the embedding model file's bytes, hashed by this service.
@@ -2624,15 +2685,17 @@ fn invalidate_verified_immutable_seal(path: &str) {
 /// one it holds cannot be compared with a query embedded by the other. The
 /// digest is what makes the two tellable apart.
 ///
-/// WHY the bytes are hashed here and not read from the stat record: the
-/// kernel keeps no digest for a file whose bytes live on the device, so the
-/// stat record's digest is zero for the model file, and an index that named
-/// zeroes would name nothing.
+/// WHY a current publication is read first: the kernel already measured that
+/// generation's digest in its durable publication transaction. An ordinary
+/// legacy file has no such identity, so its bytes are hashed directly.
 ///
-/// WHY this is expensive and only called when it has to be: hashing the
-/// installed 333 MB model costs one full pass over the file, which is a
+/// WHY the fallback is expensive and only called when it has to be: hashing
+/// the installed 333 MB model costs one full pass over the file, which is a
 /// price a corpus rebuild can pay and a query cannot.
 fn installed_embedding_model_digest(model_path: &str) -> Option<[u8; 32]> {
+    if let Some(published) = artifact_lifecycle::observe_published(model_path) {
+        return Some(published.payload_id);
+    }
     measure_model_file(model_path).map(|(_, digest)| digest)
 }
 
@@ -2685,58 +2748,71 @@ fn measure_open_model_file(path: &str, fd: u32) -> Option<(u64, [u8; 32])> {
     Some((before.size, digest))
 }
 
-/// Recheck the bytes of the actual opened descriptor against the explicit
-/// install decision. The registry lock is not held during filesystem reads.
-fn verified_open_model(path: &str, fd: u32) -> Option<(u64, [u8; 32])> {
+/// Rechecks the opened descriptor against the explicit install decision.
+///
+/// WHY the kernel identity is checked first: a published generation is
+/// immutable and the kernel measured its digest in the same durable commit
+/// that published it. The trust record names that exact generation, so a later
+/// publication cannot inherit the earlier decision merely because its bytes
+/// happen to match.
+///
+/// WHY the legacy hash path remains: a signed manifest may provision a model
+/// outside the lifecycle namespaces. Such a record carries generation zero and
+/// is still checked against the bytes read through this descriptor.
+fn verified_open_model(path: &str, fd: u32) -> Option<(u64, [u8; 32], u64)> {
     let expected = {
         let registry = PROVISIONED_MODELS.lock();
         if !registry.is_trusted(path) {
             return None;
         }
-        registry.expected_for(path)?
+        registry.expected_identity_for(path)?
     };
-    if let Some(before) = stat_model_path(path) {
-        let seal_match = (before.file_type == 0 || before.file_type == 2)
-            && (before.mode & 0o222) == 0
-            && VERIFIED_IMMUTABLE_SEALS.lock().iter().any(|seal| {
-                seal.path == path
-                    && seal.sha256 == expected.0
-                    && seal.size == expected.1
-                    && before.inode == seal.inode
-                    && before.size == seal.size
-                    && before.mode == seal.mode
-                    && (before.sha256 == [0; 32] || before.sha256 == seal.sha256)
-            });
-        if seal_match {
-            if let Some(after) = stat_model_path(path) {
-                let stat_stable = before.inode == after.inode
-                    && before.size == after.size
-                    && before.mtime == after.mtime
-                    && before.ctime == after.ctime
-                    && before.mode == after.mode
-                    && before.file_type == after.file_type
-                    && before.sha256 == after.sha256;
-                if stat_stable {
-                    let registry = PROVISIONED_MODELS.lock();
-                    if registry.is_trusted(path) && registry.expected_for(path) == Some(expected) {
-                        return Some((expected.1, expected.0));
-                    }
-                }
+    let (expected_digest, expected_size, expected_generation) = expected;
+
+    match std::fs_artifact_identity(fd) {
+        Ok(identity) => {
+            if identity.status != std::ARTIFACT_STATUS_PUBLISHED
+                || identity.generation != expected_generation
+                || identity.generation == 0
+                || identity.size != expected_size
+                || identity.payload_id != expected_digest
+            {
+                return None;
             }
+            if let Some(stat) = stat_model_path(path) {
+                if stat.inode != identity.inode
+                    || stat.size != identity.size
+                    || (stat.mode & 0o222) != 0
+                    || (stat.sha256 != [0; 32] && stat.sha256 != identity.payload_id)
+                {
+                    return None;
+                }
+            } else {
+                return None;
+            }
+            let registry = PROVISIONED_MODELS.lock();
+            if !registry.is_trusted(path)
+                || registry.expected_identity_for(path) != Some(expected)
+            {
+                return None;
+            }
+            drop(registry);
+            Some((identity.size, identity.payload_id, identity.generation))
         }
+        Err(_) if expected_generation == 0 => {
+            let observed = measure_open_model_file(path, fd)?;
+            let registry = PROVISIONED_MODELS.lock();
+            if !registry.is_trusted(path)
+                || registry.expected_identity_for(path) != Some(expected)
+                || observed != (expected_size, expected_digest)
+            {
+                return None;
+            }
+            drop(registry);
+            Some((observed.0, observed.1, 0))
+        }
+        Err(_) => None,
     }
-    invalidate_verified_immutable_seal(path);
-    let observed = measure_open_model_file(path, fd)?;
-    let registry = PROVISIONED_MODELS.lock();
-    if !registry.is_trusted(path)
-        || registry.expected_for(path) != Some(expected)
-        || observed != (expected.1, expected.0)
-    {
-        return None;
-    }
-    drop(registry);
-    record_verified_immutable_seal(path, observed.0, observed.1);
-    Some(observed)
 }
 
 /// Embeds a text with the device's own file-backed engine, and returns the
@@ -2770,6 +2846,10 @@ fn embed_text_for_search(path: &str, text: &[u8]) -> Option<[i8; rag::RAG_VECTOR
         Ok(report) => report,
         Err(FileEmbedError::Open) => {
             report_embedding_refusal("the model file could not be opened by this service");
+            return None;
+        }
+        Err(FileEmbedError::IdentityMismatch) => {
+            report_embedding_refusal("the model publication did not match its trust decision");
             return None;
         }
         Err(FileEmbedError::Config(error)) => {
@@ -3516,10 +3596,11 @@ fn handle_search_ipc(
     // WHY the file is compared by its inode, length and modification time
     // rather than by hashing it again: the installed model is 333 MB, and
     // hashing it on every query would cost a full pass over the file for an
-    // answer the corpus already carries. The digest in the index's identity
-    // is what the vectors came from -- it was taken when the corpus was
-    // built, and it is taken again on the rebuild this check asks for -- and
-    // these three are the detector that says the file may have changed since.
+    // answer the corpus already carries. A kernel replacement changes the
+    // inode, so the corpus is invalidated when the publication generation
+    // changes. The digest in the index's identity is what the vectors came
+    // from -- it was taken when the corpus was built, and it is taken again
+    // on the rebuild this check asks for.
     //
     // WHAT THE DETECTOR DOES NOT CATCH: a write that replaces the file's
     // bytes and restores its length and its modification time. The digest is
@@ -6289,56 +6370,87 @@ pub fn trust_installed_model(source: &str) -> bool {
     PROVISIONED_MODELS.lock().mark_trusted(source)
 }
 
-/// Provisions the model at `path` against its own observed bytes and grants it
-/// the user's trust.
+/// Grants the user's trust to the current kernel publication at `path`.
 ///
-/// WHY the install is the user's trust decision: the person asked for this file
-/// to be put on the device, and the bytes that arrived are the bytes the
-/// filesystem reports for the installed path -- so the model is provisioned
-/// against its own observed digest and marked trusted by the request that
-/// installed it. A model that was never installed, or whose bytes changed
-/// afterwards, is not covered by that decision.
+/// WHY the identity is read through a descriptor: the trust decision names one
+/// immutable generation, not a path that a later publication may reuse. The
+/// kernel measured the digest and generation in the publication transaction,
+/// so this decision does not trust an ordinary file or a path-sized label.
 ///
-/// WHY the size comes back: the notice a caller reads has to state the bytes
-/// the decision was made about, and the only measurement of them is the one
-/// this function took while it hashed them.
-pub(crate) fn trust_installed_model_file(path: &str) -> Option<u64> {
-    trust_measured_model_file(path, None)
-}
+/// WHY `expected` is mandatory: the caller names the exact size, digest, and
+/// generation its request observed. A publication that replaced it between the
+/// observation and this call is refused rather than inheriting the decision.
+pub(crate) fn trust_current_published_artifact(
+    path: &str,
+    expected: (u64, [u8; 32], u64),
+) -> Option<artifact_lifecycle::PublishedArtifact> {
+    let fd = std::fs_open(path, std::FS_READ).ok()?;
+    let identity = std::fs_artifact_identity(fd).ok();
+    let _ = std::fs_close(fd);
+    let identity = identity?;
+    if identity.status != std::ARTIFACT_STATUS_PUBLISHED
+        || identity.generation == 0
+        || identity.size == 0
+        || identity.payload_id == [0u8; 32]
+    {
+        return None;
+    }
+    let (size, digest, generation) = expected;
+    if identity.size != size
+        || identity.payload_id != digest
+        || identity.generation != generation
+    {
+        return None;
+    }
 
-/// Named catalogue installs require the published digest as well as the size.
-pub(crate) fn trust_catalogue_model_file(path: &str, size: u64, digest: [u8; 32]) -> Option<u64> {
-    if digest == [0; 32] || size == 0 { return None; }
-    trust_measured_model_file(path, Some((size, digest)))
-}
-
-fn trust_measured_model_file(path: &str, expected: Option<(u64, [u8; 32])>) -> Option<u64> {
-    let measured = measure_model_file(path);
-    let (size, sha256) = match measured {
-        Some(value) if expected.map_or(true, |entry| entry == value) => value,
-        _ => {
-            let _ = revoke_model_trust(path);
-            return None;
-        }
+    let published = artifact_lifecycle::PublishedArtifact {
+        generation: identity.generation,
+        size: identity.size,
+        payload_id: identity.payload_id,
     };
+    let previous = PROVISIONED_MODELS.lock().expected_identity_for(path);
+    let current = Some((identity.payload_id, identity.size, identity.generation));
+    if previous != current {
+        invalidate_model_runtime(path);
+    }
+
     let mut registry = PROVISIONED_MODELS.lock();
-    if !registry.provision(path, sha256, size) { return None; }
-    if registry.mark_trusted(path) {
-        drop(registry);
-        record_verified_immutable_seal(path, size, sha256);
-        Some(size)
-    } else {
-        None
+    if !registry.provision_artifact(
+        path,
+        identity.payload_id,
+        identity.size,
+        identity.generation,
+    ) {
+        return None;
+    }
+    if !registry.mark_trusted(path) {
+        return None;
+    }
+    drop(registry);
+    Some(published)
+}
+
+/// Reclaims every runtime resource derived from one model publication.
+///
+/// WHY the backend is unloaded as well as the caches: a replacement or a
+/// revocation changes the bytes the resident table and tokenizer describe.
+/// Leaving either loaded would let a request continue under a trust decision
+/// that names the previous generation.
+pub(crate) fn invalidate_model_runtime(path: &str) {
+    invalidate_resident_model_cache();
+    let handle = {
+        let backend = NATIVE_GGUF_BACKEND.lock();
+        backend.active_model_by_path(path).map(|(handle, _, _, _)| handle)
+    };
+    if let Some(handle) = handle {
+        let _ = unload_model_everywhere(handle);
     }
 }
 
 /// Revokes cryptographic trust for a model source (returns it to user-imported)
 /// without forgetting its provisioned digest. Returns whether an entry exists.
 pub fn revoke_model_trust(source: &str) -> bool {
-    invalidate_verified_immutable_seal(source);
-    invalidate_resident_model_cache();
-    invalidate_resident_tokenizer_cache();
-    invalidate_resident_kv_cache();
+    invalidate_model_runtime(source);
     PROVISIONED_MODELS.lock().revoke(source)
 }
 
@@ -6371,9 +6483,10 @@ fn unload_model_everywhere(model_handle: u64) -> bool {
 
 /// The refusal a model source earns under the trust gate, if any.
 ///
-/// WHY the gate reads the registry and nothing else: a model the user has not
-/// trusted must not have its bytes read at all, so the decision is made from
-/// the recorded trust state before any file is opened.
+/// WHY the gate reads the registry and the publication identity but no model
+/// bytes: a model the user has not trusted must not have its contents read at
+/// all. The identity query opens a descriptor and asks the kernel which
+/// generation it names; it does not read the payload.
 pub fn model_trust_refusal(source: &str) -> Option<backend::TrustRefusal> {
     // WHY the gate says it is asking: the registry is shared with the install
     // path, and a request that stops here is a request waiting on a lock held
@@ -6383,11 +6496,36 @@ pub fn model_trust_refusal(source: &str) -> Option<backend::TrustRefusal> {
         "[aid] trust gate: asking the registry about {}.",
         source
     ));
-    let state = PROVISIONED_MODELS.lock().trust_state(source);
+    let (state, expected) = {
+        let registry = PROVISIONED_MODELS.lock();
+        (
+            registry.trust_state(source),
+            registry.expected_identity_for(source),
+        )
+    };
     let _ = std::log(&alloc::format!(
         "[aid] trust gate: the registry answered {:?}.",
         state
     ));
+    if state == Some(backend::TrustState::Trusted) {
+        if let Some((_, _, generation)) = expected {
+            if generation != 0 {
+                let current = artifact_lifecycle::observe_published(source);
+                let matches = current.is_some_and(|identity| {
+                    identity.generation == generation
+                        && expected
+                            .map(|(digest, size, _)| {
+                                identity.payload_id == digest && identity.size == size
+                            })
+                            .unwrap_or(false)
+                });
+                if !matches {
+                    let _ = revoke_model_trust(source);
+                    return Some(backend::TrustRefusal::UserImported);
+                }
+            }
+        }
+    }
     backend::trust_refusal(state)
 }
 
@@ -6466,7 +6604,6 @@ pub fn reset_broker_ledger(ram: u64, storage: u64, reserve: u64) {
 /// trust standing for every test that runs after it.
 #[cfg(test)]
 pub fn reset_provisioned_models() {
-    VERIFIED_IMMUTABLE_SEALS.lock().clear();
     *PROVISIONED_MODELS.lock() = backend::ProvisionedRegistry::new();
 }
 
@@ -6619,7 +6756,7 @@ pub(crate) fn note_model_namespace_changed() {
 /// cannot acknowledge, so the only sign that bytes arrived is the directory's own
 /// listing -- and this service answers every other query from the same loop, so
 /// waiting for one install cannot become an unbounded wait.
-const INSTALL_WAIT_PASSES: usize = 512;
+const INSTALL_WAIT_PASSES: usize = 4096;
 
 /// Asks the storage service to move a model file, then answers with what the
 /// model namespace is measured to hold.
@@ -6632,69 +6769,70 @@ const INSTALL_WAIT_PASSES: usize = 512;
 /// stopped part-way through".
 fn install_model_file(sender_task_id: u64, tx_buf: &mut [u8; 1024]) {
     let mut source = [0u8; 96];
-    let outcome = match gguf::find_installable_model(&mut source) {
-        None => {
-            // WHY THE DEVICE'S OWN MODEL IS THE SECOND CHANCE: a model the
-            // device was given -- provisioned onto the data disk, or left in
-            // the model namespace by an earlier install -- is already a file
-            // the device holds, and copying it to itself would change nothing.
-            // What such a model still lacks is the person's trust decision,
-            // and this request is that decision. So the install adopts the
-            // file the device already holds, measures it, and marks it
-            // trusted. A model nobody installed and nobody provisioned is
-            // still refused, because there is nothing to adopt.
-            let probed = gguf::probe_all_models();
-            match probed.generative.or(probed.embedding) {
-                Some((_header, path)) => match trust_installed_model_file(path) {
-                    Some(size) => InstallOutcome::Adopted(size, path),
-                    None => InstallOutcome::AdoptionRefused,
-                },
-                None => InstallOutcome::NothingToInstall,
-            }
-        }
-        Some((_path_len, stated_size)) => {
-            if std::ipc_send(std::ai::SERVICE_STORAGE_TASK_ID, MSG_TYPE_INSTALL, b"INSL").is_err()
-            {
-                InstallOutcome::RequestRefused
-            } else {
-                let mut measured = gguf::local_model_size();
-                for _ in 1..INSTALL_WAIT_PASSES {
-                    if measured == Some(stated_size) {
-                        break;
-                    }
-                    std::yield_now();
-                    measured = gguf::local_model_size();
-                }
-                match measured {
-                    Some(size) if size == stated_size => InstallOutcome::Installed(size),
-                    Some(size) => InstallOutcome::Short(size, stated_size),
-                    None => InstallOutcome::Absent(stated_size),
-                }
-            }
-        }
+    let source_model = gguf::find_installable_model(&mut source);
+    let stated_size = source_model.map_or(0, |(_, size)| size);
+    let mut stat_buf = [0u8; std::FILE_STAT_BYTES];
+    let local_present = std::fs_stat(gguf::PATH_LOCAL_MODEL_DATA, &mut stat_buf).is_ok();
+    let before = artifact_lifecycle::observe_published(gguf::PATH_LOCAL_MODEL_DATA);
+    // An imported source requests a replacement, so the generation that
+    // existed before the request cannot be its acknowledgement. With no source,
+    // an already-published local slot is an adoption of that exact generation;
+    // an ordinary legacy slot is still a first publication.
+    let after_generation = if source_model.is_none() && before.is_some() {
+        None
+    } else {
+        Some(before.map_or(0, |identity| identity.generation))
     };
+    if source_model.is_none() && !local_present {
+        let mut text = [0u8; 256];
+        let (status, message) = install_notice(InstallOutcome::NothingToInstall, &mut text);
+        if !stream_answer(sender_task_id, status, MSG_TYPE_INSTALL_CHUNK, message) {
+            emit_response_as(sender_task_id, status, MSG_TYPE_INSTALL, message, tx_buf);
+        }
+        return;
+    }
 
-    let mut outcome = outcome;
-    match outcome {
-        InstallOutcome::Installed(_) => {
-            MODEL_NAMESPACE_CHANGED.store(true, core::sync::atomic::Ordering::Relaxed);
-            // The install is the user's trust decision for the file that
-            // arrived: the model is provisioned against the bytes the
-            // filesystem reports for the installed path, and marked trusted by
-            // the request that installed it. A model that was never installed
-            // stays untrusted and is refused.
-            if trust_installed_model_file(gguf::PATH_LOCAL_MODEL_DATA).is_none() {
-                outcome = InstallOutcome::AdoptionRefused;
+    if std::ipc_send(std::ai::SERVICE_STORAGE_TASK_ID, MSG_TYPE_INSTALL, b"INSL").is_err() {
+        let mut text = [0u8; 256];
+        let (status, message) = install_notice(InstallOutcome::RequestRefused, &mut text);
+        if !stream_answer(sender_task_id, status, MSG_TYPE_INSTALL_CHUNK, message) {
+            emit_response_as(sender_task_id, status, MSG_TYPE_INSTALL, message, tx_buf);
+        }
+        return;
+    }
+
+    let mut published = None;
+    for _ in 0..INSTALL_WAIT_PASSES {
+        if let Some(identity) = artifact_lifecycle::observe_published(gguf::PATH_LOCAL_MODEL_DATA) {
+            let is_new_generation = model_ops::publication_satisfies(&identity, after_generation);
+            if is_new_generation {
+                published = Some(identity);
+                break;
             }
         }
-        InstallOutcome::Adopted(_, _) => {
-            // The adoption already took the trust decision against the bytes
-            // it measured; what is left is to tell the service that the
-            // namespace holds a model it may now serve.
-            MODEL_NAMESPACE_CHANGED.store(true, core::sync::atomic::Ordering::Relaxed);
-        }
-        _ => {}
+        std::yield_now();
     }
+
+    let outcome = match published {
+        Some(identity) => {
+            // The install is the user's trust decision for this exact kernel
+            // publication. A later generation at the same path receives a
+            // fresh decision.
+            if trust_current_published_artifact(
+                gguf::PATH_LOCAL_MODEL_DATA,
+                (identity.size, identity.payload_id, identity.generation),
+            )
+            .is_some()
+            {
+                MODEL_NAMESPACE_CHANGED.store(true, core::sync::atomic::Ordering::Relaxed);
+                InstallOutcome::Installed(identity.size)
+            } else {
+                InstallOutcome::AdoptionRefused
+            }
+        }
+        None if source_model.is_some() => InstallOutcome::Absent(stated_size),
+        None => InstallOutcome::PublicationIncomplete,
+    };
 
     let mut text = [0u8; 256];
     let (status, message) = install_notice(outcome, &mut text);
@@ -6706,22 +6844,19 @@ fn install_model_file(sender_task_id: u64, tx_buf: &mut [u8; 1024]) {
 /// What an install can honestly say about the model namespace.
 #[derive(Clone, Copy)]
 enum InstallOutcome {
-    /// No source tree holds a file whose header parses as a model, and the
-    /// device holds no model of its own to adopt.
+    /// No source tree holds a readable model and the local slot holds no file.
     NothingToInstall,
     /// The kernel would not deliver the request to the storage service.
     RequestRefused,
-    /// The namespace reports exactly the bytes the source file stated.
+    /// The kernel published the candidate and the trust decision names that
+    /// exact generation.
     Installed(u64),
-    /// The namespace reports fewer bytes than the source file stated.
-    Short(u64, u64),
-    /// The namespace reports no model file at all.
+    /// No publication was observed for the imported source.
     Absent(u64),
-    /// The device already held the model, and this request made the trust
-    /// decision about the bytes the filesystem reports for it.
-    Adopted(u64, &'static str),
-    /// The device holds a model, but its bytes could not be read for the trust
-    /// decision, so no decision was recorded.
+    /// The local slot held an older ordinary file, but no publication of it
+    /// completed.
+    PublicationIncomplete,
+    /// The publication exists, but the trust decision could not name it.
     AdoptionRefused,
 }
 
@@ -6745,42 +6880,26 @@ fn install_notice(outcome: InstallOutcome, out: &mut [u8]) -> (u32, &[u8]) {
             std::ai::STATUS_ERROR
         }
         InstallOutcome::Installed(size) => {
-            notice.word(b"Model file installed: ");
+            notice.word(b"Model file published and trusted: ");
             notice.byte_count(*size);
             notice.word(b" bytes at /data/models/local_model.gguf.");
             std::ai::STATUS_SUCCESS
         }
-        InstallOutcome::Short(measured, stated) => {
-            notice.word(b"Install incomplete: the model namespace holds ");
-            notice.byte_count(*measured);
-            notice.word(b" of the ");
-            notice.byte_count(*stated);
-            notice.word(b" bytes the file states.");
-            std::ai::STATUS_ERROR
-        }
         InstallOutcome::Absent(stated) => {
-            notice.word(
-                b"Install did not reach the device: the model namespace holds no file of the ",
-            );
+            notice.word(b"Install did not reach the device: no model publication of the ");
             notice.byte_count(*stated);
-            notice.word(b" bytes the source states.");
+            notice.word(b" source bytes was observed.");
             std::ai::STATUS_ERROR
         }
-        InstallOutcome::Adopted(size, path) => {
-            // WHY THE SENTENCE SAYS "already on the device": the request did
-            // not move any bytes, so saying it installed a file would be
-            // claiming a copy that never happened. What did happen is the
-            // trust decision, and the bytes it was made about.
-            notice.word(b"Model already on the device and now trusted: ");
-            notice.byte_count(*size);
-            notice.word(b" bytes at ");
-            notice.word(path.as_bytes());
-            notice.word(b".");
-            std::ai::STATUS_SUCCESS
+        InstallOutcome::PublicationIncomplete => {
+            notice.word(
+                b"Install did not reach the device: the local model slot did not receive a complete kernel publication.",
+            );
+            std::ai::STATUS_ERROR
         }
         InstallOutcome::AdoptionRefused => {
             notice.word(
-                b"Install did not reach the device: the model it holds could not be read for the trust decision.",
+                b"Install did not reach the device: the published model could not be bound to the trust decision.",
             );
             std::ai::STATUS_ERROR
         }
@@ -7239,6 +7358,9 @@ pub(crate) struct FileEmbedReport {
 pub(crate) enum FileEmbedError {
     /// The path the probe read is not openable now.
     Open,
+    /// The opened descriptor is not the publication covered by the trust
+    /// decision.
+    IdentityMismatch,
     /// The engine could not be built from the file's own declaration.
     Config(InferenceError),
     /// The descriptor table or a tensor read refused.
@@ -7760,6 +7882,33 @@ pub(crate) fn run_installed_embedding(
     out: &mut [f32],
 ) -> Result<FileEmbedReport, FileEmbedError> {
     let fd = std::fs_open(path, std::FS_READ).map_err(|_| FileEmbedError::Open)?;
+    run_installed_embedding_with_fd(path, fd, tokens, out)
+}
+
+/// Runs the embedding over one already-open descriptor.
+///
+/// WHY the descriptor is supplied by the caller: a caller that already checked
+/// the kernel publication identity must read through that same descriptor. A
+/// second open would leave a window in which a replacement could redirect the
+/// run to bytes the earlier check did not name.
+pub(crate) fn run_installed_embedding_with_fd(
+    path: &str,
+    fd: u32,
+    tokens: &[u32],
+    out: &mut [f32],
+) -> Result<FileEmbedReport, FileEmbedError> {
+    // WHY a trust record makes this descriptor check mandatory: the trust gate
+    // and this open are separate operations, so a publication can change
+    // between them. When this process has made a trust decision, the exact
+    // descriptor that will be read must still name that generation. A service
+    // with no trust record (the search service's corpus builder) keeps its
+    // legacy path and cannot turn this check into ambient model authority.
+    let has_trust_record = PROVISIONED_MODELS.lock().trust_state(path).is_some();
+    if has_trust_record && verified_open_model(path, fd).is_none() {
+        let _ = std::fs_close(fd);
+        let _ = revoke_model_trust(path);
+        return Err(FileEmbedError::IdentityMismatch);
+    }
     let source = weights::ModelFileDescriptor { fd };
 
     // The metadata phase's cost, when there was a clock to measure it with and
@@ -7960,6 +8109,12 @@ fn file_embed_notice<'a>(error: &FileEmbedError, buf: &'a mut [u8]) -> (u32, &'a
         FileEmbedError::Open => {
             notice.word(
                 b"Embedding refused: the probed model file could not be opened since the probe ran.",
+            );
+            STATUS_UNAVAILABLE
+        }
+        FileEmbedError::IdentityMismatch => {
+            notice.word(
+                b"Embedding refused: the opened model publication is not the generation covered by the trust decision.",
             );
             STATUS_UNAVAILABLE
         }
@@ -8371,7 +8526,7 @@ fn run_installed_generation(
         }
     };
     stage("the model file is open");
-    let Some((artifact_bytes, sha256)) = verified_open_model(path, fd) else {
+    let Some((artifact_bytes, sha256, artifact_generation)) = verified_open_model(path, fd) else {
         let _ = std::fs_close(fd);
         invalidate_resident_model_cache();
         let _ = revoke_model_trust(path);
@@ -8590,11 +8745,15 @@ fn run_installed_generation(
     }
     let load = {
         let mut backend = NATIVE_GGUF_BACKEND.lock();
-        // Detect a changed file: an already-loaded model from this path whose
-        // recorded digest/size differ from disk now is unloaded and refused.
+        // Detect a changed publication: an already-loaded model from this path
+        // whose digest, size, or kernel generation differs from the descriptor
+        // admitted now is unloaded and refused.
         match backend.active_model_by_path(path) {
-            Some((handle, bound_sha, bound_len)) => {
-                if bound_sha != sha256 || bound_len != artifact_bytes {
+            Some((handle, bound_sha, bound_len, bound_generation)) => {
+                if bound_sha != sha256
+                    || bound_len != artifact_bytes
+                    || bound_generation != artifact_generation
+                {
                     backend.unload_active_model(handle);
                     ModelLoad::Changed { handle }
                 } else {
@@ -8614,10 +8773,18 @@ fn run_installed_generation(
                     estimate,
                 );
                 match backend.load_model(&manifest) {
-                    Ok(handle) => ModelLoad::Ready {
-                        handle,
-                        loaded_here: true,
-                    },
+                    Ok(handle)
+                        if backend.bind_active_model_generation(handle, artifact_generation) =>
+                    {
+                        ModelLoad::Ready {
+                            handle,
+                            loaded_here: true,
+                        }
+                    }
+                    Ok(handle) => {
+                        backend.unload_active_model(handle);
+                        ModelLoad::Unsupported
+                    }
                     Err(_) => ModelLoad::Unsupported,
                 }
             }
@@ -8627,9 +8794,11 @@ fn run_installed_generation(
         ModelLoad::Ready { handle, loaded_here } => (handle, loaded_here),
         ModelLoad::Changed { handle } => {
             GENERATIVE_STREAMED_READY.store(false, core::sync::atomic::Ordering::SeqCst);
-            // The model is gone from the backend, so the ledger's reservation for
-            // it goes with it: the bytes it charged for are no longer held.
-            unload_model_resources(handle);
+            // The resident table and tokenizer may still describe the previous
+            // generation. Reclaim them together with the backend model, its
+            // ledger reservation, and every session bound to that handle.
+            invalidate_resident_model_cache();
+            let _ = unload_model_everywhere(handle);
             let _ = std::fs_close(fd);
             reply_with_answer(
                 sender_task_id,
@@ -11893,60 +12062,41 @@ mod tests {
     }
 
     #[test]
-    fn test_install_notice_calls_only_a_whole_file_installed() {
+    fn test_install_notice_calls_only_a_published_artifact_installed() {
         let mut out = [0u8; 256];
         let (status, notice) = install_notice(InstallOutcome::Installed(4096), &mut out);
         assert_eq!(status, std::ai::STATUS_SUCCESS);
         assert_eq!(
             notice,
-            b"Model file installed: 4096 bytes at /data/models/local_model.gguf."
+            b"Model file published and trusted: 4096 bytes at /data/models/local_model.gguf."
         );
 
         let mut out = [0u8; 256];
-        let (status, notice) = install_notice(InstallOutcome::Short(1024, 4096), &mut out);
+        let (status, notice) = install_notice(InstallOutcome::PublicationIncomplete, &mut out);
         assert_ne!(status, std::ai::STATUS_SUCCESS);
         assert_eq!(
             notice,
-            b"Install incomplete: the model namespace holds 1024 of the 4096 bytes the file states."
+            b"Install did not reach the device: the local model slot did not receive a complete kernel publication."
         );
-        assert!(!notice.starts_with(b"Model file installed"), "a part copy is not an install");
+        assert!(!notice.starts_with(b"Model file published"), "a partial copy is not a publication");
 
         let mut out = [0u8; 256];
         let (status, notice) = install_notice(InstallOutcome::Absent(4096), &mut out);
         assert_ne!(status, std::ai::STATUS_SUCCESS);
         assert_eq!(
             notice,
-            b"Install did not reach the device: the model namespace holds no file of the 4096 bytes the source states."
+            b"Install did not reach the device: no model publication of the 4096 source bytes was observed."
         );
     }
 
     #[test]
-    fn test_install_notice_says_the_adopted_model_was_not_copied() {
-        let mut out = [0u8; 256];
-        let (status, notice) = install_notice(
-            InstallOutcome::Adopted(521_536, "/data/models/gemma4-mobile-lite.gguf"),
-            &mut out,
-        );
-        assert_eq!(status, std::ai::STATUS_SUCCESS);
-        assert_eq!(
-            notice,
-            b"Model already on the device and now trusted: 521536 bytes at /data/models/gemma4-mobile-lite.gguf."
-        );
-        assert!(
-            !notice.starts_with(b"Model file installed"),
-            "an adopted model was not copied, so the notice must not claim an install"
-        );
-        assert!(
-            notice.windows(7).any(|window| window == b"trusted"),
-            "the adoption is a trust decision, and the sentence has to say so"
-        );
-
+    fn test_install_notice_refuses_an_unbound_publication() {
         let mut out = [0u8; 256];
         let (status, notice) = install_notice(InstallOutcome::AdoptionRefused, &mut out);
         assert_ne!(status, std::ai::STATUS_SUCCESS);
         assert_eq!(
             notice,
-            b"Install did not reach the device: the model it holds could not be read for the trust decision."
+            b"Install did not reach the device: the published model could not be bound to the trust decision."
         );
     }
 
@@ -11978,7 +12128,7 @@ mod tests {
         let (_, notice) = install_notice(InstallOutcome::Installed(5_000_000_000), &mut out);
         assert_eq!(
             notice,
-            b"Model file installed: 5000000000 bytes at /data/models/local_model.gguf."
+            b"Model file published and trusted: 5000000000 bytes at /data/models/local_model.gguf."
         );
     }
 
@@ -12841,6 +12991,12 @@ mod tests {
             &mut out,
         );
         assert_eq!(status, STATUS_ERROR, "a short read is neither the file's shape nor the heap's");
+
+        let (status, notice) = file_embed_notice(&FileEmbedError::IdentityMismatch, &mut out);
+        assert_eq!(status, STATUS_UNAVAILABLE);
+        let text = core::str::from_utf8(notice).expect("the notice is text");
+        assert!(text.contains("publication"), "{text}");
+        assert!(text.contains("trust decision"), "{text}");
 
         let (status, _) = file_embed_notice(&FileEmbedError::Open, &mut out);
         assert_eq!(status, STATUS_UNAVAILABLE);

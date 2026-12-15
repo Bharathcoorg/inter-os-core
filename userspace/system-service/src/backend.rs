@@ -1190,6 +1190,8 @@ pub struct LoadedModelRecord {
     /// model that was admitted.
     pub sha256: [u8; 32],
     pub artifact_bytes: u64,
+    /// The kernel publication generation admitted at load time.
+    pub artifact_generation: u64,
     pub capabilities: CapabilitySet,
     pub resources: ResourceEstimate,
     pub active: bool,
@@ -1207,6 +1209,7 @@ impl Default for LoadedModelRecord {
             architecture_len: 0,
             sha256: [0u8; 32],
             artifact_bytes: 0,
+            artifact_generation: 0,
             capabilities: CapabilitySet::default(),
             resources: ResourceEstimate::ZERO,
             active: false,
@@ -1246,6 +1249,7 @@ impl NativeGgufBackend {
                 architecture_len: 0,
                 sha256: [0u8; 32],
                 artifact_bytes: 0,
+                artifact_generation: 0,
                 capabilities: CapabilitySet(0),
                 resources: ResourceEstimate::ZERO,
                 active: false,
@@ -1314,14 +1318,27 @@ impl NativeGgufBackend {
         reaped
     }
 
-    /// Returns the handle and the verified digest/size of the active model
-    /// loaded from `source`, so a caller can detect that the file on disk has
-    /// changed since it was admitted.
-    pub fn active_model_by_path(&self, source: &str) -> Option<(u64, [u8; 32], u64)> {
+    /// Returns the handle, verified digest/size, and kernel publication
+    /// generation of the active model loaded from `source`.
+    pub fn active_model_by_path(&self, source: &str) -> Option<(u64, [u8; 32], u64, u64)> {
         self.models
             .iter()
             .find(|m| m.active && &m.source[..m.source_len] == source.as_bytes())
-            .map(|m| (m.handle, m.sha256, m.artifact_bytes))
+            .map(|m| (m.handle, m.sha256, m.artifact_bytes, m.artifact_generation))
+    }
+
+    /// Binds a loaded model to the kernel publication generation admitted by
+    /// the caller. Returns whether an active model with that handle exists.
+    pub fn bind_active_model_generation(&mut self, handle: u64, generation: u64) -> bool {
+        let Some(model) = self
+            .models
+            .iter_mut()
+            .find(|model| model.active && model.handle == handle)
+        else {
+            return false;
+        };
+        model.artifact_generation = generation;
+        true
     }
 
     /// Unloads a model and every session bound to it. Returns whether a model
@@ -1433,6 +1450,7 @@ impl InferenceBackend for NativeGgufBackend {
             architecture_len: arch_len,
             sha256: model.sha256,
             artifact_bytes: model.artifact_bytes,
+            artifact_generation: 0,
             capabilities: model.capabilities,
             resources: estimate,
             active: true,
@@ -1506,6 +1524,18 @@ impl InferenceBackend for NativeGgufBackend {
             Ok(fd) => fd,
             Err(_) => return Err(BackendError::Unavailable),
         };
+        if let Some(identity) = std::fs_artifact_identity(fd).ok() {
+            let generation_matches =
+                model.artifact_generation == 0 || identity.generation == model.artifact_generation;
+            if identity.status != std::ARTIFACT_STATUS_PUBLISHED
+                || !generation_matches
+                || identity.size != model.artifact_bytes
+                || identity.payload_id != model.sha256
+            {
+                let _ = std::fs_close(fd);
+                return Err(BackendError::InvalidModel);
+            }
+        }
         let source = crate::weights::ModelFileDescriptor { fd };
         let (table, info) = match crate::get_resident_model_cache(source_path) {
             Some(cached) => cached,
@@ -1684,10 +1714,27 @@ impl InferenceBackend for NativeGgufBackend {
         let n = tokenizer.encode(text.as_bytes(), &mut token_ids).map_err(|_| BackendError::InvalidModel)?;
         token_ids.truncate(n);
         let tokens_slice = &token_ids[..];
+        let fd = match std::fs_open(source_path, std::FS_READ) {
+            Ok(fd) => fd,
+            Err(_) => return Err(BackendError::Unavailable),
+        };
+        if let Some(identity) = std::fs_artifact_identity(fd).ok() {
+            let generation_matches =
+                model.artifact_generation == 0 || identity.generation == model.artifact_generation;
+            if identity.status != std::ARTIFACT_STATUS_PUBLISHED
+                || !generation_matches
+                || identity.size != model.artifact_bytes
+                || identity.payload_id != model.sha256
+            {
+                let _ = std::fs_close(fd);
+                return Err(BackendError::InvalidModel);
+            }
+        }
 
-        match crate::run_installed_embedding(source_path, tokens_slice, output) {
+        match crate::run_installed_embedding_with_fd(source_path, fd, tokens_slice, output) {
             Ok(report) => Ok(report.hidden_dim),
             Err(crate::FileEmbedError::Open) => Err(BackendError::Unavailable),
+            Err(crate::FileEmbedError::IdentityMismatch) => Err(BackendError::InvalidModel),
             Err(crate::FileEmbedError::Load(error)) => Err(backend_error_for_load(error)),
             // WHY the configuration refusals are named too: "crashed" is not a
             // fact about a file whose declaration this engine cannot size.
@@ -1787,6 +1834,7 @@ impl NativeLiteRtLmBackend {
                 architecture_len: 0,
                 sha256: [0u8; 32],
                 artifact_bytes: 0,
+                artifact_generation: 0,
                 capabilities: CapabilitySet(0),
                 resources: ResourceEstimate::ZERO,
                 active: false,
@@ -2076,6 +2124,7 @@ impl InferenceBackend for NativeLiteRtLmBackend {
             architecture_len: arch_len,
             sha256: model.sha256,
             artifact_bytes: model.artifact_bytes,
+            artifact_generation: 0,
             capabilities: model.capabilities,
             resources: estimate,
             active: true,
@@ -2391,6 +2440,27 @@ mod tests {
     }
 
     #[test]
+    fn a_new_publication_generation_requires_a_fresh_trust_decision() {
+        let mut registry = ProvisionedRegistry::new();
+        assert!(registry.provision_artifact("/m.gguf", [9u8; 32], 4096, 7));
+        assert!(registry.mark_trusted("/m.gguf"));
+        assert!(registry.is_trusted("/m.gguf"));
+        assert_eq!(
+            registry.expected_identity_for("/m.gguf"),
+            Some(([9u8; 32], 4096, 7))
+        );
+
+        // The same bytes at a later publication are a different immutable
+        // identity, so the earlier trust decision does not carry forward.
+        assert!(registry.provision_artifact("/m.gguf", [9u8; 32], 4096, 8));
+        assert!(!registry.is_trusted("/m.gguf"));
+        assert_eq!(
+            registry.expected_identity_for("/m.gguf"),
+            Some(([9u8; 32], 4096, 8))
+        );
+    }
+
+    #[test]
     fn provisioning_does_not_imply_trust_and_revoke_withdraws_it() {
         let mut registry = ProvisionedRegistry::new();
         // Provisioning records the digest but must NOT imply trust.
@@ -2608,20 +2678,25 @@ mod tests {
             },
         );
         let handle = backend.load_model(&manifest).expect("loads");
-        // The record carries the verified digest/size.
+        assert!(backend.bind_active_model_generation(handle, 7));
+        // The record carries the verified digest/size and publication generation.
         assert_eq!(
             backend.active_model_by_path("/models/installed.gguf"),
-            Some((handle, [5u8; 32], 1000)),
+            Some((handle, [5u8; 32], 1000, 7)),
         );
         // A changed file (different digest) is detected by comparing to the record.
-        let (_, bound_sha, bound_len) =
-            backend.active_model_by_path("/models/installed.gguf").unwrap();
+        let (_, bound_sha, bound_len, bound_generation) = backend
+            .active_model_by_path("/models/installed.gguf")
+            .unwrap();
         assert_ne!(bound_sha, [6u8; 32]);
         assert_eq!(bound_len, 1000);
+        assert_eq!(bound_generation, 7);
         // Unloading clears the model and its sessions.
         let session = backend.create_session(handle, 1).expect("session");
         assert!(backend.unload_active_model(handle));
-        assert!(backend.active_model_by_path("/models/installed.gguf").is_none());
+        assert!(backend
+            .active_model_by_path("/models/installed.gguf")
+            .is_none());
         assert!(!backend.is_session_active(session));
     }
 

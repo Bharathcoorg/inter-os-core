@@ -26,6 +26,7 @@
 //! window, and an answer that does not fit its window is cut rather than
 //! truncated in the middle of a number.
 
+use crate::artifact_lifecycle;
 use crate::catalogue;
 use crate::gguf;
 use crate::weights;
@@ -39,6 +40,10 @@ use interos_std as std;
 /// that has not landed within the budget is reported as not removed, which is
 /// the truth at that moment.
 const REMOVAL_WAIT_PASSES: usize = 512;
+/// How many publication observations a named install may wait for.
+const PUBLICATION_WAIT_PASSES: usize = 4096;
+/// How many registry-record observations an install or removal may wait for.
+const REGISTRY_WAIT_PASSES: usize = 512;
 
 /// Whether a message kind is one of this module's verbs.
 pub fn is_model_verb(msg_type: u32) -> bool {
@@ -141,6 +146,56 @@ fn admission_refusal<'a>(
     Some((std::ai::STATUS_UNAVAILABLE, notice.finish()))
 }
 
+/// Whether one observed publication may acknowledge the request.
+pub(crate) fn publication_satisfies(
+    identity: &artifact_lifecycle::PublishedArtifact,
+    after_generation: Option<u64>,
+) -> bool {
+    after_generation
+        .map(|previous| identity.generation > previous)
+        .unwrap_or(true)
+}
+
+/// Waits for one current publication with the required identity.
+///
+/// WHY the request-and-poll shape is used: the storage service has filesystem
+/// and lifecycle authority but no IPC send authority. The publication itself
+/// is therefore the acknowledgement, and the caller measures that state rather
+/// than inventing a reply channel the service does not hold.
+fn wait_for_publication(
+    path: &str,
+    expected_size: u64,
+    expected_digest: [u8; 32],
+    after_generation: Option<u64>,
+) -> Option<artifact_lifecycle::PublishedArtifact> {
+    for _ in 0..PUBLICATION_WAIT_PASSES {
+        if let Some(identity) = artifact_lifecycle::observe_published(path) {
+            let is_new_generation = publication_satisfies(&identity, after_generation);
+            if is_new_generation
+                && identity.size == expected_size
+                && identity.payload_id == expected_digest
+            {
+                return Some(identity);
+            }
+        }
+        std::yield_now();
+    }
+    None
+}
+
+/// Waits for the device's published registry record to reach a required state.
+fn wait_for_registry_state(model_id: &str, mut accepted: impl FnMut(u8) -> bool) -> bool {
+    for _ in 0..REGISTRY_WAIT_PASSES {
+        if let Some(state) = catalogue::registry_state_for(model_id) {
+            if accepted(state) {
+                return true;
+            }
+        }
+        std::yield_now();
+    }
+    false
+}
+
 /// Lists the models this device holds.
 ///
 /// WHY the record is the platform's own comparison and not a directory
@@ -183,6 +238,10 @@ fn list(sender_task_id: u64) {
 /// WHY the request names a model and not a file: the catalogue's own
 /// `device_path` is the only path the platform acts on, and a request that
 /// could name a path could put any file into the model namespace.
+///
+/// WHY the storage service performs the publication: it alone holds lifecycle
+/// authority. This service asks it to publish, measures the resulting
+/// descriptor-bound generation, and grants trust only to that exact identity.
 fn install(sender_task_id: u64, verb: u32, payload: &[u8]) {
     let mut text = [0u8; 320];
     let entry = match entry_or_refusal(payload, &mut text) {
@@ -197,61 +256,84 @@ fn install(sender_task_id: u64, verb: u32, payload: &[u8]) {
         return;
     }
     let path = entry.device_path_str();
-    let mut stat_buf = [0u8; std::FILE_STAT_BYTES];
-    let size = match std::fs_stat(path, &mut stat_buf) {
-        Ok(_) => std::FileStatRecord::parse(&stat_buf).map(|record| record.size),
-        Err(_) => None,
+    let before = artifact_lifecycle::observe_published(path);
+    let already_published = before.is_some_and(|identity| {
+        identity.size == entry.size_bytes && identity.payload_id == entry.digest
+    });
+    // A matching current generation is an adoption: the request grants trust
+    // to that publication. Any other pre-request state means this request may
+    // publish a replacement, so the old generation cannot satisfy the wait.
+    let after_generation = if already_published {
+        None
+    } else {
+        Some(before.map_or(0, |identity| identity.generation))
     };
-    let size = match size {
-        Some(size) => size,
-        None => {
-            let mut notice = crate::Notice::new(&mut text);
-            notice.word(b"The device holds no file at ");
-            notice.word(path.as_bytes());
-            notice.word(b"; a model has to be imported onto the device before it can be installed.");
-            reply(sender_task_id, verb, std::ai::STATUS_UNAVAILABLE, notice.finish());
-            return;
-        }
-    };
-    if size != entry.size_bytes {
+
+    // The storage service checks the catalogue digest against the final path
+    // and every fixed import tree. A path of the right length is not enough,
+    // and the requester does not get to name a candidate path.
+    if std::ipc_send(
+        std::ai::SERVICE_STORAGE_TASK_ID,
+        std::ai::MSG_TYPE_MODEL_INSTALL,
+        payload,
+    )
+    .is_err()
+    {
         let mut notice = crate::Notice::new(&mut text);
-        notice.word(b"The file on the device is not the catalogue's length: it holds ");
-        notice.byte_count(size);
-        notice.word(b" bytes where the catalogue states ");
-        notice.byte_count(entry.size_bytes);
-        notice.word(b".");
+        notice.word(b"The storage service would not take the publication request.");
         reply(sender_task_id, verb, std::ai::STATUS_ERROR, notice.finish());
         return;
     }
-    // The trust decision: the bytes the filesystem reports for this file are
-    // the bytes the decision is made about.
-    match crate::trust_catalogue_model_file(path, entry.size_bytes, entry.digest) {
-        Some(bytes) => {
-            crate::note_model_namespace_changed();
-            let mut notice = crate::Notice::new(&mut text);
-            notice.word(b"Model installed: ");
-            notice.word(entry.id_str().as_bytes());
-            notice.word(b", ");
-            notice.byte_count(bytes);
-            notice.word(b" bytes at ");
-            notice.word(path.as_bytes());
-            notice.word(b".");
-            reply(sender_task_id, verb, std::ai::STATUS_SUCCESS, notice.finish());
-        }
-        None => {
-            let mut notice = crate::Notice::new(&mut text);
-            notice.word(b"The model's measured bytes do not match the catalogue, or could not be read. Trust was not granted.");
-            reply(sender_task_id, verb, std::ai::STATUS_ERROR, notice.finish());
-        }
+
+    let Some(published) =
+        wait_for_publication(path, entry.size_bytes, entry.digest, after_generation)
+    else {
+        let mut notice = crate::Notice::new(&mut text);
+        notice.word(b"The model bytes did not match the catalogue, or the publication did not complete. Trust was not granted.");
+        reply(sender_task_id, verb, std::ai::STATUS_ERROR, notice.finish());
+        return;
+    };
+    if !wait_for_registry_state(entry.id_str(), |state| state == catalogue::STATE_INSTALLED) {
+        let mut notice = crate::Notice::new(&mut text);
+        notice.word(b"The model was published, but the device registry did not report that publication. Trust was not granted.");
+        reply(sender_task_id, verb, std::ai::STATUS_ERROR, notice.finish());
+        return;
     }
+    // The trust decision names the exact generation the kernel published. A
+    // later publication at the same path receives a fresh decision.
+    if crate::trust_current_published_artifact(
+        path,
+        (entry.size_bytes, entry.digest, published.generation),
+    )
+    .is_none()
+    {
+        let mut notice = crate::Notice::new(&mut text);
+        notice.word(b"The published model artifact could not be bound to the trust decision.");
+        reply(sender_task_id, verb, std::ai::STATUS_ERROR, notice.finish());
+        return;
+    }
+    crate::note_model_namespace_changed();
+    let mut notice = crate::Notice::new(&mut text);
+    notice.word(b"Model installed: ");
+    notice.word(entry.id_str().as_bytes());
+    notice.word(b", ");
+    notice.byte_count(published.size);
+    notice.word(b" bytes at ");
+    notice.word(path.as_bytes());
+    notice.word(b".");
+    reply(
+        sender_task_id,
+        verb,
+        std::ai::STATUS_SUCCESS,
+        notice.finish(),
+    );
 }
 
 /// Reclaims resident model cache, trust state, and namespace state after an
 /// installed model file is removed from the device.
 fn reclaim_uninstalled_model(path: &str) {
-    if crate::get_resident_model_cache(path).is_some() {
-        crate::invalidate_resident_model_cache();
-    }
+    // Revoking trust also unloads the backend model and every session and
+    // resident cache derived from the revoked publication.
     let _ = crate::revoke_model_trust(path);
     crate::note_model_namespace_changed();
 }
@@ -305,7 +387,19 @@ fn uninstall(sender_task_id: u64, verb: u32, payload: &[u8]) {
         }
     }
     if removed {
+        // The kernel has revoked every generation associated with the public
+        // path. Reclaim the trust decision, resident caches, backend load, and
+        // sessions before reporting success.
         reclaim_uninstalled_model(path);
+        let registry_updated = wait_for_registry_state(entry.id_str(), |state| {
+            state == catalogue::STATE_ABSENT || state == catalogue::STATE_REFUSED
+        });
+        if !registry_updated {
+            let mut notice = crate::Notice::new(&mut text);
+            notice.word(b"The model publication was revoked, but the device registry did not report the removal.");
+            reply(sender_task_id, verb, std::ai::STATUS_ERROR, notice.finish());
+            return;
+        }
         let mut notice = crate::Notice::new(&mut text);
         notice.word(b"Model removed: ");
         notice.word(entry.id_str().as_bytes());
@@ -475,6 +569,24 @@ mod tests {
         assert!(!model_file_absent(-13));
         assert!(!model_file_absent(-1));
         assert!(!model_file_absent(-12));
+    }
+
+    #[test]
+    fn a_replacement_cannot_accept_the_generation_from_before_its_request() {
+        let old = artifact_lifecycle::PublishedArtifact {
+            generation: 7,
+            size: 4096,
+            payload_id: [9u8; 32],
+        };
+        let new = artifact_lifecycle::PublishedArtifact {
+            generation: 8,
+            ..old
+        };
+        assert!(!publication_satisfies(&old, Some(7)));
+        assert!(publication_satisfies(&new, Some(7)));
+        // An adoption has no replacement boundary, so the current generation
+        // is the one the request names.
+        assert!(publication_satisfies(&old, None));
     }
 
     #[test]

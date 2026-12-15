@@ -8,9 +8,9 @@
 //! whether the file the user sees is the file the platform published, whether
 //! the platform will run it, or why it will not. The storage service writes
 //! that record -- the catalogue the platform published, compared against the
-//! bytes the device actually holds -- and this app reads it, so the screen can
-//! say "installed, with these bytes" or "refused, for this reason" instead of
-//! counting files.
+//! kernel publications the device actually holds -- and this app reads it, so
+//! the screen can say "installed, with these bytes" or "refused, for this
+//! reason" instead of counting files.
 //!
 //! Strictly `#![no_std]`, zero heap allocation: every buffer is a fixed
 //! window, and a record that does not fit is refused rather than truncated.
@@ -28,7 +28,11 @@ pub const MAX_ID_LEN: usize = 40;
 pub const MAX_REASON_LEN: usize = 320;
 
 /// The widest record this reader takes.
-pub const MAX_RECORD_BYTES: usize = 4096;
+///
+/// WHY this matches the storage service's record window: a reader narrower
+/// than the publisher could silently omit a catalogue entry the device really
+/// holds, which would make the screen's absence claim false.
+pub const MAX_RECORD_BYTES: usize = 8192;
 
 /// The header the record starts with.
 pub const RECORD_HEADER: &[u8] = b"interos-model-registry\t1";
@@ -38,18 +42,19 @@ pub const RECORD_HEADER: &[u8] = b"interos-model-registry\t1";
 pub enum RegistryState {
     /// The catalogue names it; this device does not hold it.
     Absent,
-    /// This device holds the exact bytes the catalogue described.
+    /// The current kernel publication has the exact bytes the catalogue described.
     Installed,
-    /// This device holds a file at that path whose bytes are not the described ones.
+    /// The ordinary file or published generation at that path is not the one
+    /// the catalogue described.
     Mismatched,
     /// The platform will not run this model however many bytes are here.
     Refused,
-    /// This device holds a file at that path with the catalogue's length, but
-    /// the bytes have not been hashed yet.
+    /// This device holds an ordinary file at that path with the catalogue's
+    /// length, but it has no current kernel publication.
     ///
     /// WHY this is not "installed": a file of the right length is not the file
-    /// the catalogue described, and the platform keeps no digest for a payload
-    /// whose bytes live on the device.
+    /// the catalogue described, and an ordinary file has no descriptor-bound
+    /// publication identity.
     Present,
 }
 
@@ -228,6 +233,14 @@ impl ModelLifecycleStage {
             (Self::Absent | Self::Refused | Self::Mismatched, Verb::Load | Verb::Unload) => "N/A",
             _ => "ASK",
         }
+    }
+
+    /// Whether this stage names a current kernel publication.
+    pub const fn is_published(self) -> bool {
+        matches!(
+            self,
+            Self::Installed | Self::Ready | Self::Unloaded | Self::Verified
+        )
     }
 
     /// Whether this stage represents a resident, loaded model.
@@ -458,10 +471,12 @@ impl ModelRegistry {
         Some(self.stage_at(idx))
     }
 
-    /// Updates residency/state from a completed platform verb answer.
+    /// Updates residency from a completed platform verb answer.
     ///
     /// Only one model is resident at a time, so a successful `Load` marks all
-    /// other previously `Ready` models as `Unloaded`.
+    /// other previously `Ready` models as `Unloaded`. Install and uninstall do
+    /// not mutate lifecycle state: that state comes only from the refreshed
+    /// publication-backed registry observation.
     pub fn apply_verb_outcome(
         &mut self,
         verb: crate::model_client::Verb,
@@ -478,11 +493,14 @@ impl ModelRegistry {
             return;
         };
         match verb {
-            crate::model_client::Verb::Install => {
-                self.models[idx].state = RegistryState::Installed;
-            }
-            crate::model_client::Verb::Uninstall => {
-                self.models[idx].state = RegistryState::Absent;
+            crate::model_client::Verb::Install | crate::model_client::Verb::Uninstall => {
+                // WHY install and uninstall do not mutate lifecycle state here:
+                // the answer says the platform accepted a request, while the
+                // registry record says which kernel publication the device
+                // actually holds. Only that publication-backed observation may
+                // change an installed or absent state. Residency is cleared
+                // because a replacement may have changed the bytes behind an
+                // otherwise unchanged installed entry.
                 self.residency[idx] = ModelResidency::Unknown;
             }
             crate::model_client::Verb::Load => {
@@ -845,16 +863,15 @@ mod tests {
         reg.refresh_preserving_residency(fresh);
         assert_eq!(reg.stage_at(0), ModelLifecycleStage::Ready);
 
-        // Installing and loading `beta` marks `alpha` as `Unloaded` and `beta` as `Ready`.
+        // An install answer does not optimistically rewrite the observed
+        // lifecycle state. `beta` remains present until the refreshed registry
+        // names a current kernel publication for it.
         reg.apply_verb_outcome(crate::model_client::Verb::Install, Some("beta"), true);
-        assert_eq!(reg.stage_at(1), ModelLifecycleStage::Installed);
-        reg.apply_verb_outcome(crate::model_client::Verb::Load, Some("beta"), true);
-        assert_eq!(reg.stage_at(0), ModelLifecycleStage::Unloaded);
-        assert_eq!(reg.stage_at(1), ModelLifecycleStage::Ready);
+        assert_eq!(reg.stage_at(1), ModelLifecycleStage::Downloaded);
 
-        // Unloading `beta` transitions it to `Unloaded`.
-        reg.apply_verb_outcome(crate::model_client::Verb::Unload, Some("beta"), true);
-        assert_eq!(reg.stage_at(1), ModelLifecycleStage::Unloaded);
+        // Unloading `alpha` transitions it to `Unloaded`.
+        reg.apply_verb_outcome(crate::model_client::Verb::Unload, Some("alpha"), true);
+        assert_eq!(reg.stage_at(0), ModelLifecycleStage::Unloaded);
     }
 
     #[test]
@@ -966,6 +983,11 @@ mod tests {
 
         // Failed Load must NOT mark the model as Ready.
         reg.apply_verb_outcome(crate::model_client::Verb::Load, Some("alpha"), false);
+        assert_eq!(reg.stage_at(0), ModelLifecycleStage::Installed);
+
+        // A successful uninstall answer is not an observation. The model stays
+        // installed until a refreshed registry reports its removal.
+        reg.apply_verb_outcome(crate::model_client::Verb::Uninstall, Some("alpha"), true);
         assert_eq!(reg.stage_at(0), ModelLifecycleStage::Installed);
 
         // Successful Load followed by failed Unload keeps Ready.

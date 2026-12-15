@@ -789,15 +789,18 @@ def test_the_embedding_transport_contract_can_fail():
     gutted = function_body(no_channel, "fn emit_embed_notice")
     assert "stream_answer(" not in gutted, "the guard would not see the answer channel dropped"
 def test_an_install_moves_only_a_file_whose_header_parsed():
-    """A model file is copied by the storage service, and only after its own
+    """A model file is staged by the storage service, and only after its own
     header has been read.
 
     An install that copied first would put bytes in the model namespace that the
-    platform then has to call weights without having read one of them.
+    platform then has to call weights without having read one of them. The copy
+    now ends in private staging; only the kernel lifecycle transaction publishes
+    the final path.
     """
     body = function_body(lib_source(), "pub fn install_local_model")
     assert "gguf::find_installable_model" in body
-    assert body.index("find_installable_model") < body.index("std::fs_write")
+    assert body.index("find_installable_model") < body.index("artifact_lifecycle::publish_source")
+    assert "std::fs_write" not in body
     finder = function_body(read("gguf.rs"), "pub fn find_installable_model")
     assert "read_gguf_header(path)" in finder, "the file is offered without a parsed header"
 
@@ -825,12 +828,16 @@ def test_the_install_request_carries_no_path():
 
 
 def test_the_copy_is_bounded_and_takes_no_heap():
-    """The copy steps through the file, and a part copy is never a whole model."""
-    body = function_body(lib_source(), "pub fn install_local_model")
-    assert "let mut chunk = [0u8; INSTALL_CHUNK_BYTES];" in body
-    assert "copied < stated_size" in body
+    """The copy steps through the file into staging without using the heap."""
+    lifecycle = read("artifact_lifecycle.rs")
+    body = function_body(lifecycle, "fn stage_source(")
+    assert "let mut chunk = [0u8; COPY_CHUNK_BYTES];" in body
+    assert "std::fs_read(source_fd" in body
+    assert "std::fs_write(candidate_fd" in body
+    assert "std::fs_fsync(candidate_fd)" in body
+    publish = function_body(lifecycle, "pub fn publish_source(")
     for heap in ("Vec::", "String::", "to_owned("):
-        assert heap not in body, f"the install allocates with {heap!r}"
+        assert heap not in body and heap not in publish, f"the install allocates with {heap!r}"
 
 
 def install_arm(source: str, name: str) -> str:
@@ -849,43 +856,40 @@ def install_arm(source: str, name: str) -> str:
 
 
 def test_the_install_is_answered_from_a_measurement():
-    """The service says what the model namespace reports, because nothing else
-    can tell it.
+    """The service says what the kernel published, because nothing else can
+    tell it.
 
-    The storage service holds the write and no send authority, so it cannot
-    answer; a reason given here would be invented. The listing's byte count is
-    the one statement available, and only a namespace holding exactly the bytes
-    the source stated is called installed.
-
-    A model the device was already given is the second honest success: the
-    request moved no bytes, so it cannot be called installed, but the bytes
-    the filesystem reports for the file it already holds are a measurement
-    just the same, and that is what the adoption reports.
+    The storage service holds lifecycle authority and no send authority, so it
+    cannot answer. The descriptor-bound publication identity is the one
+    statement available, and only a complete kernel publication with the
+    measured byte count is called installed.
     """
     lib = lib_source()
     body = function_body(lib, "fn install_model_file")
-    assert "gguf::local_model_size()" in body
+    assert "artifact_lifecycle::observe_published(gguf::PATH_LOCAL_MODEL_DATA)" in body
     assert "std::ipc::receive" not in body, "the install answer relays a reply that cannot arrive"
     notice = function_body(lib, "fn install_notice")
-    assert notice.count("STATUS_SUCCESS") == 2, (
-        "the copy and the adoption are the two honest successes; "
-        "any other arm that claims one is claiming work that did not happen"
+    assert notice.count("STATUS_SUCCESS") == 1, (
+        "a kernel publication is the one honest success; any other arm that claims one "
+        "is claiming work that did not happen"
     )
     assert "InstallOutcome::Installed(size)" in notice
     for refused in ("STATUS_UNAVAILABLE", "STATUS_ERROR"):
         assert refused in notice, f"the install answer never reports {refused}"
-    for name in ("Installed", "Adopted"):
-        arm = install_arm(lib, name)
-        assert "STATUS_SUCCESS" in arm, f"the {name} outcome is not answered as a success"
-        assert "byte_count" in arm, f"the {name} outcome reports no measurement"
-    for name in ("NothingToInstall", "RequestRefused", "Short", "Absent", "AdoptionRefused"):
+    arm = install_arm(lib, "Installed")
+    assert "STATUS_SUCCESS" in arm, "the published outcome is not answered as a success"
+    assert "byte_count" in arm, "the published outcome reports no measurement"
+    for name in (
+        "NothingToInstall",
+        "RequestRefused",
+        "Absent",
+        "PublicationIncomplete",
+        "AdoptionRefused",
+    ):
         arm = install_arm(lib, name)
         assert "STATUS_SUCCESS" not in arm, f"the {name} outcome claims a success"
-    assert "already on the device" in install_arm(lib, "Adopted"), (
-        "the adoption is reported as an install, which claims a copy that never happened"
-    )
-    assert "installed" in install_arm(lib, "Installed"), (
-        "the copy is not reported as the install it was"
+    assert "published" in install_arm(lib, "Installed"), (
+        "the answer does not name the kernel publication it measured"
     )
 
 
@@ -912,6 +916,8 @@ def test_an_install_mints_no_new_authority():
     assert "CapabilityType::IpcSend" in inference, "the install cannot be asked for"
     storage = policy_arm(services, "Storage")
     assert "CapabilityType::FileSystemWrite" in storage
+    assert "CapabilityType::ModelArtifactLifecycle" in storage
+    assert "CapabilityType::ModelArtifactLifecycle" not in inference
     sdk = (ROOT / "sdk" / "rust" / "interos-std" / "src" / "ai.rs").read_text(
         encoding="utf-8"
     )
@@ -2550,7 +2556,7 @@ def test_the_file_backed_branch_reaches_the_loader_it_was_written_for():
     does it -- and only through the device's own positioned read, not a fixture.
     """
     lib = lib_source()
-    run = function_body(lib, "fn run_installed_embedding(")
+    run = function_body(lib, "pub(crate) fn run_installed_embedding_with_fd(")
     for shipping in (
         "weights::ModelFileDescriptor",
         "weights::TensorTable::walk",
@@ -2590,7 +2596,7 @@ def test_the_service_does_not_pass_its_own_id_guess_for_the_models_vocabulary():
     pass. So the tempting wrong fix is the one this pins shut.
     """
     lib = without_comments(lib_source())
-    run = function_body(lib, "fn run_installed_embedding(")
+    run = function_body(lib, "pub(crate) fn run_installed_embedding_with_fd(")
     assert "tokenizer::encode" not in run and "encode(" not in run, (
         "the built-in id table now feeds the file-backed run: the ids are not the "
         "file's vocabulary's, so the vector is not the prompt's embedding"
@@ -3021,31 +3027,33 @@ def test_the_embedding_contract_can_fail():
 
     # 8. The wired loader swapped for a host fixture.
     mocked = mutate_function(
-        lib, "fn run_installed_embedding(",
+        lib, "pub(crate) fn run_installed_embedding_with_fd(",
         "weights::ModelFileDescriptor { fd }", "HostFileSource { file: std::fs::File::open(path)? }",
     )
-    run = function_body(mocked, "fn run_installed_embedding(")
+    run = function_body(mocked, "pub(crate) fn run_installed_embedding_with_fd(")
     assert "weights::ModelFileDescriptor" not in run and "HostFileSource" in run, (
         "the file-backed branch would pass while reading a fixture"
     )
 
     # 9. The engine hop undone: the table walked, but no graph stepped.
     unwired = mutate_function(
-        lib, "fn run_installed_embedding(",
+        lib, "pub(crate) fn run_installed_embedding_with_fd(",
         "weights::run_streamed_embedding(", "weights::run_streamed_prefix(",
     )
     assert "weights::run_streamed_embedding(" not in function_body(
-        unwired, "fn run_installed_embedding("
+        unwired, "pub(crate) fn run_installed_embedding_with_fd("
     ), "the loader call the gate requires is not the call the branch makes"
 
     # 10. The tempting wrong fix: the built-in id table feeding the run.
     guessed = mutate_function(
-        lib, "fn run_installed_embedding(",
-        "    let fd = std::fs_open(path, std::FS_READ)",
+        lib, "pub(crate) fn run_installed_embedding_with_fd(",
+        "    let source = weights::ModelFileDescriptor { fd };",
         "    let mut invented = [0u32; 8];\n    tokenizer::encode(path, &mut invented, true);\n"
-        "    let fd = std::fs_open(path, std::FS_READ)",
+        "    let source = weights::ModelFileDescriptor { fd };",
     )
-    assert "tokenizer::encode" in function_body(guessed, "fn run_installed_embedding("), (
+    assert "tokenizer::encode" in function_body(
+        guessed, "pub(crate) fn run_installed_embedding_with_fd("
+    ), (
         "the vocabulary rule cannot see ids invented inside the run"
     )
 
@@ -3095,7 +3103,7 @@ def test_the_embedding_contract_can_fail():
     assert "no dispatch arm" in header, "the header rule no longer reads the lines it names"
 
     # None of the faults above are in the service as it stands.
-    live_run = function_body(lib, "fn run_installed_embedding(")
+    live_run = function_body(lib, "pub(crate) fn run_installed_embedding_with_fd(")
     assert "HostFileSource" not in live_run and "tokenizer::encode" not in live_run
     assert "weights::run_streamed_embedding(" in live_run
     assert "PATH_LOCAL_MODEL_DATA," in function_body(gguf, "pub fn probe_embedding_model(")
@@ -3806,7 +3814,10 @@ def _boot_identity_faults(lib: str) -> list:
         faults.append("the identity claim is not made where the metadata walk's record is cached")
 
     # The walks the boot path gave up must still happen on the request path.
-    for runner in ("fn run_installed_embedding(", "fn run_installed_generation("):
+    for runner in (
+        "pub(crate) fn run_installed_embedding_with_fd(",
+        "fn run_installed_generation(",
+    ):
         body = tolerant_body(lib, runner)
         if "get_resident_model_cache(path)" not in body or (
             "set_resident_model_cache(path, &table, &info)" not in body

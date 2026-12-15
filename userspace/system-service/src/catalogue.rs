@@ -21,6 +21,7 @@
 //! window, and a field that does not fit its window is refused rather than
 //! truncated, because a truncated digest reads like a digest.
 
+use crate::artifact_lifecycle;
 use interos_std as std;
 
 /// The catalogue the platform published, read by the device as a file.
@@ -77,20 +78,21 @@ pub const ADMISSION_ARTIFACT_ONLY: u8 = 2;
 
 /// The catalogue names it; this device does not hold it.
 pub const STATE_ABSENT: u8 = 0;
-/// This device holds the exact bytes the catalogue described.
+/// The current kernel publication has the exact bytes the catalogue described.
 pub const STATE_INSTALLED: u8 = 1;
-/// This device holds a file at that path whose bytes are not the described ones.
+/// The ordinary file or published generation at that path is not the one the
+/// catalogue described.
 pub const STATE_MISMATCHED: u8 = 2;
 /// The platform will not run this model however many bytes are here.
 pub const STATE_REFUSED: u8 = 3;
-/// This device holds a file at the catalogue's path whose length matches, but
-/// the platform has not hashed the bytes on this pass.
+/// This device holds an ordinary file at the catalogue's path whose length
+/// matches, but it has no current kernel publication.
 ///
 /// WHY this is its own state and not "installed": a file of the right length
-/// is not the file the catalogue described, and the kernel keeps no digest for
-/// a payload that lives on the device rather than in the heap. Saying
-/// "installed" without the bytes would be a claim the platform cannot make,
-/// and saying "mismatched" would be a claim it has not earned either.
+/// is not the file the catalogue described, and an ordinary file has no
+/// descriptor-bound publication identity. Saying "installed" without that
+/// identity would be a claim the platform cannot make, and saying
+/// "mismatched" would be a claim it has not earned either.
 pub const STATE_PRESENT: u8 = 4;
 
 /// The model role the catalogue's `role` field names.
@@ -233,18 +235,16 @@ impl ModelEntry {
 
 /// The state this device found for the model at `entry.device_path`.
 ///
-/// WHY the bytes are compared and not just the size: a file of the right
-/// length that is not the file the catalogue described would report itself
-/// installed, and the first symptom would be a model that answers with
-/// numbers nobody published. The digest is the only comparison that says
-/// "these are the bytes".
+/// WHY the publication identity is compared and not just the size: a file of
+/// the right length that is not the file the catalogue described would report
+/// itself installed, and the first symptom would be a model that answers with
+/// numbers nobody published. The kernel's descriptor-bound digest is the
+/// comparison that says "these are the bytes in this publication".
 ///
-/// WHY a file with no digest is "present" and not "installed": the kernel
-/// keeps no SHA-256 for a payload whose bytes live on the device, so the
-/// stat record hands back a zero digest. That zero is not evidence of
-/// anything, and reading it as a mismatch would report corruption the
-/// platform never looked for. The bytes are hashed by `verify_bytes`, which
-/// streams the file; until that pass has run, the honest word is "present".
+/// WHY an ordinary file is "present" and not "installed": it has no kernel
+/// publication identity, even when its path and length are the catalogue's.
+/// The storage service may stage and publish it, but until that transaction
+/// completes, the honest word is "present".
 fn observe(entry: &mut ModelEntry) {
     // WHY a refused model stays refused without a stat: the platform's
     // decision was made from the file's own geometry, and a device that holds
@@ -258,6 +258,23 @@ fn observe(entry: &mut ModelEntry) {
         entry.state = STATE_ABSENT;
         return;
     }
+    // WHY the descriptor-bound identity comes first: an ordinary file can be
+    // made to look like the catalogue's bytes, while a published generation
+    // carries the digest and generation the kernel measured. The catalogue's
+    // installed state therefore means a current kernel publication, not merely
+    // a path whose stat record happens to name the expected digest.
+    if let Some(published) = artifact_lifecycle::observe_published(path) {
+        if published.size == entry.size_bytes && published.payload_id == entry.digest {
+            entry.state = STATE_INSTALLED;
+        } else {
+            entry.state = STATE_MISMATCHED;
+            set_reason(
+                entry,
+                "the published model artifact is not the one the catalogue described.",
+            );
+        }
+        return;
+    }
     let mut stat_buf = [0u8; std::FILE_STAT_BYTES];
     let observed = match std::fs_stat(path, &mut stat_buf) {
         Ok(_) => std::FileStatRecord::parse(&stat_buf),
@@ -265,14 +282,21 @@ fn observe(entry: &mut ModelEntry) {
     };
     match observed {
         Some(record) if record.size == entry.size_bytes && record.sha256 == entry.digest => {
-            entry.state = STATE_INSTALLED;
+            // The path's stat record names the catalogue digest, but the
+            // descriptor-bound publication identity could not be read. A
+            // publication-backed registry does not call that installed.
+            entry.state = STATE_PRESENT;
+            set_reason(
+                entry,
+                "the file has the catalogue's digest, but its kernel publication identity could not be read.",
+            );
         }
         Some(record) if record.size == entry.size_bytes && record.sha256 == [0u8; 32] => {
             entry.state = STATE_PRESENT;
             set_reason(
                 entry,
-                "the file is on the device with the catalogue's length; its bytes are \
-                 verified when the model is loaded, and a mismatch is refused there.",
+                "the file is on the device with the catalogue's length, but it has no \
+                 current kernel publication; install it to publish and verify these bytes.",
             );
         }
         Some(record) => {
@@ -290,6 +314,40 @@ fn observe(entry: &mut ModelEntry) {
             entry.state = STATE_ABSENT;
         }
     }
+}
+
+/// Reads the state the device's published registry record gives one model.
+///
+/// WHY the record is read rather than reconstructed: the storage service owns
+/// the comparison between the catalogue and the kernel publications. A second
+/// comparison in the requester could race the record it is meant to observe.
+pub fn registry_state_for(model_id: &str) -> Option<u8> {
+    if model_id.is_empty() {
+        return None;
+    }
+    let fd = std::fs_open(PATH_REGISTRY_STATE, std::FS_READ).ok()?;
+    let mut buf = [0u8; MAX_STATE_BYTES];
+    let read = std::fs_read(fd, &mut buf).ok()?;
+    let _ = std::fs_close(fd);
+    if read == 0 || read > MAX_STATE_BYTES {
+        return None;
+    }
+    for line in buf[..read].split(|byte| *byte == b'\n') {
+        let mut fields = line.split(|byte| *byte == b'\t');
+        let Some(id) = fields.next() else { continue };
+        let Some(state) = fields.next() else { continue };
+        if id == model_id.as_bytes() {
+            return match state {
+                b"absent" => Some(STATE_ABSENT),
+                b"installed" => Some(STATE_INSTALLED),
+                b"mismatched" => Some(STATE_MISMATCHED),
+                b"refused" => Some(STATE_REFUSED),
+                b"present" => Some(STATE_PRESENT),
+                _ => None,
+            };
+        }
+    }
+    None
 }
 
 /// Writes a reason into an entry, keeping the catalogue's own wording when

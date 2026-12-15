@@ -1,0 +1,246 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-FileCopyrightText: 2026 Bharath B R <https://github.com/Bharathcoorg>
+
+"""Contract for the system-service half of the model-artifact lifecycle.
+
+The kernel owns the durable publication transaction. These cases prove that the
+storage service reaches it only through staging and the lifecycle ABI, that the
+inference service binds trust to one descriptor-bound generation, and that the
+Agent Manager does not turn an install or uninstall acknowledgement into an
+optimistic lifecycle state.
+"""
+
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SERVICE = ROOT / "userspace" / "system-service" / "src"
+LIFECYCLE = SERVICE / "artifact_lifecycle.rs"
+LIB = SERVICE / "lib.rs"
+MODEL_OPS = SERVICE / "model_ops.rs"
+BACKEND = SERVICE / "backend.rs"
+AGENT_LIB = ROOT / "apps" / "agent_manager" / "src" / "lib.rs"
+AGENT_MAIN = ROOT / "apps" / "agent_manager" / "src" / "main.rs"
+AGENT_REGISTRY = ROOT / "apps" / "agent_manager" / "src" / "registry.rs"
+
+
+def read(path: Path) -> str:
+    assert path.is_file(), f"{path} is missing"
+    return path.read_text(encoding="utf-8")
+
+
+def function_body(source: str, signature: str) -> str:
+    start = source.index(signature)
+    brace = source.index("{", start)
+    depth = 0
+    for index in range(brace, len(source)):
+        if source[index] == "{":
+            depth += 1
+        elif source[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return source[brace:index]
+    raise AssertionError(f"unbalanced braces after {signature!r}")
+
+
+def test_storage_publishes_staged_bytes_through_the_kernel_lifecycle_abi():
+    lifecycle = read(LIFECYCLE)
+    publish = function_body(lifecycle, "pub fn publish_source(")
+    assert "staging_path_for(" in publish
+    assert "stage_source(source_path, staging_path)" in publish
+    stage = function_body(lifecycle, "fn stage_source(")
+    assert "std::fs_open(staging_path, std::FS_READ | std::FS_WRITE)" in stage
+    assert "std::fs_fsync(candidate_fd)" in stage
+    assert "std::ArtifactReplaceRequest::new(" in publish
+    assert "old_generation" in publish and "old_payload_id" in publish
+    assert "std::fs_artifact_replace(&request)" in publish
+    assert "std::fs_artifact_identity(candidate_fd)" in publish
+
+    # The final path is never written as an ordinary file. The only ordinary
+    # write in this flow is to the private staging candidate.
+    assert "fs_open(target_path, std::FS_WRITE)" not in publish
+    assert "fs_open(staging_path, std::FS_WRITE)" not in publish
+
+
+def test_storage_removal_revokes_the_descriptor_bound_publication():
+    lifecycle = read(LIFECYCLE)
+    remove = function_body(lifecycle, "pub fn remove_target(")
+    assert "std::fs_open(target_path, std::FS_READ)" in remove
+    assert "std::fs_artifact_identity(fd)" in remove
+    assert "std::ArtifactRemoveRequest::new(fd, generation, payload_id)" in remove
+    assert "std::fs_artifact_remove(&request)" in remove
+    assert "std::fs_unlink(target_path)" not in remove
+    assert "file_not_found(error)" in remove
+    assert "ArtifactError::Io" in remove
+
+
+def test_named_installs_verify_the_catalogue_identity_before_publication():
+    lib = read(LIB)
+    install = function_body(lib, "pub fn install_catalogue_model(")
+    assert "entry.size_bytes" in install
+    assert "entry.digest" in install
+    assert "publish_catalogue_candidate(entry, path)" in install
+    assert "gguf::MODEL_SOURCE_TREES" in install
+    assert "std::fs_write(" not in install
+    assert "std::fs_unlink(" not in install
+
+    candidate = function_body(lib, "fn publish_catalogue_candidate(")
+    assert "artifact_lifecycle::publish_source(" in candidate
+    assert "Some(entry.size_bytes)" in candidate
+    assert "Some(entry.digest)" in candidate
+
+
+def test_storage_handles_named_publication_and_revocation_requests():
+    lib = read(LIB)
+    run_storage = function_body(lib, "pub fn run_storage(")
+    assert "std::ai::MSG_TYPE_MODEL_INSTALL" in run_storage
+    assert "install_catalogue_model(&request[..len])" in run_storage
+    assert "std::ai::MSG_TYPE_MODEL_UNINSTALL" in run_storage
+    assert "remove_catalogue_model(&request[..len])" in run_storage
+    assert "std::service_peer_matches(std::ai::SERVICE_INFERENCE, sender)" in run_storage
+    assert "artifact_lifecycle::cleanup_staging()" in run_storage
+    assert "publish_model_registry();" in run_storage
+    assert "std::service_heartbeat(3)" in run_storage
+
+
+def test_inference_trust_names_one_kernel_publication_generation():
+    lib = read(LIB)
+    trust = function_body(lib, "fn trust_current_published_artifact(")
+    assert "std::fs_artifact_identity(fd)" in trust
+    assert "identity.status != std::ARTIFACT_STATUS_PUBLISHED" in trust
+    assert "registry.provision_artifact(" in trust
+    assert "identity.generation" in trust
+    assert "identity.generation != generation" in trust
+    assert "registry.mark_trusted(path)" in trust
+
+    verified = function_body(lib, "fn verified_open_model(")
+    assert "std::fs_artifact_identity(fd)" in verified
+    assert "identity.generation != expected_generation" in verified
+    assert "identity.payload_id != expected_digest" in verified
+    assert "identity.size != expected_size" in verified
+
+
+def test_embedding_runs_use_the_verified_descriptor():
+    lib = read(LIB)
+    run = function_body(lib, "pub(crate) fn run_installed_embedding_with_fd(")
+    assert "verified_open_model(path, fd)" in run
+    assert "weights::ModelFileDescriptor { fd }" in run
+
+    backend = read(BACKEND)
+    native = backend[backend.index("impl InferenceBackend for NativeGgufBackend") :]
+    embed = function_body(native, "fn embed(")
+    assert "std::fs_artifact_identity(fd)" in embed
+    assert "identity.generation == model.artifact_generation" in embed
+    assert "run_installed_embedding_with_fd(source_path, fd" in embed
+
+
+def test_replacement_and_revocation_invalidate_runtime_state():
+    lib = read(LIB)
+    invalidate = function_body(lib, "pub(crate) fn invalidate_model_runtime(")
+    assert "invalidate_resident_model_cache()" in invalidate
+    assert "backend.active_model_by_path(path)" in invalidate
+    assert "unload_model_everywhere(handle)" in invalidate
+
+    revoke = function_body(lib, "pub fn revoke_model_trust(")
+    assert "invalidate_model_runtime(source)" in revoke
+
+    backend = read(BACKEND)
+    loaded = function_body(backend, "pub fn active_model_by_path(")
+    assert "artifact_generation" in loaded
+    assert "pub fn bind_active_model_generation(" in backend
+
+
+def test_named_install_waits_for_publication_and_registry_observation():
+    model_ops = read(MODEL_OPS)
+    install = function_body(model_ops, "fn install(")
+    assert "std::ai::SERVICE_STORAGE_TASK_ID" in install
+    assert "std::ai::MSG_TYPE_MODEL_INSTALL" in install
+    assert "wait_for_publication(path, entry.size_bytes, entry.digest, after_generation)" in install
+    assert "wait_for_registry_state(" in install
+    assert "(entry.size_bytes, entry.digest, published.generation)" in install
+
+    uninstall = function_body(model_ops, "fn uninstall(")
+    assert "std::ai::SERVICE_STORAGE_TASK_ID" in uninstall
+    assert "reclaim_uninstalled_model(path)" in uninstall
+    assert "revoke_model_trust" not in uninstall
+
+
+def test_a_replacement_request_cannot_accept_its_pre_request_generation():
+    lib = read(LIB)
+    install = function_body(lib, "fn install_model_file(")
+    assert "let before = artifact_lifecycle::observe_published" in install
+    assert "let after_generation" in install
+    assert "model_ops::publication_satisfies" in install
+    assert "(identity.size, identity.payload_id, identity.generation)" in install
+
+    model_ops = read(MODEL_OPS)
+    wait = function_body(model_ops, "fn wait_for_publication(")
+    assert "after_generation" in wait
+    assert "publication_satisfies" in wait
+    helper = function_body(model_ops, "pub(crate) fn publication_satisfies(")
+    assert "identity.generation > previous" in helper
+
+
+def test_agent_manager_reads_the_complete_publication_registry_record():
+    registry = read(AGENT_REGISTRY)
+    catalogue = read(ROOT / "userspace" / "system-service" / "src" / "catalogue.rs")
+    assert "pub const MAX_RECORD_BYTES: usize = 8192;" in registry
+    assert "pub const MAX_STATE_BYTES: usize = 8192;" in catalogue
+    assert "pub const MAX_MODELS: usize = 16;" in registry
+
+
+def test_agent_manager_provider_state_requires_a_kernel_publication():
+    agent = read(AGENT_LIB)
+    assert "pub struct PublishedModelState" in agent
+    assert "PublishedModelState::from_registry(&registry::ModelRegistry::measure())" in agent
+    assert "install_state_from_publication(" in agent
+    assert "device.models.has_embedding_weights" not in function_body(
+        agent, "impl Provider for EmbeddingGemma2"
+    )
+    assert "device.models.has_generative_weights" not in function_body(
+        agent, "impl Provider for LocalGenerative"
+    )
+    main = read(AGENT_MAIN)
+    assert (
+        "self.device.models.publication = PublishedModelState::from_registry(&self.registry);"
+        in main
+    )
+
+
+def _optimistic_agent_manager_faults(registry: str) -> list:
+    apply = function_body(registry, "pub fn apply_verb_outcome(")
+    lifecycle_arm = apply[
+        apply.index("Verb::Install | crate::model_client::Verb::Uninstall") : apply.index(
+            "crate::model_client::Verb::Load"
+        )
+    ]
+    faults = []
+    if "RegistryState::Installed" in lifecycle_arm:
+        faults.append("install optimistically marks the model installed")
+    if "RegistryState::Absent" in lifecycle_arm:
+        faults.append("uninstall optimistically marks the model absent")
+    return faults
+
+
+def test_agent_manager_does_not_optimistically_mutate_publication_state():
+    registry = read(AGENT_REGISTRY)
+    assert _optimistic_agent_manager_faults(registry) == []
+    apply = function_body(registry, "pub fn apply_verb_outcome(")
+    lifecycle_arm = apply[
+        apply.index("Verb::Install | crate::model_client::Verb::Uninstall") : apply.index(
+            "crate::model_client::Verb::Load"
+        )
+    ]
+    assert "ModelResidency::Unknown" in lifecycle_arm
+
+
+def test_the_contract_detects_optimistic_agent_manager_state():
+    registry = read(AGENT_REGISTRY)
+    mutated = registry.replace(
+        "self.residency[idx] = ModelResidency::Unknown;",
+        "self.models[idx].state = RegistryState::Installed;\n"
+        "                self.residency[idx] = ModelResidency::Unknown;",
+        1,
+    )
+    assert mutated != registry, "the Agent Manager lifecycle arm moved; this fixture is stale"
+    faults = _optimistic_agent_manager_faults(mutated)
+    assert faults, "the optimistic Agent Manager mutation was not detected"

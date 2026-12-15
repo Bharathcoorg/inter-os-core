@@ -1022,7 +1022,10 @@ def _resident_cache_defects(inference: str, weights: str, lib: str, model_ops: s
     if "populate_resident_cache" not in setter:
         defects.append("set_resident_model_cache no longer fills the cache from the walked table")
 
-    for runner in ("fn run_installed_embedding(", "fn run_installed_generation("):
+    for runner in (
+        "pub(crate) fn run_installed_embedding_with_fd(",
+        "fn run_installed_generation(",
+    ):
         route = without_comments(function_body(lib, runner))
         if "if !set_resident_model_cache(path, &table, &info)" not in route:
             defects.append(

@@ -22,10 +22,9 @@ the fault. The rules are:
     handle and the ledger's reservation for it;
   * the embedding route refuses an untrusted model instead of answering with
     the labelled lexical baseline;
-  * an install is the user's trust decision for the file that arrived, and it
-    is that decision for a model the device already holds as well: the file
-    that was probed is the file that is trusted, and the sentence says the
-    bytes were not copied;
+  * an install is the user's trust decision for one exact kernel publication:
+    the storage service publishes staged bytes, the inference service measures
+    the descriptor-bound generation, and trust names that digest and generation;
   * no user-visible string claims the platform answers from the device itself,
     and no user-visible string names a generative provider the platform does
     not run.
@@ -57,6 +56,10 @@ def lib_source() -> str:
 
 def backend_source() -> str:
     return (SERVICE / "backend.rs").read_text(encoding="utf-8")
+
+
+def model_ops_source() -> str:
+    return (SERVICE / "model_ops.rs").read_text(encoding="utf-8")
 
 
 def function_body(source: str, signature: str) -> str:
@@ -220,11 +223,17 @@ def _reservation_faults(lib: str) -> list:
         )
 
     # A model whose file changed goes on both sides: the backend's handle and
-    # the ledger's reservation for it.
-    if "unload_model_resources(" not in code:
+    # the ledger's reservation for it. The route may use the combined helper,
+    # but that helper must perform both reclamations.
+    unload_everywhere = function_body(lib, "fn unload_model_everywhere")
+    if "unload_model_resources(" not in code and "unload_model_everywhere(handle)" not in code:
         faults.append("the changed-file path does not release the ledger's reservation for the model")
+    if "unload_model_resources(" not in unload_everywhere:
+        faults.append("the combined unload does not release the ledger's reservation for the model")
     if "backend.unload_active_model(handle)" not in code:
         faults.append("the changed-file path does not unload the model from the backend")
+    if "backend.unload_active_model(" not in unload_everywhere:
+        faults.append("the combined unload does not unload the model from the backend")
 
     # The ledger has to be able to say what it holds, or none of the above can
     # be observed at all.
@@ -268,31 +277,49 @@ def _embedding_gate_faults(lib: str) -> list:
 
 
 def _install_trust_faults(lib: str) -> list:
-    """Every way the install can stop being the user's trust decision."""
+    """Every way an install can stop being a generation-bound trust decision."""
     faults = []
     install = function_body(lib, "fn install_model_file")
-    if "trust_installed_model_file(gguf::PATH_LOCAL_MODEL_DATA)" not in install:
-        faults.append("an install no longer grants the model's trust")
-    if "gguf::PATH_LOCAL_MODEL_DATA" not in install:
-        faults.append("the trust is not granted for the path the install writes")
-    helper = function_body(lib, "fn trust_installed_model_file")
-    if "trust_measured_model_file(" not in helper:
-        faults.append("the install's trust grant no longer delegates to 'trust_measured_model_file('")
-    measured = function_body(lib, "fn trust_measured_model_file")
-    for call in ("registry.provision(", "registry.mark_trusted("):
-        if call not in measured:
+    if "(identity.size, identity.payload_id, identity.generation)" not in install:
+        faults.append("an install no longer grants trust to the published generation")
+    if "artifact_lifecycle::observe_published(gguf::PATH_LOCAL_MODEL_DATA)" not in install:
+        faults.append("the install no longer measures a kernel publication")
+    if "model_ops::publication_satisfies" not in install:
+        faults.append("the install can accept the generation that existed before its request")
+    helper = function_body(lib, "fn trust_current_published_artifact")
+    for call in (
+        "fs_artifact_identity(fd)",
+        "registry.provision_artifact(",
+        "registry.mark_trusted(",
+        "identity.generation != generation",
+    ):
+        if call not in helper:
             faults.append(f"the install's trust grant no longer makes the call {call!r}")
-    if "measure_model_file(" not in measured:
-        faults.append("the install's trust grant does not measure the installed file's own bytes")
-    # The adoption is the same decision for a model the device already holds:
-    # the file that was probed is the file that has to be trusted, and the
-    # sentence has to say the bytes were not copied.
-    if "trust_installed_model_file(path)" not in install:
-        faults.append("the adoption no longer grants trust for the model it adopted")
-    if "gguf::probe_all_models()" not in install:
-        faults.append("the adoption no longer looks for a model the device already holds")
-    if "Adopted(size, path)" not in install:
-        faults.append("the adoption no longer reports the model it adopted")
+    provision = (
+        "registry.provision_artifact(\n"
+        "        path,\n"
+        "        identity.payload_id,\n"
+        "        identity.size,\n"
+        "        identity.generation,"
+    )
+    if provision not in helper:
+        faults.append("the install's trust grant does not bind trust to the kernel publication generation")
+
+    storage = function_body(lib, "fn install_local_model")
+    if "artifact_lifecycle::publish_source(" not in storage:
+        faults.append("the storage service no longer publishes installs through the lifecycle ABI")
+    if "fs_open(gguf::PATH_LOCAL_MODEL_DATA, std::FS_WRITE)" in storage:
+        faults.append("the storage service writes the final model path directly")
+    if "trust_installed_model_file" in lib or "trust_measured_model_file" in lib:
+        faults.append("an ordinary file can still be trusted without a kernel publication")
+
+    named = function_body(model_ops_source(), "fn install(")
+    if "wait_for_publication(" not in named:
+        faults.append("the named install no longer waits for a kernel publication")
+    if "published.generation" not in named:
+        faults.append("the named install does not bind trust to the observed generation")
+    if "(entry.size_bytes, entry.digest, published.generation)" not in named:
+        faults.append("the named install does not bind trust to the catalogue identity")
     return faults
 
 
@@ -419,7 +446,11 @@ def test_the_trust_and_reservation_contract_can_fail():
     ), "a model charged to no handle passed"
 
     # 4. The changed-file path that leaves the ledger's reservation standing.
-    leaky = lib.replace("unload_model_resources(handle);", "let _ = handle;", 1)
+    leaky = lib.replace(
+        "unload_model_resources(model_handle);",
+        "let _ = model_handle;",
+        1,
+    )
     assert leaky != lib, "the ledger release the detector watches moved; this fixture is stale"
     assert any(
         "does not release the ledger's reservation" in fault
@@ -445,29 +476,37 @@ def test_the_trust_and_reservation_contract_can_fail():
         for fault in _embedding_gate_faults(fallback)
     ), "an embedding route with no trust gate passed"
 
-    # 6. The install that stops granting the model's trust.
+    # 6. The install that stops granting the published model's trust.
     ungranted = lib.replace(
-        "if trust_installed_model_file(gguf::PATH_LOCAL_MODEL_DATA).is_none()",
-        "if false",
-        1,
+        "(identity.size, identity.payload_id, identity.generation)",
+        "(0, [0; 32], 0)",
+        2,
     )
     assert ungranted != lib, "the install's trust grant the detector watches moved; this fixture is stale"
     assert any(
-        "no longer grants the model's trust" in fault
+        "no longer grants trust to the published generation" in fault
         for fault in _install_trust_faults(ungranted)
     ), "an install that grants no trust passed"
 
-    # 7. The adoption that stops trusting the model the device already holds.
-    unadopted = lib.replace(
-        "Some((_header, path)) => match trust_installed_model_file(path) {",
-        "Some((_header, path)) => match Some(0u64) {",
+    # 7. The trust grant that drops the kernel publication generation.
+    ungenerated = lib.replace(
+        "registry.provision_artifact(\n"
+        "        path,\n"
+        "        identity.payload_id,\n"
+        "        identity.size,\n"
+        "        identity.generation,",
+        "registry.provision_artifact(\n"
+        "        path,\n"
+        "        identity.payload_id,\n"
+        "        identity.size,\n"
+        "        0,",
         1,
     )
-    assert unadopted != lib, "the adoption the detector watches moved; this fixture is stale"
+    assert ungenerated != lib, "the generation-bound trust grant moved; this fixture is stale"
     assert any(
-        "no longer grants trust for the model it adopted" in fault
-        for fault in _install_trust_faults(unadopted)
-    ), "an adoption that trusts nothing passed"
+        "does not bind trust to the kernel publication generation" in fault
+        for fault in _install_trust_faults(ungenerated)
+    ), "an install that trusts a path without its publication generation passed"
 
     # 8. The user-visible string that claims the device answers by itself.
     claiming = lib.replace(

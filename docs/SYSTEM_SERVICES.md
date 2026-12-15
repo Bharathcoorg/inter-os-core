@@ -103,26 +103,41 @@ record naming **every** catalogue entry, with the state this device found:
 | State | What it means |
 | :--- | :--- |
 | `absent` | the catalogue names it; this device does not hold it |
-| `present` | a file with the catalogue's length is at the catalogue's path; its bytes have not been hashed |
-| `installed` | the bytes were hashed and they are the catalogue's bytes |
-| `mismatched` | the file on the device is not the catalogue's file |
+| `present` | a file with the catalogue's length is at the catalogue's path, but it has no current kernel publication |
+| `installed` | the current kernel publication has the catalogue's digest and length |
+| `mismatched` | the ordinary file or published generation on the device is not the catalogue's file |
 | `refused` | the platform will not run this model however many bytes are here |
 
-`present` is not `installed`. The kernel keeps no SHA-256 for a payload whose
-bytes live on the device, so settling the state means reading the whole file.
-A 318 MiB model read through the device's own read path did not finish within
-six minutes of guest CPU time on the QEMU x86_64 profile, so the storage
-service does not hash at startup: a service that cannot answer its callers for
-that long has stopped serving. The bytes are hashed where they are already
-read -- the inference service verifies an artifact against its manifest as it
-loads it (`userspace/system-service/src/backend.rs`, `verify_artifact`) and
-refuses a mismatch there.
+`present` is not `installed`. The kernel owns the immutable publication
+transaction for model payloads: it hashes a staged candidate, copies it to
+generation-specific backing, durably publishes the final path, and retains the
+retired generation until its last descriptor closes. The descriptor-bound
+publication identity carries the payload digest, length, and generation. The
+storage service writes only below the model namespaces' private `.staging/`
+areas and asks the kernel lifecycle ABI to publish or revoke a final path;
+ordinary writes, truncation, permission changes, rename, unlink, and link
+creation against a final model path are refused.
 
-The Agent Manager's Models screen reads that record and says the same words,
-and `python tools/interos.py models list` prints it from the device. The host
-command reads the record over the Studio's console filesystem channel, which
-the kernel compiles **out of production images** (`debug-control-plane`); on a
-production image the command says so rather than reporting an empty registry.
+The storage service does not hash an ordinary device-held file at startup. A
+318 MiB model read through the device's own read path did not finish within
+six minutes of guest CPU time on the QEMU x86_64 profile, so a service that
+cannot answer its callers for that long has stopped serving. Instead, an
+install stages the bytes and the kernel measures the candidate as part of the
+one durable publication transaction. The inference service binds its trust
+decision to that exact digest and generation; a replacement request records
+the generation that existed before it and cannot accept that old generation as
+its acknowledgement. A later publication requires a fresh decision, and
+replacement or revocation reclaims the resident model, tokenizer, KV cache,
+backend load, and bound sessions.
+
+The Agent Manager's Models screen reads that record and says the same words.
+Its provider install badges also come from this publication-backed record: a
+readable ordinary model file is `present`, not `installed`, and only a current
+kernel publication may produce the installed state. `python tools/interos.py
+models list` prints the record from the device. The host command reads the
+record over the Studio's console filesystem channel, which the kernel compiles
+**out of production images** (`debug-control-plane`); on a production image the
+command says so rather than reporting an empty registry.
 
 An offline import lands in the user-visible tree with
 `python tools/model_provisioning.py provision --model <file.gguf> --vfs-path
@@ -143,9 +158,9 @@ the only component that measures the device's own storage.
 
 | Verb | What it does | What the answer says |
 | :--- | :--- | :--- |
-| `LIST` | reports every catalogue entry with this device's state | the state, the digest, the path and the reason |
-| `INSTALL` | registers a file the device already holds as this model's payload | the byte count and the path it was read from |
-| `UNINSTALL` | removes the model's payload and its registry entry | that the file is no longer on the device |
+| `LIST` | reports every catalogue entry with this device's publication-backed state | the state, the digest, the path and the reason |
+| `INSTALL` | asks the storage service to publish the named model's already-present bytes, verifies them against the catalogue, then grants trust to the resulting kernel generation | the byte count and the path it was published at |
+| `UNINSTALL` | asks the storage service to revoke the named publication and every associated generation | that the public model path is no longer on the device |
 | `LOAD` | makes the model resident and holds its tensor table | the tensor count and the bytes of the table |
 | `UNLOAD` | releases the resident model | that it is no longer resident |
 
@@ -161,12 +176,15 @@ which waits for the answer's end marker rather than for a fixed delay, and
 waits longer for `LOAD` because making a model resident means walking its
 descriptor table on the device.
 
-The verbs were exercised on the x86_64 QEMU profile against a staged
-`EmbeddingGemma` file: the listing reported the file as `present`, the
-install and removal reported the byte count and the path, and the load
-reported the tensor count the device read. The guest transcript is a local
-audit artefact; the repository keeps the contract that the wiring holds
-(`tests/test_model_verb_contract.py`) rather than a captured log.
+The verb transport was exercised earlier on the x86_64 QEMU profile against a
+staged `EmbeddingGemma` file: the listing, install, removal, and load paths
+answered. The later immutable-publication lifecycle changes add a distinct
+storage-service staging/publication/removal path and generation-bound trust;
+that new path is covered by kernel unit tests and source contracts but has not
+yet been exercised end to end in the guest. The repository keeps the contract
+that the wiring holds (`tests/test_model_verb_contract.py` and
+`tests/test_model_artifact_lifecycle_integration_contract.py`) rather than
+claiming a newer guest result.
 
 ### System-wide AI path
 

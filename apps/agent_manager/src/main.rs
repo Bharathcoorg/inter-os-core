@@ -55,8 +55,9 @@ use agent_manager::{
     ChatSession, ConsentOutcome, DeviceState, EmbedProbe, GenerationAnswer,
     InstallState,
     ModelProbeStatus, PackageInstallOutcome, PackageRemoveOutcome, ProbeStage, ProbeState,
-    ProbeStatus, Provider, RegistryPackageState, RuntimeBinding, RuntimeDiagnostics,
-    SearchConfiguration, SearchSource, SelfTest, ServiceRegistry, ServiceState, Surface, ToolAuthority,
+    ProbeStatus, Provider, PublishedModelState, RegistryPackageState, RuntimeBinding,
+    RuntimeDiagnostics, SearchConfiguration, SearchSource, SelfTest, ServiceRegistry, ServiceState,
+    Surface, ToolAuthority,
     WeightState, transact_package_install, transact_package_remove, CAPABILITY_COUNT, CHAT_PROMPT_MAX,
     CHAT_TEXT_MAX, EMBED_NOTICE_TEXT_MAX, MAILBOX_PAYLOAD_MAX, MATRYOSHKA_DEFAULT_DIM,
     MAX_RESULTS_DEFAULT, MODEL_DIRECTORIES, MODEL_DIRECTORY_COUNT, PROBE_REQUEST_TEXT_MAX,
@@ -2188,6 +2189,12 @@ impl AgentManagerApp {
                 status == std::ai::STATUS_SUCCESS,
             );
         }
+        // WHY the provider state is refreshed here too: provider cards read
+        // the compact publication state carried by DeviceState, while the model
+        // table reads ModelRegistry. Leaving the former at its pre-answer
+        // observation would keep saying "installed" after an uninstall or
+        // "not installed" after an install.
+        self.device.models.publication = PublishedModelState::from_registry(&self.registry);
         if self.registry.count == 0 {
             self.selected_model = 0;
         } else if self.selected_model >= self.registry.count {

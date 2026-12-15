@@ -975,6 +975,24 @@ impl InstallState {
     }
 }
 
+/// Converts one publication-backed stage into a provider install state.
+fn install_state_from_publication(
+    stage: Option<registry::ModelLifecycleStage>,
+    status: registry::RegistryStatus,
+) -> InstallState {
+    match stage {
+        Some(stage) if stage.is_published() => InstallState::Installed,
+        Some(registry::ModelLifecycleStage::Refused) => InstallState::Unavailable,
+        Some(_) => InstallState::NotInstalled,
+        None => match status {
+            registry::RegistryStatus::NoAuthority | registry::RegistryStatus::Refused => {
+                InstallState::Unavailable
+            }
+            _ => InstallState::NotInstalled,
+        },
+    }
+}
+
 /// Whether a runtime that can serve a provider is bound.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RuntimeBinding {
@@ -1091,23 +1109,10 @@ impl Provider for EmbeddingGemma2 {
                 return InstallState::Installed;
             }
         }
-        match device.models.status {
-            ModelProbeStatus::Listed => {
-                if device.models.has_embedding_weights {
-                    InstallState::Installed
-                } else {
-                    InstallState::NotInstalled
-                }
-            }
-            ModelProbeStatus::Absent => {
-                if device.packages.status == ProbeStatus::Refused {
-                    InstallState::Unavailable
-                } else {
-                    InstallState::NotInstalled
-                }
-            }
-            ModelProbeStatus::Refused | ModelProbeStatus::NoAuthority => InstallState::Unavailable,
-        }
+        install_state_from_publication(
+            device.models.publication.stage_for_provider(self.id()),
+            device.models.publication.status,
+        )
     }
 
     fn runtime_binding(&self, device: &DeviceState) -> RuntimeBinding {
@@ -1160,23 +1165,10 @@ impl Provider for LocalGenerative {
                 return InstallState::Installed;
             }
         }
-        match device.models.status {
-            ModelProbeStatus::Listed => {
-                if device.models.has_generative_weights {
-                    InstallState::Installed
-                } else {
-                    InstallState::NotInstalled
-                }
-            }
-            ModelProbeStatus::Absent => {
-                if device.packages.status == ProbeStatus::Refused {
-                    InstallState::Unavailable
-                } else {
-                    InstallState::NotInstalled
-                }
-            }
-            ModelProbeStatus::Refused | ModelProbeStatus::NoAuthority => InstallState::Unavailable,
-        }
+        install_state_from_publication(
+            device.models.publication.stage_for_provider(self.id()),
+            device.models.publication.status,
+        )
     }
 
     /// WHY this one installs from the device: its weights arrive as a file the
@@ -1418,6 +1410,52 @@ impl ProbeStage {
     }
 }
 
+/// The publication-backed model state the Agent Manager observed.
+///
+/// WHY this is separate from the directory inventory: a readable model-shaped
+/// file proves that bytes are present, not that the kernel published them as
+/// an immutable generation. Provider install state may say "installed" only
+/// for the latter.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PublishedModelState {
+    /// The outcome of reading the platform's model registry.
+    pub status: registry::RegistryStatus,
+    /// The embedding provider's observed publication stage.
+    pub embedding: Option<registry::ModelLifecycleStage>,
+    /// The local generative provider's observed publication stage.
+    pub generative: Option<registry::ModelLifecycleStage>,
+}
+
+impl PublishedModelState {
+    /// The compact state derived from one publication-backed registry read.
+    pub fn from_registry(registry: &registry::ModelRegistry) -> Self {
+        Self {
+            status: registry.status,
+            embedding: registry.stage_for_provider("embeddinggemma2"),
+            generative: registry.stage_for_provider("local-generative"),
+        }
+    }
+
+    /// The stage observed for one provider identifier.
+    pub fn stage_for_provider(self, provider_id: &str) -> Option<registry::ModelLifecycleStage> {
+        match provider_id {
+            "embeddinggemma2" => self.embedding,
+            "local-generative" => self.generative,
+            _ => None,
+        }
+    }
+}
+
+impl Default for PublishedModelState {
+    fn default() -> Self {
+        Self {
+            status: registry::RegistryStatus::Absent,
+            embedding: None,
+            generative: None,
+        }
+    }
+}
+
 /// A measurement of the model's weights on the device.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ModelInventory {
@@ -1435,6 +1473,8 @@ pub struct ModelInventory {
     pub embedding_size_kb: u64,
     /// Size of generative weights in KB if found.
     pub generative_size_kb: u64,
+    /// The current kernel-publication state from the platform registry.
+    pub publication: PublishedModelState,
 }
 
 impl ModelInventory {
@@ -1476,6 +1516,10 @@ impl ModelInventory {
                 has_generative_weights: false,
                 embedding_size_kb: 0,
                 generative_size_kb: 0,
+                publication: PublishedModelState {
+                    status: registry::RegistryStatus::NoAuthority,
+                    ..PublishedModelState::default()
+                },
             };
         }
 
@@ -1568,6 +1612,7 @@ impl ModelInventory {
         } else {
             ModelProbeStatus::Absent
         };
+        let publication = PublishedModelState::from_registry(&registry::ModelRegistry::measure());
 
         Self {
             status,
@@ -1577,6 +1622,7 @@ impl ModelInventory {
             has_generative_weights,
             embedding_size_kb,
             generative_size_kb,
+            publication,
         }
     }
 
@@ -4905,6 +4951,7 @@ mod tests {
                     has_generative_weights: false,
                     embedding_size_kb: 0,
                     generative_size_kb: 0,
+                    publication: PublishedModelState::default(),
                 },
                 packages: PackageRegistry::empty(),
                 services: ServiceRegistry {
@@ -5000,6 +5047,7 @@ mod tests {
                 has_generative_weights: false,
                 embedding_size_kb: 0,
                 generative_size_kb: 0,
+                publication: PublishedModelState::default(),
             },
             packages: PackageRegistry::empty(),
             services: ServiceRegistry {
@@ -5040,6 +5088,11 @@ mod tests {
                 has_generative_weights: true,
                 embedding_size_kb: 1024,
                 generative_size_kb: 1024,
+                publication: PublishedModelState {
+                    status: registry::RegistryStatus::Listed,
+                    embedding: Some(registry::ModelLifecycleStage::Installed),
+                    generative: Some(registry::ModelLifecycleStage::Installed),
+                },
             },
             packages: PackageRegistry::empty(),
             services: ServiceRegistry {
@@ -5064,6 +5117,51 @@ mod tests {
     }
 
     #[test]
+    fn an_ordinary_model_file_is_not_a_published_installation() {
+        let device = DeviceState {
+            models: ModelInventory {
+                status: ModelProbeStatus::Listed,
+                entries: 1,
+                placeholders: 0,
+                has_embedding_weights: true,
+                has_generative_weights: true,
+                embedding_size_kb: 1024,
+                generative_size_kb: 1024,
+                publication: PublishedModelState {
+                    status: registry::RegistryStatus::Listed,
+                    embedding: Some(registry::ModelLifecycleStage::Downloaded),
+                    generative: Some(registry::ModelLifecycleStage::Downloaded),
+                },
+            },
+            packages: PackageRegistry::empty(),
+            services: ServiceRegistry {
+                status: ProbeStatus::Listed,
+                count: 0,
+                highest_id: 0,
+                entries: [ServiceEntry {
+                    id: 0,
+                    state: ServiceState::Unknown,
+                    abi_version: 0,
+                    age_ticks: 0,
+                    failures: 0,
+                }; MAX_SERVICES],
+            },
+        };
+        assert_eq!(
+            provider_by_id("embeddinggemma2")
+                .unwrap()
+                .install_state(&device),
+            InstallState::NotInstalled
+        );
+        assert_eq!(
+            provider_by_id("local-generative")
+                .unwrap()
+                .install_state(&device),
+            InstallState::NotInstalled
+        );
+    }
+
+    #[test]
     fn a_refused_probe_is_unavailable_and_not_not_installed() {
         // WHY this matters: "not installed" and "we were not allowed to
         // look" are different answers, and only one of them is a claim
@@ -5077,6 +5175,10 @@ mod tests {
                 has_generative_weights: false,
                 embedding_size_kb: 0,
                 generative_size_kb: 0,
+                publication: PublishedModelState {
+                    status: registry::RegistryStatus::Refused,
+                    ..PublishedModelState::default()
+                },
             },
             packages: PackageRegistry::refused(),
             services: ServiceRegistry {
@@ -5114,6 +5216,7 @@ mod tests {
                 has_generative_weights: false,
                 embedding_size_kb: 0,
                 generative_size_kb: 0,
+                publication: PublishedModelState::default(),
             },
             packages: PackageRegistry::empty(),
             services: ServiceRegistry {
@@ -5810,6 +5913,7 @@ mod tests {
             has_generative_weights: true,
             embedding_size_kb: 2048,
             generative_size_kb: 512,
+            publication: PublishedModelState::default(),
         };
         assert_eq!(inv.embedding_stage(), Some(ProbeStage::Validated));
         assert_eq!(inv.generative_stage(), Some(ProbeStage::Discovered));
@@ -5836,6 +5940,7 @@ mod tests {
                 has_generative_weights: false,
                 embedding_size_kb: 0,
                 generative_size_kb: 0,
+                publication: PublishedModelState::default(),
             };
             // No reading, no stage.
             assert_eq!(inv.embedding_stage(), None);
@@ -5864,6 +5969,7 @@ mod tests {
             has_generative_weights: false,
             embedding_size_kb: 0,
             generative_size_kb: 0,
+            publication: PublishedModelState::default(),
         };
         assert_eq!(listed.embedding_weights(), WeightState::Absent);
         assert!(listed.embedding_weights().measured());
@@ -5912,6 +6018,7 @@ mod tests {
             has_generative_weights: false,
             embedding_size_kb: 300_000,
             generative_size_kb: 0,
+            publication: PublishedModelState::default(),
         };
         assert_eq!(inv.embedding_weights(), WeightState::Present);
         assert_eq!(inv.generative_weights(), WeightState::Absent);
@@ -5970,6 +6077,7 @@ mod tests {
                 has_generative_weights: false,
                 embedding_size_kb: 0,
                 generative_size_kb: 0,
+                publication: PublishedModelState::default(),
             },
             packages: PackageRegistry::empty(),
             services: ServiceRegistry {
@@ -6022,6 +6130,7 @@ mod tests {
                 has_generative_weights: false,
                 embedding_size_kb: 0,
                 generative_size_kb: 0,
+                publication: PublishedModelState::default(),
             },
             packages: PackageRegistry::empty(),
             services: ServiceRegistry {
@@ -6059,6 +6168,7 @@ mod tests {
                 has_generative_weights: false,
                 embedding_size_kb: 0,
                 generative_size_kb: 0,
+                publication: PublishedModelState::default(),
             },
             packages: PackageRegistry::empty(),
             services: ServiceRegistry {
@@ -6109,6 +6219,7 @@ mod tests {
                 has_generative_weights: false,
                 embedding_size_kb: 0,
                 generative_size_kb: 0,
+                publication: PublishedModelState::default(),
             },
             packages: PackageRegistry::empty(),
             services: ServiceRegistry {
@@ -6174,6 +6285,11 @@ mod tests {
                 has_generative_weights: true,
                 embedding_size_kb: 0,
                 generative_size_kb: 4096,
+                publication: PublishedModelState {
+                    status: registry::RegistryStatus::Listed,
+                    embedding: None,
+                    generative: Some(registry::ModelLifecycleStage::Installed),
+                },
             },
             packages: PackageRegistry::empty(),
             services: ServiceRegistry {
@@ -6222,6 +6338,11 @@ mod tests {
                 has_generative_weights: true,
                 embedding_size_kb: 0,
                 generative_size_kb: 4096,
+                publication: PublishedModelState {
+                    status: registry::RegistryStatus::Listed,
+                    embedding: None,
+                    generative: Some(registry::ModelLifecycleStage::Installed),
+                },
             },
             packages: PackageRegistry::empty(),
             services: ServiceRegistry {
@@ -6287,6 +6408,7 @@ mod tests {
                 has_generative_weights: false,
                 embedding_size_kb: 0,
                 generative_size_kb: 0,
+                publication: PublishedModelState::default(),
             },
             packages: registry,
             services: ServiceRegistry {
