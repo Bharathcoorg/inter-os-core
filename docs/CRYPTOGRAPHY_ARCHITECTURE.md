@@ -514,6 +514,14 @@ signature. Naming a file in the second column means that file verifies: a row
 that names a verifier which verifies nothing is a defect in this table, not a
 way of describing a limit.
 
+**The update surface asks the device.** The update service runs in userspace,
+where an ML-DSA signature cannot be verified, so it does not decide for itself
+whether a package would be admitted. It asks the device
+(`sys_ota_package_admitted`), and the kernel answers from the same
+`admit_package` decision the staging path uses, so the answer is the answer
+staging would give. A package the device refuses is reported as refused and is
+never reported as an available update.
+
 The envelope is the target format for the six artifact classes named in
 Section 3.4 — the native `.rapp`, the OTA package, the OTA metadata, the boot
 image, the recovery artifact and the update record — and the kernel

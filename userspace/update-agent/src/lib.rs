@@ -219,6 +219,8 @@ pub enum UpdateError {
     PackageTooLarge,
     PackageInvalid(PackageError),
     PublisherNotTrusted,
+    /// The device's own signature policy refuses this package.
+    DevicePolicyRefused,
     Ota(OtaError),
     IoFailed,
     InvalidRequest,
@@ -253,6 +255,7 @@ impl UpdateError {
             }
             Self::PackageInvalid(PackageError::SignatureInvalid) => "invalid package signature",
             Self::PublisherNotTrusted => "package publisher not trusted",
+            Self::DevicePolicyRefused => "the device's signature policy refuses this package",
             Self::Ota(OtaError::AntiRollback) => "anti-rollback: version below floor",
             Self::Ota(OtaError::SlotDigestMismatch) => "slot digest mismatch",
             Self::Ota(OtaError::SlotHeaderCorrupt) => "slot header corrupt",
@@ -434,6 +437,16 @@ pub trait UpdatePlatform {
 
     /// Checks whether `pubkey` is in the device's trusted OTA publisher set.
     fn is_trusted_publisher(&self, pubkey: &[u8; 32]) -> Result<bool, UpdateError>;
+
+    /// Asks the device whether it would admit this package under its own
+    /// signature policy.
+    ///
+    /// WHY THE DEVICE IS ASKED: the post-quantum policy lives in the kernel,
+    /// and this service runs in userspace where an ML-DSA signature cannot be
+    /// verified. A package the device will refuse must not be reported as
+    /// available, or this surface would promise an update the device will not
+    /// take.
+    fn package_admitted_by_device(&self, package: &[u8]) -> Result<bool, UpdateError>;
 
     /// Stages a verified package into the inactive slot, invoking `on_progress`
     /// with real percentage milestones (0..=100) as sectors are written, flushed,
@@ -714,6 +727,26 @@ impl<P: UpdatePlatform> UpdateAgent<P> {
 
         match self.verify_staged_bytes(&pkg_buf[..pkg_len]) {
             Ok(manifest) => {
+                // WHY THE DEVICE IS ASKED BEFORE AN UPDATE IS CALLED AVAILABLE:
+                // the post-quantum policy lives in the kernel, and this service
+                // runs in userspace where an ML-DSA signature cannot be
+                // verified. A package the device will refuse must not be
+                // reported as available, or this surface would promise an
+                // update the device will not take.
+                let admitted = match self.platform.package_admitted_by_device(&pkg_buf[..pkg_len]) {
+                    Ok(admitted) => admitted,
+                    Err(e) => {
+                        self.available_version = 0;
+                        self.record_failure(e);
+                        return Err(e);
+                    }
+                };
+                if !admitted {
+                    let err = UpdateError::DevicePolicyRefused;
+                    self.available_version = 0;
+                    self.record_failure(err);
+                    return Err(err);
+                }
                 self.available_version = manifest.version;
                 self.target_slot = Some(self.active_slot.alternate());
                 self.state = UpdateState::Available;
@@ -1050,6 +1083,24 @@ impl UpdatePlatform for SyscallPlatform {
             let _ = pubkey;
             Err(UpdateError::NotImplemented(
                 "NOT IMPLEMENTED: Ring-3 OTA trust store requires InterOS kernel target",
+            ))
+        }
+    }
+
+    fn package_admitted_by_device(&self, package: &[u8]) -> Result<bool, UpdateError> {
+        #[cfg(target_os = "none")]
+        {
+            match ios::ota_package_admitted(package) {
+                Ok(admitted) => Ok(admitted),
+                Err(-1) => Err(UpdateError::CapabilityDenied("ota_management")),
+                Err(_) => Err(UpdateError::IoFailed),
+            }
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            let _ = package;
+            Err(UpdateError::NotImplemented(
+                "NOT IMPLEMENTED: Ring-3 OTA admission query requires InterOS kernel target",
             ))
         }
     }
@@ -1412,6 +1463,10 @@ mod tests {
         signing_seed: [u8; 32],
         trusted_keys: Vec<[u8; 32]>,
         settings: core::cell::RefCell<BTreeMap<String, Vec<u8>>>,
+        /// What the device's own policy answers when it is asked about a
+        /// package. The default is that the device admits it; a device whose
+        /// policy refuses it is what the post-quantum rule produces.
+        device_admits_packages: bool,
     }
 
     impl TestPlatform {
@@ -1428,6 +1483,7 @@ mod tests {
                 signing_seed: TEST_PUBLISHER_SEED,
                 trusted_keys: alloc_vec_one(trusted_pub),
                 settings: core::cell::RefCell::new(BTreeMap::new()),
+                device_admits_packages: true,
             }
         }
 
@@ -1499,6 +1555,10 @@ mod tests {
 
         fn is_trusted_publisher(&self, pubkey: &[u8; 32]) -> Result<bool, UpdateError> {
             Ok(self.trusted_keys.iter().any(|k| k == pubkey))
+        }
+
+        fn package_admitted_by_device(&self, _package: &[u8]) -> Result<bool, UpdateError> {
+            Ok(self.device_admits_packages)
         }
 
         fn stage_verified_package(
@@ -1773,6 +1833,47 @@ mod tests {
             a4.check_for_update(),
             Err(UpdateError::PackageInvalid(PackageError::SignatureInvalid))
         );
+    }
+
+    #[test]
+    fn a_package_the_device_refuses_is_not_reported_as_available() {
+        // WHY this matters: the post-quantum policy lives in the kernel, and
+        // this service runs in userspace where an ML-DSA signature cannot be
+        // verified. A package the device will refuse must not be called
+        // available, or this surface promises an update the device will not
+        // take.
+        let mut platform = TestPlatform::new(1);
+        platform.staged =
+            Some(platform.make_signed_package(2, BOARD_X86_QEMU_PHONE, ARCH_X86_64, b"image"));
+        platform.device_admits_packages = false;
+        let mut agent = UpdateAgent::new(platform, full_caps(), 1);
+
+        assert_eq!(
+            agent.check_for_update(),
+            Err(UpdateError::DevicePolicyRefused),
+            "a package the device refuses must not be reported as available"
+        );
+        assert_eq!(agent.available_version(), 0);
+        assert_eq!(agent.state(), UpdateState::Failed);
+        assert!(
+            agent.failure_reason().contains("device"),
+            "the reason must name the device's policy: {}",
+            agent.failure_reason()
+        );
+    }
+
+    #[test]
+    fn a_package_the_device_admits_is_reported_as_available() {
+        // WHY this is asked too: a check that always refused would satisfy the
+        // case above, and the surface would never offer an update again.
+        let mut platform = TestPlatform::new(1);
+        platform.staged =
+            Some(platform.make_signed_package(2, BOARD_X86_QEMU_PHONE, ARCH_X86_64, b"image"));
+        let mut agent = UpdateAgent::new(platform, full_caps(), 1);
+
+        assert_eq!(agent.check_for_update(), Ok(Some(2)));
+        assert_eq!(agent.available_version(), 2);
+        assert_eq!(agent.state(), UpdateState::Available);
     }
 
     #[test]

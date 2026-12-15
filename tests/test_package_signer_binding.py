@@ -55,6 +55,28 @@ def rust_fn_body(src: str, fn_name: str) -> str:
     raise AssertionError(f"unbalanced braces in fn {fn_name}")
 
 
+def rust_generic_fn_body(src: str, fn_name: str) -> str:
+    """Extracts the brace-balanced body of a Rust function that carries generic parameters.
+
+    WHY THIS EXISTS BESIDE `rust_fn_body`: a generic function is written
+    `fn name<T>(...)`, so the argument list does not follow the name directly
+    and a search for `fn name(` finds nothing.
+    """
+    idx = src.find(f"fn {fn_name}")
+    assert idx != -1, f"fn {fn_name} not found"
+    open_brace = src.find("{", idx)
+    assert open_brace != -1, f"fn {fn_name} has no body"
+    depth = 0
+    for i in range(open_brace, len(src)):
+        if src[i] == "{":
+            depth += 1
+        elif src[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return src[open_brace:i + 1]
+    raise AssertionError(f"unbalanced braces in fn {fn_name}")
+
+
 def _cargo_available() -> bool:
     return shutil.which("cargo") is not None
 
@@ -379,6 +401,79 @@ def test_the_kernel_and_userspace_verifiers_name_the_same_certificate():
     )
 
 
+def test_the_update_surface_asks_the_device_whether_it_would_admit_a_package():
+    """The availability report must be the device's answer, not a userspace guess.
+
+    WHY this matters: the post-quantum policy lives in the kernel, and the
+    update service runs in userspace where an ML-DSA signature cannot be
+    verified. A service that verified the classical signature and then called
+    the package available would promise an update the device refuses to
+    stage -- a report about a device that does not exist.
+    """
+    agent_src = read_source(UPDATE_AGENT_SOURCE)
+    ota_src = read_source("kernel/src/ota.rs")
+    syscall_src = read_source("kernel/src/syscall/mod.rs")
+    sdk_src = read_source("sdk/rust/interos-std/src/lib.rs")
+
+    # The service asks the device before it calls a package available.
+    check = rust_fn_body(agent_src, "check_for_update")
+    assert "package_admitted_by_device" in check, (
+        "the availability report must ask the device whether it would admit the package"
+    )
+    assert "UpdateError::DevicePolicyRefused" in check, (
+        "a package the device refuses must be reported as refused"
+    )
+    assert check.index("package_admitted_by_device") < check.index("UpdateState::Available"), (
+        "the device must be asked before the package is reported as available"
+    )
+    assert "self.available_version = 0;" in check, (
+        "a refused package must not leave an available version published"
+    )
+
+    # The kernel answers from the same decision the staging path uses, so the
+    # answer is the answer staging would give.
+    assert "fn admit_package(" in ota_src, (
+        "the kernel must make the admission decision in one place"
+    )
+    stage = rust_generic_fn_body(ota_src, "stage_verified_package_on_device")
+    assert "admit_package(" in stage, (
+        "the staging path must use the shared admission decision"
+    )
+    query = rust_generic_fn_body(ota_src, "package_admitted_on_device")
+    assert "admit_package(" in query, (
+        "the admission query must use the shared admission decision"
+    )
+
+    # The query is a question, not a write: it must not stage anything.
+    assert "write_slot" not in query, (
+        "the admission query must not write to the media"
+    )
+
+    # The syscall requires the OTA authority with READ rights, and asks for no
+    # more than a question needs.
+    body = rust_fn_body(syscall_src, "sys_ota_package_admitted")
+    assert "authorize_ota_management(Rights::READ)" in body, (
+        "the admission query must require the OTA authority with read rights"
+    )
+    assert "Rights::WRITE" not in body, (
+        "a question must not ask for write authority"
+    )
+    assert "ring3_package_admitted" in body, (
+        "the syscall must reach the kernel's admission decision"
+    )
+
+    # The SDK binds the same number the kernel dispatches.
+    assert "OtaPackageAdmitted = 189" in sdk_src, (
+        "the SDK must bind the admission query's syscall number"
+    )
+    assert "189 =>" in syscall_src, (
+        "the kernel must dispatch the admission query's syscall number"
+    )
+    assert "SyscallNumber::OtaPackageAdmitted" in sdk_src, (
+        "the SDK must call the admission query through the bound syscall"
+    )
+
+
 def test_the_kernel_package_trust_tests_pass():
     """The kernel's own package trust cases must pass."""
     if not _cargo_available():
@@ -414,6 +509,8 @@ def main():
     print("  [PASS] The update agent refuses mutation without the OTA authority")
     test_the_kernel_and_userspace_verifiers_name_the_same_certificate()
     print("  [PASS] The kernel and userspace verifiers name the same certificate")
+    test_the_update_surface_asks_the_device_whether_it_would_admit_a_package()
+    print("  [PASS] The update surface asks the device whether it would admit a package")
     test_the_kernel_package_trust_tests_pass()
     print("  [PASS] Kernel package trust tests pass")
     print("Package signer binding contract ALL PASS")

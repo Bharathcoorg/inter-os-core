@@ -379,6 +379,8 @@ pub enum SyscallNumber {
     FsArtifactReplace = 187,
     /// Explicitly revokes and removes a published model artifact.
     FsArtifactRemove = 188,
+    /// Asks whether the device would admit this OTA package under its own policy.
+    OtaPackageAdmitted = 189,
 }
 
 /// Current version of the immutable model-artifact syscall records.
@@ -2597,6 +2599,15 @@ pub extern "C" fn sys_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
             match result {
                 Ok(()) => SyscallResult::Success as i64,
                 Err(error) => map_artifact_fs_error(error) as i64,
+            }
+        }
+        189 => {
+            // OtaPackageAdmitted: a1 = pkg_ptr, a2 = pkg_len.
+            // Returns the package version when the device would admit it, and
+            // 0 when the device's own policy refuses it.
+            match sys_ota_package_admitted(a1, a2) {
+                Ok(v) => v as i64,
+                Err(e) => e as i64,
             }
         }
         10 => {
@@ -12700,6 +12711,33 @@ pub fn sys_ota_stage_package(
         copy_to_user(out_info_ptr, &info).map_err(|_| SyscallResult::InvalidArguments)?;
     }
     Ok(slot.index())
+}
+
+/// Asks whether the device would admit this OTA package under its own policy.
+///
+/// WHY THIS EXISTS: the update service reports whether an update is available
+/// before anyone applies it, and it runs in userspace where an ML-DSA
+/// signature cannot be verified. The device's policy lives in the kernel, so
+/// the device answers, and the answer is the same one the staging path gives.
+///
+/// WHY A REFUSAL IS A VERDICT AND NOT AN ERROR: the question is whether the
+/// device would admit this package, and "no" is an answer. An error is
+/// reserved for a question that could not be answered at all, which is what a
+/// failure to reach the durable state is.
+pub fn sys_ota_package_admitted(pkg_ptr: u64, pkg_len: u64) -> Result<usize, SyscallResult> {
+    authorize_ota_management(Rights::READ)?;
+    let len = usize::try_from(pkg_len).map_err(|_| SyscallResult::InvalidArguments)?;
+    if len == 0 || len > MAX_RING3_OTA_PACKAGE_BYTES {
+        return Err(SyscallResult::InvalidArguments);
+    }
+    let mut pkg = alloc::vec![0u8; len];
+    copy_from_user(&mut pkg, pkg_ptr, len).map_err(|_| SyscallResult::InvalidArguments)?;
+    match crate::ota::ring3_package_admitted(&pkg) {
+        Ok(version) => Ok(version as usize),
+        Err(crate::ota::Ring3OtaError::PersistenceFailed) => Err(SyscallResult::StateSyncFailed),
+        Err(crate::ota::Ring3OtaError::NoDevice) => Err(SyscallResult::DeviceError),
+        Err(_) => Ok(0),
+    }
 }
 
 pub fn sys_ota_confirm_trial() -> Result<usize, SyscallResult> {

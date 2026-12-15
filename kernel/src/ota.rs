@@ -729,22 +729,25 @@ pub fn read_ota_state_on_device<D: OtaBlockDevice>(
     })
 }
 
-/// Verifies a signed OTA package and writes it ONLY to the inactive slot on `device`,
-/// then promotes that slot to `Testing` with trial attempts armed.
-pub fn stage_verified_package_on_device<D: OtaBlockDevice>(
-    device: D,
-    layout: Layout,
+/// The device's own answer to "would this device admit this package?".
+///
+/// WHY THE DECISION IS MADE ONCE AND ASKED TWICE: the update service runs in
+/// userspace, where an ML-DSA signature cannot be verified, so it asks the
+/// device whether the package it is looking at is one the device would
+/// admit. The answer has to be the answer the staging path would give, or
+/// the update surface would call a package available that the device then
+/// refuses to stage.
+fn admit_package(
+    current: &interos_ota::state::OtaState,
     package: &[u8],
     expected_board: u32,
     expected_arch: u32,
     is_trusted: impl Fn(&[u8; 32]) -> bool,
-) -> Result<(Slot, u32), Ring3OtaError> {
-    let mut store = BlockDeviceOtaStore::new(device, layout);
-    let current = store
-        .load()
-        .map_err(|_| Ring3OtaError::PersistenceFailed)?
-        .unwrap_or_else(|| interos_ota::state::OtaState::initial(1));
-
+) -> Result<PackageManifest, Ring3OtaError> {
+    // WHY THE FLOOR IS DERIVED HERE AND NOT PASSED IN: the anti-rollback
+    // floor lives in the durable state, so a caller that passed its own copy
+    // could let the query and the staging path disagree about what the device
+    // admits. There is one state and one floor.
     let min_version = current.version_floor.max(1);
     let manifest = interos_ota::package::verify_package(
         package,
@@ -773,7 +776,7 @@ pub fn stage_verified_package_on_device<D: OtaBlockDevice>(
         _ => Ring3OtaError::InvalidPackage,
     })?;
 
-    if !interos_ota::policy::accepts_version(&current, manifest.version) {
+    if !interos_ota::policy::accepts_version(current, manifest.version) {
         return Err(Ring3OtaError::VersionTooOld);
     }
 
@@ -806,6 +809,61 @@ pub fn stage_verified_package_on_device<D: OtaBlockDevice>(
         )
         .map_err(|_| Ring3OtaError::InvalidPackage)?;
     }
+
+    Ok(manifest)
+}
+
+/// Asks whether the device would admit this OTA package, without staging it.
+///
+/// WHY THE DEVICE IS ASKED: the update service reports whether an update is
+/// available before anyone applies it, and it runs in userspace where an
+/// ML-DSA signature cannot be verified. The device's policy lives in the
+/// kernel, so the device answers, and the answer is the same one the
+/// staging path gives.
+pub fn package_admitted_on_device<D: OtaBlockDevice>(
+    device: D,
+    layout: Layout,
+    package: &[u8],
+    is_trusted: impl Fn(&[u8; 32]) -> bool,
+) -> Result<u32, Ring3OtaError> {
+    let mut store = BlockDeviceOtaStore::new(device, layout);
+    let current = store
+        .load()
+        .map_err(|_| Ring3OtaError::PersistenceFailed)?
+        .unwrap_or_else(|| interos_ota::state::OtaState::initial(1));
+    let manifest = admit_package(
+        &current,
+        package,
+        DEVICE_BOARD_ID,
+        DEVICE_ARCH_ID,
+        is_trusted,
+    )?;
+    Ok(manifest.version)
+}
+
+/// Verifies a signed OTA package and writes it ONLY to the inactive slot on `device`,
+/// then promotes that slot to `Testing` with trial attempts armed.
+pub fn stage_verified_package_on_device<D: OtaBlockDevice>(
+    device: D,
+    layout: Layout,
+    package: &[u8],
+    expected_board: u32,
+    expected_arch: u32,
+    is_trusted: impl Fn(&[u8; 32]) -> bool,
+) -> Result<(Slot, u32), Ring3OtaError> {
+    let mut store = BlockDeviceOtaStore::new(device, layout);
+    let current = store
+        .load()
+        .map_err(|_| Ring3OtaError::PersistenceFailed)?
+        .unwrap_or_else(|| interos_ota::state::OtaState::initial(1));
+
+    let manifest = admit_package(
+        &current,
+        package,
+        expected_board,
+        expected_arch,
+        is_trusted,
+    )?;
 
     let image = interos_ota::package::package_image(package)
         .map_err(|_| Ring3OtaError::InvalidPackage)?;
@@ -903,6 +961,18 @@ pub fn ring3_stage_verified_package(package: &[u8]) -> Result<(Slot, u32), Ring3
             DEVICE_ARCH_ID,
             |key| crate::package::REVOCATION_REGISTRY.lock().is_update_key_trusted(key),
         )
+    })
+}
+
+/// Ring-3 syscall backend: asks whether the device would admit this package.
+///
+/// WHY THE STAGING PATH IS NOT USED FOR THE ANSWER: staging writes to the
+/// media, and a question must not change what is on the media.
+pub fn ring3_package_admitted(package: &[u8]) -> Result<u32, Ring3OtaError> {
+    with_staging_device(|device, layout| {
+        package_admitted_on_device(device, layout, package, |key| {
+            crate::package::REVOCATION_REGISTRY.lock().is_update_key_trusted(key)
+        })
     })
 }
 
@@ -1181,5 +1251,99 @@ pub(crate) mod tests {
 
         // Clean up global registry so unrelated tests remain unaffected.
         REVOCATION_REGISTRY.lock().trusted_update_pq_keys.remove(&pq_id);
+    }
+
+    #[test]
+    fn the_admission_query_answers_what_the_staging_path_would_decide() {
+        // WHY this matters: the update service reports whether an update is
+        // available before anyone applies it, and it runs in userspace where an
+        // ML-DSA signature cannot be verified. The query has to give the
+        // answer the staging path would give, or the surface would call a
+        // package available that the device then refuses to stage.
+        let _guard = OTA_TEST_MUTEX.lock();
+        use ed25519_dalek::{Signer, SigningKey};
+        use interos_pqc::{
+            mldsa::{ml_dsa_65_keygen, ml_dsa_65_sign_deterministic},
+            SignatureAlgorithm, SignatureEntry, SignatureEnvelope, ML_DSA_65_SIGNATURE_LEN,
+        };
+        use crate::crypto::signature_envelope::key_id_for_ed25519_key;
+        use crate::package::revocation::{pq_key_id, REVOCATION_REGISTRY};
+
+        let layout = Layout {
+            meta_a_lba: 2,
+            meta_b_lba: 3,
+            slot_a_lba: 4,
+            slot_b_lba: 24,
+            slot_payload_sectors: 16,
+        };
+        let mut dev = MemBlockDev::new(64);
+        let ed_seed = [0x7Cu8; 32];
+        let ed_sk = SigningKey::from_bytes(&ed_seed);
+        let ed_pk: [u8; 32] = ed_sk.verifying_key().to_bytes();
+        let ed_key_id = key_id_for_ed25519_key(&ed_pk);
+        let (pq_pk, pq_sk) = ml_dsa_65_keygen(&[0x7Du8; 32]).expect("keygen");
+        let pq_id = pq_key_id(pq_pk.as_slice());
+
+        {
+            use crate::package::revocation::PqTrustRoot;
+            let mut reg = REVOCATION_REGISTRY.lock();
+            reg.trusted_update_pq_keys.insert(
+                pq_id,
+                PqTrustRoot {
+                    algorithm: SignatureAlgorithm::MlDsa65,
+                    public_key: pq_pk.as_slice().to_vec(),
+                    publisher: alloc::string::String::from("interos-ota-admission-test"),
+                },
+            );
+        }
+
+        let image = b"interos-admission-kernel";
+        let (classical_only_pkg, _) = signed_pkg(&ed_seed, 2, image);
+
+        let manifest = PackageManifest::decode(&classical_only_pkg).expect("manifest");
+        let digest = crate::crypto::sha256::Sha256::digest(&manifest.signed_bytes());
+        let mut env = SignatureEnvelope {
+            payload_digest: digest,
+            entries: vec![
+                SignatureEntry {
+                    algorithm: SignatureAlgorithm::Ed25519,
+                    key_id: ed_key_id,
+                    signature: vec![0u8; 64],
+                },
+                SignatureEntry {
+                    algorithm: SignatureAlgorithm::MlDsa65,
+                    key_id: pq_id,
+                    signature: vec![0u8; ML_DSA_65_SIGNATURE_LEN],
+                },
+            ],
+        };
+        let msg = env.signed_message();
+        env.entries[0].signature = ed_sk.sign(&msg).to_bytes().to_vec();
+        env.entries[1].signature = ml_dsa_65_sign_deterministic(&pq_sk, &msg, &[])
+            .expect("mldsa65 sign")
+            .as_slice()
+            .to_vec();
+        let env_bytes = env.to_bytes();
+        let mut hybrid_pkg = classical_only_pkg.clone();
+        hybrid_pkg.extend_from_slice(&env_bytes);
+
+        // The query refuses what the staging path refuses, and admits what it
+        // admits.
+        let classical_verdict = package_admitted_on_device(
+            &mut dev,
+            layout,
+            &classical_only_pkg,
+            |k| *k == ed_pk,
+        );
+        let hybrid_verdict =
+            package_admitted_on_device(&mut dev, layout, &hybrid_pkg, |k| *k == ed_pk);
+
+        // WHY THE ROOT IS REMOVED BEFORE THE ASSERTIONS: a failed assertion
+        // would otherwise leave the device's policy changed for every test
+        // that runs after this one.
+        REVOCATION_REGISTRY.lock().trusted_update_pq_keys.remove(&pq_id);
+
+        assert_eq!(classical_verdict, Err(Ring3OtaError::InvalidPackage));
+        assert_eq!(hybrid_verdict, Ok(2));
     }
 }

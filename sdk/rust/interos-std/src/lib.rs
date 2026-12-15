@@ -330,6 +330,8 @@ pub enum SyscallNumber {
     FsArtifactReplace = 187,
     /// Explicitly revokes and removes a published model artifact.
     FsArtifactRemove = 188,
+    /// Asks whether the device would admit this OTA package under its own policy.
+    OtaPackageAdmitted = 189,
 }
 
 // -----------------------------------------------------------------------------
@@ -4835,6 +4837,30 @@ pub fn ota_stage_package(
         let slot_idx = u32::from_le_bytes([info[0], info[1], info[2], info[3]]);
         let version = u32::from_le_bytes([info[4], info[5], info[6], info[7]]);
         Ok((slot_idx, version))
+    } else {
+        Err(ret)
+    }
+}
+
+/// Asks the device whether it would admit this OTA package under its own
+/// signature policy.
+///
+/// Returns `Ok(false)` when the device refuses the package. The device's
+/// post-quantum policy lives in the kernel, so a caller in userspace cannot
+/// answer this for itself; asking is what keeps an update surface from
+/// reporting a package as available that the device would then refuse.
+///
+/// Requires `CapabilityType::OtaManagement` with READ rights.
+pub fn ota_package_admitted(package: &[u8]) -> Result<bool, i64> {
+    let ret = unsafe {
+        syscall2(
+            SyscallNumber::OtaPackageAdmitted,
+            package.as_ptr() as u64,
+            package.len() as u64,
+        )
+    };
+    if ret >= 0 {
+        Ok(ret != 0)
     } else {
         Err(ret)
     }
