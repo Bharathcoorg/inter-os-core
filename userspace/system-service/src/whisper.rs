@@ -1,10 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 Bharath B R <https://github.com/Bharathcoorg>
 
-//! Zero-allocation Whisper GGUF probe and partial conv-stem helper for InterOS `voiced`.
+//! Whisper GGUF probe and partial conv-stem helper for InterOS `voiced`.
 //!
-//! Strictly `#![no_std]` and zero heap allocation. Verifies real Whisper GGUF
-//! artifacts (`general.architecture = "whisper"`, `whisper.mel_bins = 80`,
+//! Zero heap allocation on every path `voiced` runs today. One non-test function
+//! in this module does allocate -- `transcribe_whisper_mels_streamed_auto`, which
+//! sizes and zero-fills the scratch buffer it is handed -- and it is reachable
+//! only behind the disabled `WHISPER_FULL_GRAPH_IMPLEMENTED` gate; see the
+//! allocating, gated region in the Platform Truth Contract below. The
+//! `#[cfg(test)]` module builds its GGUF fixtures on the host heap, as the
+//! contract tests of every other service module in this crate do.
+//!
+//! Strictly `#![no_std]`. Verifies real Whisper GGUF artifacts
+//! (`general.architecture = "whisper"`, `whisper.mel_bins = 80`,
 //! encoder conv stem + decoder token embeddings) from VFS, rejecting legacy
 //! GGML binaries (`models/ggml-tiny.en.bin`, magic `0x67676d6c`) and absent files
 //! truthfully with `STATUS_UNAVAILABLE`.
@@ -17,6 +25,16 @@
 //!   and projects against `decoder.token_embedding.weight`).
 //! - Repository artifact note: `models/ggml-tiny.en.bin` is a legacy GGML
 //!   binary (`LEGACY_GGML_MAGIC = 0x67676d6c`), not a verified Whisper GGUF.
+//! - Allocating, gated region: while `WHISPER_FULL_GRAPH_IMPLEMENTED` is `false`,
+//!   `transcribe_whisper_mels_streamed_auto` is linked into the bare-metal build
+//!   but unreachable. `vfs_whisper_provisioned()` and `vfs_decode_whisper_mels()`
+//!   fail closed with `STATUS_UNAVAILABLE` without opening a reader, allocating
+//!   scratch, or overwriting the caller's text buffer, and the `voiced` IPC loop
+//!   refuses the request before even calling them (`voice.rs`). The `voiced`
+//!   service's kernel capability policy holds no `MemoryHeap`, so lifting the
+//!   gate is a capability decision as well as a code one: it has to arrive with
+//!   that authority, or the first allocation faults on a service that was never
+//!   given a heap.
 //! - Because `WHISPER_FULL_GRAPH_IMPLEMENTED` is `false`, `vfs_whisper_provisioned()`
 //!   returns `false` and `vfs_decode_whisper_mels()` fails closed with
 //!   `STATUS_UNAVAILABLE`.
@@ -1937,7 +1955,8 @@ pub fn vfs_whisper_provisioned() -> bool {
 /// Decodes Whisper log-mel frames using a verified Whisper GGUF in VFS on bare-metal InterOS.
 ///
 /// Fails closed with `Err(STATUS_UNAVAILABLE)` while `WHISPER_FULL_GRAPH_IMPLEMENTED`
-/// is `false`.
+/// is `false`: no reader is opened, no scratch is allocated, and `text_out` is left
+/// exactly as the caller held it.
 pub fn transcribe_whisper_mels_scratch_len(
     spec: &WhisperModelSpec,
     t_mel: usize,
@@ -1955,6 +1974,12 @@ pub fn transcribe_whisper_mels_scratch_len(
 
 /// Runs the complete streamed Whisper encoder-decoder pipeline with automatic
 /// scratch sizing and standard Whisper SOT/EOT token selection.
+///
+/// Allocates the scratch buffer it is handed on the heap, unlike the
+/// caller-supplied `transcribe_whisper_mels_streamed` it wraps. It is the only
+/// allocating non-test function in this module and is reachable only behind
+/// `WHISPER_FULL_GRAPH_IMPLEMENTED`, so a heap-holding caller is a caller that
+/// has accepted the graph is still unimplemented.
 pub fn transcribe_whisper_mels_streamed_auto<R: ByteReader>(
     reader: &mut R,
     spec: &WhisperModelSpec,
@@ -2218,9 +2243,23 @@ mod tests {
         assert!(!supports_full_transcription());
         assert!(!vfs_whisper_provisioned());
 
-        let mut text = [0u8; 32];
+        // WHY a poison-pattern buffer instead of zeros: a zeroed buffer cannot
+        // tell "untouched" from "silently cleared", so a fail-closed path that
+        // writes into the caller's transcript buffer still looks correct. The
+        // poison is what makes the no-write half of the promise observable.
+        let mut text = [0xA5u8; 32];
         assert_eq!(
             vfs_decode_whisper_mels(&[[1.0f32; WHISPER_N_MELS]; 4], true, &mut text),
+            Err(interos_std::audio::STATUS_UNAVAILABLE)
+        );
+        assert!(
+            text.iter().all(|&b| b == 0xA5),
+            "fail-closed Whisper must not write the caller's text buffer"
+        );
+        // Empty input and an empty buffer both answer 0 without writing.
+        let mut empty_out = [0xA5u8; 0];
+        assert_eq!(
+            vfs_decode_whisper_mels(&[], false, &mut empty_out),
             Err(interos_std::audio::STATUS_UNAVAILABLE)
         );
     }

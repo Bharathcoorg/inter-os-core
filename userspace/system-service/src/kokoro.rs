@@ -1,9 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 Bharath B R <https://github.com/Bharathcoorg>
 
-//! Zero-allocation Kokoro-82M GGUF probe and partial PLBERT encoder for InterOS `voiced`.
+//! Kokoro-82M GGUF probe and partial PLBERT encoder for InterOS `voiced`.
 //!
-//! Strictly `#![no_std]` and zero heap allocation. Reads real GGUF v3 weights
+//! Zero heap allocation on every path `voiced` runs today. Two non-test functions
+//! in this module do allocate: `synthesize_kokoro_utterance`, which builds every
+//! intermediate tensor as a heap `Vec` and returns the synthesized PCM as a
+//! `Vec`, and `vfs_generate_kokoro_frame`, whose bare-metal branch caches that
+//! PCM in the owning `KokoroUtteranceCache` (a heap `String` plus a heap `Vec`).
+//! Both are reachable only behind the disabled `KOKORO_FULL_GRAPH_IMPLEMENTED`
+//! gate; see the allocating, gated region in the Platform Truth Contract below.
+//! The `#[cfg(test)]` module builds its GGUF fixtures on the host heap, as the
+//! contract tests of every other service module in this crate do.
+//!
+//! Strictly `#![no_std]`. Reads real GGUF v3 weights
 //! from `kokoro-82m.gguf` (`general.architecture = "kokoro"`, 22 F32 ALBERT
 //! encoder tensors) and `mmproj-Kokoro-82M-F16.gguf` (`general.architecture =
 //! "clip"`, `clip.gen.audio.projector_type = "kokoro"`, 476 tensors).
@@ -16,6 +26,17 @@
 //! - Not yet implemented: phonemizer, duration/prosody predictor, BiLSTM,
 //!   AdaIN ResBlocks, and full iSTFT waveform decoder (`decode_kokoro_stft_frame`
 //!   only performs a condensed `a.gen.bert_enc` + `conv_post` center-tap probe).
+//! - Allocating, gated region: while `KOKORO_FULL_GRAPH_IMPLEMENTED` is `false`,
+//!   `synthesize_kokoro_utterance` and the caching branch of
+//!   `vfs_generate_kokoro_frame` are linked into the bare-metal build but
+//!   unreachable. `vfs_kokoro_provisioned()` returns `false`,
+//!   `vfs_generate_kokoro_frame()` fails closed with `STATUS_UNAVAILABLE`
+//!   without writing the caller's magnitude/phase buffers, and the `voiced` IPC
+//!   loop refuses the request before even calling it (`voice.rs`). The `voiced`
+//!   service's kernel capability policy holds no `MemoryHeap`, so lifting the
+//!   gate is a capability decision as well as a code one: it has to arrive with
+//!   that authority, or the first allocation faults on a service that was never
+//!   given a heap.
 //! - Because the full StyleTTS2 synthesis graph is not implemented
 //!   (`KOKORO_FULL_GRAPH_IMPLEMENTED = false`), `vfs_kokoro_provisioned()`
 //!   returns `false` and `vfs_generate_kokoro_frame()` fails closed with
@@ -3933,10 +3954,17 @@ pub fn vfs_kokoro_provisioned() -> bool {
     }
 }
 
-/// Synthesizes one Kokoro iSTFT frame from verified VFS GGUF weights on bare-metal InterOS.
+/// The one heap-holding piece of state in this module: the last synthesized
+/// utterance, kept so a frame-by-frame stream does not re-run the whole graph.
 ///
-/// Fails closed with `Err(STATUS_UNAVAILABLE)` while `KOKORO_FULL_GRAPH_IMPLEMENTED`
-/// is `false`.
+/// WHY the heap, when the rest of the module is stack and fixed buffers: an
+/// utterance is `total_frames * 300 + KOKORO_ISTFT_N_FFT` samples long, and a
+/// 24 kHz mono utterance of a single sentence is far past any fixed stack bound
+/// a 32-bit bare-metal task can carry.
+///
+/// Reachable only behind `KOKORO_FULL_GRAPH_IMPLEMENTED`: while it is `false`,
+/// `vfs_generate_kokoro_frame` returns `STATUS_UNAVAILABLE` before this is ever
+/// written, and `voiced` holds no `MemoryHeap` capability to hold it with.
 #[cfg(target_os = "none")]
 struct KokoroUtteranceCache {
     text: alloc::string::String,
@@ -3951,6 +3979,14 @@ static KOKORO_UTTERANCE_CACHE: crate::TicketSpinLock<Option<KokoroUtteranceCache
 /// Runs the complete Kokoro-82M utterance pipeline (`TextEncoder` ->
 /// `DurationPredictor` -> `Alignment` -> `F0/N` -> `Decoder` -> iSTFTNet
 /// generator) and returns the synthesized 24 kHz mono PCM samples.
+///
+/// Heap: every intermediate tensor is a heap-allocated `Vec`, sized from
+/// `total_frames`, and the returned PCM is a heap `Vec` too. This is the only
+/// allocating non-test function in this module whose result escapes a scratch
+/// buffer, and it is reachable only behind `KOKORO_FULL_GRAPH_IMPLEMENTED` (from
+/// `vfs_generate_kokoro_frame`, and from the host-side tests that drive it on
+/// synthetic and depot weights). A caller that reaches it has accepted a service
+/// whose kernel capability policy authorises no heap.
 pub fn synthesize_kokoro_utterance<REnc: ByteReader, RDec: ByteReader>(
     enc_reader: &mut REnc,
     enc_spec: &KokoroEncoderSpec,
@@ -4114,6 +4150,16 @@ fn pcm_slice_to_stft_frame(
     }
 }
 
+/// Synthesizes one Kokoro iSTFT frame from verified VFS GGUF weights on bare-metal InterOS.
+///
+/// Fails closed with `Err(STATUS_UNAVAILABLE)` while `KOKORO_FULL_GRAPH_IMPLEMENTED`
+/// is `false`: `mag_out` and `phase_out` are left exactly as the caller held them,
+/// no reader is opened, and the utterance cache is neither read nor written.
+///
+/// Its bare-metal branch is the second allocating, gated region of this module:
+/// it runs the heap-allocating `synthesize_kokoro_utterance` and keeps the result
+/// in the `KokoroUtteranceCache` so the remaining frames of the same utterance are
+/// served from that cache.
 pub fn vfs_generate_kokoro_frame(
     text: &str,
     frame_idx: usize,
@@ -4246,15 +4292,32 @@ mod tests {
         assert!(!supports_full_synthesis());
         assert!(!vfs_kokoro_provisioned());
 
-        let mut mag = [0.0f32; KOKORO_ISTFT_FREQS];
-        let mut phase = [0.0f32; KOKORO_ISTFT_FREQS];
+        // WHY poison-pattern buffers instead of zeros: a zeroed buffer cannot
+        // distinguish "untouched" from "silently cleared", so a fail-closed
+        // path that writes into the caller's output still looks correct. The
+        // poison is what makes the no-write half of the promise observable.
+        let mut mag = [0.5f32; KOKORO_ISTFT_FREQS];
+        let mut phase = [0.25f32; KOKORO_ISTFT_FREQS];
         assert_eq!(
             vfs_generate_kokoro_frame("hello", 0, 4, &mut mag, &mut phase),
             Err(interos_std::audio::STATUS_UNAVAILABLE)
         );
+        assert!(
+            mag.iter().all(|&m| m == 0.5),
+            "fail-closed Kokoro must not write the caller's magnitude buffer"
+        );
+        assert!(
+            phase.iter().all(|&p| p == 0.25),
+            "fail-closed Kokoro must not write the caller's phase buffer"
+        );
+        // An out-of-range frame is not an error, and must still not write.
         assert_eq!(
             vfs_generate_kokoro_frame("hello", 4, 4, &mut mag, &mut phase),
             Ok(false)
+        );
+        assert!(
+            mag.iter().all(|&m| m == 0.5) && phase.iter().all(|&p| p == 0.25),
+            "the out-of-range fast path must not write the caller's buffers"
         );
     }
 
