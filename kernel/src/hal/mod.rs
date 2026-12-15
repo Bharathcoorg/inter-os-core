@@ -125,6 +125,14 @@ impl HalDeviceInventory {
         }
     }
 
+    /// Records the lifecycle state of one HAL subsystem.
+    ///
+    /// Callers must pass the provenance the HAL itself reports via
+    /// `driver_kind()`, never a literal chosen at the call site: the inventory
+    /// is the record a reader trusts for what the platform can actually drive,
+    /// so a hardcoded claim can outlive the code that contradicts it. A
+    /// `NotPresent` driver is recorded as `Absent` regardless of the state
+    /// passed, because absent hardware cannot be online.
     pub fn register(&mut self, subsystem: HalSubsystem, driver_kind: DriverKind, state: HalLifecycleState) {
         let idx = subsystem as usize;
         self.records[idx] = HalDeviceRecord {
@@ -373,6 +381,7 @@ pub fn init() {
     let audio_hal = KernelAudioHal::new_absent();
     let sensor_hal = KernelSensorHal::new_absent();
     let modem_hal = KernelModemHal::new_absent();
+    let cam_hal = CAMERA.lock();
     let pmic_hal = FuelGaugePmicHal::new(crate::drivers::pmic::PmicFuelGauge::new(), DriverKind::VirtualQemu);
 
     let (active_count, absent_count) = {
@@ -386,7 +395,13 @@ pub fn init() {
         reg.register(HalSubsystem::Network, net_hal.driver_kind(), HalLifecycleState::Online);
         reg.register(HalSubsystem::Bluetooth, bt_hal.driver_kind(), HalLifecycleState::Absent);
         reg.register(HalSubsystem::Audio, audio_hal.driver_kind(), HalLifecycleState::Absent);
-        reg.register(HalSubsystem::Camera, DriverKind::Simulator, HalLifecycleState::Online);
+        // WHY the camera registers from the HAL's own report and not from a
+        // literal: the same call site used to hardcode `Simulator` / `Online`
+        // while `CameraSensor::capture_frame` unconditionally returned
+        // "camera sensor backend unavailable", so the inventory advertised a
+        // working driver whose only entry point refuses. Provenance now comes
+        // from the HAL, so the inventory cannot disagree with the entry point.
+        reg.register(HalSubsystem::Camera, cam_hal.driver_kind(), HalLifecycleState::Absent);
         reg.register(HalSubsystem::Sensor, sensor_hal.driver_kind(), HalLifecycleState::Absent);
         reg.register(HalSubsystem::Modem, modem_hal.driver_kind(), HalLifecycleState::Absent);
         reg.register(HalSubsystem::Pmic, pmic_hal.driver_kind(), HalLifecycleState::Online);

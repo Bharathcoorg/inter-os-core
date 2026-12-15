@@ -8,9 +8,19 @@
 //! - Bayer RAW10 demosaicing, auto-exposure, and tone mapping
 //! - Real-time on-device neural vision scene classification
 //! - Low-latency preview buffer generation for GUI compositor
+//!
+//! WHAT IS REAL ON THIS PLATFORM: the sensor register/ISP structure, the refusal
+//! path and the scene classifier above are implemented and unit-tested. WHAT IS
+//! NOT: no MIPI-CSI2 capture backend is bound on the x86 QEMU target, so
+//! [`CameraSensor::capture_frame`] refuses and
+//! [`CameraHal::driver_kind`](crate::hal::traits::CameraHal::driver_kind)
+//! reports [`DriverKind::NotPresent`]. Reported provenance must never claim a
+//! driver that the entry point contradicts.
 
 use alloc::vec::Vec;
 use spin::Mutex;
+
+use crate::hal::traits::{CameraHal, DriverKind};
 
 pub const CAMERA_MAX_WIDTH: u32 = 1920;
 pub const CAMERA_MAX_HEIGHT: u32 = 1080;
@@ -190,3 +200,25 @@ pub struct CameraFrame {
 
 /// Synchronized global hardware camera sensor singleton.
 pub static CAMERA: Mutex<CameraSensor> = Mutex::new(CameraSensor::new());
+
+impl CameraHal for CameraSensor {
+    /// Reports the provenance of the bound capture backend.
+    ///
+    /// The registered state must agree with what [`Self::capture_frame`]
+    /// actually does. No capture backend exists on this platform, so the only
+    /// truthful class is [`DriverKind::NotPresent`]. Claiming
+    /// [`DriverKind::Simulator`] while the capture entry point refuses would
+    /// present a software stub as a working driver, and
+    /// [`DriverKind::PhysicalHardware`] would claim silicon that is not bound.
+    fn driver_kind(&self) -> DriverKind {
+        DriverKind::NotPresent
+    }
+
+    /// Captures a preview frame into `out_buffer`, refusing when no capture
+    /// backend is bound. Generated pixels must never be exposed as camera
+    /// telemetry or application frames.
+    fn capture_frame(&mut self, out_buffer: &mut [u8]) -> Result<usize, &'static str> {
+        let frame = self.capture_frame()?;
+        frame.copy_to(out_buffer)
+    }
+}
