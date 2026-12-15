@@ -546,6 +546,69 @@ class StudioSecurityTests(unittest.TestCase):
         status, _, _ = self._request("POST", "/api/qemu/cmd", data={"cmd": "info version"}, headers={"Origin": "http://malicious.org"})
         self.assertEqual(status, 403, f"Expected 403 for cross-origin /api/qemu/cmd, got {status}")
 
+    def test_13b_a_cross_origin_refusal_is_delivered_and_not_reset(self):
+        """A refused request must be answered, not dropped.
+
+        WHY this case exists: the origin refusal is written before the request
+        body is read. A connection closed with unread bytes still in its
+        receive queue is reset rather than closed, and the reset can discard
+        the refusal the caller is waiting for -- so the caller sees a
+        connection error instead of the 403 that says the request was refused.
+
+        WHY the body is large: the refusal path reads no body at all, so every
+        byte the client sent is still in the receive queue when the refusal is
+        written. The body here is large enough that those bytes are certainly
+        still queued.
+
+        WHAT THIS CASE DOES NOT PROVE BY ITSELF: whether the reset discards
+        the refusal is a race, and a race does not fail on demand. The rule
+        that decides the race is pinned by the next case.
+        """
+        body = b'{"cmd": "info version", "padding": "' + b"A" * 16384 + b'"}'
+        status, payload, _ = self._request(
+            "POST",
+            "/api/qemu/cmd",
+            data=body,
+            headers={"Origin": "http://malicious.org"},
+        )
+        self.assertEqual(
+            status,
+            403,
+            f"the refusal must reach the caller, got {status}: {payload}",
+        )
+        self.assertFalse(payload.get("success", False))
+
+    def test_13c_the_origin_refusal_consumes_the_body_before_it_answers(self):
+        """The refusal must be written after the body has been read.
+
+        WHY this case is asked of the handler rather than of a socket: the
+        failure this pins is a race between the refusal and the connection
+        reset, and a race cannot be made to happen on demand. What can be
+        asked is the rule that decides the race: a handler that answers
+        without reading the body leaves those bytes in the connection's
+        receive queue, and the close that follows is a reset rather than a
+        close. The reset is what discards the refusal.
+
+        WHY this is the load-bearing case: with the drain removed from the
+        refusal path, this case fails immediately and names the handler that
+        failed. The case above it exercises the same rule end to end, where
+        the race decides whether the symptom appears at all.
+        """
+        for method, handler_name in (("POST", "do_POST"), ("GET", "do_GET")):
+            handler = object.__new__(server.StudioAPIHandler)
+            handler.command = method
+            handler.close_connection = False
+            handler._origin_allowed = lambda: False
+            calls = []
+            handler._drain_incoming_body_if_any = lambda: calls.append("drain")
+            handler._send_json = lambda status, payload, **kw: calls.append(("answer", status))
+            getattr(handler, handler_name)()
+            self.assertEqual(
+                calls,
+                ["drain", ("answer", 403)],
+                f"{handler_name} must consume the body before it answers the refusal",
+            )
+
     def test_14_raw_socket_missing_host_header_rejection(self):
         """Verify requests without any Host header are rejected over raw TCP socket."""
         s = socket.create_connection(("127.0.0.1", self.port), timeout=3)

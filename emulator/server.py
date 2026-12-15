@@ -4913,6 +4913,13 @@ class StudioAPIHandler(http.server.SimpleHTTPRequestHandler):
 
     def do_GET(self):
         if not self._origin_allowed():
+            # WHY the body is drained before the refusal is written: this
+            # handler reads no body on a refused request, so the bytes the
+            # client sent are still in the connection's receive queue when
+            # the response is written. A connection closed with unread bytes
+            # is reset rather than closed, and the reset can discard the
+            # refusal the caller is waiting for.
+            self._drain_incoming_body_if_any()
             self._send_json(403, {'success': False, 'error': 'Cross-origin request rejected'})
             return
         parsed_path = urllib.parse.urlparse(self.path)
@@ -5473,6 +5480,16 @@ class StudioAPIHandler(http.server.SimpleHTTPRequestHandler):
 
     def do_POST(self):
         if not self._origin_allowed():
+            # WHY the body is drained before the refusal is written: this
+            # handler reads no body on a refused request, so the bytes the
+            # client sent are still in the connection's receive queue when
+            # the response is written. A connection closed with unread bytes
+            # is reset rather than closed, and the reset can discard the
+            # refusal the caller is waiting for, so the caller sees a
+            # connection error instead of the refusal. Draining first makes
+            # the refusal the last thing on the wire, which is what the
+            # caller has to be told.
+            self._drain_incoming_body_if_any()
             self.close_connection = True
             self._send_json(403, {'success': False, 'error': 'Cross-origin request rejected'})
             return
