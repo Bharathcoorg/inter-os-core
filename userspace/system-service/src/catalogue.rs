@@ -454,10 +454,24 @@ pub fn admission_word(admission: u8) -> &'static [u8] {
 /// field that would is dropped rather than escaped into something the reader
 /// on the other side would have to decode.
 pub fn render_state(entries: &[ModelEntry], count: usize, buf: &mut [u8]) -> usize {
+    render_state_counted(entries, count, buf).0
+}
+
+/// Renders the record and reports how many entries it actually wrote.
+///
+/// WHY the count is reported: a record that does not fit is cut, and a caller
+/// that said "the catalogue holds N models" while the record holds fewer would
+/// claim a completeness the record does not have.
+pub fn render_state_counted(
+    entries: &[ModelEntry],
+    count: usize,
+    buf: &mut [u8],
+) -> (usize, usize) {
     let mut at = 0usize;
+    let mut written = 0usize;
     let header = b"interos-model-registry\t1\n";
     if at + header.len() > buf.len() {
-        return 0;
+        return (0, 0);
     }
     buf[at..at + header.len()].copy_from_slice(header);
     at += header.len();
@@ -516,8 +530,9 @@ pub fn render_state(entries: &[ModelEntry], count: usize, buf: &mut [u8]) -> usi
         at += len;
         buf[at] = b'\n';
         at += 1;
+        written += 1;
     }
-    at
+    (at, written)
 }
 
 /// The digest as lower-case hex.
@@ -552,7 +567,7 @@ pub fn publish_state(entries: &mut [ModelEntry]) -> (usize, usize) {
         observe(entry);
     }
     let mut buf = [0u8; MAX_STATE_BYTES];
-    let len = render_state(entries, count, &mut buf);
+    let (len, written) = render_state_counted(entries, count, &mut buf);
     if len == 0 {
         return (0, dropped);
     }
@@ -560,7 +575,7 @@ pub fn publish_state(entries: &mut [ModelEntry]) -> (usize, usize) {
         Ok(fd) => fd,
         Err(_) => return (0, dropped),
     };
-    let written = match std::fs_write(fd, &buf[..len]) {
+    let written_bytes = match std::fs_write(fd, &buf[..len]) {
         Ok(written) => written,
         Err(_) => {
             let _ = std::fs_close(fd);
@@ -569,8 +584,11 @@ pub fn publish_state(entries: &mut [ModelEntry]) -> (usize, usize) {
     };
     let _ = std::fs_fsync(fd);
     let _ = std::fs_close(fd);
-    if written == len {
-        (count, dropped)
+    if written_bytes == len {
+        // WHY the count is the number the record holds: a record that did not
+        // fit was cut, and reporting the catalogue's count would claim models
+        // the record does not name.
+        (written, dropped)
     } else {
         (0, dropped)
     }

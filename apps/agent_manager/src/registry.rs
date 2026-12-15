@@ -19,7 +19,11 @@
 pub const PATH_REGISTRY_STATE: &str = "/data/models/registry.state";
 
 /// How many models the record may name.
-pub const MAX_MODELS: usize = 16;
+///
+/// WHY this matches the storage service's catalogue window: a reader narrower
+/// than the publisher would silently omit a catalogue entry the device really
+/// holds, and the screen's absence claim would be false.
+pub const MAX_MODELS: usize = 32;
 
 /// Longest model identifier.
 pub const MAX_ID_LEN: usize = 40;
@@ -628,6 +632,10 @@ impl ModelRegistry {
             let _path = fields.next();
             let reason = fields.next().unwrap_or(b"");
             if registry.count >= MAX_MODELS {
+                // WHY the record is refused and not cut: a list that holds
+                // fewer models than the device has would make the screen's
+                // absence claim false, and a refusal says the truth.
+                registry.status = RegistryStatus::Refused;
                 break;
             }
             let mut model = RegistryModel {
