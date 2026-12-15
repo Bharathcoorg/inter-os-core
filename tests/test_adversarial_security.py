@@ -372,7 +372,7 @@ class TestAdversarialSecurity(unittest.TestCase):
         syscall_mod = os.path.join(WORKSPACE_ROOT, "kernel", "src", "syscall", "mod.rs")
         with open(syscall_mod, "r", encoding="utf-8") as f:
             sys_src = f.read()
-        self.assertIn("fn is_sensitive_settings_key", sys_src)
+        self.assertIn("fn settings_key_is_sensitive", sys_src)
         self.assertIn("credential.", sys_src)
         self.assertIn("auth.pin", sys_src)
         self.assertIn("auth.password", sys_src)
