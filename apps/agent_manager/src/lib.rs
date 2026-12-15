@@ -2831,6 +2831,91 @@ fn parse_u64_ascii(s: &[u8]) -> Option<u64> {
 ///
 /// Dispatches an `APPMCP_MSG_INVOKE` message holding an `AppMcpRequest` to `task_id`
 /// with the given `cap_handle`. Returns the reply payload if successful.
+/// A model command that another reader took out of the mailbox.
+///
+/// WHY the slot exists: the mailbox has more than one reader -- the model
+/// surface, the startup tool probe, and the reader that waits for an answer --
+/// and a command that one of them consumed would never reach the surface. The
+/// platform sends one command at a time, so one slot is enough.
+///
+/// WHY the fields are atomics: the app runs one task, and an atomic slot needs
+/// no lock and no heap. The release/acquire pair is what makes the bytes of
+/// the identifier visible to whoever takes the command.
+struct StashedModelCommand {
+    ready: core::sync::atomic::AtomicBool,
+    verb: core::sync::atomic::AtomicU8,
+    id_len: core::sync::atomic::AtomicU8,
+    id: [core::sync::atomic::AtomicU8; interos_std::ai::MODEL_REQUEST_ID_BYTES],
+}
+
+impl StashedModelCommand {
+    const fn new() -> Self {
+        Self {
+            ready: core::sync::atomic::AtomicBool::new(false),
+            verb: core::sync::atomic::AtomicU8::new(0),
+            id_len: core::sync::atomic::AtomicU8::new(0),
+            id: [const { core::sync::atomic::AtomicU8::new(0) }; interos_std::ai::MODEL_REQUEST_ID_BYTES],
+        }
+    }
+
+    fn store(&self, command: &interos_std::ai::ModelCommand) {
+        let len = (command.id_len as usize).min(self.id.len());
+        for (index, byte) in command.id[..len].iter().enumerate() {
+            self.id[index].store(*byte, core::sync::atomic::Ordering::Relaxed);
+        }
+        self.id_len
+            .store(command.id_len, core::sync::atomic::Ordering::Relaxed);
+        self.verb.store(command.verb, core::sync::atomic::Ordering::Relaxed);
+        self.ready
+            .store(true, core::sync::atomic::Ordering::Release);
+    }
+
+    fn take(&self) -> Option<interos_std::ai::ModelCommand> {
+        use core::sync::atomic::Ordering;
+        if !self.ready.load(Ordering::Acquire) {
+            return None;
+        }
+        let id_len = self.id_len.load(Ordering::Relaxed) as usize;
+        let len = id_len.min(self.id.len());
+        let mut command = interos_std::ai::ModelCommand {
+            verb: self.verb.load(Ordering::Relaxed),
+            id_len: id_len as u8,
+            id: [0; interos_std::ai::MODEL_REQUEST_ID_BYTES],
+        };
+        for index in 0..len {
+            command.id[index] = self.id[index].load(Ordering::Relaxed);
+        }
+        self.ready.store(false, Ordering::Release);
+        Some(command)
+    }
+}
+
+/// The one model command a reader that was looking for something else kept.
+static STASHED_MODEL_COMMAND: StashedModelCommand = StashedModelCommand::new();
+
+/// Keeps a model command for the model surface, if that is what the message was.
+///
+/// WHY this is offered to every reader: the platform's command arrives in the
+/// same mailbox as the answers and the tool replies, and a reader that dropped
+/// it would leave the platform waiting for an answer that never comes.
+pub fn stash_model_command(msg_type: u32, payload: &[u8]) -> bool {
+    if msg_type != interos_std::ai::MSG_TYPE_MODEL_COMMAND {
+        return false;
+    }
+    match interos_std::ai::ModelCommand::from_bytes(payload) {
+        Some(command) => {
+            STASHED_MODEL_COMMAND.store(&command);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Takes the model command a reader kept, if one is waiting.
+pub fn take_stashed_model_command() -> Option<interos_std::ai::ModelCommand> {
+    STASHED_MODEL_COMMAND.take()
+}
+
 pub fn call_appmcp_tool(
     task_id: u64,
     tool_id: u32,
@@ -2847,6 +2932,12 @@ pub fn call_appmcp_tool(
 
     let mut rx_buf = [0u8; 64];
     if let Ok((sender, msg_type, len)) = interos_std::ipc::receive_any(&mut rx_buf) {
+        // WHY the command is kept and not dropped: the platform's model
+        // command shares this mailbox, and the tool probe is not the reader
+        // that answers it.
+        if stash_model_command(msg_type, &rx_buf[..len]) {
+            return Err(interos_std::appmcp::APPMCP_STATUS_INTERNAL_ERROR);
+        }
         if sender == task_id && msg_type == interos_std::appmcp::APPMCP_MSG_RESPONSE {
             if let Some(resp) = interos_std::appmcp::AppMcpResponse::from_bytes(&rx_buf[..len]) {
                 if resp.token == req.token && resp.tool_id == tool_id {
@@ -4536,6 +4627,33 @@ pub fn build_embed_request(text: &[u8], asked_dim: Option<u32>, out: &mut [u8]) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_model_command_read_for_another_reason_is_kept_for_the_surface() {
+        // WHY this case: the mailbox carries the answers, the tool replies and
+        // the platform's model command, and a command that a reader dropped
+        // would leave the platform waiting for an answer that never comes.
+        let mut wire = [0u8; 64];
+        let command = interos_std::ai::ModelCommand::for_id(2, "kokoro-82m").expect("a command is built");
+        let len = command.to_bytes(&mut wire);
+        assert!(stash_model_command(
+            interos_std::ai::MSG_TYPE_MODEL_COMMAND,
+            &wire[..len]
+        ));
+        let taken = take_stashed_model_command().expect("the command is kept");
+        assert_eq!(taken.verb, 2);
+        assert_eq!(taken.id_str(), "kokoro-82m");
+        assert!(take_stashed_model_command().is_none(), "the slot holds one command");
+    }
+
+    #[test]
+    fn a_message_that_is_not_a_model_command_is_not_kept() {
+        assert!(!stash_model_command(
+            interos_std::ai::MSG_TYPE_MODEL_NOTICE,
+            &[1, 2, 3]
+        ));
+        assert!(take_stashed_model_command().is_none());
+    }
 
     /// An authority the kernel granted, without asking the kernel.
     ///

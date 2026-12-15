@@ -190,6 +190,9 @@ def test_agent_manager_reads_the_complete_publication_registry_record():
 
 def test_agent_manager_provider_state_requires_a_kernel_publication():
     agent = read(AGENT_LIB)
+    manifest = read(ROOT / "apps" / "agent_manager" / "manifest.json")
+    assert '"CAP_IPC_RECEIVE"' in manifest
+    assert '"CAP_AI_RESOURCE_DISCOVERY"' in manifest
     assert "pub struct PublishedModelState" in agent
     assert "PublishedModelState::from_registry(&registry::ModelRegistry::measure())" in agent
     assert "install_state_from_publication(" in agent
@@ -203,6 +206,15 @@ def test_agent_manager_provider_state_requires_a_kernel_publication():
     assert (
         "self.device.models.publication = PublishedModelState::from_registry(&self.registry);"
         in main
+    )
+    assert main.index("if app.step_model_command()") < main.index("else if !handled")
+    assert "pending_model_command" in main
+    startup = function_body(main, "pub fn new() -> Self")
+    assert startup.index("app.step_model_command()") < startup.index(
+        "app.agent_tools = ["
+    )
+    assert startup.index("app.agent_tools = [") < startup.index(
+        "app.dispatch_pending_model_command()"
     )
 
 

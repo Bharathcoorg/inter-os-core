@@ -1287,6 +1287,11 @@ pub struct AgentManagerApp {
     /// with the name it was asked about, and the platform's own words are the
     /// only sentence that may go with it.
     pub model_request: std::ai::ModelRequest,
+    /// A model command received before the app could safely issue its request.
+    ///
+    /// WHY it is held: startup tool probes read the same mailbox. A command
+    /// consumed by one of those probes would never reach the model surface.
+    pub pending_model_command: Option<(Verb, std::ai::ModelCommand)>,
     /// Which row of the registry card the person selected.
     pub selected_model: usize,
     /// The platform's last answer about a model, in its own words.
@@ -1391,11 +1396,11 @@ impl AgentManagerApp {
             tool_consent: ConsentOutcome::Refused,
             chat_consent: agent_manager::load_chat_consent(),
             agent_tools: [
-                AgentToolOutcome::execute_with_authority(AgentTool::Calculator, &authority),
-                AgentToolOutcome::execute_with_authority(AgentTool::CalendarClock, &authority),
-                AgentToolOutcome::execute_with_authority(AgentTool::StorageStats, &authority),
-                AgentToolOutcome::execute_with_authority(AgentTool::SettingsQuery, &authority),
-                AgentToolOutcome::execute_with_authority(AgentTool::CapabilityCheck, &authority),
+                AgentToolOutcome::refused(AgentTool::Calculator),
+                AgentToolOutcome::refused(AgentTool::CalendarClock),
+                AgentToolOutcome::refused(AgentTool::StorageStats),
+                AgentToolOutcome::refused(AgentTool::SettingsQuery),
+                AgentToolOutcome::refused(AgentTool::CapabilityCheck),
             ],
             diagnostics: RuntimeDiagnostics::measure(),
             ipc_latency_ticks: 0,
@@ -1404,6 +1409,7 @@ impl AgentManagerApp {
             model_verb: None,
             model_deadline: 0,
             model_request: std::ai::ModelRequest::for_list(),
+            pending_model_command: None,
             selected_model: 0,
             model_answer: [0; MODEL_ANSWER_MAX],
             model_answer_len: 0,
@@ -1416,11 +1422,22 @@ impl AgentManagerApp {
             rag_probe,
             keyboard: AgentKeyboard::new(),
         };
+        // WHY a command is taken before the startup tool probes: those probes
+        // read the same mailbox. Holding the command here prevents a tool reply
+        // wait from consuming it before the model surface can act on it.
+        let _ = app.step_model_command();
         let _ = agent_manager::restore_transcript(
             agent_manager::CHAT_STORAGE_PATH,
             app.chat_consent,
             |path| app.chat.load_from_storage(path),
         );
+        app.agent_tools = [
+            AgentToolOutcome::execute_with_authority(AgentTool::Calculator, &authority),
+            AgentToolOutcome::execute_with_authority(AgentTool::CalendarClock, &authority),
+            AgentToolOutcome::execute_with_authority(AgentTool::StorageStats, &authority),
+            AgentToolOutcome::execute_with_authority(AgentTool::SettingsQuery, &authority),
+            AgentToolOutcome::execute_with_authority(AgentTool::CapabilityCheck, &authority),
+        ];
         app.set_action(b"Measurements taken from the platform.", Tone::Muted);
         // The Calculator is the one tool whose arguments come from the person,
         // not from the platform: it evaluates the expression in the chat
@@ -1431,6 +1448,7 @@ impl AgentManagerApp {
             &app.tool_authority,
         );
         app.agent_tools[0] = calc;
+        let _ = app.dispatch_pending_model_command();
         app.rebuild();
         app
     }
@@ -2040,6 +2058,12 @@ impl AgentManagerApp {
     /// itself would need a second reader of the answer channel, and two
     /// readers of one channel is a channel that loses answers.
     pub fn step_model_command(&mut self) -> bool {
+        // WHY the stashed command is taken first: another reader may have
+        // taken the command out of the mailbox for its own reason, and the
+        // model surface is the reader that acts on it.
+        if self.adopt_stashed_model_command() {
+            return true;
+        }
         let mut rx = [0u8; 64];
         match std::ipc::receive_any(&mut rx) {
             Ok((0, std::ai::MSG_TYPE_MODEL_COMMAND, len)) => {
@@ -2063,13 +2087,48 @@ impl AgentManagerApp {
                 if let Ok(text) = core::str::from_utf8(&line[..n]) {
                     std::log(text).ok();
                 }
-                let id = if id.is_empty() { None } else { Some(id) };
-                self.request_model_verb(verb, id);
+                self.pending_model_command = Some((verb, command));
                 true
             }
-            Ok(_) => false,
+            Ok((_, msg_type, len)) => self.capture_model_command(msg_type, &rx[..len]),
             Err(_) => false,
         }
+    }
+
+    /// Keeps a model command that was read for another reason.
+    ///
+    /// WHY the readers share this: the mailbox carries the answers, the tool
+    /// replies and the platform's model command, and a reader that dropped the
+    /// command would leave the platform waiting for an answer that never comes.
+    fn capture_model_command(&mut self, msg_type: u32, payload: &[u8]) -> bool {
+        if !agent_manager::stash_model_command(msg_type, payload) {
+            return false;
+        }
+        self.adopt_stashed_model_command()
+    }
+
+    /// Moves the stashed command into the app's own pending slot.
+    fn adopt_stashed_model_command(&mut self) -> bool {
+        let Some(command) = agent_manager::take_stashed_model_command() else {
+            return false;
+        };
+        let Some(verb) = Verb::from_code(command.verb) else {
+            return false;
+        };
+        self.pending_model_command = Some((verb, command));
+        true
+    }
+
+    /// Issues a model command that was received before the app could safely ask
+    /// the inference service.
+    pub fn dispatch_pending_model_command(&mut self) -> bool {
+        let Some((verb, command)) = self.pending_model_command.take() else {
+            return false;
+        };
+        let id = command.id_str();
+        let id = if id.is_empty() { None } else { Some(id) };
+        self.request_model_verb(verb, id);
+        true
     }
 
     /// Reads the answer the platform sent for the model verb this app asked.
@@ -2102,6 +2161,9 @@ impl AgentManagerApp {
             }
             Ok((_, std::ai::MSG_TYPE_MODEL_NOTICE, len)) => self.take_model_notice(&rx[..len]),
             Ok((_, msg_type, len)) => {
+                if self.capture_model_command(msg_type, &rx[..len]) {
+                    return true;
+                }
                 if Some(msg_type) == self.model_verb.map(|verb| verb.msg_type()) {
                     self.take_model_inline(msg_type, &rx[..len])
                 } else {
@@ -6678,14 +6740,16 @@ pub extern "C" fn _start() -> ! {
             if app.step_voice_reply() {
                 dirty = Dirty::All;
             }
-        } else if !handled {
+        } else {
             // WHY the platform's command is looked for here and not only when
             // the app is asked: a console that asks this app to perform a model
             // verb arrives as a message, and an app that slept on touch events
-            // alone would never see it.
+            // alone would never see it. It is checked even when an input event
+            // was handled: the boot animation can keep the input path busy, and
+            // a model command must not wait behind it.
             if app.step_model_command() {
                 dirty = Dirty::All;
-            } else {
+            } else if !handled {
                 // Nothing was waiting: sleep until something arrives.
                 let _ = std::event_poll(std::EVENT_IPC_MSG | std::EVENT_TOUCH_INPUT, 100);
             }
@@ -6694,6 +6758,7 @@ pub extern "C" fn _start() -> ! {
         // was in flight has just ended, and the person who asked for the
         // embedding is still waiting for it. The request goes out with the text
         // the composer holds now.
+        let _ = app.dispatch_pending_model_command();
         if app.probe_pending
             && !app.chat.is_streaming
             && app.install_deadline == 0

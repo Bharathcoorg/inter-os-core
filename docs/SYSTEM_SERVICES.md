@@ -176,15 +176,27 @@ which waits for the answer's end marker rather than for a fixed delay, and
 waits longer for `LOAD` because making a model resident means walking its
 descriptor table on the device.
 
+The command is an IPC message the kernel delivers from the supervisor to the
+Agent Manager. A userspace task cannot forge one: the kernel refuses a
+userspace send of that message type, and the receive path accepts it only from
+the supervisor and only for the model surface. The Agent Manager keeps a
+command that another mailbox reader took, so the platform's verb is never lost
+between the kernel and the surface that answers it.
+
 The verb transport was exercised earlier on the x86_64 QEMU profile against a
 staged `EmbeddingGemma` file: the listing, install, removal, and load paths
 answered. The later immutable-publication lifecycle changes add a distinct
-storage-service staging/publication/removal path and generation-bound trust;
-that new path is covered by kernel unit tests and source contracts but has not
-yet been exercised end to end in the guest. The repository keeps the contract
-that the wiring holds (`tests/test_model_verb_contract.py` and
-`tests/test_model_artifact_lifecycle_integration_contract.py`) rather than
-claiming a newer guest result.
+storage-service staging/publication/removal path and generation-bound trust.
+That path was exercised end to end on the x86_64 QEMU profile against a
+provisioned data disk holding a published `kokoro-82m` artifact: the listing
+reported the model's publication-backed state, `INSTALL` answered with the
+published byte count and path after the storage service republished the
+registry, `UNINSTALL` answered after the storage service revoked the named
+publication, and the listing that followed reported the model as absent. The
+repository keeps the contract that the wiring holds
+(`tests/test_model_verb_contract.py`,
+`tests/test_model_artifact_lifecycle_integration_contract.py` and
+`tests/test_model_command_delivery_contract.py`) alongside that guest run.
 
 ### System-wide AI path
 

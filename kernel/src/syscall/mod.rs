@@ -1064,6 +1064,13 @@ fn inference_ipc_allowed(msg_type: u32, sender: TaskId, receiver: TaskId) -> boo
     )
 }
 
+/// The task id of the platform's own supervisor, which is the console's side
+/// of the model-management channel.
+const PLATFORM_SUPERVISOR: TaskId = TaskId(0);
+
+/// The task name of the app that is the platform's model surface.
+const MODEL_SURFACE_TASK: &str = "app_agent_manager";
+
 /// The endpoint rule, with the registry's answer passed in.
 ///
 /// WHY the registry's answer is a parameter: the rule asks whether a task is
@@ -1078,8 +1085,10 @@ fn inference_ipc_allowed_with(
     search: Option<TaskId>,
 ) -> bool {
     match &msg_type.to_be_bytes() {
-        // The debug console sends MDCT directly from the supervisor, never
-        // through a userspace syscall.
+        // WHY a userspace send of MDCT is refused: the model verbs are the
+        // platform's own, and a ring-3 task must not be able to forge one.
+        // The supervisor sends MDCT without a userspace syscall, and the
+        // delivery rule below is what lets that message arrive.
         b"MDCT" => false,
         b"MDCK" => inference.is_some_and(|service| service == sender),
         b"MDLS" | b"MDIN" | b"MDUN" | b"MDLD" | b"MDUL" =>
@@ -1091,6 +1100,31 @@ fn inference_ipc_allowed_with(
         }
         _ => true,
     }
+}
+
+/// Whether a message taken out of a mailbox is a model command the platform
+/// sent.
+///
+/// WHY the send rule and the delivery rule are separate: `MDCT` is refused on
+/// every userspace send, because a ring-3 task must not be able to forge a
+/// model verb. The command still has to *arrive*: the supervisor sends it to
+/// the model surface, and a receiver that applies the send rule to delivery
+/// would discard the very message the console delivered.
+///
+/// WHY the supervisor is the only accepted sender: ring-3 sends of `MDCT` are
+/// refused, so a model command in a mailbox can only have come from the kernel.
+/// The receiver is named as well, so the command reaches the model surface and
+/// not an unrelated app that happens to be running.
+fn model_command_delivery_allowed(
+    msg_type: u32,
+    sender: TaskId,
+    receiver: TaskId,
+    model_surface: Option<TaskId>,
+) -> bool {
+    if &msg_type.to_be_bytes() != b"MDCT" {
+        return false;
+    }
+    sender == PLATFORM_SUPERVISOR && model_surface == Some(receiver)
 }
 
 /// Whether a message is one of the search service's own operations.
@@ -1270,8 +1304,25 @@ pub fn sys_ipc_recv(_cap_slot: usize) -> Result<IpcMessage, SyscallResult> {
         return Err(SyscallResult::PermissionDenied);
     }
 
+    // WHY the model surface is resolved before the router is locked: the
+    // scheduler's lock is taken before the router's everywhere else in the
+    // kernel, so this lookup must not be nested inside the router's lock.
+    let model_surface = crate::task::SCHEDULER
+        .lock()
+        .find_live_task_named(MODEL_SURFACE_TASK);
+
     let received = IPC_ROUTER.lock().receive_direct(receiver_id);
     match received {
+        Ok(Some(msg))
+            if model_command_delivery_allowed(
+                msg.msg_type,
+                msg.sender,
+                receiver_id,
+                model_surface,
+            ) =>
+        {
+            Ok(msg)
+        }
         Ok(Some(msg)) if inference_ipc_allowed(msg.msg_type, msg.sender, receiver_id) => Ok(msg),
         Ok(Some(_)) => Err(SyscallResult::PermissionDenied),
         Ok(None) => Err(SyscallResult::MailboxEmpty),
@@ -12339,6 +12390,45 @@ fn model_management_messages_cannot_be_spoofed_by_unrelated_tasks() {
     assert!(allowed(b"MDCK", aid, app));
     assert!(allowed(b"MDLD", app, aid));
     assert!(!allowed(b"MDLD", search, app));
+}
+
+#[test]
+fn the_platform_model_command_is_delivered_but_cannot_be_forged() {
+    let surface = TaskId(9250);
+    let stranger = TaskId(9251);
+    let mdct = u32::from_be_bytes(*b"MDCT");
+    // WHY these cases: the console's command has to reach the model surface,
+    // it must not reach an unrelated task, a ring-3 task must not be able to
+    // deliver one, and the send rule must keep refusing a forged command.
+    assert!(
+        model_command_delivery_allowed(mdct, PLATFORM_SUPERVISOR, surface, Some(surface)),
+        "the supervisor's model command reaches the model surface"
+    );
+    assert!(
+        !model_command_delivery_allowed(mdct, PLATFORM_SUPERVISOR, stranger, Some(surface)),
+        "the model command does not reach a task that is not the model surface"
+    );
+    assert!(
+        !model_command_delivery_allowed(mdct, stranger, surface, Some(surface)),
+        "a ring-3 task cannot deliver a model command"
+    );
+    assert!(
+        !model_command_delivery_allowed(mdct, PLATFORM_SUPERVISOR, surface, None),
+        "a model command with no model surface running is not delivered"
+    );
+    assert!(
+        !model_command_delivery_allowed(
+            u32::from_be_bytes(*b"GENR"),
+            PLATFORM_SUPERVISOR,
+            surface,
+            Some(surface)
+        ),
+        "this rule is only about the model command"
+    );
+    assert!(
+        !inference_ipc_allowed_with(mdct, surface, PLATFORM_SUPERVISOR, None, None),
+        "a ring-3 task still cannot send a model command"
+    );
 }
 
 #[test]
