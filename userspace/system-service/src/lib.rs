@@ -518,91 +518,21 @@ pub fn run_sensor() -> ! {
 
 /// Registered OTA update service entrypoint (`updated` / `update-agent`).
 ///
-/// Uses explicit `cap_lookup` handles (zero ambient authority) and delegates
-/// state queries, inactive-slot staging, trial confirmation, and rollback to
-/// kernel-enforced `CapabilityType::OtaManagement` syscalls without raw block
+/// WHY THE SERVICE BODY IS NOT HERE: this daemon used to carry its own copy of
+/// the OTA logic -- read the staged package, stage it, confirm the trial,
+/// roll back. That copy had no device-admission step, so the daemon that
+/// actually ran in a device reported and applied updates without ever asking
+/// the device whether the device's own signature policy admitted the package.
+/// The service now runs the `update-agent` crate, which asks the device before
+/// it reports an update as available, so the daemon in the image and the
+/// crate's own cases are the same code.
+///
+/// The crate keeps the same guarantees this function documented: explicit
+/// `cap_lookup` handles (zero ambient authority), and kernel-enforced
+/// `CapabilityType::OtaManagement` for every mutating verb, with no raw block
 /// or general filesystem-write authority.
 pub fn run_update_agent() -> ! {
-    let _ = std::log("[updated] Ring-3 OTA update service online.");
-    let ota_cap = std::cap_lookup(std::cap_type::OTA_MANAGEMENT, 0).ok();
-    let fs_read = std::cap_lookup(std::cap_type::FILE_SYSTEM_READ, 0).ok();
-    let ipc_recv = std::cap_lookup(std::cap_type::IPC_RECEIVE, 0).ok();
-    let ipc_send = std::cap_lookup(std::cap_type::IPC_SEND, 0).ok();
-    let has_epoll = std::cap_lookup(std::cap_type::EVENT_POLL, 0).is_ok();
-
-    let mut rx_buf = [0u8; 64];
-    let mut state_rec = [0u8; 512];
-    let mut pkg_buf = [0u8; 16 * 1024];
-    loop {
-        if ipc_recv.is_some() {
-            while let Ok((sender, msg_type, len)) = std::ipc::receive_any(&mut rx_buf) {
-                if msg_type == 0x4F54_4101 && len >= 16 && &rx_buf[0..4] == b"IOTA" && ipc_send.is_some() {
-                    let op = rx_buf[5];
-                    let mut resp = [0u8; 128];
-                    resp[0..4].copy_from_slice(b"IOTA");
-                    resp[4] = 1;
-                    resp[5] = op;
-                    resp[16..20].copy_from_slice(&rx_buf[8..12]);
-                    let (ok, state_code, reason): (bool, u8, &[u8]) = if ota_cap.is_none() {
-                        (false, 7, b"capability denied: ota.management")
-                    } else {
-                        match op {
-                            1 | 2 => match std::ota_get_state(&mut state_rec) {
-                                Ok(_) => (true, 0, b"ok"),
-                                Err(_) => (false, 6, b"ota state read failed"),
-                            },
-                            3 => {
-                                if fs_read.is_none() {
-                                    (false, 6, b"capability denied: fs.read")
-                                } else if let Ok(fd) = std::fs_open("/data/ota/update.iota", std::FS_READ) {
-                                    let mut total = 0usize;
-                                    while total < pkg_buf.len() {
-                                        match std::fs_read(fd, &mut pkg_buf[total..]) {
-                                            Ok(0) | Err(_) => break,
-                                            Ok(n) => total += n,
-                                        }
-                                    }
-                                    let _ = std::fs_close(fd);
-                                    if total == 0 {
-                                        (false, 6, b"empty staged package at /data/ota/update.iota")
-                                    } else {
-                                        match std::ota_stage_package(&pkg_buf[..total], 0, 0) {
-                                            Ok((_slot, _ver)) => (true, 3, b"staged to inactive slot"),
-                                            Err(-1) => (false, 6, b"capability denied: ota.management"),
-                                            Err(-11) => (false, 6, b"untrusted publisher"),
-                                            Err(_) => (false, 6, b"invalid or rejected ota package"),
-                                        }
-                                    }
-                                } else {
-                                    (false, 6, b"no staged package at /data/ota/update.iota")
-                                }
-                            }
-                            4 => match std::ota_confirm_trial() {
-                                Ok(_) => (true, 4, b"trial confirmed"),
-                                Err(_) => (false, 6, b"trial confirmation failed"),
-                            },
-                            5 => match std::ota_rollback_slot() {
-                                Ok(_) => (true, 5, b"rolled back to previous slot"),
-                                Err(_) => (false, 6, b"rollback failed"),
-                            },
-                            _ => (false, 6, b"unknown ota operation"),
-                        }
-                    };
-                    resp[6] = u8::from(ok);
-                    resp[7] = state_code;
-                    let rlen = reason.len().min(64);
-                    resp[32] = rlen as u8;
-                    resp[36..36 + rlen].copy_from_slice(&reason[..rlen]);
-                    let _ = std::ipc::send(sender, 0x4F54_4102, &resp);
-                }
-            }
-        }
-        if has_epoll {
-            let _ = std::event_poll(std::EVENT_TIMER_TICK | std::EVENT_IPC_MSG, 50);
-        } else {
-            std::yield_now();
-        }
-    }
+    update_agent::run_service()
 }
 
 /// Publishes the model file the device already holds as a document into the

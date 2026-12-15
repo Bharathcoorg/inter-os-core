@@ -11,6 +11,14 @@ ci-fault-injection = []
 interos-std = { path = "../../sdk/rust/interos-std" }
 interos-acr = { path = "../../crates/interos-acr" }
 interos-android-format = { path = "../../crates/interos-android-format" }
+# WHY THE UPDATE SERVICE LIVES IN ITS OWN CRATE: the OTA daemon is the one
+# service whose behaviour is a security decision -- it asks the device whether
+# the device admits an update package, and the kernel owns that answer. When
+# this daemon carried its own copy of that logic, the copy in the image and the
+# copy the crate's cases exercised were two implementations, and the one in the
+# image never asked the device. The daemon below runs that crate's service, so
+# the image and the cases are the same code.
+update-agent = { path = "../update-agent" }
 
 
 # WHY: this no_std library owns the single #[panic_handler] shared by

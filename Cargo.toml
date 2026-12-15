@@ -13,6 +13,7 @@ members = [
     "sdk/rust/interos-std",
     "userspace/init",
     "userspace/system-service",
+    "userspace/update-agent",
     "apps/compositor",
     "apps/launcher",
     "apps/gallery",

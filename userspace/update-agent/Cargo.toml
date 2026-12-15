@@ -5,7 +5,14 @@ version = "0.1.0"
 edition = "2021"
 description = "InterOS Ring-3 guest OTA update service (no_std, capability-gated)"
 
-[workspace]
+# WHY THIS CRATE IS A ROOT-WORKSPACE MEMBER AND NOT A SEPARATE WORKSPACE:
+# the production `updated` daemon is built from `userspace/system-service`, and
+# that daemon runs this crate's service. While the crate sat in its own
+# workspace, the code that answered OTA requests in a real device and the code
+# the crate's own cases exercised were two different implementations, and the
+# production one never asked the device whether it admitted a package. One
+# workspace, one implementation, and the crate's cases run in the same
+# `cargo test --workspace` gate as everything else.
 
 [dependencies]
 interos-std = { path = "../../sdk/rust/interos-std" }
@@ -18,8 +25,10 @@ test = true
 bench = false
 doctest = false
 
-[[bin]]
-name = "update-agent"
-path = "src/main.rs"
-test = false
-bench = false
+# WHY THERE IS NO `[[bin]]` HERE: this crate is the one implementation of the
+# guest OTA service, and the daemon that runs it is `updated`, built from
+# `userspace/system-service` and embedded in the device image. A second
+# embeddable ELF here would be a second binary nobody builds or tests, and the
+# workspace build would refuse it anyway: the binary would need a global
+# allocator the library's use of the durable A/B store demands, and this crate
+# deliberately has no allocator of its own. One service, one binary.
