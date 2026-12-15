@@ -3258,7 +3258,9 @@ impl AgentManagerApp {
         }
         let readiness = evaluate_provider_readiness(
             ProviderExecutionKind::LocalNative,
-            self.registry.stage_for_provider(selected.id()),
+            selected
+                .model_role()
+                .and_then(|role| self.registry.stage_for_role(role)),
             ByokCredentialState::Unconfigured,
             false,
         );

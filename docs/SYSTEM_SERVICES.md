@@ -108,7 +108,14 @@ record naming **every** catalogue entry, with the state this device found:
 | `mismatched` | the ordinary file or published generation on the device is not the catalogue's file |
 | `refused` | the platform will not run this model however many bytes are here |
 
-`present` is not `installed`. The kernel owns the immutable publication
+Each line carries the catalogue's own **role** for the model (`embedding`,
+`generative-text`, `speech-recognition`, `speech-synthesis`, `vision`,
+`planning`, or `unspecified`) beside the admission. The role is how the
+platform binds a model to a job, so the Agent Manager binds a provider to a
+model through the catalogue's binding rather than by matching words inside a
+model's name; a record whose version the reader does not know is refused
+instead of being read as a different shape. `present` is not `installed`. The
+kernel owns the immutable publication
 transaction for model payloads: it hashes a staged candidate, copies it to
 generation-specific backing, durably publishes the final path, and retains the
 retired generation until its last descriptor closes. The descriptor-bound

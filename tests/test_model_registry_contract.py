@@ -394,6 +394,50 @@ class TestDeviceWiring(unittest.TestCase):
         self.assertIn("RegistryState::Present", app,
                       "the app has to be able to say what the record says")
 
+    def test_the_record_carries_the_catalogue_role_and_the_app_binds_by_it(self):
+        """A provider is a job, and the catalogue says which model does which
+        job. A reader that recovered the job from the model's name would be
+        inventing the binding it claims to report, so the role travels in the
+        record and the app binds through it."""
+        catalogue = self._read("userspace/system-service/src/catalogue.rs")
+        self.assertIn("pub fn role_word(role: u8) -> &'static [u8]", catalogue)
+        self.assertIn("push(role_word(entry.role), &mut len);", catalogue)
+        app = self._read("apps/agent_manager/src/registry.rs")
+        self.assertIn("pub fn stage_for_role(&self, role: ModelRole)", app)
+        self.assertIn("fn parse_role(word: &[u8]) -> Option<ModelRole>", app)
+        # The old binding matched words inside a model's name.
+        self.assertNotIn("contains_ascii_ci_bytes", app)
+        self.assertNotIn('b"embedding")', app)
+        self.assertNotIn('b"kokoro")', app)
+        # The provider states the role it serves; the reader is told the role,
+        # never a provider name it would have to match against model names.
+        provider = self._read("apps/agent_manager/src/lib.rs")
+        self.assertIn("fn model_role(&self) -> Option<interos_std::companion::ModelRole>", provider)
+        self.assertNotIn("pub fn stage_for_provider", provider)
+        self.assertNotIn("pub fn stage_for_provider", app)
+
+    def test_the_record_version_is_the_same_on_both_sides(self):
+        """The record's columns are positional, so a reader that met a record
+        of another shape would put a role where a size belongs. The version
+        says which shape the record is in, and the reader refuses what it does
+        not know."""
+        catalogue = self._read("userspace/system-service/src/catalogue.rs")
+        app = self._read("apps/agent_manager/src/registry.rs")
+        self.assertIn('b"interos-model-registry\\t2\\n"', catalogue)
+        self.assertIn('pub const RECORD_HEADER: &[u8] = b"interos-model-registry\\t2";', app)
+
+    def test_the_host_command_reads_the_role_column(self):
+        cli = self._read("tools/interos.py")
+        self.assertIn("model_id, state, admission, role, size, digest, path = fields[:7]", cli)
+
+    def test_the_host_command_refuses_a_record_of_another_shape(self):
+        """The record's columns are positional, so a record of another version
+        would put a role where a size belongs. The command refuses what it
+        does not know."""
+        cli = self._read("tools/interos.py")
+        self.assertIn('MODEL_REGISTRY_RECORD_VERSION = "2"', cli)
+        self.assertIn("if header[1] != MODEL_REGISTRY_RECORD_VERSION:", cli)
+
     def test_the_contract_runner_discovers_this_file(self):
         previous = os.getcwd()
         try:

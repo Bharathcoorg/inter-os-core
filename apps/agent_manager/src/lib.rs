@@ -1062,6 +1062,17 @@ pub trait Provider: Sync {
     /// Whether a runtime that can serve the provider is bound.
     fn runtime_binding(&self, device: &DeviceState) -> RuntimeBinding;
 
+    /// The catalogue role this provider is bound to.
+    ///
+    /// WHY the role and not a model identifier: a provider is a job, and the
+    /// catalogue says which models do which jobs. A provider that named one
+    /// catalogue identifier would go stale the day the catalogue published a
+    /// second model for the same job, and the badge would then describe a file
+    /// the device does not hold while ignoring the one it does.
+    fn model_role(&self) -> Option<interos_std::companion::ModelRole> {
+        None
+    }
+
     /// Returns the installed package version from the registry if available.
     fn package_version(&self, device: &DeviceState) -> Option<(u16, u16, u16)> {
         let pkg_id = self.package_id()?;
@@ -1103,12 +1114,16 @@ impl Provider for EmbeddingGemma2 {
         Some("org.interos.embeddinggemma2")
     }
 
+    fn model_role(&self) -> Option<interos_std::companion::ModelRole> {
+        Some(interos_std::companion::ModelRole::Embedding)
+    }
+
     fn install_state(&self, device: &DeviceState) -> InstallState {
         // WHY the publication decides: an active package is the platform's own
         // software, not the model's bytes. A badge that says "installed" because
         // a package is active would claim a model the device does not hold.
         let publication = install_state_from_publication(
-            device.models.publication.stage_for_provider(self.id()),
+            device.models.publication.stage_for_role(self.model_role()),
             device.models.publication.status,
         );
         if publication == InstallState::Installed {
@@ -1171,12 +1186,16 @@ impl Provider for LocalGenerative {
         Some("org.interos.localgenerative")
     }
 
+    fn model_role(&self) -> Option<interos_std::companion::ModelRole> {
+        Some(interos_std::companion::ModelRole::GenerativeText)
+    }
+
     fn install_state(&self, device: &DeviceState) -> InstallState {
         // WHY the publication decides: an active package is the platform's own
         // software, not the model's bytes. A badge that says "installed" because
         // a package is active would claim a model the device does not hold.
         let publication = install_state_from_publication(
-            device.models.publication.stage_for_provider(self.id()),
+            device.models.publication.stage_for_role(self.model_role()),
             device.models.publication.status,
         );
         if publication == InstallState::Installed {
@@ -1455,16 +1474,22 @@ impl PublishedModelState {
     pub fn from_registry(registry: &registry::ModelRegistry) -> Self {
         Self {
             status: registry.status,
-            embedding: registry.stage_for_provider("embeddinggemma2"),
-            generative: registry.stage_for_provider("local-generative"),
+            embedding: registry.stage_for_role(interos_std::companion::ModelRole::Embedding),
+            generative: registry.stage_for_role(interos_std::companion::ModelRole::GenerativeText),
         }
     }
 
-    /// The stage observed for one provider identifier.
-    pub fn stage_for_provider(self, provider_id: &str) -> Option<registry::ModelLifecycleStage> {
-        match provider_id {
-            "embeddinggemma2" => self.embedding,
-            "local-generative" => self.generative,
+    /// The stage observed for one catalogue role.
+    ///
+    /// WHY a role that is not bound to a provider has no stage: the state of a
+    /// model nobody is bound to is not a state this surface can report.
+    pub fn stage_for_role(
+        self,
+        role: Option<interos_std::companion::ModelRole>,
+    ) -> Option<registry::ModelLifecycleStage> {
+        match role? {
+            interos_std::companion::ModelRole::Embedding => self.embedding,
+            interos_std::companion::ModelRole::GenerativeText => self.generative,
             _ => None,
         }
     }

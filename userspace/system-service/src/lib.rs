@@ -14539,8 +14539,14 @@ mod acr_component_ipc_tests {
         let mut rendered = [0u8; catalogue::MAX_STATE_BYTES];
         let rendered_len = catalogue::render_state(&entries, count, &mut rendered);
         let text = core::str::from_utf8(&rendered[..rendered_len]).unwrap();
-        assert!(text.contains("gemma-4-e2b-it-qat-mobile-q2k\tinstalled\tadmitted\t2186186784"));
-        assert!(text.contains("gemma-4-e2b-mtp-drafter\tinstalled\tartifact-only\t59235648"));
+        // WHY the role is in the expected line: the record says which job each
+        // model does, so a reader that binds a provider to a model does so from
+        // the catalogue's own binding instead of guessing it from the name.
+        let expected =
+            "gemma-4-e2b-it-qat-mobile-q2k\tinstalled\tadmitted\tgenerative-text\t2186186784";
+        assert!(text.contains(expected));
+        let drafter = "gemma-4-e2b-mtp-drafter\tinstalled\tartifact-only\tplanning\t59235648";
+        assert!(text.contains(drafter));
     }
 
     #[test]

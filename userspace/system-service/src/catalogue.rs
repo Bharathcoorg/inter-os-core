@@ -446,6 +446,25 @@ pub fn admission_word(admission: u8) -> &'static [u8] {
     }
 }
 
+/// The word the registry record uses for a model role.
+///
+/// WHY the record carries the role: a role is how the platform binds a model
+/// to a job, and the catalogue is where the platform says which model does
+/// which job. A reader that had to recover the job from the model's name
+/// would be inventing the binding it claims to report, and a name that says
+/// "embedding" is not the same statement as the catalogue's role.
+pub fn role_word(role: u8) -> &'static [u8] {
+    match role {
+        ROLE_EMBEDDING => b"embedding",
+        ROLE_GENERATIVE_TEXT => b"generative-text",
+        ROLE_SPEECH_RECOGNITION => b"speech-recognition",
+        ROLE_SPEECH_SYNTHESIS => b"speech-synthesis",
+        ROLE_VISION => b"vision",
+        ROLE_PLANNING => b"planning",
+        _ => b"unspecified",
+    }
+}
+
 /// Renders the device's registry record.
 ///
 /// WHY the record is tab-separated lines and not JSON: this file is read by a
@@ -453,6 +472,12 @@ pub fn admission_word(admission: u8) -> &'static [u8] {
 /// the line ambiguous. The catalogue's own fields never contain one, and a
 /// field that would is dropped rather than escaped into something the reader
 /// on the other side would have to decode.
+///
+/// WHY the record carries the model's role: the record says which job each
+/// model does, so a reader that binds a provider to a model does so from the
+/// catalogue's own binding instead of guessing it from the model's name. The
+/// columns are the identifier, the state, the admission, the role, the byte
+/// count, the digest, the device path and the platform's reason.
 pub fn render_state(entries: &[ModelEntry], count: usize, buf: &mut [u8]) -> usize {
     render_state_counted(entries, count, buf).0
 }
@@ -469,7 +494,11 @@ pub fn render_state_counted(
 ) -> (usize, usize) {
     let mut at = 0usize;
     let mut written = 0usize;
-    let header = b"interos-model-registry\t1\n";
+    // WHY the record carries a version: the columns are positional, and a
+    // reader that met an older record would put a role where a size belongs.
+    // The version says which shape the record is in, so a reader that does not
+    // know it refuses the record instead of misreading it.
+    let header = b"interos-model-registry\t2\n";
     if at + header.len() > buf.len() {
         return (0, 0);
     }
@@ -490,6 +519,7 @@ pub fn render_state_counted(
         push(entry.id_str().as_bytes(), &mut len);
         push(state_word(entry.state), &mut len);
         push(admission_word(entry.admission), &mut len);
+        push(role_word(entry.role), &mut len);
         let mut number = [0u8; 24];
         let mut number_len = 0usize;
         let mut digits = entry.size_bytes;
@@ -1179,7 +1209,7 @@ bytes.";
     }
 
     #[test]
-    fn the_registry_record_states_the_state_and_the_reason() {
+    fn the_registry_record_states_the_state_the_role_and_the_reason() {
         let mut entries = [ModelEntry::EMPTY; MAX_MODELS];
         let count = parse(CATALOGUE, &mut entries);
         entries[0].state = STATE_INSTALLED;
@@ -1187,9 +1217,22 @@ bytes.";
         let mut buf = [0u8; MAX_STATE_BYTES];
         let len = render_state(&entries[..count], count, &mut buf);
         let text = core::str::from_utf8(&buf[..len]).unwrap_or("");
-        assert!(text.starts_with("interos-model-registry\t1\n"));
-        assert!(text.contains("one\tinstalled\tadmitted\t333590944\tb5ce9d77a3fc4b3b39ccb5643c36777911cc4eb46a66962eadfa3f5f60490d63\t/storage/models/one.gguf"));
-        assert!(text.contains("two\trefused\trefused\t59235648"));
+        assert!(text.starts_with("interos-model-registry\t2\n"));
+        assert!(text.contains("one\tinstalled\tadmitted\tembedding\t333590944\tb5ce9d77a3fc4b3b39ccb5643c36777911cc4eb46a66962eadfa3f5f60490d63\t/storage/models/one.gguf"));
+        assert!(text.contains("two\trefused\trefused\tgenerative-text\t59235648"));
         assert!(text.contains("the graph is unwalkable"));
+    }
+
+    #[test]
+    fn a_model_the_catalogue_gives_no_role_is_recorded_as_unspecified() {
+        // WHY this matters: a role the catalogue did not state must not be
+        // turned into a binding a reader would report as the platform's.
+        assert_eq!(role_word(0), b"unspecified");
+        assert_eq!(role_word(ROLE_EMBEDDING), b"embedding");
+        assert_eq!(role_word(ROLE_GENERATIVE_TEXT), b"generative-text");
+        assert_eq!(role_word(ROLE_SPEECH_RECOGNITION), b"speech-recognition");
+        assert_eq!(role_word(ROLE_SPEECH_SYNTHESIS), b"speech-synthesis");
+        assert_eq!(role_word(ROLE_VISION), b"vision");
+        assert_eq!(role_word(ROLE_PLANNING), b"planning");
     }
 }

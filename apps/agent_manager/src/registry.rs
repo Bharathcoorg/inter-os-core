@@ -15,6 +15,8 @@
 //! Strictly `#![no_std]`, zero heap allocation: every buffer is a fixed
 //! window, and a record that does not fit is refused rather than truncated.
 
+use interos_std::companion::ModelRole;
+
 /// Where the storage service publishes the device's model registry.
 pub const PATH_REGISTRY_STATE: &str = "/data/models/registry.state";
 
@@ -39,7 +41,12 @@ pub const MAX_REASON_LEN: usize = 320;
 pub const MAX_RECORD_BYTES: usize = 8192;
 
 /// The header the record starts with.
-pub const RECORD_HEADER: &[u8] = b"interos-model-registry\t1";
+///
+/// WHY the version is part of the header: the record's columns are positional,
+/// and a reader that met an older record would put a role where a size
+/// belongs. The version says which shape the record is in, so a reader that
+/// does not know it refuses the record rather than misreading it.
+pub const RECORD_HEADER: &[u8] = b"interos-model-registry\t2";
 
 /// What the device found for one model.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -108,6 +115,12 @@ pub struct RegistryModel {
     pub state: RegistryState,
     /// What the platform decided about running it.
     pub admission: Admission,
+    /// The job the catalogue binds this model to.
+    ///
+    /// WHY the role is carried here: the catalogue says which model does which
+    /// job, and a reader that recovered the job from the model's name would be
+    /// inventing the binding it claims to report.
+    pub role: ModelRole,
     /// The byte count the catalogue states for it.
     pub size_bytes: u64,
     /// Why the platform refused it, in its own words.
@@ -444,6 +457,7 @@ impl ModelRegistry {
                 id_len: 0,
                 state: RegistryState::Absent,
                 admission: Admission::Admitted,
+                role: ModelRole::Unspecified,
                 size_bytes: 0,
                 reason: [0; MAX_REASON_LEN],
                 reason_len: 0,
@@ -462,17 +476,27 @@ impl ModelRegistry {
         ModelLifecycleStage::from_observed(model.state, model.admission, self.residency[index])
     }
 
-    /// Finds the lifecycle stage matching a provider/model identifier prefix or substring.
-    pub fn stage_for_provider(&self, provider_id: &str) -> Option<ModelLifecycleStage> {
-        let idx = (0..self.count).find(|&i| {
-            let id = self.models[i].id_str();
-            id == provider_id
-                || (provider_id == "embeddinggemma2" && contains_ascii_ci_bytes(id.as_bytes(), b"embedding"))
-                || (provider_id == "local-generative" && !contains_ascii_ci_bytes(id.as_bytes(), b"embedding")
-                    && !contains_ascii_ci_bytes(id.as_bytes(), b"whisper")
-                    && !contains_ascii_ci_bytes(id.as_bytes(), b"kokoro"))
-        })?;
-        Some(self.stage_at(idx))
+    /// Finds the lifecycle stage of the models the catalogue binds to one role.
+    ///
+    /// WHY several models of one role are combined: a catalogue may hold more
+    /// than one model for a job -- different quantisations of the same family,
+    /// or a family and its decoder -- and the badge must not report "absent"
+    /// because the first entry in the record is a different file from the one
+    /// the device published. The stage reported is the best stage any model of
+    /// that role reached.
+    pub fn stage_for_role(&self, role: ModelRole) -> Option<ModelLifecycleStage> {
+        let mut best: Option<ModelLifecycleStage> = None;
+        for index in 0..self.count {
+            if self.models[index].role != role {
+                continue;
+            }
+            let stage = self.stage_at(index);
+            best = Some(match best {
+                Some(previous) if stage_rank(previous) >= stage_rank(stage) => previous,
+                _ => stage,
+            });
+        }
+        best
     }
 
     /// Updates residency from a completed platform verb answer.
@@ -538,30 +562,21 @@ impl ModelRegistry {
     }
 
     /// Derives Whisper ASR and Kokoro TTS readiness from observed registry entries.
+    ///
+    /// WHY the roles and not the names: the catalogue states which model does
+    /// which job, so a speech pipeline is found by the job it does. A model
+    /// whose name happens to contain "whisper" but whose catalogue role is
+    /// planning is not a speech recognition model, and a pipeline that counted
+    /// it would report a stage the platform never described.
     pub fn speech_readiness(&self) -> SpeechReadiness {
-        fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
-            if needle.is_empty() || needle.len() > haystack.len() {
-                return false;
-            }
-            haystack.windows(needle.len()).any(|w| {
-                w.iter()
-                    .zip(needle.iter())
-                    .all(|(a, b)| a.to_ascii_lowercase() == b.to_ascii_lowercase())
-            })
-        }
-
-        let mut asr = SpeechPipelineStatus::NotInstalled;
-        let mut tts = SpeechPipelineStatus::NotInstalled;
-        for i in 0..self.count {
-            let id = self.models[i].id_str().as_bytes();
-            let status = SpeechPipelineStatus::from_stage(self.stage_at(i));
-            if contains_ascii_ci(id, b"whisper") || contains_ascii_ci(id, b"asr") {
-                asr = status;
-            }
-            if contains_ascii_ci(id, b"kokoro") || contains_ascii_ci(id, b"tts") {
-                tts = status;
-            }
-        }
+        let asr = self
+            .stage_for_role(ModelRole::SpeechRecognition)
+            .map(SpeechPipelineStatus::from_stage)
+            .unwrap_or(SpeechPipelineStatus::NotInstalled);
+        let tts = self
+            .stage_for_role(ModelRole::SpeechSynthesis)
+            .map(SpeechPipelineStatus::from_stage)
+            .unwrap_or(SpeechPipelineStatus::NotInstalled);
         SpeechReadiness { asr, tts }
     }
 
@@ -627,6 +642,15 @@ impl ModelRegistry {
                 Some(Some(admission)) => admission,
                 _ => continue,
             };
+            // WHY a line without a role is skipped rather than read: the role
+            // is the catalogue's own statement of what the model is for, and a
+            // line that does not carry one cannot be bound to a provider. A
+            // reader that guessed the role from the model's name would report
+            // a binding the platform never made.
+            let role = match fields.next().map(parse_role) {
+                Some(Some(role)) => role,
+                _ => continue,
+            };
             let size = fields.next().and_then(parse_u64).unwrap_or(0);
             let _digest = fields.next();
             let _path = fields.next();
@@ -643,6 +667,7 @@ impl ModelRegistry {
                 id_len: 0,
                 state,
                 admission,
+                role,
                 size_bytes: size,
                 reason: [0; MAX_REASON_LEN],
                 reason_len: 0,
@@ -699,6 +724,45 @@ fn parse_admission(word: &[u8]) -> Option<Admission> {
     }
 }
 
+/// The role a record's word names.
+///
+/// WHY the words are the catalogue's own: the catalogue states a model's role
+/// in prose words and the storage service writes the same word into the
+/// record, so the reader and the catalogue agree without a second table that
+/// could drift from it.
+fn parse_role(word: &[u8]) -> Option<ModelRole> {
+    match word {
+        b"embedding" => Some(ModelRole::Embedding),
+        b"generative-text" => Some(ModelRole::GenerativeText),
+        b"speech-recognition" => Some(ModelRole::SpeechRecognition),
+        b"speech-synthesis" => Some(ModelRole::SpeechSynthesis),
+        b"vision" => Some(ModelRole::Vision),
+        b"planning" => Some(ModelRole::Planning),
+        b"unspecified" => Some(ModelRole::Unspecified),
+        _ => None,
+    }
+}
+
+/// How far a stage is towards the device holding a usable model.
+///
+/// WHY the order is this one: a resident model is the strongest claim, a
+/// published model is next, a model that was resident and released still has
+/// its publication, and bytes that were never published are weaker than a
+/// model the platform refused to run, because a refusal is a statement the
+/// platform made about a file this device holds.
+fn stage_rank(stage: ModelLifecycleStage) -> u8 {
+    match stage {
+        ModelLifecycleStage::Ready => 70,
+        ModelLifecycleStage::Installed => 60,
+        ModelLifecycleStage::Unloaded => 55,
+        ModelLifecycleStage::Verified => 50,
+        ModelLifecycleStage::Downloaded => 40,
+        ModelLifecycleStage::Mismatched => 30,
+        ModelLifecycleStage::Refused => 25,
+        ModelLifecycleStage::Absent => 10,
+    }
+}
+
 /// Reads a decimal number.
 fn parse_u64(text: &[u8]) -> Option<u64> {
     if text.is_empty() {
@@ -712,17 +776,6 @@ fn parse_u64(text: &[u8]) -> Option<u64> {
         value = value.checked_mul(10)?.checked_add((byte - b'0') as u64)?;
     }
     Some(value)
-}
-
-fn contains_ascii_ci_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return false;
-    }
-    haystack.windows(needle.len()).any(|w| {
-        w.iter()
-            .zip(needle.iter())
-            .all(|(a, b)| a.to_ascii_lowercase() == b.to_ascii_lowercase())
-    })
 }
 
 /// Parses serialized `ModelRegistryDefaults` (`MRDF`) bytes, returning unselected defaults
@@ -765,9 +818,9 @@ pub fn load_model_role_defaults() -> (interos_std::companion::ModelRegistryDefau
 mod tests {
     use super::*;
 
-    const RECORD: &[u8] = b"interos-model-registry\t1\n\
-        one\tinstalled\tadmitted\t333590944\tb5ce9d77\t/storage/models/one.gguf\t\n\
-        two\trefused\trefused\t59235648\t586f2460\t/storage/models/two.gguf\tthe graph is unwalkable\n";
+    const RECORD: &[u8] = b"interos-model-registry\t2\n\
+        one\tinstalled\tadmitted\tembedding\t333590944\tb5ce9d77\t/storage/models/one.gguf\t\n\
+        two\trefused\trefused\tgenerative-text\t59235648\t586f2460\t/storage/models/two.gguf\tthe graph is unwalkable\n";
 
     #[test]
     fn the_record_is_read_model_by_model() {
@@ -777,10 +830,12 @@ mod tests {
         assert_eq!(registry.models[0].id_str(), "one");
         assert_eq!(registry.models[0].state, RegistryState::Installed);
         assert_eq!(registry.models[0].admission, Admission::Admitted);
+        assert_eq!(registry.models[0].role, ModelRole::Embedding);
         assert_eq!(registry.models[0].size_bytes, 333590944);
         assert_eq!(registry.models[0].reason_str(), "");
         assert_eq!(registry.models[1].state, RegistryState::Refused);
         assert_eq!(registry.models[1].admission, Admission::Refused);
+        assert_eq!(registry.models[1].role, ModelRole::GenerativeText);
         assert_eq!(registry.models[1].reason_str(), "the graph is unwalkable");
     }
 
@@ -792,8 +847,20 @@ mod tests {
     }
 
     #[test]
+    fn a_record_of_an_older_shape_is_refused_rather_than_misread() {
+        // WHY this matters: the columns are positional, so a record without the
+        // role column would put a size where a role belongs and bind a model
+        // to a job the catalogue never gave it.
+        let registry = ModelRegistry::parse(
+            b"interos-model-registry\t1\none\tinstalled\tadmitted\t1024\t1111\t/data/models/one.gguf\t\n",
+        );
+        assert_eq!(registry.status, RegistryStatus::Refused);
+        assert_eq!(registry.count, 0);
+    }
+
+    #[test]
     fn a_record_that_names_no_model_is_empty_and_not_listed() {
-        let registry = ModelRegistry::parse(b"interos-model-registry\t1\n");
+        let registry = ModelRegistry::parse(b"interos-model-registry\t2\n");
         assert_eq!(registry.status, RegistryStatus::Empty);
         assert_eq!(registry.count, 0);
     }
@@ -801,9 +868,21 @@ mod tests {
     #[test]
     fn a_line_whose_state_is_not_a_state_is_skipped() {
         let registry = ModelRegistry::parse(
-            b"interos-model-registry\t1\none\tinstalled\tadmitted\t1\td\t/p\t\ntwo\tinvented\tadmitted\t2\td\t/p\t\n");
+            b"interos-model-registry\t2\none\tinstalled\tadmitted\tembedding\t1\td\t/p\t\ntwo\tinvented\tadmitted\tembedding\t2\td\t/p\t\n");
         assert_eq!(registry.count, 1);
         assert_eq!(registry.models[0].id_str(), "one");
+    }
+
+    #[test]
+    fn a_line_without_a_role_is_skipped_rather_than_guessed() {
+        // WHY this matters: a model whose job nobody stated cannot be bound
+        // to a provider, and a reader that recovered the job from the name
+        // would report a binding the platform never made.
+        let registry = ModelRegistry::parse(
+            b"interos-model-registry\t2\none\tinstalled\tadmitted\t1\td\t/p\t\ntwo\tinstalled\tadmitted\tembedding\t2\td\t/p\t\n",
+        );
+        assert_eq!(registry.count, 1);
+        assert_eq!(registry.models[0].id_str(), "two");
     }
 
     #[test]
@@ -852,9 +931,9 @@ mod tests {
 
     #[test]
     fn apply_verb_outcome_tracks_single_resident_model_and_preserves_across_refresh() {
-        let raw = b"interos-model-registry\t1\n\
-            alpha\tinstalled\tadmitted\t1024\t1111\t/data/models/alpha.gguf\t\n\
-            beta\tpresent\tadmitted\t2048\t2222\t/data/models/beta.gguf\t\n";
+        let raw = b"interos-model-registry\t2\n\
+            alpha\tinstalled\tadmitted\tgenerative-text\t1024\t1111\t/data/models/alpha.gguf\t\n\
+            beta\tpresent\tadmitted\tgenerative-text\t2048\t2222\t/data/models/beta.gguf\t\n";
         let mut reg = ModelRegistry::parse(raw);
         assert_eq!(reg.stage_at(0), ModelLifecycleStage::Installed);
         assert_eq!(reg.stage_at(1), ModelLifecycleStage::Downloaded);
@@ -884,9 +963,9 @@ mod tests {
 
     #[test]
     fn speech_readiness_distinguishes_whisper_asr_and_kokoro_tts_stages() {
-        let raw = b"interos-model-registry\t1\n\
-            whisper-tiny\tinstalled\tadmitted\t4096\t1111\t/data/models/whisper-tiny.gguf\t\n\
-            kokoro-82m\tpresent\tadmitted\t8192\t2222\t/data/models/kokoro-82m.gguf\t\n";
+        let raw = b"interos-model-registry\t2\n\
+            whisper-tiny\tinstalled\tadmitted\tspeech-recognition\t4096\t1111\t/data/models/whisper-tiny.gguf\t\n\
+            kokoro-82m\tpresent\tadmitted\tspeech-synthesis\t8192\t2222\t/data/models/kokoro-82m.gguf\t\n";
         let mut reg = ModelRegistry::parse(raw);
         let initial = reg.speech_readiness();
         assert_eq!(initial.asr, SpeechPipelineStatus::InstalledNotLoaded);
@@ -959,34 +1038,78 @@ mod tests {
     }
 
     #[test]
-    fn stage_for_provider_tracks_residency_without_false_positives() {
-        let raw = b"interos-model-registry\t1\n\
-            embeddinggemma-300m\tinstalled\tadmitted\t1024\t1111\t/data/models/embed.gguf\t\n\
-            qwen-0.5b\tinstalled\tadmitted\t2048\t2222\t/data/models/qwen.gguf\t\n";
+    fn a_role_binds_a_provider_to_the_catalogue_model_and_not_to_the_model_name() {
+        let raw = b"interos-model-registry\t2\n\
+            embeddinggemma-300m\tinstalled\tadmitted\tembedding\t1024\t1111\t/data/models/embed.gguf\t\n\
+            qwen-0.5b\tinstalled\tadmitted\tgenerative-text\t2048\t2222\t/data/models/qwen.gguf\t\n";
         let mut reg = ModelRegistry::parse(raw);
         assert_eq!(
-            reg.stage_for_provider("embeddinggemma2"),
+            reg.stage_for_role(ModelRole::Embedding),
             Some(ModelLifecycleStage::Installed)
         );
         assert_eq!(
-            reg.stage_for_provider("local-generative"),
+            reg.stage_for_role(ModelRole::GenerativeText),
             Some(ModelLifecycleStage::Installed)
         );
         reg.apply_verb_outcome(crate::model_client::Verb::Load, Some("qwen-0.5b"), true);
         assert_eq!(
-            reg.stage_for_provider("local-generative"),
+            reg.stage_for_role(ModelRole::GenerativeText),
             Some(ModelLifecycleStage::Ready)
         );
         assert_eq!(
-            reg.stage_for_provider("embeddinggemma2"),
+            reg.stage_for_role(ModelRole::Embedding),
             Some(ModelLifecycleStage::Installed)
         );
     }
 
     #[test]
+    fn a_provider_is_not_bound_to_a_model_the_catalogue_gave_another_role() {
+        // WHY this matters: the old binding matched a model whose name held
+        // "embedding", so a planning model called "embedding-planner" would
+        // have been reported as the embedding provider's model. The catalogue
+        // states the role, and the role is the binding.
+        let raw = b"interos-model-registry\t2\n\
+            embedding-planner\tinstalled\tadmitted\tplanning\t1024\t1111\t/data/models/planner.gguf\t\n\
+            real-embedder\tabsent\tadmitted\tembedding\t2048\t2222\t/data/models/embedder.gguf\t\n";
+        let reg = ModelRegistry::parse(raw);
+        assert_eq!(
+            reg.stage_for_role(ModelRole::Embedding),
+            Some(ModelLifecycleStage::Absent)
+        );
+        assert_eq!(
+            reg.stage_for_role(ModelRole::Planning),
+            Some(ModelLifecycleStage::Installed)
+        );
+    }
+
+    #[test]
+    fn a_role_with_several_models_reports_the_best_state_any_of_them_reached() {
+        // WHY this matters: a catalogue may hold several quantisations of the
+        // same job, and the badge must not say "absent" because the first
+        // entry in the record is a file the device did not publish.
+        let raw = b"interos-model-registry\t2\n\
+            embed-q4\tabsent\tadmitted\tembedding\t1024\t1111\t/data/models/embed-q4.gguf\t\n\
+            embed-q8\tinstalled\tadmitted\tembedding\t2048\t2222\t/data/models/embed-q8.gguf\t\n";
+        let reg = ModelRegistry::parse(raw);
+        assert_eq!(
+            reg.stage_for_role(ModelRole::Embedding),
+            Some(ModelLifecycleStage::Installed)
+        );
+    }
+
+    #[test]
+    fn a_role_the_catalogue_names_no_model_for_has_no_state() {
+        // WHY this matters: a model nobody published leaves the role with
+        // nothing to report, and a reader that answered "absent" would be
+        // reporting a model the catalogue never named.
+        let reg = ModelRegistry::parse(RECORD);
+        assert_eq!(reg.stage_for_role(ModelRole::SpeechRecognition), None);
+    }
+
+    #[test]
     fn failed_verb_outcome_preserves_state_and_non_installed_refresh_clears_residency() {
-        let raw = b"interos-model-registry\t1\n\
-            alpha\tinstalled\tadmitted\t1024\t1111\t/data/models/alpha.gguf\t\n";
+        let raw = b"interos-model-registry\t2\n\
+            alpha\tinstalled\tadmitted\tgenerative-text\t1024\t1111\t/data/models/alpha.gguf\t\n";
         let mut reg = ModelRegistry::parse(raw);
 
         // Failed Load must NOT mark the model as Ready.
@@ -1006,8 +1129,8 @@ mod tests {
 
         // Refreshing when device reports Mismatched must drop Ready residency.
         let mismatched = ModelRegistry::parse(
-            b"interos-model-registry\t1\n\
-            alpha\tmismatched\tadmitted\t1024\t1111\t/data/models/alpha.gguf\tbad hash\n",
+            b"interos-model-registry\t2\n\
+            alpha\tmismatched\tadmitted\tgenerative-text\t1024\t1111\t/data/models/alpha.gguf\tbad hash\n",
         );
         reg.refresh_preserving_residency(mismatched);
         assert_eq!(reg.stage_at(0), ModelLifecycleStage::Mismatched);

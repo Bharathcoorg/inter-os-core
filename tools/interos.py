@@ -2786,6 +2786,15 @@ def cmd_models(args):
 MODEL_REGISTRY_STATE_PATH = "/data/models/registry.state"
 MODEL_CATALOGUE_PATH = REPO_ROOT / "models" / "registry.json"
 
+# The shape of the registry record this command reads.
+#
+# WHY the version is named here: the record's columns are positional, so a
+# record of another shape would put a role where a size belongs. The version
+# says which shape the record is in, and this command refuses what it does
+# not know instead of printing a list that says something the device never
+# said.
+MODEL_REGISTRY_RECORD_VERSION = "2"
+
 # The model verbs the device's own model manager answers, and the console verb
 # each one travels as.
 #
@@ -2984,24 +2993,35 @@ def _models_print_registry(content):
     if len(header) < 2 or header[0] != "interos-model-registry":
         log_error("The device's model registry record is not in the expected form.")
         return 1
+    # WHY the version is refused rather than read: the record's columns are
+    # positional, so a record of another shape would put a role where a size
+    # belongs and print a list that says something the device never said.
+    if header[1] != MODEL_REGISTRY_RECORD_VERSION:
+        log_error(
+            f"The device's model registry record is version {header[1]}, and this "
+            f"command reads version {MODEL_REGISTRY_RECORD_VERSION}.")
+        return 1
     print(f"\nModel registry (record version {header[1]}):")
     rows = []
     for line in lines[1:]:
         fields = line.split("\t")
-        if len(fields) < 6:
+        # WHY the role is read: the record says which job each model does, and
+        # a reader that skipped that column would be printing a list without
+        # the binding the platform made.
+        if len(fields) < 7:
             continue
-        model_id, state, admission, size, digest, path = fields[:6]
-        reason = fields[6] if len(fields) > 6 else ""
-        rows.append((model_id, state, admission, size, digest, path, reason))
+        model_id, state, admission, role, size, digest, path = fields[:7]
+        reason = fields[7] if len(fields) > 7 else ""
+        rows.append((model_id, state, admission, role, size, digest, path, reason))
     if not rows:
         log_error("The device's model registry record names no models.")
         return 1
-    for model_id, state, admission, size, digest, path, reason in rows:
+    for model_id, state, admission, role, size, digest, path, reason in rows:
         try:
             size_mb = int(size) / (1024 * 1024)
         except ValueError:
             size_mb = 0.0
-        print(f"  • {model_id}  [{state}/{admission}]  {size_mb:.1f} MiB  {path}")
+        print(f"  • {model_id}  [{state}/{admission}/{role}]  {size_mb:.1f} MiB  {path}")
         print(f"      digest {digest}")
         if reason:
             print(f"      reason: {reason}")
