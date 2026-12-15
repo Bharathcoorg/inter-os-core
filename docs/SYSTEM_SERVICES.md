@@ -24,12 +24,17 @@ InterOS Core isolates platform policy outside the microkernel. System services e
 | **12** | `aid` | Capability-gated AI requests from Launcher search and authorized apps, with a lexical search fallback | Restart on failure | Present in the `agents` boot profile | **QEMU-verified** startup. Product model execution in the guest remains unverified |
 | **13** | `searchd` | Encrypted semantic index over the content index; derives its index key from the keystore | Restart on failure | Present in the `agents` boot profile | **QEMU-verified** startup. End-to-end semantic retrieval in the guest remains unverified |
 | **14** | `agentd` | Companion orchestration: plan proposal, approval, cancellation and the encrypted companion journal | Restart on failure | Present in the `agents` boot profile | **QEMU-verified** startup. End-to-end companion journeys in the guest remain unverified |
-| **15** | `voiced` | Voice service: speech capture transport and role-routed synthesis | Restart on failure | Not implemented — no service image, no capture transport | Not verified |
+| **15** | `voiced` | Voice service: speech capture transport and role-routed synthesis | Restart on failure | Present in the `agents` boot profile. Speech recognition answers `STATUS_UNAVAILABLE` (see `docs/WHISPER_GAP_ANALYSIS.md`) | **QEMU-verified** startup. Capture and synthesis journeys in the guest remain unverified |
 | **16** | `keystored` | Sole custody of the device secret root; opaque key derivation, AEAD encryption/decryption, HMAC signing/verification | Restart on failure | Present in the `agents` boot profile | **QEMU-verified** startup. Key derivation journeys in the guest remain unverified |
+| **17** | `updated` | Guest OTA update authority: package admission, staged install into the inactive slot, version/slot/progress publication under `ota.*`, and trial confirmation after the launcher milestone | Restart on failure | Present — started by PID 1 from the always-on set, not the AI tier | **QEMU-verified** startup. Guest OTA journeys are exercised by `tests/verify_hybrid_ota_qemu.py` |
 
-> *Note: Daemons 1–8, 11, 12, 13, 14 and 16 are built from `userspace/system-service/`. Compositor (9) and Launcher (10) are standalone userspace applications in `apps/` with system service registration.*
+> *Note: Daemons 1–8, 11, 12, 13, 14, 15 and 16 are built from `userspace/system-service/`. Daemon 17 (`updated`) runs `userspace/update-agent/`, which is the one implementation of the guest OTA service; the daemon's ELF is built from `userspace/system-service` and embedded in the device image. Compositor (9) and Launcher (10) are standalone userspace applications in `apps/` with system service registration.*
 >
-> *The `agents` boot profile starts services 12, 13, 14 and 16. The search and companion services declare the keystore as a dependency, so the key custody service is started before them and both can derive the keys their stores need.*
+> *The `agents` boot profile starts services 12, 13, 14, 15 and 16. The search and companion services declare the keystore as a dependency, so the key custody service is started before them and both can derive the keys their stores need.*
+>
+> *Why service 17 is in the always-on set rather than the AI tier: the update authority is a system authority, not an AI one, and it is the only surface that can report whether an update is available or fail closed about it. A profile that could not declare it would be a profile whose update surface never comes up — the Settings screen reads the same settings key the service publishes, so a missing service is a surface that reads nothing, not a surface that reports a policy.*
+>
+> *A daemon in the always-on set must publish a heartbeat. The supervisor marks a service `Failed` after its heartbeat goes silent, and PID 1's retry then refuses a failed record that still owns its task — which is how `updated` spent its first revision as a live process the platform reported as dead.*
 
 ---
 
