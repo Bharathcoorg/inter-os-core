@@ -2782,6 +2782,37 @@ def ids_named(paragraph: str, ids: list) -> list:
     return [dtype for dtype in ids if re.search(rf"\b{dtype}\b", paragraph)]
 
 
+def module_header(source: str) -> str:
+    """The leading `//!` block of a module, stripped of its markers.
+
+    The header is the first thing a reader of the engine opens, so a list it
+    carries is a claim about the build. It has to stop somewhere: the walk ends
+    at the first line that is not `//!`, which is the `use` block in every module
+    of this crate.
+    """
+    lines = []
+    for line in source.splitlines():
+        if line.startswith("//!"):
+            lines.append(line[3:].strip())
+            continue
+        if lines:
+            break
+    return " ".join(part for part in lines if part)
+
+
+def gemv_dtype_ids(inference: str) -> list:
+    """The GGML dtype ids `gemv` has a dequantising arm for.
+
+    WHY `gemv` and not `quantised_row_bytes`: `gemv` is where a row is actually
+    turned into floats, so its arm list is the set of quantisations the build can
+    run, and a reader of the header is reading about that. `quantised_row_bytes`
+    only sizes a row, and the two are held to the same number by the gate below.
+    """
+    body = function_body(inference, "pub fn gemv(")
+    match = body[body.index("match w_type {"):]
+    return [int(n) for n in re.findall(r"^[ \t]+(\d+) =>", match, re.M)]
+
+
 # The decode refusal promise, as it reads once the `///` prefixes are stripped and
 # the lines joined.
 #
@@ -2832,6 +2863,70 @@ def test_the_reader_names_the_quantisations_the_engine_maps():
     assert DECODE_REFUSAL.search(paragraph), (
         "the claim no longer promises to refuse an unmapped dtype by naming the "
         "tensor and the number"
+    )
+
+
+def test_the_engine_header_names_every_quantisation_it_decodes():
+    """The engine's own header names the quantisations its arithmetic decodes.
+
+    The header listed five -- F32, F16, Q4_0, Q8_0 and Q4_K -- while `gemv`,
+    `quantised_row_bytes` and `embedding_row_into` each carry eight arms: the
+    three k-quants and TQ2_0 were added to the arithmetic and the sentence a
+    reader opens first was never told. Understating is not harmless in the
+    direction it seems: the next contributor reads the header, concludes three
+    layouts are missing, and writes them a second time.
+
+    WHY the header and not a test file: the header is the claim, `gemv`'s match is
+    the fact, and the two are held apart by nothing else in the tree. A pin here
+    is what makes the second one follow the first.
+    """
+    inference = read("inference.rs")
+    header = module_header(inference)
+    decoded = gemv_dtype_ids(inference)
+
+    assert len(decoded) == 8, (
+        f"`gemv` decodes {len(decoded)} quantisations ({decoded}); this gate "
+        "reads an eight-arm engine and its own fixture no longer matches"
+    )
+    assert ids_named(header, decoded) == decoded, (
+        "the engine's module header does not name every quantisation `gemv` "
+        f"decodes: missing {[d for d in decoded if d not in ids_named(header, decoded)]}"
+        f" of {decoded}"
+    )
+    # Naming the layouts has to come with what happens to the rest, or the header
+    # reads as a sample of the format's sixteen rather than the build's eight.
+    assert "UnsupportedQuantization" in header, (
+        "the engine's module header no longer says an unmapped quantisation is "
+        "refused by number"
+    )
+    # And the loader's sizing side must still agree, or two files describe two
+    # different engines.
+    assert mapped_dtype_ids(inference) == decoded, (
+        "`quantised_row_bytes` sizes a different set of quantisations than "
+        f"`gemv` decodes: {mapped_dtype_ids(inference)} vs {decoded}"
+    )
+
+
+def test_the_engine_header_quantisation_gate_can_fail():
+    """A gate nobody has seen fail is a comment.
+
+    The mutation is the one that shipped: the header's list stops at Q4_K. It is
+    re-applied by re-typing the sentence as it read before the fix, and the same
+    detector the gate above runs has to part the two lists.
+    """
+    inference = read("inference.rs")
+    header = module_header(inference)
+    decoded = gemv_dtype_ids(inference)
+    assert ids_named(header, decoded) == decoded
+
+    shortened = inference.replace(
+        "F16 (1), Q4_0 (2), Q8_0 (8), Q4_K (12), Q5_K (13),\n//!   Q6_K (14) and TQ2_0 (35).",
+        "F16, Q4_0, Q8_0 and Q4_K to F32); any other type id is refused by number.",
+        1,
+    )
+    assert shortened != inference, "the header's id list moved; this fixture is stale"
+    assert ids_named(module_header(shortened), decoded) != decoded, (
+        "a header naming five of eight quantisations would still pass the gate"
     )
 
 

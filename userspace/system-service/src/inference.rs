@@ -13,7 +13,15 @@
 //! one `aid` holds, and no other daemon in the crate reaches a path that
 //! allocates.
 //! Implements real tensor operations:
-//! - Dequantization (F32, F16, Q4_0, Q8_0, Q4_K to F32); any other type id is refused by number
+//! - Dequantization to F32 of the eight quantisations this engine has a row
+//!   layout for -- F32 (0), F16 (1), Q4_0 (2), Q8_0 (8), Q4_K (12), Q5_K (13),
+//!   Q6_K (14) and TQ2_0 (35). `quantised_row_bytes`, `embedding_row_into` and
+//!   `gemv` each carry the same eight ids and refuse anything else by number
+//!   (`InferenceError::UnsupportedQuantization`), so the list above is what this
+//!   build decodes and not a sample of it. The GGML format numbers sixteen; the
+//!   eight it names that this engine cannot read (Q4_1, Q5_0, Q5_1, Q8_1, Q2_K,
+//!   Q3_K, Q8_K, BF16) are sized by `weights::ggml_block_geometry` for descriptor
+//!   placement only and are never dequantised there.
 //! - Matrix-vector multiplication (GEMV) with on-the-fly row dequantization
 //! - RMSNorm (Root Mean Square Layer Normalization)
 //! - RoPE (Rotary Positional Embeddings), in the pairing the file's own
