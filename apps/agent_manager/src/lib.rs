@@ -2042,14 +2042,12 @@ pub enum PackageRemoveOutcome {
     InUse,
     /// Package was not found in the registry.
     NotFound,
-    /// Provider model weights were stored as loose file on writable storage and unlinked.
-    ModelFileUnlinked,
-    /// Model file is stored on a read-only filesystem (/system) and cannot be unlinked.
-    ReadOnlyFileSystem(i64),
-    /// The unlink failed for a reason the platform named with a code that is not
-    /// the read-only file system's, so the screen reports the code rather than a
-    /// cause the platform did not give.
-    ModelFileFailed(i64),
+    /// The provider's weights are on the device and are not a package.
+    ///
+    /// WHY this is an outcome and not a removal: a published model's name is
+    /// removed by revoking its publication, and the kernel refuses an ordinary
+    /// unlink of a model artifact path. The caller asks the platform to do it.
+    ModelWeightsOnDevice,
     /// Platform permission denied.
     PermissionDenied,
     /// Provider is not removable (e.g. a provider delivered as a package with no local file).
@@ -2083,16 +2081,19 @@ where
 }
 
 /// Evaluates and performs a remove transaction for the given provider against the device's registry.
-pub fn transact_package_remove<F, U>(
+///
+/// WHY there is no unlink here: a model artifact's final path cannot be
+/// removed by an ordinary unlink -- the kernel refuses one, because the name
+/// belongs to a publication and the publication is revoked rather than deleted.
+/// The weights of a provider that installs from the device live in the
+/// platform's own model slot, and the platform removes them.
+pub fn transact_package_remove<F>(
     provider: &dyn Provider,
     device: &DeviceState,
-    provider_index: usize,
     mut uninstall_syscall: F,
-    mut unlink_syscall: U,
 ) -> PackageRemoveOutcome
 where
     F: FnMut(&str, bool) -> Result<(), i64>,
-    U: FnMut(&str) -> Result<(), i64>,
 {
     if let Some(pkg_id) = provider.package_id() {
         if device.packages.contains(pkg_id) {
@@ -2107,25 +2108,11 @@ where
     }
 
     // Loose model weights contract:
-    // When on-device generative models are placed as standalone weights
-    // at `/data/models/local_model.gguf`, unlinking is the removal contract.
-    if provider.id() == "local-generative" || provider_index == 2 {
-        if device.models.has_generative_weights {
-            match unlink_syscall("/data/models/local_model.gguf") {
-                Ok(_) => return PackageRemoveOutcome::ModelFileUnlinked,
-                Err(ERR_READ_ONLY_FS) => {
-                    return PackageRemoveOutcome::ReadOnlyFileSystem(ERR_READ_ONLY_FS)
-                }
-                // WHY this arm is its own answer: every other code the unlink
-                // can carry -- nothing at that path, the name is a directory,
-                // the write was refused by a policy that is not read-only -- used
-                // to be reported back as a read-only file system, and the screen
-                // then said in those words about a path that is not the read-only
-                // one. The code the platform gave is the finding; naming it
-                // anything else is this app's invention.
-                Err(code) => return PackageRemoveOutcome::ModelFileFailed(code),
-            }
-        }
+    // When on-device generative models are placed as standalone weights in the
+    // platform's local model slot, the platform holds their publication, and
+    // only the platform can revoke it.
+    if provider.installs_from_device() && device.models.has_generative_weights {
+        return PackageRemoveOutcome::ModelWeightsOnDevice;
     }
 
     if let Some(_pkg_id) = provider.package_id() {
@@ -6221,16 +6208,14 @@ mod tests {
     }
 
     #[test]
-    fn a_removed_weight_file_is_not_reported_as_a_read_only_file_system() {
-        // WHY: the unlink runs against `/data/models`, and the old arm printed
-        // `/system/models is read-only` whatever the error was, naming a
-        // partition the call never touched.
-        let outcome = PackageRemoveOutcome::ModelFileFailed(-1);
-        assert!(matches!(outcome, PackageRemoveOutcome::ModelFileFailed(_)));
-        assert_ne!(
-            PackageRemoveOutcome::ModelFileFailed(-1),
-            PackageRemoveOutcome::ReadOnlyFileSystem(-1)
-        );
+    fn a_removed_weight_file_is_never_named_a_read_only_file_system() {
+        // WHY: the app no longer removes a model file at all. A published
+        // model's name belongs to its publication, and the kernel refuses an
+        // ordinary unlink of a model artifact path, so the app asks the
+        // platform to revoke the publication rather than reporting a mount's
+        // refusal as if it were the finding.
+        let outcome = PackageRemoveOutcome::ModelWeightsOnDevice;
+        assert!(matches!(outcome, PackageRemoveOutcome::ModelWeightsOnDevice));
     }
 
     #[test]
@@ -6367,9 +6352,7 @@ mod tests {
         let outcome = transact_package_remove(
             provider,
             &device,
-            2,
             |_pkg, _consent| Err(ERR_NOT_READY),
-            |_path| Ok(()),
         );
 
         assert_eq!(outcome, PackageRemoveOutcome::InUse);
@@ -6419,7 +6402,6 @@ mod tests {
         let outcome = transact_package_remove(
             provider,
             &device,
-            2,
             |pkg, _consent| {
                 if pkg == "org.interos.localgenerative" {
                     uninstalled_pkg = "org.interos.localgenerative";
@@ -6428,7 +6410,6 @@ mod tests {
                     Err(-8)
                 }
             },
-            |_path| Ok(()),
         );
 
         assert_eq!(outcome, PackageRemoveOutcome::Uninstalled);
@@ -6436,13 +6417,15 @@ mod tests {
     }
 
     #[test]
-    fn unlinking_local_model_file_is_contract_for_standalone_weights_removal() {
-        // WHY this test matters: The platform contract for removal distinguishes between
-        // packaged providers and standalone weight files. When local generative weights are
-        // deployed as a standalone model file at `/data/models/local_model.gguf` without a
-        // package in the package registry, unlinking `/data/models/local_model.gguf` genuinely
-        // IS the documented removal contract. This test proves that contract explicitly
-        // instead of leaving it implied.
+    fn standalone_weights_are_removed_by_the_platform_and_not_by_an_unlink() {
+        // WHY this test matters: the platform contract for removal
+        // distinguishes between packaged providers and standalone weight
+        // files. When local generative weights are deployed as a standalone
+        // model file in the platform's local model slot without a package in
+        // the package registry, the platform owns the publication and the
+        // kernel refuses an ordinary unlink of a model artifact path. The app
+        // therefore asks the platform to revoke the publication, and this test
+        // proves the app never tries to unlink the file itself.
         let device = DeviceState {
             models: ModelInventory {
                 status: ModelProbeStatus::Listed,
@@ -6474,42 +6457,36 @@ mod tests {
         };
 
         let provider = provider_by_id("local-generative").expect("local-generative provider");
-        let mut unlinked_path = "";
+        let mut uninstalled = false;
         let outcome = transact_package_remove(
             provider,
             &device,
-            2,
-            |_pkg, _consent| Err(-8),
-            |path| {
-                if path == "/data/models/local_model.gguf" {
-                    unlinked_path = "/data/models/local_model.gguf";
-                    Ok(())
-                } else {
-                    Err(-8)
-                }
+            |_pkg, _consent| {
+                uninstalled = true;
+                Err(-8)
             },
         );
 
-        assert_eq!(outcome, PackageRemoveOutcome::ModelFileUnlinked);
-        assert_eq!(unlinked_path, "/data/models/local_model.gguf");
+        assert_eq!(outcome, PackageRemoveOutcome::ModelWeightsOnDevice);
+        assert!(!uninstalled, "no package was there to uninstall");
     }
 
     #[test]
-    fn unlinking_model_file_on_read_only_system_reports_error() {
+    fn weights_that_are_not_on_the_device_are_not_offered_for_removal() {
+        // WHY this matters: the app asks the platform to remove weights only
+        // when it has measured weights on the device. Asking about weights
+        // that are not there would put a removal request in front of the
+        // platform for a model the device does not hold.
         let device = DeviceState {
             models: ModelInventory {
                 status: ModelProbeStatus::Listed,
-                entries: 1,
+                entries: 0,
                 placeholders: 0,
                 has_embedding_weights: false,
-                has_generative_weights: true,
+                has_generative_weights: false,
                 embedding_size_kb: 0,
-                generative_size_kb: 4096,
-                publication: PublishedModelState {
-                    status: registry::RegistryStatus::Listed,
-                    embedding: None,
-                    generative: Some(registry::ModelLifecycleStage::Installed),
-                },
+                generative_size_kb: 0,
+                publication: PublishedModelState::default(),
             },
             packages: PackageRegistry::empty(),
             services: ServiceRegistry {
@@ -6527,18 +6504,9 @@ mod tests {
         };
 
         let provider = provider_by_id("local-generative").expect("local-generative provider");
-        let outcome = transact_package_remove(
-            provider,
-            &device,
-            2,
-            |_pkg, _consent| Err(-8),
-            |_path| Err(ERR_READ_ONLY_FS),
-        );
+        let outcome = transact_package_remove(provider, &device, |_pkg, _consent| Err(-8));
 
-        assert_eq!(
-            outcome,
-            PackageRemoveOutcome::ReadOnlyFileSystem(ERR_READ_ONLY_FS)
-        );
+        assert_eq!(outcome, PackageRemoveOutcome::NotFound);
     }
 
     #[test]

@@ -345,12 +345,31 @@ fn model_file_absent(error: i64) -> bool {
     { error == -2 }
 }
 
+/// Whether a request names the platform's own local model slot.
+///
+/// WHY the name is the platform's and not the catalogue's: the slot holds
+/// whatever the person imported onto the device, so the catalogue does not
+/// publish it. The verbs still have to be able to name it, because a request
+/// that carried a path would let the caller choose which file the platform
+/// removes.
+fn names_local_slot(payload: &[u8]) -> bool {
+    payload == std::ai::MODEL_LOCAL_SLOT_ID.as_bytes()
+}
+
 /// Removes one named model from this device.
 ///
 /// WHY the storage service does the removal: it holds filesystem write
 /// authority over the model namespace, and an inference service given that
 /// authority would put a write door in front of everything a model is fed.
 fn uninstall(sender_task_id: u64, verb: u32, payload: &[u8]) {
+    // WHY the local slot is answered before the catalogue is read: the slot
+    // holds whatever the person imported, so the catalogue does not name it,
+    // and a reader that looked for it there would refuse a removal the
+    // platform can carry out.
+    if names_local_slot(payload) {
+        uninstall_local_slot(sender_task_id, verb, payload);
+        return;
+    }
     let mut text = [0u8; 320];
     let entry = match entry_or_refusal(payload, &mut text) {
         Ok(entry) => entry,
@@ -411,6 +430,84 @@ fn uninstall(sender_task_id: u64, verb: u32, payload: &[u8]) {
         notice.word(path.as_bytes());
         notice.word(b".");
         reply(sender_task_id, verb, std::ai::STATUS_ERROR, notice.finish());
+    }
+}
+
+/// Removes the platform's own local model slot.
+///
+/// WHY the slot is removed the way a catalogue model's is: the slot holds a
+/// model publication, and the kernel refuses an ordinary unlink of a model
+/// artifact path. The storage service holds the lifecycle authority, so it
+/// revokes the publication and the file goes with it.
+///
+/// WHY the registry is not consulted: the record names the catalogue's models,
+/// and the local slot is not one of them. A reader that waited for the record
+/// to change would wait for a line that was never there.
+fn uninstall_local_slot(sender_task_id: u64, verb: u32, payload: &[u8]) {
+    let mut text = [0u8; 320];
+    let path = crate::gguf::PATH_LOCAL_MODEL_DATA;
+    let mut stat_buf = [0u8; std::FILE_STAT_BYTES];
+    // WHY the slot is measured before the request: a removal of something the
+    // device never held is not a removal, and the answer has to say which of
+    // the two happened.
+    let held_before = std::fs_stat(path, &mut stat_buf).is_ok();
+    if std::ipc_send(std::ai::SERVICE_STORAGE_TASK_ID, verb, payload).is_err() {
+        reply(
+            sender_task_id,
+            verb,
+            std::ai::STATUS_ERROR,
+            b"The storage service would not take the removal request.",
+        );
+        return;
+    }
+    let mut removed = false;
+    for _ in 0..REMOVAL_WAIT_PASSES {
+        match std::fs_stat(path, &mut stat_buf) {
+            Err(error) if model_file_absent(error) => {
+                removed = true;
+                break;
+            }
+            Err(_) => {
+                reply(
+                    sender_task_id,
+                    verb,
+                    std::ai::STATUS_ERROR,
+                    b"Removal could not be verified: the model namespace could not be read.",
+                );
+                return;
+            }
+            Ok(_) => std::yield_now(),
+        }
+    }
+    if !removed {
+        let mut notice = crate::Notice::new(&mut text);
+        notice.word(b"The local model is still on the device: the storage service did not remove ");
+        notice.word(path.as_bytes());
+        notice.word(b".");
+        reply(sender_task_id, verb, std::ai::STATUS_ERROR, notice.finish());
+        return;
+    }
+    // The kernel has revoked every generation associated with the public
+    // path. Reclaim the trust decision, resident caches, backend load, and
+    // sessions before reporting success.
+    reclaim_uninstalled_model(path);
+    let mut notice = crate::Notice::new(&mut text);
+    if held_before {
+        notice.word(b"Model removed: the platform's local model slot is no longer on the device.");
+        reply(
+            sender_task_id,
+            verb,
+            std::ai::STATUS_SUCCESS,
+            notice.finish(),
+        );
+    } else {
+        notice.word(b"There was no local model on the device to remove.");
+        reply(
+            sender_task_id,
+            verb,
+            std::ai::STATUS_UNAVAILABLE,
+            notice.finish(),
+        );
     }
 }
 
@@ -598,6 +695,17 @@ mod tests {
         assert!(is_model_verb(std::ai::MSG_TYPE_MODEL_UNLOAD));
         assert!(!is_model_verb(std::ai::MSG_TYPE_EMBED));
         assert!(!is_model_verb(std::ai::MSG_TYPE_GENERATE));
+    }
+
+    #[test]
+    fn the_local_model_slot_is_named_by_the_platform_and_not_by_the_catalogue() {
+        // WHY this matters: the slot holds whatever the person imported, so
+        // the catalogue does not publish it and a reader that looked for it
+        // there would refuse a removal the platform can carry out.
+        assert!(names_local_slot(std::ai::MODEL_LOCAL_SLOT_ID.as_bytes()));
+        assert!(!names_local_slot(b"kokoro-82m"));
+        assert!(!names_local_slot(b""));
+        assert!(!names_local_slot(b"local-model-2"));
     }
 
     #[test]

@@ -1562,6 +1562,40 @@ def test_an_install_is_reported_as_the_platforms_own_words():
         )
 
 
+def test_a_removal_asks_the_platform_instead_of_unlinking_a_model_file():
+    """REMOVE asks the platform, and the platform revokes the publication.
+
+    A published model's name belongs to its publication, and the kernel
+    refuses an ordinary unlink of a model artifact path. An app that tried to
+    unlink the file would learn only that it could not, and the screen would
+    then report a mount's refusal as if it were the finding. So the app asks
+    the platform to remove the model, and it shows the platform's own words.
+
+    WHY this case reads the mirrored crate and not every copy: the canonical
+    crate lives in the separate RAPP repository and is refreshed by the
+    mirroring tool there, so a gate in this repository must not turn into a
+    report about a sibling checkout's freshness.
+    """
+    lib, main, _theme = _read(MIRRORED)
+    remove = _body(main, "fn remove_selected")
+    assert "fs_unlink" not in remove, (
+        "the mirrored crate removes a model file itself instead of asking the platform"
+    )
+    assert "Verb::Uninstall" in remove, (
+        "the mirrored crate does not ask the platform to remove the model"
+    )
+    assert "MODEL_LOCAL_SLOT_ID" in remove, (
+        "the mirrored crate does not name the platform's own local model slot"
+    )
+    transaction = _body(lib, "pub fn transact_package_remove")
+    assert "fs_unlink" not in transaction, (
+        "the mirrored crate unlinks a model file from the removal transaction"
+    )
+    assert "ModelWeightsOnDevice" in transaction, (
+        "the mirrored crate does not report the weights as the platform's to remove"
+    )
+
+
 def test_only_the_local_weights_provider_asks_for_a_file_move():
     """The device-file route belongs to one provider and to no other.
 
@@ -1832,6 +1866,12 @@ def test_the_contract_can_fail():
             "    let _ = std::ipc::receive_any(&mut rx);\n    false\n}\n",
             lambda source: "MSG_TYPE_INSTALL_CHUNK"
             not in _body(source, "fn step_install_reply"),
+        ),
+        (
+            "an app that removes a model file itself",
+            "fn remove_selected(&mut self) {\n"
+            "    let _ = std::fs_unlink(\"/data/models/local_model.gguf\");\n}\n",
+            lambda source: "fs_unlink" in _body(source, "fn remove_selected"),
         ),
         (
             "a persistence gate that writes without consent",

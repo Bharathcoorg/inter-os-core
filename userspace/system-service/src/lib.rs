@@ -748,6 +748,33 @@ pub fn install_catalogue_model(model_id: &[u8]) -> bool {
     false
 }
 
+/// Removes the platform's own local model slot.
+///
+/// WHY the slot is removed through the lifecycle ABI: the kernel refuses an
+/// ordinary unlink of a model artifact path, because a published model's name
+/// is removed by revoking its publication rather than by deleting a file under
+/// it. A slot holding a legacy ordinary file is removed as the ordinary file
+/// it is, and a slot holding a publication is removed by revoking that
+/// publication and every generation it retains.
+pub fn remove_local_model() -> bool {
+    match artifact_lifecycle::remove_target(gguf::PATH_LOCAL_MODEL_DATA) {
+        Ok(()) => {
+            let _ = std::log("[storaged] revoked the local model slot's publication.");
+            true
+        }
+        Err(artifact_lifecycle::ArtifactError::NotPublished) => {
+            // WHY this is a removal that completed: the slot holds nothing, so
+            // the device does not hold the model the request named.
+            let _ = std::log("[storaged] the local model slot held nothing to remove.");
+            true
+        }
+        Err(_) => {
+            let _ = std::log("[storaged] the local model slot could not be removed.");
+            false
+        }
+    }
+}
+
 /// Removes the file the catalogue gave one named model.
 ///
 /// WHY the path comes from the catalogue and not from the request: the request
@@ -1057,12 +1084,21 @@ pub fn run_storage() -> ! {
                 if msg_type == std::ai::MSG_TYPE_MODEL_UNINSTALL
                     && std::service_peer_matches(std::ai::SERVICE_INFERENCE, sender)
                 {
-                    remove_catalogue_model(&request[..len]);
-                    // WHY the registry is written again after a removal: the
-                    // device no longer holds what it held a moment ago, and a
-                    // record that says otherwise is a record about a device
-                    // that no longer exists.
-                    publish_model_registry();
+                    // WHY the request's own name decides what is removed: the
+                    // catalogue names the models it publishes, and the
+                    // platform's local slot is named by the platform. A
+                    // request that carried a path would let the caller choose
+                    // which file this service removes.
+                    if &request[..len] == std::ai::MODEL_LOCAL_SLOT_ID.as_bytes() {
+                        let _ = remove_local_model();
+                    } else {
+                        remove_catalogue_model(&request[..len]);
+                        // WHY the registry is written again after a removal: the
+                        // device no longer holds what it held a moment ago, and a
+                        // record that says otherwise is a record about a device
+                        // that no longer exists.
+                        publish_model_registry();
+                    }
                 }
             }
         }

@@ -336,3 +336,54 @@ def test_a_guest_acceptance_test_proves_the_publication_survives_a_reboot():
     assert "self.lines = []" in test
     runner = read(ROOT / "tests" / "run_all_contracts.py")
     assert '"tests/qemu/test_model_publication_reboot.py"' in runner
+
+
+def test_the_local_model_slot_is_removed_through_the_lifecycle_abi():
+    """WHY this case: the kernel refuses an ordinary unlink of a model
+    artifact path, because a published model's name belongs to its
+    publication. A removal that unlinks the file would fail on the device
+    while reading as a removal in the source.
+    """
+    lib = read(LIB)
+    remove = function_body(lib, "pub fn remove_local_model(")
+    assert "artifact_lifecycle::remove_target(gguf::PATH_LOCAL_MODEL_DATA)" in remove
+    assert "std::fs_unlink(" not in remove
+
+    # The storage service answers the platform's own name for the slot, and
+    # the request cannot name a path.
+    run_storage = function_body(lib, "pub fn run_storage(")
+    assert "std::ai::MODEL_LOCAL_SLOT_ID" in run_storage
+    assert "remove_local_model()" in run_storage
+
+
+def test_the_inference_service_routes_the_local_slot_removal_to_the_storage_service():
+    """WHY this case: the inference service holds no filesystem write
+    authority, so it asks the storage service and then measures the result.
+    """
+    model_ops = read(MODEL_OPS)
+    local = function_body(model_ops, "fn uninstall_local_slot(")
+    assert "std::ai::SERVICE_STORAGE_TASK_ID" in local
+    assert "std::fs_stat(path, &mut stat_buf)" in local
+    assert "reclaim_uninstalled_model(path)" in local
+    # WHY the registry is not consulted: the record names the catalogue's
+    # models, and the local slot is not one of them.
+    assert "wait_for_registry_state" not in local
+
+    uninstall = function_body(model_ops, "fn uninstall(")
+    assert "names_local_slot(payload)" in uninstall
+
+
+def test_the_agent_manager_asks_the_platform_instead_of_unlinking_a_model_file():
+    """WHY this case: the app holds no model-artifact lifecycle authority, and
+    the kernel refuses an ordinary unlink of a model artifact path anyway.
+    """
+    agent = read(AGENT_LIB)
+    remove = function_body(agent, "pub fn transact_package_remove")
+    assert "PackageRemoveOutcome::ModelWeightsOnDevice" in remove
+    assert "std::fs_unlink(" not in remove
+
+    main = read(AGENT_MAIN)
+    remove_selected = function_body(main, "pub fn remove_selected(&mut self)")
+    assert "std::fs_unlink(" not in remove_selected
+    assert "Verb::Uninstall" in remove_selected
+    assert "interos_std::ai::MODEL_LOCAL_SLOT_ID" in remove_selected

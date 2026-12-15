@@ -613,6 +613,16 @@ pub fn compute_text_embedding_q7(text: &[u8], out: &mut [i8]) {
 /// naming a model this platform published.
 pub const MODEL_REQUEST_ID_BYTES: usize = 56;
 
+/// The identifier the model-management verbs use for the platform's own local
+/// model slot.
+///
+/// WHY the slot has a name of its own: the catalogue names the models the
+/// platform publishes, and the local slot holds whatever the person imported
+/// onto the device. It is a model the device holds, it has a publication of its
+/// own, and the verbs have to be able to name it -- a request that could name
+/// a path instead would let a caller choose which file the platform removes.
+pub const MODEL_LOCAL_SLOT_ID: &str = "local-model";
+
 /// A model-management request: the identifier of one model, or nothing for a
 /// listing.
 ///

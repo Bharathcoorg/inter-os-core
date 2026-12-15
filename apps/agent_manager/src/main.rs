@@ -2232,6 +2232,14 @@ impl AgentManagerApp {
             self.set_action(&line[..n], Tone::Unavailable);
         } else if status == std::ai::STATUS_SUCCESS {
             self.set_action(b"The platform answered the model request.", Tone::Good);
+        } else if status == std::ai::STATUS_UNAVAILABLE {
+            // WHY this is not a refusal: the platform said the thing the
+            // request named was not there to do. Calling that a refusal would
+            // tell the person the platform declined when it answered.
+            self.set_action(
+                b"The platform says the model is not available on this device.",
+                Tone::Unavailable,
+            );
         } else {
             self.set_action(b"The platform refused the model request.", Tone::Unavailable);
         }
@@ -2571,9 +2579,7 @@ impl AgentManagerApp {
         let outcome = transact_package_remove(
             provider,
             &self.device,
-            self.selected,
             std::package_uninstall,
-            std::fs_unlink,
         );
         match outcome {
             PackageRemoveOutcome::Uninstalled => {
@@ -2606,33 +2612,16 @@ impl AgentManagerApp {
                 for &b in b" was not found in registry." { msg[n] = b; n += 1; }
                 self.set_action(&msg[..n], Tone::Unavailable);
             }
-            PackageRemoveOutcome::ModelFileUnlinked => {
-                self.set_action(b"REMOVE: /data/models/local_model.gguf unlinked.", Tone::Good);
-            }
-            PackageRemoveOutcome::ReadOnlyFileSystem(code) => {
-                // WHY the path is not named as `/system/models` here: the unlink
-                // this outcome came back from was of `/data/models/...`, and the
-                // platform's code says only that the file system it is on will not
-                // take a write. Naming a different directory as the read-only one
-                // was this app's guess about which mount refused.
-                let mut msg = [0u8; 96];
-                let mut n = 0;
-                for &b in b"REMOVE: the file system holding the weights refused the unlink (code "
-                {
-                    msg[n] = b;
-                    n += 1;
-                }
-                n += format_u32(code.unsigned_abs() as u32, &mut msg[n..]);
-                msg[n] = b')'; n += 1;
-                self.set_action(&msg[..n], Tone::Unavailable);
-            }
-            PackageRemoveOutcome::ModelFileFailed(code) => {
-                let mut msg = [0u8; 64];
-                let mut n = 0;
-                for &b in b"REMOVE: unlinking model file failed (code " { msg[n] = b; n += 1; }
-                n += format_u32(code.unsigned_abs() as u32, &mut msg[n..]);
-                msg[n] = b')'; n += 1;
-                self.set_action(&msg[..n], Tone::Unavailable);
+            PackageRemoveOutcome::ModelWeightsOnDevice => {
+                // WHY the platform is asked and not this app: the model
+                // namespace is the platform's, and a published model's name is
+                // removed by revoking its publication. The kernel refuses an
+                // ordinary unlink of a model artifact path, so an app that
+                // tried would only learn that it could not.
+                self.request_model_verb(
+                    Verb::Uninstall,
+                    Some(interos_std::ai::MODEL_LOCAL_SLOT_ID),
+                );
             }
             PackageRemoveOutcome::PermissionDenied => {
                 self.set_action(

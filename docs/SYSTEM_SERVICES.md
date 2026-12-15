@@ -146,6 +146,18 @@ record over the Studio's console filesystem channel, which the kernel compiles
 **out of production images** (`debug-control-plane`); on a production image the
 command says so rather than reporting an empty registry.
 
+A removal follows the same ownership. The Agent Manager never unlinks a model
+file: the kernel refuses an ordinary unlink of a model artifact path, because a
+published model's name belongs to its publication. The app asks the inference
+service to remove the model, the inference service asks the storage service,
+and the storage service revokes the publication through the lifecycle ABI --
+which retires every generation of that path and releases the bytes once the
+last descriptor closes. The platform's own local model slot
+(`/data/models/local_model.gguf`), the slot the platform's import verb
+publishes into, is named by the platform rather than by the catalogue, and it
+is removed the same way. The host command names it too:
+`python tools/interos.py models uninstall local-model`.
+
 An offline import lands in the user-visible tree with
 `python tools/model_provisioning.py provision --model <file.gguf> --vfs-path
 /storage/models/<name>.gguf --output target/verify/<disk>.img --full-data-disk`,
