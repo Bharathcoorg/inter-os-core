@@ -35,7 +35,7 @@ use interos_ota::package::{
     PackageManifest, ARCH_X86_64, BOARD_X86_QEMU_PHONE, PACKAGE_HEADER_LEN,
 };
 use interos_ota::policy::select_boot_slot;
-use interos_ota::state::{select_latest, MetadataRecord, OtaError, Slot};
+use interos_ota::state::{select_latest, MetadataRecord, OtaError, Slot, SlotStatus};
 use interos_ota::store::{
     verify_slot_against, BlockDevice as OtaBlockDevice, BlockDeviceOtaStore, BlockError, Layout,
     OtaStore,
@@ -813,6 +813,11 @@ fn admit_package(
     Ok(manifest)
 }
 
+/// SHA-256 of a package or of any other byte string.
+fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    crate::crypto::sha256::Sha256::digest(data)
+}
+
 /// Asks whether the device would admit this OTA package, without staging it.
 ///
 /// WHY THE DEVICE IS ASKED: the update service reports whether an update is
@@ -865,23 +870,35 @@ pub fn stage_verified_package_on_device<D: OtaBlockDevice>(
         is_trusted,
     )?;
 
-    let image = interos_ota::package::package_image(package)
-        .map_err(|_| Ring3OtaError::InvalidPackage)?;
+    // WHY THE PACKAGE IS WRITTEN WHOLE: the media is re-read at boot and
+    // verified as a package -- header, image and any envelope attached after
+    // the image -- and the host stages the same bytes the boot path verifies
+    // (`crates/ota-qemu-tool/src/main.rs` writes the package, not the image).
+    // The staged-slot bytes and the bytes the boot path verifies are one
+    // thing or nothing. A slot that held only the raw image would be refused
+    // at boot with `slot does not hold a valid signed package`, which is what
+    // the Ring-3 path used to publish.
+    if current.active().status == SlotStatus::Testing {
+        // The active slot is on a trial. Staging another candidate would
+        // retire the only rollback slot until the trial is resolved, so the
+        // kernel refuses the write rather than blindside the rollback path.
+        return Err(Ring3OtaError::NoTrialSlot);
+    }
     let target_slot = match current.active_slot {
         Slot::SlotA => Slot::SlotB,
         Slot::SlotB => Slot::SlotA,
     };
 
     store
-        .write_slot(target_slot, image)
+        .write_slot(target_slot, package)
         .map_err(|_| Ring3OtaError::PersistenceFailed)?;
 
     let staged = interos_ota::policy::stage_candidate(
         &current,
         target_slot,
         manifest.version,
-        manifest.image_len,
-        manifest.image_digest,
+        package.len() as u32,
+        sha256_bytes(package),
     );
     let testing = interos_ota::policy::promote_to_testing(&staged, target_slot);
     store
@@ -1136,6 +1153,53 @@ pub(crate) mod tests {
         assert_eq!(confirm_trial_boot_on_device(&mut dev, layout), Ok(true));
         let rec_confirmed = read_ota_state_on_device(&mut dev, layout).expect("confirmed");
         assert_eq!(rec_confirmed.state.slot_b.status, SlotStatus::Valid);
+    }
+
+    /// The staged slot holds the package itself, not just the image bytes.
+    ///
+    /// WHY THIS IS PINNED: the boot stage re-reads the slot and decodes the
+    /// package from the payload -- a header, then the image, then any envelope
+    /// after it. A staged slot that held only the raw image would be refused
+    /// at boot as `slot does not hold a valid signed package`, which is what
+    /// the Ring-3 path used to publish before it wrote the package whole.
+    #[test]
+    fn ring3_staging_writes_the_package_at_the_slot_payload() {
+        let _guard = OTA_TEST_MUTEX.lock();
+        let layout = Layout {
+            meta_a_lba: 2,
+            meta_b_lba: 3,
+            slot_a_lba: 4,
+            slot_b_lba: 24,
+            slot_payload_sectors: 16,
+        };
+        let mut dev = MemBlockDev::new(64);
+        let seed = [0x9Au8; 32];
+        let (pkg, pk) = signed_pkg(&seed, 2, b"interos-staged-package");
+
+        let (slot, ver) = stage_verified_package_on_device(
+            &mut dev,
+            layout,
+            &pkg,
+            BOARD_X86_QEMU_PHONE,
+            ARCH_X86_64,
+            |k| *k == pk,
+        )
+        .expect("trusted v2 package must stage");
+        assert_eq!(slot, Slot::SlotB);
+        assert_eq!(ver, 2);
+
+        // The slot payload is the package itself: the boot stage decodes the
+        // package from those bytes.
+        let mut reopened = MemBlockDev { sectors: dev.sectors.clone() };
+        {
+            let mut store2 = BlockDeviceOtaStore::new(&mut reopened, layout);
+            let staged = store2.read_slot(slot).expect("slot readable").expect("slot holds content");
+            assert_eq!(staged, pkg, "the slot payload is the package itself");
+        }
+
+        let record = read_ota_state_on_device(&mut reopened, layout).expect("state committed");
+        assert_eq!(record.state.slot(slot).content_len, pkg.len() as u32);
+        assert_eq!(record.state.slot(slot).content_digest, sha256_bytes(&pkg));
     }
 
     #[test]
