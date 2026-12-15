@@ -81,6 +81,14 @@ def _boot_profile_defects(services: str, main: str) -> list:
     leaked = sorted(base & AI_SERVICES)
     if leaked:
         defects.append(f"the os profile still declares {leaked}")
+    # The update service is a system service: it is the only surface that can
+    # report whether an update is available or fail closed about it. A boot
+    # profile that dropped it would leave the update surface reading an
+    # absent `ota.status` forever.
+    if "ServiceId::Update" not in base:
+        defects.append(
+            "the always-on set does not declare the update service, so the update "
+            "surface can never report")
 
     # The agents set is derived, so the gate checks the derivation names both
     # halves instead of restating a list the source deliberately does not hold.
@@ -159,12 +167,19 @@ def test_the_boot_profile_contract_can_fail():
 
     # A profile that is not one: the inference daemon inside the base list.
     leaky = services.replace(
-        "const BASE_SERVICES: [ServiceId; 11] = [",
-        "const BASE_SERVICES: [ServiceId; 12] = [ServiceId::Inference,",
+        "const BASE_SERVICES: [ServiceId; 12] = [",
+        "const BASE_SERVICES: [ServiceId; 13] = [ServiceId::Inference,",
     )
     assert leaky != services, "the pin on BASE_SERVICES did not match the source"
     assert _boot_profile_defects(leaky, main), \
         "an os profile still declaring the inference daemon passed as AI-free"
+
+    # A boot profile that dropped the update service: the only surface that can
+    # report an update would never come up.
+    dropped_update = services.replace(", ServiceId::Update,", ",")
+    assert dropped_update != services, "the pin on the Update entry in BASE_SERVICES did not match"
+    assert _boot_profile_defects(dropped_update, main), \
+        "a boot profile that dropped the update service passed as always-on"
 
     # Reading the profile after the registry has been built from the default.
     late = main.replace("    kernel::services::load_boot_profile_from_device();\n", "")

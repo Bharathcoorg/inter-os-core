@@ -212,7 +212,7 @@ Package verification accepts ids `1..=32` plus the extension ids `40`, `41` and 
 - `35` (`audio.capture`) is the microphone itself, and `34` is the microphone by proxy.
 - `36` (`webview.bridge`) binds native callbacks into an untrusted script context; `37` (`webview.service`) is the system webview rendering service and has no enforcement site at all.
 - `38` (`crypto.entropy`) and `39` (`tls.trust.read`) are minted by the kernel per audited built-in app, never declared by a package.
-- `43` (`ota.management`) is the operating-system update authority. It has no guest consumer, so the update authority must not be obtainable from a package at all.
+- `43` (`ota.management`) is the operating-system update authority. The kernel mints it to the update *service* and to no application, so the update authority must not be obtainable from a package at all.
 
 **Why ids 31, 32, 40, 41 and 42 exist.** They are the extension that names the kernel's *own* capability types. The kernel already enforced every one of these authorities (`CapabilityType::from_raw` accepts them), but a signed manifest had no way to name one, so the only way for a package to hold one was for the kernel to mint it at spawn time. The extension gives the container the name and leaves the enforcement where it already was: these are the same types, the same rights and the same object scopes that the enforcing syscalls check, not a second and weaker authority.
 

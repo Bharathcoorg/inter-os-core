@@ -100,8 +100,9 @@ EXCLUDED_CAPABILITY_IDS = {
         "(tests/test_tls_trust_contract.py pins that refusal)"
     ),
     43: (
-        "ota.management has no guest consumer, and the update authority must "
-        "not be obtainable (tests/test_package_signer_binding.py pins that)"
+        "ota.management is the update authority: the kernel mints it to the "
+        "update service and no manifest may obtain it (the update service "
+        "holds no application-facing grant)"
     ),
 }
 

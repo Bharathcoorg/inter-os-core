@@ -85,10 +85,18 @@ pub enum BootProfile {
 pub const DEFAULT_BOOT_PROFILE: BootProfile = BootProfile::Agents;
 
 /// Services declared by every profile, in PID 1's startup order.
-const BASE_SERVICES: [ServiceId; 11] = [
+///
+/// WHY THE UPDATE SERVICE IS HERE AND NOT IN THE AI TIER: the update
+/// authority is a system authority, not an AI one, and it is the only surface
+/// that can report whether an update is available or fail closed about it.
+/// A profile that could not declare it would be a profile whose update
+/// surface never comes up -- the Settings screen reads the same settings key
+/// the service publishes, so a missing service is a surface that reads
+/// nothing, not a surface that reports a policy.
+const BASE_SERVICES: [ServiceId; 12] = [
     ServiceId::Display, ServiceId::Input, ServiceId::Storage, ServiceId::Network,
     ServiceId::Power, ServiceId::Modem, ServiceId::Audio, ServiceId::Camera, ServiceId::Sensor,
-    ServiceId::Compositor, ServiceId::Launcher,
+    ServiceId::Compositor, ServiceId::Launcher, ServiceId::Update,
 ];
 
 /// The AI daemons, which are the whole difference between the profiles.

@@ -9613,7 +9613,13 @@ pub fn sys_storage_query() -> Result<u64, SyscallResult> {
     Err(SyscallResult::DeviceError)
 }
 
-fn is_sensitive_settings_key(key: &str) -> bool {
+/// Returns `true` when a settings key holds a credential the caller must not
+/// read or write without device-administration authority.
+///
+/// WHY IT IS SHARED: the settings syscall and the debug console's settings
+/// verb must agree about which keys are sensitive. A guard that existed in
+/// only one of them would leave the other one as a way around it.
+pub(crate) fn settings_key_is_sensitive(key: &str) -> bool {
     key.starts_with("credential.")
         || key.starts_with("auth.pin")
         || key.starts_with("auth.password")
@@ -9621,6 +9627,27 @@ fn is_sensitive_settings_key(key: &str) -> bool {
         || key.starts_with("vault.master")
         || key.starts_with("keystore.secret")
         || key.starts_with("secret.")
+}
+
+/// Settings namespaces a task may write when it holds a domain authority
+/// rather than general filesystem-write authority.
+///
+/// WHY THIS EXISTS: the update service publishes the device's OTA state under
+/// `ota.*`, and the kernel deliberately withholds `FileSystemWrite` from it --
+/// the kernel mediates every inactive-slot write behind the OTA management
+/// authority, so the daemon needs no general filesystem write to do its job.
+/// Without a rule of this shape the daemon could not report anything at all:
+/// the Settings screen would read an absent `ota.status` and report the update
+/// surface as unavailable, which is a report about a device that does not
+/// exist rather than about a policy that was applied.
+///
+/// WHY IT IS A NAMESPACE AND NOT A FLAG: the authority that may replace the
+/// running image may publish what the image's update state is, and may write
+/// nothing else. A flag would let the same daemon write any key in the store,
+/// including another component's state, which is authority the OTA authority
+/// was never granted.
+fn settings_namespace_owned_by_ota(key: &str) -> bool {
+    key.starts_with("ota.")
 }
 
 pub fn sys_settings_get(_cap_slot: usize, key_ptr: u64, key_len: usize, out: &mut [u8]) -> Result<usize, SyscallResult> {
@@ -9637,7 +9664,7 @@ pub fn sys_settings_get(_cap_slot: usize, key_ptr: u64, key_len: usize, out: &mu
     let mut key = [0u8; 96];
     copy_from_user(&mut key[..key_len], key_ptr, key_len).map_err(|_| SyscallResult::InvalidArguments)?;
     let key = core::str::from_utf8(&key[..key_len]).map_err(|_| SyscallResult::InvalidArguments)?;
-    if is_sensitive_settings_key(key) && require_system_control().is_err() {
+    if settings_key_is_sensitive(key) && require_system_control().is_err() {
         serial_println!("[SETTINGS SECURITY] Blocked unauthorized read of sensitive key '{}'", key);
         return Err(SyscallResult::PermissionDenied);
     }
@@ -9646,19 +9673,25 @@ pub fn sys_settings_get(_cap_slot: usize, key_ptr: u64, key_len: usize, out: &mu
 
 pub fn sys_settings_set(_cap_slot: usize, key_ptr: u64, key_len: usize, val_ptr: u64, val_len: usize) -> Result<(), SyscallResult> {
     if key_len == 0 || key_len > 96 || val_len > 512 { return Err(SyscallResult::InvalidArguments); }
-    {
-        let sched = SCHEDULER.lock();
-        let current = sched.current_task().ok_or(SyscallResult::PermissionDenied)?;
-        if !current.cap_table.authorize_capability(CapabilityType::FileSystemWrite, Rights::WRITE) {
-            return Err(SyscallResult::PermissionDenied);
-        }
-    }
     let mut key = [0u8; 96];
     let mut val = [0u8; 512];
     copy_from_user(&mut key[..key_len], key_ptr, key_len).map_err(|_| SyscallResult::InvalidArguments)?;
     copy_from_user(&mut val[..val_len], val_ptr, val_len).map_err(|_| SyscallResult::InvalidArguments)?;
     let key = core::str::from_utf8(&key[..key_len]).map_err(|_| SyscallResult::InvalidArguments)?;
-    if is_sensitive_settings_key(key) && require_system_control().is_err() {
+    {
+        let sched = SCHEDULER.lock();
+        let current = sched.current_task().ok_or(SyscallResult::PermissionDenied)?;
+        // WHY THE KEY IS READ BEFORE THE AUTHORITY IS DECIDED: the decision
+        // depends on which namespace the key names, and a namespace rule that
+        // could not see the key would be a rule about nothing.
+        let may_write = current.cap_table.authorize_capability(CapabilityType::FileSystemWrite, Rights::WRITE)
+            || (settings_namespace_owned_by_ota(key)
+                && current.cap_table.authorize_capability(CapabilityType::OtaManagement, Rights::WRITE));
+        if !may_write {
+            return Err(SyscallResult::PermissionDenied);
+        }
+    }
+    if settings_key_is_sensitive(key) && require_system_control().is_err() {
         return Err(SyscallResult::PermissionDenied);
     }
     crate::settings::SETTINGS.lock().set(key, &val[..val_len]).map_err(|_| SyscallResult::DeviceError)
@@ -9694,7 +9727,7 @@ pub fn sys_service_start(service_id: u8) -> Result<crate::task::TaskId, SyscallR
         5 => crate::services::ServiceId::Power, 6 => crate::services::ServiceId::Modem,
         7 => crate::services::ServiceId::Audio, 8 => crate::services::ServiceId::Camera,
         9 => crate::services::ServiceId::Compositor, 10 => crate::services::ServiceId::Launcher, 11 => crate::services::ServiceId::Sensor,
-        12 => crate::services::ServiceId::Inference, 13 => crate::services::ServiceId::Search, 14 => crate::services::ServiceId::Agent, 15 => crate::services::ServiceId::Voice, 16 => crate::services::ServiceId::Keystore,
+        12 => crate::services::ServiceId::Inference, 13 => crate::services::ServiceId::Search, 14 => crate::services::ServiceId::Agent, 15 => crate::services::ServiceId::Voice, 16 => crate::services::ServiceId::Keystore, 17 => crate::services::ServiceId::Update,
         _ => return Err(SyscallResult::InvalidArguments),
     };
     let parent_id = SCHEDULER.lock().current_task_id().ok_or(SyscallResult::PermissionDenied)?;
@@ -9824,7 +9857,7 @@ pub fn sys_service_heartbeat(service_id: u8) -> Result<(), SyscallResult> {
         5 => crate::services::ServiceId::Power, 6 => crate::services::ServiceId::Modem,
         7 => crate::services::ServiceId::Audio, 8 => crate::services::ServiceId::Camera,
         9 => crate::services::ServiceId::Compositor, 10 => crate::services::ServiceId::Launcher, 11 => crate::services::ServiceId::Sensor,
-        12 => crate::services::ServiceId::Inference, 13 => crate::services::ServiceId::Search, 14 => crate::services::ServiceId::Agent, 15 => crate::services::ServiceId::Voice, 16 => crate::services::ServiceId::Keystore,
+        12 => crate::services::ServiceId::Inference, 13 => crate::services::ServiceId::Search, 14 => crate::services::ServiceId::Agent, 15 => crate::services::ServiceId::Voice, 16 => crate::services::ServiceId::Keystore, 17 => crate::services::ServiceId::Update,
         _ => return Err(SyscallResult::InvalidArguments),
     };
     let (task_id, is_manager) = {
@@ -9862,7 +9895,7 @@ pub fn sys_service_recover_failed(service_id: u8) -> Result<u64, SyscallResult> 
         5 => crate::services::ServiceId::Power, 6 => crate::services::ServiceId::Modem,
         7 => crate::services::ServiceId::Audio, 8 => crate::services::ServiceId::Camera,
         9 => crate::services::ServiceId::Compositor, 10 => crate::services::ServiceId::Launcher, 11 => crate::services::ServiceId::Sensor,
-        12 => crate::services::ServiceId::Inference, 13 => crate::services::ServiceId::Search, 14 => crate::services::ServiceId::Agent, 15 => crate::services::ServiceId::Voice, 16 => crate::services::ServiceId::Keystore,
+        12 => crate::services::ServiceId::Inference, 13 => crate::services::ServiceId::Search, 14 => crate::services::ServiceId::Agent, 15 => crate::services::ServiceId::Voice, 16 => crate::services::ServiceId::Keystore, 17 => crate::services::ServiceId::Update,
         _ => return Err(SyscallResult::InvalidArguments),
     };
     let parent_id = SCHEDULER.lock().current_task_id().ok_or(SyscallResult::PermissionDenied)?;
@@ -9877,7 +9910,7 @@ pub fn sys_service_stop(service_id: u8) -> Result<(), SyscallResult> {
         5 => crate::services::ServiceId::Power, 6 => crate::services::ServiceId::Modem,
         7 => crate::services::ServiceId::Audio, 8 => crate::services::ServiceId::Camera,
         9 => crate::services::ServiceId::Compositor, 10 => crate::services::ServiceId::Launcher, 11 => crate::services::ServiceId::Sensor,
-        12 => crate::services::ServiceId::Inference, 13 => crate::services::ServiceId::Search, 14 => crate::services::ServiceId::Agent, 15 => crate::services::ServiceId::Voice, 16 => crate::services::ServiceId::Keystore,
+        12 => crate::services::ServiceId::Inference, 13 => crate::services::ServiceId::Search, 14 => crate::services::ServiceId::Agent, 15 => crate::services::ServiceId::Voice, 16 => crate::services::ServiceId::Keystore, 17 => crate::services::ServiceId::Update,
         _ => return Err(SyscallResult::InvalidArguments),
     };
     let parent_id = SCHEDULER.lock().current_task_id().ok_or(SyscallResult::PermissionDenied)?;

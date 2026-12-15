@@ -143,6 +143,34 @@ impl UpdateCapabilities {
     fn require_ota_management(&self) -> Result<CapHandle, UpdateError> {
         Self::require(self.ota_management, "ota_management")
     }
+
+    /// Whether this service may write the `ota.` settings namespace.
+    ///
+    /// WHY THE OTA AUTHORITY IS ENOUGH: the kernel mediates every
+    /// inactive-slot write behind the OTA management authority, so this
+    /// service deliberately holds no filesystem-write authority. The kernel
+    /// therefore lets a holder of the OTA authority write the `ota.` namespace
+    /// and nothing else -- a namespace rather than a flag, because the
+    /// authority that may replace the running image may publish the running
+    /// image's update state and may not write another component's state.
+    ///
+    /// WHY THE SERVICE MUST BE ABLE TO PUBLISH: the Settings screen reads
+    /// `ota.status`. A service that could not publish its own state would be a
+    /// service the Settings screen reports as unavailable, which is a report
+    /// about a device that does not exist rather than about a policy that was
+    /// applied.
+    fn may_write_status(&self) -> bool {
+        self.fs_write.is_some() || self.ota_management.is_some()
+    }
+
+    /// Requires the authority that lets this service publish its status.
+    fn require_status_write(&self) -> Result<(), UpdateError> {
+        if self.may_write_status() {
+            Ok(())
+        } else {
+            Err(UpdateError::CapabilityDenied("ota_management"))
+        }
+    }
 }
 
 /// High-level update lifecycle state reported over IPC and settings.
@@ -610,10 +638,15 @@ impl<P: UpdatePlatform> UpdateAgent<P> {
         }
     }
 
-    /// Publishes current state to `ota.*` settings keys if `FILE_SYSTEM_WRITE`
-    /// capability is held.
+    /// Publishes current state to `ota.*` settings keys.
+    ///
+    /// WHY THE OTA AUTHORITY IS ACCEPTED HERE: the kernel grants this service
+    /// the OTA management authority and withholds filesystem-write authority,
+    /// because the kernel itself mediates every write the service would need
+    /// on the media. The status namespace follows the same rule: the service
+    /// that owns the update may publish the update's state.
     pub fn publish_settings(&mut self) -> Result<(), UpdateError> {
-        UpdateCapabilities::require(self.caps.fs_write, "fs_write")?;
+        self.caps.require_status_write()?;
         let mut buf = [0u8; 32];
 
         self.platform
@@ -936,8 +969,12 @@ impl<P: UpdatePlatform> UpdateAgent<P> {
             return;
         }
         let cmd = &buf[..n];
-        // Clear the command first if we hold write capability so it is not re-run.
-        if UpdateCapabilities::require(self.caps.fs_write, "fs_write").is_ok() {
+        // Clear the command first if we may write the namespace it lives in,
+        // so it is not re-run. WHY THIS MATTERS: without the clear, the loop
+        // re-runs the command on every tick -- an `apply` would stage the
+        // same package again and again, and a `check` would keep re-asking
+        // the device about a package the device already answered about.
+        if self.caps.may_write_status() {
             let _ = self.platform.write_setting(settings_keys::COMMAND, b"");
         }
         if cmd == b"check" {
@@ -1874,6 +1911,89 @@ mod tests {
         assert_eq!(agent.check_for_update(), Ok(Some(2)));
         assert_eq!(agent.available_version(), 2);
         assert_eq!(agent.state(), UpdateState::Available);
+    }
+
+    /// The status namespace is published by the OTA authority alone.
+    ///
+    /// WHY this matters in production: the update service deliberately holds
+    /// no filesystem-write authority, because the kernel mediates every
+    /// inactive-slot write behind the OTA management authority. If the
+    /// service could not publish without filesystem-write authority, the
+    /// Settings screen would read an absent `ota.status` and report the
+    /// update surface as unavailable -- a report about a device that does not
+    /// exist rather than about a policy that was applied.
+    #[test]
+    fn the_status_namespace_is_published_without_filesystem_write() {
+        let caps = UpdateCapabilities {
+            fs_write: None,
+            ..full_caps()
+        };
+        let mut platform = TestPlatform::new(1);
+        platform.staged =
+            Some(platform.make_signed_package(2, BOARD_X86_QEMU_PHONE, ARCH_X86_64, b"image"));
+        let mut agent = UpdateAgent::new(platform, caps, 1);
+
+        assert_eq!(agent.check_for_update(), Ok(Some(2)));
+
+        let mut status = [0u8; 32];
+        let n = agent
+            .platform
+            .read_setting(settings_keys::STATUS, &mut status)
+            .expect("the status must be readable");
+        assert_eq!(&status[..n], b"available");
+
+        let mut version = [0u8; 32];
+        let n = agent
+            .platform
+            .read_setting(settings_keys::AVAILABLE_VERSION, &mut version)
+            .expect("the available version must be published");
+        assert_eq!(&version[..n], b"2");
+    }
+
+    /// A service with neither authority cannot publish, and says so.
+    #[test]
+    fn a_service_without_any_status_authority_cannot_publish() {
+        let caps = UpdateCapabilities {
+            fs_write: None,
+            ota_management: None,
+            ..full_caps()
+        };
+        let mut agent = UpdateAgent::new(TestPlatform::new(1), caps, 1);
+        assert_eq!(
+            agent.publish_settings(),
+            Err(UpdateError::CapabilityDenied("ota_management"))
+        );
+    }
+
+    /// The command is consumed once, so the loop does not run it again.
+    ///
+    /// WHY this matters: the service polls `ota.command` on every tick. A
+    /// command that is never cleared would be re-run forever -- an `apply`
+    /// would stage the same package again on every tick, writing the media
+    /// over and over.
+    #[test]
+    fn the_command_is_consumed_so_it_is_not_run_again() {
+        let caps = UpdateCapabilities {
+            fs_write: None,
+            ..full_caps()
+        };
+        let mut platform = TestPlatform::new(1);
+        platform
+            .write_setting(settings_keys::COMMAND, b"check")
+            .expect("the command is written");
+
+        let mut agent = UpdateAgent::new(platform, caps, 1);
+        agent.poll_settings_command();
+
+        let mut command = [0u8; 32];
+        let n = agent
+            .platform
+            .read_setting(settings_keys::COMMAND, &mut command)
+            .expect("the command key exists");
+        assert!(
+            n == 0 || &command[..n] != b"check",
+            "the command must be cleared once it has been run"
+        );
     }
 
     #[test]

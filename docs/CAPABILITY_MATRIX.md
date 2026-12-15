@@ -107,8 +107,9 @@ application. Each was checked against the source named beside it.
    `crypto.entropy` (38) and `tls.trust.read` (39) are minted by the kernel
    for the audited built-in clients that need them
    (`tests/test_entropy_capability_contract.py`,
-   `tests/test_tls_trust_contract.py`); and `ota.management` (43) has no
-   guest consumer, so nothing may hold it
+   `tests/test_tls_trust_contract.py`); and `ota.management` (43) is the
+   operating-system update authority, which the kernel mints to the update
+   *service* and to no application, so nothing an application ships may hold it
    (`tests/test_package_signer_binding.py`). The ladder therefore has holes
    in it, and every surface that can build a manifest agrees on the same
    set rather than on a range.

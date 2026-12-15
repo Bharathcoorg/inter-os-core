@@ -243,18 +243,17 @@ pub enum CapabilityType {
     /// from that bundle would give every one of those programs the power to
     /// replace the system, so the update authority is named on its own.
     ///
-    /// WHY no grant path exists yet: the capability is defined and
-    /// representable so that the authority is explicit. The Ring-3 update
-    /// agent (`userspace/update-agent`) resolves this capability from the
-    /// caller's own table and refuses every mutating verb -- apply, trial
-    /// confirmation and rollback -- when it is absent, so the guest update
-    /// path fails closed. No syscall grants it and no application is minted
-    /// it, so nothing on a device can yet obtain that authority.
+    /// WHY no manifest may declare it: the kernel mints this authority to the
+    /// update service (`ServiceId::Update` in `kernel/src/services.rs`) and to
+    /// nobody else. It is not in the manifest ladder, so an installed
+    /// application cannot ask for the authority that replaces the running
+    /// image, and `kernel/src/task/user.rs` names no grant that would mint it.
     ///
-    /// WHY no manifest may declare it: no guest consumer exists for this
-    /// authority today, and the update authority must not be obtainable, so
-    /// id 43 is absent from the manifest ladder and nothing on a device is
-    /// minted it.
+    /// WHY the update service may publish the `ota.` settings namespace: it
+    /// holds no filesystem-write authority, because the kernel mediates every
+    /// inactive-slot write behind this authority. The status namespace is part
+    /// of the authority's surface, so `sys_settings_set` accepts a write to
+    /// `ota.*` from a holder of this capability and refuses everything else.
     OtaManagement,
     /// Permission to publish, replace, and revoke immutable model artifacts.
     ///

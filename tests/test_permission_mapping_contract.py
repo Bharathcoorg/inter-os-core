@@ -87,7 +87,7 @@ DECLARABLE_MANIFEST_IDS = frozenset(range(1, 33)) | {40, 41, 42}
 # untrusted script context (and 37 webview.service has no enforcement site),
 # 38 crypto.entropy and 39 tls.trust.read are minted by the kernel per
 # audited built-in app, and 43 ota.management is the update authority, which
-# has no guest consumer and must not be obtainable.
+# the kernel mints to the update service and which no manifest may obtain.
 NON_DECLARABLE_MANIFEST_IDS = frozenset({33, 34, 35, 36, 37, 38, 39, 43})
 
 # Manifest ids the kernel gates behind a platform publisher among the ones that
