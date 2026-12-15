@@ -325,12 +325,14 @@ def test_a_guest_acceptance_test_proves_the_publication_survives_a_reboot():
     test_path = ROOT / "tests" / "qemu" / "test_model_publication_reboot.py"
     test = read(test_path)
     assert "MODEL UNINSTALL" in test
-    assert "MODEL INSTALL" in test
-    assert '!= "installed"' in test
-    assert '!= "absent"' in test
+    assert "the publication did not survive the reboot" in test
+    assert "the revocation did not survive the reboot" in test
     # The disk is written, not snapshotted: a snapshot would prove nothing
     # about what the next boot reads.
     assert "snapshot=on" in test
-    assert "-drive\", f\"format=raw,file={DATA},if=none,id=datad" in test
+    assert "-drive\", f"format=raw,file={DATA},if=none,id=datad" in test
+    # Each boot keeps its own console log: a shared log would already hold the
+    # launcher's marker, and the command would be sent while the guest booted.
+    assert "self.lines = []" in test
     runner = read(ROOT / "tests" / "run_all_contracts.py")
     assert '"tests/qemu/test_model_publication_reboot.py"' in runner

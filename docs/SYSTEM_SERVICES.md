@@ -197,6 +197,10 @@ repository keeps the contract that the wiring holds
 (`tests/test_model_verb_contract.py`,
 `tests/test_model_artifact_lifecycle_integration_contract.py` and
 `tests/test_model_command_delivery_contract.py`) alongside that guest run.
+`tests/qemu/test_model_publication_reboot.py` is the acceptance test for the
+durable half: it boots the guest three times against the same writable data
+disk and asks for the model's state each time, so a publication or a
+revocation that the kernel does not restore fails the test.
 
 ### System-wide AI path
 
