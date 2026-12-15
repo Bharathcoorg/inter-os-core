@@ -40,3 +40,17 @@ description = "Host-side A/B OTA slot tool: stages an image into a durable slot 
 [dependencies]
 ed25519-dalek = { version = "2.1.1", default-features = false }
 interos-ota = { path = "../interos-ota" }
+# WHY THE POST-QUANTUM CRATE IS HERE, AND WHY WITHOUT FEATURES: the hybrid
+# envelope is the repository's own wire format (`crates/interos-pqc`), and this
+# tool is the publisher's side of producing one: it derives an ML-DSA-65 key
+# pair from a seed and signs. That is the crate's `mldsa` module, which needs
+# no allocator. The crate's `SignatureEnvelope` type does, because its entries
+# live in a `Vec`, and it sits behind the `alloc` feature. The tool does not
+# turn that feature on: Cargo unifies features per package across the whole
+# workspace, and every application under `apps/` links `interos-std`, which
+# depends on this crate with `default-features = false` precisely so a heap
+# they never asked for is not pulled into their binaries (see the comment in
+# `crates/interos-pqc/Cargo.toml`). The tool therefore writes the envelope's
+# bytes itself, and `tests/test_hybrid_envelope_contract.py` pins every
+# constant it writes to the line in the crate that defines it.
+interos-pqc = { path = "../interos-pqc" }

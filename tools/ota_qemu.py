@@ -436,27 +436,24 @@ def parse_guest_ota_log(serial_log: str) -> GuestOtaObservation:
     return obs
 
 
-def boot_guest(
+def qemu_command(
+    qemu: str,
     boot_image: Path,
-    ota_disk: Path | None = None,
-    data_disk: Path | None = None,
-    timeout: float = 300.0,
+    ota_disk: Path | None,
+    data_disk: Path | None,
+    serial_port: int,
     ota_writable: bool = True,
     data_writable: bool = True,
-    trust_update_key: str | None = None,
-    serial_commands: list[str] | None = None,
-    wait_for_launcher: bool = True,
-) -> BootEvidence:
-    """Boots `boot_image` in QEMU with `ota_disk` and `data_disk` attached.
+) -> list[str]:
+    """The QEMU argv a guest boot is launched with.
 
-    The host never chooses a boot slot here: `boot_image` is the platform BIOS
-    image on `ide.0,0` (snapshot=on), while `ota_disk` (`ide.1,0`) and
-    `data_disk` (`ide.0,1`) are attached writable by default so the guest kernel
-    performs slot selection, attempt accounting, trial confirmation, rollback,
-    and user-data persistence directly.
+    WHY IT IS ONE FUNCTION: the host never chooses a boot slot -- `boot_image` is
+    the platform BIOS image on `ide.0,0` (`snapshot=on`), while `ota_disk`
+    (`ide.1,0`) and `data_disk` (`ide.0,1`) are attached writable by default so
+    the guest kernel performs slot selection, attempt accounting, trial
+    confirmation, rollback, and user-data persistence directly. Two launch paths
+    that disagree about which disk is which would be two different devices.
     """
-    qemu = find_qemu()
-    serial_port = _free_port()
     cmd = [
         qemu,
         "-machine", "q35",
@@ -489,6 +486,160 @@ def boot_guest(
             "-drive", drive,
             "-device", "ide-hd,bus=ide.1,unit=0,drive=otad",
         ])
+    return cmd
+
+
+class GuestSession:
+    """A running guest whose COM1 console the host drives command by command.
+
+    WHY THIS EXISTS beside `boot_guest`: the boot helper sends a fixed list of
+    lines at one point in the boot and then reads what came back. Driving the
+    update service is the opposite shape -- the console writes a console line,
+    the service answers, and the next line depends on what it answered. A file
+    is written in chunks, a trust root is provisioned in chunks, and a command
+    is only sent once the previous answer has been seen, because a guest that
+    is still busy cannot be distinguished from one that is not.
+    """
+
+    def __init__(
+        self,
+        boot_image: Path,
+        ota_disk: Path | None = None,
+        data_disk: Path | None = None,
+        ota_writable: bool = True,
+        data_writable: bool = True,
+    ) -> None:
+        self.serial_port = _free_port()
+        cmd = qemu_command(
+            find_qemu(),
+            boot_image,
+            ota_disk,
+            data_disk,
+            self.serial_port,
+            ota_writable=ota_writable,
+            data_writable=data_writable,
+        )
+        self.proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
+        )
+        self.lines: list[str] = []
+        self._buffer = b""
+
+        self.sock = _connect_serial(self.serial_port)
+        if self.sock is None:
+            self.close()
+            raise OtaError(f"the guest's console on port {self.serial_port} never answered")
+
+        def reader() -> None:
+            assert self.proc.stdout is not None
+            for line in self.proc.stdout:
+                self.lines.append(line.rstrip("\n"))
+
+        self._stdout_thread = threading.Thread(target=reader, daemon=True)
+        self._stdout_thread.start()
+        self._console_thread = threading.Thread(
+            target=_drain_console, args=(self.sock, self.lines), daemon=True
+        )
+        self._console_thread.start()
+
+        self._serial_buffer = b""
+
+    def wait_for(self, pattern: str, timeout: float = 90.0, after: int = 0) -> str:
+        """Waits until a console line at or after index `after` has `pattern`."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            for line in self.lines[after:]:
+                if pattern in line:
+                    return line.strip()
+            time.sleep(0.05)
+        raise OtaError(
+            f"the guest never printed {pattern!r}; console tail: "
+            + " | ".join(self.lines[-6:])
+        )
+
+    def send(self, command: str) -> None:
+        try:
+            self.sock.sendall((command.rstrip("\n") + "\n").encode())
+        except Exception as exc:  # noqa: BLE001 - the caller reads what happened
+            raise OtaError(f"the console line {command!r} could not be sent: {exc}") from exc
+
+    def ask(self, command: str, expect: str, timeout: float = 90.0) -> str:
+        """Sends one console line and waits for the guest's answer to it."""
+        start = len(self.lines)
+        self.send(command)
+        return self.wait_for(expect, timeout, after=start)
+
+    def observe(self, command: str, timeout: float = 90.0) -> list[str]:
+        """Sends a console line and returns the console lines it produced.
+
+        The caller knows what the answer looks like; this just stops reading
+        once the guest has gone quiet for a moment, so the caller can parse
+        several lines instead of one.
+        """
+        start = len(self.lines)
+        self.send(command)
+        deadline = time.time() + timeout
+        quiet_since = time.time()
+        while time.time() < deadline:
+            if len(self.lines) > start:
+                quiet_since = time.time()
+            if time.time() - quiet_since > 1.5:
+                break
+            time.sleep(0.1)
+        return list(self.lines[start:])
+
+    def log(self) -> str:
+        return "\n".join(self.lines)
+
+    def close(self) -> None:
+        try:
+            self.sock.sendall(b"SHUTDOWN\n")
+        except Exception:
+            pass
+        time.sleep(1.0)
+        if self.proc.poll() is None:
+            self.proc.terminate()
+        try:
+            self.proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+        for thread in (
+            getattr(self, "_stdout_thread", None),
+            getattr(self, "_console_thread", None),
+        ):
+            if thread is not None:
+                thread.join(timeout=5)
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
+
+def boot_guest(
+    boot_image: Path,
+    ota_disk: Path | None = None,
+    data_disk: Path | None = None,
+    timeout: float = 300.0,
+    ota_writable: bool = True,
+    data_writable: bool = True,
+    trust_update_key: str | None = None,
+    serial_commands: list[str] | None = None,
+    wait_for_launcher: bool = True,
+) -> BootEvidence:
+    """Boots `boot_image` in QEMU with `ota_disk` and `data_disk` attached.
+
+    The host never chooses a boot slot here: `boot_image` is the platform BIOS
+    image on `ide.0,0` (snapshot=on), while `ota_disk` (`ide.1,0`) and
+    `data_disk` (`ide.0,1`) are attached writable by default so the guest kernel
+    performs slot selection, attempt accounting, trial confirmation, rollback,
+    and user-data persistence directly.
+    """
+    qemu = find_qemu()
+    serial_port = _free_port()
+    cmd = qemu_command(
+        qemu, boot_image, ota_disk, data_disk, serial_port,
+        ota_writable=ota_writable, data_writable=data_writable,
+    )
 
     proc = subprocess.Popen(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1

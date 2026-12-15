@@ -6,6 +6,55 @@
 //! Provides synchronized serial console output for early boot logging,
 //! kernel debugging, and headless QEMU integration testing.
 
+/// The file the hex-write console verb is accumulating into.
+///
+/// WHY IT IS A SINGLE SLOT: the console is a debug surface with one writer at
+/// a time, and a second file being written while the first is half-written
+/// would leave two half-written files with no way to tell which was meant to
+/// be complete.
+#[cfg(feature = "debug-control-plane")]
+struct HexFileWrite {
+    /// The path being written.
+    path: String,
+    /// Everything received for that path so far.
+    bytes: Vec<u8>,
+}
+
+/// The accumulator the hex-write console verb keeps between console lines.
+#[cfg(feature = "debug-control-plane")]
+static HEX_FILE_WRITE: Mutex<Option<HexFileWrite>> = Mutex::new(None);
+
+/// How many bytes the hex-write console verb will accumulate for one file.
+///
+/// WHY A BOUND: the accumulator lives in the kernel's heap, and the console
+/// is unauthenticated. The bound is far above the size of a signed update
+/// package with a hybrid signature envelope, and far below the heap.
+#[cfg(feature = "debug-control-plane")]
+const MAX_HEX_FILE_BYTES: usize = 256 * 1024;
+
+/// Decodes a hex string into bytes, or refuses it.
+///
+/// WHY IT REFUSES RATHER THAN SKIPS: a chunk with a bad digit is not a chunk
+/// with a missing digit. Skipping the bad one would put bytes in the file
+/// that the sender never sent, and the file would then be refused by whatever
+/// checks its digest -- with a reason about the wrong thing.
+#[cfg(feature = "debug-control-plane")]
+fn decode_hex_bytes(text: &str, out: &mut Vec<u8>) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() % 2 != 0 {
+        return false;
+    }
+    for pair in bytes.chunks_exact(2) {
+        let hi = (pair[0] as char).to_digit(16);
+        let lo = (pair[1] as char).to_digit(16);
+        match (hi, lo) {
+            (Some(h), Some(l)) => out.push(((h << 4) | l) as u8),
+            _ => return false,
+        }
+    }
+    true
+}
+
 use core::fmt;
 use spin::Mutex;
 use alloc::format;
@@ -2552,6 +2601,143 @@ fn handle_serial_command(cmd: &[u8]) {
                     crate::serial_println!("[FILE_READ] path={} status=ERR_LOCKED", path);
                 }
             }
+        }
+        return;
+    }
+
+    // DEBUG-ONLY: reads and writes the persistent settings store from the
+    // unauthenticated console.
+    //
+    // WHY THIS EXISTS: the services that publish their state do it through
+    // the settings store, and a test that wants to see what a service found
+    // has to be able to read the store the service wrote and to write the
+    // command the service is waiting for. Without these verbs, the only way
+    // to drive the update service was to drive the Settings app's touch
+    // screen, which tests the button rather than the service.
+    //
+    // WHY THE SENSITIVE KEYS ARE STILL REFUSED: the console carries no
+    // caller identity, so a verb that could write a credential would be a
+    // verb that could take the device's own lock screen away from its owner.
+    // The guard is the same one the settings syscall applies.
+    #[cfg(feature = "debug-control-plane")]
+    if verb.eq_ignore_ascii_case("SETTINGS_GET") || verb.eq_ignore_ascii_case("SETTINGS_SET") {
+        let is_set = verb.eq_ignore_ascii_case("SETTINGS_SET");
+        let Some(key) = parts.next() else {
+            crate::serial_println!("[SETTINGS] status=ERR_SYNTAX");
+            return;
+        };
+        if key.is_empty() || key.len() > 96 || crate::syscall::settings_key_is_sensitive(key) {
+            crate::serial_println!("[SETTINGS] key={} status=ERR_REJECTED", key);
+            return;
+        }
+        if is_set {
+            let value = if let Some(idx) = s.find(key) {
+                s[idx + key.len()..].trim_start()
+            } else {
+                ""
+            };
+            if value.len() > 512 {
+                crate::serial_println!("[SETTINGS] key={} status=ERR_TOO_LONG", key);
+                return;
+            }
+            match crate::settings::SETTINGS.lock().set(key, value.as_bytes()) {
+                Ok(()) => crate::serial_println!(
+                    "[SETTINGS] key={} status=OK bytes={}",
+                    key,
+                    value.len()
+                ),
+                Err(()) => crate::serial_println!("[SETTINGS] key={} status=ERR", key),
+            }
+        } else {
+            let mut out = [0u8; 512];
+            let read = {
+                let mut buf = [0u8; 512];
+                let n = crate::settings::SETTINGS.lock().get(key, &mut buf);
+                (n, buf)
+            };
+            let (n, buf) = read;
+            if n == 0 {
+                crate::serial_println!("[SETTINGS] key={} status=ABSENT", key);
+            } else {
+                let content = core::str::from_utf8(&buf[..n]).unwrap_or("<binary>");
+                crate::serial_println!("[SETTINGS] key={} status=OK value={}", key, content);
+            }
+        }
+        return;
+    }
+
+    // DEBUG-ONLY: writes a file's bytes from hex, in chunks.
+    //
+    // WHY THIS EXISTS: the update daemon reads a staged package from the
+    // filesystem, and a signed update package is binary. The console's text
+    // write verb can only carry text, so a test that wants to hand the daemon
+    // a real signed package had no way to put one on the device at all. The
+    // verb is chunked because the console's line buffer is 512 bytes and a
+    // package with a hybrid signature envelope is larger than that.
+    //
+    // WHY IT ACCUMULATES: each chunk rewrites the file with everything
+    // received so far. The console keeps no descriptor between commands, and a
+    // file that held only its last chunk would be a truncated package, which
+    // the daemon would refuse for the wrong reason.
+    //
+    // WHY IT IS STILL PATH-CONFINED: the same `/data/` guard the text verb
+    // uses applies here. The verb writes bytes, not paths.
+    #[cfg(feature = "debug-control-plane")]
+    if verb.eq_ignore_ascii_case("FILE_WRITE_HEX") {
+        let Some(path) = parts.next() else {
+            crate::serial_println!("[FILE_HEX] status=ERR_SYNTAX");
+            return;
+        };
+        let Some(hex) = parts.next() else {
+            crate::serial_println!("[FILE_HEX] path={} status=ERR_SYNTAX", path);
+            return;
+        };
+        if !path.starts_with("/data/") || path.contains("..") || path.contains("//") {
+            crate::serial_println!("[FILE_HEX] path={} status=ERR_REJECTED", path);
+            return;
+        }
+
+        let mut chunk = Vec::new();
+        if !decode_hex_bytes(hex, &mut chunk) {
+            crate::serial_println!("[FILE_HEX] path={} status=ERR_NOT_HEX", path);
+            return;
+        }
+
+        let mut slot = HEX_FILE_WRITE.lock();
+        let state = slot.get_or_insert_with(|| HexFileWrite {
+            path: String::from(path),
+            bytes: Vec::new(),
+        });
+        if state.path != path {
+            state.path = String::from(path);
+            state.bytes.clear();
+        }
+        if state.bytes.len() + chunk.len() > MAX_HEX_FILE_BYTES {
+            crate::serial_println!("[FILE_HEX] path={} status=ERR_TOO_LARGE", path);
+            return;
+        }
+        state.bytes.extend_from_slice(&chunk);
+        let total = state.bytes.len();
+
+        let mut synced = false;
+        for _ in 0..100_000 {
+            if let Some(mut vfs) = crate::fs::vfs::VFS.try_lock() {
+                vfs.create_file(path, &state.bytes, false);
+                match vfs.sync() {
+                    Ok(_) => crate::serial_println!(
+                        "[FILE_HEX] path={} status=OK bytes={}",
+                        path,
+                        total
+                    ),
+                    Err(_) => crate::serial_println!("[FILE_HEX] path={} status=ERR_SYNC", path),
+                }
+                synced = true;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if !synced {
+            crate::serial_println!("[FILE_HEX] path={} status=ERR_LOCKED", path);
         }
         return;
     }

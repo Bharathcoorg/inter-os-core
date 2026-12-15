@@ -179,6 +179,10 @@ struct Args {
     board: u32,
     /// The architecture packages are written for.
     architecture: u32,
+    /// The post-quantum signing seed, when the package carries a hybrid envelope.
+    pq_seed: Option<String>,
+    /// Where a built package is written.
+    out: Option<PathBuf>,
     rest: Vec<String>,
 }
 
@@ -210,6 +214,8 @@ fn parse_args(argv: Vec<String>) -> Result<Args, String> {
     let mut publisher_key = None;
     let mut board = DEFAULT_BOARD;
     let mut architecture = DEFAULT_ARCHITECTURE;
+    let mut pq_seed = None;
+    let mut out = None;
     let mut rest = Vec::new();
     let mut argv = argv.into_iter();
     while let Some(arg) = argv.next() {
@@ -261,6 +267,12 @@ fn parse_args(argv: Vec<String>) -> Result<Args, String> {
                     .parse()
                     .map_err(|_| "--arch needs a number")?;
             }
+            "--pq-seed" => {
+                pq_seed = Some(argv.next().ok_or("--pq-seed needs a hex seed")?);
+            }
+            "--out" => {
+                out = Some(PathBuf::from(argv.next().ok_or("--out needs a path")?));
+            }
             other => rest.push(other.to_string()),
         }
     }
@@ -273,6 +285,8 @@ fn parse_args(argv: Vec<String>) -> Result<Args, String> {
         publisher_key,
         board,
         architecture,
+        pq_seed,
+        out,
         rest,
     })
 }
@@ -562,11 +576,261 @@ fn cmd_pubkey(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
+/// Builds a signed OTA package file, with an optional hybrid envelope.
+///
+/// WHY THIS EXISTS: the kernel admits an update package through its own
+/// signature policy, and that policy requires a classical **and** a
+/// post-quantum signature once the device holds a post-quantum trust root. A
+/// package that only the classical side signed is refused, and the only way to
+/// observe that refusal on real media is to hand the device a real package
+/// that carries a real hybrid envelope.
+///
+/// WHERE THE ENVELOPE GOES: the kernel looks for the envelope immediately
+/// after the package's image bytes (`PACKAGE_IMAGE_OFFSET + image_len`), so
+/// the envelope is appended to the package the manifest already described. The
+/// envelope's payload digest is `SHA-256(manifest.signed_bytes())`, which is
+/// the same binding the kernel verifies.
+fn cmd_package(args: &Args) -> Result<(), String> {
+    let Some(sign_seed_hex) = &args.sign_seed else {
+        return Err("package needs --sign-seed <hex>".to_string());
+    };
+    let Some(output) = &args.out else {
+        return Err("package needs --out <path>".to_string());
+    };
+    if args.rest.len() < 2 {
+        return Err("package needs <image> <version>".to_string());
+    }
+    let image_path = PathBuf::from(&args.rest[0]);
+    let version: u32 = args.rest[1]
+        .parse()
+        .map_err(|_| "the version must be a number".to_string())?;
+    let image = std::fs::read(&image_path)
+        .map_err(|e| format!("cannot read {}: {}", image_path.display(), e))?;
+
+    let seed = decode_hex(sign_seed_hex, 32)?;
+    let mut seed_bytes = [0u8; 32];
+    seed_bytes.copy_from_slice(&seed);
+    let signing_key = SigningKey::from_bytes(&seed_bytes);
+
+    let pq_seed = match &args.pq_seed {
+        Some(pq_seed_hex) => {
+            let bytes = decode_hex(pq_seed_hex, 32)?;
+            let mut seed_bytes = [0u8; 32];
+            seed_bytes.copy_from_slice(&bytes);
+            Some(seed_bytes)
+        }
+        None => None,
+    };
+
+    let built = build_signed_package(&image, args.board, args.architecture, version, &signing_key, pq_seed.as_ref())
+        .map_err(|e| format!("the package could not be built: {}", e))?;
+
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {}", parent.display(), e))?;
+        }
+    }
+    std::fs::write(output, &built.package)
+        .map_err(|e| format!("cannot write {}: {}", output.display(), e))?;
+
+    if let Some(pq_public) = &built.pq_public_key {
+        println!("pq_key={}", hex(pq_public));
+        println!("pq_key_id={}", hex(&sha256(pq_public)));
+    }
+    println!("publisher_key={}", hex(&built.publisher_key));
+    println!("package={}", output.display());
+    println!("package_bytes={}", built.package.len());
+    println!("version={}", version);
+    Ok(())
+}
+
+/// A built package and the public keys it names.
+struct BuiltPackage {
+    /// The package bytes, header + image + optional trailing envelope.
+    package: Vec<u8>,
+    /// The classical publisher key the manifest names.
+    publisher_key: [u8; 32],
+    /// The post-quantum public key the envelope names, when there is one.
+    pq_public_key: Option<Vec<u8>>,
+}
+
+/// The hybrid signature envelope's wire format, as this tool writes it.
+///
+/// WHY IT IS RESTATED HERE RATHER THAN TAKEN FROM `interos-pqc`: that crate's
+/// `SignatureEnvelope` is behind its `alloc` feature, because its entries live
+/// in a `Vec`. Enabling the feature for this tool would unify it across the
+/// workspace, and every application under `apps/` links `interos-std`, which
+/// depends on that crate with `default-features = false` precisely so a heap
+/// they never asked for is not pulled into their binaries (see the comment in
+/// `crates/interos-pqc/Cargo.toml`). Cargo features unify per package, so the
+/// tool would have taken the whole platform's heap with it.
+///
+/// WHY A SECOND COPY IS ACCEPTABLE HERE: this is the writer's side of a wire
+/// format the kernel reads, and the kernel is the only party that decides.
+/// Every constant below names the line in `crates/interos-pqc/src/envelope.rs`
+/// that defines it, and `tests/test_hybrid_envelope_contract.py` parses this
+/// file and that one together and refuses the day they disagree. The Python
+/// host CLI writes the same envelope (`tools/interos.py`) and the E2E test
+/// verifies what this tool produced against it.
+mod envelope {
+    /// The magic that opens every envelope (`envelope.rs:49`).
+    pub const MAGIC: [u8; 4] = *b"IOSQ";
+    /// The format version this writer produces (`envelope.rs:52`).
+    pub const VERSION: u8 = 1;
+    /// The fixed part of the header (`envelope.rs:55`).
+    pub const HEADER_LEN: usize = 40;
+    /// The domain separator every signature is computed over (`envelope.rs:71`).
+    pub const SIGNING_DOMAIN: &[u8] = b"INTEROS-SIG-ENV-V1";
+    /// The length of a key identifier (`envelope.rs:64`).
+    pub const KEY_ID_LEN: usize = 32;
+    /// The length of the payload digest (`envelope.rs:61`).
+    pub const DIGEST_LEN: usize = 32;
+    /// The algorithm identifier of Ed25519 (`envelope.rs:77`).
+    pub const ALGORITHM_ED25519: u16 = 1;
+    /// The algorithm identifier of ML-DSA-65 (`envelope.rs:80`).
+    pub const ALGORITHM_MLDSA65: u16 = 2;
+    /// The byte length of an Ed25519 signature.
+    pub const ED25519_SIGNATURE_LEN: usize = 64;
+    /// The byte length of an ML-DSA-65 signature.
+    pub const MLDSA65_SIGNATURE_LEN: usize = interos_pqc::ML_DSA_65_SIGNATURE_LEN;
+}
+
+/// One signature an envelope carries, by its header and its bytes.
+type EnvelopeEntry<'a> = (u16, [u8; envelope::KEY_ID_LEN], &'a [u8]);
+
+/// The message every signature in a hybrid envelope is computed over.
+///
+/// WHAT IT COVERS: the domain separator, the envelope header, and the *header*
+/// of every entry -- algorithm, key id and signature length. The signature
+/// bytes themselves are not in it, which is what binds the algorithm list and
+/// the key list into every signature: removing one or redirecting one at
+/// another key invalidates both.
+fn envelope_signed_message(payload_digest: &[u8; 32], entries: &[(u16, [u8; 32], u16)]) -> Vec<u8> {
+    let mut message = Vec::with_capacity(
+        envelope::SIGNING_DOMAIN.len() + 1 + envelope::HEADER_LEN + entries.len() * 36,
+    );
+    message.extend_from_slice(envelope::SIGNING_DOMAIN);
+    message.push(0);
+    message.extend_from_slice(&envelope::MAGIC);
+    message.push(envelope::VERSION);
+    message.push(entries.len() as u8);
+    message.extend_from_slice(&0u16.to_le_bytes());
+    message.extend_from_slice(payload_digest);
+    for (algorithm, key_id, signature_len) in entries {
+        message.extend_from_slice(&algorithm.to_le_bytes());
+        message.extend_from_slice(key_id);
+        message.extend_from_slice(&signature_len.to_le_bytes());
+    }
+    message
+}
+
+/// Writes the envelope: its header, then each entry's header and signature.
+fn write_envelope(out: &mut Vec<u8>, payload_digest: &[u8; 32], entries: &[EnvelopeEntry<'_>]) {
+    out.extend_from_slice(&envelope::MAGIC);
+    out.push(envelope::VERSION);
+    out.push(entries.len() as u8);
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(payload_digest);
+    for (algorithm, key_id, signature) in entries {
+        out.extend_from_slice(&algorithm.to_le_bytes());
+        out.extend_from_slice(key_id);
+        out.extend_from_slice(&(signature.len() as u16).to_le_bytes());
+        out.extend_from_slice(signature);
+    }
+}
+
+/// Builds a signed OTA package, with a hybrid envelope when a post-quantum
+/// seed is given.
+///
+/// WHY THE ENVELOPE IS APPENDED AND NOT EMBEDDED: the kernel looks for the
+/// envelope immediately after the package's image bytes
+/// (`PACKAGE_IMAGE_OFFSET + image_len`), so that is where the envelope
+/// goes. The envelope's payload digest is `SHA-256(manifest.signed_bytes())`,
+/// which is the same binding the kernel verifies.
+///
+/// WHY THE ENVELOPE IS SIGNED OVER ITS OWN LENGTHS: the envelope's signed
+/// message includes each entry's signature length, so the signer and the
+/// verifier agree on which bytes each signature covers. The entries are
+/// therefore created with their final lengths before the message is computed.
+fn build_signed_package(
+    image: &[u8],
+    board: u32,
+    architecture: u32,
+    version: u32,
+    signing_key: &SigningKey,
+    pq_seed: Option<&[u8; 32]>,
+) -> Result<BuiltPackage, String> {
+    let publisher_key: [u8; 32] = signing_key.verifying_key().to_bytes();
+
+    let mut manifest = PackageManifest::for_image(image, board, architecture, version, publisher_key);
+    let signature = signing_key.sign(&manifest.signed_bytes());
+    manifest = manifest.with_signature(signature.to_bytes());
+
+    let mut package = build_package(&manifest, image);
+    let mut pq_public_key = None;
+
+    if let Some(seed) = pq_seed {
+        let (pq_public, pq_secret) = interos_pqc::mldsa::ml_dsa_65_keygen(seed)
+            .map_err(|e| format!("the ML-DSA-65 key pair could not be derived: {:?}", e))?;
+
+        // The envelope's key ids are the SHA-256 digest of the public key, in
+        // both trust domains, so the id in the envelope and the id the device
+        // stores under its trust root are the same name.
+        let classical_id: [u8; 32] = sha256(&publisher_key);
+        let pq_id: [u8; 32] = sha256(pq_public.as_slice());
+
+        // The envelope's payload digest is the manifest's signed bytes: the
+        // same binding the kernel verifies for the `Update` artifact class.
+        let payload_digest = sha256(&manifest.signed_bytes());
+
+        // The message is computed before the signature bytes exist, because it
+        // carries each entry's signature *length* -- so the signer and the
+        // verifier agree on which bytes each signature covers.
+        let message = envelope_signed_message(
+            &payload_digest,
+            &[
+                (envelope::ALGORITHM_ED25519, classical_id, envelope::ED25519_SIGNATURE_LEN as u16),
+                (
+                    envelope::ALGORITHM_MLDSA65,
+                    pq_id,
+                    envelope::MLDSA65_SIGNATURE_LEN as u16,
+                ),
+            ],
+        );
+
+        let classical_signature = signing_key.sign(&message);
+        let pq_signature = interos_pqc::mldsa::ml_dsa_65_sign_deterministic(&pq_secret, &message, &[])
+            .map_err(|e| format!("the ML-DSA-65 signature could not be produced: {:?}", e))?;
+
+        write_envelope(
+            &mut package,
+            &payload_digest,
+            &[
+                (envelope::ALGORITHM_ED25519, classical_id, &classical_signature.to_bytes()),
+                (
+                    envelope::ALGORITHM_MLDSA65,
+                    pq_id,
+                    pq_signature.as_slice(),
+                ),
+            ],
+        );
+        pq_public_key = Some(pq_public.as_slice().to_vec());
+    }
+
+    Ok(BuiltPackage {
+        package,
+        publisher_key,
+        pq_public_key,
+    })
+}
+
 fn usage() {
     eprintln!(
         "usage:\n  \
          ota-qemu-tool status  --disk <img> [--base <lba>] [--slot-sectors <n>]\n  \
          ota-qemu-tool pubkey  --sign-seed <hex>\n  \
+         ota-qemu-tool package --out <path> <image> <version> --sign-seed <hex> [--pq-seed <hex>] [--board <n>] [--arch <n>]\n  \
          ota-qemu-tool stage   --disk <img> <image> <version> --sign-seed <hex> [--board <n>] [--arch <n>] [--base <lba>] [--slot-sectors <n>]\n  \
          ota-qemu-tool select  --disk <img> [extract-to] [--publisher-key <hex>] [--board <n>] [--arch <n>] [--base <lba>] [--slot-sectors <n>]\n  \
          ota-qemu-tool boot-ok --disk <img> [--base <lba>] [--slot-sectors <n>]\n  \
@@ -592,6 +856,7 @@ fn main() -> ExitCode {
     let result = match command.as_str() {
         "status" => cmd_status(&args),
         "pubkey" => cmd_pubkey(&args),
+        "package" => cmd_package(&args),
         "stage" => cmd_stage(&args),
         "select" => cmd_select(&args),
         "boot-ok" => cmd_boot_ok(&args),
@@ -608,5 +873,139 @@ fn main() -> ExitCode {
             eprintln!("ota-qemu-tool: {}", err);
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn image() -> Vec<u8> {
+        (0..8192u32).map(|i| (i % 251) as u8).collect()
+    }
+
+    /// Reads an envelope's header fields and its entries back out of bytes.
+    ///
+    /// WHY THE TEST PARSES THE ENVELOPE ITSELF: the crate that owns the format
+    /// keeps its `SignatureEnvelope` behind an `alloc` feature this tool cannot
+    /// enable (see the module comment), so the tool's cases read the wire
+    /// format directly. That is also the stronger check: a case that used the
+    /// crate's own parser could agree with a writer that both produced the same
+    /// wrong bytes; one that walks every field as the kernel does cannot.
+    fn read_envelope(bytes: &[u8]) -> (Vec<u8>, Vec<(u16, Vec<u8>, Vec<u8>)>) {
+        assert!(bytes.len() > envelope::HEADER_LEN, "the envelope has a header");
+        assert_eq!(&bytes[..4], &envelope::MAGIC, "the magic");
+        assert_eq!(bytes[4], envelope::VERSION, "the version");
+        assert_eq!(bytes[6..8], [0, 0], "no flags");
+        let payload_digest = bytes[8..envelope::HEADER_LEN].to_vec();
+        let mut entries = Vec::new();
+        let mut cursor = envelope::HEADER_LEN;
+        let count = bytes[5] as usize;
+        for _ in 0..count {
+            let algorithm = u16::from_le_bytes([bytes[cursor], bytes[cursor + 1]]);
+            cursor += 2;
+            let key_id = bytes[cursor..cursor + envelope::KEY_ID_LEN].to_vec();
+            cursor += envelope::KEY_ID_LEN;
+            let signature_len = u16::from_le_bytes([bytes[cursor], bytes[cursor + 1]]) as usize;
+            cursor += 2;
+            let signature = bytes[cursor..cursor + signature_len].to_vec();
+            cursor += signature_len;
+            entries.push((algorithm, key_id, signature));
+        }
+        assert_eq!(cursor, bytes.len(), "the envelope ends with its last signature");
+        (payload_digest, entries)
+    }
+
+    #[test]
+    fn a_classical_package_carries_no_envelope() {
+        let signing_key = SigningKey::from_bytes(&[7u8; 32]);
+        let built = build_signed_package(&image(), 2, 1, 9, &signing_key, None).expect("built");
+        let manifest = PackageManifest::decode(&built.package).expect("the manifest decodes");
+        assert_eq!(manifest.version, 9);
+        assert_eq!(manifest.publisher_key, built.publisher_key);
+        assert!(built.pq_public_key.is_none());
+        // The package ends exactly at the end of the image: with no envelope
+        // there is nothing after the bytes the manifest describes.
+        assert_eq!(
+            built.package.len(),
+            interos_ota::package::PACKAGE_IMAGE_OFFSET + manifest.image_len as usize
+        );
+    }
+
+    #[test]
+    fn a_hybrid_package_carries_an_envelope_the_device_policy_can_check() {
+        let signing_key = SigningKey::from_bytes(&[9u8; 32]);
+        let pq_seed = [3u8; 32];
+        let built =
+            build_signed_package(&image(), 2, 1, 11, &signing_key, Some(&pq_seed)).expect("built");
+
+        let manifest = PackageManifest::decode(&built.package).expect("the manifest decodes");
+        let image_end =
+            interos_ota::package::PACKAGE_IMAGE_OFFSET + manifest.image_len as usize;
+        let trailing = &built.package[image_end..];
+        assert!(!trailing.is_empty(), "the hybrid package must carry an envelope");
+
+        let (payload_digest, entries) = read_envelope(trailing);
+        assert_eq!(entries.len(), 2, "the hybrid envelope carries both signatures");
+
+        // The envelope's payload digest must be the digest of the manifest's
+        // signed bytes, because that is what the kernel binds the envelope to.
+        assert_eq!(payload_digest, sha256(&manifest.signed_bytes()));
+
+        let classical = entries
+            .iter()
+            .find(|(algorithm, _, _)| *algorithm == envelope::ALGORITHM_ED25519)
+            .expect("the classical entry");
+        let pq = entries
+            .iter()
+            .find(|(algorithm, _, _)| *algorithm == envelope::ALGORITHM_MLDSA65)
+            .expect("the post-quantum entry");
+
+        // The envelope must name the publisher the manifest names.
+        assert_eq!(classical.1, sha256(&built.publisher_key));
+        assert_eq!(classical.1, sha256(&manifest.publisher_key));
+
+        // The post-quantum entry must name the key the device will install as
+        // its trust root.
+        let pq_public = built.pq_public_key.expect("the post-quantum key");
+        assert_eq!(pq.1, sha256(&pq_public));
+        assert_eq!(classical.2.len(), envelope::ED25519_SIGNATURE_LEN);
+        assert_eq!(pq.2.len(), envelope::MLDSA65_SIGNATURE_LEN);
+
+        // Both signatures must verify over the envelope's own signed message,
+        // recomputed here from the lengths the writer used.
+        let classical_key_id: [u8; envelope::KEY_ID_LEN] =
+            classical.1.as_slice().try_into().expect("the key id");
+        let pq_key_id: [u8; envelope::KEY_ID_LEN] =
+            pq.1.as_slice().try_into().expect("the key id");
+        let payload_digest_array: [u8; 32] =
+            payload_digest.as_slice().try_into().expect("the digest");
+        let message = envelope_signed_message(
+            &payload_digest_array,
+            &[
+                (
+                    envelope::ALGORITHM_ED25519,
+                    classical_key_id,
+                    envelope::ED25519_SIGNATURE_LEN as u16,
+                ),
+                (
+                    envelope::ALGORITHM_MLDSA65,
+                    pq_key_id,
+                    envelope::MLDSA65_SIGNATURE_LEN as u16,
+                ),
+            ],
+        );
+        let verifying = VerifyingKey::from_bytes(&built.publisher_key).expect("the publisher key");
+        let classical_sig: [u8; 64] = classical.2.as_slice().try_into().expect("64 bytes");
+        assert!(verifying
+            .verify_strict(&message, &Signature::from_bytes(&classical_sig))
+            .is_ok());
+
+        let pq_key =
+            interos_pqc::mldsa::PublicKey::<{ interos_pqc::ML_DSA_65_PUBLIC_KEY_LEN }>::from_bytes(
+                <[u8; interos_pqc::ML_DSA_65_PUBLIC_KEY_LEN]>::try_from(pq_public.as_slice())
+                    .expect("the key length"),
+            );
+        assert!(interos_pqc::mldsa::ml_dsa_65_verify(&pq_key, &message, &[], &pq.2));
     }
 }
