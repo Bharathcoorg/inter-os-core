@@ -330,7 +330,7 @@ def test_a_guest_acceptance_test_proves_the_publication_survives_a_reboot():
     # The disk is written, not snapshotted: a snapshot would prove nothing
     # about what the next boot reads.
     assert "snapshot=on" in test
-    assert "-drive\", f"format=raw,file={DATA},if=none,id=datad" in test
+    assert '"-drive", f"format=raw,file={DATA},if=none,id=datad' in test
     # Each boot keeps its own console log: a shared log would already hold the
     # launcher's marker, and the command would be sent while the guest booted.
     assert "self.lines = []" in test
