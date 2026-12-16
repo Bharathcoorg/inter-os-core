@@ -1469,10 +1469,17 @@ mod tests {
         let engine = NativeFlowEngine::new(720, 1234);
         let caps = engine.capabilities();
         assert!(caps.supports_css_flexbox);
-        assert!(caps.supports_css_grid);
+        assert!(caps.supports_css_grid_subset);
         assert!(!caps.supports_full_js);
         assert!(caps.supports_cookies);
         assert!(!caps.supports_streaming_render);
+        // WHY the ceiling is asserted and not left implicit: the flags above are
+        // read as a list of what the device can do, and a list with no transport
+        // entry reads as a list of everything. The engine that answers `true` to
+        // flexbox and grid answers `1.1` to HTTP, and a reader comparing the two
+        // capability sets is entitled to see both halves.
+        assert_eq!(caps.http_version_ceiling, "1.1");
+        assert_ne!(caps.http_version_ceiling, EngineCapabilities::modern_web().http_version_ceiling);
     }
 
     #[test]

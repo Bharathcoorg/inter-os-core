@@ -177,7 +177,7 @@ impl Layout {
     }
 
     /// The OTA geometry of the x86 QEMU phone: metadata at 2048 and 2049, and
-    /// 16 MiB of image space per slot.
+    /// 24 MiB of image space per slot.
     ///
     /// WHY THE NUMBERS ARE NAMED HERE AND NOT IN THE CALLERS: the host tool
     /// writes this geometry, the kernel refuses to place an update region on a

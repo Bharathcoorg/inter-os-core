@@ -281,12 +281,13 @@ impl InterWebView {
     pub fn capabilities(&self) -> EngineCapabilities {
         EngineCapabilities {
             supports_css_flexbox: false,
-            supports_css_grid: false,
+            supports_css_grid_subset: false,
             supports_full_js: false,
             supports_subframes: false,
             supports_cookies: false,
             supports_storage: false,
             supports_streaming_render: false,
+            http_version_ceiling: "1.1",
         }
     }
 
@@ -1039,7 +1040,7 @@ mod tests {
         let webview = InterWebView::create_webview(config).expect("create webview");
         let caps = webview.capabilities();
         assert!(!caps.supports_css_flexbox);
-        assert!(!caps.supports_css_grid);
+        assert!(!caps.supports_css_grid_subset);
         assert!(!caps.supports_full_js);
         assert!(!caps.supports_subframes);
         assert!(!caps.supports_cookies);

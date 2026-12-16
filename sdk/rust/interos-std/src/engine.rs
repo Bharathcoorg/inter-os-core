@@ -20,28 +20,40 @@ pub enum EngineStatus {
 /// Explicit capabilities declared by a browser engine backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EngineCapabilities {
+    /// Whether a *narrow subset* of CSS flexbox is laid out: row/column
+    /// direction, `justify-content`, and `gap`. Not the full property family --
+    /// `flex-basis`, `flex-grow`, `flex-shrink` and `flex-wrap` are absent.
     pub supports_css_flexbox: bool,
-    pub supports_css_grid: bool,
+    /// Whether a *narrow subset* of CSS grid is laid out: `grid-template-columns`
+    /// and `gap`. Named `..._subset` rather than the bare `supports_css_grid`
+    /// because the unqualified name is what a reader compares against
+    /// `modern_web`'s identical `true` below, and the two are not the same claim.
+    pub supports_css_grid_subset: bool,
     pub supports_full_js: bool,
     pub supports_subframes: bool,
     pub supports_cookies: bool,
     pub supports_storage: bool,
     pub supports_streaming_render: bool,
+    /// The highest HTTP version this engine can speak, as a string a reader can
+    /// print. The browser cannot issue, negotiate or parse HTTP/2 or HTTP/3, and
+    /// its TLS client offers no ALPN -- see `apps/browser/src/http.rs`.
+    pub http_version_ceiling: &'static str,
 }
 
 impl EngineCapabilities {
     /// Capabilities of the native sovereign `#![no_std]` flow engine.
     pub const fn native_flow() -> Self {
         Self {
-            // Honoured by layout::flow::layout_flex / layout_grid (narrow subset:
-            // flex row/column + justify-content + gap; grid-columns + gap).
+            // Honoured by layout::flow::layout_flex / layout_grid. The qualifier
+            // in each flag's own doc is the capability; the flag is the answer.
             supports_css_flexbox: true,
-            supports_css_grid: true,
+            supports_css_grid_subset: true,
             supports_full_js: false, // Bounded AST interpreter
             supports_subframes: false,
             supports_cookies: true,
             supports_storage: true,
             supports_streaming_render: false,
+            http_version_ceiling: "1.1",
         }
     }
 
@@ -49,12 +61,13 @@ impl EngineCapabilities {
     pub const fn modern_web() -> Self {
         Self {
             supports_css_flexbox: true,
-            supports_css_grid: true,
+            supports_css_grid_subset: true,
             supports_full_js: true,
             supports_subframes: true,
             supports_cookies: true,
             supports_storage: true,
             supports_streaming_render: true,
+            http_version_ceiling: "3",
         }
     }
 }
