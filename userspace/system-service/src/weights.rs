@@ -36,25 +36,43 @@
 //! Strictly `#![no_std]` with `alloc`: the per-block buffers are heap, the
 //! descriptor table is heap, and neither is on a 256 KiB service stack.
 //!
-//! WHAT IS WIRED, and what that does not prove: the embedding arm of
-//! `handle_ipc_inference_query` now reaches this module through
+//! WHAT IS WIRED, and what that does and does not prove: the embedding arm of
+//! `handle_ipc_inference_query` reaches this module through
 //! `weights::run_streamed_embedding` and `ModelFileDescriptor`, when the request
 //! carries a token-id stream -- see `EmbeddingPlan::RunInstalledFile` in `lib.rs`.
 //! A request carrying only text still answers from `embedding`'s lexical
 //! projection, labelled with `STATUS_BASELINE_LEXICAL` rather than the
 //! `STATUS_SUCCESS` it used to claim, because the service holds no mapping from
 //! text to this file's vocabulary and `tokenizer::encode`'s thirty hard-coded ids
-//! have never been checked against it. The generative arm still answers with the
-//! gap notice, which is why that notice now says `none of whose tensors this reply
-//! reads` and not `the engine does not read its tensors` -- the second claim is
-//! false since this module existed, the first is still exactly what that reply
-//! does. Everything measured here was measured on the development host, through
-//! `tests::HostFileSource`, against the file `INTEROS_REAL_GGUF_PATH` names; the
+//! have never been checked against it.
+//!
+//! The generative arm reaches this module too. `MSG_TYPE_GENERATE` and its alias
+//! run `weights::run_generative_model_with_kv_cache_sampled` over a
+//! `ModelFileDescriptor`, and the reply is `STATUS_SUCCESS` with the model's own
+//! tokens -- only when the run produced any. The gap notice is reached from the
+//! fallback, which is to say from the four silent exits before a single tensor
+//! payload is read, which is why that notice says `none of whose tensors this
+//! reply reads` and not `the engine does not read its tensors`.
+//!
+//! WHAT EACH SIDE PROVES, and neither over the other: everything measured in this
+//! module's own tests was measured on the development host, through
+//! `tests::HostFileSource`, against the file `INTEROS_REAL_GGUF_PATH` names. The
 //! device's own source is `ModelFileDescriptor`, which the host suite cannot drive
-//! because `fs_read_at` is a syscall there. That means the wired path is
-//! host-proven as an engine and a loader, and has never been executed by the
-//! guest: the dispatch arm that calls it is compiled for the device, and no QEMU
-//! run of it has been performed.
+//! because `fs_read_at` is a syscall there. That makes those tests a proof of the
+//! engine's arithmetic and the loader's placement and refusal logic, and it makes
+//! them unable to speak about the guest's read path, the kernel's re-chunking, or
+//! any device clock.
+//!
+//! The guest path is proven separately, on a device: `tests/test_qemu_embedding_acceptance.py`
+//! boots a guest, drives the embedding arm through the real dispatch path, and
+//! compares the device's own answer against a host run of the same file over the
+//! same ids -- first components to 1e-5 and then the whole-vector digest.
+//! `tests/test_qemu_inference_acceptance.py` does the same for the generative arm,
+//! reading the guest's own token lines, and `tests/verify_e2b_guest_generation.py`
+//! drives the real 2 GB file through the Device Studio surface. Both acceptance
+//! suites are opt-in and expensive -- `tests/run_all_contracts.py` lists them
+//! under `RUNTIME_DEPENDENT_SKIPPED_FILES` -- so they are not part of the default
+//! gate, and they exist.
 //!
 //! WHY the descriptor re-chunks and the tensors do not: the kernel answers one
 //! positioned read of at most 64 KiB (`MAX_FS_IO_BYTES` in

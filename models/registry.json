@@ -41,7 +41,7 @@
       "provenance": "offline depot copy of the multi-token-prediction drafter the published Gemma 4 E2B QAT repository ships beside its target; digest, size and header measured from the file itself on the host (GGUF v3, 49 tensors, 43 metadata pairs, general.name 'E2B Assistant', 77M size label)",
       "device_path": "/storage/models/gemma-4-e2b-mtp-drafter.gguf",
       "admission": "artifact-only",
-      "refusal_reason": "A drafter is an auxiliary module that proposes tokens for the target to verify, not a model that answers on its own, and this platform has no speculative-decoding path yet.",
+      "refusal_reason": "A drafter is an auxiliary module that proposes tokens for the target to verify, not a model that answers on its own, and this platform has no speculative-decoding path yet. Note what is and is not refusing these bytes: the engine reads every dtype this file declares. What keeps it out of the generative slot is its catalogue admission and role, and the promotion gate's architecture test -- not a loader refusal. Its header declares gemma4-assistant, so an architecture test alone would tie it to the output head of the model it is meant to draft for.",
       "notes": "Its header declares gemma4-assistant because that is the auxiliary module's own architecture. It must never be presented as a standalone assistant model, and it must never be named after a published model it is not."
     },
     {
@@ -83,7 +83,7 @@
       "provenance": "offline depot copy of the reference GGUF conversion the ggml organisation published from google/embeddinggemma-2; digest, size and header measured from the file itself on the host (GGUF v3, 413 tensors, 46 metadata pairs)",
       "device_path": "/storage/models/embeddinggemma-2-q8.gguf",
       "admission": "artifact-only",
-      "refusal_reason": "This file's per_layer_model_proj.weight is stored as Q8_K, a dtype this platform's engine has no layout for, so the engine refuses these bytes rather than reading them approximately. The Q4_K_XL conversion of the same published model is admitted and answers.",
+      "refusal_reason": "This file's per_layer_model_proj.weight is stored as BF16, a dtype this platform's engine has no layout for, so the engine refuses these bytes rather than reading them approximately. The Q4_K_XL conversion of the same published model is admitted and answers.",
       "notes": "The reference conversion of the published EmbeddingGemma 2: 24 blocks, a 512-wide model dimension, a 512x768 projection, four heads with two key/value heads and no shared key/value layers."
     },
     {

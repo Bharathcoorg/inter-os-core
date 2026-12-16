@@ -2707,10 +2707,26 @@ def test_the_loader_no_longer_claims_the_service_never_calls_it():
         ).split()
     )
     assert "no dispatch arm" not in doc, "the header still denies the wiring that happened"
+    # WHY this list changed: it used to pin the sentence "never been executed by
+    # the guest", and that sentence was false. `tests/test_qemu_embedding_acceptance.py`,
+    # `tests/test_qemu_inference_acceptance.py` and `tests/verify_e2b_guest_generation.py`
+    # each boot a guest and drive this module through the real dispatch path -- the
+    # embedding suite compares the device's own answer against a host run of the same
+    # file over the same ids. A contract that pins an untrue sentence is worse than
+    # no contract, so the pin is now the accurate claim: the host suite proves the
+    # engine and the loader and cannot drive `fs_read_at`, and the guest path is
+    # proven separately, on a device.
+    assert "never been executed by the guest" not in doc, (
+        "the header again claims no QEMU run of this module has been performed, "
+        "which the two guest acceptance suites and the E2B generation suite refute"
+    )
     for kept in (
-        "never been executed by the guest",
+        "fs_read_at",
+        "HostFileSource",
         "STATUS_BASELINE_LEXICAL",
         "tokenizer::encode",
+        "test_qemu_embedding_acceptance",
+        "RUNTIME_DEPENDENT_SKIPPED_FILES",
     ):
         assert kept in doc, f"the header stopped saying {kept!r}"
     header = chr(10).join(
