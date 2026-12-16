@@ -5177,12 +5177,20 @@ enum Tap {
 }
 
 fn exit_to_launcher(surface: u32) -> ! {
-    if surface > 0 {
-        // WHY the slot is resolved by type: a slot number is a position in
-        // the capability table, and the position depends on the order the
-        // kernel inserted this app's capabilities in. The literal 6 happens
-        // to hold the framebuffer in this app's table today.
-    }
+    // WHY the slot is released here and not left to the task's exit: the
+    // compositor's client-surface table is a fixed 32 slots
+    // (`MAX_CLIENT_SURFACES` in `kernel/src/drivers/display_kms.rs`), and an
+    // application that returns to the launcher while still holding its slot
+    // spends one of them. Nothing in the exit path reclaims it for a task that
+    // is going away, so the table only ever drains when the whole device
+    // restarts -- and the Nth application after that finds the ceiling and
+    // silently draws nothing, which is the failure this function had.
+    //
+    // The body used to hold a comment about resolving a slot by type and then
+    // call `exit_with_code`, which is the same leak described rather than
+    // closed. Every other first-party application destroys its surface on the
+    // way out; this one now does too.
+    let _ = std::surface_destroy(surface);
     std::exit_with_code(0);
 }
 
@@ -6092,7 +6100,18 @@ pub extern "C" fn _start() -> ! {
             std::log("[GALLERY] DRM/KMS Client Surface allocated (z=200).").ok();
             id
         }
-        Err(_) => 0,
+        Err(_) => {
+            // WHY the refusal is named here and not left as a zero: this used to
+            // fall through silently, so an application that could not get a
+            // surface sat in its event loop looking alive while the screen still
+            // showed whatever was under it. A reader of the console could not
+            // tell that from an application that had drawn nothing yet, and the
+            // person looking at the device could not tell it from a frozen one.
+            // Every sibling application already says this; Gallery was the one
+            // that did not.
+            std::log("[GALLERY] Display surface unavailable; refusing execution.").ok();
+            0
+        }
     };
 
     if surface > 0 {
