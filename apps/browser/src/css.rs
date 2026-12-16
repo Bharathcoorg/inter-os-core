@@ -1,15 +1,35 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 Bharath B R <https://github.com/Bharathcoorg>
 
-//! A bounded CSS subset for the native reader.
+//! The reader-level CSS subset: rule parsing, selector matching, and the
+//! declarations that change how a *line of text* reads.
 //!
-//! WHY this is not a CSS engine: the reader lays a page out as a linear
-//! column of text. What it can honestly apply is the small set of
-//! properties that change those lines -- an ink colour, a background, a
-//! font rung, a top margin, a left inset and a hairline border. Everything
-//! else (flexbox, grid, floats, positioning, gradients, shadows,
-//! transforms, animations) is not implemented and is ignored rather than
-//! approximated.
+//! WHAT THIS MODULE IS AND IS NOT: it applies the properties that move a
+//! linear column of text -- an ink colour, a background, a font rung, a top
+//! margin, a left inset and a hairline border (`apply_declaration` below, and
+//! every other property falls through to "intentionally ignored"). That is the
+//! reader's subset, and on its own it is the whole of what this file paints.
+//!
+//! The browser the person actually uses does not stop there: a page laid out as
+//! boxes goes through `crate::layout::style` and `crate::layout::flow`, which
+//! implement and lay out a narrow flexbox subset (row/column direction,
+//! `justify-content`, `gap`), a narrow grid subset (`grid-template-columns`,
+//! `gap`), and `position: relative|absolute` with its four insets. Those are
+//! *not* implemented here, and this file does not decide what they paint -- but
+//! they are implemented, so this header must not say they are not. The sentence
+//! it used to carry ("everything else -- flexbox, grid, positioning -- is not
+//! implemented and is ignored") described this file's applier and contradicted
+//! both the renderer and this file's own `has_box_declaration` doc below.
+//!
+//! WHAT IS STILL NOT IMPLEMENTED ANYWHERE: floats, gradients, shadows,
+//! transforms, animations, and the rest of the flex and grid property families
+//! (`flex-basis`, `flex-grow`, `flex-shrink`, `flex-wrap`). Those are ignored,
+//! never approximated.
+//!
+//! The parser is deliberately bounded: rule count, selector length,
+//! declaration length and the scanned byte count all have caps, and a
+//! rule that does not fit is dropped. No allocation is performed anywhere
+//! in this module.
 //!
 //! The parser is deliberately bounded: rule count, selector length,
 //! declaration length and the scanned byte count all have caps, and a
@@ -1080,8 +1100,19 @@ fn is_supported_box_decl(prop: &[u8], val: &[u8]) -> bool {
         || eq_ignore_ascii(prop, b"padding-left")
         || eq_ignore_ascii(prop, b"padding-right")
         || eq_ignore_ascii(prop, b"border-width")
+        // WHY `border` is named here: the layout engine parses the shorthand --
+        // width, style and colour -- in `layout/style.rs`, and a rule carrying
+        // only `border: 1px solid red` used to evaluate `carries = false` and be
+        // dropped from the byte budget before `parse_stylesheet` ever saw it. The
+        // engine could honour it and the keep filter said it could not.
+        //
+        // WHY `border-color` is deliberately absent: `is_known_css_property`
+        // recognises the name and nothing parses it, so accepting it here would
+        // spend budget on a rule that cannot move a pixel -- exactly the
+        // overstatement this function exists to prevent.
+        || eq_ignore_ascii(prop, b"border")
     {
-        has_num(val)
+        has_num(val) || eq_ignore_ascii(prop, b"border")
     } else if eq_ignore_ascii(prop, b"line-height") {
         has_num(val) || eq_ignore_ascii(val, b"normal")
     } else if eq_ignore_ascii(prop, b"grid-template-columns") {

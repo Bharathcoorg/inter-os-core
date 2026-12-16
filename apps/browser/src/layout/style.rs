@@ -10,9 +10,23 @@
 //! control.
 //!
 //! This layer starts from the element's user-agent defaults, applies the
-//! author's cascade, and then inherits the properties CSS inherits. The
-//! parser's own subset remains the authority on author declarations; a
-//! property it does not parse is not invented here.
+//! author's cascade, and then inherits the properties CSS inherits.
+//!
+//! WHERE THE AUTHORITY SITS, and what changed: this layer used to defer to
+//! `crate::css`'s parser for which author declarations it would read, and its
+//! header said so -- "the parser's own subset remains the authority; a property
+//! it does not parse is not invented here". That stopped being true when this
+//! module grew its own applier, which now parses positioning and its four
+//! insets, `display: flex|grid|block`, `font-weight`, all four margins and
+//! paddings, `border`/`border-width`, `width`/`height`, `gap`,
+//! `flex-direction`, `justify-content`, `align-items`, `line-height`,
+//! `box-sizing`, `grid-template-columns`, `text-align`, `list-style*` and
+//! `white-space`. The result stands on its own: this module decides what it can
+//! apply, and `crate::css` decides what the reader's linear column can.
+//!
+//! A property neither layer implements is recorded as unsupported when the
+//! declaration is inline (`record_unsupported`), and silently ignored when it
+//! arrives in a stylesheet rule -- see the note on that asymmetry below.
 
 use super::dom::{Dom, NodeId, StrRef};
 use crate::css;
