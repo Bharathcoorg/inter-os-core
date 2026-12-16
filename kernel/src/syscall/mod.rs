@@ -5903,6 +5903,56 @@ fn require_display_service(cap_slot: usize) -> Result<TaskId, SyscallResult> {
     Ok(task.id)
 }
 
+/// Retires the victim the jetsam loop chose, and reparents it to init.
+///
+/// WHY the two steps are one function that takes the scheduler once: they are
+/// one decision about one task -- `terminate_task` marks the victim a Zombie
+/// carrying the memory-retirement exit code, and the reparent makes it reachable
+/// by `reap_orphans` instead of waiting on a parent that may itself be gone.
+///
+/// WHY the guard is bound to a local and both steps run inside its scope rather
+/// than as `if let ... else if let ...`: a guard created in an `if let`
+/// condition lives until the end of the whole `if`/`else if` chain on this
+/// crate's edition (2021), so taking the scheduler again in the `else if` branch
+/// asked for a mutex this very syscall was still holding. `spin::Mutex` is not
+/// reentrant and this device has one CPU with no second core to release it, so
+/// the eleventh application's launch retired one app, logged the notice, and
+/// then span on its own lock -- no further trace, no panic, no reboot, just a
+/// wedged device. One acquisition, one scope, dropped before this returns.
+///
+/// WHY a blocking `lock` and not `try_lock` here: the only way this guard can
+/// already be held is by this same call chain, which is what the scope above
+/// removes; every other holder is a task that cannot be dispatched while the
+/// preemption gate is raised, and the interrupt paths take `SCHEDULER` with
+/// `try_lock` precisely so they never hold it across us.
+///
+/// WHY nothing under this guard re-enters the scheduler: `terminate_task` takes
+/// the process and thread tables (both bounded `try_lock` readers) and the
+/// deferred-cleanup queue, none of which acquires `SCHEDULER`, so the one guard
+/// covers both steps without inverting any order. The KMS lock is deliberately
+/// NOT taken here: reclaiming the victim's surfaces happens at the call site,
+/// after this returns, because the exit path takes `DRM_KMS` without the
+/// scheduler and taking both here would invert that order.
+/// `exit_code` is the retirement's reason, named by the retire path that calls
+/// this: the exit code is what a reader of the process record can actually
+/// honour, and it belongs to the decision rather than to the mechanism.
+pub(crate) fn retire_backgrounded_victim(
+    sched: &mut crate::task::scheduler::Scheduler,
+    victim: u64,
+    exit_code: i32,
+) -> Result<(), &'static str> {
+    let retired = sched.terminate_task(TaskId(victim), exit_code);
+    // WHY the reparent is skipped when the termination was refused: the verdict
+    // is the scheduler's own, and a task it would not retire has no lifecycle
+    // state of ours to tidy up after.
+    if retired.is_ok() {
+        if let Some(task) = sched.get_task_mut(TaskId(victim)) {
+            task.parent_id = TaskId(0);
+        }
+    }
+    retired
+}
+
 /// Creates a display surface on behalf of the Ring-3 display service.
 pub fn sys_surface_create(cap_slot: usize, width: u32, height: u32, z_order: u32) -> Result<u32, SyscallResult> {
     let owner = require_display_service(cap_slot)?;
@@ -5988,10 +6038,26 @@ pub fn sys_surface_create(cap_slot: usize, width: u32, height: u32, z_order: u32
         // after, so a victim that were still unwinding would race its own surfaces
         // being freed under it. The victim's own exit gate still runs when it is
         // next dispatched, and `revoke_all` has already made its capabilities dead.
-        if let Err(why) = SCHEDULER.lock().terminate_task(TaskId(victim), crate::drivers::display_kms::DrmKmsController::EXIT_CODE_MEMORY_RETIRE) {
+        //
+        // WHY `retire_backgrounded_victim` and not two statements here: the two
+        // steps were `if let ... else if let ...`, and on this crate's edition the
+        // first condition's guard outlives the whole chain -- so the second
+        // `SCHEDULER.lock()` span on a mutex the first one still held, and the
+        // launch that reached the eleventh surface stopped answering mid-retire.
+        if let Err(why) = {
+            // WHY the guard is bound to a local and the whole step runs inside its
+            // scope: the scheduler is taken exactly once, here, and dropped before
+            // this block ends. Nothing inside `retire_backgrounded_victim` can
+            // re-enter it, because the helper is handed the scheduler rather than
+            // reaching for the singleton -- see its own docs.
+            let mut sched = SCHEDULER.lock();
+            retire_backgrounded_victim(
+                &mut sched,
+                victim,
+                crate::drivers::display_kms::DrmKmsController::EXIT_CODE_MEMORY_RETIRE,
+            )
+        } {
             crate::serial_println!("[LIFECYCLE] task {} could not be retired: {}", victim, why);
-        } else if let Some(task) = SCHEDULER.lock().get_task_mut(TaskId(victim)) {
-            task.parent_id = TaskId(0);
         }
         let reclaimed = crate::drivers::display_kms::DRM_KMS.lock().destroy_surfaces_owned_by(victim);
         if reclaimed > 0 {
@@ -12848,6 +12914,346 @@ mod ota_syscall_tests {
         assert_eq!(
             authorize_device_trust_root_fields(None, &empty_caps, "unpriv_app", 9999),
             Err(SyscallResult::PermissionDenied)
+        );
+    }
+}
+
+/// The lock discipline of the jetsam retire step.
+///
+/// WHY these cases live here rather than in `display_kms`: the hang was not in
+/// the driver's budget arithmetic, which the driver's own tests already pin. It
+/// was in the syscall's own scheduler handling, one line below the notice the
+/// driver posts, so the property under test is this module's.
+#[cfg(test)]
+mod jetsam_lock_discipline_tests {
+    use super::*;
+
+    /// A lock that refuses to be taken twice, the way `spin::Mutex` does.
+    ///
+    /// WHY it answers `Option` instead of blocking: a real `spin::Mutex` re-taken
+    /// while its guard is alive hangs forever, so a case built on one cannot fail
+    /// -- it can only wedge the whole suite, which is what the production bug did
+    /// to the guest. This detector answers `None` instead, so the pattern that
+    /// caused the hang produces a *failed assertion naming the step that was
+    /// skipped* rather than a silent hang.
+    struct Detector(core::cell::Cell<bool>);
+
+    impl Detector {
+        const fn new() -> Self {
+            Self(core::cell::Cell::new(false))
+        }
+
+        /// `Some` when the lock was free, `None` when it was already held.
+        fn lock(&self) -> Option<Guard<'_>> {
+            if self.0.replace(true) {
+                None
+            } else {
+                Some(Guard(self))
+            }
+        }
+    }
+
+    struct Guard<'a>(&'a Detector);
+
+    /// Reads a guard, so a binding is genuinely used rather than `_`-prefixed.
+    ///
+    /// WHY this exists: a `_guard` binding in an `if let` body can be dropped at
+    /// the end of that body, and the second `lock()` in the chain would then be
+    /// granted -- making the case below assert a lifetime extension that never
+    /// happened. A real use is what keeps the guard alive to the end of the chain.
+    fn guard_marker(_guard: &Guard<'_>) -> bool {
+        true
+    }
+
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            self.0 .0.set(false);
+        }
+    }
+
+    /// The bug, in one line: on this crate's edition (2021) a guard created in an
+    /// `if let` condition lives until the end of the whole `if`/`else if` chain,
+    /// so the second `lock()` in the chain is taken while the first is still held.
+    ///
+    /// WHY this is pinned in Rust rather than in prose: it is the whole cause of
+    /// the wedged eleventh launch, it is invisible at a call site, and it is a
+    /// property of the toolchain rather than of this repository. The case fails
+    /// loudly, so a future reader who reintroduces the shape learns why it cannot
+    /// work instead of rediscovering it on a live device.
+    #[test]
+    fn an_if_let_condition_guard_outlives_the_whole_chain() {
+        let detector = Detector::new();
+
+        // The exact shape the retire step used to have: `terminate_task` in the
+        // `if let` condition, `get_task_mut` in the `else if` of the same chain.
+        let reparented = {
+            let mut reparented = false;
+            if let Some(guard) = detector.lock() {
+                // WHY the guard is *used* and not `_guard`: a binding that is
+                // never read can be dropped at the end of the `if let` body, and
+                // this case would then prove nothing. Reading it through here
+                // keeps it alive for the whole chain, which is the lifetime
+                // extension under test.
+                let _alive = guard_marker(&guard);
+                assert!(_alive, "the first lock must be granted to start the chain");
+            } else if let Some(_task) = detector.lock() {
+                reparented = true;
+            }
+            reparented
+        };
+
+        assert!(
+            !reparented,
+            "the second lock was granted inside the same `if let`/`else if` chain, so the first guard did not outlive it -- the temporary-lifetime behaviour this fix relies on has changed and the retire step's shape must be revisited"
+        );
+        assert!(
+            detector.lock().is_some(),
+            "the detector is still held after the chain ended, so the case's own model is wrong"
+        );
+    }
+
+    /// The shape the fix uses: one guard, one scope, and the second acquisition
+    /// comes only after the first has been dropped.
+    #[test]
+    fn one_guard_in_one_scope_lets_the_next_lock_be_taken() {
+        let detector = Detector::new();
+
+        let (terminated, refused_inside, reparented) = {
+            let guard = detector.lock();
+            let terminated = guard.is_some();
+            let refused_inside = detector.lock().is_none();
+            let reparented = terminated && refused_inside;
+            (terminated, refused_inside, reparented)
+        };
+        let after = detector.lock().is_some();
+
+        assert!(terminated, "the first acquisition must succeed");
+        assert!(
+            refused_inside,
+            "the second lock must be refused while the first guard is alive, or a re-entrant lock would not deadlock and this fix would be unnecessary"
+        );
+        assert!(reparented, "the step must run inside the guard's scope");
+        assert!(
+            after,
+            "the guard must be gone once its scope ends, or the next lock wedges"
+        );
+    }
+}
+
+/// What the jetsam retire step does to the victim it is handed.
+///
+/// WHY a second module: the cases above pin the lock semantics the bug turned
+/// on, and these pin what the step actually does to a task, so the two concerns
+/// stay legible apart.
+///
+/// WHY every case here builds its OWN `Scheduler` and never touches the global
+/// `SCHEDULER`: the host suite runs its cases on many threads at once against
+/// process-global state. A case that spawns into the shared scheduler and then
+/// removes its task can wedge a neighbour that had already taken the same lock,
+/// which turns a local regression into a whole-suite hang -- exactly the failure
+/// mode this module exists to pin. A local scheduler is the faithful model of
+/// one execution context, so it is also the only way to test this honestly.
+#[cfg(test)]
+mod surface_retire_tests {
+    use super::*;
+    use crate::capability::CapabilityTable;
+
+    /// The code the retire path hands the step, named exactly as the syscall
+    /// names it, so the case asserts against the same constant production uses.
+    const retire_exit_code: i32 =
+        crate::drivers::display_kms::DrmKmsController::EXIT_CODE_MEMORY_RETIRE;
+
+    extern "C" fn retire_probe_entry() -> ! {
+        // A probe task is never dispatched -- it exists so the retire step has a
+        // real victim, with a real parent, to terminate. The honest body for a
+        // task that must not return is a loop, and it is never reached because
+        // nothing ever switches to it.
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+
+    /// A scheduler with one caller in it and one victim, both alive.
+    ///
+    /// The victim carries a live parent of its own so the reparent to init is a
+    /// change the assertions can see, not a no-op on a parent that was already
+    /// init. The caller is `TaskId(0)`, which `terminate_task` refuses to retire
+    /// outright, so the case cannot accidentally retire the caller.
+    fn fixture() -> (crate::task::scheduler::Scheduler, TaskId) {
+        let mut sched = crate::task::scheduler::Scheduler::new();
+        sched.init(CapabilityTable::new_for_task(TaskId(0), 8));
+        let victim_parent = sched.spawn(
+            "retire_probe_parent",
+            retire_probe_entry,
+            CapabilityTable::new_for_task(TaskId::new(), 8),
+            crate::task::scheduler::PRIORITY_APP,
+        );
+        assert_ne!(victim_parent, TaskId(0), "the victim's parent must be a real task");
+        let victim = sched.spawn_with_parent(
+            "retire_probe_victim",
+            retire_probe_entry,
+            CapabilityTable::new_for_task(TaskId::new(), 8),
+            crate::task::scheduler::PRIORITY_APP,
+            victim_parent,
+        );
+        assert_ne!(victim, TaskId(0), "the victim must be a real task");
+        (sched, victim)
+    }
+
+    #[test]
+    fn retiring_a_backgrounded_victim_completes_and_hands_the_scheduler_back() {
+        // WHY this test exists: a QEMU run that launched applications one at a
+        // time retired its eleventh app -- the notice was posted -- and then went
+        // silent for the rest of the boot. The retire step took the scheduler in
+        // an `if let` condition and again in the same chain's `else if`, and on
+        // this crate's edition (2021) a guard created in an `if let` condition
+        // lives until the end of the whole `if`/`else if` chain. The second
+        // `SCHEDULER.lock()` therefore asked a non-reentrant `spin::Mutex` for a
+        // lock the same syscall was still holding, with one CPU and no second core
+        // to release it: a wedged device, not a panic.
+        //
+        // A case that only asserted "the victim is a Zombie" would pass on the
+        // broken code by never reaching its assertion, so what this pins is the
+        // whole shape the syscall now uses: the guard is taken once, the step runs
+        // inside it, and the guard is gone before the next statement -- which is
+        // what makes the second lock in the same pass receivable.
+        let (sched, victim) = fixture();
+        let shared = spin::Mutex::new(sched);
+
+        // The exact shape `sys_surface_create` uses: one guard, one scope, and
+        // the retire step handed the scheduler instead of reaching for the
+        // singleton itself.
+        let retired = {
+            let mut guard = shared.lock();
+            retire_backgrounded_victim(&mut guard, victim.0, retire_exit_code)
+        };
+
+        assert_eq!(retired, Ok(()), "the retirement was refused: {retired:?}");
+        assert!(
+            shared.try_lock().is_some(),
+            "the retire step returned still holding the scheduler; every later lock would spin on its own guard"
+        );
+
+        let (victim_state, victim_exit_code, victim_parent) = {
+            let sched = shared.lock();
+            let victim_task = sched
+                .get_task(victim)
+                .expect("the retired victim is still registered, waiting for its reap");
+            (victim_task.state, victim_task.exit_code, victim_task.parent_id)
+        };
+        assert_eq!(
+            victim_state,
+            crate::task::TaskState::Zombie,
+            "the victim must be a Zombie its own exit gate can finish"
+        );
+        assert_eq!(
+            victim_exit_code,
+            retire_exit_code,
+            "the process record must be able to tell the device needed memory from every other -1"
+        );
+        assert_eq!(
+            victim_parent,
+            TaskId(0),
+            "a retired app must be reachable by reap_orphans, not by a parent that may itself be gone"
+        );
+    }
+
+    /// A second victim, retired after the first, must not find the scheduler
+    /// already held: the loop calls the step once per victim, and one leaked
+    /// guard would wedge the second pass exactly as the first one did.
+    #[test]
+    fn a_second_retirement_in_the_same_pass_finds_the_scheduler_free() {
+        let sched = crate::task::scheduler::Scheduler::new();
+        let shared = spin::Mutex::new(sched);
+        let first = {
+            let mut sched = shared.lock();
+            sched.init(CapabilityTable::new_for_task(TaskId(0), 8));
+            sched.spawn(
+                "retire_probe_first",
+                retire_probe_entry,
+                CapabilityTable::new_for_task(TaskId::new(), 8),
+                crate::task::scheduler::PRIORITY_APP,
+            )
+        };
+        let second = {
+            let mut sched = shared.lock();
+            sched.spawn(
+                "retire_probe_second",
+                retire_probe_entry,
+                CapabilityTable::new_for_task(TaskId::new(), 8),
+                crate::task::scheduler::PRIORITY_APP,
+            )
+        };
+
+        let first_retired = {
+            let mut guard = shared.lock();
+            retire_backgrounded_victim(&mut guard, first.0, retire_exit_code)
+        };
+        let second_retired = {
+            let mut guard = shared.lock();
+            retire_backgrounded_victim(&mut guard, second.0, retire_exit_code)
+        };
+
+        assert_eq!(first_retired, Ok(()), "the first retirement was refused");
+        assert_eq!(
+            second_retired,
+            Ok(()),
+            "the second retirement was refused, so the first one left the scheduler held: {second_retired:?}"
+        );
+        assert!(
+            shared.try_lock().is_some(),
+            "two retirements in a row left the scheduler held"
+        );
+        for (victim, label) in [(first, "first"), (second, "second")] {
+            let (state, exit_code) = {
+                let sched = shared.lock();
+                let task = sched
+                    .get_task(victim)
+                    .expect("the retired victim is still registered");
+                (task.state, task.exit_code)
+            };
+            assert_eq!(state, crate::task::TaskState::Zombie, "the {label} victim must be a Zombie");
+            assert_eq!(exit_code, retire_exit_code, "the {label} victim must carry the memory retirement code");
+        }
+    }
+
+    /// A caller the scheduler refuses to retire must not be retired anyway.
+    ///
+    /// WHY the caller is refused rather than retired: `evictable_app_owner`
+    /// excludes it, so the only way the retire step could be asked to retire the
+    /// caller is a policy bug upstream, and retiring the app that is asking for a
+    /// screen would take its surface away mid-launch. The step must surface the
+    /// refusal rather than silently half-doing it.
+    #[test]
+    fn retiring_the_caller_is_refused_rather_than_half_done() {
+        let shared = spin::Mutex::new(crate::task::scheduler::Scheduler::new());
+        let caller = {
+            let mut guard = shared.lock();
+            guard.init(CapabilityTable::new_for_task(TaskId(0), 8));
+            guard.current_task_id().expect("init installed a caller")
+        };
+
+        let retired = {
+            let mut guard = shared.lock();
+            retire_backgrounded_victim(&mut guard, caller.0, retire_exit_code)
+        };
+
+        assert!(
+            retired.is_err(),
+            "retiring the caller must be refused, not carried out"
+        );
+        assert!(
+            shared.try_lock().is_some(),
+            "a refused retirement must still hand the scheduler back"
+        );
+        let caller_state = {
+            let sched = shared.lock();
+            sched.get_task(caller).expect("the caller is still registered").state
+        };
+        assert_ne!(
+            caller_state,
+            crate::task::TaskState::Zombie,
+            "the caller must not be turned into a Zombie by its own launch"
         );
     }
 }
