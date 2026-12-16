@@ -28,15 +28,15 @@ The OTA subsystem is split into four layers with clear ownership boundaries:
 
 ## 2. Durable A/B Disk Layout & Crash Consistency
 
-`Layout::x86_phone_ota_region()` defines the canonical x86 QEMU phone OTA region on `ATA_STAGING` (`ide.1, unit=0`), starting at `X86_PHONE_OTA_BASE_LBA = 2048` with `X86_PHONE_OTA_SLOT_SECTORS = 32768` (16 MiB per slot):
+`Layout::x86_phone_ota_region()` defines the canonical x86 QEMU phone OTA region on `ATA_STAGING` (`ide.1, unit=0`), starting at `X86_PHONE_OTA_BASE_LBA = 2048`, where `X86_PHONE_OTA_SLOT_SECTORS` is `48 * 1024` (24 MiB per slot, `crates/interos-ota/src/store.rs:65`), so slot A's image runs LBA 2051..51202 and slot B's header is LBA 51203:
 
 ```text
   LBA 2048     metadata copy A   (1 sector: state + generation + version_floor + attestation + SHA-256)
   LBA 2049     metadata copy B   (1 sector: state + generation + version_floor + attestation + SHA-256)
   LBA 2050     slot A header     (1 sector: SLOT_HEADER_MAGIC + image length + image SHA-256)
-  LBA 2051..   slot A image      (up to 32768 sectors = 16 MiB)
-  LBA 34819    slot B header     (1 sector: SLOT_HEADER_MAGIC + image length + image SHA-256)
-  LBA 34820..  slot B image      (up to 32768 sectors = 16 MiB)
+  LBA 2051..   slot A image      (up to 49152 sectors = 24 MiB)
+  LBA 51203    slot B header     (1 sector: SLOT_HEADER_MAGIC + image length + image SHA-256)
+  LBA 51204..  slot B image      (up to 49152 sectors = 24 MiB)
 ```
 
 ### Crash-Consistent Write Ordering & Recovery
@@ -96,4 +96,4 @@ On boot, `kernel::ota::report_durable_ota_state()` invokes `kernel::ota::boot::s
 - **Pre-Kernel Bootloader Boundary**: The x86_64 BIOS/MBR stage uses `bootloader` 0.11 (`bios_mbr_stage=bootloader_0_11_single_elf`), which loads the single packaged kernel ELF from the boot image; pre-kernel BIOS multi-slot chainloading is **not** implemented. Guest-owned slot selection, verification, attempt accounting, rollback, and attestation run inside `kernel::ota::boot` (`guest_boot_stage=active`).
 - **Userspace Syscall Boundary**: Where Ring-3 raw block-write or kernel OTA confirm/rollback syscalls are not yet exposed to userspace, `userspace/update-agent` (`SyscallPlatform`) reports `NOT IMPLEMENTED` / `unavailable` rather than simulating success.
 - **No Application Is Minted The Update Authority**: `ota.management` is kernel-minted to the update *service* (`ServiceId::Update` in `kernel/src/services.rs`) and to no application. `kernel/src/task/user.rs` names no `OtaManagement` grant, so an installed application can never ask for the authority that replaces the running image. The gate is enforced in the update agent, and its denial path, admitted path and absence of partial state are exercised by the crate's own host-side cases (`cargo test -p update-agent`).
-- **Architecture Boundary**: The OTA subsystem -- the durable A/B layout, the ring-3 staging path, the admission query and the update service -- is implemented by the x86_64 kernel (`kernel/`). The AArch64 (`kernel-aarch64/`) and RISC-V64 (`kernel-riscv64/`) kernels are separate implementations with a smaller syscall surface: they implement no OTA management syscalls at all, so the staging path, the admission query and the `ota.management` authority do not exist on those architectures. The SDK binds the admission query for every architecture because the SDK is architecture-neutral; a call on a kernel that does not implement it is refused by that kernel's dispatcher. This is reported rather than papered over: `tests/test_update_service_admission_contract.py` pins the boundary, so a kernel that gains the OTA path must update the contract to describe it.
+- **Architecture Boundary**: The OTA subsystem -- the durable A/B layout, the ring-3 staging path, the admission query and the update service -- is implemented by the x86_64 kernel (`kernel/`). The AArch64 (`kernel-aarch64/`) and RISC-V64 (`kernel-riscv64/`) kernels are separate implementations with a smaller syscall surface: RISC-V64 has no OTA subsystem; AArch64 carries its own OTA engine behind `CapabilityType::OtaUpdateManagement` (`kernel-aarch64/src/ota.rs`, `kernel-aarch64/src/main.rs:1618-1630`) but exposes no OTA syscall to Ring 3, so the staging path, the admission query and the `ota.management` authority do not exist on those architectures. The SDK binds the admission query for every architecture because the SDK is architecture-neutral; a call on a kernel that does not implement it is refused by that kernel's dispatcher. This is reported rather than papered over: `tests/test_update_service_admission_contract.py` pins the boundary, so a kernel that gains the OTA path must update the contract to describe it.

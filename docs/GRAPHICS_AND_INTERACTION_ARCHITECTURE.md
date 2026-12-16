@@ -14,10 +14,10 @@
 
 InterOS Core has established a working multi-architecture microkernel and a bootable smartphone vertical slice on x86_64 QEMU (`-machine q35`), with verified U-mode/EL0 user execution across AArch64 and RISC-V 64. However, transforming this baseline into a production-grade, highly responsive smartphone operating system requires resolving several key architectural challenges:
 
-1. **Display Hardware Diversity:** x86_64 uses Bochs DISPI over legacy Port I/O (`0x01CE`/`0x01CF`); AArch64 and RISC-V 64 use Bochs Display over PCIe MMIO (`BAR2 + 0x500`) or SimpleFB; VirtIO-GPU provides virtualized 2D acceleration. The codebase lacks a unified, architecture-neutral Display Controller Hardware Abstraction Layer (HAL).
+1. **Display Hardware Diversity:** x86_64 uses Bochs DISPI over legacy Port I/O (`0x01CE`/`0x01CF`); AArch64 and RISC-V 64 use Bochs Display over PCIe MMIO (`BAR2 + 0x500`) or SimpleFB; VirtIO-GPU provides virtualized 2D acceleration. The HAL trait exists (`hal::traits::DisplayHal`); it is not architecture-neutral in the sense §3.1 sketches.
 2. **Compositor Placement & Privilege Trade-Off:** The current DRM/KMS compositor runs inside Ring 0 (`kernel/src/drivers/display_kms.rs`). While this initially solved tearing during early boot, it expands the kernel Trusted Computing Base (TCB) by over 3,800 lines of rasterization and alpha-blending code, holds kernel spinlocks across multi-megabyte memory copies, and requires granting `CapabilityType::FrameBufferDirect` to all client applications.
 3. **High-Refresh Presentation (60/90/120+ FPS):** 60 FPS is the minimum sustained interactive target ($16.67\text{ ms}$ budget), with modern panels requiring 90 Hz ($11.11\text{ ms}$) and 120+ Hz ($8.33\text{ ms}$). Full-screen repaints at 720×1440 32bpp copy 4.15 MB per pass; with kernel and driver staging, internal memory traffic reaches 20–30 MB per frame (2.5–3.5 GB/s at 120 FPS). Without strict row-granular damage tracking and tile occlusion culling, software rendering under emulation collapses.
-4. **Typography & Antialiasing Truth:** High-DPI mobile rendering requires crisp vector typography. The system currently uses an in-tree scalable outline rasterizer, but caches full 640×144 text runs in 32 static slots, consuming 2.88 MB of static BSS memory. Furthermore, the Platform Truth Contract mandates that the system never claim "subpixel RGB stripe antialiasing" when the algorithm is 4-bit (16-subscanline) grayscale area coverage antialiasing.
+4. **Typography & Antialiasing Truth:** High-DPI mobile rendering requires crisp vector typography. The system uses an in-tree scalable outline rasterizer that allocates no pixel buffer at all — the caller supplies the coverage surface — so the type engine's only remembered state is a 32-slot glyph-advance metrics cache, not a text-run pixel cache. Furthermore, the Platform Truth Contract mandates that the system never claim "subpixel RGB stripe antialiasing" when the algorithm is 4-bit (16-subscanline) grayscale area coverage antialiasing.
 5. **Input Routing, Pointer Interaction & Latency:** Input arrives via three distinct tiers: Tier A (UART serial injection for test automation), Tier B (emulated i8042 PS/2 pointer for interactive QEMU sessions), and Tier C (I2C Goodix GT911 for physical mobile silicon). Latency jitter from deferred event draining and spinlock contention must be eliminated.
 6. **Security & Privilege Boundaries:** The independent security audit revealed vulnerabilities including ambient capability leakage, unvalidated z-orders permitting touch hijacking (clickjacking), and denial-of-service task termination via surface memory exhaustion.
 
@@ -35,8 +35,10 @@ InterOS Core has established a working multi-architecture microkernel and a boot
 |                          | Matches UI authoring space 1:1, eliminates 1.5x fractional blur, fits     |
 |                          | strictly within the 48 MiB kernel surface memory budget.                   |
 +--------------------------+----------------------------------------------------------------------------+
-| 2. Display HAL           | Unified #![no_std] `DisplayController` trait. Decouples compositing from   |
-|                          | x86 Port I/O, ARM DTB SimpleFB, and RISC-V PCIe ECAM MMIO.                 |
+| 2. Display HAL           | `hal::traits::DisplayHal` (`kernel/src/hal/traits.rs:96`), implemented by |
+|                          | `VirtualDisplayHal` (`kernel/src/hal/display.rs:15`) and `SimpleFbDisplayHal` |
+|                          | (`kernel/src/hal/display.rs:99`), over `drivers::display::DisplayDriver`  |
+|                          | (`kernel/src/drivers/display.rs:13`) and `KmsDisplayDriver` (`:26`).      |
 +--------------------------+----------------------------------------------------------------------------+
 | 3. Compositor Strategy   | Phased Hybrid Model: Harden and retain the in-kernel DRM/KMS compositor    |
 |                          | for the immediate vertical slice (zero heap, row-damage blits, 64x64 tile  |
@@ -44,20 +46,25 @@ InterOS Core has established a working multi-architecture microkernel and a boot
 |                          | via the standardized `ICMP` swapchain protocol.                            |
 +--------------------------+----------------------------------------------------------------------------+
 | 4. High-Refresh Pacing   | Synthetic millisecond tick deadline scheduling (60/90/120 Hz budgets).    |
-|                          | Mandatory row-granular dirty banding and `PresentGate` write permissions   |
-|                          | to prevent phantom spinloop FPS claims.                                    |
+|                          | Mandatory row-granular dirty banding. The launcher's own `PresentGate`    |
+|                          | decides when a beat may present; the kernel authorises the flip by       |
+|                          | framebuffer/surface capability only, with no write credits.               |
 +--------------------------+----------------------------------------------------------------------------+
 | 5. Typography Engine     | 4-bit grayscale coverage area antialiasing (never claimed as subpixel AA).|
-|                          | Implement an individual glyph alpha tile cache (64x64 tiles, ~109 KB BSS), |
-|                          | replacing the 2.88 MB static text-run cache (>90% BSS reduction).          |
+|                          | The scalable rasteriser allocates nothing: the caller supplies the         |
+|                          | coverage surface. `ADV_SLOTS = 32` caches glyph advances only (advance-    |
+|                          | metrics cache, no pixels) — there is no glyph tile cache and no 640x144   |
+|                          | text-run slot.                                                            |
 +--------------------------+----------------------------------------------------------------------------+
 | 6. Three-Tier Input      | Strict separation: Tier A (Serial UART), Tier B (PS/2 IRQ 12), Tier C     |
 |                          | (Goodix GT911 I2C). Mandatory telemetry tagging: `serial_injection`,      |
 |                          | `hardware_touch: false`. PS/2 queue drained in idle/poll loops.            |
 +--------------------------+----------------------------------------------------------------------------+
-| 7. Security Hardening    | Partition z-orders: `100..499` for client applications, `500+` for system  |
-|                          | overlays (prevents touch hijacking). Surface OOM returns `Err(OutOfMemory)`|
-|                          | rather than ambiently terminating background processes.                    |
+| 7. Security Hardening    | Enforced z bands: desktop `0..=199`, client applications `200..=899`,    |
+|                          | system overlays `>= 1000` — only trusted system owners (`is_trusted_`    |
+|                          | `system_owner`, `display_kms.rs:1198`) may sit above the app band        |
+|                          | (prevents touch hijacking). Surface-memory pressure still retires the    |
+|                          | longest-backgrounded app task (jetsam), it is not disabled.               |
 +--------------------------+----------------------------------------------------------------------------+
 ```
 
@@ -66,71 +73,37 @@ InterOS Core has established a working multi-architecture microkernel and a boot
 ## 3. Display Controller Hardware Abstraction Layer (HAL)
 
 ### 3.1 Architectural Principles
-The display subsystem is decoupled from platform-specific bus and memory mechanisms. All display hardware implementations conform to `#![no_std]` interfaces:
+The display subsystem is decoupled from platform-specific bus and memory mechanisms. All display hardware implementations conform to `#![no_std]` interfaces. The display boundary actually in the tree is `hal::traits::DisplayHal` (`kernel/src/hal/traits.rs:96`), implemented by `VirtualDisplayHal` (`kernel/src/hal/display.rs:15`) and `SimpleFbDisplayHal` (`kernel/src/hal/display.rs:99`), sitting over `drivers::display::DisplayDriver` (`kernel/src/drivers/display.rs:13`) and `KmsDisplayDriver` (`kernel/src/drivers/display.rs:26`):
 
 ```rust
-// core-display-hal
-#![no_std]
-use core::ops::Range;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PixelFormat {
-    Argb8888,
-    Bgrx8888,
-    Rgb565,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DisplayMode {
-    pub width: u32,
-    pub height: u32,
-    pub stride_bytes: u32,
-    pub format: PixelFormat,
-    pub refresh_hz: u16,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DisplayCapabilities {
-    pub can_reprogram_mode: bool,
-    pub hardware_page_flipping: bool,
-    pub dirty_rect_flushes: bool,
-    pub num_scanout_buffers: u8,
-}
-
-pub struct ScanoutCommit<'a> {
-    pub buffer_id: u8,
-    pub dirty_rows: Range<usize>,
-    pub damage_rects: &'a [(u32, u32, u32, u32)],
-}
-
-pub trait DisplayController: Send + Sync {
-    fn capabilities(&self) -> DisplayCapabilities;
-    fn current_mode(&self) -> DisplayMode;
-    fn supported_modes(&self) -> &[DisplayMode];
-    fn set_mode(&mut self, mode: DisplayMode) -> Result<(), &'static str>;
-    fn commit_scanout(&mut self, commit: ScanoutCommit<'_>) -> Result<u64, &'static str>;
+// kernel/src/hal/traits.rs
+/// Display and scanout controller HAL.
+pub trait DisplayHal: Send + Sync {
+    fn driver_kind(&self) -> DriverKind;
+    fn resolution(&self) -> (u32, u32);
+    fn flush_scanout(&mut self) -> Result<(), &'static str>;
 }
 ```
 
+The two HAL implementations differ only in where their pixels and their provenance come from: `VirtualDisplayHal` wraps a live `DrmKmsController` and reports `DriverKind` truthfully, while `SimpleFbDisplayHal` is a linear-framebuffer backing with no KMS controller behind it. Below the trait, `DisplayDriver` (`kernel/src/drivers/display.rs:13`) is the stable boundary the display service ABI compiles against — `create_surface`, `write_surface_pixels`, `commit_surface`, `destroy_surface`, `composite_and_flip`, `snapshot`, `dimensions` — implemented by `KmsDisplayDriver` (`kernel/src/drivers/display.rs:26`). There is no `core-display-hal` crate and no mode-catalogue/scanout-commit trait shape: `DisplayHal` is the trait the tree has, and it is not the architecture-neutral `DisplayController` design this section originally sketched.
+
 ### 3.2 Backend Driver Implementations
-1. **`BochsDispiPioDriver` (x86_64):**
-   - Accesses registers via Port I/O `0x01CE` (index) and `0x01CF` (data).
-   - Linear framebuffer mapped at bootloader-provided physical address.
-   - Tail mapping sized to 1013 pages (4,149,248 bytes) for 720×1440×32bpp portrait.
-   - Double buffering supported by extending tail mapping to 2025 pages (8,294,400 bytes) and toggling `DISPI_REG_Y_OFFSET` (0 or 1440).
-2. **`BochsDispiMmioDriver` (AArch64 & RISC-V 64):**
-   - Probes PCI configuration space for vendor `0x1234`, device `0x1111`.
-   - Accesses DISPI registers via 16-bit MMIO at `BAR2 + 0x500`.
-   - Maps 16 MiB BAR0 framebuffer via architecture MMU:
+1. **x86_64 (Bochs DISPI over port I/O):**
+   - The x86_64 kernel programs scanout through `kernel/src/framebuffer.rs` (dynamic tail mapping, no fixed 1013/2025-page budget) and composites into front/back buffers.
+   - Linear framebuffer mapped at bootloader-provided physical address and grown on demand; `FB_MAPPED_BYTES`/`FB_COVERED_BYTES` (`kernel/src/framebuffer.rs:1541`, `:1545`) bound what `set_physical_mode` will reprogram, and the tail is computed from the required frame rather than a constant page count.
+   - Double buffering is the compositor's front/back buffers (`kernel/src/drivers/display_kms.rs`), not a fixed second frame reserved at boot.
+2. **AArch64 & RISC-V 64 (Bochs Display over PCIe MMIO):**
+   - Probe PCI configuration space for vendor `0x1234`, device `0x1111`.
+   - Access DISPI registers via 16-bit MMIO at `BAR2 + 0x500` — `kernel-aarch64/src/display.rs:921` and `kernel-riscv64/src/display.rs:287`; this register block is programmed only by those two trees.
+   - Map the BAR0 framebuffer via the architecture MMU:
      - AArch64: `DESC_ATTR_DEVICE` (MAIR Attr 1 = `Device-nGnRE`).
      - RISC-V 64: Sv39 2 MiB megapages governed by hardware Physical Memory Attributes (PMA).
-3. **`VirtioGpuDriver` (Virtual Hardware 2D Acceleration):**
-   - Implements VirtIO 1.0 GPU device specification over PCI/MMIO.
-   - Supports 2D resource creation, backing store attachment, and dirty-band submission (`transfer_to_host_2d` + `resource_flush`).
-   - Delegates scanout presentation to host GPU without MMIO trap overhead.
-4. **`SimpleFbDriver` (Embedded / Physical Boards):**
-   - Discovered from Device Tree (`/chosen/framebuffer`).
-   - Static scanout geometry with software write-combining copy.
+3. **VirtIO-GPU (virtual hardware 2D acceleration):**
+   - Implemented in `kernel/src/drivers/virtio_gpu.rs` as a VirtIO 1.0 PCI/MMIO GPU device (`VIRTIO_GPU` singleton) with 2D resource creation, backing-store attachment, `RESOURCE_FLUSH` and `TRANSFER_TO_HOST_2D` commands.
+   - `KmsDisplayDriver::is_hardware_accelerated` (`kernel/src/drivers/display.rs:35`) and `refresh_rate` (`:43`) query it, but scanout presentation itself still goes through the KMS compositor.
+4. **SimpleFB (lightweight linear framebuffer path):**
+   - Represented in-kernel by `SimpleFbDisplayHal` (`kernel/src/hal/display.rs:99`), a framebuffer with no KMS controller behind it.
+   - Static scanout geometry with a software flush; it reports `DriverKind` truthfully rather than claiming acceleration it does not have.
 
 ---
 
@@ -150,8 +123,8 @@ The specialist audits evaluated two distinct models:
 - **Surface Memory Ceiling:** `MAX_SURFACE_BYTES = 48 MiB` (out of 64 MiB total kernel heap).
 - **Canonical Buffer Size:** $720 \times 1440 \times 4 = 4,147,200\text{ bytes}$ (~3.95 MiB).
 - **Memory Safety & OOM Handling:**
-  - If a surface allocation exceeds `MAX_SURFACE_BYTES`, the kernel **must fail closed** and return `Err(SyscallResult::OutOfMemory)`.
-  - The ambient process termination loop in `sys_surface_create` is **strictly deprecated**. The kernel will not terminate background processes without an explicit, capability-governed request from an attested system supervisor.
+  - If a surface allocation exceeds `MAX_SURFACE_BYTES`, the kernel **must fail closed** and return an error rather than allocate past the ceiling.
+  - Under surface-memory pressure `sys_surface_create` still retires the longest-backgrounded app task (`kernel/src/syscall/mod.rs:5919-6006`, exit code `EXIT_CODE_MEMORY_RETIRE`); this is jetsam and it is not deprecated.
 
 ### 4.3 Occlusion Culling & Damage Blitting
 1. **64×64 Tile Occlusion Grid:**
@@ -180,13 +153,14 @@ $$T_{\text{budget}} = \frac{1000}{f_{\text{target}}} \text{ ms}$$
 
 ### 5.2 Eliminating "Fake FPS" and Phantom Spinloops
 To uphold the Platform Truth Contract, frame credits are strictly governed:
-1. **`PresentGate` Authorization:** An application must record actual pixel modifications via `PresentGate::note_write(pixels)`. If an application loops without modifying pixels (`writes == 0`), `take_permission()` returns false and `SurfaceFlip` is rejected.
-2. **Monotonic Hardware Flip Accounting:** `LAST_FLIP_NUMBER` in `kernel/src/performance.rs` increments **only** when `composite_and_flip()` successfully commits pixels to physical hardware scanout.
-3. **Decoupling Guest Cycles from Host Browser Rates:** Telemetry explicitly reports guest execution cycles separately from host transport frame rates and browser canvas presentation FPS.
+1. **`PresentGate` Authorization:** `PresentGate` is the launcher's own present gate (`apps/launcher/src/present.rs:56`) — a shell-side state machine that counts the surface writes a beat actually performed (`note_write`, `:77`) and decides whether that beat may present (`take_permission`, `:95`). It is not a kernel gate: the kernel does not test write credits, and `sys_surface_flip` (`kernel/src/syscall/mod.rs:6184`) authorises only by framebuffer/surface capability.
+2. **Capability-Only Flip Authorisation:** `sys_surface_flip` admits a caller through `require_display_service` (`kernel/src/syscall/mod.rs:5893-5902`) — `FrameBufferDirect` with `Rights::WRITE`, or `SurfaceCreate` with `Rights::WRITE` — and never consults frame credits, so the phantom-FPS defence lives in the launcher that refuses to present, not in a kernel rejection.
+3. **Monotonic Hardware Flip Accounting:** `LAST_FLIP_NUMBER` in `kernel/src/performance.rs` increments **only** when `composite_and_flip()` successfully commits pixels to physical hardware scanout.
+4. **Decoupling Guest Cycles from Host Browser Rates:** Telemetry explicitly reports guest execution cycles separately from host transport frame rates and browser canvas presentation FPS.
 
 ### 5.3 Input-to-Scanout Latency Minimization
-1. **Non-Starvation Event Draining:** PS/2 mouse packets are queued into a 64-slot lock-free atomic circular buffer during hardware IRQ 12. Events are drained in non-interrupt context during `sys_event_poll`, `sys_yield`, and the Task 0 idle loop. Button Down and Up events are prioritized via compare-and-swap (CAS) loops to prevent touch dropouts.
-2. **Directed Scheduler Handoff:** When an input event targets an application surface, the kernel transfers the remainder of the current scheduler quantum directly to the target task, reducing wake-up latency from milliseconds to microseconds.
+1. **Event Draining:** pointer contacts are pushed into the mutex-guarded `INPUT_PIPELINE` and dispatched to the focused window in the same context (`kernel/src/input/mod.rs:165-173`); there is no lock-free ring, no CAS prioritisation, and no scheduler-quantum handoff. Mutex acquisition is by bounded `try_lock()` with spinning rather than blocking, so an interrupt-time contact never parks the caller.
+2. **Directed Scheduler Handoff:** no scheduler-quantum remainder is transferred to the target task on input; delivery is the queue push plus `dispatch_to_focused_window` and `broadcast_event(EVENT_TOUCH_INPUT)` above, and the target runs on its next ordinary scheduling opportunity.
 
 ---
 
@@ -196,27 +170,27 @@ To uphold the Platform Truth Contract, frame credits are strictly governed:
 - **Algorithm:** 16-subscanline geometric area coverage antialiasing with linear-light sRGB gamma blending.
 - **Platform Truth Mandate:** The typography engine operates as **4-bit grayscale coverage antialiasing**. It must **never** be claimed or documented as "subpixel antialiasing". Standard QEMU virtual displays have no fixed physical subpixel geometry, making RGB subpixel filtering inappropriate.
 
-### 6.2 Glyph Alpha Tile Cache Architecture
-The existing vector text engine allocates 32 static slots of 640×144 pixels, consuming 2.88 MB of static BSS. This architecture is replaced by an **Individual Glyph Alpha Tile Cache**:
-- **Tile Geometry:** Individual glyph tiles bounded at $64 \times 64$ bytes (4,096 bytes per glyph).
-- **Capacity:** 64 LRU glyph slots per type size.
-- **Memory Consumption:**
-  $$64 \text{ slots} \times 4,096 \text{ bytes} \approx 256 \text{ KiB static BSS}$$
-- **Architectural Benefits:**
-  1. Reduces static kernel/std BSS footprint by **>90%** (saving ~2.6 MiB).
-  2. Eliminates the arbitrary 640-pixel text-run width limit, allowing arbitrary-length strings.
-  3. Caches reusable letterforms across all text layouts, improving text rendering performance.
+### 6.2 Typography Memory Architecture
+The scalable rasteriser allocates nothing and the caller supplies the coverage surface (`sdk/rust/interos-std/src/design/typeface.rs:19-22`): the guest paints per pixel and cannot allocate, so an app keeps one scratch buffer sized for its largest text, rasterises a glyph into it once, and answers per-pixel lookups while that glyph is drawn.
+- **Rasteriser Storage:** none. Coverage is written into the caller's buffer; the rasteriser owns no glyph pixels.
+- **`ADV_SLOTS`** (`:213`) caches glyph advances only — `static mut ADVANCES` (`:231`) remembering `Advanced` entries keyed by size and string — not pixels.
+- **No glyph tile cache and no 640×144 run slot:** the only $64 \times 64$ byte arrays in the file are in its own tests (`:1079` and the rest of the test module).
+- **Architectural Consequences:**
+  1. Static BSS is bounded by the advance-metrics table (32 slots), not by any pixel surface, so there is no multi-megabyte text-run cache to fund.
+  2. String length is bounded by the advance cache key (`ADV_KEY_MAX`, `:221`), not by a 640-pixel text run; a longer line is simply not memoised, never refused.
+  3. Allocating nothing is what keeps the design usable from a zero-heap `#![no_std]` guest: an app that cannot allocate can still rasterise text.
 
 ---
 
 ## 7. Security Model & Privilege Invariants
 
 ### 7.1 Strict Z-Order Partitioning (Clickjacking Prevention)
-To prevent untrusted applications from stealing touch input or spoofing system dialogs, the window manager enforces strict z-order partitioning:
-- **`0..99`:** System Desktop & Wallpaper.
-- **`100..499`:** Client Application Surfaces. Application requests for arbitrary z-indices are automatically clamped within this band.
-- **`500..899`:** Privileged System Overlays (Volume HUD, Dynamic Island, Notification Shade). Requires system authorization.
-- **`900..1000`:** Security Dialogs, Lockscreen & System Alerts.
+To prevent untrusted applications from stealing touch input or spoofing system dialogs, the window manager enforces strict z-order partitioning. The enforced bands are:
+- **`0..=199`:** System Desktop & Wallpaper.
+- **`200..=899`:** Client Application Surfaces. Application requests for arbitrary z-indices are automatically clamped into this band (`kernel/src/drivers/display_kms.rs:1302`).
+- **`>= 1000`:** System Overlays (Volume HUD, Dynamic Island, Notification Shade), Security Dialogs, Lockscreen & System Alerts.
+
+Only trusted system owners (`DrmKmsController::is_trusted_system_owner`, `display_kms.rs:1198` — task 0, the Display, Compositor, Launcher and Init services) may sit above the app band; the overlay boundary is `>= 1000` (`display_kms.rs:1301`). This is the same boundary §9.4 records as actor-based privilege verification.
 
 ### 7.2 Capability De-Escalation
 1. **Revoke Ambient `FrameBufferDirect`:** Client applications authoring surfaces are granted scoped `SurfaceHandle` tokens. Only attested display services (`displayd`, `compositor`) may hold `CapabilityType::FrameBufferDirect`.
@@ -232,7 +206,7 @@ To prevent untrusted applications from stealing touch input or spoofing system d
 | **Reference Resolution** | 720x1440 32bpp Portrait | 720x1440 32bpp Portrait | 720x1440 32bpp Portrait |
 | **Hardware Driver** | Bochs DISPI Port I/O + VGA | Bochs Display PCIe MMIO | Bochs Display PCIe MMIO |
 | **Compositor Engine** | DRM/KMS Multi-surface | Unified HAL SurfaceManager | Unified HAL SurfaceManager |
-| **Hardware Page Flipping** | DISPI Y-Offset Reprogramming | Single-buffer / SHM blit | Single-buffer / SHM blit |
+| **Hardware Page Flipping** | Compositor front/back buffers (no fixed page budget) | Single-buffer / SHM blit | Single-buffer / SHM blit |
 | **Interactive Test Source** | Tier A (UART) + Tier B (PS/2) | Tier A (UART Serial) | Tier A (UART Serial) |
 | **Verification Gate** | Behavioural QEMU Integration | Behavioural QEMU Boot/EL0 | Behavioural QEMU Boot/U-Mode |
 

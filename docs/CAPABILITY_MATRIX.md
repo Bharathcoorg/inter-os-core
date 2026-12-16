@@ -46,7 +46,7 @@ application. Each was checked against the source named beside it.
 
 1. **The kernel authorises by capability type, not by the slot the caller
    passes.** The SDK's syscall wrappers pass `RESERVED_CAP_SLOT`, which is
-   `0` (`sdk/rust/interos-std/src/lib.rs:104`). The kernel's filesystem
+   `0` (`sdk/rust/interos-std/src/lib.rs:105`). The kernel's filesystem
    checks ask the task's capability table for the capability *type* and
    ignore the slot argument (`kernel/src/fs/vfs.rs`, `Vfs::open`, where the
    slot parameter is named `_cap_slot` and the checks are
@@ -55,7 +55,7 @@ application. Each was checked against the source named beside it.
 
 2. **The SDK's `cap::*_slot()` helpers are a convenience surface the
    wrappers do not use.** They resolve a capability slot by type
-   (`sdk/rust/interos-std/src/lib.rs:2594`-`2651`), but no syscall wrapper
+   (`sdk/rust/interos-std/src/lib.rs:2748`-`2805`), but no syscall wrapper
    calls them, because the kernel authorises by type anyway. An application
    that calls `cap_lookup` is doing a pre-check, not the enforcement.
 
@@ -118,12 +118,12 @@ application. Each was checked against the source named beside it.
 
 | App | Manifest | Declared | Capabilities exercised | Used but undeclared | Used but not declarable |
 | --- | --- | --- | --- | --- | --- |
-| `agent_manager` | yes | 15 | 14 | 0 | none |
+| `agent_manager` | yes | 17 | 16 | 0 | none |
 | `browser` | yes | 14 | 13 | 0 | `crypto.entropy` |
 | `calculator` | yes | 9 | 9 | 0 | none |
 | `calendar` | yes | 11 | 12 | 0 | `crypto.entropy` |
 | `camera` | yes | 8 | 8 | 0 | none |
-| `compositor` | yes | 6 | 6 | 0 | none |
+| `compositor` | yes | 6 | 5 | 1 | system.control |
 | `dialer` | yes | 12 | 12 | 0 | none |
 | `file_manager` | yes | 11 | 11 | 0 | none |
 | `gallery` | yes | 9 | 7 | 0 | none |
@@ -305,7 +305,7 @@ does not mint them to that application.
 | `get_ticks` | `timer.tick` | `apps/compositor/src/main.rs:226` |
 | `event_poll` | `event.poll` | `apps/compositor/src/main.rs:250` |
 
-**Declared but not exercised**: none
+**Declared but not exercised**: `CAP_SYSTEM_CONTROL`
 
 **Exercised but not declared**: none
 
@@ -617,6 +617,39 @@ does not mint them to that application.
 **Exercised but not declarable**: none
 
 **`no_std` / `no_main`**: yes (`apps/webview_demo/src/lib.rs`, `apps/webview_demo/src/main.rs`)
+
+## Service Authority
+
+The applications above are the ring of clients the kernel serves. The
+services are the other ring, and their authority is not declared in a
+`manifest.json` at all: the kernel mints it when it starts the service.
+`kernel/src/services.rs:324` `capability_policy` is the kernel's
+per-service grant table, and the service-side counterpart of this
+document -- the per-service budgets beside it live in `resource_limits`
+(`kernel/src/services.rs:725`). The facts that carry weight:
+
+- Only `ServiceId::Storage` holds `ModelArtifactLifecycle`
+  (`kernel/src/services.rs:409`). Publication of model bytes is a storage
+  decision, so no application receives it merely for holding ordinary
+  filesystem write access.
+- `Inference` (`kernel/src/services.rs:433`) and `Search`
+  (`kernel/src/services.rs:471`) hold `MemoryHeap`. Each of them runs the
+  device's own engine -- the inference run and the corpus embedding -- and
+  without the grant the allocation is refused and the service answers
+  "no model here" about a model the device holds.
+- `ServiceId::Update` holds `OtaManagement` without filesystem write
+  (`kernel/src/services.rs:527`-`531`): the kernel verifies the signed
+  package and mediates inactive-slot writes behind that one authority,
+  so Ring 3 needs no raw block or general filesystem write.
+- The `Launcher` is the only `ShmConsumer` (`kernel/src/services.rs:397`),
+  `SurfaceCapture` (`kernel/src/services.rs:356`) and `ProcessSpawn`
+  (`kernel/src/services.rs:344`) holder. Seeing another app's screen and
+  launching one are shell powers, so the system names them at the one
+  service that may hold them.
+- `ServiceId::Voice` holds no `MemoryHeap`
+  (`kernel/src/services.rs:502`-`511`), so the Whisper/Kokoro full-graph
+  gates cannot lift without a capability grant (see
+  `docs/WHISPER_GAP_ANALYSIS.md`).
 
 ## Gaps
 
