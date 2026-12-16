@@ -3,9 +3,22 @@
 
 //! Android Java Native Interface (JNI) Environment & Bridge
 //!
-//! Provides a safe `#![no_std]` Rust implementation of standard JNI functions
-//! allowing DEX bytecode and native C/C++ libraries (`.so`) to call each other
-//! across bounded, verified capability boundaries.
+//! Provides a safe `#![no_std]` Rust implementation of the standard JNI surface:
+//! the environment table, class and method resolution, string and array
+//! marshalling, reference frames, and native-method registration.
+//!
+//! WHAT THIS MODULE DOES NOT DO, because it is the sentence a reader would
+//! otherwise take from the line above: it does not load, relocate or execute a
+//! native C/C++ library. There is no `dlopen`, no ELF parsing and no dynamic
+//! linking anywhere in this file. `invoke_native_method` validates that a
+//! registered native entry point is a non-null, aligned address inside the user
+//! half of the address space (`is_valid_user_fn_ptr`) and hands that address back
+//! -- which is the JNI boundary check, and nothing more. Loading a `.so` is
+//! `super::bionic` (`BionicMediator`, `LoadedElf`), and executing the code it
+//! maps is the ACR application process's, not the kernel's.
+//!
+//! So "DEX bytecode and native libraries call each other" is the shape of the
+//! whole compatibility path, and this module is the marshalling half of it.
 //!
 //! Complies with standard Android JNI specification:
 //! - `JNIEnv`: Thread-local JNI interface table.
