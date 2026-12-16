@@ -812,9 +812,71 @@ fn verify_streamed_gguf_artifact_at(path: &str) -> bool {
     is_streamed_gemma4_executable(&info)
 }
 
+/// The architecture the streamed generative engine on this device runs.
+///
+/// WHY the comparison is exact and not a family match: the streamed generative
+/// path is Gemma 4's own graph, and the promotion below is the only route by
+/// which a catalogued model becomes an `admitted` generative model. A family
+/// prefix would also take `gemma-embedding*`, which are pooling models with no
+/// vocabulary projection at all, and `gemma4-assistant`, which is a drafter's
+/// own header and not a model that answers. The file-level gate that reads a
+/// file's own header is `is_streamed_gemma4_executable_against`, and it holds
+/// the same exact test for the same reason.
+const STREAMED_GENERATIVE_ARCHITECTURE: &str = "gemma4";
+
+/// Whether an architecture names an auxiliary module rather than a model that
+/// answers on its own.
+///
+/// WHY the drafter is named here instead of being left to a string comparison:
+/// the published Gemma 4 E2B checkpoint ships a multi-token-prediction drafter
+/// beside it whose own header declares `gemma4-assistant`. A drafter proposes
+/// tokens for the target to verify; it is not a model that answers a prompt.
+/// This platform has no speculative-decoding path -- there is no drafter, no
+/// propose/verify pair and no multi-token-prediction head anywhere in this
+/// service -- so there is no route by which such a module could ever be run as
+/// a generative model here. Its catalogue entry is `artifact-only` with that
+/// as its refusal reason.
+///
+/// WHY the engine does not refuse these bytes, and why that matters: every
+/// dtype the drafter file declares is decodable, and
+/// `inference::architecture_ties_output_head` answers `true` for any
+/// architecture whose name starts with `gemma`, which is what
+/// `gemma4-assistant` starts with. What keeps it out is therefore this test,
+/// the catalogue's own admission, and the catalogue's own role -- never the
+/// loader.
+///
+/// WHY this is a separate test rather than a tidy duplicate of the one above:
+/// `gemma4-assistant` != `gemma4`, so the test is never reached for any entry
+/// this gate promotes. It exists so that the exclusion is written down and
+/// tested rather than resting on the shape of a string comparison -- widen
+/// `!= STREAMED_GENERATIVE_ARCHITECTURE` below into a family match and the
+/// role check would be the only thing left holding a drafter out of the
+/// generative slot, because a catalogue that relabelled the module would
+/// satisfy the role check.
+fn is_auxiliary_drafter_architecture(architecture: &str) -> bool {
+    architecture == "gemma4-assistant"
+}
+
 /// Promotes catalogued `gemma4` generative entries marked `artifact-only` in the
 /// static catalogue to `ADMISSION_ADMITTED` when the on-device artifact is
 /// present/installed and passes streamed execution admission.
+///
+/// WHY the four refusals above the probe are in this order, and what each one
+/// is for: the catalogue's own `admission` says the platform will not run the
+/// model at all, the catalogue's own `role` says which job it is bound to, the
+/// entry's own architecture says which graph the file's bytes are, and the
+/// device's own observation says the bytes are actually here. The probe is the
+/// only measurement among them. None of them is a guard the engine can
+/// substitute for: the engine reads every dtype the drafter declares and would
+/// tie an auxiliary module to the target model's own output head, because
+/// `architecture_ties_output_head` matches the `gemma` family prefix.
+///
+/// WHY the drafter case is named in the condition and not only here:
+/// `gemma-4-e2b-mtp-drafter` is an auxiliary module, and this platform has no
+/// speculative-decoding path that would ever use it as one. The role check
+/// above already excludes it as catalogued, and `is_auxiliary_drafter_architecture`
+/// keeps the exclusion true if the architecture test is ever widened into a
+/// family match.
 fn reconcile_streamed_registry_admissions_with<F>(
     entries: &mut [catalogue::ModelEntry],
     count: usize,
@@ -827,7 +889,8 @@ where
     for entry in entries.iter_mut().take(count) {
         if entry.admission != catalogue::ADMISSION_ARTIFACT_ONLY
             || entry.role != catalogue::ROLE_GENERATIVE_TEXT
-            || entry.architecture_str() != "gemma4"
+            || entry.architecture_str() != STREAMED_GENERATIVE_ARCHITECTURE
+            || is_auxiliary_drafter_architecture(entry.architecture_str())
             || (entry.state != catalogue::STATE_INSTALLED
                 && entry.state != catalogue::STATE_PRESENT)
         {
@@ -14501,6 +14564,72 @@ mod acr_component_ipc_tests {
         assert_eq!(entries[0].admission, catalogue::ADMISSION_ADMITTED);
         assert_eq!(entries[0].refusal_reason_len, 0);
         assert_eq!(entries[1].admission, catalogue::ADMISSION_ARTIFACT_ONLY);
+
+        // WHY the drafter is relieved of its role guard as well: the entry above
+        // is refused twice -- by its `planning` role at the role check, which
+        // short-circuits before the architecture test is ever reached, and by
+        // the architecture test itself. A case that only moves its bytes to
+        // installed and its probe to `true` would prove the first and never
+        // reach the second, so the guard that has to hold when the catalogue
+        // relabels the module would be the one nobody has tested. This case
+        // takes the role away and leaves the architecture as the only
+        // remaining refusal, which is the state an editor who widens the
+        // architecture test into a family match would create on purpose.
+        let mut drafter_with_generative_role = entries[1];
+        drafter_with_generative_role.role = catalogue::ROLE_GENERATIVE_TEXT;
+        let mut role_relieved = [drafter_with_generative_role, drafter_with_generative_role];
+        assert!(!reconcile_streamed_registry_admissions_with(
+            &mut role_relieved,
+            1,
+            |_| true,
+        ));
+        assert_eq!(
+            role_relieved[0].admission,
+            catalogue::ADMISSION_ARTIFACT_ONLY,
+            "an auxiliary module must not be promoted because it says it is generative"
+        );
+        // WHY the same entry with a generative architecture is promoted: the
+        // refusal above is the module's architecture and nothing else, so a
+        // genuine generative entry of the same shape still goes through. The
+        // architecture family prefix alone would have carried the drafter.
+        let mut promoted = drafter_with_generative_role;
+        promoted.architecture[..6].copy_from_slice(STREAMED_GENERATIVE_ARCHITECTURE.as_bytes());
+        promoted.architecture_len = 6;
+        let mut arch_relieved = [promoted, promoted];
+        assert!(reconcile_streamed_registry_admissions_with(
+            &mut arch_relieved,
+            1,
+            |_| true,
+        ));
+        assert_eq!(arch_relieved[0].admission, catalogue::ADMISSION_ADMITTED);
+        // WHY the file-level gate is checked here too: the promotion gate reads the
+        // catalogue's own `architecture` field, and the engine's own streamed gate
+        // reads the header the file declares. The drafter's header declares
+        // `gemma4-assistant` (`models/registry.json`: "Its header declares
+        // gemma4-assistant because that is the auxiliary module's own
+        // architecture"), so the same exclusion has to hold on both routes, from
+        // the same exact test, or the guard would depend on which side of the
+        // comparison the bytes arrived from.
+        let drafter_architecture = b"gemma4-assistant";
+        let mut drafter_info = gguf::GgufModelInfo::empty();
+        drafter_info.architecture[..drafter_architecture.len()]
+            .copy_from_slice(drafter_architecture);
+        drafter_info.architecture_reading =
+            gguf::StringReading::Read(drafter_architecture.len());
+        assert!(!is_streamed_gemma4_executable_against(
+            &drafter_info,
+            address_budget_2gb,
+            inference::SCRATCH_BYTE_BUDGET,
+        ));
+        // WHY the generative graph is still walkable through the same gate: the
+        // exclusion is the auxiliary module's architecture and nothing else, so
+        // a genuine `gemma4` file of otherwise identical shape is not refused
+        // by it. The family prefix alone would have carried the drafter.
+        assert!(is_streamed_gemma4_executable_against(
+            &gemma4_info,
+            address_budget_2gb,
+            inference::SCRATCH_BYTE_BUDGET,
+        ));
 
         let mut rendered = [0u8; catalogue::MAX_STATE_BYTES];
         let rendered_len = catalogue::render_state(&entries, count, &mut rendered);
