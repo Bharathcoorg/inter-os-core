@@ -2761,7 +2761,7 @@ impl AcrManager {
 
     /// Resolves an explicit or implicit broadcast [`IntentRequest`] against
     /// `target_pid`'s declared `BroadcastReceiver`s, bounded to
-    /// [`MAX_RESOLVED_INTENT_RECEIVERS`] matching declarations.
+    /// `MAX_RESOLVED_INTENT_RECEIVERS` matching declarations.
     ///
     /// Explicit intents fail fast with `ComponentNotDeclared`,
     /// `ComponentDisabled`, `ComponentNotExported`, or `PermissionDenied`.

@@ -80,7 +80,7 @@ The SM8250 features a tri-cluster 1+3+4 Kryo 585 CPU arrangement:
 - **Architecture:** ARM Generic Interrupt Controller Architecture v3 (GICv3).
 - **Distributor (GICD):** Base MMIO at `0x17A0_0000` (SM8250).
 - **Redistributor (GICR):** Contiguous frame base at `0x17A6_0000`, 128 KB per core stride (RD_base + SGI_base).
-- **Status in InterOS:** InterOS Core has implemented GICv3 Distributor and Redistributor drivers in `kernel/src/arch/aarch64/gicv3.rs`, verified under QEMU `-M virt,gic-version=3`. Physical SoC bringup requires updating MMIO addresses and stride offsets from the device tree.
+- **Status in InterOS:** InterOS Core has implemented GICv3 Distributor and Redistributor drivers in `kernel-aarch64/src/gic.rs` (`Gicv3` behind `IntcDescription::Gicv3`), verified under QEMU `-M virt,gic-version=3`. Physical SoC bringup requires updating MMIO addresses and stride offsets from the device tree.
 
 ---
 
@@ -94,7 +94,7 @@ The SM8250 features a tri-cluster 1+3+4 Kryo 585 CPU arrangement:
 | **UART Debug** | Qualcomm GENI QUP | UART SE at `0x00A9_0000` | Open-source driver in Linux (`qcom_geni_serial`) | Source-only / Stub | High (No physical UART pins exposed externally) |
 | **Flash Storage** | Qualcomm UFS 3.0 Host | Samsung / Micron UFS 3.0 | UFSHCI 2.1 Standard + Qcom wrapper | NOT IMPLEMENTED | Critical (Storage unavailable without UFS driver) |
 | **Display (DPU)** | Qualcomm DPU 6.0.0 (MDSS) | Samsung 3168×1440 120Hz E3 AMOLED | Open-source driver in Linux DRM (`msm_dpu`) | NOT IMPLEMENTED (SimpleFB fallback only) | Critical (Requires DPU+DSI clock/regulator bringup) |
-| **Touchscreen** | Goodix GT9886 / Synaptics | I2C/SPI Capacitive Digitizer | Open-source vendor driver available | Experimental Stub (`touch_i2c.rs`) | High (Requires I2C bus driver + regulator) |
+| **Touchscreen** | Goodix GT9886 / Synaptics | I2C/SPI Capacitive Digitizer | Open-source vendor driver available | Experimental Stub (`kernel-aarch64/src/touch.rs`) | High (Requires I2C bus driver + regulator) |
 | **Power / PMIC** | Qualcomm PM8150 / PM8150B / PMK8002 | SPMI (System Power Management Interface) | Proprietary register map; open-source Linux SPMI driver | NOT IMPLEMENTED | Critical (Device will freeze/reset without SPMI regulator management) |
 | **USB / OTG** | Synopsys DesignWare DWC3 | Type-C USB 3.1 Gen 1 + DisplayPort Alt | Open-source driver in Linux (`dwc3-qcom`) | NOT IMPLEMENTED | Medium (Fastboot tethering requires USB) |
 | **Audio** | Qualcomm WCD9380 / WCD9385 Codec | Qualcomm SoundWire + aDSP | Proprietary DSP firmware (`adsp.mbn`) | NOT IMPLEMENTED | Low (Deferred; non-critical for initial boot) |
@@ -158,14 +158,14 @@ In order to claim any progress beyond this architecture study, future engineerin
 
 | Component / Subsystem | Verification Level | Real Hardware Silicon Evidence? | QEMU / Emulator Evidence? | Current Kernel Gap / Implementation Status |
 | :--- | :--- | :--- | :--- | :--- |
-| **AArch64 EL1 Exception Entry** | `QEMU VERIFIED` | NO (Physical hardware deferred) | YES (`qemu-system-aarch64 -M virt`) | Functional in QEMU; SM8250 requires `entry.S` EL2->EL1 drop stub. |
-| **ARM GICv3 (GICD & GICR)** | `QEMU VERIFIED` | NO | YES (`-M virt,gic-version=3`) | Implemented in `kernel/src/arch/aarch64/gicv3.rs`; needs SM8250 base addresses (`0x17A00000`). |
+| **AArch64 EL1 Exception Entry** | `QEMU VERIFIED` | NO (Physical hardware deferred) | YES (`qemu-system-aarch64 -M virt`) | Functional in QEMU; SM8250 requires an EL2->EL1 drop stub in `kernel-aarch64/src/entry.rs`. |
+| **ARM GICv3 (GICD & GICR)** | `QEMU VERIFIED` | NO | YES (`-M virt,gic-version=3`) | Implemented in `kernel-aarch64/src/gic.rs`; needs SM8250 base addresses (`0x17A00000`). |
 | **ARM Generic Timer (CNTV)** | `QEMU VERIFIED` | NO | YES | Functional via standard ARMv8 architectural MSR/MRS registers. |
 | **SimpleFB Display Scanout** | `SOURCE-ONLY` | NO | YES (Simulated in QEMU virt) | Framebuffer address must be extracted dynamically from ABL device tree. |
 | **Qualcomm GENI UART** | `SOURCE-ONLY` | NO | NO | Stub only; retail phone lacks exposed physical UART header. |
 | **Qualcomm UFS 3.0 Storage** | `NOT IMPLEMENTED` | NO | NO | Block storage requires RAM boot (`fastboot boot`) to bypass UFS. |
 | **Qualcomm SPMI / PMIC** | `NOT IMPLEMENTED` | NO | NO | Power rail regulation relies on bootloader state inheritance. |
-| **OnePlus 8 Pro Touch (GT9886)** | `SOURCE-ONLY / STUB` | NO | NO | Experimental I2C stub in `touch_i2c.rs`; physical I2C bus unmapped. |
+| **OnePlus 8 Pro Touch (GT9886)** | `SOURCE-ONLY / STUB` | NO | NO | Experimental I2C stub in `kernel-aarch64/src/touch.rs`; physical I2C bus unmapped. |
 | **Snapdragon X55 5G Modem** | `NOT IMPLEMENTED` | NO | NO | Modem subsystem strictly deferred; non-essential for OS boot. |
 | **Adreno 650 3D GPU** | `NOT IMPLEMENTED` | NO | NO | Software DRM/KMS blitter used; hardware GPU acceleration deferred. |
 

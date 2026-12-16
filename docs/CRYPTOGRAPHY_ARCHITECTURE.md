@@ -476,8 +476,8 @@ boot. The three kinds this section is about are:
   shared kind does not lose it. A kind-9 record that is the update publisher
   trust store is not a floor and is not an error.
 
-`kernel/src/storage/persistent.rs` declares `JOURNAL_MAX_KIND: u8 = 12` and
-`EXTENSION_SLOT_COUNT: u32 = 8`, and every existing record keeps its
+`kernel/src/storage/persistent.rs` declares `JOURNAL_MAX_KIND: u8 = 13` and
+`EXTENSION_SLOT_COUNT: u32 = 10`, and every existing record keeps its
 historical sector address: the new kinds take the extension slots below the
 primary region rather than moving anything that was already there.
 

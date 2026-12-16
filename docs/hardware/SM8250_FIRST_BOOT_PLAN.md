@@ -148,7 +148,7 @@ To guarantee visibility without hardware modification, the Phase 1 design specif
 | Driver / Subsystem | Target Silicon Component | Repository File | Evidence Class |
 | :--- | :--- | :--- | :--- |
 | **Entry Stub** | EL2/EL3 -> EL1 Drop, Stack, DTB (`x0`) | `kernel-aarch64/src/entry.rs` | `QEMU-verified` (QEMU `virt`; not hardware-verified on SM8250) |
-| **GICv3 Core** | Qualcomm GIC-600 (`0x17A0_0000`, `0x17A6_0000`) | `kernel-aarch64/src/gic.rs` | `QEMU-verified` (GICv2); `source-only` (GICv3 FDT detection); `not implemented` (GICv3 ICC driver) |
+| **GICv3 Core** | Qualcomm GIC-600 (`0x17A0_0000`, `0x17A6_0000`) | `kernel-aarch64/src/gic.rs` | `QEMU-verified` (GICv2 and the GICv3 controller under `-M virt,gic-version=3`); `source-only` (GICv3 FDT detection, ICC `init_cpu_interface`, `ICC_SGI1R_EL1` SGI routing); **not hardware-verified** on GIC-600 |
 | **Generic Timer** | System Counter (`CNTFRQ_EL0`, `CNTV_CTL_EL0`, `CNTV_TVAL_EL0`) | `kernel-aarch64/src/timer.rs` | `QEMU-verified` (defaults to `62_500_000`, reads `CNTFRQ_EL0`; SM8250 19.2 MHz not hardware-verified) |
 | **PL011 UART** | QEMU `virt` PL011 (`DEFAULT_PL011_BASE = 0x09000000`) | `kernel-aarch64/src/uart.rs` | `QEMU-verified` (PL011 & Allwinner 16550A only) |
 | **SimpleFB Console** | Inherited Linear Framebuffer | `kernel-aarch64/src/display.rs` | `source-only` (DTB-driven SimpleFB; not hardware-verified on SM8250) |

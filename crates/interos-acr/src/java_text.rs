@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath B R <https://github.com/Bharathcoorg>
 
 //! `java.text.DecimalFormat`, `java.text.DecimalFormatSymbols`, and `Locale`
-//! formatting state & helpers for [`DalvikVmState`](crate::runtime::DalvikVmState).
+//! formatting state & helpers for [`DalvikVmState`].
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;

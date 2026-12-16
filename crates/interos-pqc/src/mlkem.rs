@@ -5,7 +5,7 @@
 //!
 //! # Cryptographic Primitives (FIPS 203 §4.1)
 //!
-//! * `G(c)` = `SHA3-512(c)` (64-byte output, implemented via Keccak-f[1600] below)
+//! * `G(c)` = `SHA3-512(c)` (64-byte output, implemented via Keccak-f\[1600\] below)
 //! * `H(s)` = `SHA3-256(s)` (32-byte output, from `crate::sha3::Sha3_256`)
 //! * `J(s)` = `SHAKE256(s, 256)` (32-byte output, from `crate::sha3::Shake256`)
 //! * `PRF_eta(s, b)` = `SHAKE256(s || b, 8 * 64 * eta)` (from `crate::sha3::Shake256`)

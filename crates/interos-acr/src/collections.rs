@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath B R <https://github.com/Bharathcoorg>
 
 //! Java collection key representation and `HashMap` key resolution helpers
-//! for [`DalvikVmState`](crate::runtime::DalvikVmState).
+//! for [`DalvikVmState`].
 
 use alloc::string::String;
 use alloc::vec::Vec;

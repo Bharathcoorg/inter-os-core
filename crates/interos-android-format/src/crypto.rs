@@ -838,7 +838,7 @@ pub fn parse_der_element(slice: &[u8]) -> Option<(u8, &[u8], usize)> {
 
 /// Extracts the raw SubjectPublicKeyInfo (SPKI) DER slice from an X.509 DER certificate.
 /// In RFC 5280, a Certificate is a SEQUENCE of TBSCertificate, signatureAlgorithm, signatureValue.
-/// Inside TBSCertificate, field 6 (or 5 if version [0] is absent) is SubjectPublicKeyInfo.
+/// Inside TBSCertificate, field 6 (or 5 if version \[0\] is absent) is SubjectPublicKeyInfo.
 pub fn extract_spki_from_certificate(cert_der: &[u8]) -> Option<&[u8]> {
     let (tag, cert_body, _) = parse_der_element(cert_der)?;
     if tag != 0x30 {

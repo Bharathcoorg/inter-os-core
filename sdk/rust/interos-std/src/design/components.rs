@@ -469,7 +469,7 @@ const LIST_LABEL_MAX: usize = 96;
 /// belongs to the list is a divider that the last row also draws, and the last
 /// row of a list is the one that shows the edge of the list.
 ///
-/// WHY each column is measured before its label is drawn: [`draw_label`] inks
+/// WHY each column is measured before its label is drawn: `draw_label` inks
 /// the run it is handed and nothing clips it to the row, so a title longer than
 /// the row used to run under the trailing value, and a trailing value wider
 /// than the row was moved to the title's own x and painted straight over it.

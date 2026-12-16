@@ -13,7 +13,7 @@ In accordance with the [Platform Reality Contract](PLATFORM_REALITY_CONTRACT.md)
 
 | Subsystem | Driver / Architecture Layer | Implementation State | Verification State | Operational Reality |
 | :--- | :--- | :--- | :--- | :--- |
-| **CPU Privilege** | AArch64 EL1 (Supervisor) / EL0 (User) | Present | **QEMU-verified** | Configured in `entry.S` & `exceptions.rs` |
+| **CPU Privilege** | AArch64 EL1 (Supervisor) / EL0 (User) | Present | **QEMU-verified** | Configured in `kernel-aarch64/src/entry.rs` & `exceptions.rs` |
 | **MMU / Paging** | Split tables (`TTBR0_EL1` / `TTBR1_EL1`) | Present | **QEMU-verified** | 39-bit VA space, `TCR_EL1`, `MAIR_EL1`, `SCTLR_EL1` |
 | **Interrupts** | ARM GICv2 (Distributor & CPU Interface) | Present | **QEMU-verified** | Probed via Device Tree (FDT) |
 | **Timer** | ARM Generic Timer (`CNTV_CTL_EL0`) | Present | **QEMU-verified** | Programmed via `CNTFRQ_EL0` (100 Hz scheduling) |
