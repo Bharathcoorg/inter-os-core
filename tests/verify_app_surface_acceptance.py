@@ -25,17 +25,17 @@ An application that drew nothing is reported as what it did -- the refusal line
 it printed, when it printed one -- and the run fails. A refusal is a finding to
 fix, not a test to pass.
 
-KNOWN FAILURE AS OF THIS WRITING, and what it is not: the eleventh application
-fails, and so does every one after it, because the kernel's jetsam path wedges.
-Ten applications each allocate one 720x1440 surface and going home backgrounds an
-application rather than exiting it, so the eleventh allocation exhausts the 48 MiB
-surface budget and `sys_surface_create` retires the longest-backgrounded task to
-pay for itself. It posts its notification and then stops: no surface is reclaimed,
-no second retirement is attempted, the application logs nothing further, and the
-guest emits only `[KERNEL TICK HEARTBEAT]` for the rest of the run -- interrupts
-still fire and no task is ever scheduled again, which is what a scheduler lock
-held forever looks like. This is a platform defect, not an application one, and
-the ten applications that pass are the evidence the harness is worth having.
+WHAT IT FOUND, and why it is kept: the first honest run of this harness reported
+ten of fifteen, and the cause was a kernel wedge rather than eleven broken
+applications. `sys_surface_create`'s jetsam path took the scheduler twice in one
+`if let`/`else if` chain -- a guard created in an `if let` condition lives to the
+end of the chain on this crate's edition, and `crate::sync::Mutex` wraps a
+`spin::Mutex`, which is not reentrant -- so under surface-memory pressure the
+device retired a background task, posted its notice, and then spun on a lock it
+already held. The guest emitted nothing but kernel tick heartbeats for the rest of
+the run. Two further findings came from the same evidence: Gallery released no
+surface on the way out, and Agent Manager painted its first frame without ever
+saying so, while all fourteen of its siblings did.
 """
 
 import os

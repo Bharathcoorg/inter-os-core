@@ -6592,6 +6592,15 @@ pub extern "C" fn _start() -> ! {
     refresh_clock(&mut app);
     repaint(surface, &app);
     let _ = std::surface_flip();
+    // WHY this line was missing and the other fourteen applications have it: the
+    // marker below sits inside the event loop, gated on `dirty == Dirty::All`, so
+    // the first frame this application paints on launch never announced itself. A
+    // reader of the console could not tell "this application has drawn its first
+    // frame" from "this application has drawn nothing yet", and the acceptance
+    // harness -- which measures the pixels as well as the log -- reported the
+    // application as absent while the framebuffer was 99.75% different from the
+    // desktop it replaced.
+    std::log("[AGENT_MGR] Frame presented to scanout.").ok();
 
     loop {
         // WHY on every wake and not once at launch: the person changes the text
