@@ -381,10 +381,10 @@ does not mint them to that application.
 | `settings_get` | `fs.read`, `fs.write` | `apps/gallery/src/main.rs:872` |
 | `log` | `serial.output` | `apps/gallery/src/main.rs:977` |
 | `settings_set` | `fs.write` | `apps/gallery/src/main.rs:2093` |
-| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/gallery/src/main.rs:6090` |
-| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/gallery/src/main.rs:6100` |
-| `event_poll` | `event.poll` | `apps/gallery/src/main.rs:6107` |
-| `input_event_poll` | `event.poll` | `apps/gallery/src/main.rs:6221` |
+| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/gallery/src/main.rs:6098` |
+| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/gallery/src/main.rs:6119` |
+| `event_poll` | `event.poll` | `apps/gallery/src/main.rs:6126` |
+| `input_event_poll` | `event.poll` | `apps/gallery/src/main.rs:6240` |
 
 **Declared but not exercised**: `CAP_CONTENT_INDEX`, `CAP_CONTENT_INTENT`
 
