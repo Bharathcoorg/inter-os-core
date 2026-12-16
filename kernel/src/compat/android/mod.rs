@@ -11,8 +11,13 @@
 //!
 //! It is not a full Android framework/ART port, and the bounded interpreter itself
 //! lives in `crates/interos-acr` where the Ring-3 application process runs
-//! (`userspace/system-service`: `run_acr` / `run_acr_app_runtime`). This module does
-//! not execute Dalvik bytecode itself.
+//! (`userspace/system-service`: `run_acr` / `run_acr_app_runtime`).
+//! This module does not yet provide a separate Ring-3 Android app process: the
+//! Android application's opcode subset is interpreted by one ACR service, and what
+//! this module adds on the kernel side is the isolation and the capability checks
+//! that service's process runs under -- not a second, independent Android process
+//! per application.
+//! This module does not execute Dalvik bytecode itself.
 pub use interos_android_shared;
 pub mod apk;
 pub mod binder;

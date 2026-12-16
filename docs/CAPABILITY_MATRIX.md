@@ -167,8 +167,8 @@ does not mint them to that application.
 | `package_uninstall` | `fs.write` | `apps/agent_manager/src/main.rs:2582` |
 | `surface_create` | `framebuffer.direct`, `surface.create` | `apps/agent_manager/src/main.rs:6581` |
 | `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/agent_manager/src/main.rs:6594` |
-| `input_event_poll` | `event.poll` | `apps/agent_manager/src/main.rs:6625` |
-| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/agent_manager/src/main.rs:6691` |
+| `input_event_poll` | `event.poll` | `apps/agent_manager/src/main.rs:6634` |
+| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/agent_manager/src/main.rs:6682` |
 
 **Declared but not exercised**: `CAP_CONTENT_INDEX`
 
