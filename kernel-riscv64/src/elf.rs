@@ -5,7 +5,8 @@
 //!
 //! Parses 64-bit ELF executables (ET_EXEC), verifies architecture (EM_RISCV = 0xF3),
 //! dynamically allocates Sv39 user pages, enforces W^X permissions,
-//! configures 64 KiB stack with an unmapped guard page, and returns entry point.
+//! configures a 256 KiB (64-page) stack with an unmapped guard page, and returns
+//! entry point.
 
 use crate::mmu::{PAGE_SIZE, UserAddressSpace, allocate_frame, recycle_frame};
 

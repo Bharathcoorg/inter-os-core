@@ -358,7 +358,7 @@ impl Point {
         }
     }
 
-    /// Scalar multiplication by a 256-bit scalar: R = [scalar] self.
+    /// Scalar multiplication by a 256-bit scalar: R = \\[scalar\\] self.
     pub fn scalar_mul(&self, scalar: &[u8; 32]) -> Point {
         let mut r = Point::identity();
         for bit_idx in (0..256).rev() {

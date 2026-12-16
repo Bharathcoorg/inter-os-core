@@ -14,12 +14,21 @@
 //! every device that image ever boots, and that private key is exactly what an
 //! attacker wants.
 //!
-//! WHY the store lives in RAM and not in the storage journal: every journal kind
-//! from 1 to 10 is already allocated, and claiming an eleventh would move the
-//! on-disk slot layout that the filesystem derives its tail reservation from --
-//! a format change to every data disk, for a record that is a few hundred bytes.
-//! The cost falls the safe way: a reboot withdraws the anchor, the browser
-//! returns to refusing every chain, and one console line puts it back.
+//! WHY the store lives in RAM and not in the storage journal: this reasoning was
+//! rewritten once and it is worth knowing why. The old version said every journal
+//! kind from 1 to 10 was already allocated and that claiming an eleventh would
+//! move the on-disk slot layout the filesystem derives its tail reservation from.
+//! Both halves stopped being true. `JOURNAL_MAX_KIND` is 13, the extension region's
+//! pairs are pinned to fixed distances from the top of the journal so that adding
+//! a kind never moves an existing record, and `storage::persistent` says as much
+//! in its own words. The layout-freezing argument that used to close this question
+//! no longer closes it.
+//!
+//! What is left is a cost question, and it still falls the safe way: an anchor is
+//! a few hundred bytes, persisting it is a journal record that no other
+//! subsystem wants, and the failure mode of not persisting it is a reboot that
+//! withdraws the anchor -- the browser returns to refusing every chain, which is
+//! the state it boots in anyway, and one console line puts it back.
 //!
 //! WHY installing an anchor grants nothing by itself: the anchor only takes part
 //! in the checks the client already performs -- the signature over each chain

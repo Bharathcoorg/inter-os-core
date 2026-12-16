@@ -2196,8 +2196,8 @@ pub mod cap_type {
     /// WHY this is not `SYSTEM_CONTROL`: emitting samples is an output side
     /// effect, not power, telephony or device policy, so a media player can
     /// hold exactly this authority. The stream calls take the capability's
-    /// generation-counted handle, which [`capability_handle`] resolves from
-    /// the caller's own table.
+    /// generation-counted handle, which [`capability_handle`](crate::capability_handle)
+    /// resolves from the caller's own table.
     pub const AUDIO_STREAM: u64 = 28;
     pub const MEMORY_HEAP: u64 = 29;
     pub const PROCESS_THREADS: u64 = 30;
@@ -2218,7 +2218,8 @@ pub mod cap_type {
     /// WHY this is not `SYSTEM_CONTROL`: an update replaces the image every
     /// process on the device is running from, so its authority is distinct from
     /// power, clock, crypto and device policy. The Ring-3 update agent resolves
-    /// this capability from the caller's own table with [`capability_handle`]
+    /// this capability from the caller's own table with
+    /// [`capability_handle`](crate::capability_handle)
     /// and refuses every mutating verb when it is absent.
     pub const OTA_MANAGEMENT: u64 = 43;
     /// Kernel-only authority to publish, replace, and revoke model artifacts.

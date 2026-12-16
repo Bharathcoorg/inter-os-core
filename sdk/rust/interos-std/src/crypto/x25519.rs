@@ -17,7 +17,7 @@ pub const BASE_POINT: [u8; 32] = [
 ];
 
 /// Field element in GF(2^255 - 19) represented by 5 limbs of 51 bits.
-/// Value = sum_{i=0..4} limb[i] * 2^(51 * i).
+/// Value = sum_{i=0..4} limb\\[i\\] * 2^(51 * i).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fe(pub [u64; 5]);
 

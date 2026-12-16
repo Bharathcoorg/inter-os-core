@@ -10,10 +10,16 @@
 //!   LBA 2048    metadata copy A   (one sector: state + generation + digest)
 //!   LBA 2049    metadata copy B   (one sector: state + generation + digest)
 //!   LBA 2050    slot A header     (one sector: image length + image digest)
-//!   LBA 2051..  slot A image      (up to 32768 sectors = 16 MiB)
-//!   LBA 34819   slot B header
-//!   LBA 34820.. slot B image      (up to 32768 sectors = 16 MiB)
+//!   LBA 2051..  slot A image      (up to 49152 sectors = 24 MiB)
+//!   LBA 51203   slot B header
+//!   LBA 51204.. slot B image      (up to 49152 sectors = 24 MiB)
 //! ```
+//!
+//! WHY THESE NUMBERS ARE THE ONES `X86_PHONE_OTA_SLOT_SECTORS` PRODUCES, and not
+//! a table somebody remembers: slot B's header sits at 2050 + 1 + 49152 = 51203,
+//! which is what `Layout::at` computes. The table carried 32768 sectors / 16 MiB
+//! and LBA 34819 for years after the constant became `48 * 1024`, and every number
+//! in it was wrong while the code around it was right.
 //!
 //! The same shape holds at any other base or slot size -- `Layout::at` is the
 //! only place the numbers are computed -- but the numbers themselves are named

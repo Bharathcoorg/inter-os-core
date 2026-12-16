@@ -510,7 +510,7 @@ impl DisplayMetrics {
 /// WHY a palette and not the interface: this module says which colours the
 /// platform has. It does not say which one a card is filled with, which one a
 /// caption is inked in, or which one marks the selected tab -- that is
-/// [`super::theme`]'s job, and an interface asks the theme for a role.
+/// [`theme`](theme)'s job, and an interface asks the theme for a role.
 ///
 /// WHY the light and dark halves are one module: they are the same palette
 /// read against two surfaces, so a colour that has no dark counterpart is a gap

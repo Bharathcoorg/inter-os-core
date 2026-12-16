@@ -36,7 +36,7 @@ pub const SLOT_SECTORS: u32 = 128;
 const SLOT_COUNT: u32 = 16;
 /// Slots below the primary region, for kinds whose number is above 8.
 ///
-/// WHY it grew from four to eight: the update publisher trust store and the
+/// WHY it grew past the original four: the update publisher trust store and the
 /// verified-boot rollback floor both claimed journal kind 9, so whichever of
 /// them was written last hid the other at the next boot. The trust store now
 /// keeps kind 9 to itself, the floor moves to kind 12, and the post-quantum

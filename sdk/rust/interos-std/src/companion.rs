@@ -2273,8 +2273,8 @@ impl CompanionState {
     /// [4..6]: COMPANION_FORMAT_VERSION (1)
     /// [6..14]: generation (u64 LE)
     /// [14..18]: user_binding (u32 LE)
-    /// [18]: LearningMode
-    /// [19]: privacy_flags
+    /// \[18]: LearningMode
+    /// \[19]: privacy_flags
     /// [20..22]: record_count (u16 LE)
     /// [22..24]: record_type_mask (u16 LE)
     /// [24..28]: record_length (u32 LE)
