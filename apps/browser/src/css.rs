@@ -24,7 +24,11 @@
 //! WHAT IS STILL NOT IMPLEMENTED ANYWHERE: floats, gradients, shadows,
 //! transforms, animations, and the rest of the flex and grid property families
 //! (`flex-basis`, `flex-grow`, `flex-shrink`, `flex-wrap`). Those are ignored,
-//! never approximated.
+//! never approximated -- and the same rule covers a value of a property that
+//! *is* implemented but written in a form the engine does not read: a
+//! `grid-template-columns` whose track list cannot be counted and a length in
+//! a unit nobody converts are refused and dropped, never rounded into a
+//! number. A declaration either moves a pixel or it moves none.
 //!
 //! The parser is deliberately bounded: rule count, selector length,
 //! declaration length and the scanned byte count all have caps, and a
@@ -1116,7 +1120,15 @@ fn is_supported_box_decl(prop: &[u8], val: &[u8]) -> bool {
     } else if eq_ignore_ascii(prop, b"line-height") {
         has_num(val) || eq_ignore_ascii(val, b"normal")
     } else if eq_ignore_ascii(prop, b"grid-template-columns") {
-        !trim(val).is_empty()
+        // WHY the layout engine is asked rather than a value list written out
+        // here: a grid's column count comes from a parser
+        // (`layout::style::grid_template_columns`), not from a fixed set of
+        // keywords, and the question this function answers is whether the
+        // engine can read the value. A rule whose track list it refuses
+        // (`repeat(auto-fill, ...)`, `none`, `subgrid`) would otherwise be
+        // kept in the rule budget while changing no pixel -- exactly the
+        // overstatement this function exists to prevent.
+        crate::layout::style::grid_template_columns(val).is_some()
     } else if eq_ignore_ascii(prop, b"text-align") {
         eq_ignore_ascii(val, b"left") || eq_ignore_ascii(val, b"center") || eq_ignore_ascii(val, b"right")
     } else if eq_ignore_ascii(prop, b"list-style-type") || eq_ignore_ascii(prop, b"list-style") {
@@ -2137,5 +2149,55 @@ a{color:#0969da;text-decoration:underline}h1{font-size:large;margin-top:24px}";
         assert_eq!(&css[..written], b".row{display:flex;gap:8px}.hide{display:none}");
         let sheet = parse_stylesheet(&css[..written], TokenStore::NONE);
         assert_eq!(sheet.len, 2);
+    }
+
+    /// A grid rule whose track list the layout engine cannot read is not
+    /// worth its bytes: it would be kept in the ninety-six-rule budget and
+    /// then change no pixel, because the engine refuses the value.
+    #[test]
+    fn keep_readable_rules_drops_a_track_list_the_engine_cannot_read() {
+        // WHY the rule carries only the track list: any other declaration it
+        // can read (`display`) would keep it on its own, and the question
+        // this test asks is what the track list alone is worth.
+        let mut css = *b".grid{grid-template-columns:repeat(auto-fill,minmax(120px,1fr))}.cols{grid-template-columns:repeat(3,1fr)}";
+        let (written, kept) =
+            keep_readable_rules(&mut css, MAX_RULES, TokenStore::NONE, NameSet::NONE);
+        assert_eq!(kept, 1);
+        assert_eq!(
+            &css[..written],
+            b".cols{grid-template-columns:repeat(3,1fr)}"
+        );
+    }
+
+    /// The keeper's answer and the layout engine's now agree on the same
+    /// value: a track list it can read is kept, one it cannot is not.
+    #[test]
+    fn the_keeper_and_the_engine_agree_on_a_grid_track_list() {
+        assert!(has_box_declaration(
+            b"grid-template-columns: repeat(3, 1fr)",
+            TokenStore::NONE
+        ));
+        assert!(has_box_declaration(
+            b"grid-template-columns: 1fr 1fr",
+            TokenStore::NONE
+        ));
+        assert!(has_box_declaration(
+            b"grid-template-columns: minmax(120px, 1fr)",
+            TokenStore::NONE
+        ));
+        // `none` and `subgrid` name a track list the engine does not build,
+        // and an unparseable `auto-fill` is not two columns.
+        assert!(!has_box_declaration(
+            b"grid-template-columns: none",
+            TokenStore::NONE
+        ));
+        assert!(!has_box_declaration(
+            b"grid-template-columns: subgrid",
+            TokenStore::NONE
+        ));
+        assert!(!has_box_declaration(
+            b"grid-template-columns: repeat(auto-fill, minmax(120px, 1fr))",
+            TokenStore::NONE
+        ));
     }
 }

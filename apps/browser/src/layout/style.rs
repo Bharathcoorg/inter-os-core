@@ -24,6 +24,21 @@
 //! `white-space`. The result stands on its own: this module decides what it can
 //! apply, and `crate::css` decides what the reader's linear column can.
 //!
+//! WHAT A VALUE MUST LOOK LIKE TO BE READ: a length is read only as a bare
+//! number or a `px` suffix (`parse_css_length`), and a
+//! `grid-template-columns` value only as a `repeat(<n>, ...)` whose `n` is a
+//! plain number or as a list of track sizings (`grid_template_columns`).
+//! Anything else is refused, not guessed at -- a percentage or a unit nobody
+//! converts (`width: 50%` was fifty pixels before this rule), a
+//! `repeat(auto-fill, ...)`, a `none`, a `subgrid` -- and the declaration
+//! leaves the default in place rather than inventing a number of pixels or a
+//! number of columns the page never asked for. That is the rule
+//! `crate::css`'s reader has always followed (`parse_length` refuses the very
+//! same suffix); this layer used to read past it. `line-height` is the one
+//! value that is not a length: its unitless form is a ratio in thousandths
+//! (`parse_css_milli`), and a unit written on that ratio is refused for the
+//! same reason -- the bare `1.5` keeps working.
+//!
 //! A property neither layer implements is recorded as unsupported when the
 //! declaration is inline (`record_unsupported`), and silently ignored when it
 //! arrives in a stylesheet rule -- see the note on that asymmetry below.
@@ -905,8 +920,12 @@ fn apply_single_declaration(
             style.record_unsupported(prop);
         }
     } else if prop.eq_ignore_ascii_case(b"grid-template-columns") {
-        if let Some(cols) = parse_grid_template_columns(val) {
+        if let Some(cols) = grid_template_columns(val) {
             style.grid_columns = cols;
+        } else if record_unsupported {
+            // A track list this engine cannot read is reported, not counted:
+            // the element keeps the column count it already had.
+            style.record_unsupported(prop);
         }
     } else if prop.eq_ignore_ascii_case(b"width") {
         if let Some(n) = parse_css_length(val) {
@@ -1106,48 +1125,131 @@ fn is_known_css_property(prop: &[u8]) -> bool {
         || prop.eq_ignore_ascii_case(b"grid-gap")
 }
 
-fn parse_grid_template_columns(val: &[u8]) -> Option<u8> {
+/// Reads the number of columns a `grid-template-columns` value gives this
+/// engine, or `None` when it cannot read one.
+///
+/// Two forms are read: a whole value of `repeat(<n>, ...)` whose `n` is a
+/// plain number, and a whitespace-separated list of track sizings. Anything
+/// else is refused rather than counted -- a `repeat(auto-fill, ...)` names a
+/// count the container's width decides, `none` and `subgrid` name a track
+/// list this engine does not build, and a `repeat` mixed into a list with
+/// other tracks is a count it does not compute. A refused value leaves the
+/// element at its default column count; the declaration is recorded as
+/// unsupported when it arrived inline.
+///
+/// WHY the tracks are counted at the top level: whitespace inside a
+/// `minmax(120px, 1fr)` separates that function's two arguments, and counting
+/// them as two tracks would answer two for a list of one.
+pub fn grid_template_columns(val: &[u8]) -> Option<u8> {
     let val = trim_ascii(val);
     if val.is_empty() {
         return None;
     }
     if val.len() >= 7 && val[..7].eq_ignore_ascii_case(b"repeat(") {
-        let inner = &val[7..];
-        if let Some(comma_pos) = inner.iter().position(|&b| b == b',') {
-            let count_str = trim_ascii(&inner[..comma_pos]);
-            let mut num = 0u8;
-            for &b in count_str {
-                if b.is_ascii_digit() {
-                    num = num.saturating_mul(10).saturating_add(b - b'0');
-                } else {
+        // A `repeat(` is read only as the whole value: find the parenthesis
+        // that closes the one after the name and refuse anything written
+        // after it, so a list that mixes a repeat with other tracks is not
+        // answered with the repeat's count alone.
+        let mut depth = 0usize;
+        let mut close = None;
+        for (index, &b) in val[6..].iter().enumerate() {
+            if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(6 + index);
                     break;
                 }
             }
-            if num > 0 {
-                return Some(num.min(16));
-            }
         }
-    }
-    let mut count = 0u8;
-    let mut in_token = false;
-    for &b in val {
-        if b == b' ' || b == b'\t' {
-            if in_token {
-                count = count.saturating_add(1);
-                in_token = false;
-            }
-        } else {
-            in_token = true;
+        let close = close?;
+        if !trim_ascii(&val[close + 1..]).is_empty() {
+            return None;
         }
+        let inner = &val[7..close];
+        let comma = inner.iter().position(|&b| b == b',')?;
+        let count_str = trim_ascii(&inner[..comma]);
+        let tracks = trim_ascii(&inner[comma + 1..]);
+        if tracks.is_empty() {
+            return None;
+        }
+        let mut num: u8 = 0;
+        for &b in count_str {
+            if !b.is_ascii_digit() {
+                // `auto-fill` and `auto-fit` are counts the container's width
+                // decides; this engine does not compute them, so it does not
+                // count them either.
+                return None;
+            }
+            num = num.saturating_mul(10).saturating_add(b - b'0');
+        }
+        if num == 0 {
+            return None;
+        }
+        return Some(num.min(16));
     }
-    if in_token {
+    let mut count: u8 = 0;
+    let mut at = 0usize;
+    while at < val.len() {
+        while at < val.len() && val[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        if at >= val.len() {
+            break;
+        }
+        let start = at;
+        let mut depth = 0usize;
+        while at < val.len() && (depth > 0 || !val[at].is_ascii_whitespace()) {
+            if val[at] == b'(' {
+                depth += 1;
+            } else if val[at] == b')' {
+                depth = depth.saturating_sub(1);
+            }
+            at += 1;
+        }
+        if !is_grid_track(&val[start..at]) {
+            return None;
+        }
         count = count.saturating_add(1);
     }
-    if count > 0 {
-        Some(count.min(16))
-    } else {
-        None
+    if count == 0 {
+        return None;
     }
+    Some(count.min(16))
+}
+
+/// Whether one whitespace-separated token of a `grid-template-columns` value
+/// is a track sizing this engine can count.
+///
+/// A bare keyword is not: `none`, `subgrid` and the global keywords name a
+/// track list rather than a track, and counting them as one column would
+/// invent a grid the page never asked for. A token that opens a function is
+/// counted only for a function this engine reads, so a nested `repeat(...)`
+/// is refused instead of being counted as the single track it looks like.
+fn is_grid_track(token: &[u8]) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    if token[0].is_ascii_digit()
+        || ((token[0] == b'-' || token[0] == b'+') && token.len() > 1 && token[1].is_ascii_digit())
+    {
+        // A length or a flex factor: `1fr`, `120px`, `0`, `50%`. The count
+        // counts tracks and not sizes, so a unit this engine does not convert
+        // still names one track.
+        return true;
+    }
+    if token.eq_ignore_ascii_case(b"auto")
+        || token.eq_ignore_ascii_case(b"min-content")
+        || token.eq_ignore_ascii_case(b"max-content")
+    {
+        return true;
+    }
+    if let Some(open) = token.iter().position(|&b| b == b'(') {
+        let head = &token[..open];
+        return head.eq_ignore_ascii_case(b"minmax") || head.eq_ignore_ascii_case(b"fit-content");
+    }
+    false
 }
 
 fn ends_with_ignore_ascii_case(haystack: &[u8], suffix: &[u8]) -> bool {
@@ -1155,6 +1257,13 @@ fn ends_with_ignore_ascii_case(haystack: &[u8], suffix: &[u8]) -> bool {
         && haystack[haystack.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
 }
 
+/// Reads a unitless multiplier in thousandths: `1.5` is 1500.
+///
+/// The value is a ratio, not a length, so it carries no unit. A unit written
+/// on it (`1.5rem`) is refused rather than read as the bare ratio: applying a
+/// length the engine never converted as though the page had written a
+/// multiplier is a guess, and it is the same guess `parse_css_length` now
+/// refuses everywhere else.
 fn parse_css_milli(val: &[u8]) -> Option<u16> {
     let val = trim_ascii(val);
     if val.is_empty() || val[0] == b'-' {
@@ -1165,7 +1274,9 @@ fn parse_css_milli(val: &[u8]) -> Option<u16> {
     let mut frac_scale: u32 = 1;
     let mut seen_dot = false;
     let mut any = false;
-    for &b in val {
+    let mut at = 0usize;
+    while at < val.len() {
+        let b = val[at];
         if b.is_ascii_digit() {
             any = true;
             if seen_dot {
@@ -1176,13 +1287,19 @@ fn parse_css_milli(val: &[u8]) -> Option<u16> {
             } else {
                 whole = whole.saturating_mul(10).saturating_add((b - b'0') as u32);
             }
+            at += 1;
         } else if b == b'.' && !seen_dot {
             seen_dot = true;
+            at += 1;
         } else {
             break;
         }
     }
     if !any {
+        return None;
+    }
+    // The ratio is unitless, so nothing may follow the number.
+    if at < val.len() {
         return None;
     }
     let milli = whole
@@ -1269,6 +1386,18 @@ fn apply_box_shorthand(
     }
 }
 
+/// Reads a length in the two forms this engine converts: a bare number and a
+/// `px` suffix.
+///
+/// A percentage, or a unit this engine does not convert (`em`, `rem`, `vw`,
+/// `vh`), is refused rather than guessed at: `width: 50%` is not fifty
+/// pixels, and a layout layer that dropped the unit and kept the digits would
+/// lay the page out in numbers nobody converted. `crate::css`'s own reader
+/// (`parse_length`) has always refused the same suffix; this layer now does
+/// too, so the two agree on what a length is.
+///
+/// `line-height` is the one property whose value is not a length at all: its
+/// unitless form is a ratio, read by [`parse_css_milli`].
 fn parse_css_length(val: &[u8]) -> Option<i16> {
     let val = trim_ascii(val);
     if val.is_empty() {
@@ -1281,15 +1410,19 @@ fn parse_css_length(val: &[u8]) -> Option<i16> {
     };
     let mut num: i32 = 0;
     let mut any = false;
-    for &b in val {
-        if b.is_ascii_digit() {
-            num = num.saturating_mul(10).saturating_add((b - b'0') as i32);
-            any = true;
-        } else {
-            break;
-        }
+    let mut at = 0usize;
+    while at < val.len() && val[at].is_ascii_digit() {
+        num = num.saturating_mul(10).saturating_add((val[at] - b'0') as i32);
+        any = true;
+        at += 1;
     }
     if !any {
+        return None;
+    }
+    // A percentage or a unit we do not implement is not guessed at. The `px`
+    // suffix and a bare number are the two forms accepted -- the same rule
+    // `crate::css::parse_length` states.
+    if at < val.len() && !val[at..].eq_ignore_ascii_case(b"px") {
         return None;
     }
     let res = if neg { -num } else { num };
@@ -1706,5 +1839,212 @@ mod tests {
         assert_eq!(ol_s.list_style_type, ListStyleType::Decimal);
         let ul_s = compute(&dom, ul_id, &sheet, Some(&ol_s));
         assert_eq!(ul_s.list_style_type, ListStyleType::Disc);
+    }
+
+    /// A track list this engine cannot read is refused, not counted: the
+    /// column count is never invented from a value nobody parsed.
+    #[test]
+    fn a_track_list_this_engine_cannot_read_gets_no_column_count() {
+        // `repeat(auto-fill, ...)`: the count the container's width decides.
+        assert_eq!(
+            grid_template_columns(b"repeat(auto-fill, minmax(120px, 1fr))"),
+            None
+        );
+        assert_eq!(grid_template_columns(b"repeat(auto-fit, 1fr)"), None);
+        // `none` and `subgrid` name a track list, not tracks -- and neither
+        // is one column, which is the count a whitespace split gave them.
+        assert_eq!(grid_template_columns(b"none"), None);
+        assert_eq!(grid_template_columns(b"subgrid"), None);
+        // A `repeat` nested in a list, a line name and an empty value are
+        // not counts this engine reads either.
+        assert_eq!(grid_template_columns(b"repeat(2, 1fr) 100px"), None);
+        assert_eq!(grid_template_columns(b"[full-start] 1fr [full-end]"), None);
+        assert_eq!(grid_template_columns(b"repeat(3, )"), None);
+        assert_eq!(grid_template_columns(b"repeat(0, 1fr)"), None);
+        assert_eq!(grid_template_columns(b"repeat(3)"), None);
+        assert_eq!(grid_template_columns(b"   "), None);
+    }
+
+    /// The two forms the engine does read still produce their column count.
+    #[test]
+    fn a_track_list_the_engine_reads_counts_its_columns() {
+        assert_eq!(grid_template_columns(b"repeat(3, 1fr)"), Some(3));
+        assert_eq!(
+            grid_template_columns(b"repeat(3, minmax(120px, 1fr))"),
+            Some(3)
+        );
+        assert_eq!(grid_template_columns(b"1fr 1fr"), Some(2));
+        assert_eq!(grid_template_columns(b"120px auto 1fr"), Some(3));
+        assert_eq!(grid_template_columns(b"1fr"), Some(1));
+        // Whitespace inside a function separates its arguments, not tracks.
+        assert_eq!(grid_template_columns(b"minmax(120px, 1fr)"), Some(1));
+        assert_eq!(grid_template_columns(b"minmax(120px,1fr) 1fr"), Some(2));
+        // A unit the engine does not convert still names one track: the
+        // count counts tracks, not sizes.
+        assert_eq!(grid_template_columns(b"50% 2em"), Some(2));
+    }
+
+    /// End to end: the refusal leaves the default in place and is reported
+    /// when the declaration arrived inline.
+    #[test]
+    fn an_unreadable_grid_template_columns_leaves_the_default_and_is_noticed() {
+        let mut dom = Dom::new();
+        dom.parse(b"<div style='display: grid; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));'>a</div>");
+        let div = dom
+            .nodes()
+            .iter()
+            .enumerate()
+            .find(|(_, n)| n.is_element() && n.tag.get(&dom) == b"div")
+            .map(|(i, _)| i as NodeId)
+            .unwrap();
+        let sheet = css::Stylesheet::empty();
+        let style = compute(&dom, div, &sheet, None);
+        // The default two columns, not the two whitespace tokens of an
+        // unparseable auto-fill list.
+        assert_eq!(style.grid_columns, 2);
+        assert!(style.has_unsupported());
+        assert_eq!(style.unsupported[0].as_str(), "grid-template-columns");
+    }
+
+    /// The same value arriving in a stylesheet rule is recorded nowhere: the
+    /// record flag is off there, so a refused track list is simply dropped
+    /// and the element keeps the columns it already had.
+    #[test]
+    fn an_unreadable_track_list_in_a_rule_is_silently_ignored() {
+        let mut dom = Dom::new();
+        dom.parse(b"<div class='g'>a</div>");
+        let sheet = css::parse_stylesheet(
+            b".g{grid-template-columns:none}.h{grid-template-columns:1fr 1fr}",
+            css::TokenStore::NONE,
+        );
+        let div = dom
+            .nodes()
+            .iter()
+            .enumerate()
+            .find(|(_, n)| n.is_element() && n.tag.get(&dom) == b"div")
+            .map(|(i, _)| i as NodeId)
+            .unwrap();
+        let style = compute(&dom, div, &sheet, None);
+        assert_eq!(style.grid_columns, 2);
+        assert!(!style.has_unsupported());
+        // The readable list beside it still lands two columns.
+        let mut dom2 = Dom::new();
+        dom2.parse(b"<div class='h'>a</div>");
+        let div2 = dom2
+            .nodes()
+            .iter()
+            .enumerate()
+            .find(|(_, n)| n.is_element() && n.tag.get(&dom2) == b"div")
+            .map(|(i, _)| i as NodeId)
+            .unwrap();
+        assert_eq!(compute(&dom2, div2, &sheet, None).grid_columns, 2);
+    }
+
+    /// A length is read only as a bare number or a `px` suffix.
+    #[test]
+    fn a_length_is_read_only_as_px_or_unitless() {
+        assert_eq!(parse_css_length(b"50px"), Some(50));
+        assert_eq!(parse_css_length(b"50"), Some(50));
+        assert_eq!(parse_css_length(b"50PX"), Some(50));
+        assert_eq!(parse_css_length(b"-10px"), Some(-10));
+        assert_eq!(parse_css_length(b"0"), Some(0));
+        // A percentage, or a unit nobody converts, is refused.
+        assert_eq!(parse_css_length(b"50%"), None);
+        assert_eq!(parse_css_length(b"2em"), None);
+        assert_eq!(parse_css_length(b"3vw"), None);
+        assert_eq!(parse_css_length(b"1.5rem"), None);
+        assert_eq!(parse_css_length(b"12pt"), None);
+        assert_eq!(parse_css_length(b"auto"), None);
+        assert_eq!(parse_css_length(b""), None);
+        assert_eq!(parse_css_length(b"-"), None);
+    }
+
+    /// End to end on every box length the engine reads: a unit it cannot
+    /// convert leaves the default, it does not become that many pixels.
+    #[test]
+    fn a_length_written_in_a_unit_nobody_converts_leaves_the_default() {
+        let mut dom = Dom::new();
+        dom.parse(b"<div style='width: 50%; height: 50%; margin: 2em; padding: 1rem; top: 3vw; right: 4vh; bottom: 5em; left: 6%;'>a</div>");
+        let div = dom
+            .nodes()
+            .iter()
+            .enumerate()
+            .find(|(_, n)| n.is_element() && n.tag.get(&dom) == b"div")
+            .map(|(i, _)| i as NodeId)
+            .unwrap();
+        let sheet = css::Stylesheet::empty();
+        let style = compute(&dom, div, &sheet, None);
+        assert_eq!(style.width, 0);
+        assert!(!style.has_width);
+        assert_eq!(style.height, 0);
+        assert!(!style.has_height);
+        assert_eq!(style.margin_top, 0);
+        assert_eq!(style.margin_right, 0);
+        assert_eq!(style.margin_bottom, 0);
+        assert_eq!(style.margin_left, 0);
+        assert_eq!(style.padding_top, 0);
+        assert_eq!(style.padding_right, 0);
+        assert_eq!(style.padding_bottom, 0);
+        assert_eq!(style.padding_left, 0);
+        assert_eq!(style.top, 0);
+        assert!(!style.has_top);
+        assert_eq!(style.right, 0);
+        assert!(!style.has_right);
+        assert_eq!(style.bottom, 0);
+        assert!(!style.has_bottom);
+        assert_eq!(style.left, 0);
+        assert!(!style.has_left);
+    }
+
+    /// The same lengths in `px` and unitless still land, so the refusal
+    /// costs a page nothing it could read before.
+    #[test]
+    fn a_length_written_in_px_still_lands() {
+        let mut dom = Dom::new();
+        dom.parse(b"<div style='width: 120px; margin-top: 8px; left: 4px;'>a</div>");
+        let div = dom
+            .nodes()
+            .iter()
+            .enumerate()
+            .find(|(_, n)| n.is_element() && n.tag.get(&dom) == b"div")
+            .map(|(i, _)| i as NodeId)
+            .unwrap();
+        let sheet = css::Stylesheet::empty();
+        let style = compute(&dom, div, &sheet, None);
+        assert_eq!(style.width, 120);
+        assert!(style.has_width);
+        assert_eq!(style.margin_top, 8);
+        assert_eq!(style.left, 4);
+        assert!(style.has_left);
+    }
+
+    /// `line-height` is a ratio, not a length: the bare number keeps working.
+    #[test]
+    fn line_height_keeps_reading_a_bare_ratio_and_a_px_length() {
+        assert_eq!(parse_css_milli(b"1.5"), Some(1500));
+        assert_eq!(parse_css_milli(b"2"), Some(2000));
+        assert_eq!(parse_css_milli(b"1"), Some(1000));
+        // A unit written on the ratio is refused, not read as the bare
+        // number: 1.5rem is a length nobody converted.
+        assert_eq!(parse_css_milli(b"1.5rem"), None);
+        assert_eq!(parse_css_milli(b"1.5em"), None);
+        assert_eq!(parse_css_milli(b"normal"), None);
+
+        let mut dom = Dom::new();
+        dom.parse(b"<p style='line-height: 1.5;'>a</p><p style='line-height: 20px;'>b</p>");
+        let ps: std::vec::Vec<NodeId> = dom
+            .nodes()
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.is_element() && n.tag.get(&dom) == b"p")
+            .map(|(i, _)| i as NodeId)
+            .collect();
+        let sheet = css::Stylesheet::empty();
+        let ratio = compute(&dom, ps[0], &sheet, None);
+        assert_eq!(ratio.line_height_milli, 1500);
+        assert_eq!(ratio.line_height, 0);
+        let fixed = compute(&dom, ps[1], &sheet, None);
+        assert_eq!(fixed.line_height, 20);
+        assert_eq!(fixed.line_height_milli, 0);
     }
 }
