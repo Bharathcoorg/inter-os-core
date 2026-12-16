@@ -41,7 +41,14 @@
 //!
 //! A property neither layer implements is recorded as unsupported when the
 //! declaration is inline (`record_unsupported`), and silently ignored when it
-//! arrives in a stylesheet rule -- see the note on that asymmetry below.
+//! arrives in a stylesheet rule -- the cascade passes `record_unsupported: true`
+//! only on the inline path. It is worth knowing exactly how little that reaches
+//! the person: the notice holds four property names at most, the reader stops at
+//! the first element that has any notice at all, and everything it does record is
+//! written to the host serial log by `apps/browser/src/main.rs`'s document
+//! preparation loop. Nothing about an ignored property is drawn on the screen. A
+//! person using this browser sees silently different geometry, and no amount of
+//! fixing `record_unsupported` changes that.
 
 use super::dom::{Dom, NodeId, StrRef};
 use crate::css;
