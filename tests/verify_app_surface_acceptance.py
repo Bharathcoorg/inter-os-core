@@ -24,6 +24,18 @@ desktop and nothing more. Nothing here is a claim about feature completeness.
 An application that drew nothing is reported as what it did -- the refusal line
 it printed, when it printed one -- and the run fails. A refusal is a finding to
 fix, not a test to pass.
+
+KNOWN FAILURE AS OF THIS WRITING, and what it is not: the eleventh application
+fails, and so does every one after it, because the kernel's jetsam path wedges.
+Ten applications each allocate one 720x1440 surface and going home backgrounds an
+application rather than exiting it, so the eleventh allocation exhausts the 48 MiB
+surface budget and `sys_surface_create` retires the longest-backgrounded task to
+pay for itself. It posts its notification and then stops: no surface is reclaimed,
+no second retirement is attempted, the application logs nothing further, and the
+guest emits only `[KERNEL TICK HEARTBEAT]` for the rest of the run -- interrupts
+still fire and no task is ever scheduled again, which is what a scheduler lock
+held forever looks like. This is a platform defect, not an application one, and
+the ten applications that pass are the evidence the harness is worth having.
 """
 
 import os
