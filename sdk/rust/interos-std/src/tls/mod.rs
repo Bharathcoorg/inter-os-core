@@ -10,6 +10,16 @@
 //! - DER Certificate parser & validator
 //! - Bounded record layer with AEAD encryption & decryption
 //! Pure Rust, zero third-party dependencies, zero heap allocations.
+//!
+//! WHAT IS NOT HERE, because a list of what a client provides is read as a list
+//! of what a device can do: there is no ALPN. The ClientHello writer in
+//! `handshake.rs` emits five extensions -- supported_versions, supported_groups,
+//! signature_algorithms, key_share and, on request, server_name -- and none of
+//! them names an application protocol, so this client offers the server nothing
+//! to negotiate and cannot say it speaks HTTP/1.1 and not HTTP/2. There is also
+//! no TLS 1.2 or earlier: `SUPPORTED_VERSIONS` holds TLS 1.3 alone, and a server
+//! that cannot do 1.3 cannot be spoken to at all. See the transport ceiling
+//! note in `apps/browser/src/http.rs`.
 
 pub mod certificate;
 pub mod client;

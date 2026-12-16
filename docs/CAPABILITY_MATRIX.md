@@ -186,21 +186,21 @@ does not mint them to that application.
 
 | SDK entry point | Capability checked by the kernel | Evidence |
 | --- | --- | --- |
-| `get_ticks` | `timer.tick` | `apps/browser/src/http.rs:133` |
-| `tcp_recv` | `network.receive` | `apps/browser/src/http.rs:136` |
-| `tcp_send` | `network.send` | `apps/browser/src/http.rs:160` |
+| `get_ticks` | `timer.tick` | `apps/browser/src/http.rs:144` |
+| `tcp_recv` | `network.receive` | `apps/browser/src/http.rs:147` |
+| `tcp_send` | `network.send` | `apps/browser/src/http.rs:171` |
 | `get_random` | `crypto.entropy` | `apps/browser/src/main.rs:845` |
 | `net_socket` | `network.socket` | `apps/browser/src/main.rs:2816` |
-| `settings_get` | `fs.read`, `fs.write` | `apps/browser/src/main.rs:2970` |
-| `settings_set` | `fs.write` | `apps/browser/src/main.rs:3027` |
-| `log` | `serial.output` | `apps/browser/src/main.rs:4069` |
-| `dns_resolve` | `network.receive`, `network.send`, `network.socket` | `apps/browser/src/main.rs:4253` |
-| `app_launch` | `process.spawn`, `system.control` | `apps/browser/src/main.rs:13615` |
-| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/browser/src/main.rs:14235` |
-| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/browser/src/main.rs:14245` |
-| `event_poll` | `event.poll` | `apps/browser/src/main.rs:14280` |
-| `input_event_poll` | `event.poll` | `apps/browser/src/main.rs:14292` |
-| `net_recvfrom` | `network.receive` | `apps/browser/src/main.rs:14404` |
+| `settings_get` | `fs.read`, `fs.write` | `apps/browser/src/main.rs:2971` |
+| `settings_set` | `fs.write` | `apps/browser/src/main.rs:3028` |
+| `log` | `serial.output` | `apps/browser/src/main.rs:4070` |
+| `dns_resolve` | `network.receive`, `network.send`, `network.socket` | `apps/browser/src/main.rs:4254` |
+| `app_launch` | `process.spawn`, `system.control` | `apps/browser/src/main.rs:13616` |
+| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/browser/src/main.rs:14236` |
+| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/browser/src/main.rs:14246` |
+| `event_poll` | `event.poll` | `apps/browser/src/main.rs:14281` |
+| `input_event_poll` | `event.poll` | `apps/browser/src/main.rs:14293` |
+| `net_recvfrom` | `network.receive` | `apps/browser/src/main.rs:14405` |
 
 **Declared but not exercised**: `CAP_CONTENT_INDEX`, `CAP_CONTENT_INTENT`
 
@@ -209,6 +209,14 @@ does not mint them to that application.
 **Exercised but not declarable**: `crypto.entropy` -- the kernel mints the entropy read to this application (`kernel/src/task/user.rs`, `spawn_app_browser`) and no signed manifest may name it (`tests/test_entropy_capability_contract.py`)
 
 **`no_std` / `no_main`**: yes (`apps/browser/src/js.rs`, `apps/browser/src/main.rs`)
+
+**Transport ceiling**: HTTP/1.1 over TCP, optionally under TLS 1.3. Nothing in
+this application can issue, negotiate or parse HTTP/2 or HTTP/3, and the
+TLS client offers no ALPN extension at all
+(`sdk/rust/interos-std/src/tls/handshake.rs` emits five ClientHello extensions
+and none names an application protocol). An origin that answers only over h2 is
+not a server this browser can talk to, and the page says so rather than blaming
+the answer for being unparseable.
 
 ## `calculator`
 

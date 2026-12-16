@@ -11,6 +11,17 @@
 //!
 //! What is deliberately *not* here: HTML parsing and CSS layout. The reader
 //! pipeline in `lib.rs` owns that, and this module hands it bytes in UTF-8.
+//!
+//! THE TRANSPORT CEILING, stated because it was stated nowhere else: this
+//! browser speaks HTTP/1.1 over a TCP byte stream, optionally under TLS 1.3.
+//! Nothing in this crate can issue, negotiate or parse HTTP/2 or HTTP/3, and
+//! the TLS client offers no ALPN extension at all -- see
+//! `sdk/rust/interos-std/src/tls/handshake.rs`, whose ClientHello writer emits
+//! exactly five extensions and none of them names an application protocol.
+//! The consequence is a real one and not a theoretical one: an origin that
+//! answers only over h2 will not be served by this browser, and the screen
+//! will say the answer could not be parsed rather than that it could not be
+//! spoken to.
 
 use crate::{parse_uri, parse_network_uri, UriScheme};
 use interos_std::tls::{

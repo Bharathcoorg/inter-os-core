@@ -2714,7 +2714,8 @@ const BODY_TLS_RECORD_REFUSED: &[u8] = b"The secure channel was opened, the requ
 and an answer arrived, but this device's record reader refused the answer and accepted none of \
 it. The gateway replied; nothing of the page was read here.";
 const BODY_PROTOCOL_MALFORMED: &[u8] = b"The gateway returned a response that could not be \
-parsed as valid HTTP or gateway envelope data.";
+parsed as valid HTTP or gateway envelope data. This browser reads HTTP/1.1 only and offers no \
+ALPN, so an origin that answers over HTTP/2 or HTTP/3 is not a server it can talk to.";
 const BODY_PROTOCOL_ENCODING: &[u8] = b"The response payload had invalid encoding or \
 compression that could not be decoded by the browser.";
 const BODY_PROTOCOL_UNPARSEABLE: &[u8] = b"The gateway returned a document, but its format \
