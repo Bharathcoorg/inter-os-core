@@ -160,4 +160,148 @@ impl DalvikVmState {
         }
         Ok(JavaMapKey::Custom { hash: h, obj_id: id })
     }
+
+    pub(crate) fn map_backed_set_parts(&self, set_id: u32) -> Option<(u32, u32)> {
+        let object = self.get_object(set_id).ok()?;
+        match object.payload {
+            ObjectPayload::MapBackedSet { map_id, true_value_id } => {
+                Some((map_id, true_value_id))
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn map_backed_set_len(&self, map_id: u32) -> Result<usize, DalvikVmError> {
+        match &self.get_object(map_id)?.payload {
+            ObjectPayload::HashMap(map) => Ok(map.len()),
+            _ => Err(DalvikVmError::InvalidBytecode),
+        }
+    }
+
+    pub(crate) fn map_backed_set_elements(
+        &mut self,
+        map_id: u32,
+    ) -> Result<Vec<u32>, DalvikVmError> {
+        let keys: Vec<JavaMapKey> = match &self.get_object(map_id)?.payload {
+            ObjectPayload::HashMap(map) => map.keys().cloned().collect(),
+            _ => return Err(DalvikVmError::InvalidBytecode),
+        };
+        let mut elements = Vec::with_capacity(keys.len());
+        for key in keys {
+            elements.push(self.materialize_map_key(&key)?);
+        }
+        Ok(elements)
+    }
+
+    pub(crate) fn collection_elements(
+        &mut self,
+        collection_id: u32,
+    ) -> Result<Vec<u32>, DalvikVmError> {
+        match &self.get_object(collection_id)?.payload {
+            ObjectPayload::ArrayList(items) => Ok(items.clone()),
+            ObjectPayload::MapBackedSet { map_id, .. } => {
+                let map_id = *map_id;
+                self.map_backed_set_elements(map_id)
+            }
+            _ => Err(DalvikVmError::InvalidBytecode),
+        }
+    }
+
+    fn map_backed_set_key_for_element<'h>(
+        &mut self,
+        dex: &DexPackage,
+        map_id: u32,
+        element_id: u32,
+        host: Option<&mut (dyn ComponentHost + 'h)>,
+    ) -> Result<JavaMapKey, DalvikVmError> {
+        let arg_registers = [0usize, 1usize];
+        let arg_values = [0u32, element_id];
+        self.resolve_hashmap_key_with_custom(
+            dex,
+            map_id,
+            &arg_registers,
+            &arg_values,
+            1,
+            host,
+        )
+    }
+
+    pub(crate) fn map_backed_set_contains<'h>(
+        &mut self,
+        dex: &DexPackage,
+        map_id: u32,
+        element_id: u32,
+        host: Option<&mut (dyn ComponentHost + 'h)>,
+    ) -> Result<bool, DalvikVmError> {
+        let key = self.map_backed_set_key_for_element(dex, map_id, element_id, host)?;
+        match &self.get_object(map_id)?.payload {
+            ObjectPayload::HashMap(map) => Ok(map.contains_key(&key)),
+            _ => Err(DalvikVmError::InvalidBytecode),
+        }
+    }
+
+    pub(crate) fn map_backed_set_add<'h>(
+        &mut self,
+        dex: &DexPackage,
+        map_id: u32,
+        true_value_id: u32,
+        element_id: u32,
+        host: Option<&mut (dyn ComponentHost + 'h)>,
+    ) -> Result<bool, DalvikVmError> {
+        let key = self.map_backed_set_key_for_element(dex, map_id, element_id, host)?;
+        let object = self.get_object_mut(map_id)?;
+        let ObjectPayload::HashMap(map) = &mut object.payload else {
+            return Err(DalvikVmError::InvalidBytecode);
+        };
+        if map.contains_key(&key) {
+            return Ok(false);
+        }
+        map.insert(key, true_value_id);
+        Ok(true)
+    }
+
+    pub(crate) fn map_backed_set_remove<'h>(
+        &mut self,
+        dex: &DexPackage,
+        map_id: u32,
+        element_id: u32,
+        host: Option<&mut (dyn ComponentHost + 'h)>,
+    ) -> Result<bool, DalvikVmError> {
+        let key = self.map_backed_set_key_for_element(dex, map_id, element_id, host)?;
+        let object = self.get_object_mut(map_id)?;
+        let ObjectPayload::HashMap(map) = &mut object.payload else {
+            return Err(DalvikVmError::InvalidBytecode);
+        };
+        Ok(map.remove(&key).is_some())
+    }
+
+    pub(crate) fn collection_contains_element<'h>(
+        &mut self,
+        dex: &DexPackage,
+        collection_id: u32,
+        element_id: u32,
+        mut host: Option<&mut (dyn ComponentHost + 'h)>,
+    ) -> Result<bool, DalvikVmError> {
+        match &self.get_object(collection_id)?.payload {
+            ObjectPayload::ArrayList(items) => {
+                let items = items.clone();
+                for candidate in items {
+                    if candidate == element_id {
+                        return Ok(true);
+                    }
+                    if self
+                        .java_objects_equal(dex, candidate, element_id, host.as_deref_mut())?
+                    {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            ObjectPayload::MapBackedSet { map_id, .. } => {
+                let map_id = *map_id;
+                self.map_backed_set_contains(dex, map_id, element_id, host)
+            }
+            _ => Err(DalvikVmError::InvalidBytecode),
+        }
+    }
 }

@@ -1496,6 +1496,7 @@ pub enum ObjectPayload {
     },
     ArrayList(Vec<u32>),
     HashMap(BTreeMap<JavaMapKey, u32>),
+    MapBackedSet { map_id: u32, true_value_id: u32 },
     SharedPreferences {
         name: String,
         values: BTreeMap<String, BundleValue>,
@@ -2115,6 +2116,7 @@ impl DalvikObject {
             }
             ObjectPayload::ArrayList(list) => list.len() * core::mem::size_of::<u32>(),
             ObjectPayload::HashMap(map) => map.iter().map(|(k, _)| k.estimated_size_bytes()).sum(),
+            ObjectPayload::MapBackedSet { .. } => 2 * core::mem::size_of::<u32>(),
             ObjectPayload::SharedPreferences { name, values } => {
                 name.len() + values.iter().map(|(k, v)| k.len() + v.estimated_size_bytes() + 24).sum::<usize>()
             }
@@ -5119,6 +5121,13 @@ impl DalvikVmState {
                             }
                             if *val > 0 && *val < self.next_object_id && marked.insert(*val) {
                                 queue.push(*val);
+                            }
+                        }
+                    }
+                    ObjectPayload::MapBackedSet { map_id, true_value_id } => {
+                        for id in [*map_id, *true_value_id] {
+                            if id > 0 && id < self.next_object_id && marked.insert(id) {
+                                queue.push(id);
                             }
                         }
                     }
@@ -14637,6 +14646,7 @@ impl DalvikVmState {
             | "java/util/Set"
             | "java/util/HashSet"
             | "java/util/LinkedHashSet"
+            | "java/util/Collections$SetFromMap"
             | "java/util/concurrent/CopyOnWriteArrayList"
             | "java/util/concurrent/CopyOnWriteArraySet" => {
                 match method_name {
@@ -14661,6 +14671,19 @@ impl DalvikVmState {
                         }
                         if arg_values.len() == 2 {
                             let elem = arg_values[1];
+                            if let Some((map_id, true_value_id)) = self.map_backed_set_parts(receiver_id) {
+                                let changed = self.map_backed_set_add(
+                                    dex,
+                                    map_id,
+                                    true_value_id,
+                                    elem,
+                                    host.as_deref_mut(),
+                                )?;
+                                let result = u32::from(changed);
+                                self.last_return_value = result;
+                                self.last_return_string = None;
+                                return Ok(result);
+                            }
                             if let Ok(obj) = self.get_object_mut(receiver_id) {
                                 match &mut obj.payload {
                                     ObjectPayload::ArrayList(list) => {
@@ -14729,7 +14752,9 @@ impl DalvikVmState {
                             return Err(DalvikVmError::InvalidBytecode);
                         }
                         let receiver_id = arg_values[0];
-                        let len = if let Ok(obj) = self.get_object(receiver_id) {
+                        let len = if let Some((map_id, _)) = self.map_backed_set_parts(receiver_id) {
+                            self.map_backed_set_len(map_id)? as u32
+                        } else if let Ok(obj) = self.get_object(receiver_id) {
                             match &obj.payload {
                                 ObjectPayload::ArrayList(list) => list.len() as u32,
                                 _ => 0,
@@ -14811,7 +14836,9 @@ impl DalvikVmState {
                             return Err(DalvikVmError::InvalidBytecode);
                         }
                         let receiver_id = arg_values[0];
-                        let is_empty = if let Ok(obj) = self.get_object(receiver_id) {
+                        let is_empty = if let Some((map_id, _)) = self.map_backed_set_parts(receiver_id) {
+                            u32::from(self.map_backed_set_len(map_id)? == 0)
+                        } else if let Ok(obj) = self.get_object(receiver_id) {
                             match &obj.payload {
                                 ObjectPayload::ArrayList(list) => if list.is_empty() { 1 } else { 0 },
                                 _ => 1,
@@ -14828,7 +14855,13 @@ impl DalvikVmState {
                             return Err(DalvikVmError::InvalidBytecode);
                         }
                         let receiver_id = arg_values[0];
-                        if let Ok(obj) = self.get_object_mut(receiver_id) {
+                        if let Some((map_id, _)) = self.map_backed_set_parts(receiver_id) {
+                            if let Ok(obj) = self.get_object_mut(map_id) {
+                                if let ObjectPayload::HashMap(map) = &mut obj.payload {
+                                    map.clear();
+                                }
+                            }
+                        } else if let Ok(obj) = self.get_object_mut(receiver_id) {
                             if let ObjectPayload::ArrayList(list) = &mut obj.payload {
                                 list.clear();
                             }
@@ -14840,7 +14873,9 @@ impl DalvikVmState {
                     "contains" => {
                         let receiver_id = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
                         let target = arg_values.get(1).copied().unwrap_or(0);
-                        let found = if let Ok(obj) = self.get_object(receiver_id) {
+                        let found = if let Some((map_id, _)) = self.map_backed_set_parts(receiver_id) {
+                            self.map_backed_set_contains(dex, map_id, target, host.as_deref_mut())?
+                        } else if let Ok(obj) = self.get_object(receiver_id) {
                             match &obj.payload {
                                 ObjectPayload::ArrayList(list) => list.contains(&target),
                                 _ => false,
@@ -14856,7 +14891,14 @@ impl DalvikVmState {
                     "remove" => {
                         let receiver_id = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
                         let target = arg_values.get(1).copied().unwrap_or(0);
-                        let removed = if let Ok(obj) = self.get_object_mut(receiver_id) {
+                        let removed = if let Some((map_id, _)) = self.map_backed_set_parts(receiver_id) {
+                            u32::from(self.map_backed_set_remove(
+                                dex,
+                                map_id,
+                                target,
+                                host.as_deref_mut(),
+                            )?)
+                        } else if let Ok(obj) = self.get_object_mut(receiver_id) {
                             match &mut obj.payload {
                                 ObjectPayload::ArrayList(list) => {
                                     if let Some(pos) = list.iter().position(|&x| x == target) {
@@ -14877,7 +14919,9 @@ impl DalvikVmState {
                     }
                     "iterator" => {
                         let receiver_id = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
-                        let items = if let Ok(obj) = self.get_object(receiver_id) {
+                        let items = if let Some((map_id, _)) = self.map_backed_set_parts(receiver_id) {
+                            self.map_backed_set_elements(map_id)?
+                        } else if let Ok(obj) = self.get_object(receiver_id) {
                             match &obj.payload {
                                 ObjectPayload::ArrayList(list) => list.clone(),
                                 _ => Vec::new(),
@@ -14896,6 +14940,26 @@ impl DalvikVmState {
                     "addAll" => {
                         let receiver_id = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
                         let src_id = arg_values.get(1).copied().unwrap_or(0);
+                        if let Some((map_id, true_value_id)) = self.map_backed_set_parts(receiver_id) {
+                            if src_id == 0 {
+                                return Err(self.throw_npe(Some("Null collection in addAll")));
+                            }
+                            let extra = self.collection_elements(src_id)?;
+                            let mut changed = false;
+                            for element_id in extra {
+                                changed |= self.map_backed_set_add(
+                                    dex,
+                                    map_id,
+                                    true_value_id,
+                                    element_id,
+                                    host.as_deref_mut(),
+                                )?;
+                            }
+                            let res = u32::from(changed);
+                            self.last_return_value = res;
+                            self.last_return_string = None;
+                            return Ok(res);
+                        }
                         let extra = if src_id != 0 {
                             self.get_object(src_id).ok().and_then(|o| match &o.payload {
                                 ObjectPayload::ArrayList(v) => Some(v.clone()),
@@ -14918,6 +14982,25 @@ impl DalvikVmState {
                     "removeAll" => {
                         let receiver_id = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
                         let src_id = arg_values.get(1).copied().unwrap_or(0);
+                        if let Some((map_id, _)) = self.map_backed_set_parts(receiver_id) {
+                            if src_id == 0 {
+                                return Err(self.throw_npe(Some("Null collection in removeAll")));
+                            }
+                            let to_remove = self.collection_elements(src_id)?;
+                            let mut changed = false;
+                            for element_id in to_remove {
+                                changed |= self.map_backed_set_remove(
+                                    dex,
+                                    map_id,
+                                    element_id,
+                                    host.as_deref_mut(),
+                                )?;
+                            }
+                            let res = u32::from(changed);
+                            self.last_return_value = res;
+                            self.last_return_string = None;
+                            return Ok(res);
+                        }
                         let to_remove = if src_id != 0 {
                             self.get_object(src_id).ok().and_then(|o| match &o.payload {
                                 ObjectPayload::ArrayList(v) => Some(v.clone()),
@@ -14938,6 +15021,102 @@ impl DalvikVmState {
                         self.last_return_value = res;
                         self.last_return_string = None;
                         Ok(res)
+                    }
+                    "containsAll" => {
+                        let receiver_id = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
+                        let src_id = arg_values.get(1).copied().unwrap_or(0);
+                        if src_id == 0 {
+                            return Err(self.throw_npe(Some("Null collection in containsAll")));
+                        }
+                        let found = if let Some((map_id, _)) = self.map_backed_set_parts(receiver_id) {
+                            let source = self.collection_elements(src_id)?;
+                            let mut all_present = true;
+                            for element_id in source {
+                                if !self.map_backed_set_contains(
+                                    dex,
+                                    map_id,
+                                    element_id,
+                                    host.as_deref_mut(),
+                                )? {
+                                    all_present = false;
+                                    break;
+                                }
+                            }
+                            all_present
+                        } else {
+                            let source = self.collection_elements(src_id)?;
+                            let receiver = self.collection_elements(receiver_id)?;
+                            source.into_iter().all(|element_id| receiver.contains(&element_id))
+                        };
+                        let res = u32::from(found);
+                        self.last_return_value = res;
+                        self.last_return_string = None;
+                        Ok(res)
+                    }
+                    "retainAll" => {
+                        let receiver_id = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
+                        let src_id = arg_values.get(1).copied().unwrap_or(0);
+                        if src_id == 0 {
+                            return Err(self.throw_npe(Some("Null collection in retainAll")));
+                        }
+                        if let Some((map_id, _)) = self.map_backed_set_parts(receiver_id) {
+                            let receiver = self.map_backed_set_elements(map_id)?;
+                            let mut changed = false;
+                            for element_id in receiver {
+                                if !self.collection_contains_element(
+                                    dex,
+                                    src_id,
+                                    element_id,
+                                    host.as_deref_mut(),
+                                )? {
+                                    changed |= self.map_backed_set_remove(
+                                        dex,
+                                        map_id,
+                                        element_id,
+                                        host.as_deref_mut(),
+                                    )?;
+                                }
+                            }
+                            let res = u32::from(changed);
+                            self.last_return_value = res;
+                            self.last_return_string = None;
+                            return Ok(res);
+                        }
+                        let source = self.collection_elements(src_id)?;
+                        let mut changed = false;
+                        if let Ok(obj) = self.get_object_mut(receiver_id) {
+                            if let ObjectPayload::ArrayList(list) = &mut obj.payload {
+                                let before = list.len();
+                                list.retain(|element_id| source.contains(element_id));
+                                changed = list.len() != before;
+                            }
+                        }
+                        let res = u32::from(changed);
+                        self.last_return_value = res;
+                        self.last_return_string = None;
+                        Ok(res)
+                    }
+                    "toArray" => {
+                        let receiver_id = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
+                        let items = if let Some((map_id, _)) = self.map_backed_set_parts(receiver_id) {
+                            self.map_backed_set_elements(map_id)?
+                        } else if let Ok(obj) = self.get_object(receiver_id) {
+                            match &obj.payload {
+                                ObjectPayload::ArrayList(list) => list.clone(),
+                                _ => Vec::new(),
+                            }
+                        } else {
+                            Vec::new()
+                        };
+                        let array_id = self.allocate_array("[Ljava/lang/Object;", items.len())?;
+                        if let Ok(obj) = self.get_object_mut(array_id) {
+                            if let Some(elements) = &mut obj.array_elements {
+                                elements.copy_from_slice(&items);
+                            }
+                        }
+                        self.last_return_value = array_id;
+                        self.last_return_string = None;
+                        Ok(array_id)
                     }
                     "indexOf" => {
                         let receiver_id = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
@@ -18141,6 +18320,33 @@ impl DalvikVmState {
                     self.last_return_value = map_id;
                     self.last_return_string = None;
                     Ok(map_id)
+                }
+                "newSetFromMap" => {
+                    let map_id = arg_values.first().copied().unwrap_or(0);
+                    if map_id == 0 {
+                        return Err(self.throw_npe(Some("Null map in Collections.newSetFromMap")));
+                    }
+                    let empty = match &self.get_object(map_id)?.payload {
+                        ObjectPayload::HashMap(map) => map.is_empty(),
+                        _ => return Err(DalvikVmError::InvalidBytecode),
+                    };
+                    if !empty {
+                        return Err(self.throw_exception(
+                            "Ljava/lang/IllegalArgumentException;",
+                            Some("Collections.newSetFromMap requires an empty backing map"),
+                        ));
+                    }
+                    let true_value_id = self.allocate_object("Ljava/lang/Boolean;")?;
+                    if let Ok(obj) = self.get_object_mut(true_value_id) {
+                        obj.payload = ObjectPayload::BoxedBoolean(true);
+                    }
+                    let set_id = self.allocate_object("Ljava/util/Collections$SetFromMap;")?;
+                    if let Ok(obj) = self.get_object_mut(set_id) {
+                        obj.payload = ObjectPayload::MapBackedSet { map_id, true_value_id };
+                    }
+                    self.last_return_value = set_id;
+                    self.last_return_string = None;
+                    Ok(set_id)
                 }
                 "singleton" => {
                     let item = arg_values.first().copied().unwrap_or(0);
@@ -35139,6 +35345,189 @@ mod tests {
         assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/widget/EditText;", "getSelectionStart", &[0], &[ed]).unwrap(), 5);
         assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/widget/EditText;", "getSelectionEnd", &[0], &[ed]).unwrap(), 5);
         assert_eq!(vm.dispatch_framework_method(&dex, "Landroid/widget/EditText;", "getLayout", &[0], &[ed]).unwrap(), 0);
+    }
+
+    #[test]
+    fn collections_new_set_from_map_tracks_backing_map_and_preserves_gc_references() {
+        let mut vm = DalvikVmState::new();
+        let dex_bytes = create_test_dex("Lorg/interos/Test;", "run", "ok");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+
+        let map = vm.allocate_object("Ljava/util/HashMap;").unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/util/HashMap;", "<init>", &[0], &[map]).unwrap();
+        let set = vm
+            .dispatch_framework_method(
+                &dex,
+                "Ljava/util/Collections;",
+                "newSetFromMap",
+                &[0],
+                &[map],
+            )
+            .unwrap();
+        assert_eq!(
+            vm.get_object(set).unwrap().class_descriptor,
+            "Ljava/util/Collections$SetFromMap;"
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/util/Set;", "size", &[0], &[set]).unwrap(),
+            0
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/util/Set;", "isEmpty", &[0], &[set]).unwrap(),
+            1
+        );
+
+        let alpha = vm.allocate_string("alpha").unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/util/Set;", "add", &[0, 1], &[set, alpha]).unwrap(),
+            1
+        );
+        let alpha_duplicate = vm.allocate_string("alpha").unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(
+                &dex,
+                "Ljava/util/Set;",
+                "add",
+                &[0, 1],
+                &[set, alpha_duplicate],
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/util/HashMap;", "containsKey", &[0, 1], &[map, alpha]).unwrap(),
+            1
+        );
+        let true_value = vm
+            .dispatch_framework_method(&dex, "Ljava/util/HashMap;", "get", &[0, 1], &[map, alpha])
+            .unwrap();
+        assert!(matches!(
+            &vm.get_object(true_value).unwrap().payload,
+            ObjectPayload::BoxedBoolean(true)
+        ));
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/util/Set;", "contains", &[0, 1], &[set, alpha]).unwrap(),
+            1
+        );
+
+        let beta = vm.allocate_string("beta").unwrap();
+        vm.dispatch_framework_method(
+            &dex,
+            "Ljava/util/HashMap;",
+            "put",
+            &[0, 1, 2],
+            &[map, beta, true_value],
+        )
+        .unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/util/Set;", "size", &[0], &[set]).unwrap(),
+            2
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/util/Set;", "contains", &[0, 1], &[set, beta]).unwrap(),
+            1
+        );
+
+        let source = vm.allocate_object("Ljava/util/ArrayList;").unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/util/ArrayList;", "<init>", &[0], &[source]).unwrap();
+        let gamma = vm.allocate_string("gamma").unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/util/ArrayList;", "add", &[0, 1], &[source, gamma]).unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/util/ArrayList;", "add", &[0, 1], &[source, beta]).unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/util/Set;", "addAll", &[0, 1], &[set, source]).unwrap(),
+            1
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/util/Set;", "size", &[0], &[set]).unwrap(),
+            3
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/util/Set;", "containsAll", &[0, 1], &[set, source]).unwrap(),
+            1
+        );
+
+        let iterator = vm
+            .dispatch_framework_method(&dex, "Ljava/util/Set;", "iterator", &[0], &[set])
+            .unwrap();
+        let mut iterated = Vec::new();
+        while vm
+            .dispatch_framework_method(&dex, "Ljava/util/Iterator;", "hasNext", &[0], &[iterator])
+            .unwrap()
+            != 0
+        {
+            let element = vm
+                .dispatch_framework_method(&dex, "Ljava/util/Iterator;", "next", &[0], &[iterator])
+                .unwrap();
+            iterated.push(vm.get_string_payload(element).unwrap());
+        }
+        assert_eq!(iterated.len(), 3);
+        assert!(iterated.contains(&String::from("alpha")));
+        assert!(iterated.contains(&String::from("beta")));
+        assert!(iterated.contains(&String::from("gamma")));
+
+        let array = vm
+            .dispatch_framework_method(&dex, "Ljava/util/Set;", "toArray", &[0], &[set])
+            .unwrap();
+        assert_eq!(vm.get_object(array).unwrap().array_elements.as_ref().unwrap().len(), 3);
+
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/util/Set;", "removeAll", &[0, 1], &[set, source]).unwrap(),
+            1
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/util/Set;", "size", &[0], &[set]).unwrap(),
+            1
+        );
+
+        let delta = vm.allocate_string("delta").unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/util/Set;", "add", &[0, 1], &[set, delta]).unwrap();
+        let retained = vm.allocate_object("Ljava/util/ArrayList;").unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/util/ArrayList;", "<init>", &[0], &[retained]).unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/util/ArrayList;", "add", &[0, 1], &[retained, alpha]).unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/util/Set;", "retainAll", &[0, 1], &[set, retained]).unwrap(),
+            1
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/util/Set;", "size", &[0], &[set]).unwrap(),
+            1
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/util/Set;", "contains", &[0, 1], &[set, alpha]).unwrap(),
+            1
+        );
+
+        let object_key = vm.allocate_object("Ljava/lang/Object;").unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/util/Set;", "add", &[0, 1], &[set, object_key]).unwrap();
+        vm.registers[0] = set;
+        vm.gc_mark_and_sweep();
+        assert!(vm.get_object(set).is_ok());
+        assert!(vm.get_object(map).is_ok());
+        assert!(vm.get_object(object_key).is_ok());
+        assert!(vm.get_object(true_value).is_ok());
+
+        let null_error = vm.dispatch_framework_method(
+            &dex,
+            "Ljava/util/Collections;",
+            "newSetFromMap",
+            &[0],
+            &[0],
+        );
+        assert!(matches!(null_error, Err(DalvikVmError::UnhandledException(id)) if vm.describe_exception(id).unwrap().0 == "Ljava/lang/NullPointerException;"));
+        let nonempty_error = vm.dispatch_framework_method(
+            &dex,
+            "Ljava/util/Collections;",
+            "newSetFromMap",
+            &[0],
+            &[map],
+        );
+        assert!(matches!(nonempty_error, Err(DalvikVmError::UnhandledException(id)) if vm.describe_exception(id).unwrap().0 == "Ljava/lang/IllegalArgumentException;"));
+
+        vm.dispatch_framework_method(&dex, "Ljava/util/Set;", "clear", &[0], &[set]).unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/util/HashMap;", "size", &[0], &[map]).unwrap(),
+            0
+        );
     }
 
     #[test]
