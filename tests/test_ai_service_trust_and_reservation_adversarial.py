@@ -477,12 +477,21 @@ def test_the_trust_and_reservation_contract_can_fail():
     ), "an embedding route with no trust gate passed"
 
     # 6. The install that stops granting the published model's trust.
-    ungranted = lib.replace(
+    #
+    # WHY the mutation is scoped to the install's own body: the identity tuple
+    # this fixture corrupts is the one that binds a trust decision to a kernel
+    # publication, and the same tuple is spelled in the code that verifies an
+    # opened model. A replacement that counted occurrences across the whole
+    # file would spend its budget on the wrong one and leave the install
+    # untouched -- so the fixture would report "the contract can fail" while
+    # the contract had in fact never been broken.
+    install = function_body(lib, "fn install_model_file")
+    broken_install = install.replace(
         "(identity.size, identity.payload_id, identity.generation)",
         "(0, [0; 32], 0)",
-        2,
     )
-    assert ungranted != lib, "the install's trust grant the detector watches moved; this fixture is stale"
+    assert broken_install != install, "the install's trust grant the detector watches moved; this fixture is stale"
+    ungranted = lib.replace(install, broken_install, 1)
     assert any(
         "no longer grants trust to the published generation" in fault
         for fault in _install_trust_faults(ungranted)

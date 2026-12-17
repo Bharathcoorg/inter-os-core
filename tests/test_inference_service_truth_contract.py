@@ -904,6 +904,64 @@ def test_an_install_refreshes_the_probe():
     )
 
 
+def test_an_install_can_adopt_the_publication_the_device_already_holds():
+    """A device whose generative weights are provisioned has a publication to trust.
+
+    WHY this case exists: the install request used to answer "nothing to install"
+    on a device whose generative model was already published by the kernel,
+    because the request could only ever publish a file it moved out of the
+    import trees. The trust gate then refused the very model the generative
+    route was about to serve, and no request could ever change the answer.
+
+    WHY the decision is bound to the observed identity: an adoption that named
+    a path rather than the generation the kernel measured would be a trust
+    decision about bytes nobody verified, which is the thing this whole
+    contract file exists to prevent.
+    """
+    lib = lib_source()
+    body = function_body(lib, "fn install_model_file")
+    assert "published_generative_model()" in body, (
+        "the install never looks at the publication the device already holds"
+    )
+    assert "trust_current_published_artifact(" in body, (
+        "the adoption does not bind the trust decision to a kernel publication"
+    )
+    # WHY the identity is passed whole: a decision that named only the size
+    # would accept a replacement of the same length.
+    assert "(identity.size, identity.payload_id, identity.generation)" in flat(body), (
+        "the adoption does not name the digest and the generation it observed"
+    )
+
+    probe = function_body(lib, "fn published_generative_model")
+    assert "gguf::probe_generative_model()" in probe, (
+        "the adoption does not ask which model the generative route will run"
+    )
+    assert "artifact_lifecycle::observe_published(path)" in probe, (
+        "the adoption trusts a path the kernel never published"
+    )
+
+
+def test_the_adoption_is_not_reported_as_a_moved_file():
+    """The sentence names the file the decision covers, not the local slot.
+
+    WHY: the request that adopts the device's own generative publication does
+    not move a file into `/data/models/local_model.gguf`, and a sentence that
+    recited that path would name bytes the decision was never about.
+    """
+    lib = lib_source()
+    notice = function_body(lib, "fn install_notice")
+    arm = install_arm(lib, "Installed")
+    assert "notice.word(path)" in arm, (
+        "the success sentence does not name the path the decision covers"
+    )
+    assert "/data/models/local_model.gguf" not in arm, (
+        "the success sentence recites a path the request did not publish"
+    )
+    assert "notice.word(path)" in notice, (
+        "the notice function cannot name the path it was given"
+    )
+
+
 def test_an_install_mints_no_new_authority():
     """The write stays with the one service the platform already grants it to.
 

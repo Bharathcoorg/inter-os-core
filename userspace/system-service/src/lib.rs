@@ -6787,6 +6787,24 @@ pub(crate) fn note_model_namespace_changed() {
 /// waiting for one install cannot become an unbounded wait.
 const INSTALL_WAIT_PASSES: usize = 4096;
 
+/// The generative model the device publishes, and the identity of that
+/// publication.
+///
+/// WHY the probe decides which path: the generative route serves the model
+/// whose header parses first in its own candidate order, so a trust decision
+/// made about any other file would be a decision about a model nobody is about
+/// to run.
+///
+/// WHY a publication is required: an ordinary file in the model namespace is
+/// bytes the kernel never measured, and granting trust to it would be a
+/// decision about a payload with no identity to repeat the decision against.
+/// The kernel's publication carries exactly that identity.
+fn published_generative_model() -> Option<(&'static str, artifact_lifecycle::PublishedArtifact)> {
+    let (_header, path) = gguf::probe_generative_model().ok()?;
+    let identity = artifact_lifecycle::observe_published(path)?;
+    Some((path, identity))
+}
+
 /// Asks the storage service to move a model file, then answers with what the
 /// model namespace is measured to hold.
 ///
@@ -6812,9 +6830,51 @@ fn install_model_file(sender_task_id: u64, tx_buf: &mut [u8; 1024]) {
     } else {
         Some(before.map_or(0, |identity| identity.generation))
     };
+    // WHY the device's own generative publication is adopted when there is
+    // neither an import document nor a local slot: this request is the person's
+    // trust decision for the model the generative route will run, and that
+    // model is the one the probe names. A device whose generative weights are
+    // provisioned in the model namespace already holds a kernel publication of
+    // them, and a route that could only ever publish and trust a file moved out
+    // of the import trees would answer "nothing to install" about the very
+    // model it is about to serve -- leaving the trust gate to refuse it
+    // forever, with no request that could ever change the answer.
+    //
+    // WHY the decision is made here and not in the storage service: there is no
+    // file to move, so there is no lifecycle transaction to ask for, and the
+    // one thing the request still has to do is name a publication the kernel
+    // measured. That naming is what `trust_current_published_artifact` does
+    // with the descriptor-bound identity.
     if source_model.is_none() && !local_present {
+        if let Some((path, identity)) = published_generative_model() {
+            let outcome = if trust_current_published_artifact(
+                path,
+                (identity.size, identity.payload_id, identity.generation),
+            )
+            .is_some()
+            {
+                // WHY the namespace is marked changed: the re-probe is what
+                // makes this route's next answer come from the model the person
+                // has just trusted instead of the probe it took before the
+                // decision existed.
+                MODEL_NAMESPACE_CHANGED.store(true, core::sync::atomic::Ordering::Relaxed);
+                InstallOutcome::Installed(identity.size)
+            } else {
+                InstallOutcome::AdoptionRefused
+            };
+            let mut text = [0u8; 256];
+            let (status, message) = install_notice(outcome, path.as_bytes(), &mut text);
+            if !stream_answer(sender_task_id, status, MSG_TYPE_INSTALL_CHUNK, message) {
+                emit_response_as(sender_task_id, status, MSG_TYPE_INSTALL, message, tx_buf);
+            }
+            return;
+        }
         let mut text = [0u8; 256];
-        let (status, message) = install_notice(InstallOutcome::NothingToInstall, &mut text);
+        let (status, message) = install_notice(
+            InstallOutcome::NothingToInstall,
+            gguf::PATH_LOCAL_MODEL_DATA.as_bytes(),
+            &mut text,
+        );
         if !stream_answer(sender_task_id, status, MSG_TYPE_INSTALL_CHUNK, message) {
             emit_response_as(sender_task_id, status, MSG_TYPE_INSTALL, message, tx_buf);
         }
@@ -6823,7 +6883,11 @@ fn install_model_file(sender_task_id: u64, tx_buf: &mut [u8; 1024]) {
 
     if std::ipc_send(std::ai::SERVICE_STORAGE_TASK_ID, MSG_TYPE_INSTALL, b"INSL").is_err() {
         let mut text = [0u8; 256];
-        let (status, message) = install_notice(InstallOutcome::RequestRefused, &mut text);
+        let (status, message) = install_notice(
+            InstallOutcome::RequestRefused,
+            gguf::PATH_LOCAL_MODEL_DATA.as_bytes(),
+            &mut text,
+        );
         if !stream_answer(sender_task_id, status, MSG_TYPE_INSTALL_CHUNK, message) {
             emit_response_as(sender_task_id, status, MSG_TYPE_INSTALL, message, tx_buf);
         }
@@ -6864,7 +6928,8 @@ fn install_model_file(sender_task_id: u64, tx_buf: &mut [u8; 1024]) {
     };
 
     let mut text = [0u8; 256];
-    let (status, message) = install_notice(outcome, &mut text);
+    let (status, message) =
+        install_notice(outcome, gguf::PATH_LOCAL_MODEL_DATA.as_bytes(), &mut text);
     if !stream_answer(sender_task_id, status, MSG_TYPE_INSTALL_CHUNK, message) {
         emit_response_as(sender_task_id, status, MSG_TYPE_INSTALL, message, tx_buf);
     }
@@ -6877,8 +6942,9 @@ enum InstallOutcome {
     NothingToInstall,
     /// The kernel would not deliver the request to the storage service.
     RequestRefused,
-    /// The kernel published the candidate and the trust decision names that
-    /// exact generation.
+    /// The kernel published the artifact and the trust decision names that
+    /// exact generation, whether the request moved the file or adopted the
+    /// publication the device already held.
     Installed(u64),
     /// No publication was observed for the imported source.
     Absent(u64),
@@ -6895,12 +6961,21 @@ enum InstallOutcome {
 /// what the source file's listing stated and what the model namespace now reports
 /// -- are the entire claim, and a sentence that said "installed" over a copy that
 /// stopped part-way is exactly the lie the Platform Truth Contract forbids.
-fn install_notice(outcome: InstallOutcome, out: &mut [u8]) -> (u32, &[u8]) {
+fn install_notice<'a>(
+    outcome: InstallOutcome,
+    path: &'a [u8],
+    out: &'a mut [u8],
+) -> (u32, &'a [u8]) {
     let mut notice = Notice::new(out);
     let status = match &outcome {
         InstallOutcome::NothingToInstall => {
+            // WHY the sentence names both: this answer is reached when the
+            // device holds no published generative model AND no import
+            // document and no local slot. A sentence that mentioned only the
+            // folders would leave a reader who has a published model on the
+            // device looking for it in the wrong place.
             notice.word(
-                b"Nothing to install: the download and incoming folders hold no readable .gguf.",
+                b"Nothing to install: no model is published, and the download and incoming folders hold no readable .gguf.",
             );
             std::ai::STATUS_UNAVAILABLE
         }
@@ -6909,9 +6984,17 @@ fn install_notice(outcome: InstallOutcome, out: &mut [u8]) -> (u32, &[u8]) {
             std::ai::STATUS_ERROR
         }
         InstallOutcome::Installed(size) => {
+            // WHY the path is named rather than recited: the sentence is the
+            // only place the reader learns which file the trust decision
+            // covers, and a decision made about the device's own generative
+            // model is not the sentence about a file moved out of the import
+            // trees. Naming a path the bytes are not at is the lie this notice
+            // exists to avoid.
             notice.word(b"Model file published and trusted: ");
             notice.byte_count(*size);
-            notice.word(b" bytes at /data/models/local_model.gguf.");
+            notice.word(b" bytes at ");
+            notice.word(path);
+            notice.word(b".");
             std::ai::STATUS_SUCCESS
         }
         InstallOutcome::Absent(stated) => {
@@ -12093,7 +12176,8 @@ mod tests {
     #[test]
     fn test_install_notice_calls_only_a_published_artifact_installed() {
         let mut out = [0u8; 256];
-        let (status, notice) = install_notice(InstallOutcome::Installed(4096), &mut out);
+        let (status, notice) =
+            install_notice(InstallOutcome::Installed(4096), gguf::PATH_LOCAL_MODEL_DATA.as_bytes(), &mut out);
         assert_eq!(status, std::ai::STATUS_SUCCESS);
         assert_eq!(
             notice,
@@ -12101,7 +12185,11 @@ mod tests {
         );
 
         let mut out = [0u8; 256];
-        let (status, notice) = install_notice(InstallOutcome::PublicationIncomplete, &mut out);
+        let (status, notice) = install_notice(
+            InstallOutcome::PublicationIncomplete,
+            gguf::PATH_LOCAL_MODEL_DATA.as_bytes(),
+            &mut out,
+        );
         assert_ne!(status, std::ai::STATUS_SUCCESS);
         assert_eq!(
             notice,
@@ -12110,7 +12198,11 @@ mod tests {
         assert!(!notice.starts_with(b"Model file published"), "a partial copy is not a publication");
 
         let mut out = [0u8; 256];
-        let (status, notice) = install_notice(InstallOutcome::Absent(4096), &mut out);
+        let (status, notice) = install_notice(
+            InstallOutcome::Absent(4096),
+            gguf::PATH_LOCAL_MODEL_DATA.as_bytes(),
+            &mut out,
+        );
         assert_ne!(status, std::ai::STATUS_SUCCESS);
         assert_eq!(
             notice,
@@ -12121,7 +12213,11 @@ mod tests {
     #[test]
     fn test_install_notice_refuses_an_unbound_publication() {
         let mut out = [0u8; 256];
-        let (status, notice) = install_notice(InstallOutcome::AdoptionRefused, &mut out);
+        let (status, notice) = install_notice(
+            InstallOutcome::AdoptionRefused,
+            gguf::PATH_LOCAL_MODEL_DATA.as_bytes(),
+            &mut out,
+        );
         assert_ne!(status, std::ai::STATUS_SUCCESS);
         assert_eq!(
             notice,
@@ -12132,15 +12228,23 @@ mod tests {
     #[test]
     fn test_install_notice_reports_what_was_never_asked_for() {
         let mut out = [0u8; 256];
-        let (status, notice) = install_notice(InstallOutcome::NothingToInstall, &mut out);
+        let (status, notice) = install_notice(
+            InstallOutcome::NothingToInstall,
+            gguf::PATH_LOCAL_MODEL_DATA.as_bytes(),
+            &mut out,
+        );
         assert_eq!(status, std::ai::STATUS_UNAVAILABLE);
         assert_eq!(
             notice,
-            b"Nothing to install: the download and incoming folders hold no readable .gguf."
+            b"Nothing to install: no model is published, and the download and incoming folders hold no readable .gguf."
         );
 
         let mut out = [0u8; 256];
-        let (status, notice) = install_notice(InstallOutcome::RequestRefused, &mut out);
+        let (status, notice) = install_notice(
+            InstallOutcome::RequestRefused,
+            gguf::PATH_LOCAL_MODEL_DATA.as_bytes(),
+            &mut out,
+        );
         assert_eq!(status, std::ai::STATUS_ERROR);
         assert_eq!(
             notice,
@@ -12154,10 +12258,34 @@ mod tests {
     #[test]
     fn test_install_notice_counts_bytes_past_a_u32() {
         let mut out = [0u8; 256];
-        let (_, notice) = install_notice(InstallOutcome::Installed(5_000_000_000), &mut out);
+        let (_, notice) = install_notice(
+            InstallOutcome::Installed(5_000_000_000),
+            gguf::PATH_LOCAL_MODEL_DATA.as_bytes(),
+            &mut out,
+        );
         assert_eq!(
             notice,
             b"Model file published and trusted: 5000000000 bytes at /data/models/local_model.gguf."
+        );
+    }
+
+    /// WHY this is tested on its own: the request can adopt the generative model
+    /// the device already publishes instead of moving a file into the local
+    /// slot, and the sentence then has to name the path that decision covers. A
+    /// sentence that still recited the local slot would report a trust decision
+    /// about a file the request never touched.
+    #[test]
+    fn test_install_notice_names_the_path_the_decision_covers() {
+        let mut out = [0u8; 256];
+        let (status, notice) = install_notice(
+            InstallOutcome::Installed(521_536),
+            gguf::PATH_GEMMA4_MOBILE_LITE_DATA.as_bytes(),
+            &mut out,
+        );
+        assert_eq!(status, std::ai::STATUS_SUCCESS);
+        assert_eq!(
+            notice,
+            b"Model file published and trusted: 521536 bytes at /data/models/gemma4-mobile-lite.gguf."
         );
     }
 
