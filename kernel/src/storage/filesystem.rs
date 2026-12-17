@@ -258,10 +258,10 @@ fn announce_observed_capacity<D: BlockDevice + ?Sized>(scope: &str, fs: &InterFs
 pub fn init_block_filesystem_with_layout(device: &mut dyn BlockDevice, layout: FilesystemLayout) -> Result<(), FsBackendError> {
     let region = region_for_layout(device.sector_count(), layout)?;
     guard_region(device, layout.base_lba, region, "InterFS format")?;
-    // WHY everything is forgotten first: the mount below may format the
-    // region, and a cached placement from before the format names sectors
-    // that hold something else now.
-    forget_all_placements();
+    // WHY this device's placements are forgotten first: the mount below may
+    // format the region, and a cached placement from before the format names
+    // sectors that hold something else now.
+    forget_all_placements(device);
     match InterFs::mount_region(device, layout.base_lba, region) {
         Ok(fs) => {
             // A device that grew since the filesystem was formatted keeps the
@@ -323,9 +323,23 @@ struct CachedPlacement {
     capacity: u32,
     /// The length the file's inode publishes.
     file_size: u64,
+    /// The geometry of the region this placement was resolved against.
+    ///
+    /// WHY the geometry belongs to the placement and not to the cache: a
+    /// placement names sectors, and sectors mean nothing without the region's
+    /// shape. One cache that held one geometry would answer for a device it
+    /// was not resolved against, and the bytes it named would be at the wrong
+    /// place.
+    layout: FsLayout,
+    /// The sector count of the device this placement was resolved against.
+    ///
+    /// WHY the device is named and not only its geometry: two devices can
+    /// carry the same region size, and a placement resolved against one of
+    /// them names sectors that hold something else on the other.
+    device_sectors: u32,
 }
 
-/// The cached geometry and placements of the block filesystem.
+/// The cached view of the block filesystem's published placements.
 ///
 /// WHY this exists: a payload is read in chunks, and resolving a path to its
 /// placement means mounting the filesystem and walking its inode table. A
@@ -340,8 +354,6 @@ struct CachedPlacement {
 /// WHY a write forgets it: the cache holds what the filesystem last
 /// published, and a write changes what the filesystem publishes.
 struct MetadataCache {
-    /// The geometry of the region the filesystem occupies.
-    layout: FsLayout,
     /// The placements this cache has resolved.
     placements: Vec<CachedPlacement>,
 }
@@ -366,6 +378,21 @@ static METADATA_CACHE: spin::Mutex<Option<MetadataCache>> = spin::Mutex::new(Non
 pub fn prime_placement(path: &str) -> Result<(), FsBackendError> {
     let mut guard = ATA_PRIMARY.lock();
     let device = guard.as_mut().ok_or(FsBackendError::NoSpace)?;
+    prime_placement_with_device(device, path)
+}
+
+/// Fills the cache with a path's placement, resolved against `device`.
+///
+/// WHY the device is a parameter and not always the primary one: the cache is
+/// a fact about one device, and a caller that primes it against another
+/// device would leave every later reader believing the wrong extent is that
+/// file's. The primary device is the only one production code names, and this
+/// entry point exists so a test can prime the cache against the device it
+/// actually holds.
+pub fn prime_placement_with_device(
+    device: &mut dyn BlockDevice,
+    path: &str,
+) -> Result<(), FsBackendError> {
     if cached_placement(device, path).is_none() {
         resolve_placement(device, path)?;
     }
@@ -375,10 +402,17 @@ pub fn prime_placement(path: &str) -> Result<(), FsBackendError> {
 /// WHY the path and not the whole cache: a write to one file does not move
 /// another file, and the files a device reads most are the ones a write
 /// touches least.
-fn forget_placement(path: &str) {
+///
+/// WHY the device is named and not only the path: two devices can carry the
+/// same path, and a write on one of them does not change what the other
+/// published.
+fn forget_placement(device: &dyn BlockDevice, path: &str) {
+    let total = device.sector_count();
     let mut cache = METADATA_CACHE.lock();
     if let Some(cache) = cache.as_mut() {
-        cache.placements.retain(|placement| placement.path != path);
+        cache.placements.retain(|placement| {
+            placement.path != path || placement.device_sectors != total
+        });
     }
 }
 
@@ -391,9 +425,20 @@ pub fn cached_placement_count() -> usize {
     METADATA_CACHE.lock().as_ref().map(|cache| cache.placements.len()).unwrap_or(0)
 }
 
-/// Forgets every cached placement.
-fn forget_all_placements() {
-    METADATA_CACHE.lock().take();
+/// Forgets every cached placement resolved against one device.
+///
+/// WHY the device and not the whole cache: a format or a recovery on one
+/// device republishes that device's inodes, and the placements resolved
+/// against it name sectors the format or the recovery replaced. The
+/// placements of a different device were resolved against a filesystem that
+/// did not move, and throwing them away would cost every reader on it a walk
+/// of the inode table it did not need to pay again.
+fn forget_all_placements(device: &dyn BlockDevice) {
+    let total = device.sector_count();
+    let mut cache = METADATA_CACHE.lock();
+    if let Some(cache) = cache.as_mut() {
+        cache.placements.retain(|placement| placement.device_sectors != total);
+    }
 }
 
 /// The placement already cached for a path, or nothing if the cache does not
@@ -413,14 +458,20 @@ fn cached_placement(
     let region = filesystem_region_sectors(total).ok()?;
     let cache = METADATA_CACHE.lock();
     let cache = cache.as_ref()?;
-    if cache.layout.data_start + cache.layout.data_sectors > region {
-        return None;
-    }
     cache
         .placements
         .iter()
-        .find(|entry| entry.path == path)
-        .map(|entry| (cache.layout, entry.clone()))
+        .find(|entry| entry.path == path && entry.device_sectors == total)
+        .and_then(|entry| {
+            // WHY the layout is checked against the region and not just the
+            // device: the entry carries the geometry it was resolved against,
+            // and a geometry that does not fit the device now is a geometry
+            // for a disk this one is not.
+            if entry.layout.data_start + entry.layout.data_sectors > region {
+                return None;
+            }
+            Some((entry.layout, entry.clone()))
+        })
 }
 
 /// Resolves a path to the placement the filesystem published for it.
@@ -438,31 +489,30 @@ fn resolve_placement(
     let layout = fs.layout();
     drop(fs);
     if recovered {
-        // WHY the whole cache goes: a recovery republishes an inode, and the
-        // cached placements were resolved against the state it replaced.
-        forget_all_placements();
+        // WHY this device's cache goes: a recovery republishes an inode, and
+        // the cached placements were resolved against the state it replaced.
+        forget_all_placements(device);
     }
     let placement = CachedPlacement {
         path: path.to_string(),
         start_sector,
         capacity: sectors,
         file_size,
+        layout,
+        device_sectors: device.sector_count(),
     };
     let mut cache = METADATA_CACHE.lock();
-    let layout = match cache.as_mut() {
-        Some(cache) => {
-            cache.placements.retain(|entry| entry.path != path);
-            cache.placements.push(placement.clone());
-            while cache.placements.len() > METADATA_CACHE_PLACEMENTS {
-                cache.placements.remove(0);
-            }
-            cache.layout
-        }
-        None => {
-            *cache = Some(MetadataCache { layout, placements: alloc::vec![placement.clone()] });
-            layout
-        }
-    };
+    let cache = cache.get_or_insert_with(|| MetadataCache { placements: alloc::vec![] });
+    // WHY the entry is replaced and not merged: the placement that just came
+    // back from the medium is the one the filesystem publishes now, and the
+    // one beside it was resolved before whatever changed it did.
+    cache.placements.retain(|entry| {
+        entry.path != path || entry.device_sectors != placement.device_sectors
+    });
+    cache.placements.push(placement.clone());
+    while cache.placements.len() > METADATA_CACHE_PLACEMENTS {
+        cache.placements.remove(0);
+    }
     Ok((layout, placement))
 }
 
@@ -528,7 +578,7 @@ fn store_data_file_with_device_inner(device: &mut dyn BlockDevice, path: &str, d
     // WHY the placement is forgotten whatever the outcome: a refused write may
     // still have moved an extent, and a cached placement that names the wrong
     // sectors is worse than a placement that has to be resolved again.
-    forget_placement(path);
+    forget_placement(device, path);
     outcome
 }
 
@@ -575,7 +625,7 @@ fn reserve_data_file_with_device_inner(
     guard_region(device, BLOCK_FS_BASE_LBA, region, "InterFS write")?;
     let mut fs = InterFs::mount_region(device, BLOCK_FS_BASE_LBA, region)?;
     let outcome = fs.reserve_stream(path, capacity);
-    forget_placement(path);
+    forget_placement(device, path);
     outcome
 }
 
@@ -709,27 +759,35 @@ fn store_data_file_range_with_device_inner(
         }
         None => None,
     };
-    let app = append;
-        // WHY the bytes are written before the length is published: a crash
-        // between the two leaves the file at its old size, and the bytes past
-        // it are not part of the file. The order is the commit rule the
-        // general write path uses.
-        if let Some((layout, placement, end)) = app {
-            let written = write_placement(device, &layout, &placement, offset, data)?;
-            // WHY the length is published per chunk and not once at the end:
-            // the length is the file's commit point, and a crash between a
-            // chunk's bytes and its length leaves the file at the last
-            // published size rather than the size the caller reached. The
-            // reservation's extent is already there, so this is one inode
-            // write and not a second pass over the payload.
-            publish_placed_length(device, path, &placement, end)?;
-            return Ok(written);
-        }
+    if let Some((layout, placement, end)) = append {
+        let written = write_placement(device, &layout, &placement, offset, data)?;
+        // WHY the length is published per chunk and not once at the end:
+        // the length is the file's commit point, and a crash between a
+        // chunk's bytes and its length leaves the file at the last published
+        // size rather than the size the caller reached. The reservation's
+        // extent is already there, so this is one inode write and not a
+        // second pass over the payload.
+        publish_placed_length(device, path, &placement, end)?;
+        // WHY the cached length is advanced only after the publish succeeded:
+        // the publish compares the medium's length against the length the
+        // cache holds, and the cache is what tells it what the medium
+        // published before this chunk. A cache that still named the length
+        // from before the copy would refuse the second chunk of every copy --
+        // the medium would say 64 KiB and the cache would say zero -- and a
+        // copy that stops at its first chunk is a publication of a truncated
+        // payload.
+        //
+        // WHY it is advanced and not set: the length only ever grows here,
+        // and a cache that went backwards would name a length the medium has
+        // already passed.
+        advance_placement_length(device, path, end);
+        return Ok(written);
+    }
     let region = filesystem_region_sectors(device.sector_count())?;
     guard_region(device, BLOCK_FS_BASE_LBA, region, "InterFS write")?;
     let mut fs = InterFs::mount_region(device, BLOCK_FS_BASE_LBA, region)?;
     let outcome = fs.write_at(path, offset, data);
-    forget_placement(path);
+    forget_placement(device, path);
     outcome
 }
 
@@ -784,6 +842,33 @@ fn write_placement(
     Ok(written)
 }
 
+/// Advances the cached length of a file whose bytes were published.
+///
+/// WHY this is separate from the publish and runs after it: the publish is
+/// the commit, and the cache is a view of what the medium has published. A
+/// cache that claimed a length the medium never accepted would let the next
+/// chunk write into an extent the filesystem believes is a different length,
+/// and the commit that follows would refuse it -- after the bytes were
+/// already on the medium.
+///
+/// WHY it only ever grows: a file's published length does not shrink through
+/// this path, and a cache that went backwards would name a length the medium
+/// has already passed.
+fn advance_placement_length(device: &dyn BlockDevice, path: &str, new_size: u64) {
+    let total = device.sector_count();
+    let mut cache = METADATA_CACHE.lock();
+    let Some(cache) = cache.as_mut() else { return; };
+    if let Some(placement) = cache
+        .placements
+        .iter_mut()
+        .find(|p| p.path == path && p.device_sectors == total)
+    {
+        if new_size > placement.file_size {
+            placement.file_size = new_size;
+        }
+    }
+}
+
 /// Publishes a new length for a file whose bytes were written in place.
 fn publish_placed_length(
     device: &mut dyn BlockDevice,
@@ -816,7 +901,7 @@ pub fn publish_stream_length(path: &str, new_size: u64) -> Result<(), FsBackendE
     let mut fs = InterFs::mount_region(device, BLOCK_FS_BASE_LBA, region)?;
     let placement = fs.placement_of(path)?;
     let result = fs.publish_length(path, &(placement.0, placement.1), new_size);
-    forget_placement(path);
+    forget_placement(device, path);
     result
 }
 
@@ -898,7 +983,7 @@ fn truncate_data_file_with_device_inner(
     guard_region(device, BLOCK_FS_BASE_LBA, region, "InterFS write")?;
     let mut fs = InterFs::mount_region(device, BLOCK_FS_BASE_LBA, region)?;
     let outcome = fs.truncate_file(path, new_size);
-    forget_placement(path);
+    forget_placement(device, path);
     outcome
 }
 
@@ -984,7 +1069,7 @@ fn remove_data_file_with_device_inner(
         Err(FsBackendError::FileNotFound) => Ok(()),
         Err(e) => Err(e),
     };
-    forget_placement(path);
+    forget_placement(device, path);
     outcome
 }
 
@@ -1971,6 +2056,136 @@ mod tests {
         fs.read_at(path, 0, &mut head).expect("the head reads");
         for (i, b) in head.iter().enumerate() {
             assert_eq!(*b, payload_byte(i as u64), "byte {} survived the remount", i);
+        }
+    }
+
+    /// The publication copy the VFS performs before a payload is named immutable:
+    /// read a block-backed source in chunks, write each chunk to a fresh
+    /// content-addressed artifact, then publish the reached length.
+    ///
+    /// WHY this test exists: the guest logged
+    /// "could not be copied to an immutable backing name; it is not published"
+    /// while the same shape of copy passes when it is written through one
+    /// namespace. The copy spans two namespaces -- the source is the block
+    /// spill (`/data/.vfs.s.`) and the destination is the content-addressed
+    /// artifact (`/data/.vfs.a.`) -- and a failure that only shows when both
+    /// are involved has to be pinned rather than left to a boot log.
+    ///
+    /// WHY the placements are primed and not left to the callers: the copy in
+    /// the guest resolves both names once and then writes every chunk straight
+    /// into the cached extent. A test that let each chunk resolve its own
+    /// placement would take the slow path, and the slow path reads the
+    /// published length from the medium every time -- so the defect this pins,
+    /// a cached length that stops naming what the medium published, would
+    /// never appear.
+    #[test]
+    fn the_publication_copy_from_spill_to_artifact_stays_whole() {
+        let source = "/data/.vfs.s.0123456789abcdef0123456789abcdef";
+        let target = "/data/.vfs.a.0123456789abcdef0123456789abcdef";
+        // WHY a sparse device: the copy holds a source and a destination of the
+        // same size at once, and the packaged reference device (4 MiB) cannot
+        // hold two 512 KiB payloads plus their extents. The guest provisions
+        // onto its 6 GiB data disk, so the test uses a device that can -- and
+        // a sparse one, because a dense device of that size would cost a
+        // gigabyte of host memory to prove a defect that is about metadata.
+        //
+        // WHY the size is one no other test uses: the placement cache is a
+        // fact about one device, and a test that ran against a device another
+        // test was using would be reading the other's filesystem.
+        let mut dev = SparseDevice::new(2_097_153);
+        init_block_filesystem_with_device(&mut dev).expect("format a data device");
+
+        const SIZE: usize = 521_536;
+        const CHUNK: usize = 64 * 1024;
+
+        // The source: a reserved block-spill file, written chunk by chunk.
+        reserve_data_file_with_device(&mut dev, source, SIZE as u64).expect("reserve the source");
+        // WHY the placement is primed here: this is what the guest's copy does
+        // before it writes a chunk, and it is what puts the write on the
+        // cached extent.
+        prime_placement_with_device(&mut dev, source).expect("prime the source");
+        let payload: Vec<u8> = (0..SIZE as u64).map(payload_byte).collect();
+        let mut offset = 0usize;
+        while offset < SIZE {
+            let end = core::cmp::min(offset + CHUNK, SIZE);
+            store_data_file_range_with_device(&mut dev, source, offset as u64, &payload[offset..end])
+                .expect("write a source chunk");
+            offset = end;
+        }
+        truncate_data_file_with_device(&mut dev, source, SIZE as u64).expect("publish the source length");
+        assert_eq!(data_file_len_with_device(&mut dev, source), Ok(SIZE as u64));
+
+        // The destination: a fresh artifact name, written chunk by chunk and
+        // then length-published, exactly as the publication copy does.
+        reserve_artifact_file_with_device(&mut dev, target, SIZE as u64).expect("reserve the artifact");
+        prime_placement_with_device(&mut dev, target).expect("prime the artifact");
+        offset = 0;
+        while offset < SIZE {
+            let end = core::cmp::min(offset + CHUNK, SIZE);
+            let mut buf = alloc::vec![0u8; end - offset];
+            let got = load_data_file_range_with_device(&mut dev, source, offset as u64, &mut buf)
+                .expect("read a source chunk");
+            assert_eq!(got, end - offset);
+            store_artifact_file_range_with_device(&mut dev, target, offset as u64, &buf)
+                .expect("write an artifact chunk");
+            offset = end;
+        }
+        truncate_artifact_file_with_device(&mut dev, target, SIZE as u64).expect("publish the artifact length");
+        assert_eq!(data_file_len_with_device(&mut dev, target), Ok(SIZE as u64));
+
+        // Every byte of the destination equals the source.
+        offset = 0;
+        while offset < SIZE {
+            let end = core::cmp::min(offset + CHUNK, SIZE);
+            let mut buf = alloc::vec![0u8; end - offset];
+            let got = load_data_file_range_with_device(&mut dev, target, offset as u64, &mut buf)
+                .expect("read an artifact chunk back");
+            assert_eq!(got, end - offset);
+            assert_eq!(&buf[..], &payload[offset..end], "artifact chunk at {} differs", offset);
+            offset = end;
+        }
+    }
+
+    /// The defect behind the guest's "could not be copied to an immutable
+    /// backing name": a chunked write that goes straight into the cached
+    /// extent commits each chunk's length, and the cache has to name the
+    /// length the medium published before the next chunk's commit compares
+    /// against it.
+    ///
+    /// WHY the commit is the thing that refuses: the commit checks that the
+    /// file still publishes the length the writer believes it does. A cache
+    /// that stopped at the pre-copy length would make the medium say 64 KiB
+    /// and the cache say zero, and the second chunk of every copy would be
+    /// refused -- which is exactly what the guest reported.
+    #[test]
+    fn a_chunked_write_onto_the_cached_extent_publishes_every_chunk() {
+        // WHY a size no other test uses: the placement cache is a fact about
+        // one device, and a test that ran against a device another test was
+        // using would be reading the other's filesystem.
+        let mut dev = SparseDevice::new(2_097_155);
+        init_block_filesystem_with_device(&mut dev).expect("format a data device");
+        let path = "/data/.vfs.a.chunked-publication.gguf";
+
+        const SIZE: usize = 3 * 64 * 1024;
+        reserve_artifact_file_with_device(&mut dev, path, SIZE as u64).expect("reserve the extent");
+        prime_placement_with_device(&mut dev, path).expect("prime the placement");
+
+        let payload: Vec<u8> = (0..SIZE as u64).map(payload_byte).collect();
+        let mut offset = 0usize;
+        while offset < SIZE {
+            let end = core::cmp::min(offset + 64 * 1024, SIZE);
+            store_artifact_file_range_with_device(&mut dev, path, offset as u64, &payload[offset..end])
+                .unwrap_or_else(|e| panic!("the chunk at {offset} was refused: {e:?}"));
+            // WHY the length is checked per chunk: a copy that stops at its
+            // first chunk publishes a truncated payload, and the length is
+            // the only thing that says how much of the payload the medium
+            // holds.
+            assert_eq!(
+                data_file_len_with_device(&mut dev, path),
+                Ok(end as u64),
+                "the chunk at {offset} did not publish its length"
+            );
+            offset = end;
         }
     }
 }

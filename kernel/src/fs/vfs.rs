@@ -1288,6 +1288,7 @@ impl Vfs {
             return (self.spill.file_len)(to).is_none();
         }
         if !(self.spill.reserve)(to, size as u64) {
+            crate::serial_println!("[VFS COPY] reserve failed for {} ({} bytes)", to, size);
             return false;
         }
         // WHY both names are resolved before the copy starts: the copy reads
@@ -1302,27 +1303,45 @@ impl Vfs {
         while offset < size {
             let want = core::cmp::min(chunk.len(), size - offset);
             if (self.spill.read_at)(from, offset as u64, &mut chunk[..want]) != Some(want) {
+                crate::serial_println!(
+                    "[VFS COPY] read failed at {} of {} from {}",
+                    offset,
+                    size,
+                    from
+                );
                 let _ = (self.spill.remove)(to);
                 return false;
             }
             if !(self.spill.write_at)(to, offset as u64, &chunk[..want]) {
+                crate::serial_println!(
+                    "[VFS COPY] write failed at {} of {} to {}",
+                    offset,
+                    size,
+                    to
+                );
                 let _ = (self.spill.remove)(to);
                 return false;
             }
             offset += want;
         }
-        // WHY the length is confirmed and not written: the copy's chunks each
-        // published the length they reached, so the final length is already on
-        // the medium. Reading it back is the check that they all landed.
-        //
-        // WHY a shorter file is a refusal: a reservation that published less
+        // WHY the length is published and then confirmed: the truncate is the
+        // copy's final commit -- the chunks each published the length they
+        // reached -- and the read back is the check that every chunk landed.
+        // A shorter file is a refusal: a reservation that published less
         // than the payload holds is a copy that stopped, and the artifact
         // built on it would be a publication of truncated bytes.
         if !(self.spill.truncate)(to, size as u64) {
+            crate::serial_println!("[VFS COPY] truncate failed for {} to {}", to, size);
             let _ = (self.spill.remove)(to);
             return false;
         }
-        matches!((self.spill.file_len)(to), Some(length) if length == size as u64)
+        let len = (self.spill.file_len)(to);
+        if !matches!(len, Some(length) if length == size as u64) {
+            crate::serial_println!("[VFS COPY] length check failed: {:?} != {}", len, size);
+            let _ = (self.spill.remove)(to);
+            return false;
+        }
+        true
     }
 
     /// Counts the descriptors that still name one inode.
