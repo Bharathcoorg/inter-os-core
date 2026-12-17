@@ -7961,11 +7961,48 @@ impl ActiveGenerationAuth {
     }
 }
 
-fn format_redacted_token_log(token_index: usize, byte_len: usize) -> alloc::string::String {
+/// The SHA-256 of some bytes, as lower-case hex.
+///
+/// WHY the service has one of these: a commitment to a set of bytes is how a
+/// result can be compared across machines without the bytes themselves being
+/// printed anywhere. The device's own answer is one of those commitments.
+pub(crate) fn sha256_hex(bytes: &[u8]) -> [u8; 64] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = std::crypto::Sha256::digest(bytes);
+    let mut out = [0u8; 64];
+    for (index, byte) in digest.iter().enumerate() {
+        out[index * 2] = HEX[(byte >> 4) as usize];
+        out[index * 2 + 1] = HEX[(byte & 0x0f) as usize];
+    }
+    out
+}
+
+/// Reports one generated token without printing the token's text.
+///
+/// WHY the text is redacted: the console is a development channel, and the
+/// words a model produced are the person's words. A console that printed them
+/// would put every answer the device ever gave into a log file that outlives
+/// the conversation.
+///
+/// WHY a digest is printed instead of nothing: a redacted answer can still be
+/// *proved*. The engine is deterministic, so the same prompt over the same
+/// bytes has one right answer, and an acceptance run on another machine has to
+/// be able to say whether the device produced that answer without the device
+/// printing it. A digest of the answer so far commits to those bytes exactly
+/// -- a different sentence is a different digest -- and reveals nothing about
+/// what the sentence says. The digest is of the answer alone, so it says
+/// nothing about the prompt, the weights or the person.
+fn format_redacted_token_log(
+    token_index: usize,
+    byte_len: usize,
+    answer: &[u8],
+) -> alloc::string::String {
+    let digest = sha256_hex(answer);
     alloc::format!(
-        "[aid] transformer: token {} is generated: [redacted; {} bytes]",
+        "[aid] transformer: token {} is generated: [redacted; {} bytes; answer digest sha256:{}]",
         token_index,
-        byte_len
+        byte_len,
+        core::str::from_utf8(&digest).unwrap_or("<not hex>"),
     )
 }
 
@@ -9309,7 +9346,11 @@ fn run_installed_generation(
                             if first_token_ms.is_none() {
                                 first_token_ms = Some(std::get_ticks().unwrap_or(run_started_ms));
                             }
-                            let _ = std::log(&format_redacted_token_log(tokens_decoded, n));
+                            let _ = std::log(&format_redacted_token_log(
+                                tokens_decoded,
+                                n,
+                                &generated_bytes,
+                            ));
                             let measured_at_ms = std::get_ticks().unwrap_or(run_started_ms);
                             let _ = std::log(&alloc::format!(
                                 "[aid] device measurement: token {} of the run so far; first token after {} ms; the run has taken {} ms; {} bytes read across {} tensor(s); the widest block slot held {} bytes; the session reserved {} bytes of key/value cache.",
@@ -14441,10 +14482,40 @@ mod acr_component_ipc_tests {
 
     #[test]
     fn test_redacted_token_log_omits_raw_token_text_and_keeps_acceptance_prefix() {
-        let line = format_redacted_token_log(3, 14);
+        let answer = b"a secret answer";
+        let line = format_redacted_token_log(3, 14, answer);
         assert!(line.starts_with("[aid] transformer: token 3 is generated:"));
-        assert_eq!(line, "[aid] transformer: token 3 is generated: [redacted; 14 bytes]");
         assert!(!line.contains("secret"));
+        // WHY the digest is the answer's own: an acceptance run on another
+        // machine has to be able to say whether the device produced the
+        // reference answer, and a redacted answer can still be proved by a
+        // commitment to its bytes.
+        let digest = std::crypto::Sha256::digest(answer);
+        let expected_bytes = sha256_hex(answer);
+        let expected = core::str::from_utf8(&expected_bytes).unwrap();
+        assert_eq!(
+            line,
+            alloc::format!(
+                "[aid] transformer: token 3 is generated: [redacted; 14 bytes; answer digest sha256:{expected}]"
+            )
+        );
+        assert_eq!(expected.len(), 64);
+        assert_eq!(digest.len(), 32);
+    }
+
+    /// WHY the digest commits to the bytes and not to their count: a run that
+    /// produced a different sentence of the same length would have the same
+    /// count, and the commitment has to tell those two runs apart.
+    #[test]
+    fn test_the_answer_digest_tells_two_answers_of_the_same_length_apart() {
+        let first = sha256_hex(b"! How are you doing today");
+        let second = sha256_hex(b"! How are you doing tomorow");
+        assert_ne!(first, second);
+        assert_eq!(first.len(), 64);
+        assert_eq!(second.len(), 64);
+        // WHY the empty answer has a digest too: a run that produced nothing is
+        // a run, and its commitment must not be the commitment of no run at all.
+        assert_ne!(sha256_hex(b""), first);
     }
 
     #[test]

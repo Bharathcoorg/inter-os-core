@@ -4959,6 +4959,18 @@ pub mod tests {
             sampled,
             core::str::from_utf8(&text[..written]).unwrap_or("<not utf-8>"),
         );
+        // WHY the answer's digest is published here: the device redacts the
+        // words a model produced, so the only way an acceptance run on another
+        // machine can say whether the device produced this answer is by
+        // comparing a commitment to those bytes. The digest is of the answer
+        // alone, and it is printed here so the reference is a measurement this
+        // engine made rather than a constant somebody typed into a script.
+        let answer_digest = crate::sha256_hex(&text[..written]);
+        rust_std::println!(
+            "GENERATION DIGEST: sha256={} bytes={}",
+            core::str::from_utf8(&answer_digest).unwrap_or("<not hex>"),
+            written,
+        );
         // WHY a second, machine-readable line for the timing: speed is a claim
         // the platform makes about a device, and a claim with no measurement
         // behind it is the exact failure the truth contract exists to prevent.

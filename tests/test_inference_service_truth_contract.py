@@ -962,6 +962,80 @@ def test_the_adoption_is_not_reported_as_a_moved_file():
     )
 
 
+def test_a_generated_answer_is_committed_to_and_not_printed():
+    """The device proves which answer it produced without printing the answer.
+
+    WHY this case exists: the guest redacts the words a model produced, because
+    the console is a development channel and an answer is the person's own
+    text. A redacted answer can still be *proved*: the engine is deterministic,
+    so the same prompt over the same bytes has one right answer, and an
+    acceptance run on another machine has to be able to say whether the device
+    produced it. A digest of the answer so far is that proof -- a different
+    sentence is a different digest -- and it reveals nothing about the words.
+
+    WHY the digest covers the answer and not the prompt or the weights: a
+    commitment that covered more than the answer would say something about the
+    person's prompt on a channel that exists to keep it quiet.
+    """
+    lib = lib_source()
+    reporter = function_body(lib, "fn format_redacted_token_log")
+    assert "sha256_hex(answer)" in flat(reporter), (
+        "the reported line does not commit to the answer's bytes"
+    )
+    assert "answer digest sha256:" in reporter, (
+        "the reported line names no digest for a reader to compare"
+    )
+    assert "redacted" in reporter, (
+        "the reported line no longer says the answer itself was withheld"
+    )
+
+    # WHY the route hands the answer to the reporter: a commitment to an empty
+    # answer is a commitment to nothing, and the line would then prove that the
+    # device said nothing at all.
+    route = function_body(lib, "fn run_installed_generation")
+    assert "format_redacted_token_log(" in route, (
+        "the generative route no longer reports the tokens it produced"
+    )
+    assert "&generated_bytes" in flat(route), (
+        "the reported commitment is not over the answer the device produced"
+    )
+
+    # WHY the digest is the answer's own and not a count: a run that produced a
+    # different sentence of the same length would have the same count.
+    digest = function_body(lib, "fn sha256_hex")
+    assert "std::crypto::Sha256::digest(bytes)" in flat(digest), (
+        "the commitment is not a digest of the bytes it claims to commit to"
+    )
+
+
+def test_the_host_reference_publishes_the_commitment_the_guest_run_is_checked_against():
+    """The reference the guest is compared to is a measurement, not a constant.
+
+    WHY: the acceptance run compares a commitment. If the reference's
+    commitment were a number somebody typed into a script, the comparison would
+    prove that the device agreed with a person rather than with the engine, and
+    a wrong constant would turn the whole check into a tautology.
+    """
+    weights = read("weights.rs")
+    reference = function_body(weights, "fn the_published_generative_file_runs_on_this_host_and_samples_a_token")
+    assert "GENERATION DIGEST:" in reference, (
+        "the host reference does not publish the digest of the answer it measured"
+    )
+    assert "crate::sha256_hex(" in flat(reference), (
+        "the published digest is not over the answer the engine produced"
+    )
+
+    script = (ROOT / "tests" / "verify_e2b_guest_generation.py").read_text(encoding="utf-8")
+    assert "HOST_REFERENCE_DIGEST" in script, (
+        "the guest acceptance names no digest to compare the device's answer against"
+    )
+    # WHY the script checks its own pair: a text and a digest typed by hand
+    # can disagree, and a disagreement would make the comparison meaningless.
+    assert "hashlib.sha256(HOST_REFERENCE_TEXT.encode" in script, (
+        "the guest acceptance does not check that its reference text and digest agree"
+    )
+
+
 def test_an_install_mints_no_new_authority():
     """The write stays with the one service the platform already grants it to.
 
