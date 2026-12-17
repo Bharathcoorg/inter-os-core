@@ -8,6 +8,7 @@
 //! This is the foundational block device driver for persistent storage in Inter OS.
 
 use alloc::string::String;
+use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
 
 pub use crate::storage::block::{BlockDevice, BlockDeviceError};
@@ -62,6 +63,14 @@ const CMD_CACHE_FLUSH: u8 = 0xE7;
 /// program, so the plain command is the one the taskfile this driver writes
 /// actually describes.
 const CMD_READ_DMA: u8 = 0xC8;
+/// The bus-master write command.
+///
+/// WHY the command exists: the program-controlled write path moves a sector
+/// through two hundred and fifty-six port writes, and a payload the device
+/// has to write whole -- a model file, an update image -- pays that per
+/// sector. The bus-master command moves the same bytes the other way, from
+/// the engine's buffer to the medium.
+const CMD_WRITE_DMA: u8 = 0xCA;
 
 /// ATA Status bits.
 const STATUS_ERR: u8 = 1 << 0;  // Error
@@ -70,6 +79,138 @@ const STATUS_DF: u8 = 1 << 5;   // Device Fault
 #[allow(dead_code)]
 const STATUS_RDY: u8 = 1 << 6;  // Drive Ready
 const STATUS_BSY: u8 = 1 << 7;  // Drive Busy
+
+/// How many bus-master transfers the measurement window covers.
+///
+/// WHY a window and not a print per transfer: a print per transfer would cost
+/// the path it is measuring more than the measurement itself, because every
+/// line leaves the guest through a serial port. A window of this many transfers
+/// is long enough that the milliseconds it reports are worth reading.
+const DMA_MEASUREMENT_WINDOW: u64 = 1024;
+
+/// The smallest transfer the measurement calls a bulk transfer.
+///
+/// WHY there are two classes: the model read path moves the payload in large
+/// windows, and the filesystem around it asks for single sectors. One rate
+/// over both hides which of the two the time is going to.
+const DMA_BULK_MIN_BYTES: usize = 32 * 1024;
+
+/// The transfers the bus-master path has completed.
+static DMA_TRANSFERS: AtomicU64 = AtomicU64::new(0);
+/// The bytes those transfers moved.
+static DMA_BYTES: AtomicU64 = AtomicU64::new(0);
+/// The status reads the path spent waiting for the engine to stop.
+static DMA_POLLS: AtomicU64 = AtomicU64::new(0);
+/// The milliseconds the bulk transfers themselves took.
+static DMA_BULK_MS: AtomicU64 = AtomicU64::new(0);
+/// The bulk transfers completed.
+static DMA_BULK_TRANSFERS: AtomicU64 = AtomicU64::new(0);
+/// The bytes the bulk transfers moved.
+static DMA_BULK_BYTES: AtomicU64 = AtomicU64::new(0);
+/// The small transfers completed.
+static DMA_SMALL_TRANSFERS: AtomicU64 = AtomicU64::new(0);
+/// The milliseconds the small transfers themselves took.
+static DMA_SMALL_MS: AtomicU64 = AtomicU64::new(0);
+/// The millisecond stamp the current measurement window opened at.
+static DMA_WINDOW_START_MS: AtomicU64 = AtomicU64::new(0);
+/// The byte count the current measurement window opened at.
+static DMA_WINDOW_START_BYTES: AtomicU64 = AtomicU64::new(0);
+/// The status-read count the current measurement window opened at.
+static DMA_WINDOW_START_POLLS: AtomicU64 = AtomicU64::new(0);
+/// The bulk millisecond count the current measurement window opened at.
+static DMA_WINDOW_START_BULK_MS: AtomicU64 = AtomicU64::new(0);
+/// The small transfer count the current measurement window opened at.
+static DMA_WINDOW_START_SMALL_TRANSFERS: AtomicU64 = AtomicU64::new(0);
+/// The small millisecond count the current measurement window opened at.
+static DMA_WINDOW_START_SMALL_MS: AtomicU64 = AtomicU64::new(0);
+/// How many measurement windows have closed.
+static DMA_WINDOWS: AtomicU64 = AtomicU64::new(0);
+
+/// Records one completed bus-master transfer and reports the window's rate.
+///
+/// WHY this exists: the model read path moves the whole of a model file
+/// through this path, and the only honest way to say what a transfer costs is
+/// to count the transfers, the bytes, and the status reads that were spent
+/// waiting for the engine, and to report the rate they add up to. Without the
+/// poll count the rate says only that something is slow; with it, a slow
+/// transfer is either waiting on the controller or moving bytes.
+///
+/// WHY the window's own clock: the milliseconds come from the device's clock,
+/// so the number is the device's own time and not the host's.
+fn record_dma_transfer(bytes: usize, polls: u32, elapsed_ms: u64) {
+    let transfers = DMA_TRANSFERS.fetch_add(1, Ordering::Relaxed) + 1;
+    DMA_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
+    DMA_POLLS.fetch_add(polls as u64, Ordering::Relaxed);
+    let bulk = bytes >= DMA_BULK_MIN_BYTES;
+    if bulk {
+        DMA_BULK_MS.fetch_add(elapsed_ms, Ordering::Relaxed);
+        DMA_BULK_TRANSFERS.fetch_add(1, Ordering::Relaxed);
+        DMA_BULK_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
+    } else {
+        DMA_SMALL_TRANSFERS.fetch_add(1, Ordering::Relaxed);
+        DMA_SMALL_MS.fetch_add(elapsed_ms, Ordering::Relaxed);
+    }
+    if transfers % DMA_MEASUREMENT_WINDOW != 0 {
+        return;
+    }
+    let now_ms = crate::interrupts::monotonic_ms();
+    let bytes_so_far = DMA_BYTES.load(Ordering::Relaxed);
+    let polls_so_far = DMA_POLLS.load(Ordering::Relaxed);
+    let bulk_ms_so_far = DMA_BULK_MS.load(Ordering::Relaxed);
+    let small_transfers_so_far = DMA_SMALL_TRANSFERS.load(Ordering::Relaxed);
+    let small_ms_so_far = DMA_SMALL_MS.load(Ordering::Relaxed);
+    let window_bytes = bytes_so_far - DMA_WINDOW_START_BYTES.swap(bytes_so_far, Ordering::Relaxed);
+    let window_polls = polls_so_far - DMA_WINDOW_START_POLLS.swap(polls_so_far, Ordering::Relaxed);
+    let window_bulk_ms = bulk_ms_so_far - DMA_WINDOW_START_BULK_MS.swap(bulk_ms_so_far, Ordering::Relaxed);
+    let window_small_transfers =
+        small_transfers_so_far - DMA_WINDOW_START_SMALL_TRANSFERS.swap(small_transfers_so_far, Ordering::Relaxed);
+    let window_small_ms = small_ms_so_far - DMA_WINDOW_START_SMALL_MS.swap(small_ms_so_far, Ordering::Relaxed);
+    let start_ms = DMA_WINDOW_START_MS.swap(now_ms, Ordering::Relaxed);
+    let elapsed_ms = now_ms.saturating_sub(start_ms).max(1);
+    let windows = DMA_WINDOWS.fetch_add(1, Ordering::Relaxed) + 1;
+    if windows == 1 {
+        // WHY the first window is not reported: it opens at the first transfer
+        // and would carry every millisecond since boot, which is not the cost
+        // of the transfers inside it.
+        DMA_WINDOW_START_BYTES.store(bytes_so_far, Ordering::Relaxed);
+        DMA_WINDOW_START_POLLS.store(polls_so_far, Ordering::Relaxed);
+        DMA_WINDOW_START_BULK_MS.store(bulk_ms_so_far, Ordering::Relaxed);
+        DMA_WINDOW_START_SMALL_TRANSFERS.store(small_transfers_so_far, Ordering::Relaxed);
+        DMA_WINDOW_START_SMALL_MS.store(small_ms_so_far, Ordering::Relaxed);
+        DMA_WINDOW_START_MS.store(now_ms, Ordering::Relaxed);
+        return;
+    }
+    let mib = window_bytes as f64 / (1024.0 * 1024.0);
+    let rate = mib / (elapsed_ms as f64 / 1000.0);
+    let polls_per_transfer = window_polls as f64 / DMA_MEASUREMENT_WINDOW as f64;
+    let bulk_rate = if window_bulk_ms > 0 {
+        (window_bytes as f64 / (1024.0 * 1024.0)) / (window_bulk_ms as f64 / 1000.0)
+    } else {
+        0.0
+    };
+    crate::serial_println!(
+        "[ATA] bus-master: {} transfers, {:.1} MiB in {} ms = {:.1} MiB/s, {:.1} status reads per transfer",
+        DMA_MEASUREMENT_WINDOW,
+        mib,
+        elapsed_ms,
+        rate,
+        polls_per_transfer
+    );
+    crate::serial_println!(
+        "[ATA] bus-master: bulk transfers ran in {} ms = {:.1} MiB/s; {} small transfers ran in {} ms; {} cached placements",
+        window_bulk_ms,
+        bulk_rate,
+        window_small_transfers,
+        window_small_ms,
+        crate::storage::filesystem::cached_placement_count()
+    );
+    DMA_WINDOW_START_BYTES.store(bytes_so_far, Ordering::Relaxed);
+    DMA_WINDOW_START_POLLS.store(polls_so_far, Ordering::Relaxed);
+    DMA_WINDOW_START_BULK_MS.store(bulk_ms_so_far, Ordering::Relaxed);
+    DMA_WINDOW_START_SMALL_TRANSFERS.store(small_transfers_so_far, Ordering::Relaxed);
+    DMA_WINDOW_START_SMALL_MS.store(small_ms_so_far, Ordering::Relaxed);
+    DMA_WINDOW_START_MS.store(now_ms, Ordering::Relaxed);
+}
 
 /// Primary ATA Controller Hardware Driver.
 pub struct AtaDrive {
@@ -109,6 +250,8 @@ pub struct AtaDrive {
     multi_sector_reads: Option<bool>,
     /// The same, for writes.
     multi_sector_writes: Option<bool>,
+    dma_writes: Option<bool>,
+    consecutive_dma_write_timeouts: u8,
     /// Whether this drive has accepted a bus-master transfer, and whether that
     /// is known yet.
     ///
@@ -144,6 +287,8 @@ impl AtaDrive {
             probe_only: false,
             multi_sector_reads: None,
             multi_sector_writes: None,
+            dma_writes: None,
+            consecutive_dma_write_timeouts: 0,
             dma_reads: None,
             consecutive_dma_timeouts: 0,
         }
@@ -169,6 +314,8 @@ impl AtaDrive {
             probe_only: false,
             multi_sector_reads: None,
             multi_sector_writes: None,
+            dma_writes: None,
+            consecutive_dma_write_timeouts: 0,
             dma_reads: None,
             consecutive_dma_timeouts: 0,
         }
@@ -208,6 +355,8 @@ impl AtaDrive {
             probe_only: is_probe,
             multi_sector_reads: None,
             multi_sector_writes: None,
+            dma_writes: None,
+            consecutive_dma_write_timeouts: 0,
             dma_reads: None,
             consecutive_dma_timeouts: 0,
         }
@@ -501,6 +650,7 @@ impl AtaDrive {
         // The beacon says which step the guest was on when the silence
         // started, so the fault is located instead of guessed at.
         let beacon = bus_master.transfer_count();
+        let transfer_started_ms = crate::interrupts::monotonic_ms();
         if beacon < 4 {
             crate::serial_println!(
                 "[ATA] bus-master read {}: LBA {}, {} sectors, starting.",
@@ -526,7 +676,13 @@ impl AtaDrive {
         // refuses leaves the engine armed and the transfer never finishes, so
         // waiting only for the engine would spend the whole patience on a
         // refusal the drive already reported.
+        //
+        // WHY the reads are counted: every one of them is a port access, and
+        // under hardware acceleration a port access leaves the guest. The
+        // count is what says whether a transfer is slow because the
+        // controller is slow or because the guest spent its time watching.
         let mut polls = super::ata_dma::TRANSFER_POLL_LIMIT;
+        let mut status_reads = 0u32;
         loop {
             if bus_master.reported_error() {
                 return Err(BusMasterError::DeviceFault);
@@ -535,6 +691,7 @@ impl AtaDrive {
                 break;
             }
             let status = unsafe { self.status_port.read() };
+            status_reads += 1;
             if status & (STATUS_ERR | STATUS_DF) != 0 {
                 return Err(BusMasterError::DeviceFault);
             }
@@ -559,6 +716,7 @@ impl AtaDrive {
         let mut polls = super::ata_dma::TRANSFER_POLL_LIMIT;
         let status = loop {
             let status = unsafe { self.status_port.read() };
+            status_reads += 1;
             if status & STATUS_BSY == 0 {
                 break status;
             }
@@ -572,8 +730,75 @@ impl AtaDrive {
             return Err(BusMasterError::DeviceFault);
         }
         bus_master.copy_out(buffer);
+        let transfer_elapsed_ms = crate::interrupts::monotonic_ms().saturating_sub(transfer_started_ms);
+        record_dma_transfer(buffer.len(), status_reads, transfer_elapsed_ms);
         if beacon < 4 || beacon % 256 == 0 {
             crate::serial_println!("[ATA] bus-master read {}: completed.", beacon);
+        }
+        Ok(())
+    }
+
+    /// Writes a block of sectors with one bus-master command.
+    ///
+    /// WHY the buffer is filled before the engine is armed: the controller
+    /// reads the buffer once the command arrives, so the bytes it is supposed
+    /// to write have to be there before the command is issued. The arm, the
+    /// taskfile and the command then follow the same order the read takes,
+    /// because a controller that is still busy with the previous transfer
+    /// ignores writes to the command block.
+    ///
+    /// WHY the wait is the same wait: the engine stopping says the controller
+    /// finished moving bytes, and the drive's own status is still the
+    /// authority on whether the medium holds them.
+    fn write_over_bus_master(
+        &mut self,
+        bus_master: &mut BusMaster,
+        lba: u32,
+        sectors: u32,
+        buffer: &[u8],
+    ) -> Result<(), BusMasterError> {
+        if !bus_master.copy_in(buffer) {
+            return Err(BusMasterError::TooLarge);
+        }
+        bus_master.begin(buffer.len())?;
+        self.program_transfer(lba, sectors);
+        unsafe {
+            self.cmd_port.write(CMD_WRITE_DMA);
+        }
+        self.delay_400ns();
+
+        let mut polls = super::ata_dma::TRANSFER_POLL_LIMIT;
+        loop {
+            if bus_master.reported_error() {
+                return Err(BusMasterError::DeviceFault);
+            }
+            if !bus_master.is_running() {
+                break;
+            }
+            let status = unsafe { self.status_port.read() };
+            if status & (STATUS_ERR | STATUS_DF) != 0 {
+                return Err(BusMasterError::DeviceFault);
+            }
+            core::hint::spin_loop();
+            polls -= 1;
+            if polls == 0 {
+                return Err(BusMasterError::Timeout);
+            }
+        }
+        let mut polls = super::ata_dma::TRANSFER_POLL_LIMIT;
+        let status = loop {
+            let status = unsafe { self.status_port.read() };
+            if status & STATUS_BSY == 0 {
+                break status;
+            }
+            core::hint::spin_loop();
+            polls -= 1;
+            if polls == 0 {
+                return Err(BusMasterError::Timeout);
+            }
+        };
+        if ata_status_error(status).is_some() {
+            return Err(BusMasterError::DeviceFault);
         }
         Ok(())
     }
@@ -610,6 +835,51 @@ impl BlockDevice for AtaDrive {
         let _channel = ATA_CHANNEL.lock();
         if self.total_sectors > 0 && lba >= self.total_sectors {
             return Err(BlockDeviceError::LbaOutOfRange);
+        }
+
+        // WHY the engine comes first: the data port moves a sector in two
+        // hundred and fifty-six port reads, and under hardware acceleration
+        // every one of those reads leaves the guest. The engine moves the same
+        // sector in one command. The filesystem asks for single sectors when
+        // it walks the inode table, and that walk is on the path every model
+        // byte takes, so the difference is the difference between a model
+        // read and a model read that crawls.
+        if self.dma_reads != Some(false) {
+            let mut engine = BUS_MASTER.lock();
+            if let Some(bus_master) = engine.as_mut() {
+                if bus_master.capacity() >= SECTOR_SIZE {
+                    match self.read_over_bus_master(bus_master, lba, 1, buf) {
+                        Ok(()) => {
+                            if self.dma_reads.is_none() {
+                                crate::serial_println!(
+                                    "[ATA] this drive accepted the bus-master read command."
+                                );
+                            }
+                            self.dma_reads = Some(true);
+                            self.consecutive_dma_timeouts = 0;
+                            return Ok(());
+                        }
+                        Err(error) => {
+                            bus_master.stop();
+                            let diagnostics = self.bus_master_diagnostics(bus_master);
+                            self.clear_error_state();
+                            if self.dma_reads.is_none() || !matches!(error, BusMasterError::Timeout) {
+                                self.dma_reads = Some(false);
+                            } else {
+                                self.consecutive_dma_timeouts = self.consecutive_dma_timeouts.saturating_add(1);
+                                if self.consecutive_dma_timeouts >= 3 {
+                                    self.dma_reads = Some(false);
+                                }
+                            }
+                            crate::serial_println!(
+                                "[ATA] the bus-master read failed ({}; {}); using the data port.",
+                                bus_master_error_text(error),
+                                diagnostics,
+                            );
+                        }
+                    }
+                }
+            }
         }
 
         unsafe {
@@ -821,7 +1091,7 @@ impl BlockDevice for AtaDrive {
             return Ok(false);
         }
         let Some(sectors) =
-            multi_sector_count(buffer.len(), crate::storage::block::MAX_MULTI_SECTOR_TRANSFER)
+            multi_sector_count(buffer.len(), crate::storage::block::MAX_DMA_SECTORS)
         else {
             return Err(BlockDeviceError::InvalidBuffer);
         };
@@ -829,25 +1099,81 @@ impl BlockDevice for AtaDrive {
             let end = lba.checked_add(sectors).ok_or(BlockDeviceError::LbaOutOfRange)?;
             if end > self.total_sectors { return Err(BlockDeviceError::LbaOutOfRange); }
         }
-        match self.write_multiple_sectors(lba, sectors, buffer) {
-            Ok(()) => {
-                if self.multi_sector_writes.is_none() {
-                    crate::serial_println!(
-                        "[ATA] this drive accepted the multi-sector write command."
-                    );
+
+        // The bus-master engine moves the same bytes without the two hundred
+        // and fifty-six data-port writes a sector costs, and a payload the
+        // device writes whole pays that per sector.
+        if self.dma_writes != Some(false) {
+            let mut engine = BUS_MASTER.lock();
+            if let Some(bus_master) = engine.as_mut() {
+                if bus_master.capacity() >= buffer.len() {
+                    match self.write_over_bus_master(bus_master, lba, sectors, buffer) {
+                        Ok(()) => {
+                            if self.dma_writes.is_none() {
+                                crate::serial_println!(
+                                    "[ATA] this drive accepted the bus-master write command."
+                                );
+                            }
+                            self.dma_writes = Some(true);
+                            self.consecutive_dma_write_timeouts = 0;
+                            return Ok(true);
+                        }
+                        Err(error) => {
+                            bus_master.stop();
+                            let diagnostics = self.bus_master_diagnostics(bus_master);
+                            self.clear_error_state();
+                            if self.dma_writes.is_none()
+                                || !matches!(error, BusMasterError::Timeout)
+                            {
+                                self.dma_writes = Some(false);
+                            } else {
+                                self.consecutive_dma_write_timeouts =
+                                    self.consecutive_dma_write_timeouts.saturating_add(1);
+                                if self.consecutive_dma_write_timeouts >= 3 {
+                                    self.dma_writes = Some(false);
+                                }
+                            }
+                            crate::serial_println!(
+                                "[ATA] the bus-master write failed ({}; {}); using the data port.",
+                                bus_master_error_text(error),
+                                diagnostics,
+                            );
+                        }
+                    }
                 }
-                self.multi_sector_writes = Some(true);
-                Ok(true)
             }
-            Err(_) => {
+        }
+
+        // The program-controlled path carries at most sixteen sectors per
+        // command, because that is what the standard's multi-sector command
+        // allows. A request that is larger is split here rather than in the
+        // caller, so the caller can ask for what the bus-master engine moves
+        // and still have a working path when the engine is absent.
+        let mut done = 0usize;
+        while done < buffer.len() {
+            let remaining = buffer.len() - done;
+            let chunk_sectors = core::cmp::min(
+                crate::storage::block::MAX_MULTI_SECTOR_TRANSFER,
+                remaining / SECTOR_SIZE,
+            );
+            let chunk_len = chunk_sectors * SECTOR_SIZE;
+            let chunk = &buffer[done..done + chunk_len];
+            let chunk_lba = lba + (done / SECTOR_SIZE) as u32;
+            if self.write_multiple_sectors(chunk_lba, chunk_sectors as u32, chunk).is_err() {
                 self.multi_sector_writes = Some(false);
                 self.clear_error_state();
                 crate::serial_println!(
                     "[ATA] this drive refused the multi-sector write command; using one sector per transfer."
                 );
-                Ok(false)
+                return Ok(false);
             }
+            done += chunk_len;
         }
+        if self.multi_sector_writes.is_none() {
+            crate::serial_println!("[ATA] this drive accepted the multi-sector write command.");
+        }
+        self.multi_sector_writes = Some(true);
+        Ok(true)
     }
 
     fn sector_count(&self) -> u32 {
@@ -871,6 +1197,14 @@ impl BlockDevice for AtaDrive {
             ),
             None => crate::storage::block::MAX_MULTI_SECTOR_TRANSFER,
         }
+    }
+
+    fn preferred_write_sectors(&self) -> usize {
+        // WHY this is the same window the read moves: the engine's buffer is
+        // the bound in both directions, and a write that moves sixty-four
+        // kibibytes in one command costs the guest a quarter of the setup of
+        // one that moves sixteen.
+        self.preferred_read_sectors()
     }
 
     fn model(&self) -> &str {

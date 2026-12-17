@@ -127,6 +127,11 @@ pub const MAX_TICKS_PER_DELIVERY: u64 = 1_000;
 static CLOCK_SOURCE: AtomicU64 = AtomicU64::new(0);
 #[cfg(not(target_os = "windows"))]
 static HPET_COUNTS_PER_MS: AtomicU64 = AtomicU64::new(0);
+/// The counter's value when the kernel started reading it, so the monotonic
+/// clock reports milliseconds since boot rather than since the counter was
+/// first read.
+#[cfg(not(target_os = "windows"))]
+static HPET_BASE_COUNT: AtomicU64 = AtomicU64::new(0);
 #[cfg(not(target_os = "windows"))]
 static HPET_LAST_COUNT: AtomicU64 = AtomicU64::new(0);
 
@@ -470,7 +475,9 @@ pub fn init_timekeeping() -> &'static str {
     match unsafe { probe_hpet() } {
         Ok(counts) => {
             HPET_COUNTS_PER_MS.store(counts, Ordering::Relaxed);
-            HPET_LAST_COUNT.store(unsafe { hpet_main_count() }, Ordering::Relaxed);
+            let base = unsafe { hpet_main_count() };
+            HPET_BASE_COUNT.store(base, Ordering::Relaxed);
+            HPET_LAST_COUNT.store(base, Ordering::Relaxed);
             CLOCK_SOURCE.store(1, Ordering::Relaxed);
             "HPET main counter: 1 tick is 1 ms of real time"
         }
@@ -516,6 +523,35 @@ fn elapsed_ticks() -> u64 {
 #[allow(dead_code)]
 pub fn get_system_ticks() -> u64 {
     SYSTEM_TICKS.load(Ordering::Relaxed)
+}
+
+/// Milliseconds since boot, read from the clock itself.
+///
+/// WHY this and not [`get_system_ticks`]: the tick counter only advances when
+/// a timer interrupt is delivered, and a path that runs with interrupts
+/// disabled -- the boot-time work, and anything it calls -- would see a clock
+/// that stands still while it works. The HPET's main counter is a free-running
+/// register, so it keeps the time whether or not an interrupt is delivered.
+///
+/// WHY the fallback: a machine whose HPET did not answer falls back to the
+/// tick counter, which is the clock that machine has.
+pub fn monotonic_ms() -> u64 {
+    #[cfg(not(target_os = "windows"))]
+    {
+        if CLOCK_SOURCE.load(Ordering::Relaxed) == 1 {
+            let counts_per_ms = HPET_COUNTS_PER_MS.load(Ordering::Relaxed);
+            if counts_per_ms > 0 {
+                let now = unsafe { hpet_main_count() };
+                let base = HPET_BASE_COUNT.load(Ordering::Relaxed);
+                return now.saturating_sub(base) / counts_per_ms;
+            }
+        }
+        SYSTEM_TICKS.load(Ordering::Relaxed)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        SYSTEM_TICKS.load(Ordering::Relaxed)
+    }
 }
 
 // -----------------------------------------------------------------------------

@@ -1290,6 +1290,13 @@ impl Vfs {
         if !(self.spill.reserve)(to, size as u64) {
             return false;
         }
+        // WHY both names are resolved before the copy starts: the copy reads
+        // one extent and writes the other, chunk after chunk, and the
+        // placement of each is the same for the whole copy. Resolving each once
+        // is the difference between the copy paying for its metadata once and
+        // paying for it again on every chunk it moves.
+        let _ = crate::storage::filesystem::prime_placement(from);
+        let _ = crate::storage::filesystem::prime_placement(to);
         let mut chunk = alloc::vec![0u8; core::cmp::min(SPILL_CHUNK_SIZE, size)];
         let mut offset = 0usize;
         while offset < size {
@@ -1304,6 +1311,13 @@ impl Vfs {
             }
             offset += want;
         }
+        // WHY the length is confirmed and not written: the copy's chunks each
+        // published the length they reached, so the final length is already on
+        // the medium. Reading it back is the check that they all landed.
+        //
+        // WHY a shorter file is a refusal: a reservation that published less
+        // than the payload holds is a copy that stopped, and the artifact
+        // built on it would be a publication of truncated bytes.
         if !(self.spill.truncate)(to, size as u64) {
             let _ = (self.spill.remove)(to);
             return false;
@@ -5104,11 +5118,19 @@ pub fn read_file_for_task(
                 }
                 continue;
             }
+            let measure_started_ms = crate::interrupts::monotonic_ms();
             let Ok((payload_id, measured_size)) = self.hash_inode_payload(&candidate) else {
                 crate::serial_println!("[VFS PROVISION] {} could not be measured; it is not published as an artifact.", path);
                 self.remove_unpublished_model_file(path);
                 continue;
             };
+            let measured_ms = crate::interrupts::monotonic_ms();
+            crate::serial_println!(
+                "[VFS PROVISION] {} measured: {} bytes hashed in {} ms",
+                path,
+                measured_size,
+                measured_ms.saturating_sub(measure_started_ms)
+            );
             if measured_size != size || payload_id == [0u8; 32] {
                 crate::serial_println!("[VFS PROVISION] {} did not verify as a model payload; it is not published as an artifact.", path);
                 self.remove_unpublished_model_file(path);
@@ -5123,13 +5145,25 @@ pub fn read_file_for_task(
             let old_storage = payload_storage_name(&candidate);
             let new_storage = artifact_storage_name(&payload_id, generation);
             let _ = (self.spill.remove)(&new_storage);
+            let copy_started_ms = crate::interrupts::monotonic_ms();
             if !self.copy_block_store_payload(&old_storage, &new_storage, measured_size as usize) {
                 let _ = (self.spill.remove)(&new_storage);
                 crate::serial_println!("[VFS PROVISION] {} could not be copied to an immutable backing name; it is not published.", path);
                 self.remove_unpublished_model_file(path);
                 continue;
             }
+            let copied_ms = crate::interrupts::monotonic_ms();
+            crate::serial_println!(
+                "[VFS PROVISION] {} copied to its immutable backing name in {} ms",
+                path,
+                copied_ms.saturating_sub(copy_started_ms)
+            );
             let copied = self.hash_block_store_payload(&new_storage, measured_size);
+            crate::serial_println!(
+                "[VFS PROVISION] {} re-read from its immutable backing name in {} ms",
+                path,
+                crate::interrupts::monotonic_ms().saturating_sub(copied_ms)
+            );
             let copied_matches = matches!(
                 copied,
                 Ok((copied_id, copied_size))

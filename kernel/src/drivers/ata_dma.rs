@@ -65,13 +65,26 @@ const BUS_MASTER_BAR: u8 = 4;
 
 /// The frames the bounce buffer holds.
 ///
-/// WHY four: one bus-master transfer may carry thirty-two sectors, and the
-/// engine writes into one physically contiguous buffer that has to hold the
-/// whole transfer. Four frames are sixteen kibibytes, which is exactly the
-/// transfer the storage layer now asks for. The buffer grows because the
-/// per-command cost is what the model read path pays over and over, and a
-/// bigger command halves the number of commands for the same bytes.
-pub const BOUNCE_BUFFER_FRAMES: usize = 4;
+/// WHY sixteen: one bus-master transfer may carry two hundred and fifty-six
+/// sectors, and the engine writes into one physically contiguous buffer that
+/// has to hold the whole transfer. Sixteen frames are sixty-four kibibytes,
+/// which is exactly the window the storage layer reads a file through
+/// (`SPILL_CHUNK_SIZE`), so one window of a model file now costs one command
+/// instead of four.
+///
+/// WHY it grew from four: the per-command cost is what the model read path
+/// pays over and over, and a measurement of that path on a real model file
+/// under an emulated CPU put a sixteen-kibibyte command at roughly three
+/// quarters of a millisecond -- a cost that was paid per command and not per
+/// byte. A drive that is asked for sixty-four kibibytes at a time pays it a
+/// quarter as often, and the bytes it moves between two commands do not change.
+///
+/// WHY sixteen frames and not more: the buffer has to be physically
+/// contiguous, and a run of frames is carved from the boot-time bump pointer,
+/// so a larger buffer is a larger claim on the memory that is free at that
+/// point. Sixteen frames is a sixty-four-kibibyte claim, and it is exactly the
+/// transfer the bound below allows.
+pub const BOUNCE_BUFFER_FRAMES: usize = 16;
 
 /// The most status reads a bus-master transfer waits out before it is called
 /// a failure.
@@ -251,6 +264,31 @@ impl BusMaster {
             );
         }
     }
+
+    /// Copies the bytes the controller will read into the bounce buffer.
+    ///
+    /// WHY this exists: a write transfer moves the bytes the other way. The
+    /// controller reads them out of the same buffer it writes a read's bytes
+    /// into, so the data has to be in that buffer before the engine is
+    /// started.
+    ///
+    /// WHY the engine is stopped first: a transfer that is still running owns
+    /// the buffer, and the bytes written under it would be read by the device
+    /// at a moment the caller did not choose.
+    pub fn copy_in(&mut self, data: &[u8]) -> bool {
+        if data.len() > self.buffer_len {
+            return false;
+        }
+        self.stop();
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                self.buffer_virtual.as_mut_ptr::<u8>(),
+                data.len(),
+            );
+        }
+        true
+    }
 }
 
 #[cfg(test)]
@@ -298,6 +336,13 @@ mod tests {
         let sectors = crate::storage::block::MAX_DMA_SECTORS;
         let bytes = sectors * crate::storage::block::SECTOR_SIZE;
         assert_eq!(BOUNCE_BUFFER_FRAMES * 4096, bytes);
-        assert!(bytes <= u16::MAX as usize, "the descriptor's byte count fits in sixteen bits");
+        // WHY the bound is a page and not a number below it: the descriptor's
+        // size word is sixteen bits, and the controller reads a size of zero
+        // as a full sixty-four kibibyte page. A transfer of exactly one page
+        // therefore fits, and a transfer of more than one page does not.
+        assert!(
+            bytes <= 0x1_0000,
+            "the descriptor's byte count is a page, which is what its sixteen bits can carry"
+        );
     }
 }

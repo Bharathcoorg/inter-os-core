@@ -249,6 +249,13 @@ pub enum FsBackendError {
     /// mount is a deliberate decision about authority, and the caller has to be
     /// able to tell "this handle may not write" from "the medium failed".
     ReadOnly,
+    /// The medium does not hold what the caller said it holds.
+    ///
+    /// WHY a distinct variant rather than `CorruptMetadata`: corruption is a
+    /// claim about the medium, and this is a disagreement between two
+    /// statements about it -- the caller's and the medium's. The caller has to
+    /// be able to tell "the disk is broken" from "the disk changed under me".
+    IntegrityViolation,
 }
 
 impl From<BlockDeviceError> for FsBackendError {
@@ -463,6 +470,12 @@ pub struct InterFs<'a, D: BlockDevice + ?Sized> {
     /// to write again. The mount decides whether recovery is needed; the flag
     /// decides what the caller may do afterwards.
     readonly: bool,
+    /// Whether mounting this handle recovered an interrupted transaction.
+    ///
+    /// WHY the mount reports it: a recovery republishes an inode, so a caller
+    /// that cached what the filesystem published before the mount is holding a
+    /// placement the filesystem has since replaced.
+    recovered: bool,
 }
 
 impl<'a, D: BlockDevice + ?Sized> InterFs<'a, D> {
@@ -502,7 +515,7 @@ impl<'a, D: BlockDevice + ?Sized> InterFs<'a, D> {
         for lba in layout.inode_lba..layout.inode_lba + layout.inode_sectors {
             device.write_sector(base_lba + lba, &sector)?;
         }
-        Ok(Self { device, superblock: sb, base_lba, readonly: false })
+        Ok(Self { device, superblock: sb, base_lba, readonly: false, recovered: false })
     }
 
     pub fn mount(device: &'a mut D) -> Result<Self, FsBackendError> {
@@ -537,8 +550,9 @@ impl<'a, D: BlockDevice + ?Sized> InterFs<'a, D> {
         if sb.total_sectors > region_sectors {
             return Err(FsBackendError::CorruptMetadata);
         }
-        let mut fs = Self { device, superblock: sb, base_lba, readonly: false };
+        let mut fs = Self { device, superblock: sb, base_lba, readonly: false, recovered: false };
         fs.recover_transaction()?;
+        fs.recovered = true;
         Ok(fs)
     }
 
@@ -569,7 +583,28 @@ impl<'a, D: BlockDevice + ?Sized> InterFs<'a, D> {
             fs.readonly = true;
             return Ok(fs);
         }
-        Ok(Self { device, superblock: sb, base_lba, readonly: true })
+        Ok(Self { device, superblock: sb, base_lba, readonly: true, recovered: false })
+    }
+
+    /// Whether mounting this handle recovered an interrupted transaction.
+    ///
+    /// WHY a caller outside the filesystem asks: a caller that caches what the
+    /// filesystem published has to forget it when the filesystem republishes an
+    /// inode underneath it.
+    pub fn recovered(&self) -> bool {
+        self.recovered
+    }
+
+    /// The placement the filesystem published for a path.
+    ///
+    /// WHY this is public: the storage layer resolves a path once and then
+    /// moves the file's bytes without mounting the filesystem again. The
+    /// resolution is the expensive part -- it walks the inode table -- and the
+    /// bytes are not.
+    pub fn placement_of(&mut self, path: &str) -> Result<(u32, u64, u32), FsBackendError> {
+        Self::validate_path(path)?;
+        let (_index, inode) = self.find_inode(path)?.ok_or(FsBackendError::FileNotFound)?;
+        Ok((inode.start_sector, inode.file_size, inode.sector_count))
     }
 
     /// Whether this handle may write to the region.
@@ -855,36 +890,39 @@ impl<'a, D: BlockDevice + ?Sized> InterFs<'a, D> {
     }
 
     fn find_inode(&mut self, path: &str) -> Result<Option<(u32, DiskInode)>, FsBackendError> {
-        let mut cur_lba = u32::MAX;
-        let mut cur_sector = [0u8; SECTOR_SIZE];
+        // WHY the table is read in one command: the walk below touches every
+        // inode the table holds, and the device moves the whole table in a
+        // single read. One read of sixteen kibibytes is one bus-master
+        // transfer; thirty-two reads of one sector each is thirty-two of them,
+        // and each one costs the guest a command.
+        //
+        // WHY the walk stays linear: the table holds 256 inodes and there is
+        // no index to binary-search, so the cost is the table's own size and
+        // not the file's position in it.
+        let start = self.superblock.layout.inode_lba;
+        let mut table = [0u8; (INODE_SECTORS as usize) * SECTOR_SIZE];
+        self.device.read(self.base_lba + start, &mut table)?;
         for index in 0..MAX_INODES {
-            let lba = self.superblock.layout.inode_lba + index / INODES_PER_SECTOR as u32;
-            let offset = (index as usize % INODES_PER_SECTOR) * INODE_SIZE;
-            if lba != cur_lba {
-                self.device.read_sector(self.base_lba + lba, &mut cur_sector)?;
-                cur_lba = lba;
-            }
+            let offset = index as usize * INODE_SIZE;
             let mut raw = [0u8; INODE_SIZE];
-            raw.copy_from_slice(&cur_sector[offset..offset+INODE_SIZE]);
+            raw.copy_from_slice(&table[offset..offset + INODE_SIZE]);
             let inode = DiskInode::decode(&raw)?;
-            if inode.used && inode.path()? == path { return Ok(Some((index, inode))); }
+            if inode.used && inode.path()? == path {
+                return Ok(Some((index, inode)));
+            }
         }
         Ok(None)
     }
 
     /// The first free inode index, or `TooManyFiles` when the table is full.
     fn alloc_inode_index(&mut self) -> Result<u32, FsBackendError> {
-        let mut cur_lba = u32::MAX;
-        let mut cur_sector = [0u8; SECTOR_SIZE];
+        let start = self.superblock.layout.inode_lba;
+        let mut table = [0u8; (INODE_SECTORS as usize) * SECTOR_SIZE];
+        self.device.read(self.base_lba + start, &mut table)?;
         for index in 0..MAX_INODES {
-            let lba = self.superblock.layout.inode_lba + index / INODES_PER_SECTOR as u32;
-            let offset = (index as usize % INODES_PER_SECTOR) * INODE_SIZE;
-            if lba != cur_lba {
-                self.device.read_sector(self.base_lba + lba, &mut cur_sector)?;
-                cur_lba = lba;
-            }
+            let offset = index as usize * INODE_SIZE;
             let mut raw = [0u8; INODE_SIZE];
-            raw.copy_from_slice(&cur_sector[offset..offset+INODE_SIZE]);
+            raw.copy_from_slice(&table[offset..offset + INODE_SIZE]);
             let inode = DiskInode::decode(&raw)?;
             if !inode.used { return Ok(index); }
         }
@@ -911,16 +949,25 @@ impl<'a, D: BlockDevice + ?Sized> InterFs<'a, D> {
             let within = (absolute % SECTOR_SIZE as u64) as usize;
             let take = core::cmp::min(SECTOR_SIZE - within, data.len() - written);
             let lba = self.base_lba + self.superblock.layout.data_start + inode.start_sector + sector_index;
+            // WHY whole sectors go out in one command: a payload the device
+            // writes whole -- a model file, an update image -- is written in
+            // sixty-four kibibytes of whole sectors, and a command per sector
+            // is a command per five hundred and twelve bytes. The device is
+            // asked for what it moves in one command and splits the rest
+            // itself, so this stays correct on a transport with a smaller
+            // window.
             if within == 0 && take == SECTOR_SIZE {
-                let mut sector = [0u8; SECTOR_SIZE];
-                sector.copy_from_slice(&data[written..written + take]);
-                self.device.write_sector(lba, &sector)?;
-            } else {
-                let mut sector = [0u8; SECTOR_SIZE];
-                self.device.read_sector(lba, &mut sector)?;
-                sector[within..within + take].copy_from_slice(&data[written..written + take]);
-                self.device.write_sector(lba, &sector)?;
+                let aligned = (data.len() - written) / SECTOR_SIZE * SECTOR_SIZE;
+                if aligned > 0 {
+                    self.device.write(lba, &data[written..written + aligned])?;
+                    written += aligned;
+                    continue;
+                }
             }
+            let mut sector = [0u8; SECTOR_SIZE];
+            self.device.read_sector(lba, &mut sector)?;
+            sector[within..within + take].copy_from_slice(&data[written..written + take]);
+            self.device.write_sector(lba, &sector)?;
             written += take;
         }
         Ok(())
@@ -1135,6 +1182,62 @@ impl<'a, D: BlockDevice + ?Sized> InterFs<'a, D> {
         Self::validate_path(path)?;
         let (_index, inode) = self.find_inode(path)?.ok_or(FsBackendError::FileNotFound)?;
         Ok(inode.file_size)
+    }
+
+    /// Publishes the size of a file whose bytes were written in place.
+    ///
+    /// WHY this exists: a payload copied in chunks writes each chunk's bytes
+    /// through the device directly, and the only metadata that changes is the
+    /// published length. Publishing that length is the same commit the
+    /// general write performs, and this performs it without a second walk of
+    /// the inode table to reach an inode the caller already located.
+    ///
+    /// WHY the placed extent is checked against the medium: the caller's
+    /// placement says where the bytes went, and if the medium disagrees the
+    /// length would be published over a file the caller did not write.
+    pub fn publish_length(
+        &mut self,
+        path: &str,
+        placement: &(u32, u64),
+        new_size: u64,
+    ) -> Result<(), FsBackendError> {
+        self.ensure_writable()?;
+        Self::validate_path(path)?;
+        let (index, inode) = self.find_inode(path)?.ok_or(FsBackendError::FileNotFound)?;
+        if inode.start_sector != placement.0 || inode.file_size != placement.1 {
+            // The file moved under the caller, which means the bytes it wrote
+            // landed somewhere else. Publishing a length here would record a
+            // size for content that is not this file's.
+            return Err(FsBackendError::IntegrityViolation);
+        }
+        if new_size <= inode.file_size {
+            return Ok(());
+        }
+        let capacity = inode.capacity();
+        if new_size > capacity {
+            return Err(FsBackendError::FileTooLarge);
+        }
+        let txn = FsTransaction {
+            op: TxnOp::Extend as u8,
+            inode_index: index,
+            old_used: inode.used,
+            old_size: inode.file_size,
+            old_start: inode.start_sector,
+            old_count: inode.sector_count,
+            new_used: inode.used,
+            new_size,
+            new_start: inode.start_sector,
+            new_count: inode.sector_count,
+        };
+        self.write_transaction(&txn)?;
+        let mut updated = inode;
+        updated.file_size = new_size;
+        if let Err(e) = self.write_inode(index, &updated) {
+            let _ = self.clear_transaction();
+            return Err(e);
+        }
+        self.clear_transaction()?;
+        Ok(())
     }
 
     /// Makes sure a file exists with room for `capacity` bytes.

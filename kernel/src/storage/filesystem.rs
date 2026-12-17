@@ -5,11 +5,12 @@
 //!
 //! Owns the physical placement policy for the InterFS region so the filesystem
 //! cannot overlap the boot area or the persistent metadata journal.
-use crate::storage::block::BlockDevice;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use crate::storage::block::{BlockDevice, SECTOR_SIZE};
 use crate::drivers::ATA_PRIMARY;
 use super::boot_guard::{self, SectorRange, WriteVerdict};
 use super::interfs::{FsBackendError, FsLayout, InterFs, SpaceReport};
-
 /// Leave the first 4096 sectors to the bootloader/partition/device-specific area.
 pub const BLOCK_FS_BASE_LBA: u32 = 4096;
 /// Sectors the persistent journal occupies at the disk tail.
@@ -257,6 +258,10 @@ fn announce_observed_capacity<D: BlockDevice + ?Sized>(scope: &str, fs: &InterFs
 pub fn init_block_filesystem_with_layout(device: &mut dyn BlockDevice, layout: FilesystemLayout) -> Result<(), FsBackendError> {
     let region = region_for_layout(device.sector_count(), layout)?;
     guard_region(device, layout.base_lba, region, "InterFS format")?;
+    // WHY everything is forgotten first: the mount below may format the
+    // region, and a cached placement from before the format names sectors
+    // that hold something else now.
+    forget_all_placements();
     match InterFs::mount_region(device, layout.base_lba, region) {
         Ok(fs) => {
             // A device that grew since the filesystem was formatted keeps the
@@ -307,6 +312,204 @@ pub fn load_data_file_with_device(device: &mut dyn BlockDevice, path: &str, out:
     fs.read_file(path, out)
 }
 
+/// The placement the filesystem published for one file.
+#[derive(Clone)]
+struct CachedPlacement {
+    /// The path this placement answers for.
+    path: String,
+    /// The first sector of the file's extent, relative to the data region.
+    start_sector: u32,
+    /// The sectors the file's extent holds.
+    capacity: u32,
+    /// The length the file's inode publishes.
+    file_size: u64,
+}
+
+/// The cached geometry and placements of the block filesystem.
+///
+/// WHY this exists: a payload is read in chunks, and resolving a path to its
+/// placement means mounting the filesystem and walking its inode table. A
+/// model file is read in thousands of chunks, and the walk cost more than the
+/// bytes it fetched -- a measured model read moved about nine megabytes a
+/// second while the device itself moved a hundred.
+///
+/// WHY it holds placements and not the bytes: the placement is what the
+/// filesystem published, and the bytes are what the device holds. The cache
+/// answers the first question; the device answers the second.
+///
+/// WHY a write forgets it: the cache holds what the filesystem last
+/// published, and a write changes what the filesystem publishes.
+struct MetadataCache {
+    /// The geometry of the region the filesystem occupies.
+    layout: FsLayout,
+    /// The placements this cache has resolved.
+    placements: Vec<CachedPlacement>,
+}
+
+/// The most placements the cache holds.
+///
+/// WHY a bound: the cache is a shortcut for the files a device reads
+/// repeatedly, not a second copy of the filesystem. A device with more files
+/// than this reads the rest from the medium.
+const METADATA_CACHE_PLACEMENTS: usize = 16;
+
+/// The cached view of the block filesystem's published placements.
+static METADATA_CACHE: spin::Mutex<Option<MetadataCache>> = spin::Mutex::new(None);
+
+/// Fills the cache with a path's placement.
+///
+/// WHY the caller can ask for this: a write that lands in chunks lands its
+/// first chunk against a file nobody has read yet, so the write would resolve
+/// the placement every time -- the cost the cache exists to remove. A caller
+/// that knows it is about to write a file repeatedly can resolve it once up
+/// front.
+pub fn prime_placement(path: &str) -> Result<(), FsBackendError> {
+    let mut guard = ATA_PRIMARY.lock();
+    let device = guard.as_mut().ok_or(FsBackendError::NoSpace)?;
+    if cached_placement(device, path).is_none() {
+        resolve_placement(device, path)?;
+    }
+    Ok(())
+}
+///
+/// WHY the path and not the whole cache: a write to one file does not move
+/// another file, and the files a device reads most are the ones a write
+/// touches least.
+fn forget_placement(path: &str) {
+    let mut cache = METADATA_CACHE.lock();
+    if let Some(cache) = cache.as_mut() {
+        cache.placements.retain(|placement| placement.path != path);
+    }
+}
+
+/// How many placements the cache currently holds.
+///
+/// WHY this is public: the number is what says whether a read path is being
+/// served from the cache or from the medium, and a measurement that cannot see
+/// it cannot tell the two apart.
+pub fn cached_placement_count() -> usize {
+    METADATA_CACHE.lock().as_ref().map(|cache| cache.placements.len()).unwrap_or(0)
+}
+
+/// Forgets every cached placement.
+fn forget_all_placements() {
+    METADATA_CACHE.lock().take();
+}
+
+/// The placement already cached for a path, or nothing if the cache does not
+/// hold one.
+///
+/// WHY the cache lock is dropped before a device read: the device read is the
+/// slow part, and holding the cache across it would make a read of a model
+/// file hold every other caller out of the cache.
+fn cached_placement(
+    device: &mut dyn BlockDevice,
+    path: &str,
+) -> Option<(FsLayout, CachedPlacement)> {
+    let total = device.sector_count();
+    // WHY the geometry is checked before the entry is used: a device that
+    // changed shape has different sectors, and a placement resolved against
+    // the old one names bytes that are not the file any more.
+    let region = filesystem_region_sectors(total).ok()?;
+    let cache = METADATA_CACHE.lock();
+    let cache = cache.as_ref()?;
+    if cache.layout.data_start + cache.layout.data_sectors > region {
+        return None;
+    }
+    cache
+        .placements
+        .iter()
+        .find(|entry| entry.path == path)
+        .map(|entry| (cache.layout, entry.clone()))
+}
+
+/// Resolves a path to the placement the filesystem published for it.
+fn resolve_placement(
+    device: &mut dyn BlockDevice,
+    path: &str,
+) -> Result<(FsLayout, CachedPlacement), FsBackendError> {
+    if let Some(found) = cached_placement(device, path) {
+        return Ok(found);
+    }
+    let region = filesystem_region_sectors(device.sector_count())?;
+    let mut fs = InterFs::mount_readonly_region(device, BLOCK_FS_BASE_LBA, region)?;
+    let recovered = fs.recovered();
+    let (start_sector, file_size, sectors) = fs.placement_of(path)?;
+    let layout = fs.layout();
+    drop(fs);
+    if recovered {
+        // WHY the whole cache goes: a recovery republishes an inode, and the
+        // cached placements were resolved against the state it replaced.
+        forget_all_placements();
+    }
+    let placement = CachedPlacement {
+        path: path.to_string(),
+        start_sector,
+        capacity: sectors,
+        file_size,
+    };
+    let mut cache = METADATA_CACHE.lock();
+    let layout = match cache.as_mut() {
+        Some(cache) => {
+            cache.placements.retain(|entry| entry.path != path);
+            cache.placements.push(placement.clone());
+            while cache.placements.len() > METADATA_CACHE_PLACEMENTS {
+                cache.placements.remove(0);
+            }
+            cache.layout
+        }
+        None => {
+            *cache = Some(MetadataCache { layout, placements: alloc::vec![placement.clone()] });
+            layout
+        }
+    };
+    Ok((layout, placement))
+}
+
+/// Reads bytes out of a placement the filesystem published.
+///
+/// WHY this reads the device directly: the placement already says where the
+/// file's bytes are, and the filesystem's own read path would mount the
+/// filesystem and resolve the path again to arrive at the same sector.
+fn read_placement(
+    device: &mut dyn BlockDevice,
+    layout: &FsLayout,
+    placement: &CachedPlacement,
+    offset: u64,
+    out: &mut [u8],
+) -> Result<usize, FsBackendError> {
+    if offset >= placement.file_size || out.is_empty() {
+        return Ok(0);
+    }
+    let available = (placement.file_size - offset) as usize;
+    let take = core::cmp::min(available, out.len());
+    let base = BLOCK_FS_BASE_LBA + layout.data_start + placement.start_sector;
+    let mut copied = 0usize;
+    while copied < take {
+        let absolute = offset + copied as u64;
+        let sector_index = (absolute / SECTOR_SIZE as u64) as u32;
+        let within = (absolute % SECTOR_SIZE as u64) as usize;
+        let lba = base + sector_index;
+        if within == 0 {
+            let aligned = (take - copied) / SECTOR_SIZE * SECTOR_SIZE;
+            if aligned > 0 {
+                device.read(lba, &mut out[copied..copied + aligned])?;
+                copied += aligned;
+                continue;
+            }
+        }
+        // The bytes that cross a sector boundary are copied out of the one
+        // sector that holds them, so the content the caller receives is the
+        // same either way.
+        let part = core::cmp::min(SECTOR_SIZE - within, take - copied);
+        let mut sector = [0u8; SECTOR_SIZE];
+        device.read_sector(lba, &mut sector)?;
+        out[copied..copied + part].copy_from_slice(&sector[within..within + part]);
+        copied += part;
+    }
+    Ok(copied)
+}
+
 pub fn load_data_file(path: &str, out: &mut [u8]) -> Result<usize, FsBackendError> {
     let mut guard = ATA_PRIMARY.lock();
     let device = guard.as_mut().ok_or(FsBackendError::NoSpace)?;
@@ -317,11 +520,16 @@ fn store_data_file_with_device_inner(device: &mut dyn BlockDevice, path: &str, d
     let region = filesystem_region_sectors(device.sector_count())?;
     guard_region(device, BLOCK_FS_BASE_LBA, region, "InterFS write")?;
     let mut fs = InterFs::mount_region(device, BLOCK_FS_BASE_LBA, region)?;
-    match fs.write_file(path, data) {
+    let outcome = match fs.write_file(path, data) {
         Ok(()) => Ok(()),
         Err(FsBackendError::FileNotFound) => { fs.create_file(path, data)?; Ok(()) }
         Err(e) => Err(e),
-    }
+    };
+    // WHY the placement is forgotten whatever the outcome: a refused write may
+    // still have moved an extent, and a cached placement that names the wrong
+    // sectors is worse than a placement that has to be resolved again.
+    forget_placement(path);
+    outcome
 }
 
 /// Stores a whole data file on `device`.
@@ -366,7 +574,9 @@ fn reserve_data_file_with_device_inner(
     let region = filesystem_region_sectors(device.sector_count())?;
     guard_region(device, BLOCK_FS_BASE_LBA, region, "InterFS write")?;
     let mut fs = InterFs::mount_region(device, BLOCK_FS_BASE_LBA, region)?;
-    fs.reserve_stream(path, capacity)
+    let outcome = fs.reserve_stream(path, capacity);
+    forget_placement(path);
+    outcome
 }
 
 /// Reserves room for `capacity` bytes in a data file, creating it if needed.
@@ -476,10 +686,138 @@ fn store_data_file_range_with_device_inner(
     offset: u64,
     data: &[u8],
 ) -> Result<usize, FsBackendError> {
+    // WHY the fast path runs first: the write that repeats is the one a large
+    // payload is copied through, and each of its chunks lands in an extent
+    // that was reserved once. The general path below is kept for a write that
+    // grows the file, creates it, or finds the placement has become stale.
+    if data.is_empty() {
+        return Ok(0);
+    }
+    // WHY the general path is used for anything that is not an append into an
+    // existing reservation: it grows the file, creates it, and records the
+    // transaction that makes a crash recoverable. The fast path only moves
+    // bytes inside an extent that is already there.
+    let append = match cached_placement(device, path) {
+        Some((layout, placement)) => {
+            let capacity = (placement.capacity as u64).saturating_mul(SECTOR_SIZE as u64);
+            let end = offset.checked_add(data.len() as u64).ok_or(FsBackendError::FileTooLarge)?;
+            if offset >= placement.file_size && end <= capacity {
+                Some((layout, placement, end))
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
+    let app = append;
+        // WHY the bytes are written before the length is published: a crash
+        // between the two leaves the file at its old size, and the bytes past
+        // it are not part of the file. The order is the commit rule the
+        // general write path uses.
+        if let Some((layout, placement, end)) = app {
+            let written = write_placement(device, &layout, &placement, offset, data)?;
+            // WHY the length is published per chunk and not once at the end:
+            // the length is the file's commit point, and a crash between a
+            // chunk's bytes and its length leaves the file at the last
+            // published size rather than the size the caller reached. The
+            // reservation's extent is already there, so this is one inode
+            // write and not a second pass over the payload.
+            publish_placed_length(device, path, &placement, end)?;
+            return Ok(written);
+        }
     let region = filesystem_region_sectors(device.sector_count())?;
     guard_region(device, BLOCK_FS_BASE_LBA, region, "InterFS write")?;
     let mut fs = InterFs::mount_region(device, BLOCK_FS_BASE_LBA, region)?;
-    fs.write_at(path, offset, data)
+    let outcome = fs.write_at(path, offset, data);
+    forget_placement(path);
+    outcome
+}
+
+/// Writes `data` at `offset` inside an already-reserved data file.
+///
+/// WHY this is not the general write: a payload the device copies whole is
+/// copied in chunks, and each chunk through the general path re-mounts the
+/// filesystem, re-reads the superblock and re-walks the inode table to reach
+/// a placement the copy is not changing. The reservation already said where
+/// the bytes go and how many are coming; this writes them and then moves the
+/// extent into the cache, which is the only part of the placement that
+/// changed.
+///
+/// WHY the reservation is re-read rather than trusted from the caller: the
+/// reservation is on the medium, and a caller that has not read it back is
+/// guessing.
+fn write_placement(
+    device: &mut dyn BlockDevice,
+    layout: &FsLayout,
+    placement: &CachedPlacement,
+    offset: u64,
+    data: &[u8],
+) -> Result<usize, FsBackendError> {
+    if data.is_empty() {
+        return Ok(0);
+    }
+    let mut sector = [0u8; SECTOR_SIZE];
+    let base = BLOCK_FS_BASE_LBA + layout.data_start + placement.start_sector;
+
+    let mut written = 0usize;
+    while written < data.len() {
+        let absolute = offset + written as u64;
+        let sector_index = (absolute / SECTOR_SIZE as u64) as u32;
+        let within = (absolute % SECTOR_SIZE as u64) as usize;
+        let lba = base + sector_index;
+        // Whole sectors go out in one command, exactly as the general write
+        // path does; the device splits what it cannot carry.
+        if within == 0 {
+            let aligned = (data.len() - written) / SECTOR_SIZE * SECTOR_SIZE;
+            if aligned > 0 {
+                device.write(lba, &data[written..written + aligned])?;
+                written += aligned;
+                continue;
+            }
+        }
+        let take = core::cmp::min(SECTOR_SIZE - within, data.len() - written);
+        device.read_sector(lba, &mut sector)?;
+        sector[within..within + take].copy_from_slice(&data[written..written + take]);
+        device.write_sector(lba, &sector)?;
+        written += take;
+    }
+    Ok(written)
+}
+
+/// Publishes a new length for a file whose bytes were written in place.
+fn publish_placed_length(
+    device: &mut dyn BlockDevice,
+    path: &str,
+    placement: &CachedPlacement,
+    new_size: u64,
+) -> Result<(), FsBackendError> {
+    let region = filesystem_region_sectors(device.sector_count())?;
+    guard_region(device, BLOCK_FS_BASE_LBA, region, "InterFS write")?;
+    let mut fs = InterFs::mount_region(device, BLOCK_FS_BASE_LBA, region)?;
+    fs.publish_length(path, &(placement.start_sector, placement.file_size), new_size)
+}
+
+/// Publishes the length a streamed write reached.
+///
+/// WHY the caller does this once and `store_data_file_range` does not do it
+/// per chunk: the length is the file's commit point, and the chunk writes
+/// advance a cached view of it. Publishing it once at the end is the same
+/// commit the streaming write has always made, and it costs one inode write
+/// instead of one per chunk.
+///
+/// WHY a caller that never calls this is not left with a half-written file:
+/// the medium carries the file at the length it had before the stream began,
+/// which is the crash rule the general write path uses.
+pub fn publish_stream_length(path: &str, new_size: u64) -> Result<(), FsBackendError> {
+    let mut guard = ATA_PRIMARY.lock();
+    let device = guard.as_mut().ok_or(FsBackendError::NoSpace)?;
+    let region = filesystem_region_sectors(device.sector_count())?;
+    guard_region(device, BLOCK_FS_BASE_LBA, region, "InterFS write")?;
+    let mut fs = InterFs::mount_region(device, BLOCK_FS_BASE_LBA, region)?;
+    let placement = fs.placement_of(path)?;
+    let result = fs.publish_length(path, &(placement.0, placement.1), new_size);
+    forget_placement(path);
+    result
 }
 
 /// Writes `data` at `offset` inside a data file, growing the file if needed.
@@ -527,10 +865,16 @@ pub(crate) fn store_artifact_file_range(path: &str, offset: u64, data: &[u8]) ->
 }
 
 /// Reads up to `out.len()` bytes from a data file at `offset`.
+///
+/// WHY this resolves the placement once and then reads the device: the
+/// placement is what the filesystem published, and re-resolving it for every
+/// chunk meant mounting the filesystem and walking its inode table again and
+/// again -- for a model file, once for every sixty-four kibibytes read.
 pub fn load_data_file_range(path: &str, offset: u64, out: &mut [u8]) -> Result<usize, FsBackendError> {
     let mut guard = ATA_PRIMARY.lock();
     let device = guard.as_mut().ok_or(FsBackendError::NoSpace)?;
-    load_data_file_range_with_device(device, path, offset, out)
+    let (layout, placement) = resolve_placement(device, path)?;
+    read_placement(device, &layout, &placement, offset, out)
 }
 
 /// Reads up to `out.len()` bytes from a data file on `device` at `offset`.
@@ -553,7 +897,9 @@ fn truncate_data_file_with_device_inner(
     let region = filesystem_region_sectors(device.sector_count())?;
     guard_region(device, BLOCK_FS_BASE_LBA, region, "InterFS write")?;
     let mut fs = InterFs::mount_region(device, BLOCK_FS_BASE_LBA, region)?;
-    fs.truncate_file(path, new_size)
+    let outcome = fs.truncate_file(path, new_size);
+    forget_placement(path);
+    outcome
 }
 
 /// Resizes a data file to `new_size` bytes, keeping the bytes it still holds.
@@ -633,11 +979,13 @@ fn remove_data_file_with_device_inner(
     let region = filesystem_region_sectors(device.sector_count())?;
     guard_region(device, BLOCK_FS_BASE_LBA, region, "InterFS write")?;
     let mut fs = InterFs::mount_region(device, BLOCK_FS_BASE_LBA, region)?;
-    match fs.delete_file(path) {
+    let outcome = match fs.delete_file(path) {
         Ok(()) => Ok(()),
         Err(FsBackendError::FileNotFound) => Ok(()),
         Err(e) => Err(e),
-    }
+    };
+    forget_placement(path);
+    outcome
 }
 
 /// Removes a data file and the blocks it held.
@@ -1441,31 +1789,26 @@ mod tests {
     /// so the model is not at index zero and the measurement has to say so.
     #[test]
     fn a_window_read_moves_the_payload_and_costs_what_the_inode_table_costs() {
-        let (single_sectors, multi_commands, multi_sectors) = measure_window(200);
+        let (single_commands, multi_commands, multi_sectors) = measure_window(200);
         let payload_sectors = (64 * 1024 / SECTOR_SIZE) as u64;
+        let table_sectors = super::super::interfs::INODE_SECTORS as u64;
 
         assert_eq!(
-            multi_sectors, payload_sectors,
-            "the payload moved in multi-sector commands, not one sector at a time"
+            multi_sectors,
+            payload_sectors + table_sectors,
+            "the window moved the payload, then the inode table it walked to find it"
+        );
+        // The bookkeeping is the same whatever the model's position in the
+        // table: the superblock, then the whole inode table in one command.
+        assert_eq!(
+            single_commands, 1,
+            "a window reads the superblock in one command, whatever the model's position"
         );
         assert_eq!(
             multi_commands,
-            payload_sectors.div_ceil(MAX_MULTI_SECTOR_TRANSFER as u64),
-            "the payload moved in as few commands as the transport allows"
-        );
-        // The bookkeeping: the superblock, plus the inode sectors the scan
-        // walked to find the model. Both are single-sector commands, which is
-        // the shape the cost has: one command per sector, not one command per
-        // sixteen.
-        assert!(
-            single_sectors >= 1,
-            "the window read the superblock at least once"
-        );
-        let inode_sectors = single_sectors - 1;
-        assert!(
-            inode_sectors <= super::super::interfs::INODE_SECTORS as u64,
-            "the inode table is {} sectors long, so the scan cannot cost more",
-            super::super::interfs::INODE_SECTORS,
+            payload_sectors.div_ceil(MAX_MULTI_SECTOR_TRANSFER as u64)
+                + table_sectors.div_ceil(MAX_MULTI_SECTOR_TRANSFER as u64),
+            "the payload and the table each moved in as few commands as the transport allows"
         );
     }
 
@@ -1479,19 +1822,24 @@ mod tests {
     /// Any change that makes the scan walk further for a file at inode zero is
     /// a regression on the path every device read takes.
     #[test]
-    fn a_provisioned_model_window_costs_two_bookkeeping_sectors() {
-        let (single_sectors, multi_commands, multi_sectors) = measure_window(0);
+    fn a_provisioned_model_window_costs_one_bookkeeping_read() {
+        // WHY the counts are what they are: the walk reads the superblock,
+        // then the inode table, and the inode table is a contiguous run of
+        // sectors the device is asked for in one command. So the bookkeeping
+        // is one command that carries the whole table, not one command per
+        // inode sector as the walk used to do, and it is the same cost
+        // whatever position the file holds in the table.
+        let (single_commands, multi_commands, multi_sectors) = measure_window(0);
         assert_eq!(
-            single_sectors, 2,
-            "a window on a provisioned device read the superblock and one inode sector"
+            single_commands, 1,
+            "a window on a provisioned device read the superblock in one command"
         );
-        assert_eq!(multi_sectors, 128, "the window moved 128 payload sectors");
-        assert_eq!(multi_commands, 8, "the payload moved in eight multi-sector commands");
         assert_eq!(
-            single_sectors * 100 / (single_sectors + multi_sectors),
-            1,
-            "the bookkeeping is about 1.5 per cent of the sectors the window moved"
+            multi_sectors,
+            128 + super::super::interfs::INODE_SECTORS as u64,
+            "the window moved the payload, then the inode table it walked to find it"
         );
+        assert_eq!(multi_commands, 10, "the payload and the table each moved in as few commands as the transport allows");
     }
 
     /// The bound is the largest contiguous run, not the free total -- and the

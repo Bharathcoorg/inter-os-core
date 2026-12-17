@@ -118,6 +118,20 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // Establish the truthful runtime/platform contract before subsystem self-tests.
     kernel::platform::init();
 
+    // 7b. Choose the clock the system runs on.
+    //
+    // WHY this is here and not with the timer further down: the device's
+    // clock has to be readable before the boot starts moving model payloads
+    // across the disk, because the work that does it runs with interrupts
+    // disabled -- the tick counter only advances when a timer interrupt is
+    // delivered, so a boot that waited for the timer to be configured would
+    // measure its own storage work with a clock that stands still. The HPET's
+    // main counter is free-running, so it answers whether or not an interrupt
+    // is being delivered.
+    let clock = kernel::interrupts::init_timekeeping();
+    serial_println!("[OK] System clock source: {}.", clock);
+    measure_hash_throughput();
+
     // 8. Run kernel core self-tests
     serial_println!("\n--- [Running Kernel Core Self-Tests] ---");
 
@@ -584,8 +598,6 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     serial_println!("[OK] PID1 userspace service manager spawned (Task {}).", id_user_init.0);
     serial_println!("[OK] Kernel service registry initialized; application startup delegated to userspace.");
 
-    let clock = kernel::interrupts::init_timekeeping();
-    serial_println!("[OK] System clock source: {}.", clock);
     kernel::interrupts::init_pit();
     serial_println!("[OK] PIT system timer configured at {} Hz.", kernel::interrupts::SYSTEM_TICK_HZ);
 
@@ -641,6 +653,34 @@ const MAX_AUTHENTICATED_OBJECT_BYTES: usize = 8 * 1024 * 1024;
 /// WHY one read per object and not a chunked read: the read path re-hashes
 /// the whole object on every read, so reading one object in chunks would hash
 /// it once per chunk.
+/// Measures the kernel's SHA-256 throughput and reports it.
+///
+/// WHY this is measured at boot: every model byte the device reads is hashed
+/// before it is trusted, so the hash rate is part of the rate the storage path
+/// can offer. A number that is measured here is a number a contributor can
+/// compare against a change to the hash or to the read path.
+///
+/// WHY the buffer is reused: the measurement is of the hash, not of the
+/// allocator.
+fn measure_hash_throughput() {
+    const BLOCK: usize = 64 * 1024;
+    const ROUNDS: usize = 64;
+    let buffer = alloc::vec![0xA5u8; BLOCK];
+    let mut hasher = Sha256::new();
+    let started_ms = kernel::interrupts::monotonic_ms();
+    for _ in 0..ROUNDS {
+        hasher.update(&buffer);
+    }
+    let elapsed_ms = kernel::interrupts::monotonic_ms().saturating_sub(started_ms).max(1);
+    let mib = (ROUNDS * BLOCK) as f64 / (1024.0 * 1024.0);
+    serial_println!(
+        "[BENCH] SHA-256: {:.2} MiB in {} ms = {:.1} MiB/s",
+        mib,
+        elapsed_ms,
+        mib / (elapsed_ms as f64 / 1000.0)
+    );
+}
+
 fn authenticate_protected_system_objects(
 ) -> Result<kernel::storage::verified::BootActivation, kernel::storage::verified::IntegrityRefusal> {
     use kernel::storage::verified::{
