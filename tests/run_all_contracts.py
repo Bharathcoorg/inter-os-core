@@ -30,6 +30,7 @@ RUNTIME_DEPENDENT_SKIPPED_FILES = frozenset({
     "tests/qemu/network/test_qemu_net_robustness.py",
     "tests/qemu/network/test_qemu_net_tcp_dns.py",
     "tests/qemu/test_boot_image_immutable.py",
+    "tests/qemu/test_e2b_guest_generation.py",
     "tests/qemu/test_fossify_guest_apk.py",
     "tests/qemu/test_model_publication_reboot.py",
     "tests/qemu/test_real_apk_acceptance.py",
