@@ -82,9 +82,16 @@ def test_the_omnibox_does_not_claim_a_secure_connection_it_never_made():
     WHY this matters: the mark was green for any address naming an
     https origin, and it was drawn on the error screen too -- so a
     navigation that had sent nothing showed a verified lock beside a URL
-    that had never been contacted. This browser reads a page over plain
-    HTTP from the device's local gateway; it performs no TLS handshake of
-    its own, so it has no verified channel to report.
+    that had never been contacted.
+
+    What the browser actually does now: it performs a real TLS 1.3
+    handshake for an https hop (`apps/browser/src/http.rs`,
+    `interos_std::tls`) and records whether that handshake verified. The
+    rule below is about the *mark*, not about the protocol: the mark may
+    never claim a verified connection for a page that never loaded, and it
+    may never be green, because a verified channel is not something this
+    screen has a right to advertise as safety. The TLS truth itself is
+    pinned in `tests/test_browser_http_contract.py`.
     """
     source = read("apps/browser/src/main.rs")
     code = _code_only(source)
@@ -183,11 +190,22 @@ def test_a_local_failure_is_reported_as_the_failure_that_happened():
     ):
         assert reason in code, f"the error screen does not name {reason!r}"
 
-    # The read's own result is kept rather than collapsed into a zero.
-    assert "unwrap_or(0)" not in code, (
+    # The read's own result is kept rather than collapsed into a zero. Scope
+    # this check to the local-document read: an unrelated status parser may
+    # legitimately use zero as a missing numeric field, but a filesystem read
+    # error must never become the same outcome as a successful zero-byte read.
+    local_read = code[
+        code.index("fn load_local_document") : code.index("fn fetch_linked_stylesheets")
+    ]
+    assert "unwrap_or(0)" not in local_read, (
         "the local read discards its error, so a refused read is reported as an empty file"
     )
-    assert "LocalFailure::ReadRefused" in code, "a refused local read is not distinguished"
+    assert "LocalFailure::ReadRefused" in local_read, (
+        "a refused local read is not distinguished from an empty local file"
+    )
+    assert "match read_result" in local_read and "Err(code)" in local_read, (
+        "the local filesystem's read result is not preserved for inspection"
+    )
 
 
 def _one_fn(source: str, header: str) -> str:

@@ -216,8 +216,15 @@ def run_acceptance(apk: Path, package: str, publisher: str, profile: str = "gene
 
             print(f"[*] Adopting publisher signer '{publisher}' for handle={handle}...")
             reader.send(f"APK_TRUST {handle} {publisher}\n")
-            assert reader.wait_for(f"[APK_HOST] TRUSTED publisher={publisher}", timeout=30.0, print_keywords=kw), \
-                "Timeout waiting for APK_TRUST"
+            assert reader.wait_for("[APK_HOST]", timeout=30.0, print_keywords=kw), \
+                "Timeout waiting for an APK_TRUST result"
+            trust_result = next(
+                (line for line in reversed(reader.captured_logs) if "[APK_HOST]" in line),
+                "missing APK_HOST result",
+            )
+            assert f"[APK_HOST] TRUSTED publisher={publisher}" in trust_result, (
+                f"APK_TRUST was refused: {trust_result}"
+            )
 
             print(f"[*] Committing {package} handle={handle} to acrd...")
             reader.send(f"APK_STAGE_COMMIT {handle}\n")
@@ -347,7 +354,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Live QEMU Guest Acceptance for Real Android APKs")
     parser.add_argument("--apk", type=Path, required=True, help="Path to real signed APK")
     parser.add_argument("--package", required=True, help="Expected Android package name")
-    parser.add_argument("--publisher", default="org.interos.acceptance", help="Publisher trust label")
+    parser.add_argument(
+        "--publisher",
+        default="dev.acceptance",
+        help="Non-system publisher trust label bound to the APK's verified signer",
+    )
     parser.add_argument(
         "--profile",
         choices=PROFILES,

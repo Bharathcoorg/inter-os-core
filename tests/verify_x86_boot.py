@@ -370,6 +370,15 @@ def main():
             _ = reader.wait_for("Home surface rendered", timeout=15.0)
             time.sleep(0.5)
 
+        # Read the authoritative service registry after the launcher is up. A
+        # service that was merely slow to reach its first heartbeat must have
+        # revived by this point; a task that actually failed must remain visible
+        # as failed rather than being hidden by a successful framebuffer check.
+        reader.send(b"SVC_LIST\n")
+        service_listing_ready = reader.wait_for(
+            "[SVC_LIST] END", timeout=20.0, print_keywords=["SVC"]
+        )
+
         with open(log_path, "w", encoding="utf-8") as f:
             for l in reader.captured_logs:
                 f.write(l + "\n")
@@ -415,6 +424,24 @@ def main():
             else:
                 print(f"  [FAIL] Missing required boot invariant: {name}")
                 all_passed = False
+
+        service_states = {
+            int(service_id): state
+            for service_id, state in re.findall(
+                r"^\[SVC\] id=(\d+) state=([a-z]+)", full_log, flags=re.MULTILINE
+            )
+        }
+        failed_services = sorted(
+            service_id for service_id, state in service_states.items() if state == "failed"
+        )
+        if not service_listing_ready or not service_states:
+            print("  [FAIL] The authoritative service registry could not be read")
+            all_passed = False
+        elif failed_services:
+            print(f"  [FAIL] Services still marked failed after launcher startup: {failed_services}")
+            all_passed = False
+        else:
+            print(f"  [OK] All {len(service_states)} registered services report running")
 
         run_start_time = getattr(sys, "_run_start_time", 0)
         if os.path.exists(ppm_path):

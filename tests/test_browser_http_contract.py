@@ -434,16 +434,60 @@ def test_the_hop_scheme_decides_tls_wrapping_and_never_the_port():
     )
     assert "port == 443" not in code, "a port clause still decides whether a hop is https"
 
-    # 6. Every call site names the security of its own hop; none infers it from
-    #    a port. The five gateway, speedtest and lab fetches are plaintext hops.
-    calls = re.findall(r"(?<!fn )fetch_over_tcp\s*\(([^;]*)\)", code)
-    assert len(calls) == 6, f"expected six fetch_over_tcp call sites, found {len(calls)}"
+    # 6. Every direct TCP call names the security of its own hop; none infers it
+    #    from a port. The old count also included separate stylesheet and image
+    #    calls; the shared subresource helper now owns those two paths, so the
+    #    invariant is the decision each transport receives rather than the number
+    #    of source call sites.
+    calls = re.findall(r"(?<!fn )fetch_over_tcp\s*\(([^;]*?)\)", code, flags=re.S)
+    assert calls, "the browser holds no fetch_over_tcp call site to inspect"
     guards = [call.strip().rstrip(",").split(",")[-1].strip() for call in calls]
     assert all(guard in ("false", "hop_is_https") for guard in guards), (
         f"a call site passes {guards!r} instead of naming its hop's scheme"
     )
     assert guards.count("hop_is_https") == 1, "the document fetch is not the one TLS hop"
     assert not any("443" in call for call in calls), "a call site still passes port 443 as its TLS test"
+    assert not re.search(r"\b(?:dst_)?port\s*(?:==|!=)\s*443\b", code), (
+        "a destination-port comparison still decides whether a hop uses TLS"
+    )
+
+    # The shared subresource path has the same rule: its scheme observation
+    # chooses between a direct TLS request and the plaintext gateway request.
+    # These checks deliberately follow both guards into that decision. A
+    # rewrite that derives either guard from a port rather than the scheme is
+    # therefore observable here, even though the transport is shared now.
+    subresource = method_body(main_src, "fetch_subresource_hop")
+    assert subresource.count("let sub_is_https") == 1, (
+        "the subresource scheme decision is not a single named guard"
+    )
+    scheme_start = subresource.index("let sub_is_https")
+    route_start = subresource.index("let subresource_via_gateway", scheme_start)
+    scheme_guard = subresource[scheme_start:route_start]
+    assert 'b"https://"' in scheme_guard, (
+        "the subresource TLS decision does not read the URL's HTTPS scheme"
+    )
+    assert ".port" not in scheme_guard, (
+        "the subresource TLS decision reads a port instead of the URL scheme"
+    )
+
+    assert subresource.count("let subresource_via_gateway") == 1, (
+        "the subresource transport decision is not a single named guard"
+    )
+    mixed_start = subresource.index("mixed_content_block", route_start)
+    route_guard = subresource[route_start:mixed_start]
+    assert "self.document_tls_verified" in route_guard and "sub_is_https" in route_guard, (
+        "the subresource transport is not selected from the document's channel "
+        "and the subresource scheme"
+    )
+    assert ".port" not in route_guard and ":443" not in route_guard, (
+        "the subresource transport decision reads a port instead of the scheme"
+    )
+    assert "if !subresource_via_gateway {" in subresource, (
+        "the direct TLS subresource branch is not guarded by the scheme decision"
+    )
+    assert "fetch_over_tls(" in subresource and "fetch_over_tcp(" in subresource, (
+        "the shared subresource path no longer has both direct TLS and gateway transports"
+    )
 
     # 7. The secure mark still distinguishes the two channels it can observe.
     assert "THEME.primary" in main_src, "Browser does not use active theme color for a TLS channel"
@@ -835,6 +879,7 @@ def test_a_verified_document_does_not_pull_a_plaintext_subresource_in_silence():
     and would break every gateway page this reader is built for.
     """
     code = browser_code()
+    main_src = (ROOT / "apps/browser/src/main.rs").read_text(encoding="utf-8")
     policy = images_code()
 
     # The scan has to be able to fail: the rule is a conjunction of two facts,
@@ -857,26 +902,38 @@ def test_a_verified_document_does_not_pull_a_plaintext_subresource_in_silence():
         in policy
     ), "the placeholder card no longer says why the picture was not fetched"
 
-    # Both subresource transports ask before either is opened, and read the
-    # document's own transport rather than a constant -- so the block can never
-    # become unconditional, and can never be dropped without failing here.
+    # Both subresource transports ask the shared hop helper before either
+    # transport is opened. The helper reads the document's own observed
+    # transport rather than a constant -- so the block can never become
+    # unconditional, and can never be dropped without failing here.
     image = method_body(code, "fetch_inline_image")
     stylesheet = method_body(code, "fetch_stylesheet")
-    assert "fetch_over_tcp(" in image and "fetch_over_tcp(" in stylesheet, (
-        "a subresource transport no longer fetches over TCP, so the ordering "
-        "checks below have stopped testing the path this contract is about"
+    helper = method_body(main_src, "fetch_subresource_hop")
+    assert "fetch_subresource_hop(" in image and "fetch_subresource_hop(" in stylesheet, (
+        "a subresource transport no longer uses the shared mixed-content hop, "
+        "so the ordering checks below have stopped testing the path this "
+        "contract is about"
     )
-    for name, body in (("image", image), ("stylesheet", stylesheet)):
-        assert "images::mixed_content_block(self.document_tls_verified, true)" in body, (
-            f"the {name} transport no longer consults the mixed-content rule "
-            "with the document's own observed transport"
-        )
-        assert body.index("mixed_content_block") < body.index("fetch_over_tcp("), (
-            f"the {name} transport fetches in plaintext and only then decides"
-        )
+    assert "images::mixed_content_block(self.document_tls_verified, true)" in helper, (
+        "the shared subresource transport no longer consults the mixed-content "
+        "rule with the document's own observed transport"
+    )
+    assert helper.index("mixed_content_block") < helper.index("fetch_over_tcp("), (
+        "the shared subresource transport fetches in plaintext and only then decides"
+    )
+    assert helper.index("mixed_content_block") < helper.index("fetch_over_tls("), (
+        "the shared subresource transport starts TLS and only then decides"
+    )
+    assert helper.index("mixed_content_block") < helper.index("set_current_server_name"), (
+        "the shared subresource transport names a TLS peer before it decides "
+        "whether the hop is allowed"
+    )
 
     # The refusal reaches the reader: a typed placeholder for the picture, and a
     # line of its own for the stylesheet, because no request went out for either.
+    assert "ImageRefusal::InsecureSubresource" in helper, (
+        "the shared subresource hop does not name the insecure-subresource refusal"
+    )
     assert "ImageRefusal::InsecureSubresource" in image, (
         "a blocked picture is refused with some other reason, or not refused"
     )
