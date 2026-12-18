@@ -95,7 +95,6 @@ use crate::inference::{
 };
 use alloc::vec::Vec;
 use core::mem::size_of;
-
 /// Longest tensor name this loader will look for, shared with the reader that parses
 /// the descriptors: a name wider than the reader's own window is not comparable.
 pub const MAX_NAME_BYTES: usize = crate::gguf::MAX_TENSOR_NAME_LEN;
@@ -620,6 +619,33 @@ impl TensorTable {
         self.entries.len()
     }
 
+    /// How many transformer blocks the table's `blk.N.` names describe: one
+    /// past the highest block index a descriptor carries.
+    ///
+    /// WHY from the names and not from the metadata: the table is what the
+    /// reader already holds, the walk that built it never parsed the block
+    /// count key, and the names are the file's own statement of which blocks
+    /// exist. A file that names no blocks states zero.
+    pub fn blocks_stated(&self) -> usize {
+        let mut highest: Option<usize> = None;
+        for entry in self.entries.iter() {
+            let Some(rest) = entry.name.strip_prefix(b"blk.".as_slice()) else {
+                continue;
+            };
+            let Some(dot) = rest.iter().position(|byte| *byte == b'.') else {
+                continue;
+            };
+            let Some(index) = block_index_from_name(&rest[..dot]) else {
+                continue;
+            };
+            highest = Some(match highest {
+                Some(seen) if seen >= index => seen,
+                _ => index,
+            });
+        }
+        highest.map_or(0, |index| index.saturating_add(1))
+    }
+
     /// Bytes the table itself holds: every name plus the fixed fields per entry.
     pub fn held_bytes(&self) -> usize {
         let fixed = size_of::<TensorEntry>();
@@ -740,6 +766,25 @@ fn block_tensor_name<'b>(
     }
     buffer[at..at + suffix.len()].copy_from_slice(suffix.as_bytes());
     Some(&buffer[..at + suffix.len()])
+}
+
+/// Reads the block index out of the digits of a `blk.N.` name.
+///
+/// WHY it is its own function and not a parse: the digits are the file's own
+/// text, and a name the file wrote in a shape this loader does not read is a
+/// block it does not cache -- not a reason to fail the run.
+fn block_index_from_name(digits: &[u8]) -> Option<usize> {
+    if digits.is_empty() {
+        return None;
+    }
+    let mut value: usize = 0;
+    for byte in digits {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value = value.checked_mul(10)?.checked_add((byte - b'0') as usize)?;
+    }
+    Some(value)
 }
 
 /// The seven fixed-name tensors a run needs outside the block loop.
@@ -955,12 +1000,362 @@ impl BlockSlot {
             input,
         }
     }
+
+    /// A fallible copy of this slot, for a caller that must not abort when the
+    /// allocator says no.
+    ///
+    /// WHY `try_reserve_exact` and not `clone`: `Vec::clone` aborts the process
+    /// on allocation failure, and a cache fill is the one place this loader
+    /// asks for memory the run does not need -- a run whose cache cannot grow
+    /// must stream the block instead, not die. The copy is byte-for-byte the
+    /// same one `clone` would make; only the failure is a `Result`.
+    fn try_clone(&self) -> Result<Self, LoadError> {
+        let mut copy = Self {
+            attn_norm: Vec::new(),
+            attn_q_norm: Vec::new(),
+            attn_k_norm: Vec::new(),
+            post_attn_norm: Vec::new(),
+            ffn_norm: Vec::new(),
+            post_ffn_norm: Vec::new(),
+            attn_q: Vec::new(),
+            attn_k: Vec::new(),
+            attn_v: Vec::new(),
+            attn_o: Vec::new(),
+            ffn_gate: Vec::new(),
+            ffn_up: Vec::new(),
+            ffn_down: Vec::new(),
+            attn_weight_type: self.attn_weight_type,
+            ffn_weight_type: self.ffn_weight_type,
+            ple_inp_gate: Vec::new(),
+            ple_inp_gate_type: self.ple_inp_gate_type,
+            ple_proj: Vec::new(),
+            ple_proj_type: self.ple_proj_type,
+            ple_post_norm: Vec::new(),
+            ple_output_scale: self.ple_output_scale,
+            held: self.held,
+        };
+        for (source, into) in [
+            (&self.attn_norm, &mut copy.attn_norm),
+            (&self.attn_q_norm, &mut copy.attn_q_norm),
+            (&self.attn_k_norm, &mut copy.attn_k_norm),
+            (&self.post_attn_norm, &mut copy.post_attn_norm),
+            (&self.ffn_norm, &mut copy.ffn_norm),
+            (&self.post_ffn_norm, &mut copy.post_ffn_norm),
+            (&self.ple_post_norm, &mut copy.ple_post_norm),
+        ] {
+            into.try_reserve_exact(source.len())
+                .map_err(|_| LoadError::Arithmetic)?;
+            into.extend_from_slice(source);
+        }
+        for (source, into) in [
+            (&self.attn_q, &mut copy.attn_q),
+            (&self.attn_k, &mut copy.attn_k),
+            (&self.attn_v, &mut copy.attn_v),
+            (&self.attn_o, &mut copy.attn_o),
+            (&self.ffn_gate, &mut copy.ffn_gate),
+            (&self.ffn_up, &mut copy.ffn_up),
+            (&self.ffn_down, &mut copy.ffn_down),
+            (&self.ple_inp_gate, &mut copy.ple_inp_gate),
+            (&self.ple_proj, &mut copy.ple_proj),
+        ] {
+            into.try_reserve_exact(source.len())
+                .map_err(|_| LoadError::Arithmetic)?;
+            into.extend_from_slice(source);
+        }
+        Ok(copy)
+    }
+}
+
+/// What the bounded resident block cache has done, so a run can report a hit
+/// rate it measured rather than one it assumed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BlockCacheStats {
+    /// Blocks whose payloads the cache holds right now.
+    pub blocks_held: usize,
+    /// Blocks the selection picked from the descriptors -- the set a warm
+    /// cycle hits, whether or not the run has read them yet.
+    pub blocks_selected: usize,
+    /// Bytes those payloads occupy.
+    pub bytes_held: usize,
+    /// The byte budget the run handed the cache. Zero is the predecessor's
+    /// behaviour: no cache, every block read from the file every time.
+    pub budget_bytes: usize,
+    /// Block loads served from the cache.
+    pub hits: u64,
+    /// Block loads read from the file -- cacheable or not.
+    pub misses: u64,
+    /// Payload bytes the cache handed the graph instead of the file.
+    pub bytes_served: u64,
+    /// Cache fills the allocator refused. A refused fill leaves the block
+    /// uncached and the run streaming it, which is the failure mode the
+    /// `try_clone` at the fill exists to keep survivable.
+    pub fill_failures: u64,
+}
+
+/// A bounded resident cache of block payloads.
+///
+/// WHY whole blocks and not tensors: the access pattern a generative run makes
+/// is a fixed cycle -- block 0, block 1, ... block N-1, then the same cycle
+/// again for the next token -- so a block that is cached at all is re-used
+/// every cycle, and the per-cycle saving of a cached block is exactly its own
+/// payload size. Whole-block entries keep that arithmetic exact, need no
+/// replacement policy at all (the set is picked once, from the descriptors,
+/// before the first read) and hold the bytes in the same shape the slot does.
+///
+/// WHY the selection is made from descriptors and by descending size: the
+/// table already states every payload's length, so the set is chosen without
+/// reading a byte; greedy-by-size is the knapsack that maximises the bytes
+/// saved per cycle for the budget given; and choosing once -- never evicting
+/// -- is what keeps the hit rate from depending on luck. A replacement policy
+/// on a cyclic access pattern (LRU, the usual default) has a ZERO hit rate
+/// whenever the cache is smaller than the cycle, which is exactly the
+/// situation this cache is for; a fixed set has the rate the budget buys.
+#[derive(Default)]
+struct BlockCache {
+    budget: usize,
+    /// One entry per block index; `Some` only for blocks the budget selected
+    /// and the allocator filled.
+    entries: Vec<Option<BlockSlot>>,
+    /// The file bytes each entry's fill cost, parallel to `entries`: the
+    /// number a hit saves, counted from the reads the fill actually made
+    /// rather than derived from the slot's own sizes.
+    file_bytes: Vec<u64>,
+    /// Which block indices the selection picked, so a fill never happens for
+    /// a block the budget did not choose.
+    selected: Vec<bool>,
+    held: usize,
+    stats: BlockCacheStats,
+}
+
+impl BlockCache {
+    /// Selects, from the descriptor table alone, the blocks whose cached
+    /// payloads fit the budget, widest first.
+    ///
+    /// The table's `blk.N.` names are the only thing read: a descriptor's
+    /// byte length is the payload the block read will move, so the sum per
+    /// block is the saving per cycle and no payload byte is touched.
+    ///
+    /// WHY the index space is bounded by the DESCRIPTOR COUNT and not by the
+    /// highest index the names state: the names are the file's own text, and
+    /// a file that says `blk.1000000000.attn_q.weight` in a single
+    /// 26-byte descriptor would otherwise have the cache ask for a table of
+    /// a billion entries -- eight gigabytes of it -- before a single byte
+    /// of the file had been validated. A file cannot have more blocks than
+    /// it has descriptors, so the descriptor count is the honest ceiling. A
+    /// block beyond it is not cached; it is read, exactly as it was before
+    /// this cache existed.
+    ///
+    /// WHY the allocation is guarded as well as bounded: a bounded
+    /// allocation can still be refused by the device's allocator, and a
+    /// refused allocation that aborts the service is a malformed file
+    /// turning into a denial of service. Every other malformed-geometry
+    /// path in this loader refuses by number; this one does the same and
+    /// leaves the cache empty.
+    fn select(&mut self, table: &TensorTable, block_count: usize, budget: usize) {
+        self.budget = budget;
+        self.selected.clear();
+        self.entries.clear();
+        if budget == 0 || block_count == 0 {
+            return;
+        }
+        // The ceiling is the descriptor count: a file cannot state more
+        // blocks than it states descriptors.
+        let block_count = block_count.min(table.entries.len());
+        if block_count == 0 {
+            return;
+        }
+        let mut sums: Vec<u64> = Vec::new();
+        if sums.try_reserve_exact(block_count).is_err() {
+            return;
+        }
+        sums.resize(block_count, 0);
+        for entry in table.entries.iter() {
+            let Some(rest) = entry.name.strip_prefix(b"blk.".as_slice()) else {
+                continue;
+            };
+            let Some(dot) = rest.iter().position(|byte| *byte == b'.') else {
+                continue;
+            };
+            // WHY the digits are read by hand rather than parsed: the name is
+            // the file's own, and a name the file wrote in a shape this
+            // loader does not read is a block it does not cache -- not a
+            // reason to fail the run.
+            let Some(index) = block_index_from_name(&rest[..dot]) else {
+                continue;
+            };
+            if index < block_count {
+                sums[index] = sums[index].saturating_add(entry.byte_len);
+            }
+        }
+        let mut order: Vec<usize> = Vec::new();
+        if order.try_reserve_exact(block_count).is_err() {
+            return;
+        }
+        order.extend(0..block_count);
+        order.sort_by(|a, b| sums[*b].cmp(&sums[*a]).then(a.cmp(b)));
+        let mut used = 0usize;
+        let mut picked: Vec<bool> = Vec::new();
+        if picked.try_reserve_exact(block_count).is_err() {
+            return;
+        }
+        picked.resize(block_count, false);
+        for index in order {
+            let bytes = sums[index] as usize;
+            if bytes == 0 || used.saturating_add(bytes) > budget {
+                continue;
+            }
+            used = used.saturating_add(bytes);
+            picked[index] = true;
+        }
+        self.selected = picked;
+        if self.entries.try_reserve_exact(block_count).is_err() {
+            self.selected.clear();
+            return;
+        }
+        for _ in 0..block_count {
+            self.entries.push(None);
+        }
+        // The per-entry file-byte records live beside the entries: a hit
+        // reports the reads its fill replaced, which is the number the cache
+        // exists to state.
+        self.file_bytes.clear();
+        if self.file_bytes.try_reserve_exact(block_count).is_err() {
+            self.selected.clear();
+            self.entries.clear();
+            return;
+        }
+        for _ in 0..block_count {
+            self.file_bytes.push(0);
+        }
+    }
+
+    /// Whether loads of this block are served from a filled cache entry.
+    fn serves(&self, index: usize) -> bool {
+        self.selected.get(index).copied().unwrap_or(false)
+    }
+
+    /// The entry a hit borrows the payload from, if it is filled.
+    fn entry_mut(&mut self, index: usize) -> Option<&mut BlockSlot> {
+        self.entries.get_mut(index).and_then(|slot| slot.as_mut())
+    }
+
+    /// Fills the entry for a block the slot just read, copying the payload
+    /// once and recording the file bytes the read cost. A fill the allocator
+    /// refuses is recorded and the block is left uncached; the run itself is
+    /// not failed for a cache it does not need.
+    fn fill(&mut self, index: usize, slot: &BlockSlot, file_bytes: u64) {
+        if !self.serves(index) || self.entry_mut(index).is_some() {
+            return;
+        }
+        let bytes = slot.held;
+        match slot.try_clone() {
+            Ok(copy) => {
+                self.entries[index] = Some(copy);
+                if let Some(recorded) = self.file_bytes.get_mut(index) {
+                    *recorded = file_bytes;
+                }
+                self.held = self.held.saturating_add(bytes);
+                self.stats.blocks_held += 1;
+                self.stats.bytes_held = self.held;
+            }
+            Err(_) => {
+                self.stats.fill_failures += 1;
+                if let Some(flag) = self.selected.get_mut(index) {
+                    *flag = false;
+                }
+            }
+        }
+    }
+
+    /// The file bytes a hit for this block saves, as the fill measured them.
+    fn saved_bytes(&self, index: usize) -> u64 {
+        self.file_bytes.get(index).copied().unwrap_or(0)
+    }
+
+    fn record_hit(&mut self, bytes: u64) {
+        self.stats.hits += 1;
+        self.stats.bytes_served = self.stats.bytes_served.saturating_add(bytes);
+    }
+
+    fn record_miss(&mut self) {
+        self.stats.misses += 1;
+    }
+
+    fn stats(&self) -> BlockCacheStats {
+        let mut stats = self.stats;
+        stats.budget_bytes = self.budget;
+        stats.blocks_selected = self.selected.iter().filter(|picked| **picked).count();
+        stats.blocks_held = self.entries.iter().filter(|entry| entry.is_some()).count();
+        stats.bytes_held = self.held;
+        stats
+    }
+}
+
+/// What one streamed run may hold beside its block slot, and how wide one
+/// output-head read may be.
+///
+/// WHY a type the caller hands the reader and not constants in the run: the
+/// device's route prices a run against memory telemetry it reads itself, and
+/// the honest place to say "this run may keep 120 MiB of blocks resident" is
+/// next to that pricing, charged into the same admission estimate -- not
+/// buried in the loader. The zero budget is the predecessor's behaviour
+/// exactly: nothing resident, every block and every head batch as before.
+///
+/// WHAT THE DEFAULT IS NOT: it is not a claim that any device can afford a
+/// cache. A caller without a telemetry reading of its own hands
+/// [`StreamedReadBudget::streamed_as_before`] and gets the old behaviour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamedReadBudget {
+    /// Bytes one run may hold of block payloads it has already read. Zero
+    /// disables the cache.
+    pub block_cache_bytes: usize,
+    /// The widest one output-head read may be, whole rows only. Zero keeps
+    /// the predecessor's batch: as many rows as fit the per-request read
+    /// bound, capped at 1,024 rows.
+    pub head_read_bytes: usize,
+}
+
+impl StreamedReadBudget {
+    /// The predecessor's behaviour: no resident blocks, head rows batched by
+    /// the per-request read bound alone.
+    pub const fn streamed_as_before() -> Self {
+        Self {
+            block_cache_bytes: 0,
+            head_read_bytes: 0,
+        }
+    }
+
+    /// Derives a budget from the platform's own free-RAM reading, inside the
+    /// ceilings the service's own discipline already states: the block cache
+    /// never exceeds `SCRATCH_BYTE_BUDGET` (120 MiB, the per-run weight budget
+    /// `inference` documents) and an eighth of the free RAM the platform
+    /// reported; one head read never exceeds the per-mapping ceiling or a
+    /// sixteenth of free RAM. Both land in the caller's admission estimate,
+    /// so a device that cannot afford them refuses the run instead of
+    /// failing it half-way through an answer.
+    ///
+    /// WHY an eighth and a sixteenth: the cache and the head batch are the
+    /// run's discretionary memory -- the KV cache and the scratch are already
+    /// priced at their own full sizes -- and a share that scales with the
+    /// guest keeps a small phone from being handed a desktop's working set.
+    /// On the demo's 2 GiB guest these compute to the two ceilings (120 MiB
+    /// cache, one whole-head read) with room to spare.
+    pub fn from_free_bytes(free_bytes: u64) -> Self {
+        let cache_share = usize::try_from(free_bytes / 8).unwrap_or(usize::MAX);
+        let head_share = usize::try_from(free_bytes / 16).unwrap_or(usize::MAX);
+        Self {
+            block_cache_bytes: cache_share.min(crate::inference::SCRATCH_BYTE_BUDGET),
+            head_read_bytes: head_share.min(crate::inference::LARGEST_SINGLE_BUFFER_BYTES),
+        }
+    }
 }
 
 /// What one block read cost, so the run can report a measurement and not a claim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockRead {
-    /// Tensor payloads read into the slot.
+    /// Tensor payloads read into the slot. Zero when the slot was served from
+    /// the resident cache, which moves no file bytes; `slot_bytes` still says
+    /// what the slot holds.
     pub bytes_read: u64,
     /// Tensors whose declared dtype the engine had a layout for and read.
     pub tensors_read: usize,
@@ -1013,6 +1408,29 @@ pub struct WeightReader<S: PositionRead> {
     /// four more tensors per block, and reading a block without them would
     /// leave the block's own narrow input out of the answer.
     per_layer_input_width: Option<usize>,
+    /// Every positioned read this reader has made, by class.
+    reads: ReadStats,
+    /// The limits this reader runs under: how many bytes of block payloads
+    /// one run may keep resident, and how wide one output-head read may be.
+    ///
+    /// WHY the budget is a value and not a constant: the resident bytes are
+    /// what a phone pays for while a token is computed, and the head read
+    /// width is how many requests one logits pass costs. Both are numbers the
+    /// platform chooses, prices into its own admission estimate, and reports
+    /// -- not accidents of the file at hand.
+    budget: StreamedReadBudget,
+    /// The bounded resident cache of block payloads, inside the budget's
+    /// cache ceiling. Empty and inert while the ceiling is zero.
+    block_cache: BlockCache,
+    /// The block whose cached payload currently lives in `slot`, while the
+    /// entry that owns it holds the slot's released buffers. `None` when the
+    /// slot holds data the reader read itself.
+    ///
+    /// WHY a loan and not a copy: a cache hit that memcopied the payload
+    /// would pay, on every step, a memcpy of every byte the cache saves; the
+    /// loan swaps two Vec headers instead, and the swap-back below puts the
+    /// payload where the entry can serve it again next cycle.
+    slot_owner: Option<usize>,
 }
 
 impl<S: PositionRead> WeightReader<S> {
@@ -1035,6 +1453,10 @@ impl<S: PositionRead> WeightReader<S> {
             geometry: None,
             shared_kv_owning_layers: None,
             per_layer_input_width: None,
+            reads: ReadStats::default(),
+            budget: StreamedReadBudget::streamed_as_before(),
+            block_cache: BlockCache::default(),
+            slot_owner: None,
         }
     }
 
@@ -1121,7 +1543,12 @@ impl<S: PositionRead> WeightReader<S> {
             .try_reserve_exact(row_bytes)
             .map_err(|_| LoadError::Arithmetic)?;
         buffer.resize(row_bytes, 0u8);
-        self.source.read_at(start, buffer)?;
+        let read_entry = TensorRef {
+            position: start,
+            byte_len: row_bytes as u64,
+            ..entry
+        };
+        self.read_counted(ReadClass::EmbeddingRow, read_entry, buffer)?;
         self.bytes_read += row_bytes as u64;
         self.tensors_read += 1;
         Ok((entry.dtype, row_bytes as u64))
@@ -1134,8 +1561,24 @@ impl<S: PositionRead> WeightReader<S> {
     /// arrive as raw bytes because `gemv` dequantises a row at a time and a materialised
     /// Q8_0 block is four times the size of the slot that borrows it.
     pub fn load_block(&mut self, index: usize) -> Result<BlockRead, LoadError> {
-        self.slot.release();
+        // WHY the slot is returned to its cache entry before anything else: a
+        // hit lent the slot a cached payload, and the entry it came from has
+        // been holding the slot's released buffers ever since. The swap puts
+        // the payload back where the next cycle's hit will find it, and the
+        // released buffers the swap leaves in the slot are dropped here -- the
+        // same `release` the predecessor did between blocks, now also closing
+        // the loan.
+        if let Some(owner) = self.slot_owner.take() {
+            if let Some(entry) = self.block_cache.entry_mut(owner) {
+                core::mem::swap(&mut self.slot, entry);
+            }
+            self.slot.release();
+        }
         let before = self.tensors_read;
+        // The block-class read bytes this load started from, so the fill can
+        // record what THIS block's read cost and a hit can report the reads it
+        // actually replaced.
+        let block_bytes_before = self.reads.block.bytes;
         // A shared block ships no key/value tensor of its own: the file states
         // that it reads another block's cached rows.
         let shares_kv = self.block_shares_kv(index);
@@ -1147,6 +1590,29 @@ impl<S: PositionRead> WeightReader<S> {
         // is refused by the two numbers rather than read at a neighbour's width.
         if let Some(info) = self.geometry {
             self.validate_block_geometry(index, &info)?;
+        }
+
+        // A block the budget selected and a previous cycle already read is
+        // served from its cache entry: the entry's payload is swapped into
+        // the slot -- the slot's released buffers go to the entry, which holds
+        // nothing until the swap-back at the top of the next load returns the
+        // payload -- and no read is issued at all. The bytes the entry hands
+        // over are the bytes this block's descriptors declare, unchanged: the
+        // slot was filled from the file once and the file never changes under
+        // a published model's digest, so what the graph is handed is the same
+        // payload a read would have moved.
+        if self.block_cache.serves(index) {
+            let served = self.block_cache.saved_bytes(index);
+            if let Some(entry) = self.block_cache.entry_mut(index) {
+                core::mem::swap(&mut self.slot, entry);
+                self.slot_owner = Some(index);
+                self.block_cache.record_hit(served);
+                return Ok(BlockRead {
+                    bytes_read: 0,
+                    tensors_read: 0,
+                    slot_bytes: self.slot.held,
+                });
+            }
         }
 
         for suffix in BLOCK_NORMS {
@@ -1167,7 +1633,7 @@ impl<S: PositionRead> WeightReader<S> {
                 }
                 None => return Err(LoadError::TensorAbsent(suffix, Some(index))),
                 Some(handle) => {
-                    let floats = self.read_f32_tensor(suffix, handle)?;
+                    let floats = self.read_f32_tensor(ReadClass::Block, suffix, handle)?;
                     match *suffix {
                         "attn_norm.weight" => self.slot.attn_norm = floats,
                         "attn_q_norm.weight" => self.slot.attn_q_norm = floats,
@@ -1223,7 +1689,7 @@ impl<S: PositionRead> WeightReader<S> {
             } else {
                 *family = Some(handle.dtype);
             }
-            let raw = self.read_raw_tensor(suffix, handle)?;
+            let raw = self.read_raw_tensor(ReadClass::Block, suffix, handle)?;
             match *suffix {
                 "attn_q.weight" => self.slot.attn_q = raw,
                 "attn_k.weight" => self.slot.attn_k = raw,
@@ -1271,6 +1737,17 @@ impl<S: PositionRead> WeightReader<S> {
         if self.slot.held > self.peak_slot_bytes {
             self.peak_slot_bytes = self.slot.held;
         }
+        // The block the budget selected is copied into its cache entry, so
+        // the next cycle's load of it moves no file bytes. The copy is the
+        // cache's whole cost of admission for this block, paid once; a fill
+        // the allocator refuses leaves the block streaming, which is why the
+        // copy is fallible and the run is not. The fill records the file bytes
+        // this read cost -- measured at the same seam every other read is --
+        // so a hit's saved-bytes figure is the read count it actually
+        // replaced, not the slot's own sum of its buffers.
+        let read_file_bytes = self.reads.block.bytes - block_bytes_before;
+        self.block_cache.fill(index, &self.slot, read_file_bytes);
+        self.block_cache.record_miss();
         Ok(BlockRead {
             bytes_read: self.slot.held as u64,
             tensors_read: self.tensors_read - before,
@@ -1300,7 +1777,7 @@ impl<S: PositionRead> WeightReader<S> {
             if quantised_row_bytes(handle.dtype, handle.cols as usize).is_none() {
                 return Err(LoadError::UnsupportedDtype(suffix, handle.dtype));
             }
-            let raw = self.read_raw_tensor(suffix, handle)?;
+            let raw = self.read_raw_tensor(ReadClass::Block, suffix, handle)?;
             match *suffix {
                 "inp_gate.weight" => {
                     self.slot.ple_inp_gate_type = handle.dtype;
@@ -1323,10 +1800,10 @@ impl<S: PositionRead> WeightReader<S> {
                 .ok_or(LoadError::TensorAbsent(suffix, Some(index)))?;
             match *suffix {
                 "post_norm.weight" => {
-                    self.slot.ple_post_norm = self.read_f32_tensor(suffix, handle)?;
+                    self.slot.ple_post_norm = self.read_f32_tensor(ReadClass::Block, suffix, handle)?;
                 }
                 "layer_output_scale.weight" => {
-                    let scale = self.read_f32_tensor(suffix, handle)?;
+                    let scale = self.read_f32_tensor(ReadClass::Block, suffix, handle)?;
                     self.slot.ple_output_scale =
                         *scale.first().ok_or(LoadError::BadShape(suffix, 0, 1))?;
                 }
@@ -1517,7 +1994,12 @@ impl<S: PositionRead> WeightReader<S> {
             .try_reserve_exact(row_bytes)
             .map_err(|_| LoadError::Arithmetic)?;
         buffer.resize(row_bytes, 0u8);
-        self.source.read_at(start, buffer)?;
+        let read_entry = TensorRef {
+            position: start,
+            byte_len: row_bytes as u64,
+            ..entry
+        };
+        self.read_counted(ReadClass::PerLayerRow, read_entry, buffer)?;
         self.bytes_read += row_bytes as u64;
         self.tensors_read += 1;
         Ok((entry.dtype, row_bytes as u64))
@@ -1548,7 +2030,7 @@ impl<S: PositionRead> WeightReader<S> {
         // The tensor is read through the loader's own bounded read, so the
         // per-mapping ceiling, the data-section floor and the file's extent
         // are all checked before a byte is asked for.
-        let raw = self.read_raw_tensor(TENSOR_PER_LAYER_MODEL_PROJ, entry)?;
+        let raw = self.read_raw_tensor(ReadClass::RunOnce, TENSOR_PER_LAYER_MODEL_PROJ, entry)?;
         if raw.len() != rows.saturating_mul(row_bytes) {
             return Err(LoadError::BadShape(
                 TENSOR_PER_LAYER_MODEL_PROJ,
@@ -1567,7 +2049,7 @@ impl<S: PositionRead> WeightReader<S> {
             .table
             .locate(TENSOR_PER_LAYER_PROJ_NORM.as_bytes())
             .ok_or(LoadError::TensorAbsent(TENSOR_PER_LAYER_PROJ_NORM, None))?;
-        let floats = self.read_f32_tensor(TENSOR_PER_LAYER_PROJ_NORM, handle)?;
+        let floats = self.read_f32_tensor(ReadClass::RunOnce, TENSOR_PER_LAYER_PROJ_NORM, handle)?;
         if floats.len() < width {
             return Err(LoadError::BadShape(
                 TENSOR_PER_LAYER_PROJ_NORM,
@@ -1588,7 +2070,7 @@ impl<S: PositionRead> WeightReader<S> {
         let Some(entry) = self.table.locate(TENSOR_ROPE_FREQS.as_bytes()) else {
             return Ok(None);
         };
-        let factors = self.read_f32_tensor(TENSOR_ROPE_FREQS, entry)?;
+        let factors = self.read_f32_tensor(ReadClass::RunOnce, TENSOR_ROPE_FREQS, entry)?;
         if factors.is_empty() {
             return Err(LoadError::BadShape(TENSOR_ROPE_FREQS, 0, 1));
         }
@@ -1610,7 +2092,7 @@ impl<S: PositionRead> WeightReader<S> {
             .table
             .locate(TENSOR_OUTPUT_NORM.as_bytes())
             .ok_or(LoadError::TensorAbsent(TENSOR_OUTPUT_NORM, None))?;
-        let floats = self.read_f32_tensor(TENSOR_OUTPUT_NORM, handle)?;
+        let floats = self.read_f32_tensor(ReadClass::RunOnce, TENSOR_OUTPUT_NORM, handle)?;
         if floats.len() < hidden_dim {
             return Err(LoadError::BadShape(
                 TENSOR_OUTPUT_NORM,
@@ -1651,7 +2133,7 @@ impl<S: PositionRead> WeightReader<S> {
             .table
             .locate(TENSOR_OUTPUT_HEAD.as_bytes())
             .ok_or(LoadError::TensorAbsent(TENSOR_OUTPUT_HEAD, None))?;
-        let raw = self.read_raw_tensor(TENSOR_OUTPUT_HEAD, handle)?;
+        let raw = self.read_raw_tensor(ReadClass::RunOnce, TENSOR_OUTPUT_HEAD, handle)?;
         Ok((raw, handle.dtype))
     }
 
@@ -1693,7 +2175,12 @@ impl<S: PositionRead> WeightReader<S> {
             .try_reserve_exact(row_bytes)
             .map_err(|_| LoadError::Arithmetic)?;
         buffer.resize(row_bytes, 0u8);
-        self.source.read_at(start, buffer)?;
+        let read_entry = TensorRef {
+            position: start,
+            byte_len: row_bytes as u64,
+            ..entry
+        };
+        self.read_counted(ReadClass::Head, read_entry, buffer)?;
         self.bytes_read += row_bytes as u64;
         self.tensors_read += 1;
         Ok((entry.dtype, row_bytes as u64))
@@ -1758,7 +2245,12 @@ impl<S: PositionRead> WeightReader<S> {
             .try_reserve_exact(wanted as usize)
             .map_err(|_| LoadError::Arithmetic)?;
         buffer.resize(wanted as usize, 0u8);
-        self.source.read_at(start, buffer)?;
+        let read_entry = TensorRef {
+            position: start,
+            byte_len: wanted,
+            ..entry
+        };
+        self.read_counted(ReadClass::Head, read_entry, buffer)?;
         self.bytes_read += wanted;
         self.tensors_read += 1;
         Ok((entry.dtype, row_bytes))
@@ -1786,7 +2278,7 @@ impl<S: PositionRead> WeightReader<S> {
                 expected_bytes as u64,
             ));
         }
-        let raw = self.read_raw_tensor(TENSOR_TOKEN_EMBD, handle)?;
+        let raw = self.read_raw_tensor(ReadClass::RunOnce, TENSOR_TOKEN_EMBD, handle)?;
         Ok((raw, handle.dtype))
     }
 
@@ -1873,8 +2365,8 @@ impl<S: PositionRead> WeightReader<S> {
                 MAX_HEAD_MID_DIM as u64,
             ));
         }
-        self.head_dense_2 = self.read_raw_tensor(TENSOR_DENSE_2, d2)?;
-        self.head_dense_3 = self.read_raw_tensor(TENSOR_DENSE_3, d3)?;
+        self.head_dense_2 = self.read_raw_tensor(ReadClass::RunOnce, TENSOR_DENSE_2, d2)?;
+        self.head_dense_3 = self.read_raw_tensor(ReadClass::RunOnce, TENSOR_DENSE_3, d3)?;
         // The biases, only when the file states them. The published file does not:
         // this stays `None` there, and the head runs as the file's own head.
         self.head_bias_2 = self.load_head_bias(TENSOR_DENSE_2_BIAS, TENSOR_DENSE_2, mid_dim)?;
@@ -1902,7 +2394,7 @@ impl<S: PositionRead> WeightReader<S> {
         let Some(handle) = self.table.locate(bias_name.as_bytes()) else {
             return Ok(None);
         };
-        let floats = self.read_f32_tensor(bias_name, handle)?;
+        let floats = self.read_f32_tensor(ReadClass::RunOnce, bias_name, handle)?;
         if floats.len() != width {
             return Err(LoadError::BadShape(bias_name, floats.len() as u64, width as u64));
         }
@@ -1950,6 +2442,7 @@ impl<S: PositionRead> WeightReader<S> {
 
     fn read_raw_tensor(
         &mut self,
+        class: ReadClass,
         suffix: &'static str,
         entry: TensorRef,
     ) -> Result<Vec<u8>, LoadError> {
@@ -1982,7 +2475,7 @@ impl<S: PositionRead> WeightReader<S> {
             .try_reserve_exact(wanted)
             .map_err(|_| LoadError::Arithmetic)?;
         buffer.resize(wanted, 0u8);
-        self.source.read_at(entry.position, &mut buffer)?;
+        self.read_counted(class, entry, &mut buffer)?;
         self.bytes_read += wanted as u64;
         self.tensors_read += 1;
         Ok(buffer)
@@ -1990,6 +2483,7 @@ impl<S: PositionRead> WeightReader<S> {
 
     fn read_f32_tensor(
         &mut self,
+        class: ReadClass,
         suffix: &'static str,
         entry: TensorRef,
     ) -> Result<Vec<f32>, LoadError> {
@@ -2014,7 +2508,7 @@ impl<S: PositionRead> WeightReader<S> {
         raw.try_reserve_exact(wanted)
             .map_err(|_| LoadError::Arithmetic)?;
         raw.resize(wanted, 0u8);
-        self.source.read_at(entry.position, &mut raw)?;
+        self.read_counted(class, entry, &mut raw)?;
         self.bytes_read += wanted as u64;
         self.tensors_read += 1;
         let mut floats: Vec<f32> = Vec::new();
@@ -2034,6 +2528,130 @@ impl<S: PositionRead> WeightReader<S> {
         (self.bytes_read, self.peak_slot_bytes, self.tensors_read)
     }
 
+    /// Every positioned read this reader has made, by class, together with the
+    /// bounded resident block cache's own account of what it served.
+    pub fn read_stats(&self) -> ReadStats {
+        let mut reads = self.reads;
+        reads.cache = self.block_cache.stats();
+        reads
+    }
+
+    /// The limits this reader runs under.
+    pub fn budget(&self) -> StreamedReadBudget {
+        self.budget
+    }
+
+    /// Sets the limits this reader runs under, and picks the block set the
+    /// cache will hold from the descriptors alone.
+    ///
+    /// WHY a setter and not only a constructor: the device's own memory
+    /// budget is known when the run starts, and a run that is given a
+    /// smaller ceiling has to be able to say so before it reads a block that
+    /// would not fit. The selection is done here, before any payload is read,
+    /// so the set is fixed for the run's whole life: a cycle that hits a block
+    /// on token two hits it on every token after, and the hit rate is the one
+    /// the budget bought, not one a replacement policy rolled.
+    pub fn set_budget(&mut self, budget: StreamedReadBudget) {
+        let block_count = self.table.blocks_stated();
+        self.block_cache.select(&self.table, block_count, budget.block_cache_bytes);
+        self.budget = budget;
+    }
+
+    /// Rows one output-head read carries under this reader's budget.
+    ///
+    /// WHY the budget is consulted here and not at every call: the batch size
+    /// fixes the row buffer's resident size for the run, so it is chosen once
+    /// where the run already chooses it -- and the caller that set the budget
+    /// priced exactly this buffer into its admission estimate.
+    ///
+    /// WHAT THE PREDECESSOR DID, and what zero keeps: as many rows as fit one
+    /// per-request read bound, capped at 1,024 rows -- for the published file,
+    /// 165 rows of the tied head per read, 1,589 reads per logits pass. A
+    /// budget of `head_read_bytes` instead carries as many whole rows as fit
+    /// it, up to the mapping ceiling and the table's own row count.
+    pub fn head_rows_per_read(&self, config: &ModelConfig) -> u32 {
+        let name = match self.output_head_source(config) {
+            Some(source) => match source {
+                OutputHeadSource::Own => TENSOR_OUTPUT_HEAD,
+                OutputHeadSource::Tied => TENSOR_TOKEN_EMBD,
+            },
+            None => return 1,
+        };
+        let Some(entry) = self.table.locate(name.as_bytes()) else {
+            return 1;
+        };
+        let Some(row_bytes) = quantised_row_bytes(entry.dtype, config.hidden_dim) else {
+            return 1;
+        };
+        let per_row = row_bytes.max(1);
+        if self.budget.head_read_bytes == 0 {
+            (MAX_POSITIONED_READ_BYTES / per_row).clamp(1, 1024) as u32
+        } else {
+            let budget = self
+                .budget
+                .head_read_bytes
+                .min(crate::inference::LARGEST_SINGLE_BUFFER_BYTES);
+            let by_budget = (budget / per_row).max(1);
+            let by_table = (entry.rows as usize).max(1);
+            by_budget.min(by_table) as u32
+        }
+    }
+
+    /// The resident bytes this reader's budget adds to a streamed run's
+    /// working set, so the caller that set the budget can charge the same
+    /// numbers it asked for.
+    ///
+    /// WHY the head batch is priced at whole rows: the row buffer holds a
+    /// whole number of rows, and its capacity is the widest single buffer the
+    /// run keeps beside the block slot. The cache is priced at the budget's
+    /// ceiling because that is what the run may hold once every selected
+    /// block has been read once; a run that never reaches them holds less,
+    /// and the estimate is an upper bound the device agreed to.
+    pub fn streamed_extra_scratch_bytes(&self, config: &ModelConfig) -> usize {
+        let rows = self.head_rows_per_read(config) as usize;
+        let head_batch = match self.output_head_source(config) {
+            Some(_) => {
+                let name = match self.output_head_source(config) {
+                    Some(OutputHeadSource::Own) => TENSOR_OUTPUT_HEAD,
+                    _ => TENSOR_TOKEN_EMBD,
+                };
+                match self
+                    .table
+                    .locate(name.as_bytes())
+                    .map(|entry| quantised_row_bytes(entry.dtype, config.hidden_dim))
+                {
+                    Some(Some(row_bytes)) => rows.saturating_mul(row_bytes),
+                    _ => 0,
+                }
+            }
+            None => 0,
+        };
+        self.budget.block_cache_bytes.max(self.block_cache.stats().bytes_held) + head_batch
+    }
+
+    /// One positioned read, counted as the class of read it is.
+    ///
+    /// WHY one seam: every payload read in this module goes through here, so a
+    /// counter incremented here counts real `PositionRead::read_at` calls --
+    /// the requests the device's descriptor turns into bounded `fs_read_at`
+    /// syscalls and the host's file handle turns into reads. A class that
+    /// never passed through this seam would vanish from every report, which is
+    /// why the call sites name their class at the read instead of deriving it
+    /// later.
+    fn read_counted(
+        &mut self,
+        class: ReadClass,
+        entry: TensorRef,
+        mut buffer: &mut [u8],
+    ) -> Result<(), LoadError> {
+        let count = self.reads.class_mut(class);
+        count.bytes = count.bytes.saturating_add(buffer.len() as u64);
+        count.requests = count.requests.saturating_add(1);
+        count.bounded = count.bounded.saturating_add(bounded_read_count(buffer.len()));
+        self.source.read_at(entry.position, &mut buffer)?;
+        Ok(())
+    }
+
     /// What the run has read from the file so far, as a measurement.
     ///
     /// WHY this exists beside `measured`: a run that is still going has a
@@ -2045,7 +2663,22 @@ impl<S: PositionRead> WeightReader<S> {
             bytes_read: self.bytes_read,
             tensors_read: self.tensors_read,
             peak_slot_bytes: self.peak_slot_bytes,
+            reads: self.read_stats(),
         }
+    }
+}
+
+/// The bounded reads one request of `len` bytes is carried by: the request is
+/// split by `read_in_bounded_chunks` into windows of at most
+/// `MAX_POSITIONED_READ_BYTES`, so a whole request of `len` bytes is exactly
+/// this many calls when every window is delivered whole -- which is what a
+/// read out of a whole file is. A zero-length request costs no call, exactly
+/// as `read_in_bounded_chunks` answers it.
+fn bounded_read_count(len: usize) -> u64 {
+    if len == 0 {
+        0
+    } else {
+        ((len + MAX_POSITIONED_READ_BYTES - 1) / MAX_POSITIONED_READ_BYTES) as u64
     }
 }
 
@@ -2062,6 +2695,113 @@ pub struct RunMeasurement {
     pub tensors_read: usize,
     /// The widest block slot the run has held.
     pub peak_slot_bytes: usize,
+    /// The same reads broken out by where they came from, so a per-token delta
+    /// says whether a step's bytes went to re-read blocks, to the tied head,
+    /// or to the two rows a step needs.
+    pub reads: ReadStats,
+}
+
+/// Where a positioned read came from, kept apart so a measurement can say
+/// where a token's bytes went.
+///
+/// WHY a closed list and not a string: the classes are the four sources a
+/// streamed generative step reads plus everything a run reads once, and a
+/// report that names them by enum cannot silently lump a block re-read into
+/// the head. Adding a source means adding a variant here, which is where the
+/// next reader has to decide what it counts as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadClass {
+    /// The per-block tensors a streamed run reads and releases: the block's
+    /// matrices, its norms, and its own per-layer input tensors.
+    Block,
+    /// The output head's vocabulary rows -- `output.weight` where a file ships
+    /// one, the tied `token_embd.weight` where it does not.
+    Head,
+    /// One row of `token_embd.weight`, the token the step embeds.
+    EmbeddingRow,
+    /// One row of `per_layer_token_embd.weight`, where the family ships it.
+    PerLayerRow,
+    /// Everything read once per run: the final norm, the rope factors, the
+    /// per-layer projection and its norm, the pooling head.
+    RunOnce,
+}
+
+/// One class's positioned reads: bytes and `PositionRead::read_at` requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReadClassCount {
+    /// Bytes the class moved out of the file.
+    pub bytes: u64,
+    /// Positioned reads the class issued: every one is one
+    /// `PositionRead::read_at` call the loader made. On the device each call
+    /// is carried by at least one bounded `fs_read_at` of at most
+    /// `MAX_POSITIONED_READ_BYTES`; `bounded` below counts those.
+    pub requests: u64,
+    /// The bounded reads the device's own descriptor path splits these
+    /// requests into: the sum over this class's requests of
+    /// `ceil(len / MAX_POSITIONED_READ_BYTES)`. Every request the loader made
+    /// is split by `read_in_bounded_chunks` into exactly this many calls when
+    /// each chunk is delivered whole, which is what a whole file's reads are.
+    pub bounded: u64,
+}
+
+/// A run's positioned reads, by class.
+///
+/// Counted where the read is made (`read_counted`, at the one seam every
+/// payload read passes), so the numbers are what the source was asked for and
+/// not a model of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReadStats {
+    pub block: ReadClassCount,
+    pub head: ReadClassCount,
+    pub embedding_row: ReadClassCount,
+    pub per_layer_row: ReadClassCount,
+    pub run_once: ReadClassCount,
+    /// The bounded resident block cache's account of the run. It is kept beside
+    /// the positioned-read classes so one reader snapshot carries every I/O
+    /// measurement the service reports.
+    pub cache: BlockCacheStats,
+}
+
+impl ReadStats {
+    fn class_mut(&mut self, class: ReadClass) -> &mut ReadClassCount {
+        match class {
+            ReadClass::Block => &mut self.block,
+            ReadClass::Head => &mut self.head,
+            ReadClass::EmbeddingRow => &mut self.embedding_row,
+            ReadClass::PerLayerRow => &mut self.per_layer_row,
+            ReadClass::RunOnce => &mut self.run_once,
+        }
+    }
+
+    fn class(&self, class: ReadClass) -> &ReadClassCount {
+        match class {
+            ReadClass::Block => &self.block,
+            ReadClass::Head => &self.head,
+            ReadClass::EmbeddingRow => &self.embedding_row,
+            ReadClass::PerLayerRow => &self.per_layer_row,
+            ReadClass::RunOnce => &self.run_once,
+        }
+    }
+
+    /// Bytes and positioned requests over every class.
+    pub fn totals(&self) -> (u64, u64, u64) {
+        let mut bytes = 0u64;
+        let mut requests = 0u64;
+        let mut bounded = 0u64;
+        for class in [
+            ReadClass::Block,
+            ReadClass::Head,
+            ReadClass::EmbeddingRow,
+            ReadClass::PerLayerRow,
+            ReadClass::RunOnce,
+        ] {
+            let count = self.class(class);
+            bytes = bytes.saturating_add(count.bytes);
+            requests = requests.saturating_add(count.requests);
+            bounded = bounded.saturating_add(count.bounded);
+        }
+        (bytes, requests, bounded)
+    }
 }
 
 /// What a streamed embedding run cost, so the answer is a measurement.
@@ -2825,14 +3565,13 @@ pub fn run_generative_model_with_kv_cache_sampled<S: PositionRead>(
             .ok_or(LoadError::UnsupportedDtype(name, entry.dtype))?;
         (entry.dtype, row_bytes)
     };
-    // The rows one read carries: as many as fit the platform's per-request
-    // read bound, so a 262,144-row vocabulary is a few thousand reads rather
-    // than a quarter of a million.
-    let head_rows_per_read = {
-        let bound = MAX_POSITIONED_READ_BYTES;
-        let per_row = head_row_bytes.max(1);
-        (bound / per_row).clamp(1, 1024) as u32
-    };
+    // The rows one read carries: under the budget the run was handed, as many
+    // whole rows as fit it; with no budget, as many as fit the platform's
+    // per-request read bound, capped at 1,024 rows -- the predecessor's batch.
+    // Either way the batch is whole rows, so what one read moves is what the
+    // descriptors lay out, and a wider batch changes where the rows sit in
+    // memory, never what a row decodes to.
+    let head_rows_per_read = reader.head_rows_per_read(config);
     let mut scratch = Scratch::new(config)?;
     #[cfg(not(test))]
     let _ = interos_std::log("[aid] transformer: the scratch and the KV cache are ready.");
@@ -4834,6 +5573,188 @@ pub mod tests {
         );
     }
 
+    /// What one arm of the two-run harness measured and printed.
+    struct MeasuredArm {
+        sampled: Vec<u32>,
+        /// The answer's digest, hex, as `sha256_hex` printed it.
+        digest_hex: rust_std::string::String,
+        /// The decoded answer's bytes and length, for the legacy printout.
+        text: [u8; crate::tokenizer::MAX_PIECE_BYTES],
+        written: usize,
+        count: usize,
+        /// One entry per generated token: the token and the reads whose delta
+        /// produced it -- the pre-fill for the first, one streamed step for
+        /// each later one.
+        steps: Vec<(u32, RunMeasurement)>,
+        /// The measurement as the last token was reported. The run's final
+        /// streamed step (the one whose logits are never sampled from, because
+        /// the run stops first) is NOT in here -- `total_reads` is.
+        last_measurement: RunMeasurement,
+        /// The reader's own counters at the true end of the run, including the
+        /// final step no token was reported from.
+        total_reads: ReadStats,
+        cache: BlockCacheStats,
+        elapsed: rust_std::time::Duration,
+        first_token_at: Option<rust_std::time::Duration>,
+    }
+
+    /// Prints one arm's per-step read profile: the delta this token's
+    /// producing step moved, by class. The first step's delta is the pre-fill
+    /// plus the run's one-time reads; every later one is a single decode step,
+    /// which is where the re-read blocks and the head batches live.
+    fn print_step_profile(tag: &str, index: usize, token: u32, delta: &RunMeasurement) {
+        let (bytes, requests, bounded) = delta.reads.totals();
+        rust_std::println!(
+            "READ PROFILE [{}]: token={} id={} bytes={} requests={} bounded={} \
+             block_bytes={} block_requests={} head_bytes={} head_requests={} \
+             embd_row_bytes={} embd_row_requests={} ple_row_bytes={} ple_row_requests={} \
+             once_bytes={} once_requests={}",
+            tag,
+            index,
+            token,
+            bytes,
+            requests,
+            bounded,
+            delta.reads.block.bytes,
+            delta.reads.block.requests,
+            delta.reads.head.bytes,
+            delta.reads.head.requests,
+            delta.reads.embedding_row.bytes,
+            delta.reads.embedding_row.requests,
+            delta.reads.per_layer_row.bytes,
+            delta.reads.per_layer_row.requests,
+            delta.reads.run_once.bytes,
+            delta.reads.run_once.requests,
+        );
+    }
+
+    /// Runs one arm: a streamed generative run over the published file with
+    /// one read budget, printing every step's measured profile and the cache's
+    /// own account of what it served.
+    ///
+    /// WHY the printing lives here and the assertions live in the caller: the
+    /// profile lines are the measurement the focused contract reads, and the
+    /// caller is where both arms' numbers can be compared. Nothing in this
+    /// helper knows what the numbers ought to be.
+    fn run_measured_arm(
+        mut reader: WeightReader<HostFileSource>,
+        config: &ModelConfig,
+        tokenizer: &crate::tokenizer::FileTokenizer,
+        prompt: &[u32],
+        budget: StreamedReadBudget,
+        tag: &str,
+    ) -> MeasuredArm {
+        reader.set_budget(budget);
+        let mut sampled: Vec<u32> = Vec::new();
+        let mut steps: Vec<(u32, RunMeasurement)> = Vec::new();
+        let mut last: Option<RunMeasurement> = None;
+        let mut first_token_at: Option<rust_std::time::Duration> = None;
+        let started = rust_std::time::Instant::now();
+        let ran = run_generative_model(
+            &mut reader,
+            config,
+            prompt,
+            8,
+            0.0,
+            &|| false,
+            |token, measurement| {
+                if first_token_at.is_none() {
+                    first_token_at = Some(started.elapsed());
+                }
+                let previous = last.replace(measurement).unwrap_or(RunMeasurement {
+                    bytes_read: 0,
+                    tensors_read: 0,
+                    peak_slot_bytes: 0,
+                    reads: ReadStats::default(),
+                });
+                let delta = RunMeasurement {
+                    bytes_read: measurement.bytes_read - previous.bytes_read,
+                    tensors_read: measurement.tensors_read - previous.tensors_read,
+                    peak_slot_bytes: measurement.peak_slot_bytes,
+                    reads: ReadStats {
+                        block: read_class_delta(measurement.reads.block, previous.reads.block),
+                        head: read_class_delta(measurement.reads.head, previous.reads.head),
+                        embedding_row: read_class_delta(
+                            measurement.reads.embedding_row,
+                            previous.reads.embedding_row,
+                        ),
+                        per_layer_row: read_class_delta(
+                            measurement.reads.per_layer_row,
+                            previous.reads.per_layer_row,
+                        ),
+                        run_once: read_class_delta(measurement.reads.run_once, previous.reads.run_once),
+                        cache: BlockCacheStats::default(),
+                    },
+                };
+                print_step_profile(tag, steps.len() + 1, token, &delta);
+                steps.push((token, delta));
+                sampled.push(token);
+                true
+            },
+        );
+        let count = ran.unwrap_or_else(|error| {
+            panic!("the generative run over the published file stopped: {error:?}")
+        });
+        let last_measurement = last.unwrap_or(RunMeasurement {
+            bytes_read: 0,
+            tensors_read: 0,
+            peak_slot_bytes: 0,
+            reads: ReadStats::default(),
+        });
+        let cache = reader.read_stats().cache;
+        // WHY the totals come from the reader and not the last callback: the
+        // loop reports a token's reads only when a token is SAMPLED from the
+        // step that read them, and the run's final step is never sampled
+        // from. The reader's own counters are the run's whole cost.
+        let total_reads = reader.read_stats();
+        let (bytes, requests, bounded) = total_reads.totals();
+        rust_std::println!(
+            "CACHE PROFILE [{}]: budget={} blocks_held={} bytes_held={} hits={} misses={} \
+             bytes_served={} fill_failures={}",
+            tag,
+            cache.budget_bytes,
+            cache.blocks_held,
+            cache.bytes_held,
+            cache.hits,
+            cache.misses,
+            cache.bytes_served,
+            cache.fill_failures,
+        );
+        rust_std::println!(
+            "READ TOTAL [{}]: bytes={} requests={} bounded={}",
+            tag,
+            bytes,
+            requests,
+            bounded
+        );
+        let mut text = [0u8; crate::tokenizer::MAX_PIECE_BYTES];
+        let written = tokenizer.decode_sequence(&sampled, &mut text);
+        let digest = crate::sha256_hex(&text[..written]);
+        MeasuredArm {
+            digest_hex: rust_std::string::String::from(
+                core::str::from_utf8(&digest).unwrap_or("<not hex>"),
+            ),
+            sampled,
+            text,
+            written,
+            count,
+            steps,
+            last_measurement,
+            total_reads,
+            cache,
+            elapsed: started.elapsed(),
+            first_token_at,
+        }
+    }
+
+    fn read_class_delta(now: ReadClassCount, before: ReadClassCount) -> ReadClassCount {
+        ReadClassCount {
+            bytes: now.bytes - before.bytes,
+            requests: now.requests - before.requests,
+            bounded: now.bounded - before.bounded,
+        }
+    }
+
     /// The published generative file, run on this host, over its own bytes.
     ///
     /// WHY this case exists: the device's own run of a two-gigabyte file reads
@@ -4889,12 +5810,6 @@ pub mod tests {
             config.declared_seq_len,
         );
 
-        let source = HostFileSource {
-            file: rust_std::fs::File::open(&path)
-                .unwrap_or_else(|error| panic!("{path} could not be opened: {error}")),
-        };
-        let mut reader = WeightReader::new(table, source);
-
         // The prompt is the file's own text, segmented by the file's own
         // vocabulary: the ids are what the graph consumes, and a prompt the
         // file's tokenizer did not produce would be a prompt the model was
@@ -4915,40 +5830,73 @@ pub mod tests {
             prompt_len, prompt
         );
 
-        let mut sampled: Vec<u32> = Vec::new();
-        // WHY the first token is timed on its own: a run's average says nothing
-        // about what a person waits for. The first token carries the whole
-        // pre-fill, and a phone that answers in a minute has a first-token
-        // latency of a minute even if its later tokens are quick.
-        let mut first_token_at: Option<rust_std::time::Duration> = None;
-        let started = rust_std::time::Instant::now();
-        let ran = run_generative_model(
-            &mut reader,
+        // WHY two runs and not one: the per-step read profile only means
+        // something next to the run it improved. The first arm hands the
+        // reader no budget, which is the shipped streaming behaviour -- every
+        // block re-read every token, the head in per-request-bound batches.
+        // The second arm hands the budget a 2 GiB-free reading derives, which
+        // on this host is the same budget the device route derives for the
+        // demo guest: a 120 MiB block cache and a head read as wide as one
+        // mapping. Both arms run the same graph over the same bytes; only
+        // where the bytes come from differs, and the token ids both arms
+        // sample have to agree to the token.
+        //
+        // WHY the reader is built per arm and not once: each arm measures a
+        // fresh run against the file, and a reader that carried the first
+        // arm's counters into the second would report the second arm's steps
+        // on top of the first arm's reads. The table is cloned per arm; the
+        // descriptor walk is not repeated.
+        let baseline = run_measured_arm(
+            WeightReader::new(
+                table.clone(),
+                HostFileSource {
+                    file: rust_std::fs::File::open(&path)
+                        .unwrap_or_else(|error| panic!("{path} could not be reopened: {error}")),
+                },
+            ),
             &config,
+            &tokenizer,
             prompt,
-            8,
-            0.0,
-            &|| false,
-            |token, _measurement| {
-                if first_token_at.is_none() {
-                    first_token_at = Some(started.elapsed());
-                }
-                sampled.push(token);
-                true
-            },
+            StreamedReadBudget::streamed_as_before(),
+            "baseline",
         );
-        let count = ran.unwrap_or_else(|error| {
-            panic!("the generative run over {path} stopped: {error:?}")
-        });
-        let mut text = [0u8; crate::tokenizer::MAX_PIECE_BYTES];
-        let written = tokenizer.decode_sequence(&sampled, &mut text);
+        let budgeted = run_measured_arm(
+            WeightReader::new(
+                table,
+                HostFileSource {
+                    file: rust_std::fs::File::open(&path)
+                        .unwrap_or_else(|error| panic!("{path} could not be reopened: {error}")),
+                },
+            ),
+            &config,
+            &tokenizer,
+            prompt,
+            StreamedReadBudget::from_free_bytes(u64::MAX),
+            "budgeted",
+        );
+
+        // The two arms are the same graph: the sampled ids have to agree, or
+        // whatever the second arm "improved" it improved into a different
+        // model.
+        assert_eq!(
+            baseline.sampled, budgeted.sampled,
+            "the budgeted run sampled different tokens from the baseline run"
+        );
+        assert_eq!(
+            baseline.digest_hex, budgeted.digest_hex,
+            "the budgeted run's answer digest differs from the baseline run's"
+        );
+
+        let count = budgeted.count;
+        let sampled = &budgeted.sampled;
+        let written = budgeted.written;
         rust_std::println!(
             "HOST-BACKED GENERATION (this is the development host running the engine, not the \
              device): {} token(s) in {:?}, ids {:?}, text {:?}",
             count,
-            started.elapsed(),
+            budgeted.elapsed,
             sampled,
-            core::str::from_utf8(&text[..written]).unwrap_or("<not utf-8>"),
+            core::str::from_utf8(&budgeted.text[..written]).unwrap_or("<not utf-8>"),
         );
         // WHY a second, machine-readable line: the acceptance suite reads this run
         // instead of a transcript, so the measurement it certifies is the one the
@@ -4957,7 +5905,7 @@ pub mod tests {
             "GENERATION MEASURED: tokens={} ids={:?} text={:?}",
             count,
             sampled,
-            core::str::from_utf8(&text[..written]).unwrap_or("<not utf-8>"),
+            core::str::from_utf8(&budgeted.text[..written]).unwrap_or("<not utf-8>"),
         );
         // WHY the answer's digest is published here: the device redacts the
         // words a model produced, so the only way an acceptance run on another
@@ -4965,7 +5913,7 @@ pub mod tests {
         // comparing a commitment to those bytes. The digest is of the answer
         // alone, and it is printed here so the reference is a measurement this
         // engine made rather than a constant somebody typed into a script.
-        let answer_digest = crate::sha256_hex(&text[..written]);
+        let answer_digest = crate::sha256_hex(&budgeted.text[..written]);
         rust_std::println!(
             "GENERATION DIGEST: sha256={} bytes={}",
             core::str::from_utf8(&answer_digest).unwrap_or("<not hex>"),
@@ -4976,7 +5924,7 @@ pub mod tests {
         // behind it is the exact failure the truth contract exists to prevent.
         // The line names the first token, the whole run and the rate the two
         // imply, so a reader can tell a slow first token from a slow run.
-        let elapsed = started.elapsed();
+        let elapsed = budgeted.elapsed;
         let rate = if elapsed.as_secs_f64() > 0.0 {
             count as f64 / elapsed.as_secs_f64()
         } else {
@@ -4984,10 +5932,11 @@ pub mod tests {
         };
         rust_std::println!(
             "GENERATION TIMING: first_token={:?} total={:?} tokens_per_s={:.3}",
-            first_token_at.unwrap_or(elapsed),
+            budgeted.first_token_at.unwrap_or(elapsed),
             elapsed,
             rate
         );
+
         assert!(
             count >= 1,
             "the run sampled no token, so the graph produced nothing"
@@ -5005,6 +5954,75 @@ pub mod tests {
             written > 0,
             "the run sampled ids the file's own vocabulary decoded to no text at all"
         );
+
+        // The improvement is asserted from the counters the runs themselves
+        // filled, not from constants: the budgeted arm's whole run must move
+        // fewer bytes in fewer positioned reads, its cache must actually have
+        // served something, and every cached byte must still be inside the
+        // budget the run was handed. Where the first token is concerned the
+        // two arms do the same work (the cache is cold for both), so the
+        // first-token profiles are printed for the reader and the later steps
+        // are where the assertion lives.
+        let (base_bytes, base_requests, _) = baseline.total_reads.totals();
+        let (bud_bytes, bud_requests, _) = budgeted.total_reads.totals();
+        assert!(
+            bud_bytes < base_bytes,
+            "the budgeted run read {} bytes and the baseline run read {}: the cache moved \
+             nothing, which is not an improvement but a rename",
+            bud_bytes,
+            base_bytes
+        );
+        assert!(
+            bud_requests < base_requests,
+            "the budgeted run issued {} positioned reads and the baseline run issued {}: \
+             the wider head batch moved no request",
+            bud_requests,
+            base_requests
+        );
+        let cache = budgeted.cache;
+        assert!(
+            cache.hits > 0 && cache.bytes_served > 0,
+            "the budgeted run's cache served {} hits carrying {} bytes: nothing was served",
+            cache.hits,
+            cache.bytes_served
+        );
+        assert!(
+            cache.bytes_held <= cache.budget_bytes,
+            "the cache held {} bytes against a budget of {}",
+            cache.bytes_held,
+            cache.budget_bytes
+        );
+        // A later step, measured on both arms: the cache has been warm since
+        // the first, so the drop the budget bought is visible step by step.
+        if let (Some(base_step), Some(bud_step)) = (
+            baseline.steps.last(),
+            budgeted.steps.last(),
+        ) {
+            let (b_bytes, b_requests, _) = base_step.1.reads.totals();
+            let (d_bytes, d_requests, _) = bud_step.1.reads.totals();
+            rust_std::println!(
+                "READ IMPROVEMENT [measured]: last-step bytes {} -> {} (x{:.3}), last-step \
+                 requests {} -> {} (x{:.3})",
+                b_bytes,
+                d_bytes,
+                b_bytes as f64 / d_bytes.max(1) as f64,
+                b_requests,
+                d_requests,
+                b_requests as f64 / d_requests.max(1) as f64,
+            );
+            assert!(
+                d_requests < b_requests,
+                "the budgeted arm's last step issued {} reads against the baseline's {}",
+                d_requests,
+                b_requests
+            );
+            assert!(
+                d_bytes < b_bytes,
+                "the budgeted arm's last step read {} bytes against the baseline's {}",
+                d_bytes,
+                b_bytes
+            );
+        }
     }
 
     /// A block the file quantises in a type the engine has no layout for is refused
@@ -5737,5 +6755,302 @@ pub mod tests {
         ));
         assert_eq!(cache.len, saved_len);
         assert_eq!(cache.cached_tokens(), saved_tokens.as_slice());
+    }
+
+    /// The path of the published embedding artifact, or a refusal to pretend.
+    fn installed_artifact() -> rust_std::string::String {
+        let named = rust_std::env::var("INTEROS_REAL_GGUF_PATH").ok();
+        named
+            .or_else(crate::real_model_paths::embedding_artifact)
+            .unwrap_or_else(|| {
+                panic!(
+                    "NOT VERIFIED against the installed file: INTEROS_REAL_GGUF_PATH is unset \
+                     and no published artifact is present under models/ or \
+                     target/verify/models. Counting a run's reads by class requires the \
+                     installed model weights."
+                )
+            })
+    }
+
+    /// Every positioned read the reader made is counted in exactly one class.
+    ///
+    /// WHY this matters: the per-class numbers are what a report says about
+    /// where a run's bytes went, and a read that passed the counting seam
+    /// without a class -- or a class that counted bytes the reader never
+    /// moved -- would make the breakdown a story rather than a measurement.
+    #[test]
+    fn every_positioned_read_is_counted_in_exactly_one_class() {
+        let path = installed_artifact();
+        let (table, _prefix, _bytes) = walk_the_installed_table(&path)
+            .unwrap_or_else(|why| panic!("the descriptor table of {path} never walked: {why}"));
+        let source = HostFileSource {
+            file: rust_std::fs::File::open(&path).expect("the installed file opens"),
+        };
+        let mut reader = WeightReader::new(table, source);
+
+        reader.load_block(0).expect("the first block loads");
+        let mut row = rust_std::vec::Vec::new();
+        reader
+            .load_embedding_row(7, 768, &mut row)
+            .expect("one embedding row loads");
+
+        let stats = reader.read_stats();
+        let (bytes, requests, bounded) = stats.totals();
+        let (read_bytes, _peak, tensors) = reader.measured();
+        assert_eq!(
+            bytes, read_bytes,
+            "the classes counted {bytes} bytes while the reader moved {read_bytes}"
+        );
+        assert_eq!(
+            requests, tensors as u64,
+            "the classes counted {requests} requests while the reader made {tensors}"
+        );
+        assert!(
+            bounded >= requests,
+            "the classes counted {bounded} bounded reads for {requests} requests, which \
+             cannot be right: every request is carried by at least one bounded read"
+        );
+        assert!(
+            stats.block.requests > 0 && stats.block.bytes > 0,
+            "the block's own tensors were read but no byte was attributed to the block class"
+        );
+        assert_eq!(
+            stats.embedding_row.requests, 1,
+            "exactly one embedding row was read, so exactly one request belongs to that class"
+        );
+        assert_eq!(
+            stats.embedding_row.bytes,
+            row.len() as u64,
+            "the embedding row's class does not carry the row's own bytes"
+        );
+        assert_eq!(
+            stats.head.requests, 0,
+            "no head row was read, so the head class must be empty"
+        );
+    }
+
+    /// The head's bytes are attributed to the head, not to a neighbour.
+    ///
+    /// WHY this matters: the head is the largest thing a generative run reads,
+    /// and a breakdown that filed the head's bytes under the block class would
+    /// say the run spent its time on the layers when it spent it on the
+    /// vocabulary.
+    #[test]
+    fn the_heads_bytes_are_attributed_to_the_head() {
+        let path = installed_artifact();
+        let (table, _prefix, _bytes) = walk_the_installed_table(&path)
+            .unwrap_or_else(|why| panic!("the descriptor table of {path} never walked: {why}"));
+        let source = HostFileSource {
+            file: rust_std::fs::File::open(&path).expect("the installed file opens"),
+        };
+        let mut reader = WeightReader::new(table, source);
+
+        let mut buffer = rust_std::vec::Vec::new();
+        let (dtype, row_bytes) = reader
+            .load_head_rows(OutputHeadSource::Tied, 0, 8, 768, &mut buffer)
+            .expect("eight vocabulary rows load");
+        let stats = reader.read_stats();
+        assert_eq!(
+            stats.head.requests, 1,
+            "the eight rows came in one positioned read, so one request belongs to the head"
+        );
+        assert_eq!(
+            stats.head.bytes,
+            (8 * row_bytes) as u64,
+            "the head class does not carry the rows' own bytes"
+        );
+        assert_eq!(
+            stats.block.requests, 0,
+            "no block was read, so the block class must be empty"
+        );
+        assert!(dtype != 0 || row_bytes > 0, "the head's own dtype was not reported");
+    }
+
+    /// The zero budget is the predecessor's behaviour, and the derived one is
+    /// bounded by the service's own ceilings.
+    ///
+    /// WHY this matters: the budget decides whether a run keeps block
+    /// payloads resident and how wide one head read may be, and a budget that
+    /// was not bounded by the service's own memory discipline would hand a
+    /// phone a working set it cannot pay for. A budget derived from nothing
+    /// (no free-RAM reading) must keep the old behaviour exactly.
+    #[test]
+    fn the_read_budget_is_bounded_by_the_service_s_own_ceilings() {
+        let before = StreamedReadBudget::streamed_as_before();
+        assert_eq!(
+            (before.block_cache_bytes, before.head_read_bytes),
+            (0, 0),
+            "the default budget keeps a cache or a wider head read, so a run without a \
+             telemetry reading of its own would not behave as it did before"
+        );
+
+        let two_gib = StreamedReadBudget::from_free_bytes(2 * 1024 * 1024 * 1024);
+        assert!(
+            two_gib.block_cache_bytes <= crate::inference::SCRATCH_BYTE_BUDGET,
+            "the derived cache budget {} exceeds the service's own per-run ceiling {}",
+            two_gib.block_cache_bytes,
+            crate::inference::SCRATCH_BYTE_BUDGET
+        );
+        assert!(
+            two_gib.head_read_bytes <= crate::inference::LARGEST_SINGLE_BUFFER_BYTES,
+            "the derived head read {} exceeds the mapping ceiling {}",
+            two_gib.head_read_bytes,
+            crate::inference::LARGEST_SINGLE_BUFFER_BYTES
+        );
+        assert!(
+            two_gib.block_cache_bytes > 0 && two_gib.head_read_bytes > 0,
+            "a device with two gibibytes free was handed no cache and no head read"
+        );
+
+        let none = StreamedReadBudget::from_free_bytes(0);
+        assert_eq!(
+            (none.block_cache_bytes, none.head_read_bytes),
+            (0, 0),
+            "a device with no free memory was handed a cache budget"
+        );
+    }
+
+    /// A block index the file states but its descriptor count cannot support
+    /// must not size the cache's tables.
+    ///
+    /// WHY this matters: the block index is the file's own text. A single
+    /// 26-byte descriptor named `blk.1000000.attn_q.weight` states a
+    /// millionth block, and a cache whose tables were sized by that number
+    /// would ask for eight megabytes before a single byte of the file had
+    /// been validated -- and a name stating a billionth block would ask for
+    /// eight gigabytes. On the device that is not a large allocation, it is
+    /// an aborted service task: the allocator returns a null block when the
+    /// kernel refuses the mapping, and a vector built on a null block
+    /// aborts. A malformed model file must be refused, not turned into a
+    /// denial of service.
+    ///
+    /// WHY the ceiling is the descriptor count: a file cannot state more
+    /// blocks than it states descriptors. The block beyond the ceiling is
+    /// not cached, and it is read from the file exactly as it was before the
+    /// cache existed.
+    ///
+    /// WHY the index here is a millionth and not a billionth: the case has
+    /// to be safe to run against a build that does NOT have the ceiling, so
+    /// that the ceiling can be proven rather than asserted. A millionth
+    /// block asks for eight megabytes either way; a billionth would ask for
+    /// eight gigabytes, and the case that proves the ceiling must not be the
+    /// case that exhausts the machine.
+    #[test]
+    fn a_block_index_the_descriptor_count_cannot_support_does_not_size_the_cache() {
+        let table = TensorTable {
+            entries: rust_std::vec![TensorEntry {
+                name: b"blk.1000000.attn_q.weight".to_vec(),
+                dtype: 0,
+                cols: 1,
+                rows: 1,
+                n_dims: 2,
+                byte_len: 4096,
+                stated_offset: 0,
+                position: 0,
+            }],
+            data_start: 0,
+            alignment: 32,
+            identity: crate::gguf::GgufFileIdentity::empty(),
+            window_pulls: 0,
+        };
+        assert_eq!(
+            table.blocks_stated(),
+            1_000_001,
+            "the file states a millionth block, which is what the loader has to survive"
+        );
+
+        let mut cache = BlockCache::default();
+        // A budget large enough to select every block the file names.
+        cache.select(&table, table.blocks_stated(), usize::MAX);
+
+        assert_eq!(
+            cache.stats().blocks_selected,
+            0,
+            "the cache selected a block the file's own descriptor count cannot support"
+        );
+        assert!(
+            !cache.serves(1_000_000),
+            "the cache serves the block the file named beyond its descriptor count"
+        );
+        assert!(
+            cache.entries.len() <= table.entries.len(),
+            "the cache's tables are {} entries for a file that states {}",
+            cache.entries.len(),
+            table.entries.len()
+        );
+    }
+
+    /// The same ceiling at the size a real malformed file would use.
+    ///
+    /// WHY this is a second case and not the first one again: the first proves
+    /// the ceiling against an index that costs eight megabytes to ignore, so
+    /// that the ceiling can be proven by removing it. This one states the
+    /// index a real file would carry -- a billionth block, eight gigabytes
+    /// of table -- and proves the ceiling holds there too.
+    #[test]
+    fn a_billionth_block_still_does_not_size_the_cache() {
+        let table = TensorTable {
+            entries: rust_std::vec![TensorEntry {
+                name: b"blk.1000000000.attn_q.weight".to_vec(),
+                dtype: 0,
+                cols: 1,
+                rows: 1,
+                n_dims: 2,
+                byte_len: 4096,
+                stated_offset: 0,
+                position: 0,
+            }],
+            data_start: 0,
+            alignment: 32,
+            identity: crate::gguf::GgufFileIdentity::empty(),
+            window_pulls: 0,
+        };
+        assert_eq!(
+            table.blocks_stated(),
+            1_000_000_001,
+            "the file states a billionth block, which is what the loader has to survive"
+        );
+
+        let mut cache = BlockCache::default();
+        cache.select(&table, table.blocks_stated(), usize::MAX);
+
+        assert_eq!(cache.stats().blocks_selected, 0);
+        assert!(
+            cache.entries.len() <= table.entries.len(),
+            "the cache's tables are {} entries for a file that states {}",
+            cache.entries.len(),
+            table.entries.len()
+        );
+    }
+
+    /// A block index that does not fit a machine word states no block at all.
+    ///
+    /// WHY this is a third case and not the first one again: the first proves
+    /// the cache's own arithmetic against an index that fits. This one proves
+    /// the loader reads no index out of a name whose digits overflow the
+    /// machine's own word, which is the other half of the same malformed file.
+    #[test]
+    fn a_block_index_that_does_not_fit_a_machine_word_states_no_block() {
+        let table = TensorTable {
+            entries: rust_std::vec![TensorEntry {
+                name: b"blk.99999999999999999999.attn_q.weight".to_vec(),
+                dtype: 0,
+                cols: 1,
+                rows: 1,
+                n_dims: 2,
+                byte_len: 4096,
+                stated_offset: 0,
+                position: 0,
+            }],
+            data_start: 0,
+            alignment: 32,
+            identity: crate::gguf::GgufFileIdentity::empty(),
+            window_pulls: 0,
+        };
+        assert_eq!(
+            table.blocks_stated(),
+            0,
+            "a block index that does not fit a machine word stated a block"
+        );
     }
 }

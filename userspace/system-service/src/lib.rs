@@ -8792,6 +8792,37 @@ fn run_installed_generation(
     }
     stage("the model file is open and its geometry is known");
 
+    // A generative model must hold an output head before it is admitted. Refuse
+    // here, before any model slot or session is created, so a headless GGUF is
+    // never loaded as an active generative model.
+    //
+    // WHY the head may be the token embedding table: the published Gemma
+    // checkpoints ship no `output.weight` of their own and share the token
+    // embedding with the projection back to the vocabulary, so a file with no
+    // output tensor is not headless when its architecture says it ties one.
+    //
+    // WHY the reader exists here and not after admission: the streamed run's
+    // own read budget is priced from the reader's knowledge of the file (the
+    // head's row width fixes one read's size), and the estimate the ledger
+    // checks has to carry the bytes the run will hold -- so the reader is
+    // built before the estimate, and the budget it is handed before the run
+    // is the budget the estimate charged.
+    let mut reader = weights::WeightReader::new(table, source);
+    if reader.output_head_source(&config).is_none() {
+        let _ = std::fs_close(fd);
+        reply_with_answer(
+            sender_task_id,
+            std::ai::STATUS_UNSUPPORTED,
+            b"Generation refused: the installed model declares no output tensor and its architecture does not tie one to the token embedding, so it cannot generate tokens.",
+            tx_buf,
+        );
+        // WHY the route stops here and does not fall through: the answer above
+        // is the caller's answer, and the declaration-only report below would
+        // be a second answer to the same request -- one that claims the reply
+        // read none of the file's tensors, which is not what happened.
+        return true;
+    }
+
     // Admission is based on memory available now, not total RAM and not a
     // model-name table. The native backend prices geometry parsed from this
     // file and leaves a scaled reserve for the foreground OS workload.
@@ -8811,7 +8842,23 @@ fn run_installed_generation(
             return true;
         }
     };
-    let estimate = match backend::native_generation_resources(&config) {
+    // The streamed run's read budget comes from the same reading admission
+    // uses: a bounded share of the free RAM the platform reported, capped at
+    // the ceilings the service's own discipline states. The cache this buys
+    // is bytes the run keeps across tokens so the device does not re-read
+    // them, and the head batch is the width of one logits pass's reads; both
+    // are charged into the estimate below, so a device that cannot afford
+    // them is refused here rather than failing mid-answer.
+    let read_budget = weights::StreamedReadBudget::from_free_bytes(_telemetry.free_bytes);
+    reader.set_budget(read_budget);
+    let _ = std::log(&alloc::format!(
+        "[aid] generative route: this run may keep up to {} bytes of block payloads resident ({} of {} blocks selected) and read the output head in batches of up to {} bytes; both are charged to admission.",
+        read_budget.block_cache_bytes,
+        reader.read_stats().cache.blocks_selected,
+        reader.table().blocks_stated(),
+        read_budget.head_read_bytes,
+    ));
+    let mut estimate = match backend::native_generation_resources(&config) {
         Ok(estimate) => estimate,
         Err(_) => {
             let _ = std::fs_close(fd);
@@ -8827,6 +8874,14 @@ fn run_installed_generation(
             return true;
         }
     };
+    // WHY the budget lands in `scratch`: the estimate's own fields price what
+    // the backend allocates by geometry alone. The read budget is on top of
+    // that -- bytes the streamed run holds so it does not re-read them -- and
+    // the honest place for them is the scratch bucket the admission checks,
+    // not hidden inside a weight number the backend did not allocate.
+    estimate.scratch = estimate
+        .scratch
+        .saturating_add(reader.streamed_extra_scratch_bytes(&config) as u64);
     // WHY admission is checked before the model is loaded and recorded after:
     // the ledger charges a model's resident bytes to the handle that owns them,
     // and the handle does not exist until the backend has loaded the model. The
@@ -8855,30 +8910,6 @@ fn run_installed_generation(
             );
             return true;
         }
-    }
-
-    // A generative model must hold an output head before it is admitted. Refuse
-    // here, before any model slot or session is created, so a headless GGUF is
-    // never loaded as an active generative model.
-    //
-    // WHY the head may be the token embedding table: the published Gemma
-    // checkpoints ship no `output.weight` of their own and share the token
-    // embedding with the projection back to the vocabulary, so a file with no
-    // output tensor is not headless when its architecture says it ties one.
-    let mut reader = weights::WeightReader::new(table, source);
-    if reader.output_head_source(&config).is_none() {
-        let _ = std::fs_close(fd);
-        reply_with_answer(
-            sender_task_id,
-            std::ai::STATUS_UNSUPPORTED,
-            b"Generation refused: the installed model declares no output tensor and its architecture does not tie one to the token embedding, so it cannot generate tokens.",
-            tx_buf,
-        );
-        // WHY the route stops here and does not fall through: the answer above
-        // is the caller's answer, and the declaration-only report below would
-        // be a second answer to the same request -- one that claims the reply
-        // read none of the file's tensors, which is not what happened.
-        return true;
     }
 
     let architecture = info.architecture();
@@ -9353,7 +9384,7 @@ fn run_installed_generation(
                             ));
                             let measured_at_ms = std::get_ticks().unwrap_or(run_started_ms);
                             let _ = std::log(&alloc::format!(
-                                "[aid] device measurement: token {} of the run so far; first token after {} ms; the run has taken {} ms; {} bytes read across {} tensor(s); the widest block slot held {} bytes; the session reserved {} bytes of key/value cache.",
+                                "[aid] device measurement: token {} of the run so far; first token after {} ms; the run has taken {} ms; {} bytes read across {} tensor(s) ({} block bytes across {} positioned block reads, {} head bytes across {} positioned head reads); the widest block slot held {} bytes; the session reserved {} bytes of key/value cache.",
                                 tokens_decoded,
                                 first_token_ms
                                     .map(|at| at.saturating_sub(run_started_ms))
@@ -9361,6 +9392,10 @@ fn run_installed_generation(
                                 measured_at_ms.saturating_sub(run_started_ms),
                                 measurement.bytes_read,
                                 measurement.tensors_read,
+                                measurement.reads.block.bytes,
+                                measurement.reads.block.requests,
+                                measurement.reads.head.bytes,
+                                measurement.reads.head.requests,
                                 measurement.peak_slot_bytes,
                                 config.kv_cache_bytes(),
                             ));
@@ -9392,8 +9427,18 @@ fn run_installed_generation(
         .map(|at| at.saturating_sub(run_started_ms))
         .unwrap_or(0);
     let (bytes_read, peak_slot_bytes, tensors_read) = reader.measured();
+    let reads = reader.read_stats();
+    let cache = reads.cache;
+    // WHY the denominator is the file's own block count and not the
+    // architecture's layer count: the cache selected from the blocks the
+    // file NAMED, and a report that divided that number by a different
+    // population could print "selected 30 of 26 blocks" on a file whose
+    // names run past its metadata. The two are the same number for every
+    // well-formed file; when they are not, this line says what the cache
+    // actually chose.
+    let blocks_named = reader.table().blocks_stated();
     let _ = std::log(&alloc::format!(
-        "[aid] device measurement: first token after {} ms; the run took {} ms; {} token(s) decoded; {} bytes read across {} tensor(s); the widest block slot held {} bytes; the session reserved {} bytes of key/value cache.",
+        "[aid] device measurement: first token after {} ms; the run took {} ms; {} token(s) decoded; {} bytes read across {} tensor(s); the widest block slot held {} bytes; the session reserved {} bytes of key/value cache; the run's positioned reads: {} block bytes across {} reads and {} head bytes across {} reads; the block cache selected {} of {} blocks and served {} of {} block loads carrying {} bytes.",
         first_token_after,
         run_ended_ms.saturating_sub(run_started_ms),
         tokens_decoded,
@@ -9401,6 +9446,15 @@ fn run_installed_generation(
         tensors_read,
         peak_slot_bytes,
         config.kv_cache_bytes(),
+        reads.block.bytes,
+        reads.block.requests,
+        reads.head.bytes,
+        reads.head.requests,
+        cache.blocks_selected,
+        blocks_named,
+        cache.hits,
+        cache.hits + cache.misses,
+        cache.bytes_served,
     ));
 
     match ran {

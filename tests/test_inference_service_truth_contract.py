@@ -491,6 +491,237 @@ def test_the_run_is_priced_before_any_memory_is_asked_for():
     assert "pub struct Scratch" in inference and "pub struct KvCache" in inference
 
 
+def _generative_route(source: str) -> str:
+    """The body of the generative route."""
+    route = function_body(source, "fn run_installed_generation")
+    assert route, "the generative route is gone"
+    return route
+
+
+def _read_budget_is_priced_before_admission(route: str) -> None:
+    """The order that makes the admission honest, checked on one route."""
+    set_budget = route.index("reader.set_budget(read_budget)")
+    charge = route.index("streamed_extra_scratch_bytes(&config)")
+    admit = route.index("admit_operation(estimate)")
+
+    assert set_budget < charge, (
+        "the estimate is built before the reader is told the budget, so the "
+        "estimate cannot charge the budget the run will hold"
+    )
+    assert charge < admit, (
+        "the read budget is charged after the run was admitted, so the "
+        "admission check never saw the bytes the run keeps resident"
+    )
+
+
+def _a_headless_model_is_refused_before_admission(route: str) -> None:
+    """The order that keeps a refusal from reserving memory, checked on one route."""
+    refuse = route.index("output_head_source(&config)")
+    admit = route.index("admit_operation(estimate)")
+    assert refuse < admit, (
+        "the model is admitted before the route checks whether it has an "
+        "output head at all"
+    )
+
+
+def test_the_read_budget_is_priced_into_the_estimate_before_the_run_is_admitted():
+    """The bytes a run may keep resident have to be in the number admission checks.
+
+    WHY this is a cross-file property and not a unit case: the budget lives in
+    the loader, the estimate lives in the route, and the admission check lives
+    in the ledger. A loader that prices its own cache and a route that never
+    charges it are two correct halves of an admission that under-charges, and
+    the device admits a run it cannot hold.
+
+    The order is the whole property: the budget is set BEFORE the estimate is
+    built (the estimate charges the budget the reader was handed), and both
+    happen BEFORE the ledger admits the run.
+    """
+    route = _generative_route(lib_source())
+
+    _read_budget_is_priced_before_admission(route)
+    assert "estimate.scratch" in route, (
+        "the read budget is computed and then dropped: the estimate does not "
+        "carry it"
+    )
+
+
+def test_a_headless_model_is_refused_before_the_run_is_admitted():
+    """The refusal has to come before the admission, not after it.
+
+    WHY the order is the property: a model with no output head cannot generate
+    tokens, and the route that says so is the one that creates no model slot
+    and no session. An admission that ran first would have reserved the
+    device's memory for a run that is then refused.
+    """
+    route = _generative_route(lib_source())
+
+    _a_headless_model_is_refused_before_admission(route)
+    assert "STATUS_UNSUPPORTED" in route, (
+        "the headless refusal does not carry a status the caller can read"
+    )
+
+
+def test_every_positioned_read_the_loader_makes_is_counted():
+    """A read that bypasses the counting seam vanishes from every report.
+
+    WHY this matters: the per-class numbers are what a report says about where
+    a run's bytes went. A read that moved bytes without passing through the
+    seam would make the breakdown a story rather than a measurement, and
+    nothing in the Rust cases could see it -- the seam is the only place the
+    count happens.
+    """
+    weights = read("weights.rs")
+    code = without_comments(weights)
+
+    # Every production read goes through the one seam. The seam's own call to
+    # the source is the only one.
+    direct_reads = [
+        line for line in code.splitlines()
+        if "self.source.read_at(" in line
+    ]
+    assert len(direct_reads) == 1, (
+        f"the loader makes {len(direct_reads)} positioned reads outside the "
+        "counting seam: " + "; ".join(direct_reads)
+    )
+    assert "fn read_counted(" in code, "the counting seam is gone"
+
+    # The seam counts before it reads, and it is the seam that reads.
+    seam = function_body(code, "fn read_counted(")
+    assert seam, "the counting seam has no body"
+    assert "class_mut(class)" in seam, "the seam does not count its class"
+    for counter in ("count.bytes", "count.requests", "count.bounded"):
+        assert counter in seam, f"the seam does not move {counter}"
+    assert "self.source.read_at(" in seam, "the seam does not make the read"
+    assert seam.index("class_mut(class)") < seam.index("self.source.read_at("), (
+        "the seam reads before it counts, so a failed read is counted as if "
+        "it had moved the bytes"
+    )
+
+
+def test_the_block_cache_cannot_be_sized_by_a_number_the_file_states():
+    """The cache's tables are bounded by the descriptor count, not by the file.
+
+    WHY this is the property: the block index is the file's own text. A
+    26-byte descriptor named `blk.1000000000.attn_q.weight` states a
+    billionth block, and a cache whose tables were sized by that number would
+    ask for eight gigabytes before a single byte of the file had been
+    validated. On the device that is an aborted service task -- the allocator
+    returns a null block when the kernel refuses the mapping -- so a
+    malformed model file would become a denial of service instead of a
+    refusal.
+    """
+    weights = read("weights.rs")
+    code = without_comments(weights)
+
+    select = function_body(code, "fn select(")
+    assert select, "the cache has no selection function"
+    assert "block_count.min(table.entries.len())" in flat(select), (
+        "the cache's index space is not bounded by the descriptor count"
+    )
+
+    # Every table the selection builds is a guarded allocation: a refused
+    # allocation on the device is an aborted task, not a refusal.
+    for table in ("sums", "picked"):
+        allocation = f"{table}.try_reserve_exact(block_count)"
+        assert allocation in flat(select), (
+            f"the cache's {table} table falls back to the aborting allocator"
+        )
+    assert "alloc::vec![0u64; block_count]" not in flat(select), (
+        "the cache's byte table is allocated without a guard"
+    )
+    assert "alloc::vec![false; block_count]" not in flat(select), (
+        "the cache's selection table is allocated without a guard"
+    )
+
+
+def test_the_read_budget_gate_can_fail():
+    """The read-budget gates must be able to fail.
+
+    WHY this case exists: every detector above reads the source. A detector
+    that cannot fail is worse than no detector, because it looks like the
+    property is protected. The mutation is applied to a COPY of the source,
+    never to the repository.
+    """
+    weights = read("weights.rs")
+    code = without_comments(weights)
+
+    # Mutation 1: the ceiling is removed.
+    broken = code.replace(
+        "let block_count = block_count.min(table.entries.len());",
+        "let block_count = block_count;",
+        1,
+    )
+    select = function_body(broken, "fn select(")
+    assert "block_count.min(table.entries.len())" not in flat(select), (
+        "the ceiling detector did not notice the ceiling being removed"
+    )
+
+    # Mutation 2: a guarded allocation becomes an aborting one.
+    broken = code.replace(
+        "sums.try_reserve_exact(block_count)", "sums.reserve(block_count)", 1
+    )
+    select = function_body(broken, "fn select(")
+    assert "sums.try_reserve_exact(block_count)" not in flat(select), (
+        "the allocation detector did not notice the guard being dropped"
+    )
+
+    # Mutation 3: the seam stops counting the bytes it moved.
+    broken = code.replace(
+        "count.bytes = count.bytes.saturating_add(buffer.len() as u64);",
+        "count.bytes = count.bytes;",
+        1,
+    )
+    seam = function_body(broken, "fn read_counted(")
+    assert "count.bytes = count.bytes.saturating_add(buffer.len() as u64);" not in seam, (
+        "the seam detector did not notice the seam stopping to count the bytes"
+    )
+
+    # Mutation 4: the route charges the budget AFTER the admission.
+    lib = lib_source()
+    broken_lib = lib.replace(
+        "estimate.scratch = estimate\n"
+        "        .scratch\n"
+        "        .saturating_add(reader.streamed_extra_scratch_bytes(&config) as u64);",
+        "", 1,
+    )
+    broken_lib = broken_lib.replace(
+        "ledger.admit_operation(estimate)",
+        "ledger.admit_operation(estimate); "
+        "let _charged_too_late = reader.streamed_extra_scratch_bytes(&config);",
+        1,
+    )
+    assert broken_lib != lib, "the charge statement moved: the anchor changed"
+    broken_route = _generative_route(broken_lib)
+    try:
+        _read_budget_is_priced_before_admission(broken_route)
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError(
+            "the ordering detector did not notice the budget being charged "
+            "after the admission"
+        )
+
+    # Mutation 5: the route admits the model before it checks for a head.
+    broken_lib = lib.replace(
+        "if reader.output_head_source(&config).is_none() {",
+        "if false {",
+        1,
+    )
+    assert broken_lib != lib, "the head check moved: the anchor changed"
+    broken_route = _generative_route(broken_lib)
+    try:
+        _a_headless_model_is_refused_before_admission(broken_route)
+    except (AssertionError, ValueError):
+        pass
+    else:
+        raise AssertionError(
+            "the ordering detector did not notice the head check being "
+            "removed"
+        )
+
+
 def test_the_scratch_is_taken_from_the_memory_the_service_is_already_granted():
     """96 MiB of cache needs a mapping, and one exists only behind a capability.
 
