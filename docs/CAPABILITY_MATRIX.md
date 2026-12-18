@@ -585,15 +585,15 @@ the answer for being unparseable.
 | SDK entry point | Capability checked by the kernel | Evidence |
 | --- | --- | --- |
 | `settings_get` | `fs.read`, `fs.write` | `apps/video_player/src/main.rs:206` |
-| `log` | `serial.output` | `apps/video_player/src/main.rs:2355` |
-| `audio_stream_open` | `audio.stream` | `apps/video_player/src/main.rs:2401` |
-| `get_ticks` | `timer.tick` | `apps/video_player/src/main.rs:2407` |
-| `audio_stream_write` | `audio.stream` | `apps/video_player/src/main.rs:2540` |
-| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/video_player/src/main.rs:4906` |
-| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/video_player/src/main.rs:4916` |
-| `event_poll` | `event.poll` | `apps/video_player/src/main.rs:4930` |
-| `input_event_poll` | `event.poll` | `apps/video_player/src/main.rs:4943` |
-| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/video_player/src/main.rs:4951` |
+| `log` | `serial.output` | `apps/video_player/src/main.rs:2362` |
+| `audio_stream_open` | `audio.stream` | `apps/video_player/src/main.rs:2408` |
+| `get_ticks` | `timer.tick` | `apps/video_player/src/main.rs:2414` |
+| `audio_stream_write` | `audio.stream` | `apps/video_player/src/main.rs:2555` |
+| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/video_player/src/main.rs:4931` |
+| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/video_player/src/main.rs:4941` |
+| `event_poll` | `event.poll` | `apps/video_player/src/main.rs:4955` |
+| `input_event_poll` | `event.poll` | `apps/video_player/src/main.rs:4968` |
+| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/video_player/src/main.rs:4976` |
 
 **Declared but not exercised**: none
 

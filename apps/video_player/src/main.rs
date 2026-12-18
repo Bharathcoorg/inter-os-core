@@ -1918,6 +1918,13 @@ pub struct AviPlayback {
     last_rgba_len: usize,
     audio_cap: Option<u64>,
     pcm_conv: Option<interos_std::wav::PcmConverter>,
+    /// Whether the player has already said that the audio reached the device.
+    ///
+    /// WHY it is said once and not per chunk: the log is the record a reader
+    /// checks, and a line per 192-byte chunk would bury the rest of the run.
+    audio_played_logged: bool,
+    /// Whether the player has already said that the device refused the audio.
+    audio_refused_logged: bool,
 }
 
 impl AviPlayback {
@@ -2423,6 +2430,8 @@ impl VideoApp {
             last_rgba_len: 0,
             audio_cap,
             pcm_conv,
+            audio_played_logged: false,
+            audio_refused_logged: false,
         });
         self.status = DecoderStatus::Ready;
         self.show_first_avi_frame();
@@ -2533,12 +2542,28 @@ impl VideoApp {
                 let skip = behind >= interval as u64 && pb.shown > 0;
                 match pb.stream.next_chunk(frame_buf) {
                     Ok(Some(AviChunk::Audio(len))) => {
+                        // WHY the write's result is kept: "the audio is decoded"
+                        // and "the audio was played" are different claims, and a
+                        // device that refuses the write must not be hidden
+                        // behind a line that says the decode is active.
+                        let mut written = 0usize;
+                        let mut refused = false;
                         if let (Some(cap), Some(conv)) = (pb.audio_cap, pb.pcm_conv.as_mut()) {
                             let mut native_pcm = [0u8; 4096];
                             let (_, out_n) = conv.convert(&frame_buf[..len], &mut native_pcm);
                             if out_n > 0 {
-                                let _ = std::audio_stream_write(cap, &native_pcm[..out_n]);
+                                match std::audio_stream_write(cap, &native_pcm[..out_n]) {
+                                    Ok(count) => written = count,
+                                    Err(_) => refused = true,
+                                }
                             }
+                        }
+                        if written > 0 && !pb.audio_played_logged {
+                            pb.audio_played_logged = true;
+                            std::log("[VIDEO PLAYER] AVI PCM audio written to the audio device.").ok();
+                        } else if refused && !pb.audio_refused_logged {
+                            pb.audio_refused_logged = true;
+                            std::log("[VIDEO PLAYER] AVI PCM audio was decoded, but the audio device refused the write.").ok();
                         }
                         guard += 1;
                         if guard >= 64 {
