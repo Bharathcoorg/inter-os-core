@@ -361,7 +361,7 @@ def test_reserved_thread_binding_failure_does_not_hide_scheduler_rollback():
     assert "Maps a distinct guarded stack for a thread" in user
     assert "let stride = 1024 * 1024usize;" in user
 
-def test_process_leader_reap_preserves_zombie_until_sibling_threads_exit():
+def test_reaping_a_leader_leaves_a_zombie_until_the_last_sibling_exits():
     process = (ROOT / "kernel/src/task/process.rs").read_text(encoding="utf-8")
     assert "record.leader_task = TaskId(0)" in process
     assert "record.state = ProcessState::Zombie" in process
@@ -429,7 +429,7 @@ def test_userspace_thread_creation_uses_shared_address_space_and_guarded_stack()
     assert "mapped.drain(..)" in user
     assert "pub fn bind_reserved_thread" in process
 
-def test_process_leader_reap_preserves_zombie_until_sibling_threads_exit():
+def test_a_record_whose_leader_is_gone_is_valid_only_while_it_is_a_zombie():
     process = (ROOT / "kernel/src/task/process.rs").read_text(encoding="utf-8")
     assert "record.leader_task = TaskId(0)" in process
     assert "remaining == 0 && record.state == ProcessState::Zombie" in process

@@ -146,6 +146,7 @@ PINNED_FRAMEWORK_COLLECTED_CASES = {
     "tests/test_model_provisioning_contract.py": 31,
     "tests/test_music_truth_contract.py": 20,
     "tests/test_native_ui_truth_contract.py": 34,
+    "tests/test_no_shadowed_test_contract.py": 5,
     "tests/test_notes_truth_contract.py": 17,
     "tests/test_notification_contract.py": 6,
     "tests/test_ota_durable_ab.py": 7,
