@@ -80,6 +80,14 @@ pub enum ShmError {
     InvalidArguments,
     CrcMismatch,
     ExceedsSlotCapacity,
+    /// The channel already carries bytes the consumer has not read.
+    ///
+    /// WHY this is its own fact and not "the ring is full": the ring is not
+    /// full, and nothing about the requester's authority was wrong. The
+    /// channel is occupied by an answer that was written and announced but
+    /// not yet drained, so the only true statement about it is that it is
+    /// still carrying something.
+    PipeBusy,
 }
 
 /// DMA transfer flags.
@@ -349,6 +357,20 @@ impl ShmPipeManager {
         // task pointing another task's channel at itself.
         if let Some(pipe) = self.pipes[idx].as_mut() {
             if pipe.producer == producer && pipe.consumer == consumer {
+                // WHY a ring that still holds bytes is refused rather than
+                // emptied: the bytes in it are an answer the producer already
+                // wrote and then announced with a notice naming this channel
+                // and its length. The consumer drains it when it reads that
+                // notice, and until it does, the bytes are the answer it was
+                // promised. Emptying the ring here would hand the consumer the
+                // NEXT answer under the notice for the PREVIOUS one - two
+                // requests of the same length and status would swap places
+                // with nothing to show that they had. A channel is reclaimed
+                // once it has been drained, which is exactly when the bytes
+                // left in it belong to a turn that has ended.
+                if !pipe.is_empty() {
+                    return Err(ShmError::PipeBusy);
+                }
                 pipe.reset();
                 return Ok(());
             }
@@ -563,33 +585,38 @@ mod tests {
     }
 
     #[test]
-    fn a_pair_can_reclaim_its_channel_and_starts_from_empty() {
+    fn a_pair_reclaims_its_channel_only_after_the_answer_was_drained() {
         let mut mgr = ShmPipeManager::new();
         let service = TaskId(12);
         let app = TaskId(30);
         mgr.create_pipe(PIPE_DYNAMIC_FIRST, service, app, "user.dma_pipe")
             .expect("a free dynamic id is claimable");
 
-        // One answer carried, and the consumer never drained the last byte.
+        // One answer carried, and the consumer has not drained it yet.
         mgr.transfer(PIPE_DYNAMIC_FIRST, service, b"the first answer", 0, 10)
             .expect("stream to the claimed pipe");
 
-        // The same pair asks again for its next turn.
+        // The same pair asks again for its next turn while the answer it was
+        // already promised is still on the channel.
         assert_eq!(
             mgr.create_pipe(PIPE_DYNAMIC_FIRST, service, app, "user.dma_pipe"),
-            Ok(()),
-            "re-asking for the channel this pair already holds grants nothing new"
+            Err(ShmError::PipeBusy),
+            "a channel that still carries an undrained answer must not be emptied \
+             and handed to the next turn"
         );
 
-        // WHY this is the assertion that matters: without the reset the consumer
-        // would read the previous turn's bytes first and never learn they were
-        // stale.
+        // WHY this is the assertion that matters: the bytes on the channel are
+        // the answer the producer announced with a notice naming this channel
+        // and its length, so the consumer must still find exactly those bytes.
         let mut rx = [0u8; 64];
-        assert_eq!(
-            mgr.receive(PIPE_DYNAMIC_FIRST, app, &mut rx),
-            Err(ShmError::RingEmpty),
-            "a reclaimed channel must not carry over the bytes of the turn that ended"
-        );
+        let (read, _seq) = mgr
+            .receive(PIPE_DYNAMIC_FIRST, app, &mut rx)
+            .expect("the announced answer is still on the channel");
+        assert_eq!(&rx[..read], b"the first answer");
+
+        // With the answer drained, the pair's next turn reclaims the channel.
+        mgr.create_pipe(PIPE_DYNAMIC_FIRST, service, app, "user.dma_pipe")
+            .expect("a drained channel is reclaimable by the pair that holds it");
 
         // A different pair may not take the slot over.
         assert_eq!(
@@ -597,6 +624,38 @@ mod tests {
             Err(ShmError::PermissionDenied),
             "another consumer must not be able to point this channel at itself"
         );
+    }
+
+    #[test]
+    fn a_second_answer_never_lands_on_the_channel_of_an_undrained_one() {
+        let mut mgr = ShmPipeManager::new();
+        let service = TaskId(12);
+        let app = TaskId(30);
+        mgr.create_pipe(PIPE_DYNAMIC_FIRST, service, app, "user.dma_pipe")
+            .expect("claim");
+        mgr.transfer(PIPE_DYNAMIC_FIRST, service, b"first", 0, 10)
+            .expect("the first answer");
+
+        // WHY a second channel and not a reset of the first: two answers of the
+        // same length and the same status are indistinguishable on the wire,
+        // so the only thing that keeps them apart is that they never share a
+        // channel.
+        let second = PIPE_DYNAMIC_FIRST + 1;
+        mgr.create_pipe(second, service, app, "user.dma_pipe")
+            .expect("the second answer takes a different channel");
+        mgr.transfer(second, service, b"other", 0, 11)
+            .expect("the second answer");
+
+        let mut rx = [0u8; 64];
+        let (read, _seq) = mgr
+            .receive(PIPE_DYNAMIC_FIRST, app, &mut rx)
+            .expect("the first answer is on its own channel");
+        assert_eq!(&rx[..read], b"first", "the first notice must find the first answer");
+
+        let (read, _seq) = mgr
+            .receive(second, app, &mut rx)
+            .expect("the second answer is on its own channel");
+        assert_eq!(&rx[..read], b"other", "the second notice must find the second answer");
     }
 
     #[test]

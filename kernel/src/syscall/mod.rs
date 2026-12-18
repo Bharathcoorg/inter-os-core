@@ -518,6 +518,15 @@ pub enum SyscallResult {
     TimedOut = -35,
     /// The requested operation or syscall is not supported by Ring 0 microkernel.
     NotSupported = -36,
+    /// The shared-memory channel asked for already carries an answer the
+    /// consumer has not read.
+    ///
+    /// WHY a distinct code: the channel is not full and nothing about the
+    /// requester's authority was wrong. It is occupied by an answer that was
+    /// written and announced but not yet drained, so the only true statement
+    /// about it is that it is still carrying something. A caller that wanted a
+    /// fresh channel has to take another one or wait for the drain.
+    PipeBusy = -37,
 }
 
 /// Dispatches a cooperative scheduling yield.
@@ -8204,7 +8213,14 @@ pub fn sys_shm_pipe_create(
     crate::ipc::shm_pipe::SHM_PIPE_MANAGER
         .lock()
         .create_pipe(pipe_id, current_id, peer_task, "user.dma_pipe")
-        .map_err(|_| SyscallResult::DeviceError)?;
+        .map_err(|e| match e {
+            // WHY this one error is named and the rest are not: a channel that
+            // still carries an undrained answer is a fact the caller can act
+            // on -- take another channel, or wait for the drain -- and every
+            // other failure of this call is "that slot could not be claimed".
+            crate::ipc::shm_pipe::ShmError::PipeBusy => SyscallResult::PipeBusy,
+            _ => SyscallResult::DeviceError,
+        })?;
 
     serial_println!(
         "[SHM PIPE] Task {} created buffered pipe {} (Peer: Task {}).",
@@ -8244,6 +8260,12 @@ pub fn sys_shm_pipe_transfer(
             crate::ipc::shm_pipe::ShmError::InvalidArguments => SyscallResult::InvalidArguments,
             crate::ipc::shm_pipe::ShmError::CrcMismatch => SyscallResult::IntegrityViolation,
             crate::ipc::shm_pipe::ShmError::ExceedsSlotCapacity => SyscallResult::InvalidArguments,
+            // WHY this arm exists although the write path cannot produce it: the
+            // error is named for what it means, and an arm that answered "pipe
+            // full" would say the ring had no room, which is not the fact. A
+            // write never sees a busy channel -- it is the caller's own
+            // outstanding answer.
+            crate::ipc::shm_pipe::ShmError::PipeBusy => SyscallResult::PipeBusy,
         })?;
 
     let crc = crate::ipc::shm_pipe::compute_crc32(data);
@@ -8285,6 +8307,12 @@ pub fn sys_shm_pipe_receive(
             crate::ipc::shm_pipe::ShmError::InvalidArguments => SyscallResult::InvalidArguments,
             crate::ipc::shm_pipe::ShmError::CrcMismatch => SyscallResult::IntegrityViolation,
             crate::ipc::shm_pipe::ShmError::ExceedsSlotCapacity => SyscallResult::InvalidArguments,
+            // WHY this arm exists although the read path cannot produce it: the
+            // error is named for what it means, and an arm that answered "pipe
+            // full" would say the ring had no room, which is not the fact. A
+            // read never sees a busy channel -- it is the caller's own
+            // outstanding answer.
+            crate::ipc::shm_pipe::ShmError::PipeBusy => SyscallResult::PipeBusy,
         })?;
 
     serial_println!(
