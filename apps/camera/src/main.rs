@@ -1634,13 +1634,13 @@ fn get_camera_pixel(x: usize, y: usize, camera: &CameraApp, page: usize) -> u32 
         let dx = x as isize - SHUTTER_CX as isize;
         let dy = y as isize - SHUTTER_CY as isize;
         let dist_sq = dx * dx + dy * dy;
-        let refused = camera.status == CameraStatus::AuthorityRefused;
+        let refused = camera.status != CameraStatus::AuthorityHeld;
 
         let outer = (SHUTTER_RING_OUTER * SHUTTER_RING_OUTER) as isize;
         let inner = (SHUTTER_RING_INNER * SHUTTER_RING_INNER) as isize;
         let core = (SHUTTER_R_CORE * SHUTTER_R_CORE) as isize;
 
-        // Outer ring: white, amber on feedback, grey when refused.
+        // Outer ring: white, amber on feedback, grey when the platform says the camera is unusable.
         if dist_sq <= outer && dist_sq >= inner {
             return if refused {
                 chrome::DISABLED
@@ -2080,9 +2080,34 @@ fn handle_settings_tap(camera: &mut CameraApp, x: usize, y: usize, page: &mut us
     }
 }
 
+/// Fires the shutter if the platform still holds a usable camera.
+///
+/// WHY this is a function: both the tap path and the timer's expiry take the
+/// same decision, and they must refuse the same way. The platform can answer
+/// "there is no camera" at any point -- a capture is the only thing that tells
+/// the HAL from having a sensor -- so the check runs at fire time, not at draw
+/// time. The amber flash is set only when a frame was actually captured; a
+/// refusal shows the platform's own reason instead of a fire that never was.
+fn fire_shutter(camera: &mut CameraApp) -> Option<CaptureOutcome> {
+    if camera.status != CameraStatus::AuthorityHeld {
+        std::log("[CAMERA APP] Shutter refused: the platform has not granted a usable camera to this app.").ok();
+        camera.refuse_shutter();
+        return None;
+    }
+    let outcome = if camera.mode == CameraMode::Video {
+        camera.stream_video_frame()
+    } else {
+        camera.capture_still_photo()
+    };
+    if outcome.captured() {
+        camera.shutter_feedback_ticks = 4;
+    }
+    Some(outcome)
+}
+
 fn trigger_shutter(camera: &mut CameraApp) -> Tap {
-    if camera.status == CameraStatus::AuthorityRefused {
-        std::log("[CAMERA APP] Shutter unavailable: kernel refused camera authority for this task.").ok();
+    if camera.status != CameraStatus::AuthorityHeld {
+        std::log("[CAMERA APP] Shutter refused: the platform has not granted a usable camera to this app.").ok();
         camera.refuse_shutter();
         return Tap::Redraw(Dirty::Dock);
     }
@@ -2096,12 +2121,8 @@ fn trigger_shutter(camera: &mut CameraApp) -> Tap {
         return Tap::Redraw(Dirty::Viewfinder);
     }
 
-    camera.shutter_feedback_ticks = 4;
-    std::log("[CAMERA APP] Shutter haptic feedback pulse dispatched.").ok();
-    let outcome = if camera.mode == CameraMode::Video {
-        camera.stream_video_frame()
-    } else {
-        camera.capture_still_photo()
+    let Some(outcome) = fire_shutter(camera) else {
+        return Tap::Redraw(Dirty::Dock);
     };
     match outcome {
         CaptureOutcome::Published => {
@@ -2394,12 +2415,7 @@ pub extern "C" fn _start() -> ! {
                 if camera.countdown_ticks > 0 {
                     camera.countdown_ticks -= 1;
                     if camera.countdown_ticks == 0 {
-                        camera.shutter_feedback_ticks = 4;
-                        let _ = if camera.mode == CameraMode::Video {
-                            camera.stream_video_frame()
-                        } else {
-                            camera.capture_still_photo()
-                        };
+                        let _ = fire_shutter(&mut camera);
                         camera.refresh_settings_values();
                         if surface > 0 {
                             render_camera_ui(surface, &camera, sheet_page);
