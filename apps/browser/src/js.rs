@@ -4,9 +4,12 @@
 //! Bounded Native JavaScript AST Lexer, Parser, and Interpreter.
 //!
 //! Provides a safe, deterministic, `#![no_std]` zero-heap JavaScript subset
-//! for interactive DOM scripts and form validation. Strictly bounded by
-//! step, memory, and nesting budgets. Unsupported syntax and budget
-//! overruns report truthful typed errors.
+//! for interactive DOM scripts and form validation. Statements: `let`/`var`/
+//! `const`, assignment and compound assignment (`+=` `-=`, `*=`, `/=`, `%=`),
+//! `if`/`else`, `while`, `for` with optional clauses, `break`/`continue`
+//! (rejected at parse time outside a loop), blocks, `return`, and function
+//! declarations. Strictly bounded by step, memory, and nesting budgets.
+//! Unsupported syntax and budget overruns report truthful typed errors.
 
 use crate::layout::dom::{Dom, NodeId, NO_NODE};
 
@@ -728,6 +731,9 @@ pub enum TokenKind {
     If,
     Else,
     While,
+    For,
+    Break,
+    Continue,
     Return,
     True,
     False,
@@ -741,6 +747,13 @@ pub enum TokenKind {
     Star,
     Slash,
     Percent,
+    PlusEq,
+    MinusEq,
+    StarEq,
+    SlashEq,
+    PercentEq,
+    PlusPlus,
+    MinusMinus,
     Eq,
     EqEq,
     NotEq,
@@ -885,36 +898,76 @@ impl<'a> Lexer<'a> {
             }
             b'+' => {
                 self.pos += 1;
+                // Maximal munch: `++` and `+=` lex before a bare `+`.
+                let kind = if self.src.get(self.pos) == Some(&b'+') {
+                    self.pos += 1;
+                    TokenKind::PlusPlus
+                } else if self.src.get(self.pos) == Some(&b'=') {
+                    self.pos += 1;
+                    TokenKind::PlusEq
+                } else {
+                    TokenKind::Plus
+                };
                 return Ok(Token {
-                    kind: TokenKind::Plus,
+                    kind,
                     slice: &self.src[start..self.pos],
                 });
             }
             b'-' => {
                 self.pos += 1;
+                // Maximal munch: `--` and `-=` lex before a bare `-`.
+                let kind = if self.src.get(self.pos) == Some(&b'-') {
+                    self.pos += 1;
+                    TokenKind::MinusMinus
+                } else if self.src.get(self.pos) == Some(&b'=') {
+                    self.pos += 1;
+                    TokenKind::MinusEq
+                } else {
+                    TokenKind::Minus
+                };
                 return Ok(Token {
-                    kind: TokenKind::Minus,
+                    kind,
                     slice: &self.src[start..self.pos],
                 });
             }
             b'*' => {
                 self.pos += 1;
+                let kind = if self.src.get(self.pos) == Some(&b'=') {
+                    self.pos += 1;
+                    TokenKind::StarEq
+                } else {
+                    TokenKind::Star
+                };
                 return Ok(Token {
-                    kind: TokenKind::Star,
+                    kind,
                     slice: &self.src[start..self.pos],
                 });
             }
             b'/' => {
                 self.pos += 1;
+                // Comments were already consumed by `skip_whitespace`, so a
+                // `/` here is always the division or compound-assign operator.
+                let kind = if self.src.get(self.pos) == Some(&b'=') {
+                    self.pos += 1;
+                    TokenKind::SlashEq
+                } else {
+                    TokenKind::Slash
+                };
                 return Ok(Token {
-                    kind: TokenKind::Slash,
+                    kind,
                     slice: &self.src[start..self.pos],
                 });
             }
             b'%' => {
                 self.pos += 1;
+                let kind = if self.src.get(self.pos) == Some(&b'=') {
+                    self.pos += 1;
+                    TokenKind::PercentEq
+                } else {
+                    TokenKind::Percent
+                };
                 return Ok(Token {
-                    kind: TokenKind::Percent,
+                    kind,
                     slice: &self.src[start..self.pos],
                 });
             }
@@ -1066,6 +1119,9 @@ impl<'a> Lexer<'a> {
                 b"if" => TokenKind::If,
                 b"else" => TokenKind::Else,
                 b"while" => TokenKind::While,
+                b"for" => TokenKind::For,
+                b"break" => TokenKind::Break,
+                b"continue" => TokenKind::Continue,
                 b"return" => TokenKind::Return,
                 b"function" => TokenKind::Function,
                 b"true" => TokenKind::True,
@@ -1198,6 +1254,14 @@ pub enum UnOp {
     Not,
 }
 
+/// `++` / `--`. The operand must be a storage location (a variable or an
+/// element property); anything else is a runtime `TypeError`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateOp {
+    Increment,
+    Decrement,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum ExprKind {
     Literal(JsValue),
@@ -1210,6 +1274,12 @@ pub enum ExprKind {
     Unary {
         op: UnOp,
         expr: usize,
+    },
+    Update {
+        target: usize,
+        op: UpdateOp,
+        /// `true` for prefix (`++i`), `false` for postfix (`i++`).
+        prefix: bool,
     },
     Call {
         callee: usize,
@@ -1258,6 +1328,24 @@ pub enum StmtKind {
         cond: usize,
         body: usize,
     },
+    /// `for (init; cond; update) body`. `init` and `update` hold statement
+    /// ids (a declaration, an assignment, or a bare expression); `cond` holds
+    /// an expression id. Every clause is optional (`for (;;)`).
+    For {
+        init: Option<usize>,
+        cond: Option<usize>,
+        update: Option<usize>,
+        body: usize,
+    },
+    Break,
+    Continue,
+    /// `target op= value` for the arithmetic compound-assign operators
+    /// (`+=`, `-=`, `*=`, `/=`, `%=`). Same writable targets as `Assign`.
+    CompoundAssign {
+        target: usize,
+        op: BinOp,
+        value: usize,
+    },
     Expr(usize),
     Block {
         stmts_start: usize,
@@ -1300,6 +1388,12 @@ pub struct Parser<'a> {
     params_count: usize,
     depth: usize,
     anon_count: u16,
+    /// How many `for`/`while` bodies the parser is currently inside.
+    ///
+    /// WHY it is tracked here and not at runtime: ECMAScript makes
+    /// `break`/`continue` outside a loop a *syntax* error, so a script that
+    /// contains one is rejected before a single step of it runs.
+    loop_depth: usize,
 }
 
 /// Nesting limit for expression parsing. Each paren/bracket level recurses
@@ -1390,6 +1484,7 @@ impl<'a> Parser<'a> {
             params_count: 0,
             depth: 0,
             anon_count: anon_offset,
+            loop_depth: 0,
         })
     }
 
@@ -1428,7 +1523,14 @@ impl<'a> Parser<'a> {
         if self.curr.kind != TokenKind::LBrace {
             return Err(JsError::UnexpectedToken);
         }
-        let body = self.parse_stmt()?;
+        // A function body is a fresh loop context: `break`/`continue` inside
+        // it must name a loop *in that function*, exactly as ECMAScript
+        // requires.
+        let saved_loop_depth = self.loop_depth;
+        self.loop_depth = 0;
+        let body = self.parse_stmt();
+        self.loop_depth = saved_loop_depth;
+        let body = body?;
         Ok((params_start, pcount, body))
     }
 
@@ -1494,33 +1596,75 @@ impl<'a> Parser<'a> {
         result
     }
 
+    /// Parses `let|var|const name (= expr)?` without consuming a trailing
+    /// `;`. Shared by the standalone declaration statement (which consumes
+    /// the optional `;` itself) and the `for` header (whose `;` belongs to
+    /// the header).
+    fn parse_simple_var_decl(&mut self) -> Result<usize, JsError> {
+        self.advance()?;
+        let tok = self.advance()?;
+        if tok.kind != TokenKind::Ident {
+            return Err(JsError::UnexpectedToken);
+        }
+        let mut name = [0u8; 32];
+        let nlen = tok.slice.len().min(32);
+        name[..nlen].copy_from_slice(&tok.slice[..nlen]);
+
+        let init = if self.curr.kind == TokenKind::Eq {
+            self.advance()?;
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+
+        self.alloc_stmt(StmtKind::VarDecl {
+            name,
+            name_len: nlen as u8,
+            init,
+        })
+    }
+
+    /// Parses an expression, an assignment (`x = e`), or a compound
+    /// assignment (`x += e` and friends) into a statement id, without
+    /// consuming a trailing `;` or `)`.
+    ///
+    /// Shared by the expression-statement branch and the `for` header's
+    /// init/update clauses, where a real assignment expression
+    /// (`for (; i < n; i = i + 2)`) is legal ECMAScript.
+    fn parse_expr_or_assign_stmt(&mut self) -> Result<usize, JsError> {
+        let expr = self.parse_expr()?;
+        let compound_op = match self.curr.kind {
+            TokenKind::PlusEq => Some(BinOp::Add),
+            TokenKind::MinusEq => Some(BinOp::Sub),
+            TokenKind::StarEq => Some(BinOp::Mul),
+            TokenKind::SlashEq => Some(BinOp::Div),
+            TokenKind::PercentEq => Some(BinOp::Mod),
+            _ => None,
+        };
+        if let Some(op) = compound_op {
+            self.advance()?;
+            let val = self.parse_expr()?;
+            return self.alloc_stmt(StmtKind::CompoundAssign { target: expr, op, value: val });
+        }
+        if self.curr.kind == TokenKind::Eq {
+            self.advance()?;
+            let val = self.parse_expr()?;
+            return self.alloc_stmt(StmtKind::Assign {
+                target: expr,
+                value: val,
+            });
+        }
+        self.alloc_stmt(StmtKind::Expr(expr))
+    }
+
     fn parse_stmt_inner(&mut self) -> Result<usize, JsError> {
         match self.curr.kind {
             TokenKind::Let | TokenKind::Var | TokenKind::Const => {
-                self.advance()?;
-                let tok = self.advance()?;
-                if tok.kind != TokenKind::Ident {
-                    return Err(JsError::UnexpectedToken);
-                }
-                let mut name = [0u8; 32];
-                let nlen = tok.slice.len().min(32);
-                name[..nlen].copy_from_slice(&tok.slice[..nlen]);
-
-                let init = if self.curr.kind == TokenKind::Eq {
-                    self.advance()?;
-                    Some(self.parse_expr()?)
-                } else {
-                    None
-                };
-
+                let stmt = self.parse_simple_var_decl()?;
                 if self.curr.kind == TokenKind::Semi {
                     self.advance()?;
                 }
-                self.alloc_stmt(StmtKind::VarDecl {
-                    name,
-                    name_len: nlen as u8,
-                    init,
-                })
+                Ok(stmt)
             }
             TokenKind::If => {
                 self.advance()?;
@@ -1557,8 +1701,84 @@ impl<'a> Parser<'a> {
                     return Err(JsError::UnexpectedToken);
                 }
                 self.advance()?;
-                let body = self.parse_stmt()?;
+                self.loop_depth += 1;
+                let body = self.parse_stmt();
+                self.loop_depth -= 1;
+                let body = body?;
                 self.alloc_stmt(StmtKind::While { cond, body })
+            }
+            TokenKind::For => {
+                self.advance()?;
+                if self.curr.kind != TokenKind::LParen {
+                    return Err(JsError::UnexpectedToken);
+                }
+                self.advance()?;
+                // init: empty, a declaration, or an assignment / expression.
+                let init = if self.curr.kind == TokenKind::Semi {
+                    None
+                } else if matches!(
+                    self.curr.kind,
+                    TokenKind::Let | TokenKind::Var | TokenKind::Const
+                ) {
+                    Some(self.parse_simple_var_decl()?)
+                } else {
+                    Some(self.parse_expr_or_assign_stmt()?)
+                };
+                if self.curr.kind != TokenKind::Semi {
+                    return Err(JsError::UnexpectedToken);
+                }
+                self.advance()?;
+                // cond: empty means "always".
+                let cond = if self.curr.kind == TokenKind::Semi {
+                    None
+                } else {
+                    Some(self.parse_expr()?)
+                };
+                if self.curr.kind != TokenKind::Semi {
+                    return Err(JsError::UnexpectedToken);
+                }
+                self.advance()?;
+                // update: an assignment or expression; `i++` and `i += 2`
+                // land here as statements.
+                let update = if self.curr.kind == TokenKind::RParen {
+                    None
+                } else {
+                    Some(self.parse_expr_or_assign_stmt()?)
+                };
+                if self.curr.kind != TokenKind::RParen {
+                    return Err(JsError::UnexpectedToken);
+                }
+                self.advance()?;
+                self.loop_depth += 1;
+                let body = self.parse_stmt();
+                self.loop_depth -= 1;
+                let body = body?;
+                self.alloc_stmt(StmtKind::For {
+                    init,
+                    cond,
+                    update,
+                    body,
+                })
+            }
+            TokenKind::Break => {
+                self.advance()?;
+                if self.loop_depth == 0 {
+                    return Err(JsError::UnexpectedToken);
+                }
+                if self.curr.kind == TokenKind::Semi {
+                    self.advance()?;
+                }
+                self.alloc_stmt(StmtKind::Break)
+            }
+            TokenKind::Continue => {
+                self.advance()?;
+                if self.loop_depth == 0 {
+                    return Err(JsError::UnexpectedToken);
+                }
+                if self.curr.kind == TokenKind::Semi {
+                    self.advance()?;
+                }
+                self.alloc_stmt(StmtKind::Continue)
             }
             TokenKind::LBrace => {
                 self.advance()?;
@@ -1621,23 +1841,11 @@ impl<'a> Parser<'a> {
                 })
             }
             _ => {
-                let expr = self.parse_expr()?;
-                if self.curr.kind == TokenKind::Eq {
+                let stmt = self.parse_expr_or_assign_stmt()?;
+                if self.curr.kind == TokenKind::Semi {
                     self.advance()?;
-                    let val = self.parse_expr()?;
-                    if self.curr.kind == TokenKind::Semi {
-                        self.advance()?;
-                    }
-                    self.alloc_stmt(StmtKind::Assign {
-                        target: expr,
-                        value: val,
-                    })
-                } else {
-                    if self.curr.kind == TokenKind::Semi {
-                        self.advance()?;
-                    }
-                    self.alloc_stmt(StmtKind::Expr(expr))
                 }
+                Ok(stmt)
             }
         }
     }
@@ -1746,6 +1954,22 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_unary(&mut self) -> Result<usize, JsError> {
+        if matches!(self.curr.kind, TokenKind::PlusPlus | TokenKind::MinusMinus) {
+            self.enter_nested()?;
+            let op = if self.curr.kind == TokenKind::PlusPlus {
+                UpdateOp::Increment
+            } else {
+                UpdateOp::Decrement
+            };
+            self.advance()?;
+            let target = self.parse_unary()?;
+            self.depth -= 1;
+            return self.alloc_expr(ExprKind::Update {
+                target,
+                op,
+                prefix: true,
+            });
+        }
         if self.curr.kind == TokenKind::Bang {
             self.enter_nested()?;
             self.advance()?;
@@ -1828,6 +2052,20 @@ impl<'a> Parser<'a> {
                 expr = self.alloc_expr(ExprKind::Index {
                     object: expr,
                     index,
+                })?;
+            } else if matches!(self.curr.kind, TokenKind::PlusPlus | TokenKind::MinusMinus) {
+                // Postfix update binds to the completed member/index chain,
+                // matching ECMAScript's PostfixExpression.
+                let op = if self.curr.kind == TokenKind::PlusPlus {
+                    UpdateOp::Increment
+                } else {
+                    UpdateOp::Decrement
+                };
+                self.advance()?;
+                expr = self.alloc_expr(ExprKind::Update {
+                    target: expr,
+                    op,
+                    prefix: false,
                 })?;
             } else {
                 break;
@@ -1967,6 +2205,12 @@ pub struct JsVar {
 enum StmtResult {
     Normal(JsValue),
     Return(JsValue),
+    /// Propagated from a `break` to the nearest enclosing loop, which stops.
+    Break,
+    /// Propagated from a `continue` to the nearest enclosing loop, which
+    /// jumps to its update / condition. Stopped by no other construct: only
+    /// a loop consumes it.
+    Continue,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2415,6 +2659,10 @@ impl<'a> JsRuntime<'a> {
     pub fn eval_program(&mut self, parser: &Parser, root: usize) -> Result<JsValue, JsError> {
         match self.eval_stmt(parser, root)? {
             StmtResult::Normal(v) | StmtResult::Return(v) => Ok(v),
+            // Unreachable: the parser rejects `break`/`continue` outside a
+            // loop, including across a function boundary. Kept fail-closed
+            // so a stray control token can never be silently dropped.
+            StmtResult::Break | StmtResult::Continue => Err(JsError::UnexpectedToken),
         }
     }
 
@@ -2438,28 +2686,19 @@ impl<'a> JsRuntime<'a> {
             }
             StmtKind::Assign { target, value } => {
                 let val = self.eval_expr(parser, *value)?;
-                let target_node = parser.nodes.get(*target).ok_or(JsError::UnexpectedToken)?;
-                match target_node.expr.as_ref() {
-                    Some(ExprKind::Ident(name, nlen)) => {
-                        self.set_var(&name[..*nlen as usize], val)?;
-                        Ok(StmtResult::Normal(val))
-                    }
-                    Some(ExprKind::Member {
-                        object,
-                        prop,
-                        prop_len,
-                    }) => {
-                        let obj_val = self.eval_expr(parser, *object)?;
-                        if let JsValue::Element(node_id) = obj_val {
-                            let prop_slice = &prop[..*prop_len as usize];
-                            self.set_element_prop(node_id, prop_slice, val)?;
-                            Ok(StmtResult::Normal(val))
-                        } else {
-                            Err(JsError::TypeError)
-                        }
-                    }
-                    _ => Err(JsError::TypeError),
-                }
+                self.write_assign_target(parser, *target, val)?;
+                Ok(StmtResult::Normal(val))
+            }
+            StmtKind::CompoundAssign { target, op, value } => {
+                // `x op= y` reads the current value, applies the operator,
+                // and writes the result back through the same locations `=`
+                // accepts. `document.x += 1` runs the property read, not a
+                // read of the write target's old value.
+                let current = self.eval_assign_target(parser, *target)?;
+                let rhs = self.eval_expr(parser, *value)?;
+                let val = self.eval_binop_values(*op, current, rhs)?;
+                self.write_assign_target(parser, *target, val)?;
+                Ok(StmtResult::Normal(val))
             }
             StmtKind::If {
                 cond,
@@ -2482,6 +2721,8 @@ impl<'a> JsRuntime<'a> {
                     let res = self.eval_stmt(parser, *body)?;
                     match res {
                         StmtResult::Return(v) => return Ok(StmtResult::Return(v)),
+                        StmtResult::Break => break,
+                        StmtResult::Continue => continue,
                         StmtResult::Normal(v) => {
                             last = v;
                         }
@@ -2489,6 +2730,45 @@ impl<'a> JsRuntime<'a> {
                 }
                 Ok(StmtResult::Normal(last))
             }
+            StmtKind::For {
+                init,
+                cond,
+                update,
+                body,
+            } => {
+                // init runs once; a declaration or assignment can never
+                // return from it, so its result is discarded.
+                if let Some(init_id) = init {
+                    self.eval_stmt(parser, *init_id)?;
+                }
+                let mut last = JsValue::Undefined;
+                loop {
+                    // An empty cond is an always-true condition.
+                    if let Some(cond_id) = cond {
+                        if !self.eval_expr(parser, *cond_id)?.to_bool() {
+                            break;
+                        }
+                    }
+                    self.tick_step()?;
+                    let res = self.eval_stmt(parser, *body)?;
+                    match res {
+                        StmtResult::Return(v) => return Ok(StmtResult::Return(v)),
+                        StmtResult::Break => break,
+                        // `continue` still runs the update clause: that is
+                        // the whole point of a `for` over a `while`.
+                        StmtResult::Continue => {}
+                        StmtResult::Normal(v) => {
+                            last = v;
+                        }
+                    }
+                    if let Some(update_id) = update {
+                        self.eval_stmt(parser, *update_id)?;
+                    }
+                }
+                Ok(StmtResult::Normal(last))
+            }
+            StmtKind::Break => Ok(StmtResult::Break),
+            StmtKind::Continue => Ok(StmtResult::Continue),
             StmtKind::Block {
                 stmts_start,
                 stmts_count,
@@ -2498,6 +2778,10 @@ impl<'a> JsRuntime<'a> {
                     let sid = parser.stmts_pool[*stmts_start + i];
                     match self.eval_stmt(parser, sid)? {
                         StmtResult::Return(v) => return Ok(StmtResult::Return(v)),
+                        // A block never absorbs loop control; the nearest
+                        // enclosing loop sees it.
+                        StmtResult::Break => return Ok(StmtResult::Break),
+                        StmtResult::Continue => return Ok(StmtResult::Continue),
                         StmtResult::Normal(v) => {
                             last = v;
                         }
@@ -2538,6 +2822,99 @@ impl<'a> JsRuntime<'a> {
                 self.set_var(&name[..*name_len as usize], JsValue::Function(fn_id as u8))?;
                 Ok(StmtResult::Normal(JsValue::Function(fn_id as u8)))
             }
+        }
+    }
+
+    /// Applies a non-short-circuit binary operator to two already-evaluated
+    /// values. Shared by `Binary` expressions and the compound-assignment
+    /// statements so `x += y` and `x = x + y` cannot drift apart.
+    fn eval_binop_values(&self, op: BinOp, l: JsValue, r: JsValue) -> Result<JsValue, JsError> {
+        match op {
+            BinOp::Add => {
+                // String concatenation if either is string
+                if let (JsValue::String(..), _) | (_, JsValue::String(..)) = (&l, &r) {
+                    let mut buf = [0u8; MAX_STR_LEN];
+                    let mut pos = append_js_str(&l, &mut buf, 0);
+                    pos = append_js_str(&r, &mut buf, pos);
+                    Ok(JsValue::String(buf, pos as u8))
+                } else {
+                    Ok(JsValue::Number(l.to_number().wrapping_add(r.to_number())))
+                }
+            }
+            BinOp::Sub => Ok(JsValue::Number(l.to_number().wrapping_sub(r.to_number()))),
+            BinOp::Mul => Ok(JsValue::Number(l.to_number().wrapping_mul(r.to_number()))),
+            BinOp::Div => {
+                let rn = r.to_number();
+                if rn == 0 {
+                    Ok(JsValue::Number(0))
+                } else {
+                    l.to_number().checked_div(rn).map(JsValue::Number).ok_or(JsError::TypeError)
+                }
+            }
+            BinOp::Mod => {
+                let rn = r.to_number();
+                if rn == 0 {
+                    Ok(JsValue::Number(0))
+                } else {
+                    l.to_number().checked_rem(rn).map(JsValue::Number).ok_or(JsError::TypeError)
+                }
+            }
+            BinOp::EqEq => Ok(JsValue::Boolean(self.eval_expr_bin_eq(l, r))),
+            BinOp::NotEq => Ok(JsValue::Boolean(!self.eval_expr_bin_eq(l, r))),
+            BinOp::StrictEq => Ok(JsValue::Boolean(self.strict_eq(l, r))),
+            BinOp::StrictNotEq => Ok(JsValue::Boolean(!self.strict_eq(l, r))),
+            BinOp::Lt => Ok(JsValue::Boolean(l.to_number() < r.to_number())),
+            BinOp::LtEq => Ok(JsValue::Boolean(l.to_number() <= r.to_number())),
+            BinOp::Gt => Ok(JsValue::Boolean(l.to_number() > r.to_number())),
+            BinOp::GtEq => Ok(JsValue::Boolean(l.to_number() >= r.to_number())),
+            BinOp::And | BinOp::Or => Ok(r),
+        }
+    }
+
+    /// Reads the current value of an assignment target without writing it.
+    /// Same locations as [`Self::write_assign_target`].
+    fn eval_assign_target(&mut self, parser: &Parser, target: usize) -> Result<JsValue, JsError> {
+        let target_node = parser.nodes.get(target).ok_or(JsError::UnexpectedToken)?;
+        match target_node.expr.as_ref() {
+            Some(ExprKind::Ident(name, nlen)) => {
+                self.get_var(&name[..*nlen as usize]).ok_or(JsError::ReferenceError)
+            }
+            Some(ExprKind::Member {
+                object,
+                prop,
+                prop_len,
+            }) => {
+                let obj_val = self.eval_expr(parser, *object)?;
+                let JsValue::Element(node_id) = obj_val else {
+                    return Err(JsError::TypeError);
+                };
+                self.get_element_prop(node_id, &prop[..*prop_len as usize])
+            }
+            _ => Err(JsError::TypeError),
+        }
+    }
+
+    /// Writes `val` to an assignment target: a variable or an element
+    /// property. Anything else is a `TypeError`, as before.
+    fn write_assign_target(&mut self, parser: &Parser, target: usize, val: JsValue) -> Result<(), JsError> {
+        let target_node = parser.nodes.get(target).ok_or(JsError::UnexpectedToken)?;
+        match target_node.expr.as_ref() {
+            Some(ExprKind::Ident(name, nlen)) => {
+                self.set_var(&name[..*nlen as usize], val)
+            }
+            Some(ExprKind::Member {
+                object,
+                prop,
+                prop_len,
+            }) => {
+                let obj_val = self.eval_expr(parser, *object)?;
+                if let JsValue::Element(node_id) = obj_val {
+                    self.set_element_prop(node_id, &prop[..*prop_len as usize], val)
+                } else {
+                    Err(JsError::TypeError)
+                }
+            }
+            _ => Err(JsError::TypeError),
         }
     }
 
@@ -2584,6 +2961,52 @@ impl<'a> JsRuntime<'a> {
                     UnOp::Not => Ok(JsValue::Boolean(!val.to_bool())),
                 }
             }
+            ExprKind::Update { target, op, prefix } => {
+                // `++`/`--` read, modify, and write a storage location, then
+                // yield the old value (postfix) or the new one (prefix).
+                let target_node = parser.nodes.get(*target).ok_or(JsError::UnexpectedToken)?;
+                let (old, updated) = match target_node.expr.as_ref() {
+                    Some(ExprKind::Ident(name, nlen)) => {
+                        let slice = &name[..*nlen as usize];
+                        let old = self.get_var(slice).ok_or(JsError::ReferenceError)?;
+                        let n = old.to_number();
+                        let updated = match op {
+                            UpdateOp::Increment => n.checked_add(1),
+                            UpdateOp::Decrement => n.checked_sub(1),
+                        }
+                        .ok_or(JsError::TypeError)?;
+                        self.set_var(slice, JsValue::Number(updated))?;
+                        (old, updated)
+                    }
+                    Some(ExprKind::Member {
+                        object,
+                        prop,
+                        prop_len,
+                    }) => {
+                        let obj_val = self.eval_expr(parser, *object)?;
+                        let JsValue::Element(node_id) = obj_val else {
+                            return Err(JsError::TypeError);
+                        };
+                        let prop_slice = &prop[..*prop_len as usize];
+                        let old = self.get_element_prop(node_id, prop_slice)?;
+                        let n = old.to_number();
+                        let updated = match op {
+                            UpdateOp::Increment => n.checked_add(1),
+                            UpdateOp::Decrement => n.checked_sub(1),
+                        }
+                        .ok_or(JsError::TypeError)?;
+                        self.set_element_prop(node_id, prop_slice, JsValue::Number(updated))?;
+                        (old, updated)
+                    }
+                    // `5++` and `(a + b)++` are not writable locations.
+                    _ => return Err(JsError::TypeError),
+                };
+                if *prefix {
+                    Ok(JsValue::Number(updated))
+                } else {
+                    Ok(old)
+                }
+            }
             ExprKind::Binary { op, left, right } => {
                 let l = self.eval_expr(parser, *left)?;
                 // Logical operators return an operand and never evaluate a skipped branch.
@@ -2591,47 +3014,7 @@ impl<'a> JsRuntime<'a> {
                     return Ok(l);
                 }
                 let r = self.eval_expr(parser, *right)?;
-
-                match op {
-                    BinOp::Add => {
-                        // String concatenation if either is string
-                        if let (JsValue::String(..), _) | (_, JsValue::String(..)) = (l, r) {
-                            let mut buf = [0u8; MAX_STR_LEN];
-                            let mut pos = append_js_str(&l, &mut buf, 0);
-                            pos = append_js_str(&r, &mut buf, pos);
-                            Ok(JsValue::String(buf, pos as u8))
-                        } else {
-                            Ok(JsValue::Number(l.to_number().wrapping_add(r.to_number())))
-                        }
-                    }
-                    BinOp::Sub => Ok(JsValue::Number(l.to_number().wrapping_sub(r.to_number()))),
-                    BinOp::Mul => Ok(JsValue::Number(l.to_number().wrapping_mul(r.to_number()))),
-                    BinOp::Div => {
-                        let rn = r.to_number();
-                        if rn == 0 {
-                            Ok(JsValue::Number(0))
-                        } else {
-                            l.to_number().checked_div(rn).map(JsValue::Number).ok_or(JsError::TypeError)
-                        }
-                    }
-                    BinOp::Mod => {
-                        let rn = r.to_number();
-                        if rn == 0 {
-                            Ok(JsValue::Number(0))
-                        } else {
-                            l.to_number().checked_rem(rn).map(JsValue::Number).ok_or(JsError::TypeError)
-                        }
-                    }
-                    BinOp::EqEq => Ok(JsValue::Boolean(self.eval_expr_bin_eq(l, r))),
-                    BinOp::NotEq => Ok(JsValue::Boolean(!self.eval_expr_bin_eq(l, r))),
-                    BinOp::StrictEq => Ok(JsValue::Boolean(self.strict_eq(l, r))),
-                    BinOp::StrictNotEq => Ok(JsValue::Boolean(!self.strict_eq(l, r))),
-                    BinOp::Lt => Ok(JsValue::Boolean(l.to_number() < r.to_number())),
-                    BinOp::LtEq => Ok(JsValue::Boolean(l.to_number() <= r.to_number())),
-                    BinOp::Gt => Ok(JsValue::Boolean(l.to_number() > r.to_number())),
-                    BinOp::GtEq => Ok(JsValue::Boolean(l.to_number() >= r.to_number())),
-                    BinOp::And | BinOp::Or => Ok(r),
-                }
+                self.eval_binop_values(*op, l, r)
             }
             ExprKind::Member {
                 object,
@@ -3462,6 +3845,9 @@ impl<'a> JsRuntime<'a> {
 
         match res? {
             StmtResult::Return(v) | StmtResult::Normal(v) => Ok(v),
+            // Unreachable: a function body starts with an empty loop depth,
+            // so the parser rejects stray `break`/`continue` inside it.
+            StmtResult::Break | StmtResult::Continue => Err(JsError::UnexpectedToken),
         }
     }
 
@@ -3975,8 +4361,9 @@ impl<'a> JsRuntime<'a> {
                 if !self.dom.node(node_id).is_element() {
                     return Err(JsError::TypeError);
                 }
-                let bytes = val.as_str().as_bytes();
-                if !self.dom.set_attr(node_id, b"value", bytes) {
+                let mut buf = [0u8; MAX_STR_LEN];
+                let len = append_js_str(&val, &mut buf, 0);
+                if !self.dom.set_attr(node_id, b"value", &buf[..len]) {
                     return Err(JsError::CapacityExceeded);
                 }
                 self.mutated = true;
@@ -4000,8 +4387,9 @@ impl<'a> JsRuntime<'a> {
                 if !self.dom.node(node_id).is_element() && !self.dom.node(node_id).is_text() {
                     return Err(JsError::TypeError);
                 }
-                let bytes = val.as_str().as_bytes();
-                if !self.dom.set_text(node_id, bytes) {
+                let mut buf = [0u8; MAX_STR_LEN];
+                let len = append_js_str(&val, &mut buf, 0);
+                if !self.dom.set_text(node_id, &buf[..len]) {
                     return Err(JsError::CapacityExceeded);
                 }
                 self.mutated = true;
@@ -4011,8 +4399,9 @@ impl<'a> JsRuntime<'a> {
                 if !self.dom.node(node_id).is_element() {
                     return Err(JsError::TypeError);
                 }
-                let bytes = val.as_str().as_bytes();
-                if !self.dom.set_inner_html(node_id, bytes) {
+                let mut buf = [0u8; MAX_STR_LEN];
+                let len = append_js_str(&val, &mut buf, 0);
+                if !self.dom.set_inner_html(node_id, &buf[..len]) {
                     return Err(JsError::CapacityExceeded);
                 }
                 self.mutated = true;
@@ -4024,8 +4413,9 @@ impl<'a> JsRuntime<'a> {
                 }
                 // Assigning `id` must store the attribute so getElementById can
                 // resolve the node (used by script-built UI and event handlers).
-                let bytes = val.as_str().as_bytes();
-                if !self.dom.set_attr(node_id, b"id", bytes) {
+                let mut buf = [0u8; MAX_STR_LEN];
+                let len = append_js_str(&val, &mut buf, 0);
+                if !self.dom.set_attr(node_id, b"id", &buf[..len]) {
                     return Err(JsError::CapacityExceeded);
                 }
                 self.mutated = true;
@@ -4035,8 +4425,9 @@ impl<'a> JsRuntime<'a> {
                 if !self.dom.node(node_id).is_element() {
                     return Err(JsError::TypeError);
                 }
-                let bytes = val.as_str().as_bytes();
-                if !self.dom.set_attr(node_id, b"class", bytes) {
+                let mut buf = [0u8; MAX_STR_LEN];
+                let len = append_js_str(&val, &mut buf, 0);
+                if !self.dom.set_attr(node_id, b"class", &buf[..len]) {
                     return Err(JsError::CapacityExceeded);
                 }
                 self.mutated = true;
@@ -5936,6 +6327,76 @@ mod tests {
         assert!(found_input);
     }
 
+    /// A number written to an element property must reach the DOM as its
+    /// decimal form.
+    ///
+    /// WHY this is its own case: the property was written through the
+    /// engine's string view, and a number has no string view -- it rendered
+    /// as the empty string. So `input.value = 5` silently blanked the field
+    /// instead of putting "5" in it, and nothing said so.
+    #[test]
+    fn a_number_written_to_an_element_property_reaches_the_dom_as_digits() {
+        let mut dom = Dom::new();
+        dom.parse(b"<div><input id=\"quantity\"></input></div>");
+        assert!(dom.node_count() > 0);
+
+        execute_script(
+            b"let field = document.getElementById('quantity'); field.value = 5;",
+            &mut dom,
+            1000,
+        )
+        .expect("the numeric write succeeds");
+
+        let mut found = false;
+        for i in 0..dom.node_count() {
+            let id = i as u16;
+            if dom.attr(id, b"id") == Some(b"quantity") {
+                assert_eq!(
+                    dom.attr(id, b"value"),
+                    Some(&b"5"[..]),
+                    "the number the script wrote is the value the DOM holds"
+                );
+                found = true;
+            }
+        }
+        assert!(found, "the input the script wrote to is in the DOM");
+    }
+
+    /// A negative number written to an element property keeps its sign.
+    ///
+    /// WHY this is separate: the formatter takes the magnitude and prints the
+    /// sign itself, and the smallest representable number has a magnitude that
+    /// does not fit in the value it came from. A formatter that took the
+    /// magnitude of a signed value naively would answer "9223372036854775808"
+    /// for -9223372036854775808.
+    #[test]
+    fn a_negative_number_written_to_an_element_property_keeps_its_sign() {
+        let mut dom = Dom::new();
+        dom.parse(b"<div><input id=\"offset\"></input></div>");
+        assert!(dom.node_count() > 0);
+
+        execute_script(
+            b"let field = document.getElementById('offset'); field.value = -42;",
+            &mut dom,
+            1000,
+        )
+        .expect("the negative write succeeds");
+
+        let mut found = false;
+        for i in 0..dom.node_count() {
+            let id = i as u16;
+            if dom.attr(id, b"id") == Some(b"offset") {
+                assert_eq!(
+                    dom.attr(id, b"value"),
+                    Some(&b"-42"[..]),
+                    "the sign the script wrote is the sign the DOM holds"
+                );
+                found = true;
+            }
+        }
+        assert!(found, "the input the script wrote to is in the DOM");
+    }
+
     #[test]
     fn test_string_concatenation() {
         let mut dom = Dom::new();
@@ -7268,5 +7729,288 @@ mod tests {
             execute_script(b"JSON.parse('{}');", &mut dom, 500),
             Err(JsError::UnsupportedSyntax(_))
         ));
+    }
+
+    #[test]
+    fn a_classic_for_loop_builds_a_string_and_counts() {
+        let mut dom = Dom::new();
+        let src = b"
+            let s = '';
+            for (let i = 0; i < 5; i++) { s = s + i; }
+            s;
+        ";
+        let val = execute_script(src, &mut dom, 500).expect("for loop succeeds");
+        assert_eq!(val.as_str(), "01234");
+
+        // The loop condition is re-checked each pass and the counter is
+        // visible after the loop (the engine keeps variables flat, without
+        // per-block scoping).
+        let src = b"for (let i = 0; i < 3; i++) {} i;";
+        assert_eq!(execute_script(src, &mut dom, 500), Ok(JsValue::Number(3)));
+    }
+
+    #[test]
+    fn for_loop_clauses_are_independently_optional_and_assignment_capable() {
+        let mut dom = Dom::new();
+        // Empty init: the counter comes from an earlier declaration.
+        let src = b"let i = 0; for (; i < 4; i = i + 1) {} i;";
+        assert_eq!(execute_script(src, &mut dom, 500), Ok(JsValue::Number(4)));
+
+        // Empty cond and empty update: the body does the work and breaks out.
+        let src = b"
+            let n = 0;
+            for (;;) { n++; if (n >= 7) { break; } }
+            n;
+        ";
+        assert_eq!(execute_script(src, &mut dom, 500), Ok(JsValue::Number(7)));
+
+        // Descending loop with a compound-assign update clause.
+        let src = b"for (let j = 10; j > 0; j -= 3) {} j;";
+        assert_eq!(execute_script(src, &mut dom, 500), Ok(JsValue::Number(-2)));
+    }
+
+    #[test]
+    fn break_exits_the_loop_and_continue_skips_one_iteration() {
+        let mut dom = Dom::new();
+        // break: only 0 + 1 + 2 accumulate; 3..9 never run.
+        let src = b"
+            let t = 0;
+            for (let i = 0; i < 10; i++) {
+                if (i == 3) { break; }
+                t += i;
+            }
+            t;
+        ";
+        assert_eq!(execute_script(src, &mut dom, 500), Ok(JsValue::Number(3)));
+
+        // continue: odd iterations are skipped but the loop still advances.
+        let src = b"
+            let s = '';
+            for (let i = 0; i < 6; i++) {
+                if (i % 2 == 1) { continue; }
+                s = s + i;
+            }
+            s;
+        ";
+        assert_eq!(execute_script(src, &mut dom, 500), Ok(JsValue::string_from_slice(b"024")));
+    }
+
+    #[test]
+    fn continue_in_a_for_still_runs_the_update_clause() {
+        let mut dom = Dom::new();
+        // If `continue` skipped the update clause this would loop forever
+        // and die with StepBudgetExhausted; instead it terminates with the
+        // counter past the condition.
+        let src = b"
+            let seen = 0;
+            for (let i = 0; i < 3; i++) {
+                seen++;
+                if (i == 1) { continue; }
+            }
+            seen * 100 + i;
+        ";
+        assert_eq!(execute_script(src, &mut dom, 500), Ok(JsValue::Number(303)));
+    }
+
+    #[test]
+    fn break_and_continue_work_inside_while_loops() {
+        let mut dom = Dom::new();
+        let src = b"
+            let i = 0;
+            let c = 0;
+            while (true) {
+                i++;
+                if (i == 2) { continue; }
+                if (i >= 5) { break; }
+                c++;
+            }
+            c * 10 + i;
+        ";
+        assert_eq!(execute_script(src, &mut dom, 500), Ok(JsValue::Number(35)));
+    }
+
+    #[test]
+    fn nested_loops_break_only_the_inner_one() {
+        let mut dom = Dom::new();
+        let src = b"
+            let hits = 0;
+            for (let i = 0; i < 3; i++) {
+                for (let j = 0; j < 10; j++) {
+                    if (j == 1) { break; }
+                    hits++;
+                }
+            }
+            hits;
+        ";
+        assert_eq!(execute_script(src, &mut dom, 500), Ok(JsValue::Number(3)));
+    }
+
+    #[test]
+    fn a_for_loop_can_walk_an_array_by_index_and_length() {
+        let mut dom = Dom::new();
+        let src = b"
+            let a = [10, 20, 30];
+            let t = 0;
+            for (let i = 0; i < a.length; i++) { t += a[i]; }
+            t;
+        ";
+        assert_eq!(execute_script(src, &mut dom, 500), Ok(JsValue::Number(60)));
+    }
+
+    #[test]
+    fn compound_assignment_operators_match_their_expanded_forms() {
+        let mut dom = Dom::new();
+        let src = b"
+            let x = 10;
+            x += 5;   // 15
+            x -= 3;   // 12
+            x *= 2;   // 24
+            x /= 4;   // 6
+            x %= 5;   // 1
+            x;
+        ";
+        assert_eq!(execute_script(src, &mut dom, 500), Ok(JsValue::Number(1)));
+
+        // String targets concatenate, exactly like `s = s + '...'`.
+        let src = b"let s = 'a'; s += 'b'; s += 1; s;";
+        assert_eq!(execute_script(src, &mut dom, 500), Ok(JsValue::string_from_slice(b"ab1")));
+
+        // The statement yields the assigned value.
+        let src = b"let y = 0; y += 9;";
+        assert_eq!(execute_script(src, &mut dom, 500), Ok(JsValue::Number(9)));
+    }
+
+    #[test]
+    fn compound_assignment_writes_element_properties() {
+        let mut dom = Dom::new();
+        let src = b"
+            var d = document.createElement('input');
+            d.value = '5';
+            d.value += 10;
+            d.value;
+        ";
+        let val = execute_script(src, &mut dom, 500).expect("member compound assign succeeds");
+        // The stored value is the string '5', so `+=` concatenates exactly
+        // as ECMAScript's string `+` does: '5' + 10 === '510'.
+        assert_eq!(val.as_str(), "510");
+    }
+
+    #[test]
+    fn increment_and_decrement_return_old_and_new_values() {
+        let mut dom = Dom::new();
+        // Postfix yields the old value; prefix yields the new one.
+        let src = b"let i = 0; let a = i++; let b = ++i; a * 10 + b * 1 + i * 100;";
+        assert_eq!(execute_script(src, &mut dom, 500), Ok(JsValue::Number(202)));
+
+        let src = b"let n = 10; let a = n--; let b = --n; a + b + n;";
+        assert_eq!(execute_script(src, &mut dom, 500), Ok(JsValue::Number(26)));
+
+        // An element property increments in place and reads back numeric.
+        let src = b"
+            var d = document.createElement('input');
+            d.value = '9';
+            d.value--;
+            d.value;
+        ";
+        let val = execute_script(src, &mut dom, 500).expect("element decrement succeeds");
+        assert_eq!(val.as_str(), "8");
+    }
+
+    #[test]
+    fn break_or_continue_outside_a_loop_is_a_parse_error() {
+        let mut dom = Dom::new();
+        // ECMAScript makes these syntax errors; nothing may run.
+        assert_eq!(execute_script(b"break;", &mut dom, 100), Err(JsError::UnexpectedToken));
+        assert_eq!(execute_script(b"continue;", &mut dom, 100), Err(JsError::UnexpectedToken));
+        // ...also when reached only after an assignment that would mutate.
+        let src = b"let x = 0; x = 5; break; x = 9;";
+        assert_eq!(execute_script(src, &mut dom, 100), Err(JsError::UnexpectedToken));
+    }
+
+    #[test]
+    fn break_inside_a_function_body_outside_its_own_loop_is_rejected() {
+        let mut dom = Dom::new();
+        // The function body starts its own loop context: a `break` that
+        // would leap out of a *caller's* loop is a syntax error.
+        assert_eq!(
+            execute_script(b"function f() { break; }", &mut dom, 100),
+            Err(JsError::UnexpectedToken)
+        );
+        assert_eq!(
+            execute_script(b"for (let i = 0; i < 2; i++) { function g() { continue; } }", &mut dom, 100),
+            Err(JsError::UnexpectedToken)
+        );
+    }
+
+    #[test]
+    fn an_infinite_for_loop_is_bounded_by_the_step_budget() {
+        let mut dom = Dom::new();
+        assert_eq!(
+            execute_script(b"for (;;) {}", &mut dom, 50),
+            Err(JsError::StepBudgetExhausted)
+        );
+        assert_eq!(
+            execute_script(b"while (true) { break; }", &mut dom, 50),
+            Ok(JsValue::Undefined)
+        );
+    }
+
+    #[test]
+    fn malformed_for_headers_fail_closed() {
+        let mut dom = Dom::new();
+        // Missing init/cond separator.
+        assert_eq!(
+            execute_script(b"for (let i = 0 i < 3; i++) {}", &mut dom, 100),
+            Err(JsError::UnexpectedToken)
+        );
+        // Missing cond/update separator.
+        assert_eq!(
+            execute_script(b"for (let i = 0; i < 3 i++) {}", &mut dom, 100),
+            Err(JsError::UnexpectedToken)
+        );
+        // Multi-declarator init stays unsupported and is refused, not
+        // half-parsed.
+        assert_eq!(
+            execute_script(b"for (let i = 0, j = 0; i < 3; i++) {}", &mut dom, 100),
+            Err(JsError::UnexpectedToken)
+        );
+        // Unclosed header.
+        assert_eq!(
+            execute_script(b"for (let i = 0; i < 3; i++) {", &mut dom, 100),
+            Err(JsError::UnexpectedToken)
+        );
+    }
+
+    #[test]
+    fn update_and_compound_assign_on_non_references_fail_closed() {
+        let mut dom = Dom::new();
+        // `5++` is not a writable location.
+        assert_eq!(execute_script(b"5++;", &mut dom, 100), Err(JsError::TypeError));
+        // Neither is a computed value.
+        assert_eq!(
+            execute_script(b"let a = 1; let b = 2; (a + b)++;", &mut dom, 100),
+            Err(JsError::TypeError)
+        );
+        // Compound assignment to a literal target is refused as well.
+        assert_eq!(execute_script(b"5 += 1;", &mut dom, 100), Err(JsError::TypeError));
+        // An undeclared operand is a ReferenceError, not a silent 1.
+        assert_eq!(
+            execute_script(b"nope++;", &mut dom, 100),
+            Err(JsError::ReferenceError)
+        );
+    }
+
+    #[test]
+    fn overflowing_increment_reports_a_type_error() {
+        let mut dom = Dom::new();
+        // i64::MAX + 1 must be a truthful error, never a panic or a wrap.
+        assert_eq!(
+            execute_script(b"let n = 9223372036854775807; n++; n;", &mut dom, 100),
+            Err(JsError::TypeError)
+        );
+        assert_eq!(
+            execute_script(b"let n = -9223372036854775807 - 1; --n;", &mut dom, 100),
+            Err(JsError::TypeError)
+        );
     }
 }
