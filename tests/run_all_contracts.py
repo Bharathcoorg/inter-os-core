@@ -72,11 +72,13 @@ MIN_EXPECTED_CONTRACT_SUITES = 50
 # WHY this table exists: two suites in this tree are META-suites -- one drives
 # the runner itself against deliberately broken inputs and the kernel suite
 # under several orderings, and one builds and runs the service's host test
-# binary to measure which of its cases need the published artifacts. Both
-# take longer than the per-suite budget a normal suite gets, and a suite that
-# is cut off reports no cases at all: it is reported as "NOT RUN" and its
-# collected count is zero, which is a floor violation against a suite that
-# passed.
+# binary to measure which of its cases need the published artifacts. A third
+# is a MEASUREMENT suite: it runs the service's own release-mode harness over
+# the published generative artifact, which is a 2 GB file, and compares the
+# two arms' read profiles. All three take longer than the per-suite budget a
+# normal suite gets, and a suite that is cut off reports no cases at all: it
+# is reported as "NOT RUN" and its collected count is zero, which is a floor
+# violation against a suite that passed.
 #
 # WHY the budget is declared per suite and not raised globally: a global
 # budget long enough for a meta-suite would let every ordinary suite hang
@@ -85,6 +87,7 @@ MIN_EXPECTED_CONTRACT_SUITES = 50
 SUITE_TIMEOUT_OVERRIDES = {
     "tests/test_runner_integrity.py": 2400,
     "tests/test_artifact_dependent_rust_cases_contract.py": 2400,
+    "tests/test_inference_decode_read_efficiency_contract.py": 3600,
 }
 
 # WHAT THIS TABLE IS: the collected-case floor of every framework suite, per
@@ -186,8 +189,9 @@ PINNED_FRAMEWORK_COLLECTED_CASES = {
     "tests/test_hybrid_envelope_contract.py": 4,
     "tests/test_idle_console_quiet_contract.py": 5,
     "tests/test_image_format_truth_contract.py": 4,
-    "tests/test_inference_engine_graph_contract.py": 19,
-    "tests/test_inference_service_truth_contract.py": 66,
+    "tests/test_inference_engine_graph_contract.py": 21,
+    "tests/test_inference_decode_read_efficiency_contract.py": 1,
+    "tests/test_inference_service_truth_contract.py": 84,
     "tests/test_input_contract.py": 9,
     "tests/test_input_coordinate_contract.py": 26,
     "tests/test_input_double_tap_contract.py": 5,
@@ -581,6 +585,9 @@ def artifact_dependent_suites():
         "tests/test_model_acceptance_e2b.py": ("gemma-4-E2B-it-qat-UD-Q2_K_XL.gguf",),
         "tests/test_model_acceptance_eg2.py": ("embeddinggemma-2-UD-Q4_K_XL.gguf",),
         "tests/test_model_provisioning_contract.py": ("embeddinggemma-300M-Q8_0.gguf",),
+        "tests/test_inference_decode_read_efficiency_contract.py": (
+            "gemma-4-E2B-it-qat-UD-Q2_K_XL.gguf",
+        ),
     }
 
 
