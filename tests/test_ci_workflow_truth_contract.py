@@ -25,6 +25,13 @@ project look better than it is:
    looked at them. The Rust SDK is a Cargo workspace member and was already
    covered; the other two were in no build system at all.
 
+3. `cargo test --workspace` compiled the signature envelope out of the
+   build. The envelope lives behind the `alloc` feature of
+   `crates/interos-pqc`, and the only crate that enables that feature is
+   the kernel -- which is a separate build, not a workspace member. So the
+   hybrid signature policy, which is the code the repository's
+   post-quantum rule is about, had no case running anywhere in CI.
+
 WHAT IT CHECKS
 
 1. Every Cargo workspace member is named in the workflow's member audit, so
@@ -36,7 +43,11 @@ WHAT IT CHECKS
    tested by a CI step: the step must run that SDK's own toolchain, in that
    SDK's directory.
 4. Every `working-directory` a CI step names exists in the repository.
-5. The checker itself detects each of the three failures above, so it cannot
+5. Every module a non-default Cargo feature compiles out is compiled and
+   tested by a CI step that enables that feature. The signature envelope is
+   behind such a feature, and no workspace member enables it, so the
+   workspace gates never compiled it at all.
+6. The checker itself detects each of the failures above, so it cannot
    pass by looking in the wrong place.
 
 WHAT IT DOES NOT CHECK
@@ -47,6 +58,7 @@ job itself.
 """
 
 import re
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -107,6 +119,76 @@ def _steps(document):
     for job in document["jobs"].values():
         for step in job.get("steps", []):
             yield step.get("working-directory"), step.get("run", "")
+
+
+# A module declaration immediately preceded by a Cargo feature gate.
+_FEATURE_GATED_MODULE = re.compile(
+    r'#\[cfg\(feature\s*=\s*"([^"]+)"\)\]\s*\n\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+',
+    re.MULTILINE,
+)
+
+
+def _package_name(member):
+    """The Cargo package name for a workspace member directory."""
+    text = (ROOT / member / "Cargo.toml").read_text(encoding="utf-8")
+    match = re.search(r'^name\s*=\s*"([^"]+)"', text, re.MULTILINE)
+    return match.group(1) if match else None
+
+
+def _feature_gated_modules():
+    """The (member, package, feature) triples whose module a feature compiles out.
+
+    WHY this is about MODULES rather than about features in general: a
+    feature may gate one line inside a function, and a feature that gates a
+    whole module is the one that takes a body of code out of the build
+    entirely -- along with every case that exercised it. The workspace has
+    exactly one such module, and it is the signature envelope.
+    """
+    found = []
+    for member in _workspace_members():
+        src = ROOT / member / "src"
+        if not src.is_dir():
+            continue
+        package = _package_name(member)
+        if package is None:
+            continue
+        manifest = tomllib.loads(
+            (ROOT / member / "Cargo.toml").read_text(encoding="utf-8")
+        )
+        features = manifest.get("features", {})
+        default = features.get("default", [])
+        if isinstance(default, str):
+            default = [default]
+        for path in sorted(src.rglob("*.rs")):
+            text = path.read_text(encoding="utf-8", errors="replace")
+            for feature in _FEATURE_GATED_MODULE.findall(text):
+                if feature in default:
+                    # The default build already compiles this module in.
+                    continue
+                found.append((member, package, feature))
+    return found
+
+
+def _uncovered_feature_gated_modules(steps):
+    """The feature-gated modules no CI step compiles and tests."""
+    uncovered = []
+    for member, package, feature in _feature_gated_modules():
+        covered = False
+        for _workdir, run in steps:
+            if "cargo test" not in run:
+                continue
+            if f"-p {package}" not in run:
+                continue
+            if f"--features {feature}" in run or "--all-features" in run:
+                covered = True
+                break
+        if not covered:
+            uncovered.append(
+                f"{member} (package {package!r}) compiles a module out unless "
+                f"the {feature!r} feature is on, and no CI step runs "
+                f"'cargo test -p {package} --features {feature}'"
+            )
+    return uncovered
 
 
 class TestCIWorkflowTruth(unittest.TestCase):
@@ -245,6 +327,31 @@ class TestCIWorkflowTruth(unittest.TestCase):
                           f"the member audit does not mention {rel}, so a "
                           "reader cannot tell whether it is validated")
 
+    def test_a_feature_gated_module_is_compiled_and_tested_by_a_ci_step(self):
+        """A module a feature compiles out is a module CI never saw.
+
+        WHY this exists: the signature envelope -- the versioned hybrid
+        signature container and the code that decides whether a DEVICE's
+        policy is satisfied -- sits behind the `alloc` feature of
+        `crates/interos-pqc`. No workspace member enables that feature (the
+        kernel does, and the kernel is a separate build), so
+        `cargo test --workspace` compiled the envelope module out entirely.
+        The 19 envelope cases and the adversarial hybrid-policy case were
+        never run by CI, and the one part of the cryptographic surface the
+        repository's post-quantum rule is about was the one part no gate
+        looked at.
+
+        The check is not "the feature is mentioned in the workflow". It asks
+        for a step that runs `cargo test` on that package with that feature
+        enabled.
+        """
+        document = _workflow()
+        uncovered = _uncovered_feature_gated_modules(list(_steps(document)))
+        self.assertEqual(
+            uncovered, [],
+            "feature-gated modules that no CI step compiles and tests:\n  "
+            + "\n  ".join(uncovered))
+
 
 class TestCIWorkflowCheckerItself(unittest.TestCase):
     """The checker must detect the failures it was written for."""
@@ -289,6 +396,40 @@ class TestCIWorkflowCheckerItself(unittest.TestCase):
         wrongly = [p for p in [sample] if p in members]
         self.assertEqual(wrongly, [sample],
                          "the checker missed a member listed as excluded")
+
+    def test_a_feature_gated_module_with_no_ci_step_is_detected(self):
+        """The checker must find a module that no CI step compiles.
+
+        WHY this proves something: the check that looks for the feature is
+        looking for a string in the workflow. If the string were spelled
+        differently -- `--features=alloc` instead of `--features alloc`, or a
+        step that names a different package -- the check would have to say so
+        rather than pass because it never looked.
+        """
+        modules = _feature_gated_modules()
+        self.assertTrue(
+            modules,
+            "the workspace should have at least one module behind a "
+            "non-default feature, or this check proves nothing")
+
+        # A step list that runs the package's tests WITHOUT the feature.
+        steps = [
+            (None, f"cargo test -p {package}")
+            for _member, package, _feature in modules
+        ]
+        uncovered = _uncovered_feature_gated_modules(steps)
+        self.assertEqual(
+            len(uncovered), len(modules),
+            "the checker missed a feature-gated module that no step enables")
+
+        # The same step list WITH the feature is covered.
+        covered_steps = [
+            (None, f"cargo test -p {package} --features {feature}")
+            for _member, package, feature in modules
+        ]
+        self.assertEqual(
+            _uncovered_feature_gated_modules(covered_steps), [],
+            "the checker did not recognise a step that enables the feature")
 
 
 if __name__ == "__main__":

@@ -115,6 +115,24 @@ jobs:
       - name: Cargo Test Workspace (Host Unit Tests)
         run: cargo test --workspace
 
+      # WHY this step exists: the signature envelope -- the versioned hybrid
+      # signature container, and the code that decides whether a DEVICE's
+      # policy is satisfied -- lives behind the `alloc` feature of
+      # `crates/interos-pqc`. No workspace member enables that feature (the
+      # kernel does, and the kernel is a separate build), so
+      # `cargo test --workspace` compiles the envelope module out entirely.
+      # The 19 envelope cases and the adversarial hybrid-policy case were
+      # therefore never run by CI, and the one part of the cryptographic
+      # surface the repository's post-quantum rule is about was the one part
+      # no gate looked at.
+      #
+      # The feature is named here rather than switched on globally on purpose:
+      # `alloc` must stay off by default so that the apps which link this
+      # crate through `interos-std` do not pull an allocator in through cargo's
+      # feature unification.
+      - name: Cargo Test Post-Quantum Signature Envelope (alloc feature)
+        run: cargo test -p interos-pqc --features alloc
+
       - name: Build Ring-3 System Services (Fault-Injection Mode)
         run: cargo build --manifest-path userspace/system-service/Cargo.toml --target x86_64-unknown-none --bins --features ci-fault-injection
 
