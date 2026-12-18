@@ -5,22 +5,31 @@
 //!
 //! Implements:
 //! - Multiprecision modular arithmetic for RSA (up to 4096-bit).
-//! - RSASSA-PKCS1-v1_5 verification with SHA-256.
+//! - RSASSA-PKCS1-v1_5 and RSASSA-PSS verification with SHA-256 or SHA-512.
 //! - NIST P-256 (secp256r1) elliptic curve arithmetic and ECDSA verification with SHA-256.
 //! - X.509 SubjectPublicKeyInfo (SPKI) ASN.1 DER parser.
 
 use alloc::vec::Vec;
 
+#[cfg(test)]
+std::thread_local! {
+    static RSA_MOD_POW_CALLS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_rsa_mod_pow_calls_for_test() {
+    RSA_MOD_POW_CALLS.with(|calls| calls.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn rsa_mod_pow_calls_for_test() -> usize {
+    RSA_MOD_POW_CALLS.with(|calls| calls.get())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParsedPublicKey {
-    Rsa {
-        n: Vec<u8>,
-        e: Vec<u8>,
-    },
-    EcdsaP256 {
-        x: [u8; 32],
-        y: [u8; 32],
-    },
+    Rsa { n: Vec<u8>, e: Vec<u8> },
+    EcdsaP256 { x: [u8; 32], y: [u8; 32] },
 }
 
 // -----------------------------------------------------------------------------
@@ -252,6 +261,8 @@ impl BigUint {
     }
 
     pub fn mod_pow(&self, exp: &Self, modulus: &Self) -> Option<Self> {
+        #[cfg(test)]
+        RSA_MOD_POW_CALLS.with(|calls| calls.set(calls.get() + 1));
         if modulus.is_zero() {
             return None;
         }
@@ -270,46 +281,163 @@ impl BigUint {
 }
 
 // -----------------------------------------------------------------------------
-// RSA PKCS#1 v1.5 Verification
+// RSA Verification
 // -----------------------------------------------------------------------------
+
+use sha2::{Digest, Sha256, Sha512};
+
+// WHY 4096 bits: this is the RSA ceiling the module documentation already
+// declares. Enforcing it bounds the bit-serial modular arithmetic instead of
+// allowing an attacker-controlled modulus to make Ring 0 or acrd do hours of work.
+pub(crate) const MAX_RSA_MODULUS_BITS: usize = 4096;
+// WHY 64 bits: mod_pow performs one squaring per exponent bit. This ceiling
+// bounds that loop while permitting real RSA public exponents other than 65537.
+pub(crate) const MAX_RSA_EXPONENT_BITS: usize = 64;
+// WHY 1024 bytes: a DER RSA SPKI at the 4096-bit ceiling is much smaller than
+// this, so ordinary keys fit while an oversized attacker-controlled DER walk is refused.
+pub(crate) const MAX_SPKI_DER_BYTES: usize = 1024;
+// WHY 64 KiB: ordinary APK signing certificates and their extensions fit, but
+// certificate parsing and SPKI extraction cannot be driven over an enormous DER value.
+pub(crate) const MAX_CERTIFICATE_DER_BYTES: usize = 64 * 1024;
+
+fn big_endian_bit_len(bytes: &[u8]) -> Option<usize> {
+    let (first_index, first) = bytes.iter().enumerate().find(|(_, byte)| **byte != 0)?;
+    let remaining_bits = 8 - first.leading_zeros() as usize;
+    (bytes.len() - first_index - 1)
+        .checked_mul(8)?
+        .checked_add(remaining_bits)
+}
+
+fn rsa_parameters_supported(n_bytes: &[u8], e_bytes: &[u8]) -> bool {
+    // WHY cap encoded lengths too: leading zero octets add no bits but would
+    // otherwise drive an unbounded BigUint allocation on direct verifier calls.
+    if n_bytes.len() > MAX_RSA_MODULUS_BITS / 8
+        || e_bytes.len() > MAX_RSA_EXPONENT_BITS / 8
+    {
+        return false;
+    }
+    let modulus_bits = big_endian_bit_len(n_bytes).unwrap_or(usize::MAX);
+    let exponent_bits = big_endian_bit_len(e_bytes).unwrap_or(usize::MAX);
+    if modulus_bits < 2
+        || modulus_bits > MAX_RSA_MODULUS_BITS
+        || exponent_bits > MAX_RSA_EXPONENT_BITS
+    {
+        return false;
+    }
+
+    exponent_is_odd_and_at_least_three(e_bytes)
+}
+
+fn exponent_is_odd_and_at_least_three(e_bytes: &[u8]) -> bool {
+    let Some(first_nonzero) = e_bytes.iter().position(|&byte| byte != 0) else {
+        return false;
+    };
+    let exponent = &e_bytes[first_nonzero..];
+    exponent.last().is_some_and(|last| last & 1 == 1)
+        && (exponent.len() > 1 || exponent[0] >= 3)
+}
+
+/// Hash functions used by the RSA signature schemes in the APK signing block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RsaHash {
+    Sha256,
+    Sha512,
+}
+
+impl RsaHash {
+    pub(crate) const fn digest_len(self) -> usize {
+        match self {
+            Self::Sha256 => 32,
+            Self::Sha512 => 64,
+        }
+    }
+
+    fn digest_info(self) -> &'static [u8; 19] {
+        match self {
+            Self::Sha256 => &SHA256_DIGEST_INFO,
+            Self::Sha512 => &SHA512_DIGEST_INFO,
+        }
+    }
+}
 
 /// SHA-256 DigestInfo prefix for PKCS#1 v1.5 signature padding.
 pub const SHA256_DIGEST_INFO: [u8; 19] = [
-    0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20,
+    0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05,
+    0x00, 0x04, 0x20,
 ];
 
-/// Verifies an RSASSA-PKCS1-v1_5 signature with SHA-256 digest over `signed_data_hash`.
-pub fn verify_rsa_pkcs1_v1_5(n_bytes: &[u8], e_bytes: &[u8], sig_bytes: &[u8], digest: &[u8]) -> bool {
-    if digest.len() != 32 || sig_bytes.is_empty() || n_bytes.is_empty() || e_bytes.is_empty() {
-        return false;
+/// SHA-512 DigestInfo prefix for PKCS#1 v1.5 signature padding.
+pub const SHA512_DIGEST_INFO: [u8; 19] = [
+    0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05,
+    0x00, 0x04, 0x40,
+];
+
+fn rsa_hash(hash: RsaHash, parts: &[&[u8]]) -> Vec<u8> {
+    match hash {
+        RsaHash::Sha256 => {
+            let mut hasher = Sha256::new();
+            for part in parts {
+                hasher.update(part);
+            }
+            hasher.finalize().to_vec()
+        }
+        RsaHash::Sha512 => {
+            let mut hasher = Sha512::new();
+            for part in parts {
+                hasher.update(part);
+            }
+            hasher.finalize().to_vec()
+        }
     }
-    let k = n_bytes.len();
-    if sig_bytes.len() != k || k < 64 {
-        return false;
+}
+
+/// Applies the public RSA operation and returns the modulus bit length and the
+/// full, modulus-width encoded message.
+fn rsa_encoded_message(
+    n_bytes: &[u8],
+    e_bytes: &[u8],
+    sig_bytes: &[u8],
+) -> Option<(usize, Vec<u8>)> {
+    if sig_bytes.is_empty()
+        || n_bytes.is_empty()
+        || e_bytes.is_empty()
+        || sig_bytes.len() != n_bytes.len()
+        || !rsa_parameters_supported(n_bytes, e_bytes)
+    {
+        return None;
     }
 
     let n = BigUint::from_be_bytes(n_bytes);
     let e = BigUint::from_be_bytes(e_bytes);
     let s = BigUint::from_be_bytes(sig_bytes);
-
-    if s.cmp_val(&n) != core::cmp::Ordering::Less {
-        return false;
+    if n.bit_len() < 2 || e.is_zero() || s.cmp_val(&n) != core::cmp::Ordering::Less {
+        return None;
     }
 
-    let m = match s.mod_pow(&e, &n) {
-        Some(m) => m,
+    let m = s.mod_pow(&e, &n)?;
+    Some((n.bit_len(), m.to_be_bytes(n_bytes.len())))
+}
+
+/// Verifies an RSASSA-PKCS1-v1_5 signature over an already computed digest.
+pub fn verify_rsa_pkcs1_v1_5_with_hash(
+    n_bytes: &[u8],
+    e_bytes: &[u8],
+    sig_bytes: &[u8],
+    digest: &[u8],
+    hash: RsaHash,
+) -> bool {
+    if digest.len() != hash.digest_len() {
+        return false;
+    }
+    let (_, em) = match rsa_encoded_message(n_bytes, e_bytes, sig_bytes) {
+        Some(value) => value,
         None => return false,
     };
+    let k = em.len();
 
-    let em = m.to_be_bytes(k);
-
-    // Format: 0x00 0x01 [0xFF; PS_LEN >= 8] 0x00 [DigestInfo 19 bytes] [32-byte hash]
-    if em[0] != 0x00 || em[1] != 0x01 {
-        return false;
-    }
-
-    let t_len = SHA256_DIGEST_INFO.len() + 32;
-    if k < t_len + 11 {
+    // Format: 0x00 0x01 [0xFF; PS_LEN >= 8] 0x00 DigestInfo digest.
+    let t_len = hash.digest_info().len() + hash.digest_len();
+    if k < 64 || k < t_len + 11 || em[0] != 0x00 || em[1] != 0x01 {
         return false;
     }
 
@@ -317,26 +445,91 @@ pub fn verify_rsa_pkcs1_v1_5(n_bytes: &[u8], e_bytes: &[u8], sig_bytes: &[u8], d
     while sep_idx < k && em[sep_idx] == 0xFF {
         sep_idx += 1;
     }
-
-    // Must have at least 8 bytes of 0xFF
     if sep_idx < 10 || sep_idx >= k || em[sep_idx] != 0x00 {
         return false;
     }
 
     let t = &em[sep_idx + 1..];
-    if t.len() != t_len {
+    t.len() == t_len
+        && &t[..hash.digest_info().len()] == hash.digest_info()
+        && &t[hash.digest_info().len()..] == digest
+}
+
+/// Verifies an RSASSA-PKCS1-v1_5 signature with a SHA-256 digest.
+pub fn verify_rsa_pkcs1_v1_5(
+    n_bytes: &[u8],
+    e_bytes: &[u8],
+    sig_bytes: &[u8],
+    digest: &[u8],
+) -> bool {
+    verify_rsa_pkcs1_v1_5_with_hash(n_bytes, e_bytes, sig_bytes, digest, RsaHash::Sha256)
+}
+
+/// Verifies an RSASSA-PSS signature using the APK-required salt length, which
+/// equals the digest length, and MGF1 with the same hash as the signature.
+pub fn verify_rsa_pss(
+    n_bytes: &[u8],
+    e_bytes: &[u8],
+    sig_bytes: &[u8],
+    digest: &[u8],
+    hash: RsaHash,
+) -> bool {
+    let h_len = hash.digest_len();
+    if digest.len() != h_len {
+        return false;
+    }
+    let (mod_bits, full_em) = match rsa_encoded_message(n_bytes, e_bytes, sig_bytes) {
+        Some(value) => value,
+        None => return false,
+    };
+
+    // RFC 8017 encodes PSS with emBits = modBits - 1. In particular, the
+    // unused high bits are checked rather than ignored, otherwise multiple
+    // encoded messages could represent the same signature.
+    let em_bits = mod_bits - 1;
+    let em_len = (em_bits + 7) / 8;
+    if em_len < h_len * 2 + 2 || full_em.len() < em_len {
+        return false;
+    }
+    let em_start = full_em.len() - em_len;
+    if full_em[..em_start].iter().any(|&byte| byte != 0) {
+        return false;
+    }
+    let em = &full_em[em_start..];
+    if em[em_len - 1] != 0xbc {
         return false;
     }
 
-    if &t[..SHA256_DIGEST_INFO.len()] != &SHA256_DIGEST_INFO {
+    let db_len = em_len - h_len - 1;
+    let (masked_db, rest) = em.split_at(db_len);
+    let h = &rest[..h_len];
+    let unused_bits = 8 * em_len - em_bits;
+    if unused_bits > 0 && masked_db[0] >> (8 - unused_bits) != 0 {
         return false;
     }
 
-    if &t[SHA256_DIGEST_INFO.len()..] != digest {
-        return false;
+    let mut db = masked_db.to_vec();
+    for (counter, chunk) in db.chunks_mut(h_len).enumerate() {
+        let counter = (counter as u32).to_be_bytes();
+        let mask = rsa_hash(hash, &[h, &counter]);
+        for (byte, mask_byte) in chunk.iter_mut().zip(mask.iter()) {
+            *byte ^= mask_byte;
+        }
+    }
+    if unused_bits > 0 {
+        db[0] &= 0xff >> unused_bits;
     }
 
-    true
+    // AOSP fixes sLen = hLen, leaving exactly one 0x01 separator between the
+    // zero padding and the salt. Accepting a variable salt length would verify
+    // a different scheme parameter set than the APK algorithm ID names.
+    let separator = db_len - h_len - 1;
+    if db[..separator].iter().any(|&byte| byte != 0) || db[separator] != 0x01 {
+        return false;
+    }
+    let salt = &db[separator + 1..];
+    let expected_h = rsa_hash(hash, &[&[0u8; 8], digest, salt]);
+    expected_h.as_slice() == h
 }
 
 // -----------------------------------------------------------------------------
@@ -500,7 +693,11 @@ impl JacobianPoint {
         let eight_gamma_sq = mod_mul(&BigUint::from_u64(8), &gamma_sq, p);
         let y3 = mod_sub(&y3_term1, &eight_gamma_sq, p);
 
-        Self { x: x3, y: y3, z: z3 }
+        Self {
+            x: x3,
+            y: y3,
+            z: z3,
+        }
     }
 
     // Mixed addition: Jacobian + Affine
@@ -551,7 +748,11 @@ impl JacobianPoint {
         // Z3 = Z1 * H
         let z3 = mod_mul(&self.z, &h, p);
 
-        Self { x: x3, y: y3, z: z3 }
+        Self {
+            x: x3,
+            y: y3,
+            z: z3,
+        }
     }
 }
 
@@ -571,7 +772,9 @@ fn point_mul(pt: &AffinePoint, scalar: &BigUint, p: &BigUint) -> AffinePoint {
 }
 
 fn point_add(p1: &AffinePoint, p2: &AffinePoint, p: &BigUint) -> AffinePoint {
-    JacobianPoint::from_affine(p1).add_affine(p2, p).to_affine(p)
+    JacobianPoint::from_affine(p1)
+        .add_affine(p2, p)
+        .to_affine(p)
 }
 
 /// Verifies an ECDSA signature (r, s) on NIST P-256 with SHA-256 digest.
@@ -582,7 +785,12 @@ pub fn verify_ecdsa_p256(
     sig_s: &[u8],
     digest: &[u8],
 ) -> bool {
-    if pub_x.len() != 32 || pub_y.len() != 32 || sig_r.is_empty() || sig_s.is_empty() || digest.len() != 32 {
+    if pub_x.len() != 32
+        || pub_y.len() != 32
+        || sig_r.is_empty()
+        || sig_s.is_empty()
+        || digest.len() != 32
+    {
         return false;
     }
 
@@ -653,12 +861,20 @@ pub fn verify_ecdsa_p256(
 }
 
 /// Signs a 32-byte digest using ECDSA P-256 with given private key and non-zero k. Returns (r, s).
-pub fn sign_ecdsa_p256(priv_d: &[u8; 32], k_bytes: &[u8; 32], digest: &[u8; 32]) -> Option<([u8; 32], [u8; 32])> {
+pub fn sign_ecdsa_p256(
+    priv_d: &[u8; 32],
+    k_bytes: &[u8; 32],
+    digest: &[u8; 32],
+) -> Option<([u8; 32], [u8; 32])> {
     let p = BigUint::from_be_bytes(&P256_P_BYTES);
     let n = BigUint::from_be_bytes(&P256_N_BYTES);
     let gx = BigUint::from_be_bytes(&P256_GX_BYTES);
     let gy = BigUint::from_be_bytes(&P256_GY_BYTES);
-    let g = AffinePoint { x: gx, y: gy, is_infinity: false };
+    let g = AffinePoint {
+        x: gx,
+        y: gy,
+        is_infinity: false,
+    };
 
     let d = BigUint::from_be_bytes(priv_d);
     let k = BigUint::from_be_bytes(k_bytes);
@@ -666,13 +882,17 @@ pub fn sign_ecdsa_p256(priv_d: &[u8; 32], k_bytes: &[u8; 32], digest: &[u8; 32])
 
     let r_pt = point_mul(&g, &k, &p);
     let r = r_pt.x.rem_val(&n)?;
-    if r.is_zero() { return None; }
+    if r.is_zero() {
+        return None;
+    }
 
     let e = BigUint::from_be_bytes(digest);
     let dr = mod_mul(&d, &r, &n);
     let e_plus_dr = mod_add(&e, &dr, &n);
     let s = mod_mul(&k_inv, &e_plus_dr, &n);
-    if s.is_zero() { return None; }
+    if s.is_zero() {
+        return None;
+    }
 
     let mut r_out = [0u8; 32];
     let mut s_out = [0u8; 32];
@@ -686,7 +906,11 @@ pub fn public_key_from_private_p256(priv_d: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
     let p = BigUint::from_be_bytes(&P256_P_BYTES);
     let gx = BigUint::from_be_bytes(&P256_GX_BYTES);
     let gy = BigUint::from_be_bytes(&P256_GY_BYTES);
-    let g = AffinePoint { x: gx, y: gy, is_infinity: false };
+    let g = AffinePoint {
+        x: gx,
+        y: gy,
+        is_infinity: false,
+    };
     let d = BigUint::from_be_bytes(priv_d);
     let q = point_mul(&g, &d, &p);
     let mut x_out = [0u8; 32];
@@ -695,7 +919,6 @@ pub fn public_key_from_private_p256(priv_d: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
     y_out.copy_from_slice(&q.y.to_be_bytes(32));
     (x_out, y_out)
 }
-
 
 // -----------------------------------------------------------------------------
 // SubjectPublicKeyInfo (SPKI) Parser
@@ -724,6 +947,9 @@ fn parse_der_len(bytes: &[u8]) -> Option<(usize, usize)> {
 
 /// Parses an X.509 SubjectPublicKeyInfo (SPKI) structure and extracts RSA or ECDSA P-256 parameters.
 pub fn parse_spki(spki_bytes: &[u8]) -> Option<ParsedPublicKey> {
+    if spki_bytes.len() > MAX_SPKI_DER_BYTES {
+        return None;
+    }
     // SubjectPublicKeyInfo ::= SEQUENCE { algorithm AlgorithmIdentifier, subjectPublicKey BIT STRING }
     let (spki_tag, spki_body, spki_total) = parse_der_element(spki_bytes)?;
     if spki_tag != 0x30 || spki_total != spki_bytes.len() {
@@ -793,6 +1019,9 @@ pub fn parse_spki(spki_bytes: &[u8]) -> Option<ParsedPublicKey> {
             }
         }
 
+        if !rsa_parameters_supported(mod_bytes, exp_bytes) {
+            return None;
+        }
         return Some(ParsedPublicKey::Rsa {
             n: mod_bytes.to_vec(),
             e: exp_bytes.to_vec(),
@@ -840,6 +1069,9 @@ pub fn parse_der_element(slice: &[u8]) -> Option<(u8, &[u8], usize)> {
 /// In RFC 5280, a Certificate is a SEQUENCE of TBSCertificate, signatureAlgorithm, signatureValue.
 /// Inside TBSCertificate, field 6 (or 5 if version \[0\] is absent) is SubjectPublicKeyInfo.
 pub fn extract_spki_from_certificate(cert_der: &[u8]) -> Option<&[u8]> {
+    if cert_der.len() > MAX_CERTIFICATE_DER_BYTES {
+        return None;
+    }
     let (tag, cert_body, _) = parse_der_element(cert_der)?;
     if tag != 0x30 {
         return None;
@@ -910,12 +1142,17 @@ pub fn extract_spki_from_certificate(cert_der: &[u8]) -> Option<&[u8]> {
 /// Used for deterministic APK signing block creation in test fixtures.
 pub fn build_test_certificate_der(spki: &[u8]) -> Vec<u8> {
     let serial = [0x02, 0x01, 0x01];
-    let sig_algo = [0x30, 0x0A, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02];
-    let name = [0x30, 0x0F, 0x31, 0x0D, 0x30, 0x0B, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0C, 0x04, b'T', b'e', b's', b't'];
+    let sig_algo = [
+        0x30, 0x0A, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02,
+    ];
+    let name = [
+        0x30, 0x0F, 0x31, 0x0D, 0x30, 0x0B, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0C, 0x04, b'T', b'e',
+        b's', b't',
+    ];
     let validity = [
-        0x30, 0x1E,
-        0x17, 0x0D, b'2', b'4', b'0', b'1', b'0', b'1', b'0', b'0', b'0', b'0', b'0', b'0', b'Z',
-        0x17, 0x0D, b'3', b'4', b'0', b'1', b'0', b'1', b'0', b'0', b'0', b'0', b'0', b'0', b'Z',
+        0x30, 0x1E, 0x17, 0x0D, b'2', b'4', b'0', b'1', b'0', b'1', b'0', b'0', b'0', b'0', b'0',
+        b'0', b'Z', 0x17, 0x0D, b'3', b'4', b'0', b'1', b'0', b'1', b'0', b'0', b'0', b'0', b'0',
+        b'0', b'Z',
     ];
 
     let mut tbs_body = Vec::new();
@@ -968,8 +1205,6 @@ fn append_der_len(buf: &mut Vec<u8>, len: usize) {
     }
 }
 
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -997,8 +1232,9 @@ mod tests {
         let gx = P256_GX_BYTES;
         let gy = P256_GY_BYTES;
         let d_bytes = [
-            0xc9, 0xaf, 0xa9, 0xd8, 0x45, 0xba, 0x75, 0x16, 0x6b, 0x5c, 0x21, 0x36, 0x2a, 0x37, 0x77, 0x52,
-            0x19, 0xf2, 0x84, 0xf7, 0x1e, 0x07, 0x1f, 0x10, 0x18, 0x7f, 0x33, 0xe4, 0x7c, 0x78, 0xe1, 0xcd,
+            0xc9, 0xaf, 0xa9, 0xd8, 0x45, 0xba, 0x75, 0x16, 0x6b, 0x5c, 0x21, 0x36, 0x2a, 0x37,
+            0x77, 0x52, 0x19, 0xf2, 0x84, 0xf7, 0x1e, 0x07, 0x1f, 0x10, 0x18, 0x7f, 0x33, 0xe4,
+            0x7c, 0x78, 0xe1, 0xcd,
         ];
         let p = BigUint::from_be_bytes(&P256_P_BYTES);
         let d = BigUint::from_be_bytes(&d_bytes);
@@ -1013,14 +1249,16 @@ mod tests {
 
         // Digest
         let digest = [
-            0xdc, 0xbd, 0x85, 0x16, 0xf3, 0x3e, 0x36, 0x14, 0xe4, 0x40, 0xe9, 0x68, 0xa5, 0xf0, 0x42, 0x97,
-            0x7f, 0x43, 0x31, 0x4a, 0x37, 0x6b, 0x9b, 0x18, 0x24, 0x43, 0x4d, 0x05, 0x14, 0x53, 0x57, 0x34,
+            0xdc, 0xbd, 0x85, 0x16, 0xf3, 0x3e, 0x36, 0x14, 0xe4, 0x40, 0xe9, 0x68, 0xa5, 0xf0,
+            0x42, 0x97, 0x7f, 0x43, 0x31, 0x4a, 0x37, 0x6b, 0x9b, 0x18, 0x24, 0x43, 0x4d, 0x05,
+            0x14, 0x53, 0x57, 0x34,
         ];
 
         // Random k for signing
         let k_bytes = [
-            0xae, 0xa0, 0xf3, 0x60, 0x82, 0x88, 0x76, 0x3c, 0xfb, 0x81, 0x26, 0x65, 0x43, 0x10, 0xe5, 0xb5,
-            0x5b, 0x45, 0x57, 0x55, 0x18, 0x97, 0x44, 0x62, 0xad, 0x18, 0x56, 0x60, 0xcb, 0x73, 0xc9, 0xac,
+            0xae, 0xa0, 0xf3, 0x60, 0x82, 0x88, 0x76, 0x3c, 0xfb, 0x81, 0x26, 0x65, 0x43, 0x10,
+            0xe5, 0xb5, 0x5b, 0x45, 0x57, 0x55, 0x18, 0x97, 0x44, 0x62, 0xad, 0x18, 0x56, 0x60,
+            0xcb, 0x73, 0xc9, 0xac,
         ];
         let k = BigUint::from_be_bytes(&k_bytes);
         let n = BigUint::from_be_bytes(&P256_N_BYTES);
@@ -1047,7 +1285,13 @@ mod tests {
         // Tampered digest must fail
         let mut tampered_digest = digest;
         tampered_digest[0] ^= 0x01;
-        assert!(!verify_ecdsa_p256(&qx, &qy, &r_bytes, &s_bytes, &tampered_digest));
+        assert!(!verify_ecdsa_p256(
+            &qx,
+            &qy,
+            &r_bytes,
+            &s_bytes,
+            &tampered_digest
+        ));
     }
 
     #[test]
@@ -1069,8 +1313,8 @@ mod tests {
     fn parse_spki_validates_der_bounds_and_ec_curve_oid() {
         // Valid EC P-256 SPKI
         let mut valid_ec = alloc::vec![
-            0x30, 0x59, 0x30, 0x13,
-            0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, // ecPublicKey
+            0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02,
+            0x01, // ecPublicKey
             0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, // P-256
             0x03, 0x42, 0x00, 0x04,
         ];
@@ -1084,9 +1328,8 @@ mod tests {
         // EC SPKI with P-384 curve OID (06 05 2b 81 04 00 22) must be rejected even if
         // P-256 OID bytes are appended outside the AlgorithmIdentifier
         let mut wrong_curve = alloc::vec![
-            0x30, 0x56, 0x30, 0x10,
-            0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
-            0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22, // secp384r1
+            0x30, 0x56, 0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06,
+            0x05, 0x2b, 0x81, 0x04, 0x00, 0x22, // secp384r1
             0x03, 0x42, 0x00, 0x04,
         ];
         wrong_curve.extend_from_slice(&[0x11u8; 32]);
@@ -1095,11 +1338,9 @@ mod tests {
 
         // Valid RSA SPKI with NULL AlgorithmIdentifier params
         let valid_rsa = [
-            0x30, 0x1c, 0x30, 0x0d,
-            0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01,
-            0x05, 0x00,
-            0x03, 0x0b, 0x00,
-            0x30, 0x08, 0x02, 0x02, 0x00, 0xab, 0x02, 0x02, 0x01, 0x01,
+            0x30, 0x1c, 0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01,
+            0x01, 0x05, 0x00, 0x03, 0x0b, 0x00, 0x30, 0x08, 0x02, 0x02, 0x00, 0xab, 0x02, 0x02,
+            0x01, 0x01,
         ];
         assert_eq!(
             parse_spki(&valid_rsa),
@@ -1111,11 +1352,8 @@ mod tests {
 
         // Truncated RSA modulus length must return None without panicking
         let truncated_rsa = [
-            0x30, 0x18, 0x30, 0x0d,
-            0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01,
-            0x05, 0x00,
-            0x03, 0x07, 0x00,
-            0x30, 0x04, 0x02, 0x20, 0xaa, 0xbb,
+            0x30, 0x18, 0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01,
+            0x01, 0x05, 0x00, 0x03, 0x07, 0x00, 0x30, 0x04, 0x02, 0x20, 0xaa, 0xbb,
         ];
         assert!(parse_spki(&truncated_rsa).is_none());
     }

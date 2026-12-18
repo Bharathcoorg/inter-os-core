@@ -14,7 +14,7 @@
 //!     * 0x42726577 (VERITY_PADDING_BLOCK_ID - AOSP fs-verity 4096-byte alignment padding)
 //! - Multi-chunk 1 MiB Merkle-tree content digest verification (0xa5 chunk, 0x5a root)
 //! - Genuine cryptographic signature verification over signed_data using public key
-//!   extracted from X.509 SPKI (RSASSA-PKCS1-v1_5 & ECDSA P-256)
+//!   extracted from X.509 SPKI (RSA PKCS#1 v1.5, RSA-PSS, and ECDSA P-256)
 //! - Separate APK Signature Scheme v4 (.idsig) fs-verity tree verification
 //!
 //! Enforces Zone 4 security invariants:
@@ -22,10 +22,13 @@
 //! - Bounds-checked integer arithmetic on all offset calculations.
 //! - Strict rejection of overlapping, misaligned, or untrusted signing blocks.
 
-use alloc::vec::Vec;
-use sha2::{Digest, Sha256};
 use super::apk::ApkError;
-use super::crypto::{parse_spki, verify_ecdsa_p256, verify_rsa_pkcs1_v1_5, ParsedPublicKey};
+use super::crypto::{
+    parse_spki, verify_ecdsa_p256, verify_rsa_pkcs1_v1_5, verify_rsa_pkcs1_v1_5_with_hash,
+    verify_rsa_pss, ParsedPublicKey, RsaHash, MAX_CERTIFICATE_DER_BYTES, MAX_SPKI_DER_BYTES,
+};
+use alloc::vec::Vec;
+use sha2::{Digest, Sha256, Sha512};
 
 /// Magic footer constant for the APK Signing Block (16 bytes).
 pub const APK_SIG_BLOCK_MAGIC: &[u8; 16] = b"APK Sig Block 42";
@@ -57,6 +60,121 @@ pub const SIG_ALGO_ECDSA_WITH_SHA512: u32 = 0x0202;
 /// DSA:
 pub const SIG_ALGO_DSA_WITH_SHA256: u32 = 0x0301;
 
+/// Ed25519 (not currently implemented by this crate's SPKI parser or verifier).
+pub const SIG_ALGO_ED25519: u32 = 0x0203;
+
+/// Algorithms the platform's default APK policy permits the verifier to select.
+/// Inclusion here is not a claim of implementation: unsupported entries produce
+/// `UnsupportedSignatureAlgorithm` when no permitted, implemented signature can
+/// be verified, rather than being mislabeled as a bad signature.
+pub const DEFAULT_APK_SIGNATURE_ALGORITHMS: [u32; 8] = [
+    SIG_ALGO_RSA_PSS_WITH_SHA256,
+    SIG_ALGO_RSA_PSS_WITH_SHA512,
+    SIG_ALGO_RSA_PKCS1_V1_5_WITH_SHA256,
+    SIG_ALGO_RSA_PKCS1_V1_5_WITH_SHA512,
+    SIG_ALGO_ECDSA_WITH_SHA256,
+    SIG_ALGO_ECDSA_WITH_SHA512,
+    SIG_ALGO_DSA_WITH_SHA256,
+    SIG_ALGO_ED25519,
+];
+
+/// The device's algorithm policy for APK v2/v3 signers.
+///
+/// WHY THIS IS AN ARGUMENT INSTEAD OF A PARSER CONSTANT: the artifact names
+/// algorithms, but only the platform decides which of them may admit the APK.
+/// The `.rapp` envelope policy in `interos-pqc` cannot be reused without adding
+/// a dependency and translating between unrelated algorithm and container
+/// formats, so this crate exposes the same required/allowed rule as a small
+/// APK-specific value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApkSignaturePolicy<'a> {
+    required_algorithms: &'a [u32],
+    allowed_algorithms: &'a [u32],
+    report_unrecognized_as_unsupported: bool,
+}
+
+impl<'a> ApkSignaturePolicy<'a> {
+    /// Builds a policy from algorithms that must verify for every signer and
+    /// algorithms the verifier may select. An empty required set accepts any
+    /// one allowed, implemented signature per signer.
+    pub const fn new(required_algorithms: &'a [u32], allowed_algorithms: &'a [u32]) -> Self {
+        Self {
+            required_algorithms,
+            allowed_algorithms,
+            report_unrecognized_as_unsupported: false,
+        }
+    }
+
+    /// The platform default: any one implemented AOSP algorithm per signer.
+    pub const fn platform_default() -> Self {
+        Self {
+            required_algorithms: &[],
+            allowed_algorithms: &DEFAULT_APK_SIGNATURE_ALGORITHMS,
+            report_unrecognized_as_unsupported: true,
+        }
+    }
+
+    pub const fn required_algorithms(&self) -> &'a [u32] {
+        self.required_algorithms
+    }
+
+    pub const fn allowed_algorithms(&self) -> &'a [u32] {
+        self.allowed_algorithms
+    }
+
+    fn allows(&self, algorithm: u32) -> bool {
+        self.allowed_algorithms.contains(&algorithm)
+            || (self.report_unrecognized_as_unsupported && content_digest_len(algorithm).is_none())
+    }
+
+    fn validate(&self) -> Result<(), ApkError> {
+        if self.allowed_algorithms.is_empty()
+            || self
+                .required_algorithms
+                .iter()
+                .any(|algorithm| !self.allows(*algorithm))
+        {
+            return Err(ApkError::InvalidSignature);
+        }
+        // A required algorithm is never replaced by a different valid one.
+        // Refusing an unimplemented requirement before verification prevents a
+        // classical-only fallback when the device demanded something stronger.
+        if self
+            .required_algorithms
+            .iter()
+            .any(|algorithm| !is_implemented_algorithm(*algorithm))
+        {
+            return Err(ApkError::UnsupportedSignatureAlgorithm);
+        }
+        Ok(())
+    }
+}
+
+fn is_implemented_algorithm(algorithm: u32) -> bool {
+    matches!(
+        algorithm,
+        SIG_ALGO_RSA_PSS_WITH_SHA256
+            | SIG_ALGO_RSA_PSS_WITH_SHA512
+            | SIG_ALGO_RSA_PKCS1_V1_5_WITH_SHA256
+            | SIG_ALGO_RSA_PKCS1_V1_5_WITH_SHA512
+            | SIG_ALGO_ECDSA_WITH_SHA256
+    )
+}
+
+fn content_digest_len(algorithm: u32) -> Option<usize> {
+    match algorithm {
+        SIG_ALGO_RSA_PSS_WITH_SHA256
+        | SIG_ALGO_RSA_PKCS1_V1_5_WITH_SHA256
+        | SIG_ALGO_ECDSA_WITH_SHA256
+        | SIG_ALGO_DSA_WITH_SHA256
+        | SIG_ALGO_ED25519 => Some(32),
+        SIG_ALGO_RSA_PSS_WITH_SHA512
+        | SIG_ALGO_RSA_PKCS1_V1_5_WITH_SHA512
+        | SIG_ALGO_ECDSA_WITH_SHA512 => Some(64),
+        _ => None,
+    }
+}
+
 /// Chunk size for APK content digest calculation (1 MiB).
 pub const CONTENT_DIGEST_CHUNK_SIZE: usize = 1024 * 1024;
 
@@ -69,13 +187,47 @@ pub enum ApkSignatureScheme {
     V4,
 }
 
+/// APK content digests for the two hash widths used by AOSP signature IDs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApkContentDigests {
+    pub sha256: [u8; 32],
+    pub sha512: Option<[u8; 64]>,
+}
+
+impl ApkContentDigests {
+    pub const fn new(sha256: [u8; 32], sha512: [u8; 64]) -> Self {
+        Self {
+            sha256,
+            sha512: Some(sha512),
+        }
+    }
+
+    /// Constructs expectations for the legacy SHA-256-only payload entry point.
+    pub const fn sha256_only(sha256: [u8; 32]) -> Self {
+        Self {
+            sha256,
+            sha512: None,
+        }
+    }
+
+    fn for_algorithm(&self, algorithm: u32) -> Option<&[u8]> {
+        match content_digest_len(algorithm) {
+            Some(32) => Some(&self.sha256),
+            Some(64) => self.sha512.as_ref().map(|digest| digest.as_slice()),
+            _ => None,
+        }
+    }
+}
+
 /// Verified APK cryptographic signer metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApkSigningDetails {
     pub scheme: ApkSignatureScheme,
     pub signers_count: usize,
     pub primary_cert_fingerprint: [u8; 32],
-    pub content_digest: [u8; 32],
+    /// The digest selected by the verified algorithm: 32 bytes for SHA-256 and
+    /// 64 bytes for SHA-512.
+    pub content_digest: Vec<u8>,
     pub algorithm_id: u32,
     pub signing_block_offset: usize,
     pub signing_block_size: usize,
@@ -273,20 +425,31 @@ pub fn parse_signing_block_pairs<'a>(
     Ok(pairs)
 }
 
-/// Computes the AOSP 1 MiB chunked Merkle-tree content digest of an APK.
+/// Computes the AOSP 1 MiB chunked content digest of an APK with SHA-256.
 pub fn compute_apk_content_digest(
     apk_bytes: &[u8],
     bounds: &SigningBlockBounds,
 ) -> Result<[u8; 32], ApkError> {
-    let mut chunk_hashes = Vec::new();
+    Ok(compute_apk_content_digests(apk_bytes, bounds)?.sha256)
+}
+
+/// Computes both AOSP content-digest widths in one pass over the APK sections.
+/// SHA-512 algorithm IDs authenticate a 64-byte content digest, so reusing the
+/// SHA-256 root for them would verify the wrong signed value.
+pub fn compute_apk_content_digests(
+    apk_bytes: &[u8],
+    bounds: &SigningBlockBounds,
+) -> Result<ApkContentDigests, ApkError> {
+    let mut sha256_chunks = Vec::new();
+    let mut sha512_chunks = Vec::new();
 
     // Section 1: Pre-Signing Block (0..bounds.start_offset)
     let sec1 = &apk_bytes[..bounds.start_offset];
-    hash_section_chunks(sec1, &mut chunk_hashes);
+    hash_section_chunks(sec1, &mut sha256_chunks, &mut sha512_chunks);
 
     // Section 2: Central Directory (bounds.central_dir_offset..bounds.eocd_offset)
     let sec2 = &apk_bytes[bounds.central_dir_offset..bounds.eocd_offset];
-    hash_section_chunks(sec2, &mut chunk_hashes);
+    hash_section_chunks(sec2, &mut sha256_chunks, &mut sha512_chunks);
 
     // Section 3: EOCD with modified Central Directory offset
     let mut modified_eocd = apk_bytes[bounds.eocd_offset..].to_vec();
@@ -295,44 +458,80 @@ pub fn compute_apk_content_digest(
     }
     let new_cd_offset = (bounds.start_offset as u32).to_le_bytes();
     modified_eocd[16..20].copy_from_slice(&new_cd_offset);
-    hash_section_chunks(&modified_eocd, &mut chunk_hashes);
+    hash_section_chunks(&modified_eocd, &mut sha256_chunks, &mut sha512_chunks);
 
-    // Final Root Digest: 0x5a prefix + concatenation of all chunk hashes
-    let mut root_hasher = Sha256::new();
-    root_hasher.update(&[0x5a]);
-    let chunk_count = (chunk_hashes.len() / 32) as u32;
-    root_hasher.update(&chunk_count.to_le_bytes());
-    root_hasher.update(&chunk_hashes);
+    let mut sha256_root = Sha256::new();
+    sha256_root.update(&[0x5a]);
+    sha256_root.update(&((sha256_chunks.len() / 32) as u32).to_le_bytes());
+    sha256_root.update(&sha256_chunks);
+    let mut sha256 = [0u8; 32];
+    sha256.copy_from_slice(&sha256_root.finalize());
 
-    let result = root_hasher.finalize();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&result);
-    Ok(out)
+    let mut sha512_root = Sha512::new();
+    sha512_root.update(&[0x5a]);
+    sha512_root.update(&((sha512_chunks.len() / 64) as u32).to_le_bytes());
+    sha512_root.update(&sha512_chunks);
+    let mut sha512 = [0u8; 64];
+    sha512.copy_from_slice(&sha512_root.finalize());
+
+    Ok(ApkContentDigests::new(sha256, sha512))
 }
 
-fn hash_section_chunks(section: &[u8], chunk_hashes: &mut Vec<u8>) {
+fn hash_section_chunks(section: &[u8], sha256_chunks: &mut Vec<u8>, sha512_chunks: &mut Vec<u8>) {
     let mut offset = 0;
     while offset < section.len() {
         let chunk_len = core::cmp::min(CONTENT_DIGEST_CHUNK_SIZE, section.len() - offset);
         let chunk = &section[offset..offset + chunk_len];
 
-        let mut hasher = Sha256::new();
-        hasher.update(&[0xa5]);
-        hasher.update(&(chunk.len() as u32).to_le_bytes());
-        hasher.update(chunk);
-        let hash = hasher.finalize();
-        chunk_hashes.extend_from_slice(&hash);
+        let mut sha256 = Sha256::new();
+        sha256.update(&[0xa5]);
+        sha256.update(&(chunk.len() as u32).to_le_bytes());
+        sha256.update(chunk);
+        sha256_chunks.extend_from_slice(&sha256.finalize());
+
+        let mut sha512 = Sha512::new();
+        sha512.update(&[0xa5]);
+        sha512.update(&(chunk.len() as u32).to_le_bytes());
+        sha512.update(chunk);
+        sha512_chunks.extend_from_slice(&sha512.finalize());
 
         offset += chunk_len;
     }
 }
 
-/// Parses and cryptographically verifies an APK Signature Scheme v2 or v3 payload.
+/// Parses and verifies a SHA-256 v2/v3 payload using the platform-default
+/// SHA-256 algorithms. New callers that admit SHA-512 or enforce a device
+/// policy should use [`parse_and_verify_v2_or_v3_payload_with_policy`].
 pub fn parse_and_verify_v2_or_v3_payload(
     payload: &[u8],
     scheme: ApkSignatureScheme,
     expected_content_digest: &[u8; 32],
 ) -> Result<(u32, [u8; 32], [u8; 32], usize), ApkError> {
+    const SHA256_ALGORITHMS: [u32; 3] = [
+        SIG_ALGO_RSA_PSS_WITH_SHA256,
+        SIG_ALGO_RSA_PKCS1_V1_5_WITH_SHA256,
+        SIG_ALGO_ECDSA_WITH_SHA256,
+    ];
+    let (algorithm, digest, certificate, signers) = parse_and_verify_v2_or_v3_payload_with_policy(
+        payload,
+        scheme,
+        &ApkContentDigests::sha256_only(*expected_content_digest),
+        &ApkSignaturePolicy::new(&[], &SHA256_ALGORITHMS),
+    )?;
+    let digest: [u8; 32] = digest.try_into().map_err(|_| ApkError::InvalidSignature)?;
+    Ok((algorithm, digest, certificate, signers))
+}
+
+/// Parses and cryptographically verifies an APK Signature Scheme v2 or v3
+/// payload under the supplied device policy. Every required algorithm must
+/// verify for every signer; a valid alternative never satisfies a requirement.
+pub fn parse_and_verify_v2_or_v3_payload_with_policy(
+    payload: &[u8],
+    scheme: ApkSignatureScheme,
+    expected_content_digests: &ApkContentDigests,
+    policy: &ApkSignaturePolicy<'_>,
+) -> Result<(u32, Vec<u8>, [u8; 32], usize), ApkError> {
+    policy.validate()?;
     if scheme == ApkSignatureScheme::V4 || payload.len() < 8 {
         return Err(ApkError::InvalidSignature);
     }
@@ -397,13 +596,19 @@ pub fn parse_and_verify_v2_or_v3_payload(
             }
             let algo = read_u32_le_bounded(payload, &mut cursor, entry_end)?;
             let digest_len = read_u32_le_bounded(payload, &mut cursor, entry_end)? as usize;
-            if digest_len != 32 || cursor.checked_add(digest_len) != Some(entry_end) {
+            // WHY unknown IDs accept both AOSP widths: this build cannot know
+            // a future algorithm's digest width, so 32- and 64-byte entries
+            // must reach the unsupported-algorithm classifier. Other widths
+            // are structurally invalid rather than an unsupported hash choice.
+            let digest_width_is_valid = content_digest_len(algo)
+                .map(|expected| expected == digest_len)
+                .unwrap_or(digest_len == 32 || digest_len == 64);
+            if cursor.checked_add(digest_len) != Some(entry_end) || !digest_width_is_valid {
                 return Err(ApkError::InvalidSignature);
             }
-            let mut d = [0u8; 32];
-            d.copy_from_slice(&payload[cursor..entry_end]);
+            let digest = payload[cursor..entry_end].to_vec();
             cursor = entry_end;
-            declared_digests.push((algo, d));
+            declared_digests.push((algo, digest));
         }
 
         // Certificates sequence
@@ -419,6 +624,9 @@ pub fn parse_and_verify_v2_or_v3_payload(
         let mut first_cert_fp = None;
         while cursor < certs_end {
             let cert_len = read_u32_le_bounded(payload, &mut cursor, certs_end)? as usize;
+            if cert_len > MAX_CERTIFICATE_DER_BYTES {
+                return Err(ApkError::InvalidSignature);
+            }
             let cert_end = cursor
                 .checked_add(cert_len)
                 .ok_or(ApkError::InvalidSignature)?;
@@ -503,6 +711,9 @@ pub fn parse_and_verify_v2_or_v3_payload(
 
         // 3. Public Key bytes (SubjectPublicKeyInfo) must consume Signer exactly
         let pubkey_len = read_u32_le_bounded(payload, &mut cursor, signer_end)? as usize;
+        if pubkey_len > MAX_SPKI_DER_BYTES {
+            return Err(ApkError::InvalidSignature);
+        }
         let pubkey_end = cursor
             .checked_add(pubkey_len)
             .ok_or(ApkError::InvalidSignature)?;
@@ -524,45 +735,85 @@ pub fn parse_and_verify_v2_or_v3_payload(
             return Err(ApkError::InvalidSignature);
         }
 
-        // Parse public key from SPKI
-        let parsed_pk = parse_spki(spki_bytes).ok_or(ApkError::InvalidSignature)?;
+        // If every permitted signature names an unimplemented scheme, report
+        // that fact before SPKI parsing can turn a DSA or P-521 key into the
+        // same error as tampering. A mixture still gets a chance to verify its
+        // implemented entries, as AOSP's algorithm-selection rules require.
+        let has_implemented_signature = signatures.iter().any(|(algorithm, _)| {
+            policy.allows(*algorithm) && is_implemented_algorithm(*algorithm)
+        });
+        if !has_implemented_signature {
+            if signatures
+                .iter()
+                .any(|(algorithm, _)| policy.allows(*algorithm))
+            {
+                return Err(ApkError::UnsupportedSignatureAlgorithm);
+            }
+            return Err(ApkError::InvalidSignature);
+        }
 
-        // Find signature matching supported algorithms:
-        // Prioritize RSASSA-PKCS1-v1_5 (0x0103) or ECDSA P-256 (0x0201)
-        let mut verified_this_signer = false;
-        let signed_data_hash = Sha256::digest(signed_data_bytes);
+        let parsed_pk = parse_spki(spki_bytes).ok_or(ApkError::InvalidSignature)?;
+        let signed_data_sha256 = Sha256::digest(signed_data_bytes);
+        let signed_data_sha512 = Sha512::digest(signed_data_bytes);
+        let mut verified_algorithms = Vec::new();
 
         for &(algo, sig_bytes) in &signatures {
-            // Check matching declared content digest
+            if !policy.allows(algo) || !is_implemented_algorithm(algo) {
+                continue;
+            }
             let declared_content_digest = match declared_digests.iter().find(|(a, _)| *a == algo) {
-                Some((_, d)) => *d,
+                Some((_, digest)) => digest,
                 None => continue,
             };
-
-            // Digest must match actual APK content digest
-            if &declared_content_digest != expected_content_digest {
-                return Err(ApkError::InvalidSignature);
+            // WHY each of these candidates is skipped: a missing expectation,
+            // a content-digest mismatch, or a dummy signature cannot establish
+            // this candidate's content binding, but must not hide another
+            // candidate that can. If none succeeds, the post-loop policy check
+            // still refuses the signer with InvalidSignature.
+            let Some(expected_content_digest) = expected_content_digests.for_algorithm(algo)
+            else {
+                continue;
+            };
+            if declared_content_digest.as_slice() != expected_content_digest {
+                continue;
             }
 
-            // Reject dummy signatures
             if sig_bytes.iter().all(|&b| b == 0x7A || b == 0x00) {
-                return Err(ApkError::InvalidSignature);
+                continue;
             }
 
             let valid = match (algo, &parsed_pk) {
+                (SIG_ALGO_RSA_PSS_WITH_SHA256, ParsedPublicKey::Rsa { n, e }) => {
+                    verify_rsa_pss(n, e, sig_bytes, &signed_data_sha256, RsaHash::Sha256)
+                }
+                (SIG_ALGO_RSA_PSS_WITH_SHA512, ParsedPublicKey::Rsa { n, e }) => {
+                    verify_rsa_pss(n, e, sig_bytes, &signed_data_sha512, RsaHash::Sha512)
+                }
                 (SIG_ALGO_RSA_PKCS1_V1_5_WITH_SHA256, ParsedPublicKey::Rsa { n, e }) => {
-                    verify_rsa_pkcs1_v1_5(n, e, sig_bytes, &signed_data_hash)
+                    verify_rsa_pkcs1_v1_5(n, e, sig_bytes, &signed_data_sha256)
+                }
+                (SIG_ALGO_RSA_PKCS1_V1_5_WITH_SHA512, ParsedPublicKey::Rsa { n, e }) => {
+                    verify_rsa_pkcs1_v1_5_with_hash(
+                        n,
+                        e,
+                        sig_bytes,
+                        &signed_data_sha512,
+                        RsaHash::Sha512,
+                    )
                 }
                 (SIG_ALGO_ECDSA_WITH_SHA256, ParsedPublicKey::EcdsaP256 { x, y }) => {
                     // Raw 64-byte signature: r (32) || s (32)
                     if sig_bytes.len() == 64 {
-                        verify_ecdsa_p256(x, y, &sig_bytes[..32], &sig_bytes[32..], &signed_data_hash)
+                        verify_ecdsa_p256(
+                            x,
+                            y,
+                            &sig_bytes[..32],
+                            &sig_bytes[32..],
+                            &signed_data_sha256,
+                        )
                     } else {
                         false
                     }
-                }
-                (0x0203, _) => {
-                    return Err(ApkError::UnsupportedSignatureAlgorithm);
                 }
                 _ => false,
             };
@@ -570,15 +821,26 @@ pub fn parse_and_verify_v2_or_v3_payload(
             if valid {
                 if chosen_algo.is_none() {
                     chosen_algo = Some(algo);
-                    verified_content_digest = Some(declared_content_digest);
+                    verified_content_digest = Some(declared_content_digest.clone());
                     verified_cert_fp = first_cert_fp;
                 }
-                verified_this_signer = true;
-                break;
+                verified_algorithms.push(algo);
+                if policy
+                    .required_algorithms
+                    .iter()
+                    .all(|required| verified_algorithms.contains(required))
+                {
+                    break;
+                }
             }
         }
 
-        if !verified_this_signer {
+        if verified_algorithms.is_empty()
+            || policy
+                .required_algorithms
+                .iter()
+                .any(|required| !verified_algorithms.contains(required))
+        {
             return Err(ApkError::InvalidSignature);
         }
     }
@@ -613,8 +875,17 @@ fn read_u32_le_bounded(bytes: &[u8], cursor: &mut usize, limit: usize) -> Result
     Ok(val)
 }
 
-/// Fully verifies the APK Signing Block of an APK.
+/// Fully verifies the APK Signing Block of an APK under the platform-default
+/// algorithm policy.
 pub fn verify_apk_signing_block(apk_bytes: &[u8]) -> Result<ApkSigningDetails, ApkError> {
+    verify_apk_signing_block_with_policy(apk_bytes, &ApkSignaturePolicy::platform_default())
+}
+
+/// Fully verifies an APK under the device-supplied signature policy.
+pub fn verify_apk_signing_block_with_policy(
+    apk_bytes: &[u8],
+    policy: &ApkSignaturePolicy<'_>,
+) -> Result<ApkSigningDetails, ApkError> {
     let bounds = find_apk_signing_block(apk_bytes)?;
     let pairs = parse_signing_block_pairs(apk_bytes, &bounds)?;
 
@@ -658,14 +929,11 @@ pub fn verify_apk_signing_block(apk_bytes: &[u8]) -> Result<ApkSigningDetails, A
         return Err(ApkError::InvalidSignature);
     };
 
-    // Compute expected content digest
-    let actual_digest = compute_apk_content_digest(apk_bytes, &bounds)?;
-
-    // Cryptographically verify signatures and digests
+    let actual_digests = compute_apk_content_digests(apk_bytes, &bounds)?;
     let (algo, declared_digest, cert_fp, signers_count) =
-        parse_and_verify_v2_or_v3_payload(payload, scheme, &actual_digest)?;
+        parse_and_verify_v2_or_v3_payload_with_policy(payload, scheme, &actual_digests, policy)?;
 
-    if declared_digest != actual_digest {
+    if actual_digests.for_algorithm(algo) != Some(declared_digest.as_slice()) {
         return Err(ApkError::InvalidSignature);
     }
 
@@ -673,7 +941,7 @@ pub fn verify_apk_signing_block(apk_bytes: &[u8]) -> Result<ApkSigningDetails, A
         scheme,
         signers_count,
         primary_cert_fingerprint: cert_fp,
-        content_digest: actual_digest,
+        content_digest: declared_digest,
         algorithm_id: algo,
         signing_block_offset: bounds.start_offset,
         signing_block_size: bounds.size,
@@ -731,9 +999,7 @@ pub fn verify_v4_signature(apk_bytes: &[u8], idsig_bytes: &[u8]) -> Result<V4Sig
     let salt_end = cursor
         .checked_add(salt_len)
         .ok_or(ApkError::InvalidSignature)?;
-    let root_end = salt_end
-        .checked_add(32)
-        .ok_or(ApkError::InvalidSignature)?;
+    let root_end = salt_end.checked_add(32).ok_or(ApkError::InvalidSignature)?;
     if root_end > idsig_bytes.len() {
         return Err(ApkError::InvalidSignature);
     }
@@ -827,7 +1093,6 @@ pub fn verify_v4_signature_bound(
     Ok(v4)
 }
 
-
 /// Deterministic ECDSA P-256 test key pair
 pub const TEST_ECDSA_PRIVKEY: [u8; 32] = [
     0xc9, 0xaf, 0xa9, 0xd8, 0x45, 0xba, 0x75, 0x16, 0x6b, 0x5c, 0x21, 0x36, 0x2a, 0x37, 0x77, 0x52,
@@ -849,7 +1114,8 @@ pub fn create_test_v2_signing_block(
     use super::crypto::{public_key_from_private_p256, sign_ecdsa_p256};
 
     let algo_id = SIG_ALGO_ECDSA_WITH_SHA256;
-    let is_primary_test_cert = certificate == b"INTEROS_ACR_DETERMINISTIC_TEST_SIGNER_CERTIFICATE_V2";
+    let is_primary_test_cert =
+        certificate == b"INTEROS_ACR_DETERMINISTIC_TEST_SIGNER_CERTIFICATE_V2";
     let (priv_key, (pub_x, pub_y)) = if !is_primary_test_cert && !certificate.starts_with(&[0x30]) {
         let mut alt_key = TEST_ECDSA_PRIVKEY;
         for (i, b) in certificate.iter().enumerate() {
@@ -858,14 +1124,17 @@ pub fn create_test_v2_signing_block(
         let pt = public_key_from_private_p256(&alt_key);
         (alt_key, pt)
     } else {
-        (TEST_ECDSA_PRIVKEY, public_key_from_private_p256(&TEST_ECDSA_PRIVKEY))
+        (
+            TEST_ECDSA_PRIVKEY,
+            public_key_from_private_p256(&TEST_ECDSA_PRIVKEY),
+        )
     };
 
     // Build SPKI: 30 59 30 13 06 07 2a 86 48 ce 3d 02 01 06 08 2a 86 48 ce 3d 03 01 07 03 42 00 04 || x || y
     let mut spki = Vec::new();
     let ec_spki_header = [
-        0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
-        0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04,
+        0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08,
+        0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04,
     ];
     spki.extend_from_slice(&ec_spki_header);
     spki.extend_from_slice(&pub_x);
@@ -968,7 +1237,6 @@ pub fn create_test_v2_signing_block(
     block
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -980,7 +1248,8 @@ mod tests {
             return;
         }
         let data = std::fs::read(apk_path).expect("read fossify apk");
-        let details = verify_apk_signing_block(&data).expect("fossify RSA verification must succeed");
+        let details =
+            verify_apk_signing_block(&data).expect("fossify RSA verification must succeed");
         assert_eq!(details.scheme, ApkSignatureScheme::V2);
         assert_eq!(details.algorithm_id, SIG_ALGO_RSA_PKCS1_V1_5_WITH_SHA256);
         assert_eq!(details.signers_count, 1);
@@ -1023,7 +1292,9 @@ mod tests {
 
     #[test]
     fn test_certificate_spki_binding_forgery_fails_closed() {
-        use crate::crypto::{public_key_from_private_p256, sign_ecdsa_p256, build_test_certificate_der};
+        use crate::crypto::{
+            build_test_certificate_der, public_key_from_private_p256, sign_ecdsa_p256,
+        };
 
         let algo_id = SIG_ALGO_ECDSA_WITH_SHA256;
         let (pub_x, pub_y) = public_key_from_private_p256(&TEST_ECDSA_PRIVKEY);
@@ -1031,8 +1302,8 @@ mod tests {
         // Legitimate SPKI from key pair A
         let mut spki_a = Vec::new();
         let ec_spki_header = [
-            0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
-            0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04,
+            0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06,
+            0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04,
         ];
         spki_a.extend_from_slice(&ec_spki_header);
         spki_a.extend_from_slice(&pub_x);
@@ -1103,7 +1374,8 @@ mod tests {
         v2_payload.extend_from_slice(&signers);
 
         // MUST be rejected because victim_cert's embedded SPKI != attacker_spki in field 3!
-        let result = parse_and_verify_v2_or_v3_payload(&v2_payload, ApkSignatureScheme::V2, &content_digest);
+        let result =
+            parse_and_verify_v2_or_v3_payload(&v2_payload, ApkSignatureScheme::V2, &content_digest);
         assert_eq!(result.err(), Some(ApkError::InvalidSignature));
     }
 
@@ -1111,8 +1383,8 @@ mod tests {
         use crate::crypto::public_key_from_private_p256;
         let (pub_x, pub_y) = public_key_from_private_p256(priv_key);
         let ec_spki_header = [
-            0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
-            0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04,
+            0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06,
+            0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04,
         ];
         let mut spki = Vec::new();
         spki.extend_from_slice(&ec_spki_header);
@@ -1121,7 +1393,11 @@ mod tests {
         spki
     }
 
-    fn build_signed_signer(priv_key: &[u8; 32], content_digest: &[u8; 32], v3_sdk: Option<(u32, u32)>) -> (Vec<u8>, [u8; 32]) {
+    fn build_signed_signer(
+        priv_key: &[u8; 32],
+        content_digest: &[u8; 32],
+        v3_sdk: Option<(u32, u32)>,
+    ) -> (Vec<u8>, [u8; 32]) {
         use crate::crypto::{build_test_certificate_der, sign_ecdsa_p256};
 
         let algo_id = SIG_ALGO_ECDSA_WITH_SHA256;
@@ -1191,6 +1467,808 @@ mod tests {
         payload
     }
 
+    // This private key is deterministic test material, not a device trust key.
+    // Fixtures perform the private RSA operation with this crate's BigUint so
+    // verification does not depend on a host TLS library or an external signer.
+    const TEST_RSA_N_HEX: &str = concat!(
+        "bed8537d0c54126284cfcf97a4db8d7d27d419f8e9a7184c422d0f4a4d96bd46",
+        "ebc157582417212a8c59096b7be86a358f196e8ad0be87bd81698d2c2b0d5966",
+        "81349cf88f9e1f00cfedbb566579132ff8ec7b9deb0b37c2aefa31b037d91389",
+        "ef21f358416a78c1f32f6d7eae1bb1bc0b37ae5bee91e1c139003a7c5e3b07f2",
+        "34a36c3c94f5bb408858cb437ad97fd2bc252b8cc12fe6cff26577f9d1daacb8",
+        "9b3f1c8cfa9ef699abb937b621fc498e21415d7d06e694c9ea89ed194dbd0d20",
+        "6b429463a6417226c329dddb0eff2bc73c4f94df9445c61df0b092e607bc8e63",
+        "faa042e0c36b7a2c175420327a01a9b4a9fa278a46e2a5e6d8bf3a48015c959f"
+    );
+    const TEST_RSA_D_HEX: &str = concat!(
+        "3e8564248d4b65927cec0f98205c04e8418a0cd02ccb9efc2c99d26e8728a0ed",
+        "81029ff8b22a19a574c11e82e5dee81c8fbac72a16e4b45772f3ff59bee8eaa6",
+        "d821426373b95b72caab9939de98619ecfafb977acaeca1faf6f2ba40d47c24c",
+        "e7d8797e2a40153b84cdbed3477aaf29698b5e45a3cc8ae6e023a10569617162",
+        "68e1d740168a955bc4405de009cb1af79c9a6a4fcbbf4b87ef52810798d4db95",
+        "8e837c2456f4fc2728988c7b5e2d3f955bf59c864a06ad145ff8a90f861dda3a",
+        "578282f03c36185226e63b15ddb987800cc99c4304413ad3257200c0df1ba517",
+        "6b0af5914217ae87fe723d1fd99cbedec3c8f0fdaa876338148134b00f343cf1"
+    );
+
+    // Independently generated 4096-bit test vector; not a device trust key.
+    const TEST_RSA_4096_N_HEX: &str = concat!(
+        "b3d0dc6bb72538cd8d45e2407d5501a7147a2972e3dfed9b43b57f9018a943dca9c85a1f76eabc6847926a2f3749c7de",
+        "809134563a78bb1b185e9696ec3e3bcecdbd41da950e995e69cdd4c714a687c88dd149bd0c5841998d7dba740ea0a0d9",
+        "32dac451e34c343bd72c5ccfc34ec4410ee0f7b283e1afafb737c04475be4398346adfb2543237170da45ba806e1e5f5",
+        "7f64a48bdc82acf701f0255b88f004905477986375bd6abc85950e7a1def5e7a1f89da2fa6947e19650c8c1d2beb6c14",
+        "d7c0e26866f5d9ddf38a2d271c70dbe1a0a4cde662ecebe0587d4ea7ba9f77f32c9800cc51d4beb43b92166d4040f796",
+        "05ac65feee2a6ac282405a2630623a82f458809b5685acc749d371e4b0da81340a572f4280b4c5d4277e952e2561ebe5",
+        "a0ef46f29cb689e017d4d8b42cfa9c2425c091a57b26fad34855880a6a612fc74af15fa2d8d2af5400723f3288ed4cab",
+        "d8e7e9eb2d2bfdf6f52fe8426147fc5eaed6f72964b6a66d35a8c8104b3833785fc22feab8d50987f153ff33e1749d40",
+        "4b48d7135f7410ec9a1f4a4a6f3b730c6653003417efbc093758592df6a07bbb42daf846527542b2a9a59ff22204586b",
+        "de90852a4b70bdd67db9f5fbedc9055fcdf060032540ba1bced7d6d2af2db4fcca734478ce797cf4ed19460670dbac40",
+        "905fa723e2bb93384832eec781b1803ab795a80decd1bb02b14a92c7bd51a2fb"
+    );
+    const TEST_RSA_4096_DIGEST_HEX: &str =
+        "313c1577db8226d5e3a5ccc19c69dc291898624d9d6816caec77e5ceaae236f4";
+    const TEST_RSA_4096_PKCS_HEX: &str = concat!(
+        "a64aa4b65a6b6983253f64b468da8be8a6205cbfc08ad5e3902a68d3dda2c1a21401346d1f077233949be5985d04f137",
+        "81cbb027c9a398a89c213584d0a4deacc9bbec2ca28f5e750a1c7b9c1c0bbd565cad8ffb442c98b7df48b401c1f2889a",
+        "1d352cae5a796b0fc97b88aa90a589f3d50d7aa192286674d3fd5d4c80186df3c4a45afa2c64ea97847d6782620c64b6",
+        "948ed558dcbbcc3e94ea21fe24e7c0b8b6061960823794ef0ee87797c5def5e017ec86622d787d4899f8b9f7e4537efc",
+        "c9d2ee5fb5a64ffb6b24063f1cc2597779a7de77b53cfb027e8fc45545795c71b77434fb459aa44ed3c6700d56398eb5",
+        "d5be4d06501ba120452bad35abd37cf035e36554dda6478cda7e5c5e312d66c928679ae4c4e0f4b52b489825393ffc9e",
+        "9ebd77033c12f733e261956deabaf279c3abdf3aa83990129629de751af2ec1e5b13a28ec657c60e89248d8f13d06ec9",
+        "494cef8434feb191fab703c0f8b19f0518d3438d19825ce1f1454befac2f5c6f7419a5c180fb8cb1921befa5aea0cc99",
+        "8a2c80ecda19e50a179af2bff8519592c9a762e209a1deb3f1687555bf6561f0fe56d901e708c61736b52c838adcd51c",
+        "9d3c28f216841de505973362ba70c13acbc1f29db0c3bd176ed016af10bdbeaf6193668ae9bf62ba2aca0b6075664c61",
+        "c95bf8c7847671cd3d22b4b51ca9b8cfd4bb01b1d92aee33dad575e5f36a5063"
+    );
+    const TEST_RSA_4096_PSS_HEX: &str = concat!(
+        "00e2680f500c98e2c2bd9cbb8e86397c1d2dbae8848fd715e6650ebf244ca58fe35ced1bb6f61ce2c5006fe76e5cc4dc",
+        "3e42309161cd03de22092b3900e83f0a9b8059946a6254d2003fd9ad59ba7f5f40f077e82241d3939b527d3be4dbc2de",
+        "0f56a990a81a566256124a7b6ac511a344d194637c9af46b92cdb9ebe29e5afe440e26236e3af64e04a5b5e953c09c96",
+        "55b341f7922db7b58e9b38f769385229ef4a4842ca7b234b1eaa736af18d4564a3726304fb7e284b533a17d8ac41c4d7",
+        "81a729cbeb481301460d2052a5d048ca89e87b068820a94b155e260c9066c0c246239855217e906a75a6c6b66c35e8c1",
+        "711a4222dd727a904f9e2c096af9515fb19c4af6dbae8c33983b7e17fc63b0c6e16e8a787a6e501db1e8edfbc0529995",
+        "0c3cad7653e2a1df04f5526443ce4c2f93711009cb963bc9988ba9ce2a838d18b7a22eafda928f3d23a202056abee14c",
+        "d905fc046355645cf491571526ab5b91fa599dae9a19253c91a9bba2df2d645e3c65923031cc18ed322d3c36de458952",
+        "a1f2c09f10c09ffcd724cce0536e0fbaed66a0efb1a2c2f9308cde8b156d1c46d41980a259b88256cb00cce1772882b2",
+        "1f3e3f010e285c0aa2fef5262cbf7bc5566bba882d3f1b3dee3bd2b522c3b7a1c9ee40c1cb1727826b927a84854c6d7f",
+        "8a359b33cf93b3aadd3f7122433606ff259ed01fc2eb68086c1169e39f2885a9"
+    );
+
+    fn test_hex_bytes(hex: &str) -> Vec<u8> {
+        assert_eq!(hex.len() % 2, 0);
+        hex.as_bytes()
+            .chunks(2)
+            .map(|pair| {
+                let digit = |byte: u8| match byte {
+                    b'0'..=b'9' => byte - b'0',
+                    b'a'..=b'f' => byte - b'a' + 10,
+                    _ => panic!("invalid test hex"),
+                };
+                (digit(pair[0]) << 4) | digit(pair[1])
+            })
+            .collect()
+    }
+
+    fn test_rsa_key() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        (
+            test_hex_bytes(TEST_RSA_N_HEX),
+            alloc::vec![0x01, 0x00, 0x01],
+            test_hex_bytes(TEST_RSA_D_HEX),
+        )
+    }
+
+    fn test_rsa_hash(hash: RsaHash, parts: &[&[u8]]) -> Vec<u8> {
+        match hash {
+            RsaHash::Sha256 => {
+                let mut hasher = Sha256::new();
+                for part in parts {
+                    hasher.update(part);
+                }
+                hasher.finalize().to_vec()
+            }
+            RsaHash::Sha512 => {
+                let mut hasher = Sha512::new();
+                for part in parts {
+                    hasher.update(part);
+                }
+                hasher.finalize().to_vec()
+            }
+        }
+    }
+
+    fn test_rsa_private_operation(encoded_message: &[u8]) -> Vec<u8> {
+        use crate::crypto::BigUint;
+        let (n, _, d) = test_rsa_key();
+        let modulus = BigUint::from_be_bytes(&n);
+        let message = BigUint::from_be_bytes(encoded_message);
+        assert!(message.cmp_val(&modulus) == core::cmp::Ordering::Less);
+        message
+            .mod_pow(&BigUint::from_be_bytes(&d), &modulus)
+            .expect("test RSA private operation")
+            .to_be_bytes(n.len())
+    }
+
+    fn test_mgf1(hash: RsaHash, seed: &[u8], output_len: usize) -> Vec<u8> {
+        let mut output = Vec::with_capacity(output_len);
+        let mut counter = 0u32;
+        while output.len() < output_len {
+            let mask = test_rsa_hash(hash, &[seed, &counter.to_be_bytes()]);
+            output.extend_from_slice(&mask);
+            counter += 1;
+        }
+        output.truncate(output_len);
+        output
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum TestPssMutation {
+        None,
+        Trailer,
+        ZeroPadding,
+        Separator,
+        Salt,
+        UnusedHighBit,
+    }
+
+    fn test_rsa_pss_signature(digest: &[u8], hash: RsaHash) -> Vec<u8> {
+        test_rsa_pss_signature_with_mutation(digest, hash, TestPssMutation::None)
+    }
+
+    fn test_rsa_pss_signature_with_mutation(
+        digest: &[u8],
+        hash: RsaHash,
+        mutation: TestPssMutation,
+    ) -> Vec<u8> {
+        use crate::crypto::BigUint;
+        let (n, _, _) = test_rsa_key();
+        let h_len = hash.digest_len();
+        let salt = alloc::vec![0x5au8; h_len];
+        let h = test_rsa_hash(hash, &[&[0u8; 8], digest, &salt]);
+        let em_bits = BigUint::from_be_bytes(&n).bit_len() - 1;
+        let em_len = (em_bits + 7) / 8;
+        let db_len = em_len - h_len - 1;
+        let separator = db_len - h_len - 1;
+        let mut db = alloc::vec![0u8; db_len];
+        db[separator] = 0x01;
+        db[separator + 1..].copy_from_slice(&salt);
+        match mutation {
+            TestPssMutation::ZeroPadding => db[0] = 0x01,
+            TestPssMutation::Separator => db[separator] = 0x02,
+            TestPssMutation::Salt => db[separator + 1] ^= 0x01,
+            _ => {}
+        }
+        let mask = test_mgf1(hash, &h, db_len);
+        for (byte, mask_byte) in db.iter_mut().zip(mask.iter()) {
+            *byte ^= mask_byte;
+        }
+        let unused_bits = 8 * em_len - em_bits;
+        if unused_bits > 0 {
+            db[0] &= 0xff >> unused_bits;
+        }
+        if matches!(mutation, TestPssMutation::UnusedHighBit) {
+            assert!(unused_bits > 0);
+            db[0] = 0x80;
+        }
+        let mut encoded = db;
+        encoded.extend_from_slice(&h);
+        encoded.push(if matches!(mutation, TestPssMutation::Trailer) {
+            0xbd
+        } else {
+            0xbc
+        });
+        test_rsa_private_operation(&encoded)
+    }
+
+    fn test_rsa_pkcs1_signature(digest: &[u8], hash: RsaHash) -> Vec<u8> {
+        use crate::crypto::{SHA256_DIGEST_INFO, SHA512_DIGEST_INFO};
+        let (n, _, _) = test_rsa_key();
+        let prefix = match hash {
+            RsaHash::Sha256 => &SHA256_DIGEST_INFO,
+            RsaHash::Sha512 => &SHA512_DIGEST_INFO,
+        };
+        let padding_len = n.len() - 3 - prefix.len() - digest.len();
+        let mut encoded = alloc::vec![0x00, 0x01];
+        encoded.resize(encoded.len() + padding_len, 0xff);
+        encoded.push(0x00);
+        encoded.extend_from_slice(prefix);
+        encoded.extend_from_slice(digest);
+        test_rsa_private_operation(&encoded)
+    }
+
+    fn test_rsa_signature(algorithm: u32, signed_data: &[u8]) -> Vec<u8> {
+        match algorithm {
+            SIG_ALGO_RSA_PSS_WITH_SHA256 => {
+                test_rsa_pss_signature(&Sha256::digest(signed_data), RsaHash::Sha256)
+            }
+            SIG_ALGO_RSA_PSS_WITH_SHA512 => {
+                test_rsa_pss_signature(&Sha512::digest(signed_data), RsaHash::Sha512)
+            }
+            SIG_ALGO_RSA_PKCS1_V1_5_WITH_SHA256 => {
+                test_rsa_pkcs1_signature(&Sha256::digest(signed_data), RsaHash::Sha256)
+            }
+            SIG_ALGO_RSA_PKCS1_V1_5_WITH_SHA512 => {
+                test_rsa_pkcs1_signature(&Sha512::digest(signed_data), RsaHash::Sha512)
+            }
+            _ => alloc::vec![0x51; 32],
+        }
+    }
+
+    fn test_der_element(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = alloc::vec![tag];
+        assert!(body.len() <= u16::MAX as usize);
+        if body.len() < 0x80 {
+            out.push(body.len() as u8);
+        } else {
+            out.extend_from_slice(&[0x82, (body.len() >> 8) as u8, body.len() as u8]);
+        }
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn test_rsa_spki_with_parameters(n: &[u8], e: &[u8]) -> Vec<u8> {
+        let mut n_integer = alloc::vec![0x00];
+        n_integer.extend_from_slice(&n);
+        let mut rsa_key_body = test_der_element(0x02, &n_integer);
+        rsa_key_body.extend_from_slice(&test_der_element(0x02, &e));
+        let rsa_key = test_der_element(0x30, &rsa_key_body);
+        let algorithm = [
+            0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05,
+            0x00,
+        ];
+        let mut bit_string_body = alloc::vec![0x00];
+        bit_string_body.extend_from_slice(&rsa_key);
+        let mut spki_body = algorithm.to_vec();
+        spki_body.extend_from_slice(&test_der_element(0x03, &bit_string_body));
+        test_der_element(0x30, &spki_body)
+    }
+
+    fn test_rsa_spki() -> Vec<u8> {
+        let (n, e, _) = test_rsa_key();
+        test_rsa_spki_with_parameters(&n, &e)
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum TestDummySignature {
+        Empty,
+        AllDummy,
+    }
+
+    #[derive(Default, Clone, Copy)]
+    enum TestDigestMutation {
+        #[default]
+        None,
+        One(u32),
+        All,
+    }
+
+    impl TestDigestMutation {
+        fn applies_to(self, algorithm: u32) -> bool {
+            match self {
+                Self::None => false,
+                Self::One(mutated) => mutated == algorithm,
+                Self::All => true,
+            }
+        }
+    }
+
+    #[derive(Default, Clone, Copy)]
+    struct TestPayloadOptions {
+        dummy_signature: Option<(u32, TestDummySignature)>,
+        digest_mutation: TestDigestMutation,
+        digest_len_override: Option<(u32, usize)>,
+    }
+
+    fn build_rsa_payload(
+        algorithms: &[u32],
+        expected: &ApkContentDigests,
+    ) -> (Vec<u8>, Vec<(u32, Vec<u8>)>) {
+        build_rsa_payload_with_options(algorithms, expected, TestPayloadOptions::default())
+    }
+
+    fn build_rsa_payload_with_options(
+        algorithms: &[u32],
+        expected: &ApkContentDigests,
+        options: TestPayloadOptions,
+    ) -> (Vec<u8>, Vec<(u32, Vec<u8>)>) {
+        use crate::crypto::build_test_certificate_der;
+        let spki = test_rsa_spki();
+        let certificate = build_test_certificate_der(&spki);
+        let mut digests = Vec::new();
+        for &algorithm in algorithms {
+            let mut digest = if content_digest_len(algorithm) == Some(64) {
+                expected
+                    .sha512
+                    .as_ref()
+                    .expect("SHA-512 test digest")
+                    .to_vec()
+            } else {
+                expected.sha256.to_vec()
+            };
+            if let Some((override_algorithm, digest_len)) = options.digest_len_override {
+                if override_algorithm == algorithm {
+                    digest.resize(digest_len, 0x24);
+                }
+            }
+            if options.digest_mutation.applies_to(algorithm) {
+                digest[0] ^= 0x01;
+            }
+            digests.extend_from_slice(&((8 + digest.len()) as u32).to_le_bytes());
+            digests.extend_from_slice(&algorithm.to_le_bytes());
+            digests.extend_from_slice(&(digest.len() as u32).to_le_bytes());
+            digests.extend_from_slice(&digest);
+        }
+        let mut certificates = Vec::new();
+        certificates.extend_from_slice(&(certificate.len() as u32).to_le_bytes());
+        certificates.extend_from_slice(&certificate);
+        let mut signed_data = Vec::new();
+        signed_data.extend_from_slice(&(digests.len() as u32).to_le_bytes());
+        signed_data.extend_from_slice(&digests);
+        signed_data.extend_from_slice(&(certificates.len() as u32).to_le_bytes());
+        signed_data.extend_from_slice(&certificates);
+        signed_data.extend_from_slice(&0u32.to_le_bytes());
+
+        let mut signature_entries = Vec::new();
+        let mut signatures = Vec::new();
+        for &algorithm in algorithms {
+            let signature = match options.dummy_signature {
+                Some((dummy_algorithm, TestDummySignature::Empty))
+                    if dummy_algorithm == algorithm =>
+                {
+                    Vec::new()
+                }
+                Some((dummy_algorithm, TestDummySignature::AllDummy))
+                    if dummy_algorithm == algorithm =>
+                {
+                    alloc::vec![0x7a; 32]
+                }
+                _ => test_rsa_signature(algorithm, &signed_data),
+            };
+            signature_entries.extend_from_slice(&((8 + signature.len()) as u32).to_le_bytes());
+            signature_entries.extend_from_slice(&algorithm.to_le_bytes());
+            signature_entries.extend_from_slice(&(signature.len() as u32).to_le_bytes());
+            signature_entries.extend_from_slice(&signature);
+            signatures.push((algorithm, signature));
+        }
+        let mut signer = Vec::new();
+        signer.extend_from_slice(&(signed_data.len() as u32).to_le_bytes());
+        signer.extend_from_slice(&signed_data);
+        signer.extend_from_slice(&(signature_entries.len() as u32).to_le_bytes());
+        signer.extend_from_slice(&signature_entries);
+        signer.extend_from_slice(&(spki.len() as u32).to_le_bytes());
+        signer.extend_from_slice(&spki);
+        (wrap_signers_payload(&[&signer]), signatures)
+    }
+
+    fn flip_payload_signature(payload: &mut [u8], signature: &[u8]) {
+        let offset = payload
+            .windows(signature.len())
+            .position(|window| window == signature)
+            .expect("fixture signature must occur in payload");
+        payload[offset] ^= 0x01;
+    }
+
+    #[test]
+    fn signing_rsa_algorithms_verify_and_tampering_fails() {
+        let expected = ApkContentDigests::new([0x42; 32], [0x24; 64]);
+        for algorithm in [
+            SIG_ALGO_RSA_PSS_WITH_SHA256,
+            SIG_ALGO_RSA_PSS_WITH_SHA512,
+            SIG_ALGO_RSA_PKCS1_V1_5_WITH_SHA256,
+            SIG_ALGO_RSA_PKCS1_V1_5_WITH_SHA512,
+        ] {
+            let (payload, signatures) = build_rsa_payload(&[algorithm], &expected);
+            let (verified, digest, _, _) = parse_and_verify_v2_or_v3_payload_with_policy(
+                &payload,
+                ApkSignatureScheme::V2,
+                &expected,
+                &ApkSignaturePolicy::platform_default(),
+            )
+            .expect("valid RSA signature must verify");
+            assert_eq!(verified, algorithm);
+            assert_eq!(
+                digest.as_slice(),
+                expected.for_algorithm(algorithm).unwrap()
+            );
+
+            let mut tampered = payload;
+            flip_payload_signature(&mut tampered, &signatures[0].1);
+            assert_eq!(
+                parse_and_verify_v2_or_v3_payload_with_policy(
+                    &tampered,
+                    ApkSignatureScheme::V2,
+                    &expected,
+                    &ApkSignaturePolicy::platform_default(),
+                )
+                .unwrap_err(),
+                ApkError::InvalidSignature,
+                "a damaged {algorithm:#x} signature is invalid, not unsupported"
+            );
+        }
+    }
+
+    #[test]
+    fn signing_rsa_pss_rejects_noncanonical_encoded_messages() {
+        let (n, e, _) = test_rsa_key();
+        for (hash, digest) in [
+            (RsaHash::Sha256, Sha256::digest(b"pss-sha256").to_vec()),
+            (RsaHash::Sha512, Sha512::digest(b"pss-sha512").to_vec()),
+        ] {
+            let valid = test_rsa_pss_signature(&digest, hash);
+            assert!(verify_rsa_pss(&n, &e, &valid, &digest, hash));
+            for mutation in [
+                TestPssMutation::Trailer,
+                TestPssMutation::ZeroPadding,
+                TestPssMutation::Separator,
+                TestPssMutation::Salt,
+                TestPssMutation::UnusedHighBit,
+            ] {
+                let signature = test_rsa_pss_signature_with_mutation(&digest, hash, mutation);
+                assert!(
+                    !verify_rsa_pss(&n, &e, &signature, &digest, hash),
+                    "a malformed PSS encoding must not verify merely because its RSA exponentiation is valid"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rsa_spki_enforces_operand_limits_and_public_exponent() {
+        let n_4096 = test_hex_bytes(TEST_RSA_4096_N_HEX);
+        assert_eq!(n_4096.len(), 512);
+        assert!(parse_spki(&test_rsa_spki_with_parameters(&n_4096, &[0x01, 0x00, 0x01])).is_some());
+
+        for modulus_len in [513, 8192] {
+            let oversized_modulus = alloc::vec![0x80; modulus_len];
+            assert!(
+                parse_spki(&test_rsa_spki_with_parameters(
+                    &oversized_modulus,
+                    &[0x01, 0x00, 0x01]
+                ))
+                .is_none(),
+                "a {modulus_len}-byte RSA modulus must be refused"
+            );
+        }
+        for invalid_exponent in [
+            alloc::vec![0x01; 9],
+            alloc::vec![0x01],
+            alloc::vec![0x02],
+            alloc::vec![0x01, 0x00, 0x00],
+        ] {
+            assert!(
+                parse_spki(&test_rsa_spki_with_parameters(&n_4096, &invalid_exponent)).is_none(),
+                "invalid RSA public exponent must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn rsa_verifiers_reject_oversized_operands_before_mod_pow() {
+        use crate::crypto::{reset_rsa_mod_pow_calls_for_test, rsa_mod_pow_calls_for_test};
+
+        let n = alloc::vec![0x80; 513];
+        let e = [0x03];
+        let signature = alloc::vec![0x01; 513];
+        let digest = [0x42; 32];
+        let start = std::time::Instant::now();
+
+        reset_rsa_mod_pow_calls_for_test();
+        assert!(!verify_rsa_pkcs1_v1_5(&n, &e, &signature, &digest));
+        let pkcs_calls = rsa_mod_pow_calls_for_test();
+        reset_rsa_mod_pow_calls_for_test();
+        assert!(!verify_rsa_pss(
+            &n,
+            &e,
+            &signature,
+            &digest,
+            RsaHash::Sha256
+        ));
+        let pss_calls = rsa_mod_pow_calls_for_test();
+
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "oversized operands must be rejected promptly"
+        );
+        assert_eq!(
+            (pkcs_calls, pss_calls),
+            (0, 0),
+            "oversized operands must be rejected before modular exponentiation"
+        );
+    }
+
+    #[test]
+    fn rsa_4096_bit_pkcs1_and_pss_vectors_verify() {
+        let n = test_hex_bytes(TEST_RSA_4096_N_HEX);
+        let digest = test_hex_bytes(TEST_RSA_4096_DIGEST_HEX);
+        let pkcs = test_hex_bytes(TEST_RSA_4096_PKCS_HEX);
+        let pss = test_hex_bytes(TEST_RSA_4096_PSS_HEX);
+        let e = [0x01, 0x00, 0x01];
+        assert!(verify_rsa_pkcs1_v1_5(&n, &e, &pkcs, &digest));
+        assert!(verify_rsa_pss(&n, &e, &pss, &digest, RsaHash::Sha256));
+    }
+
+    #[test]
+    fn signing_unsupported_algorithms_are_distinguishable_from_tampering() {
+        let expected = ApkContentDigests::new([0x42; 32], [0x24; 64]);
+        for algorithm in [
+            SIG_ALGO_ECDSA_WITH_SHA512,
+            SIG_ALGO_DSA_WITH_SHA256,
+            SIG_ALGO_ED25519,
+            0xdeadbeef,
+        ] {
+            let (payload, _) = build_rsa_payload(&[algorithm], &expected);
+            assert_eq!(
+                parse_and_verify_v2_or_v3_payload_with_policy(
+                    &payload,
+                    ApkSignatureScheme::V2,
+                    &expected,
+                    &ApkSignaturePolicy::platform_default(),
+                )
+                .unwrap_err(),
+                ApkError::UnsupportedSignatureAlgorithm,
+                "unimplemented algorithm {algorithm:#x} must not look like tampering"
+            );
+        }
+    }
+
+    #[test]
+    fn signing_device_policy_verifies_requirements_without_fallback() {
+        let expected = ApkContentDigests::new([0x42; 32], [0x24; 64]);
+        let required = [
+            SIG_ALGO_RSA_PSS_WITH_SHA256,
+            SIG_ALGO_RSA_PKCS1_V1_5_WITH_SHA512,
+        ];
+        let (payload, signatures) = build_rsa_payload(&required, &expected);
+        let policy = ApkSignaturePolicy::new(&required, &DEFAULT_APK_SIGNATURE_ALGORITHMS);
+        parse_and_verify_v2_or_v3_payload_with_policy(
+            &payload,
+            ApkSignatureScheme::V2,
+            &expected,
+            &policy,
+        )
+        .expect("both device-required signatures must verify");
+
+        let mut tampered = payload.clone();
+        flip_payload_signature(&mut tampered, &signatures[1].1);
+        assert_eq!(
+            parse_and_verify_v2_or_v3_payload_with_policy(
+                &tampered,
+                ApkSignatureScheme::V2,
+                &expected,
+                &policy,
+            )
+            .unwrap_err(),
+            ApkError::InvalidSignature,
+            "one valid required algorithm cannot hide damage to another"
+        );
+
+        let (pkcs_only, _) = build_rsa_payload(&[SIG_ALGO_RSA_PKCS1_V1_5_WITH_SHA256], &expected);
+        let pss_required = [SIG_ALGO_RSA_PSS_WITH_SHA256];
+        assert_eq!(
+            parse_and_verify_v2_or_v3_payload_with_policy(
+                &pkcs_only,
+                ApkSignatureScheme::V2,
+                &expected,
+                &ApkSignaturePolicy::new(&pss_required, &DEFAULT_APK_SIGNATURE_ALGORITHMS),
+            )
+            .unwrap_err(),
+            ApkError::InvalidSignature,
+            "a different valid algorithm is not a substitute for the required one"
+        );
+
+        let unsupported_required = [SIG_ALGO_ECDSA_WITH_SHA512];
+        assert_eq!(
+            parse_and_verify_v2_or_v3_payload_with_policy(
+                &payload,
+                ApkSignatureScheme::V2,
+                &expected,
+                &ApkSignaturePolicy::new(&unsupported_required, &DEFAULT_APK_SIGNATURE_ALGORITHMS),
+            )
+            .unwrap_err(),
+            ApkError::UnsupportedSignatureAlgorithm,
+            "an unimplemented device requirement refuses the artifact up front"
+        );
+    }
+
+    #[test]
+    fn signing_candidate_dummy_does_not_hide_valid_signature() {
+        let expected = ApkContentDigests::new([0x42; 32], [0x24; 64]);
+        for dummy in [TestDummySignature::Empty, TestDummySignature::AllDummy] {
+            let (payload, _) = build_rsa_payload_with_options(
+                &[
+                    SIG_ALGO_RSA_PKCS1_V1_5_WITH_SHA256,
+                    SIG_ALGO_RSA_PSS_WITH_SHA256,
+                ],
+                &expected,
+                TestPayloadOptions {
+                    dummy_signature: Some((SIG_ALGO_RSA_PKCS1_V1_5_WITH_SHA256, dummy)),
+                    ..TestPayloadOptions::default()
+                },
+            );
+            let (algorithm, digest, _, _) = parse_and_verify_v2_or_v3_payload_with_policy(
+                &payload,
+                ApkSignatureScheme::V2,
+                &expected,
+                &ApkSignaturePolicy::platform_default(),
+            )
+            .expect("a dummy candidate must not hide a later valid signature");
+            assert_eq!(algorithm, SIG_ALGO_RSA_PSS_WITH_SHA256);
+            assert_eq!(digest.as_slice(), expected.sha256.as_slice());
+        }
+    }
+
+    #[test]
+    fn signing_candidate_only_dummy_fails_closed() {
+        let expected = ApkContentDigests::new([0x42; 32], [0x24; 64]);
+        for dummy in [TestDummySignature::Empty, TestDummySignature::AllDummy] {
+            let (payload, _) = build_rsa_payload_with_options(
+                &[SIG_ALGO_RSA_PKCS1_V1_5_WITH_SHA256],
+                &expected,
+                TestPayloadOptions {
+                    dummy_signature: Some((SIG_ALGO_RSA_PKCS1_V1_5_WITH_SHA256, dummy)),
+                    ..TestPayloadOptions::default()
+                },
+            );
+            assert_eq!(
+                parse_and_verify_v2_or_v3_payload_with_policy(
+                    &payload,
+                    ApkSignatureScheme::V2,
+                    &expected,
+                    &ApkSignaturePolicy::platform_default(),
+                )
+                .unwrap_err(),
+                ApkError::InvalidSignature,
+                "a signer with no verifying candidate must fail closed for {dummy:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn signing_candidate_matching_digest_alternative_is_selected() {
+        let expected = ApkContentDigests::new([0x42; 32], [0x24; 64]);
+        let (payload, _) = build_rsa_payload_with_options(
+            &[
+                SIG_ALGO_RSA_PKCS1_V1_5_WITH_SHA256,
+                SIG_ALGO_RSA_PSS_WITH_SHA256,
+            ],
+            &expected,
+            TestPayloadOptions {
+                digest_mutation: TestDigestMutation::One(SIG_ALGO_RSA_PKCS1_V1_5_WITH_SHA256),
+                ..TestPayloadOptions::default()
+            },
+        );
+        let (algorithm, digest, _, _) = parse_and_verify_v2_or_v3_payload_with_policy(
+            &payload,
+            ApkSignatureScheme::V2,
+            &expected,
+            &ApkSignaturePolicy::platform_default(),
+        )
+        .expect("a mismatched candidate must not hide a valid content-binding candidate");
+        assert_eq!(algorithm, SIG_ALGO_RSA_PSS_WITH_SHA256);
+        assert_eq!(digest.as_slice(), expected.sha256.as_slice());
+    }
+
+    #[test]
+    fn signing_candidate_all_digest_mismatches_fail_closed() {
+        let expected = ApkContentDigests::new([0x42; 32], [0x24; 64]);
+        let (payload, _) = build_rsa_payload_with_options(
+            &[
+                SIG_ALGO_RSA_PKCS1_V1_5_WITH_SHA256,
+                SIG_ALGO_RSA_PSS_WITH_SHA256,
+            ],
+            &expected,
+            TestPayloadOptions {
+                digest_mutation: TestDigestMutation::All,
+                ..TestPayloadOptions::default()
+            },
+        );
+        assert_eq!(
+            parse_and_verify_v2_or_v3_payload_with_policy(
+                &payload,
+                ApkSignatureScheme::V2,
+                &expected,
+                &ApkSignaturePolicy::platform_default(),
+            )
+            .unwrap_err(),
+            ApkError::InvalidSignature,
+            "no candidate may authenticate content when every declared digest mismatches"
+        );
+    }
+
+    #[test]
+    fn signing_candidate_unknown_digest_width_is_classified_honestly() {
+        const UNKNOWN_ALGORITHM: u32 = 0xdeadbeef;
+        let expected = ApkContentDigests::new([0x42; 32], [0x24; 64]);
+        for digest_len in [32, 64] {
+            let (payload, _) = build_rsa_payload_with_options(
+                &[UNKNOWN_ALGORITHM],
+                &expected,
+                TestPayloadOptions {
+                    digest_len_override: Some((UNKNOWN_ALGORITHM, digest_len)),
+                    ..TestPayloadOptions::default()
+                },
+            );
+            assert_eq!(
+                parse_and_verify_v2_or_v3_payload_with_policy(
+                    &payload,
+                    ApkSignatureScheme::V2,
+                    &expected,
+                    &ApkSignaturePolicy::platform_default(),
+                )
+                .unwrap_err(),
+                ApkError::UnsupportedSignatureAlgorithm,
+                "an unknown algorithm with a {digest_len}-byte digest is unsupported, not malformed"
+            );
+        }
+
+        let (payload, _) = build_rsa_payload_with_options(
+            &[UNKNOWN_ALGORITHM],
+            &expected,
+            TestPayloadOptions {
+                digest_len_override: Some((UNKNOWN_ALGORITHM, 31)),
+                ..TestPayloadOptions::default()
+            },
+        );
+        assert_eq!(
+            parse_and_verify_v2_or_v3_payload_with_policy(
+                &payload,
+                ApkSignatureScheme::V2,
+                &expected,
+                &ApkSignaturePolicy::platform_default(),
+            )
+            .unwrap_err(),
+            ApkError::InvalidSignature,
+            "a width outside the two AOSP digest widths is structurally invalid"
+        );
+    }
+
+    #[test]
+    fn signing_sha512_apk_verifies_64_byte_content_digest() {
+        let algorithm = SIG_ALGO_RSA_PKCS1_V1_5_WITH_SHA512;
+        let zero_digests = ApkContentDigests::new([0; 32], [0; 64]);
+        let (sizing_payload, _) = build_rsa_payload(&[algorithm], &zero_digests);
+        let wrap_block = |payload: &[u8]| {
+            let mut block = Vec::new();
+            let block_size = (payload.len() + 36) as u64;
+            block.extend_from_slice(&block_size.to_le_bytes());
+            block.extend_from_slice(&((payload.len() + 4) as u64).to_le_bytes());
+            block.extend_from_slice(&APK_SIGNATURE_SCHEME_V2_BLOCK_ID.to_le_bytes());
+            block.extend_from_slice(payload);
+            block.extend_from_slice(&block_size.to_le_bytes());
+            block.extend_from_slice(APK_SIG_BLOCK_MAGIC);
+            block
+        };
+        let sizing_block = wrap_block(&sizing_payload);
+        let pre_block = [0x19u8; 32];
+        let central_dir_offset = pre_block.len() + sizing_block.len();
+        let mut eocd = alloc::vec![0u8; 22];
+        eocd[..4].copy_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        eocd[16..20].copy_from_slice(&(central_dir_offset as u32).to_le_bytes());
+        let bounds = SigningBlockBounds {
+            start_offset: pre_block.len(),
+            size: sizing_block.len(),
+            central_dir_offset,
+            eocd_offset: central_dir_offset,
+        };
+        let mut sizing_apk = pre_block.to_vec();
+        sizing_apk.extend_from_slice(&sizing_block);
+        sizing_apk.extend_from_slice(&eocd);
+        let actual = compute_apk_content_digests(&sizing_apk, &bounds).unwrap();
+        let (payload, _) = build_rsa_payload(&[algorithm], &actual);
+        assert_eq!(payload.len(), sizing_payload.len());
+        let mut apk = pre_block.to_vec();
+        apk.extend_from_slice(&wrap_block(&payload));
+        apk.extend_from_slice(&eocd);
+
+        let details = verify_apk_signing_block(&apk).expect("SHA-512 APK must verify");
+        assert_eq!(details.algorithm_id, algorithm);
+        assert_eq!(details.content_digest, actual.sha512.unwrap().to_vec());
+        apk[0] ^= 0x01;
+        assert_eq!(
+            verify_apk_signing_block(&apk).unwrap_err(),
+            ApkError::InvalidSignature
+        );
+    }
+
     #[test]
     fn signing_rejects_trailing_eocd_data_and_64bit_entry_len_and_duplicate_schemes() {
         let mut signed = crate::apk::create_signed_test_apk("org.interos.bounds", &[]);
@@ -1253,12 +2331,16 @@ mod tests {
                 .expect("two valid signers must verify");
         assert_eq!(algo, SIG_ALGO_ECDSA_WITH_SHA256);
         assert_eq!(out_digest, digest);
-        assert_eq!(out_fp, fp1, "must retain FIRST signer's certificate fingerprint");
+        assert_eq!(
+            out_fp, fp1,
+            "must retain FIRST signer's certificate fingerprint"
+        );
         assert_eq!(count, 2);
 
         // Zero signers_len must be rejected
         assert_eq!(
-            parse_and_verify_v2_or_v3_payload(&[0u8; 8], ApkSignatureScheme::V2, &digest).unwrap_err(),
+            parse_and_verify_v2_or_v3_payload(&[0u8; 8], ApkSignatureScheme::V2, &digest)
+                .unwrap_err(),
             ApkError::InvalidSignature
         );
 
@@ -1267,7 +2349,8 @@ mod tests {
         signer1_tail.extend_from_slice(&[0xAA, 0xBB]);
         let bad_tail_payload = wrap_signers_payload(&[&signer1_tail]);
         assert_eq!(
-            parse_and_verify_v2_or_v3_payload(&bad_tail_payload, ApkSignatureScheme::V2, &digest).unwrap_err(),
+            parse_and_verify_v2_or_v3_payload(&bad_tail_payload, ApkSignatureScheme::V2, &digest)
+                .unwrap_err(),
             ApkError::InvalidSignature
         );
 
@@ -1283,7 +2366,8 @@ mod tests {
         let (bad_v3_signer, _) = build_signed_signer(&TEST_ECDSA_PRIVKEY, &digest, Some((35, 28)));
         let bad_v3_payload = wrap_signers_payload(&[&bad_v3_signer]);
         assert_eq!(
-            parse_and_verify_v2_or_v3_payload(&bad_v3_payload, ApkSignatureScheme::V3, &digest).unwrap_err(),
+            parse_and_verify_v2_or_v3_payload(&bad_v3_payload, ApkSignatureScheme::V3, &digest)
+                .unwrap_err(),
             ApkError::InvalidSignature
         );
     }
