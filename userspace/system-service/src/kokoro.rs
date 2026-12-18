@@ -7180,6 +7180,25 @@ mod tests {
         None
     }
 
+    /// The published artifact a case measures against, or a refusal.
+    ///
+    /// WHY this refuses and does not return `None`: a case that opened no
+    /// artifact measured nothing, and a case that measured nothing must not be
+    /// reported as a green one. The cases that use this helper are listed by
+    /// name in `tests/artifact_cases.py`, so the CI leaves them out and prints
+    /// that it left them out; on a host that holds the depot they run and
+    /// still fail if the file says anything other than what they assert.
+    fn require_depot_model(filename: &str) -> host_std::path::PathBuf {
+        resolve_depot_model(filename).unwrap_or_else(|| {
+            panic!(
+                "NOT VERIFIED against {filename}: the published artifact is not present \
+                 under models/ or target/verify/models, so this case opened nothing and \
+                 measured nothing. The CI excludes this case by name when the artifact \
+                 is absent."
+            )
+        })
+    }
+
     fn host_phonemize(spec: &KokoroEncoderSpec, text: &str) -> host_std::string::String {
         let mut phonemes = [0u8; KOKORO_MAX_PHONEMIZER_OUTPUT_BYTES];
         let mut tokens = [0u32; KOKORO_MAX_PHONEMIZER_TOKENS];
@@ -7256,9 +7275,7 @@ mod tests {
 
     #[test]
     fn partial_encoder_probe_real_gguf_weights() {
-        let Some(enc_path) = resolve_depot_model("kokoro-82m.gguf") else {
-            return;
-        };
+        let enc_path = require_depot_model("kokoro-82m.gguf");
         let mut enc_reader =
             HostFileReader(host_std::fs::File::open(&enc_path).expect("open kokoro-82m.gguf"));
         let enc_spec = probe_kokoro_encoder(&mut enc_reader).expect("probe kokoro-82m.gguf");
@@ -8409,12 +8426,8 @@ mod tests {
 
     #[test]
     fn duration_predictor_real_gguf_weights() {
-        let Some(enc_path) = resolve_depot_model("kokoro-82m.gguf") else {
-            return;
-        };
-        let Some(dec_path) = resolve_depot_model("mmproj-Kokoro-82M-F16.gguf") else {
-            return;
-        };
+        let enc_path = require_depot_model("kokoro-82m.gguf");
+        let dec_path = require_depot_model("mmproj-Kokoro-82M-F16.gguf");
         let mut enc_reader =
             HostFileReader(host_std::fs::File::open(&enc_path).expect("open kokoro-82m.gguf"));
         let enc_spec = probe_kokoro_encoder(&mut enc_reader).expect("probe kokoro-82m.gguf");
@@ -8457,12 +8470,8 @@ mod tests {
 
     #[test]
     fn f0_n_prosody_predictor_real_gguf_weights() {
-        let Some(enc_path) = resolve_depot_model("kokoro-82m.gguf") else {
-            return;
-        };
-        let Some(dec_path) = resolve_depot_model("mmproj-Kokoro-82M-F16.gguf") else {
-            return;
-        };
+        let enc_path = require_depot_model("kokoro-82m.gguf");
+        let dec_path = require_depot_model("mmproj-Kokoro-82M-F16.gguf");
         let mut enc_reader =
             HostFileReader(host_std::fs::File::open(&enc_path).expect("open kokoro-82m.gguf"));
         let enc_spec = probe_kokoro_encoder(&mut enc_reader).expect("probe kokoro-82m.gguf");
@@ -8529,12 +8538,8 @@ mod tests {
 
     #[test]
     fn text_encoder_and_acoustic_decoder_real_gguf_weights() {
-        let Some(enc_path) = resolve_depot_model("kokoro-82m.gguf") else {
-            return;
-        };
-        let Some(dec_path) = resolve_depot_model("mmproj-Kokoro-82M-F16.gguf") else {
-            return;
-        };
+        let enc_path = require_depot_model("kokoro-82m.gguf");
+        let dec_path = require_depot_model("mmproj-Kokoro-82M-F16.gguf");
         let mut enc_reader =
             HostFileReader(host_std::fs::File::open(&enc_path).expect("open kokoro-82m.gguf"));
         let enc_spec = probe_kokoro_encoder(&mut enc_reader).expect("probe kokoro-82m.gguf");
@@ -8637,12 +8642,8 @@ mod tests {
 
     #[test]
     fn end_to_end_kokoro_waveform_real_gguf_weights() {
-        let Some(enc_path) = resolve_depot_model("kokoro-82m.gguf") else {
-            return;
-        };
-        let Some(dec_path) = resolve_depot_model("mmproj-Kokoro-82M-F16.gguf") else {
-            return;
-        };
+        let enc_path = require_depot_model("kokoro-82m.gguf");
+        let dec_path = require_depot_model("mmproj-Kokoro-82M-F16.gguf");
         let mut enc_reader =
             HostFileReader(host_std::fs::File::open(&enc_path).expect("open kokoro-82m.gguf"));
         let enc_spec = probe_kokoro_encoder(&mut enc_reader).expect("probe kokoro-82m.gguf");

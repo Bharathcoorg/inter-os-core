@@ -47,9 +47,14 @@ ARTIFACT_DEPENDENT_RUST_CASES = (
     "tests::test_the_notice_for_the_file_this_host_holds_quotes_that_file",
     "tokenizer::tests::test_the_budget_doc_quotes_the_held_bytes_the_installed_file_yields",
     "tokenizer::tests::test_the_real_file_encodes_its_own_vocabulary",
+    "voice::kokoro::tests::duration_predictor_real_gguf_weights",
+    "voice::kokoro::tests::end_to_end_kokoro_waveform_real_gguf_weights",
+    "voice::kokoro::tests::f0_n_prosody_predictor_real_gguf_weights",
     "voice::kokoro::tests::kokoro_english_phonemizer_matches_embedded_template_and_real_vocabulary",
     "voice::kokoro::tests::kokoro_phonemizer_fits_the_voiced_thread_stack_budget",
     "voice::kokoro::tests::kokoro_phonemizer_rejects_an_apostrophe_at_the_word_bound",
+    "voice::kokoro::tests::partial_encoder_probe_real_gguf_weights",
+    "voice::kokoro::tests::text_encoder_and_acoustic_decoder_real_gguf_weights",
     "weights::tests::every_positioned_read_is_counted_in_exactly_one_class",
     "weights::tests::test_the_installed_file_is_read_block_by_block_and_run",
     "weights::tests::the_descriptor_table_walks_through_the_metadata_window_the_device_uses",
@@ -67,6 +72,7 @@ ARTIFACT_DEPENDENT_ARTIFACTS = (
     "embeddinggemma-300M-Q8_0.gguf",
     "gemma-4-e2b-it-qat-UD-Q2_K_XL.gguf",
     "kokoro-82m.gguf",
+    "mmproj-Kokoro-82M-F16.gguf",
 )
 
 
