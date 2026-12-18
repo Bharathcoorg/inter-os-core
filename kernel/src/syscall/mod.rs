@@ -1104,6 +1104,19 @@ fn inference_ipc_allowed_with(
         b"MDCK" => inference.is_some_and(|service| service == sender),
         b"MDLS" | b"MDIN" | b"MDUN" | b"MDLD" | b"MDUL" =>
             inference.is_some_and(|service| service == sender || service == receiver),
+        // WHY role resolution names the inference service and not the search
+        // service: only the inference service answers which model serves a
+        // semantic role, so a role message that does not touch it is a message
+        // no one is there to read. Leaving the type out of this table was not
+        // only a gap in the classification - a reply is authenticated by its
+        // sender being the service that answered, and with the type falling
+        // through to the generic arm, any task holding an IPC send capability
+        // could have forged a role REPLY to a client, impersonating the
+        // service. The authority over a send to the inference service was
+        // never at risk, because that authority is decided by the destination;
+        // what the generic arm left open was the other direction. This arm
+        // closes it.
+        b"ROLE" => inference.is_some_and(|service| service == sender || service == receiver),
         b"EMBD" | b"EMCK" | b"GGUF" | b"GENR" | b"GENE" | b"GENC" | b"SRCH"
         | b"SRCK" | b"INSL" | b"INSC" | b"CANC" => {
             inference.is_some_and(|service| service == sender || service == receiver)
@@ -12528,6 +12541,36 @@ fn model_management_messages_cannot_be_spoofed_by_unrelated_tasks() {
     assert!(allowed(b"MDCK", aid, app));
     assert!(allowed(b"MDLD", app, aid));
     assert!(!allowed(b"MDLD", search, app));
+}
+
+#[test]
+fn role_resolution_is_reserved_for_the_inference_service() {
+    let app = TaskId(9260);
+    let aid = TaskId(9261);
+    let search = TaskId(9262);
+    let stranger = TaskId(9263);
+    let role = u32::from_be_bytes(*b"ROLE");
+    let allowed = |sender, receiver, inference, search| {
+        inference_ipc_allowed_with(role, sender, receiver, inference, search)
+    };
+
+    // WHY these cases: the inference service is the only service that answers a
+    // role question, so a role message has to travel between a client and that
+    // service in either direction - and it must not travel to anything else.
+    assert!(allowed(app, aid, Some(aid), Some(search)), "a client may ask the inference service for a role");
+    assert!(allowed(aid, app, Some(aid), Some(search)), "the inference service may answer a client");
+    assert!(!allowed(app, search, Some(aid), Some(search)), "a role message does not reach the search service");
+    assert!(!allowed(app, stranger, Some(aid), Some(search)), "a role message does not reach an unrelated task");
+    assert!(!allowed(app, stranger, Some(aid), None), "a role message does not reach an unrelated task when no search service is running");
+    assert!(!allowed(stranger, app, Some(aid), Some(search)), "a role message does not travel between two unrelated tasks");
+    assert!(!allowed(app, aid, None, Some(search)), "a role message does not reach a task that is not the inference service");
+    // WHY this one is explicit: the search service being an endpoint for the
+    // shared AI verbs must not extend to role resolution, which only the
+    // inference service answers.
+    assert!(
+        !allowed(app, search, None, Some(search)),
+        "the search service is not an endpoint for role resolution"
+    );
 }
 
 #[test]
