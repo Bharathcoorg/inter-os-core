@@ -71,6 +71,20 @@ it rather than restating it.
 - It does not claim that an application which reports an unavailable state has
   the capability behind it. The line is the evidence that the application says
   what is missing instead of drawing a capability it does not hold.
-- It does not claim that the Agent Manager's inference is on-device. The
-  platform's inference service is host-backed, and the application reports the
-  registry it actually found rather than the one it would like.
+- It does not claim that the Agent Manager's inference was hardware-verified.
+  The guest's generative route runs the model's own graph on the device itself,
+  with no host bridge on that route, and it has been exercised in QEMU — in a
+  recorded run whose numbers are kept in the published model catalogue
+  (`models/registry.json`): the phone's own Agent Manager asked for the prompt
+  "Hi" and the service produced six tokens over the file it held, whose answer
+  commits to the host reference answer for that prompt (sha256
+  `2d6f0231…f16f5f9`), the first token after 41 061 ms and the six after
+  215 138 ms. The journey is `tests/verify_e2b_guest_generation.py`; the run's
+  own transcript is a local artifact (`target/verify/e2b_guest/final_run.log`)
+  that is not part of this repository, so the run has not been reproduced in
+  this window. That run was enabled by the install request's own trust
+  decision, not by the streamed-execution admission probe, and the catalogue
+  entry stays `artifact-only` because that probe was not part of it. One
+  recorded run is not a general guarantee: no other prompt was exercised, and
+  no physical phone has run these bytes. The application reports the registry
+  it actually found rather than the one it would like.

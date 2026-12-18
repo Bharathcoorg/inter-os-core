@@ -45,7 +45,47 @@ granted-permission set, and private storage context. The VFS normalizes and
 jails paths to the application's permitted Android locations; traversal and
 cross-application access are rejected. Components are checked against the
 manifest before dispatch, including `enabled`, `exported`, and required
-permission state.
+permission state. Activity-level `android:permission` is enforced for both
+explicit and implicit activity starts, against the caller's audited permission
+grants and through the same authorization path services and receivers use;
+provider read and write permissions are selected per operation. A same-process
+caller and a platform caller keep the runtime's existing exemptions.
+
+### 2.1 The signature algorithms the platform verifies
+
+Two verifiers read the APK signing block, and they agree on what "unsupported"
+means.
+
+- The **kernel admission verifier** (`kernel/src/compat/android/signing.rs`)
+  decides whether an APK may be registered and launched. It computes the AOSP
+  chunked Merkle content digest with SHA-256, so it accepts exactly the
+  algorithms whose content digest is a 32-byte SHA-256 root and whose
+  signature it can check: RSA-PSS with SHA-256 (`0x0101`), RSA PKCS#1 v1.5
+  with SHA-256 (`0x0103`), and ECDSA with P-256 and SHA-256 (`0x0201`).
+- The **format crate's verifier**
+  (`crates/interos-android-format/src/signing.rs`) parses the same signing
+  block for the runtime, and accepts the wider set the crate can verify:
+  RSA-PSS with SHA-256 or SHA-512 (`0x0101`, `0x0102`), RSA PKCS#1 v1.5 with
+  SHA-256 or SHA-512 (`0x0103`, `0x0104`), and ECDSA with P-256 and SHA-256
+  (`0x0201`). A SHA-256 algorithm id authenticates a 32-byte content digest; a
+  SHA-512 id authenticates a 64-byte one.
+
+Both report an algorithm the platform has not implemented as an unsupported
+signature algorithm rather than as an invalid signature: ECDSA with P-521 and
+SHA-512 (`0x0202`), DSA with SHA-256 (`0x0301`), Ed25519 (`0x0203`), and any
+unknown id. A signature that is malformed, or cryptographically wrong under an
+implemented algorithm, is reported as an invalid signature. An unsupported
+signature in a signer that also carries a supported one does not stop the
+supported one from being verified.
+
+The crate's verifier takes the device's algorithm policy as an argument. Every
+required algorithm must be present and verify for every signer, a valid
+alternative never substitutes for a required one, and requiring an algorithm
+the platform has not implemented refuses the APK. The kernel's admission path
+has no such policy argument: its authority is the publisher trust store.
+
+This is classical APK signature verification. No post-quantum APK signature
+scheme is implemented, and none is claimed.
 
 ## 3. Bounded parsing and runtime resources
 
@@ -290,6 +330,35 @@ Test counts are a dated observation, not a permanent compatibility metric.
 - `PreferenceManager.setDefaultValues` currently reports
   `UnsupportedFrameworkApi`; it does not claim to have applied defaults that
   were not applied.
+- `AlarmManager.set`, `setExact`, `setExactAndAllowWhileIdle`,
+  `setInexactRepeating` and `cancel` report `UnsupportedFrameworkApi`. The
+  runtime holds no alarm backend, so no scheduled alarm could ever fire;
+  answering success would tell an application that a backup, a sync or a
+  reminder was going to happen when nothing would deliver it. `cancel` is
+  refused for the same reason: an alarm that was never scheduled cannot be
+  cancelled.
+- `NotificationManager.notify` reports `UnsupportedFrameworkApi`. The kernel
+  owns a platform notification manager, but no binder handle, syscall or
+  service carries a post from this runtime to it, so a post is neither
+  recorded nor shown, and the call says so rather than returning the Android
+  shape of a successful post. `cancel` and `cancelAll` remain no-ops over that
+  empty set and claim nothing about the person.
+- `Toast.show` is shown. The message is attached to the presented content view
+  and drawn over the application's own content, so it reaches the buffer the
+  presenting host writes to its surface. The toast is not timed -- this
+  runtime holds no clock it could expire it on -- so it stays until the
+  application cancels it or shows another one.
+- `PowerManager.isScreenOn` and `KeyguardManager.isDeviceSecure` report
+  `UnsupportedFrameworkApi` rather than a constant. The device does hold real
+  lock state, and the keyguard's answer is a property of the device, so
+  answering a constant would report a reading the runtime never took.
+- `Vibrator.vibrate` and `Vibrator.cancel` report `UnsupportedFrameworkApi`.
+  The device does have a haptic actuator, but it is reached through the
+  kernel's `AudioControl` syscall and this crate makes no syscall, so the
+  runtime cannot actuate it and cannot report that it did. `hasVibrator` and
+  `hasAmplitudeControl` answer `0` because they are **capability queries about
+  this runtime**, not claims about the device's hardware: this runtime holds no
+  route to an actuator, so it holds no vibrator and no amplitude control.
 - Resource inflation covers the implemented AXML/resource subset, not every
   Android resource type or theme behavior.
 - Proprietary GMS/Play services are not supplied. The sovereign local bridges

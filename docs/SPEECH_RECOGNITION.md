@@ -65,7 +65,7 @@ No positional embedding, no transformer, no sequence, no decode loop. The module
 
 Test: `voice::whisper::tests::whisper_probe_rejects_missing_corrupt_and_legacy_ggml_binary`.
 
-What the probe does **not** check is `head_count` (gap 5).
+The probe checks `head_count` as well: it refuses a head count of zero, a head count wider than the residual width, and a residual width the head count does not divide (`whisper.rs:695-700`). Test: `voice::whisper::tests::whisper_probe_refuses_a_head_count_the_residual_width_cannot_split`.
 
 ### 2.4 The graph that is written but unreachable
 
@@ -75,7 +75,7 @@ The full streamed pipeline exists in `whisper.rs` and is unit-tested end to end 
 | :--- | :--- |
 | temporal conv stem (k=3 s=1 -> k=3 s=2, `T_enc = (T_mel + 1) / 2`) | `encoder_conv_stem_streamed` (`whisper.rs:1528`) |
 | sinusoidal positional embeddings | `add_sinusoidal_pos_emb` (`whisper.rs:1008`) |
-| pre-LN encoder block | `encoder_block_streamed` (`whisper.rs:1675`) over `mha_streamed` (`whisper.rs:1600`) |
+| pre-LN encoder block | `encoder_block_streamed` (`whisper.rs:1675`) over `mha_streamed` (`whisper.rs:1632`) |
 | decoder block, causal self-attention + non-causal cross-attention | `decoder_block_streamed` (`whisper.rs:1724`) |
 | autoregressive greedy decode, argmax over the whole vocabulary | inline in `transcribe_whisper_mels_streamed` (`whisper.rs:1853-1920`), plus the in-memory `whisper_greedy_decode` (`whisper.rs:1372`) |
 | scratch sizing | `transcribe_whisper_mels_scratch_len` (`whisper.rs:1961`) |
@@ -134,13 +134,15 @@ Whisper's reference graph pads or crops an utterance to 30 s — 3000 mel frames
 
 **What must exist first:** a detokeniser (BPE merges or byte packing) over the full vocabulary, a place in `WhisperModelSpec` to hold what it needs without heap, and either a wider text channel in `VoiceAsrResponse` or fragment reassembly across calls — with a real test.
 
-### Gap 5 — `head_count` is unvalidated in the streamed path
+### Gap 5 — CLOSED: `head_count` is validated in the streamed path
 
-**Lands in:** `whisper.rs::mha_streamed` (`whisper.rs:1600`) and `whisper.rs::probe_whisper_gguf`.
+**Lands in:** `whisper.rs::mha_streamed` (`whisper.rs:1632`) and `whisper.rs::probe_whisper_gguf`.
 
-`mha_streamed` computes `let head_dim = d_model / n_heads` (`whisper.rs:1631`) with no `n_heads == 0` and no `d_model % n_heads != 0` check, and neither `encoder_block_streamed` nor `decoder_block_streamed` validates it. The in-memory formulation of the same layer does check both (`multi_head_attention`, `whisper.rs:1152-1156`), so the two disagree. The probe does not require `head_count`: it defaults to `0` and is absent from the required-field list, so an artifact whose KV names the field differently than the two accepted keys probes successfully and the first attention divides by zero — a panic on a `no_std` service task, not a `STATUS_UNAVAILABLE`.
+**This gap was closed** in commit `3cda5787` ("fix(voice): refuse a Whisper head count the residual width cannot split"). Both formulations now apply the same rule, so they cannot disagree about the same file: `multi_head_attention` (`whisper.rs:1187-1188`) and `mha_streamed` (`whisper.rs:1655-1656`) each refuse `n_heads == 0` and a `d_model` the head count does not divide, and the probe refuses the same shapes before the graph is configured (`whisper.rs:695-700`). The gap text that used to live here described a division by zero on service metadata; that division is now refused, and the artifact it would have come from is refused at the probe with `WhisperError::InvalidMetadata` instead of panicking a `no_std` service task.
 
-**What must exist first:** the validation in both formulations and a unit test for a GGUF that omits the key. This is the one place where untrusted artifact metadata reaches a division, so it is a prerequisite for lifting the gate, not a follow-up.
+Regression tests: `voice::whisper::tests::whisper_probe_refuses_a_head_count_the_residual_width_cannot_split` (`whisper.rs:2366`) and `voice::whisper::tests::whisper_mha_streamed_refuses_a_head_count_it_cannot_split` (`whisper.rs:2389`).
+
+**What is still missing:** nothing for this gap. The gap is recorded here so a contributor reading the gap list does not go looking for a missing check that is present.
 
 ### Gap 6 — The graph allocates, and `voiced` holds no `MemoryHeap`
 
@@ -199,7 +201,7 @@ The argmax streams `decoder.token_embedding.weight` from VFS one row at a time, 
 - That the synthetic-GGUF suites prove correctness. They prove shape, ordering and termination on fixtures built to satisfy the reader.
 - That flipping `WHISPER_FULL_GRAPH_IMPLEMENTED` is a one-line change. It is read by `vfs_whisper_provisioned` (`whisper.rs:1942`), `vfs_decode_whisper_mels` (`whisper.rs:2031`) and twice in `voice.rs` (`voice.rs:533`, `voice.rs:561`), and its value is pinned by Rust tests, by the voice-graph truth contract and, through it, by `tests/run_all_contracts.py`.
 - That a 30-second utterance, or a token id >= 64, is handled. Neither is.
-- That the missing `head_count` check is cosmetic. It is a division by zero on service metadata (gap 5).
+- That the `head_count` check is missing. It is present (gap 5, closed), and the shape it refuses is refused at the probe rather than at a division.
 - That `voiced` cannot read a model file. It can — it holds read-only `FileSystemRead`. What it cannot do is allocate.
 - Any hardware verification. There is no physical device, no microphone silicon and no hardware-verified speech result; execution is QEMU-only, and the Whisper path has not been exercised in a guest at all.
 

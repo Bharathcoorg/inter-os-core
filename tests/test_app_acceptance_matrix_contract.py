@@ -543,6 +543,190 @@ def test_the_matrix_points_at_the_runtime_constraint_contract():
         )
 
 
+def test_the_verification_level_matches_the_recorded_guest_run():
+    """Where the generative model runs, and how far it has been verified, are
+    claims the documentation makes and the repository has to earn.
+
+    WHY this is checked against the catalogue rather than against a phrase:
+    the catalogue is the repository's own record of what the guest actually did
+    (`models/registry.json` carries the measured run). A document that says the
+    guest route is host-backed, or that the guest has never run the model, is
+    wrong in the direction that misleads a contributor about the architecture -
+    and the matrix is exactly the document a contributor reads first.
+
+    The claims are checked separately because they fail separately: the route
+    can be on-device while the guest has never exercised it, and the guest can
+    have exercised it while the route was still described as host-backed. The
+    third check is the other direction - a document that turns one recorded
+    QEMU run into a hardware claim is wrong in the direction this repository
+    cares most about.
+    """
+    faults = _verification_level_faults()
+    assert not faults, faults
+
+
+def _sentences(text: str) -> list:
+    """Splits prose into the sentences the detectors read one at a time.
+
+    WHY sentences and not the whole document: a claim is made in a sentence,
+    and a negation of a claim lives in the sentence that makes it. Reading
+    the whole document as one blob would let a denial in one sentence hide an
+    over-claim in another, and would let one correct sentence's negation
+    excuse a wrong sentence elsewhere.
+    """
+    return [part for part in re.split(r"(?<=[.!?])\s+", text) if part.strip()]
+
+
+def _clauses(text: str) -> list:
+    """Splits prose into the clauses a verification-level claim lives in.
+
+    WHY clauses and not sentences for the over-claim check: a sentence can
+    hold two claims side by side - "no physical phone has run these bytes, and
+    the generative path is hardware-verified" - and a negation belonging to
+    the first claim must not excuse the second. Splitting on the punctuation
+    that joins claims keeps each claim with its own negation.
+    """
+    return [
+        part.strip()
+        for part in re.split(r"(?<=[.!?])\s+|[,;:—|]", text)
+        if part.strip()
+    ]
+
+
+def _verification_level_faults(matrix_override=None, services_override=None, readme_override=None) -> list:
+    """The ways the documented verification level can drift from the record.
+
+    The three document arguments exist so the "can fail" case can hand this
+    detector a document that carries the fault it exists to catch.
+
+    WHY the matching is on CLAIM SHAPES rather than on one exact sentence: a
+    detector that only knows one wording is a detector that a rephrasing walks
+    straight past. The patterns below are what the claims look like however
+    they are worded - the service named as host-backed, a denial that the guest
+    has never run the model, and an over-claim that the run reached hardware.
+    """
+    faults = []
+
+    # The record: did the guest run the model's own graph over the file?
+    #
+    # WHY the absence of the record is itself a fault: the detector's whole
+    # claim is that the documents must not contradict the record. A record that
+    # no longer states the run would leave the detector silently checking
+    # nothing, which is worse than it finding nothing.
+    catalogue = json.loads((ROOT / "models" / "registry.json").read_text(encoding="utf-8"))
+    recorded_phrase = "generated tokens from these bytes"
+    guest_ran_the_graph = any(
+        recorded_phrase in (entry.get("notes", "") + entry.get("refusal_reason", ""))
+        for entry in catalogue.get("models", [])
+    )
+    if not guest_ran_the_graph:
+        faults.append(
+            "the catalogue no longer records the guest generation run, so the "
+            "documented verification level has nothing to agree with"
+        )
+
+    # The journey that recorded it must still be here: a document that cites a
+    # script the repository no longer holds is citing nothing.
+    journey = ROOT / "tests" / "verify_e2b_guest_generation.py"
+    orchestrator = ROOT / "tests" / "qemu" / "test_e2b_guest_generation.py"
+    if not journey.is_file() and not orchestrator.is_file():
+        faults.append("the guest generation journey is no longer in the repository")
+
+    matrix = matrix_override if matrix_override is not None else matrix_text()
+    services = (
+        services_override
+        if services_override is not None
+        else (ROOT / "docs" / "SYSTEM_SERVICES.md").read_text(encoding="utf-8")
+    )
+    readme = (
+        readme_override
+        if readme_override is not None
+        else (ROOT / "README.md").read_text(encoding="utf-8")
+    )
+
+    # 1. The guest route is on the device. A document that calls the
+    #    platform's inference service host-backed describes a component that
+    #    does not exist on this route.
+    #
+    # WHY the pattern is a sentence shape and not the exact phrase: the claim
+    # can be reworded ("host-backed inference", "runs on the development host")
+    # without the platform changing. The match is on the service being named
+    # as host-backed, not on one sentence.
+    host_backed = re.compile(
+        r"inference[^.]{0,80}\bhost[- ]backed\b|\bhost[- ]backed\b[^.]{0,80}inference",
+        re.IGNORECASE,
+    )
+    for name, text in (
+        ("the acceptance matrix", matrix),
+        ("the services table", services),
+        ("the README", readme),
+    ):
+        if host_backed.search(text):
+            faults.append(f"{name} claims the platform's inference service is host-backed")
+
+    # 2. A denial that the guest has never run the model, in any wording.
+    #
+    # WHY this one is matched sentence by sentence: a denial is the claim
+    # itself, so a negation inside the sentence is part of what is being
+    # denied and must not hide it.
+    denied = re.compile(
+        r"product model execution in the guest remains? unverified"
+        r"|guest[^.]{0,80}(has |have )?never[^.]{0,60}(run|ran|executed)"
+        r"|never[^.]{0,60}(run|ran|executed)[^.]{0,60}(the )?model"
+        r"|no on[- ]device inference is claimed",
+        re.IGNORECASE,
+    )
+    for name, text in (
+        ("the acceptance matrix", matrix),
+        ("the services table", services),
+        ("the README", readme),
+    ):
+        if any(denied.search(sentence) for sentence in _sentences(text)):
+            faults.append(f"{name} denies the recorded guest generation run")
+
+    # 3. The over-claim direction. QEMU is not hardware, and one recorded run
+    #    is not a general guarantee; a document that says the guest route was
+    #    hardware-verified, or that the generative path is generally verified,
+    #    is wrong in the direction this repository cares most about.
+    #
+    # WHY the negation is honoured here and only here: a document that says
+    # "it does not claim hardware-verified" or "no physical phone has run
+    # these bytes" is stating the truth, and a detector that fired on those
+    # would make the correct wording impossible to write. So a clause that
+    # carries the over-claim is a fault only when it does NOT also carry a
+    # negation of that claim.
+    over_claim = re.compile(
+        r"(inference|generat|model|generation)[^.]{0,120}hardware[- ]verified"
+        r"|hardware[- ]verified[^.]{0,120}(inference|generat|model|generation)"
+        r"|physical phone[^.]{0,60}(has |have |did )?(run|ran|executed)[^.]{0,60}"
+        r"(these bytes|the model|inference)"
+        r"|generative[^.]{0,40}(path|route)[^.]{0,40}(is|are)\s+(generally\s+)?verified",
+        re.IGNORECASE,
+    )
+    negation = re.compile(r"\b(no|not|never|neither|nor|without)\b", re.IGNORECASE)
+    for name, text in (
+        ("the acceptance matrix", matrix),
+        ("the services table", services),
+        ("the README", readme),
+    ):
+        offending = [
+            clause
+            for clause in _clauses(text)
+            if over_claim.search(clause) and not negation.search(clause)
+        ]
+        if offending:
+            faults.append(f"{name} over-claims the generative path's verification level")
+
+    # 4. The matrix must name the journey that ran the model, by either of the
+    #    two files that make it up.
+    if guest_ran_the_graph:
+        if "verify_e2b_guest_generation.py" not in matrix:
+            faults.append(
+                "the acceptance matrix does not name the guest journey that ran the model"
+            )
+    return faults
+
+
 def test_the_contract_can_fail():
     """A contract that cannot fail is a comment.
 
@@ -595,8 +779,81 @@ def test_the_contract_can_fail():
     faults = check_journeys(broken, {"tests/test_interactive_lifecycle.py": suite}, boot_service_apps())
     assert faults, "the journey detector does not catch an operation the suite does not run"
 
+    # A document that calls the guest's generative route host-backed.
+    services = (ROOT / "docs" / "SYSTEM_SERVICES.md").read_text(encoding="utf-8")
+    broken_services = services.replace(
+        "Product model execution in the guest has been exercised in QEMU",
+        "The platform's inference service is host-backed, and product model execution "
+        "in the guest remains unverified",
+    )
+    assert broken_services != services, "the services table no longer carries the phrase to mutate"
+    faults = _verification_level_faults(services_override=broken_services)
+    assert any("host-backed" in f for f in faults), (
+        "a document calling the guest's generative route host-backed passed"
+    )
+    assert any("denies the recorded guest generation run" in f for f in faults), (
+        "a document denying the recorded guest run passed"
+    )
+
+    # The same claim reworded so that only the sentence shape catches it.
+    reworded = services.replace(
+        "Product model execution in the guest has been exercised in QEMU",
+        "Host-backed inference is what this platform offers; the guest has never run "
+        "the model",
+    )
+    assert reworded != services, "the services table no longer carries the phrase to reword"
+    faults = _verification_level_faults(services_override=reworded)
+    assert any("host-backed" in f for f in faults), (
+        "a reworded host-backed claim passed"
+    )
+    assert any("denies the recorded guest generation run" in f for f in faults), (
+        "a reworded denial of the recorded guest run passed"
+    )
+
+    # The over-claim direction: QEMU is not hardware.
+    over_claimed = services.replace(
+        "That is an emulated-device measurement; no physical phone has run these bytes",
+        "The generative path is hardware-verified on a physical phone",
+    )
+    if over_claimed == services:
+        over_claimed = services.replace(
+            "no physical phone has run these bytes",
+            "the generative path is hardware-verified on a physical phone",
+        )
+    assert over_claimed != services, "the services table no longer carries the phrase to over-claim"
+    faults = _verification_level_faults(services_override=over_claimed)
+    assert any("over-claims" in f for f in faults), (
+        "a hardware-verified over-claim passed"
+    )
+
+    # A matrix that does not name the journey that ran the model.
+    broken_matrix = matrix_text().replace(
+        "tests/verify_e2b_guest_generation.py", "tests/verify_nothing.py"
+    )
+    faults = _verification_level_faults(matrix_override=broken_matrix)
+    assert any("guest journey" in f for f in faults), (
+        "a matrix that does not name the guest journey passed"
+    )
+
+    # A README that claims the guest's inference is host-backed.
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    broken_readme = readme.replace(
+        "**On-device in the guest.**",
+        "**Host-backed.** The platform's inference service is host-backed, and no "
+        "on-device inference is claimed.",
+    )
+    assert broken_readme != readme, "the README no longer carries the phrase to mutate"
+    faults = _verification_level_faults(readme_override=broken_readme)
+    assert any("host-backed" in f for f in faults), (
+        "a README calling the guest's inference host-backed passed"
+    )
+    assert any("denies the recorded guest generation run" in f for f in faults), (
+        "a README denying on-device inference passed"
+    )
+
     # The same detectors over the matrix as it stands.
     assert not check_markers(rows, sources), "the marker detector fires on the real matrix"
     assert not check_persistence(rows, sources), "the persistence detector fires on the real matrix"
     assert not check_unavailable(rows, sources), "the unavailable detector fires on the real matrix"
     assert not check_coverage(rows), "the coverage detector fires on the real matrix"
+    assert not _verification_level_faults(), "the verification-level detector fires on the real documents"

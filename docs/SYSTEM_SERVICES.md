@@ -21,7 +21,7 @@ InterOS Core isolates platform policy outside the microkernel. System services e
 | **9** | `compositor` | Window composition and DRM/KMS presentation | Restart on failure | Present | **QEMU-verified** |
 | **10** | `launcher` | Package catalog, shell UI, gesture navigation| Restart on failure | Present | **QEMU-verified** |
 | **11** | `sensord` | Accelerometer, gyroscope, light sensor | Restart on failure | Present | **Unit-tested (emulated)** |
-| **12** | `aid` | Capability-gated AI requests from Launcher search and authorized apps, with a lexical search fallback | Restart on failure | Present in the `agents` boot profile | **QEMU-verified** startup. Product model execution in the guest remains unverified |
+| **12** | `aid` | Capability-gated AI requests from Launcher search and authorized apps, with a lexical search fallback | Restart on failure | Present in the `agents` boot profile | **QEMU-verified** startup. Product model execution in the guest has been exercised in QEMU, in a recorded run whose numbers are kept in the published model catalogue (`models/registry.json`): the phone's own Agent Manager asked for the prompt "Hi" and the service ran the model's own graph on that file, producing six tokens whose answer commits to the host reference answer for that prompt (sha256 `2d6f0231…f16f5f9`), the first token after 41 061 ms and the six after 215 138 ms, reading 4 957 358 060 bytes across 12 762 tensors. The journey is `tests/verify_e2b_guest_generation.py` with its orchestrator in `tests/qemu/`; the run's own transcript is a local artifact (`target/verify/e2b_guest/final_run.log`) that is not part of this repository, so the run has not been reproduced in this window. That run was enabled by the install request's own trust decision, not by the streamed-execution admission probe, and the catalogue entry stays `artifact-only` because that probe was not part of it. One recorded run is not a general guarantee: no other prompt was exercised, and no physical phone has run these bytes |
 | **13** | `searchd` | Encrypted semantic index over the content index; derives its index key from the keystore | Restart on failure | Present in the `agents` boot profile | **QEMU-verified** startup. End-to-end semantic retrieval in the guest remains unverified |
 | **14** | `agentd` | Companion orchestration: plan proposal, approval, cancellation and the encrypted companion journal | Restart on failure | Present in the `agents` boot profile | **QEMU-verified** startup. End-to-end companion journeys in the guest remain unverified |
 | **15** | `voiced` | Voice service: speech capture transport and role-routed synthesis | Restart on failure | Present in the `agents` boot profile. Speech recognition answers `STATUS_UNAVAILABLE` (see `docs/SPEECH_RECOGNITION.md`) | **QEMU-verified** startup. Capture and synthesis journeys in the guest remain unverified |
@@ -79,7 +79,7 @@ The initial test set is:
 
 The two pinned LiteRT-LM packages occupy about 2.56 GiB together. A fixed 6 GiB data image must also reserve space for filesystem overhead, applications, indexes, updates and user data. The ledger has a storage admission check, but the current model installer does not yet use it. Model files are data, not part of the kernel or OS executable.
 
-The current generation path checks free-RAM telemetry against an estimated working set and a foreground reserve. The separate ledger models resident and session reservations and reclamation, but is not yet authoritative long-lived `aid` state. Embedding admission and actual allocation accounting still need integration. Dynamic RAM does not guarantee that a particular model fits every configuration.
+The generation path reads the platform's free-RAM telemetry at every admission and compares it against an estimated working set and a foreground reserve. The reading is refreshed on each admission rather than frozen at the first one, so the comparison is against what the device reports now; a telemetry read the platform refuses leaves the previous figure in place, and a ledger whose first figure is taken before the platform has reported anything starts from a conservative 1 GiB assumption rather than from a device reading it never received. The embedding route is priced from the model file's own parsed geometry -- its key/value cache, its activation scratch, the tokenizer's heap budget and a bounded per-request overhead -- rather than from a fixed working-set constant. The separate ledger models resident and session reservations and reclamation, but is not yet authoritative long-lived `aid` state. Actual allocation accounting for a running model still needs integration, and dynamic RAM does not guarantee that a particular model fits every configuration.
 
 Run `python tools/download_official_gemma4.py --verify-only --with-embedding` to verify both pinned LiteRT-LM packages by exact length and SHA-256. A normal download also writes a small `.modelmanifest` beside each artifact. `userspace/system-service/src/litertlm.rs` validates the official 32-byte envelope, FlatBuffer section inventory, 16 KiB alignment and payload bounds without allocation or an external FlatBuffers crate. That inspection is not inference. A pure-Rust LiteRT-LM backend still requires TFLite graph parsing, metadata and tokenizer parsing, supported operators, quantized kernels, dynamic tensor/KV-cache handling, scheduling and numerical conformance tests.
 
@@ -231,6 +231,53 @@ revocation that the kernel does not restore fails the test.
 Launcher global search and authorized applications send the versioned AI IPC protocol to the service alias resolved to the registered `aid` task. The kernel verifies the peer and checks authority on every operation: inference requires `InferenceService`, retrieval additionally requires `SearchService` plus `ContentIndexRead`, and installation additionally requires `FileSystemWrite`. Revocation therefore affects the next request. The broker treats model output and indexed content as untrusted, uses bounded frames and buffers, and gives the model no shell, root, arbitrary VFS or hardware access.
 
 `aid` currently handles GGUF probing, generation, embedding requests, cancellation and replies. Its format-neutral provider selection and manifest verification are not yet wired into those paths. Search uses the retrieval service for launcher and authorized applications; the lexical baseline is labelled separately from neural output. End-to-end system-wide semantic retrieval has not been verified in the guest.
+
+#### What a request can carry, and what an answer can
+
+The two directions of the AI path have different capacities, and the difference is
+a property of the transport rather than of any one client.
+
+A **request** travels in the IPC mailbox, which carries 64 bytes
+(`interos_std::IPC_MAX_PAYLOAD`). A framed generation request spends 24 of them
+on the `AiInferenceRequest` header, so at most **40 bytes of a person's
+question** reach the service; a framed retrieval request spends 16, leaving at
+most **48 bytes of a search query**. A question longer than that cannot be
+sent. A client that holds more text than this must either refuse it or say
+that it was shortened: it must not report a request as made when nothing was
+sent, and it must not record a question as asked that the service never
+received.
+
+An **answer** travels the other way and is not bounded by the mailbox. An
+answer or a refusal that does not fit inline goes over a shared-memory answer
+channel, and only a 16-byte `AiStreamNotice` travels by IPC naming the
+channel, the answer's length and how many bytes actually made it. When no
+channel can be claimed, the caller receives the refusal's status together with
+a marker saying the reason was cut, rather than a fragment that stops
+mid-word with nothing saying so.
+
+A channel that still carries an answer the consumer has not read **cannot be
+claimed again by the same pair**. The kernel refuses the claim rather than
+emptying the ring (`ShmError::PipeBusy`, surfaced as `SyscallResult::PipeBusy`),
+because the bytes in the ring are the answer the producer already announced
+with a notice naming that channel and its length: emptying it would hand the
+consumer the *next* answer under the *previous* answer's notice, and two
+answers of the same length and the same status are indistinguishable on the
+wire. The consequence is deliberate and bounded: **two answers in flight take
+two channels**, a channel is released once its consumer has drained it, and a
+channel whose notice failed to be delivered holds its bytes until the
+consumer exits. With three dynamic channels, a caller that never drains holds
+all three and the service answers inline or with an explicitly marked cut,
+naming the reason.
+
+There is **no shared-memory route for requests today.** The kernel's dynamic
+pipe range is three ids (`PIPE_DYNAMIC_FIRST = 5`, `PIPE_DYNAMIC_COUNT = 3` in
+`kernel/src/ipc/shm_pipe.rs`) and the inference service claims all three for
+its answer channels. The SDK's `AiInferenceRequest.input_offset` field declares
+a zero-copy input offset into a shared-memory pipe, but no route honours it
+today: every caller writes `0`, and the service reads the request body from
+offset 24 of the mailbox frame. A request-pipe route is therefore a platform
+change, not a client change, and until it exists the 64-byte mailbox is the
+honest limit on what can be asked.
 
 ---
 
