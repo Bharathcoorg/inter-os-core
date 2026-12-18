@@ -112,8 +112,35 @@ jobs:
       - name: Cargo Check Workspace
         run: cargo check --workspace
 
+      # WHY this step names cases instead of just running them: the published
+      # model artifacts are 2 GB of weights that `.gitignore` keeps out of the
+      # repository, so this checkout holds none of them. The Rust cases that
+      # measure a real model file against a real model file refuse to run
+      # without one -- on purpose, because a case that opened nothing must
+      # not be reported as a green one. Run unmodified, this sweep would be
+      # red on every fresh checkout for a reason that has nothing to do with
+      # the code under test, and the alternative (a case that passes when it
+      # opened nothing) is the green lie this repository's truth contract
+      # exists to prevent.
+      #
+      # So the cases are left out BY NAME and the names are printed, so that
+      # the log says exactly which measurements did not happen here and why.
+      # The cases themselves are unchanged: on a host that holds the depot
+      # they run, they open the real file, and they fail if the file says
+      # anything other than what they assert.
+      #
+      # The list is kept honest by
+      # `tests/test_artifact_dependent_rust_cases_contract.py`, which runs the
+      # service's own test binary from a directory that holds no artifacts and
+      # compares the cases that fail there against this list.
       - name: Cargo Test Workspace (Host Unit Tests)
-        run: cargo test --workspace
+        run: |
+          echo "The published model artifacts are not in this repository, so the cases"
+          echo "that measure against them are named here and left out of this sweep:"
+          python tests/artifact_cases.py --list
+          echo ""
+          mapfile -t SKIP_ARGS < <(python tests/artifact_cases.py --skip-arguments)
+          cargo test --workspace -- "${SKIP_ARGS[@]}"
 
       # WHY this step exists: the signature envelope -- the versioned hybrid
       # signature container, and the code that decides whether a DEVICE's
