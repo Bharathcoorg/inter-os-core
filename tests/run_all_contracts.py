@@ -125,7 +125,7 @@ PINNED_FRAMEWORK_COLLECTED_CASES = {
     "tests/test_android_apk_container_contract.py": 4,
     "tests/test_android_app_verification_contract.py": 6,
     "tests/test_android_bionic_jni_contract.py": 4,
-    "tests/test_android_compat_contract.py": 3,
+    "tests/test_android_compat_contract.py": 4,
     "tests/test_android_guest_contract.py": 3,
     "tests/test_android_looper_lifecycle_contract.py": 3,
     "tests/test_android_manifest_components_contract.py": 6,

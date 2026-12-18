@@ -71,9 +71,44 @@ def test_android_framework_truth_contract_fails_closed_on_unimplemented_surfaces
     assert "UnsupportedApi" in framework
 
 
+def test_the_telephony_surface_reports_no_carrier_when_none_is_provisioned():
+    """The kernel must not publish a placeholder as a carrier's name.
+
+    WHY this matters: the telephony state is reset to its truthful hardware-
+    neutral state at boot and at the end of the subsystem's own self-test.
+    There is no provisioned profile on this platform, so there is no carrier
+    identity. The reset used to write the literal word "None" into the carrier
+    field, and that field is what the Android compatibility surface hands an
+    application as the network operator, and what the telephony status syscall
+    publishes as the operator's name. "None" is not a carrier -- it reads like
+    one. An empty string says "no operator".
+    """
+    telephony = read("kernel/src/telephony/mod.rs")
+    sim = read("kernel/src/telephony/sim.rs")
+    framework = read("kernel/src/compat/android/framework.rs")
+    # The placeholder must not be written anywhere.
+    assert 'carrier_operator = "None"' not in telephony, (
+        "the telephony reset writes the word \"None\" as the carrier's name"
+    )
+    # The field starts empty and the reset must leave it empty.
+    assert 'carrier_operator: ""' in sim, (
+        "a SIM with no provisioned profile holds no carrier identity"
+    )
+    assert 'carrier_operator: ""' in telephony, (
+        "the telephony state starts with no carrier identity"
+    )
+    # The surface must hand an empty carrier through as an empty string.
+    assert '"getNetworkOperator"' in framework
+    assert "if op.is_empty()" in framework, (
+        "the compatibility surface must pass an empty carrier through as an "
+        "empty string rather than substituting a placeholder"
+    )
+
+
 if __name__ == "__main__":
     test_android_framework_ui_lifecycle_state_machine_and_transitions()
     test_android_framework_service_surface_and_resolution()
     test_android_framework_truth_contract_fails_closed_on_unimplemented_surfaces()
+    test_the_telephony_surface_reports_no_carrier_when_none_is_provisioned()
     print("Android compat contract: PASS")
 

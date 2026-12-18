@@ -138,7 +138,15 @@ pub fn test_telephony() {
 
         let mut sim = SOVEREIGN_SIM.lock();
         sim.status = SimStatus::NoSim;
-        sim.carrier_operator = "None";
+        // WHY an empty carrier and not the word "None": there is no provisioned
+        // profile on this platform, so there is no carrier identity to report.
+        // The string "None" is not a carrier -- it is a placeholder that reads
+        // like one, and the Android compatibility surface hands this field to
+        // an application as the network operator, and the telephony status
+        // syscall publishes it as the operator's name. An empty string says
+        // "no operator"; "None" says something that is not the truth in either
+        // place.
+        sim.carrier_operator = "";
     }
 
     serial_println!("--- [Sovereign Telephony Subsystem 100% Attested & Enforced] ---");
@@ -159,7 +167,11 @@ pub fn init() {
     modem.sms_outbox.clear();
     let mut sim = SOVEREIGN_SIM.lock();
     sim.status = SimStatus::NoSim;
-    sim.carrier_operator = "None";
+    // WHY an empty carrier and not the word "None": see the same reset in
+    // `test_telephony` above. There is no provisioned profile, so there is no
+    // carrier identity; an empty string says "no operator" and the word
+    // "None" says something that reads like a carrier without being one.
+    sim.carrier_operator = "";
     serial_println!("[TELEPHONY] No physical baseband/SIM backend registered; runtime state remains offline.");
 }
 
