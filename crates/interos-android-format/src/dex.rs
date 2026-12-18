@@ -10,6 +10,7 @@
 //! without copying Linux kernel binders, Android ART internals, or ambient authority.
 
 use alloc::collections::BTreeMap;
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -547,7 +548,14 @@ impl DexPackage {
         // to decode that blob N times, multiplying records by N. A well-formed
         // DEX gives every class its own class_data_item, so a repeated offset
         // is decoded once and later sharers contribute no additional records.
-        let mut seen_class_data: Vec<usize> = Vec::new();
+        //
+        // WHY a set and not a vector: the number of class_defs is bounded only
+        // by the file length, so a crafted DEX can carry hundreds of thousands
+        // of them. A linear scan per class_def made the parse quadratic in
+        // that count -- tens of seconds of work for one artifact, and the
+        // child runtime parses every DEX several times per launch. The set
+        // answers the same question in a logarithmic number of comparisons.
+        let mut seen_class_data: BTreeSet<usize> = BTreeSet::new();
 
         for i in 0..class_defs_size {
             let offset_pos = class_defs_off + i * 32;
@@ -573,7 +581,7 @@ impl DexPackage {
             if seen_class_data.contains(&class_data_off) {
                 continue;
             }
-            seen_class_data.push(class_data_off);
+            seen_class_data.insert(class_data_off);
 
             let mut cur = class_data_off;
             let static_fields_size = read_uleb128(raw, &mut cur)?;

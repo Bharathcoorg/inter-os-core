@@ -63,6 +63,37 @@ def test_dex_amplification_is_bounded_by_input_length():
     assert "m.instruction_count.checked_mul(2)" in source
 
 
+def test_class_data_dedup_is_not_quadratic_in_either_dex_parser():
+    """The shared-class_data dedup must not cost a linear scan per class_def.
+
+    WHY this is pinned in BOTH parsers: the Ring-0 parser
+    (`kernel/src/compat/android/dex.rs`) and the Ring-3 crate parser
+    (`crates/interos-android-format/src/dex.rs`) are two independent
+    implementations of the same DEX walk, and a fix that lands in one of them
+    leaves the other carrying the same defect. The number of class_defs is
+    bounded only by the file length, so a crafted DEX with hundreds of
+    thousands of them made a linear `contains` per class_def quadratic -- tens
+    of seconds of work for one artifact, spent in Ring 0 on the
+    package-admission path.
+    """
+    for rel in (
+        "kernel/src/compat/android/dex.rs",
+        "crates/interos-android-format/src/dex.rs",
+    ):
+        source = _src(rel)
+        assert "seen_class_data" in source, f"{rel} lost the shared-class_data dedup"
+        assert "BTreeSet" in source, (
+            f"{rel} must answer the 'have I seen this class_data_off' question "
+            "with a set, not a linear scan over a vector"
+        )
+        assert "seen_class_data.push(" not in source, (
+            f"{rel} still appends to a vector, so the dedup is a linear scan"
+        )
+        assert "seen_class_data.insert(" in source, (
+            f"{rel} must record a seen class_data_off in the set"
+        )
+
+
 def test_rapp_authenticates_before_parsing_attacker_structure():
     source = _src("kernel/src/package/rapp.rs")
     start = source.index("pub fn parse_rapp")
