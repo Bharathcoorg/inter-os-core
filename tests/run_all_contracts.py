@@ -204,7 +204,7 @@ PINNED_FRAMEWORK_COLLECTED_CASES = {
     "tests/test_launcher_search_truth_contract.py": 14,
     "tests/test_launcher_volume_hud_contract.py": 6,
     "tests/test_licence_contracts.py": 3,
-    "tests/test_matrix_citation_tool_contract.py": 8,
+    "tests/test_matrix_citation_tool_contract.py": 11,
     "tests/test_memory_retirement_notice_contract.py": 9,
     "tests/test_messages_keyboard_truth_contract.py": 9,
     "tests/test_messages_truth_contract.py": 19,

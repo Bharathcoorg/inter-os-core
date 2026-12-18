@@ -91,7 +91,15 @@ class TestNoShadowedTest(unittest.TestCase):
         offenders = []
         for path in _python_sources(TESTS):
             try:
-                source = path.read_text(encoding="utf-8")
+                # WHY `utf-8-sig` and not `utf-8`: a byte-order mark is legal
+                # in a Python source file, and Python's own importer accepts
+                # one -- so a file that carries it is a file that runs. Reading
+                # it as plain `utf-8` leaves the mark as a character at the
+                # start of the source, and the parse then fails on a file
+                # that is not broken. The mark is stripped here exactly as
+                # the importer strips it, so this case reports shadowing and
+                # not an encoding.
+                source = path.read_text(encoding="utf-8-sig")
             except (OSError, UnicodeDecodeError):
                 continue
             try:
@@ -151,7 +159,7 @@ class TestNoShadowedTest(unittest.TestCase):
 
     def test_this_contract_does_not_shadow_itself(self):
         """The contract holds on its own file."""
-        duplicates = _shadowed_names(Path(__file__).read_text(encoding="utf-8"))
+        duplicates = _shadowed_names(Path(__file__).read_text(encoding="utf-8-sig"))
         self.assertEqual(duplicates, [])
 
 

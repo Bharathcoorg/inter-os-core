@@ -174,6 +174,92 @@ def test_a_definition_is_not_a_call():
         assert "not called in the file" in report[0][4], report
 
 
+def test_a_path_qualified_reference_is_a_call():
+    """An entry point handed on as a value is still a use of that entry point.
+
+    WHY this matters: the SDK entry points are reached as `std::package_install`
+    and passed to a transaction helper as a function pointer, so the line that
+    uses the entry point does not call it with parentheses. A tool that only
+    recognises `name(` calls refuses those rows as "the cited name is not
+    called in the file", which is not true and leaves the matrix un-repairable
+    after an ordinary edit.
+    """
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as directory:
+        tmp = Path(directory)
+        source = _write(
+            tmp,
+            "apps/example/src/lib.rs",
+            "fn alpha() {}\n"
+            "let outcome = transact(provider, &device, std::package_install);\n",
+        )
+        relative = source.relative_to(tmp).as_posix()
+        matrix = f"| `package_install` | `fs.read` | `{relative}:1` |\n"
+        original_root = tool.ROOT
+        tool.ROOT = tmp
+        try:
+            repaired, report = tool.repair(matrix)
+        finally:
+            tool.ROOT = original_root
+        assert len(report) == 1, report
+        assert report[0][3] == 2, report
+        assert f"`{relative}:2`" in repaired, repaired
+
+
+def test_a_longer_path_qualified_name_is_not_the_anchor():
+    """`transact_package_install` is not `package_install`.
+
+    WHY this matters: the word boundary in front of the anchor does not hold
+    when the character before it is a word character, so the longer name must
+    not satisfy a search for the shorter one. A tool that matched on the
+    suffix would anchor a row for the SDK entry point on a call to the
+    application's own helper of a similar name -- the same fault as anchoring
+    on a definition instead of a call.
+    """
+    assert not tool.calls("let outcome = transact_package_install(p);", "package_install"), (
+        "the tool treats a longer, differently-named helper as the anchor"
+    )
+
+
+def test_two_rows_citing_one_line_move_independently():
+    """Two rows that cite the same line are re-anchored one at a time.
+
+    WHY this matters: the evidence tables have rows that point at the same
+    line of the same file -- a surface creation and the event poll on the
+    line below it, for instance -- and an application edit can move both. A
+    repair that rewrites the line-number string everywhere it appears sends
+    BOTH rows to the same new line, and one of them then cites a line that
+    does not name its entry point at all. The report said one thing and the
+    file said another.
+    """
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as directory:
+        tmp = Path(directory)
+        source = _write(
+            tmp,
+            "apps/example/src/lib.rs",
+            "fn alpha() {}\nlet v = gamma();\nlet w = delta();\n",
+        )
+        relative = source.relative_to(tmp).as_posix()
+        matrix = (
+            f"| `gamma` | `fs.read` | `{relative}:1` |\n"
+            f"| `delta` | `fs.write` | `{relative}:1` |\n"
+        )
+        original_root = tool.ROOT
+        tool.ROOT = tmp
+        try:
+            repaired, report = tool.repair(matrix)
+        finally:
+            tool.ROOT = original_root
+        notes = {row[0]: row for row in report}
+        assert notes["gamma"][3] == 2, report
+        assert notes["delta"][3] == 3, report
+        assert f"| `gamma` | `fs.read` | `{relative}:2` |" in repaired, repaired
+        assert f"| `delta` | `fs.write` | `{relative}:3` |" in repaired, repaired
+
+
 def test_the_matrix_is_in_sync():
     """Every citation in the shipped matrix points at the line that names it.
 

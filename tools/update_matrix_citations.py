@@ -69,8 +69,21 @@ def calls(line: str, anchor: str) -> bool:
     WHY a definition is not a call: an application that wraps an SDK entry
     point in a function of its own names that function, and the line that
     defines it is the wrapper, not the call the row claims to point at.
+
+    WHY a PATH-QUALIFIED REFERENCE is a use: the SDK entry points are
+    reached as `std::package_install` and handed to a transaction helper as
+    a function pointer, so the line that uses the entry point does not call
+    it with parentheses. A path-qualified name is the entry point itself,
+    not the word appearing in prose -- and `transact_package_install` does
+    not match, because the word boundary in front of the anchor does not
+    hold when the character before it is a word character.
     """
     for match in re.finditer(r"\b" + re.escape(anchor) + r"\s*\(", line):
+        before = line[: match.start()].rstrip()
+        if before.endswith("fn"):
+            continue
+        return True
+    for match in re.finditer(r"(?:\w+::)+" + re.escape(anchor) + r"\b", line):
         before = line[: match.start()].rstrip()
         if before.endswith("fn"):
             continue
@@ -124,10 +137,36 @@ def repair(text: str) -> tuple:
             continue
         old_text = f"`{path}:{old_line}`"
         new_text = f"`{path}:{nearest}`"
-        if old_text not in repaired:
+        # WHY the replacement is scoped to the row that names the anchor and
+        # not a global string replace: two rows of the same table can cite
+        # the same line of the same file -- one row for `surface_create` and
+        # the next for `event_poll` both pointing at line 2368 before the
+        # repair. A global replace of "`path:2368`" then rewrites BOTH
+        # rows, and the row for `surface_create` ends up pointing at the
+        # line that `event_poll` was moved to. The report said one thing and
+        # the file said another, and the contract caught the file.
+        rows = [
+            index for index, row in enumerate(repaired.split("\n"))
+            if f"`{anchor}`" in row and old_text in row
+        ]
+        if not rows:
             report.append((anchor, path, old, None, "the citation is not in the matrix text"))
             continue
-        repaired = repaired.replace(old_text, new_text)
+        if len(rows) > 1:
+            report.append(
+                (
+                    anchor,
+                    path,
+                    old,
+                    None,
+                    f"{len(rows)} rows cite {old_text} for {anchor}, so the row to "
+                    "repair is not identified",
+                )
+            )
+            continue
+        repaired_rows = repaired.split("\n")
+        repaired_rows[rows[0]] = repaired_rows[rows[0]].replace(old_text, new_text, 1)
+        repaired = "\n".join(repaired_rows)
         report.append((anchor, path, old, nearest, "moved"))
     return repaired, report
 

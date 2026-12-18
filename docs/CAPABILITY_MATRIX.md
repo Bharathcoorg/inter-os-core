@@ -155,20 +155,20 @@ does not mint them to that application.
 | --- | --- | --- |
 | `service_list` | `system.control` | `apps/agent_manager/src/lib.rs:2254` |
 | `ipc_send` | `ai.inference`, `ai.resource_discovery`, `ipc.send`, `search.service` | `apps/agent_manager/src/lib.rs:2965` |
-| `receive_any` | `ipc.receive` | `apps/agent_manager/src/main.rs:2068` |
+| `receive_any` | `ipc.receive` | `apps/agent_manager/src/main.rs:2059` |
 | `settings_get` | `fs.read`, `fs.write` | `apps/agent_manager/src/lib.rs:3028` |
 | `rtc_get_time` | `rtc.read` | `apps/agent_manager/src/lib.rs:3101` |
 | `storage_query` | `fs.read`, `storage.raw_block` | `apps/agent_manager/src/lib.rs:3113` |
 | `shm_pipe_receive` | `shm.consumer` | `apps/agent_manager/src/main.rs:917` |
-| `log` | `serial.output` | `apps/agent_manager/src/main.rs:1531` |
-| `package_install` | `fs.read`, `fs.write` | `apps/agent_manager/src/main.rs:1716` |
-| `get_ticks` | `timer.tick` | `apps/agent_manager/src/main.rs:1794` |
-| `event_poll` | `event.poll` | `apps/agent_manager/src/main.rs:1824` |
-| `package_uninstall` | `fs.write` | `apps/agent_manager/src/main.rs:2582` |
-| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/agent_manager/src/main.rs:6581` |
-| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/agent_manager/src/main.rs:6594` |
-| `input_event_poll` | `event.poll` | `apps/agent_manager/src/main.rs:6634` |
-| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/agent_manager/src/main.rs:6682` |
+| `log` | `serial.output` | `apps/agent_manager/src/main.rs:1529` |
+| `package_install` | `fs.read`, `fs.write` | `apps/agent_manager/src/main.rs:1707` |
+| `get_ticks` | `timer.tick` | `apps/agent_manager/src/main.rs:1785` |
+| `event_poll` | `event.poll` | `apps/agent_manager/src/main.rs:1815` |
+| `package_uninstall` | `fs.write` | `apps/agent_manager/src/main.rs:2573` |
+| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/agent_manager/src/main.rs:6579` |
+| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/agent_manager/src/main.rs:6592` |
+| `input_event_poll` | `event.poll` | `apps/agent_manager/src/main.rs:6632` |
+| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/agent_manager/src/main.rs:6680` |
 
 **Declared but not exercised**: `CAP_CONTENT_INDEX`
 
@@ -287,10 +287,10 @@ the answer for being unparseable.
 | `settings_get` | `fs.read`, `fs.write` | `apps/camera/src/main.rs:318` |
 | `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/camera/src/main.rs:1929` |
 | `log` | `serial.output` | `apps/camera/src/main.rs:1947` |
-| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/camera/src/main.rs:2347` |
-| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/camera/src/main.rs:2364` |
-| `event_poll` | `event.poll` | `apps/camera/src/main.rs:2368` |
-| `input_event_poll` | `event.poll` | `apps/camera/src/main.rs:2429` |
+| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/camera/src/main.rs:2368` |
+| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/camera/src/main.rs:2385` |
+| `event_poll` | `event.poll` | `apps/camera/src/main.rs:2389` |
+| `input_event_poll` | `event.poll` | `apps/camera/src/main.rs:2445` |
 
 **Declared but not exercised**: none
 
