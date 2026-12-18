@@ -215,6 +215,21 @@ func (b *Builder) BuildBinary() ([]byte, error) {
 			return nil, fmt.Errorf("rapp: capability %d is outside the RAPP manifest ladder (1..=32 plus 40, 41 and 42)", uint16(cap))
 		}
 	}
+	// Fail closed on an identifier the kernel's parser would refuse or
+	// reinterpret. kernel/src/package/rapp.rs, is_valid_package_id, admits a
+	// package id only as 1..=32 UTF-8 bytes with no NUL, no '/', no '\' and no
+	// "..". The old code silently truncated anything longer into the 32-byte
+	// field, and the package registry is keyed by this field: two long ids
+	// sharing a prefix would have produced one identity, a silent rename the
+	// developer never declared.
+	pkgIDBytes := []byte(b.packageID)
+	if len(pkgIDBytes) == 0 || len(pkgIDBytes) > 32 ||
+		bytes.Contains(pkgIDBytes, []byte{0}) ||
+		bytes.Contains(pkgIDBytes, []byte{'/'}) ||
+		bytes.Contains(pkgIDBytes, []byte{'\\'}) ||
+		strings.Contains(b.packageID, "..") {
+		return nil, errors.New("rapp: package ID must be 1..=32 UTF-8 bytes with no NUL, '/', '\\' or \"..\" (the kernel's is_valid_package_id)")
+	}
 
 	const headerSize = 0xB4
 	capsSize := len(b.capabilities) * 2
@@ -224,7 +239,7 @@ func (b *Builder) BuildBinary() ([]byte, error) {
 	binary.Write(buf, binary.LittleEndian, RappVersion)
 	binary.Write(buf, binary.LittleEndian, uint16(b.arch))
 	var pkgID [32]byte
-	copy(pkgID[:], []byte(b.packageID))
+	copy(pkgID[:], pkgIDBytes)
 	buf.Write(pkgID[:])
 	buf.Write(b.publisherKey[:])
 	binary.Write(buf, binary.LittleEndian, b.version.Major)

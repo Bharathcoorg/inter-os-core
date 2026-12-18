@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"sort"
 	"testing"
 )
 
@@ -78,12 +79,26 @@ var wantGrants = []wantGrant{
 	{perm: "telemetry.battery", manifest: []CapabilityType{19}, consent: []SensitivePermission{}},
 }
 
+// capsEqual compares two capability lists as MULTISETS.
+//
+// WHY not in order: the kernel folds a manifest's capability list into a set
+// of permissions (kernel/src/package/dependency.rs, from_rapp_capabilities),
+// so the order the SDK emits them in carries no meaning to the platform. Both
+// SDKs emit in the order the capabilities were added.
+//
+// WHY as a multiset and not a set: a repeated capability is still two entries
+// in the header's capability table, and the header's count field says so.
+// Comparing sets would let a duplicate slip past unnoticed.
 func capsEqual(got, want []CapabilityType) bool {
 	if len(got) != len(want) {
 		return false
 	}
-	for i := range got {
-		if got[i] != want[i] {
+	gotSorted := append([]CapabilityType(nil), got...)
+	wantSorted := append([]CapabilityType(nil), want...)
+	sort.Slice(gotSorted, func(i, j int) bool { return gotSorted[i] < gotSorted[j] })
+	sort.Slice(wantSorted, func(i, j int) bool { return wantSorted[i] < wantSorted[j] })
+	for i := range gotSorted {
+		if gotSorted[i] != wantSorted[i] {
 			return false
 		}
 	}
@@ -332,7 +347,7 @@ func TestManifestLadderMatchesTheKernel(t *testing.T) {
 		want uint16
 	}{
 		{name: "SerialOutput", id: CapSerialOutput, want: 1},
-		{name: "FrameBufferDirect", id: CapFrameBuffer, want: 2},
+		{name: "FrameBufferDirect", id: CapFrameBufferDirect, want: 2},
 		{name: "TimerTickRead", id: CapTimerTickRead, want: 3},
 		{name: "HardwarePortIo", id: CapHardwarePortIo, want: 4},
 		{name: "IpcSend", id: CapIpcSend, want: 5},

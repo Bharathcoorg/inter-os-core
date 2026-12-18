@@ -37,24 +37,24 @@ const (
 type CapabilityType uint16
 
 const (
-	CapSerialOutput     CapabilityType = 1
-	CapFrameBuffer      CapabilityType = 2
-	CapTimerTickRead    CapabilityType = 3
-	CapHardwarePortIo   CapabilityType = 4
-	CapIpcSend          CapabilityType = 5
-	CapIpcReceive       CapabilityType = 6
-	CapProcessSpawn     CapabilityType = 7
-	CapProcessKill      CapabilityType = 8
-	CapFileSystemRead   CapabilityType = 9
-	CapFileSystemWrite  CapabilityType = 10
-	CapStorageRawBlock  CapabilityType = 11
-	CapNetworkSocket    CapabilityType = 12
-	CapNetworkSend      CapabilityType = 13
-	CapNetworkReceive   CapabilityType = 14
-	CapShmProducer      CapabilityType = 15
-	CapShmConsumer      CapabilityType = 16
-	CapEventPoll        CapabilityType = 17
-	CapSystemControl    CapabilityType = 18
+	CapSerialOutput      CapabilityType = 1
+	CapFrameBufferDirect CapabilityType = 2
+	CapTimerTickRead     CapabilityType = 3
+	CapHardwarePortIo    CapabilityType = 4
+	CapIpcSend           CapabilityType = 5
+	CapIpcReceive        CapabilityType = 6
+	CapProcessSpawn      CapabilityType = 7
+	CapProcessKill       CapabilityType = 8
+	CapFileSystemRead    CapabilityType = 9
+	CapFileSystemWrite   CapabilityType = 10
+	CapStorageRawBlock   CapabilityType = 11
+	CapNetworkSocket     CapabilityType = 12
+	CapNetworkSend       CapabilityType = 13
+	CapNetworkReceive    CapabilityType = 14
+	CapShmProducer       CapabilityType = 15
+	CapShmConsumer       CapabilityType = 16
+	CapEventPoll         CapabilityType = 17
+	CapSystemControl     CapabilityType = 18
 
 	// Domain-scoped SystemControl grants. Each is SystemControl with INVOKE
 	// rights bound to one service object, so holding one confers no authority

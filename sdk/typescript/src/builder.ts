@@ -295,6 +295,19 @@ export class RappBuilder {
   public setArch(arch: RappArch): this { this.arch = arch; return this; }
 
   public setVersion(major: number, minor: number, patch: number): this {
+    // Fail closed on a width the ABI does not have: the kernel reads the
+    // version as three u16 fields at 0x48/0x4A/0x4C (kernel/src/package/
+    // rapp.rs, parse_rapp), and DataView.setUint16 wraps anything above
+    // 65535 modulo 65536. A wrapped version is a different version than the
+    // one declared, and update ordering is decided by it, so the builder
+    // refuses instead of silently renaming the package's version.
+    for (const part of [major, minor, patch]) {
+      if (!Number.isInteger(part) || part < 0 || part > 65535) {
+        throw new Error(
+          "RAPP: version components must be integers in 0..=65535 (the kernel's u16 version fields)",
+        );
+      }
+    }
     this.version = [major, minor, patch];
     return this;
   }
@@ -335,6 +348,26 @@ export class RappBuilder {
     }
 
     const enc = new TextEncoder();
+    const pkgBytes = enc.encode(this.packageId);
+    // Fail closed on an identifier the kernel's parser would refuse or
+    // reinterpret. kernel/src/package/rapp.rs, is_valid_package_id, admits a
+    // package id only as 1..=32 UTF-8 bytes with no NUL, no '/', no '\' and
+    // no "..". The old code silently truncated anything longer into the
+    // 32-byte field, and the package registry is keyed by this field: two
+    // long ids sharing a prefix would have produced one identity, a silent
+    // rename the developer never declared.
+    if (
+      pkgBytes.length === 0 ||
+      pkgBytes.length > 32 ||
+      pkgBytes.includes(0x00) ||
+      pkgBytes.includes(0x2f) ||
+      pkgBytes.includes(0x5c) ||
+      this.packageId.includes("..")
+    ) {
+      throw new Error(
+        "RAPP: package ID must be 1..=32 UTF-8 bytes with no NUL, '/', '\\' or \"..\" (the kernel's is_valid_package_id)",
+      );
+    }
     const digest = sha256(this.payload);
     const headerSize = 0xB4;
     const out = new Uint8Array(headerSize + this.capabilities.length * 2 + this.payload.length);
@@ -344,8 +377,7 @@ export class RappBuilder {
     view.setUint16(0x04, 2, true);
     view.setUint16(0x06, this.arch, true);
 
-    const pkgBytes = enc.encode(this.packageId);
-    out.set(pkgBytes.subarray(0, 32), 0x08);
+    out.set(pkgBytes, 0x08);
     out.set(this.publisherKey, 0x28);
 
     view.setUint16(0x48, this.version[0], true);
