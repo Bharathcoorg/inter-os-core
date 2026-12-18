@@ -4,15 +4,21 @@
 /**
  * Minimal ambient declarations for the Node built-in modules this SDK uses.
  *
- * WHY these exist: `npm run build` must pass on a host that has no
- * `@types/node` installed, and the repository's dependency policy forbids
- * adding one. These declarations type ONLY the surface the SDK actually calls
- * -- node:crypto in src/crypto.ts, node:test and node:assert/strict in
- * src/test.ts, and the Buffer global -- so they are build configuration, not
- * a fabricated API. The runtime behaviour they describe is executed by
- * `node --test src/test.ts` and by tests/test_sdk_rapp_abi_contract.py, which
- * run the real implementations under Node; a mismatch between these
- * declarations and Node would surface as a failing test, not as a silent lie.
+ * WHY these exist: `npm run build` must pass on a machine that has only the
+ * one dependency this package declares -- the TypeScript compiler. Without
+ * these declarations, `tsc` would have no types for `node:crypto`,
+ * `node:test` and `node:assert/strict`, and the SDK would need a large
+ * ambient type package whose Node version could drift away from the runtime
+ * the tests actually execute on.
+ *
+ * These declarations type ONLY the surface the SDK actually calls -- the
+ * crypto calls in src/crypto.ts, the test harness calls in src/test.ts, and
+ * the Buffer global -- so they are build configuration, not a fabricated API.
+ * The runtime behaviour they describe is executed by `npm test`
+ * (node --test dist/test.js) and by tests/test_permission_mapping_contract.py,
+ * which cross-checks the same table against the kernel source; a mismatch
+ * between these declarations and Node would surface as a failing test, not as
+ * a silent lie.
  *
  * If the SDK ever calls a Node API that is not declared below, tsc fails and
  * the missing surface must be added here deliberately. If `@types/node` is

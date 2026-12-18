@@ -65,13 +65,34 @@ jobs:
           echo "  PLATFORM TRUTH: Cargo Workspace Member Audit"
           echo "============================================================"
           echo "Workspace Members (Validated by cargo check/test --workspace):"
-          echo "  - sdk/rust/interos-std"
+          echo "  - apps/settings"
+          echo "  - apps/dialer"
+          echo "  - apps/vault"
+          echo "  - apps/camera"
+          echo "  - apps/file_manager"
+          echo "  - apps/browser"
+          echo "  - apps/messages"
+          echo "  - apps/calendar"
+          echo "  - apps/music"
+          echo "  - apps/calculator"
+          echo "  - apps/compositor"
+          echo "  - apps/launcher"
+          echo "  - apps/gallery"
+          echo "  - apps/notes"
+          echo "  - apps/agent_manager"
+          echo "  - apps/video_player"
+          echo "  - apps/webview_demo"
           echo "  - userspace/init"
           echo "  - userspace/system-service"
-          echo "  - apps (17 sovereign applications):"
-          echo "      agent_manager, browser, calculator, calendar, camera,"
-          echo "      compositor, dialer, file_manager, gallery, launcher,"
-          echo "      messages, music, notes, settings, vault, video_player, webview_demo"
+          echo "  - userspace/update-agent"
+          echo "  - sdk/rust/interos-std"
+          echo "  - crates/interos-android-format"
+          echo "  - crates/interos-acr"
+          echo "  - crates/interos-attestation"
+          echo "  - crates/interos-fdt"
+          echo "  - crates/interos-ota"
+          echo "  - crates/interos-pqc"
+          echo "  - crates/ota-qemu-tool"
           echo ""
           echo "Excluded Components (NOT validated by cargo test --workspace):"
           echo "  - boot (BIOS bootloader, x86_64 hosted tool)"
@@ -81,6 +102,11 @@ jobs:
           echo "  - kernel/src/compat/android/shared"
           echo "  - tools/mkbootimg"
           echo "  - tests/rust/fdt"
+          echo ""
+          echo "Other Public SDKs (NOT Cargo members; validated by the"
+          echo "'Tier 1: Public SDK Build & Test' job, not by cargo):"
+          echo "  - sdk/typescript  (npm ci, tsc, node --test)"
+          echo "  - sdk/go          (go build, go vet, go test)"
           echo "============================================================"
 
       - name: Cargo Check Workspace
@@ -101,6 +127,67 @@ jobs:
 
       - name: Run Full Contract Test Battery
         run: python tests/run_all_contracts.py
+
+  tier1-sdk-verification:
+    name: "Tier 1: Public SDK Build & Test"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      # WHY this job exists: the TypeScript and Go SDKs are the public
+      # packaging surface for third-party .rapp authors, and until this job
+      # existed nothing in CI compiled or ran them. The Go SDK carried a
+      # failing test and an example that did not compile, and the TypeScript
+      # SDK depended on a globally installed `tsc` that a clean machine does
+      # not have. Both went unnoticed because no gate looked at them.
+      #
+      # The Rust SDK (sdk/rust/interos-std) is a Cargo workspace member and is
+      # validated by the `cargo check/test --workspace` steps in tier 1; it is
+      # listed here for completeness and is NOT rebuilt in this job.
+
+      - name: Report SDK Validation Coverage
+        run: |
+          echo "============================================================"
+          echo "  PLATFORM TRUTH: SDK Validation Coverage"
+          echo "============================================================"
+          echo "Validated by this job:"
+          echo "  - sdk/typescript  (npm ci, tsc, node --test)"
+          echo "  - sdk/go          (go build, go vet, go test)"
+          echo ""
+          echo "Validated elsewhere:"
+          echo "  - sdk/rust/interos-std  (cargo check/test --workspace, tier 1)"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build and Test the TypeScript SDK
+        working-directory: sdk/typescript
+        run: |
+          npm ci
+          npm run build
+          npm test
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          # WHY caching is off: the Go SDK has no external dependencies at all
+          # (there is no go.sum, and go.mod declares no requirements), so there
+          # is nothing to cache and the build takes seconds. Leaving the
+          # action's default cache on would make it demand a go.sum that
+          # correctly does not exist.
+          cache: false
+
+      - name: Build, Vet and Test the Go SDK
+        working-directory: sdk/go
+        run: |
+          go build ./...
+          go vet ./...
+          go test ./...
 
   tier2-multiarch-microkernel:
     name: "Tier 2: Microkernel & Multi-Architecture Builds"
