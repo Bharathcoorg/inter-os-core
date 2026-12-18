@@ -385,14 +385,14 @@ the answer for being unparseable.
 
 | SDK entry point | Capability checked by the kernel | Evidence |
 | --- | --- | --- |
-| `get_ticks` | `timer.tick` | `apps/gallery/src/main.rs:141` |
-| `settings_get` | `fs.read`, `fs.write` | `apps/gallery/src/main.rs:872` |
-| `log` | `serial.output` | `apps/gallery/src/main.rs:977` |
-| `settings_set` | `fs.write` | `apps/gallery/src/main.rs:2093` |
-| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/gallery/src/main.rs:6098` |
-| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/gallery/src/main.rs:6119` |
-| `event_poll` | `event.poll` | `apps/gallery/src/main.rs:6126` |
-| `input_event_poll` | `event.poll` | `apps/gallery/src/main.rs:6240` |
+| `get_ticks` | `timer.tick` | `apps/gallery/src/main.rs:142` |
+| `settings_get` | `fs.read`, `fs.write` | `apps/gallery/src/main.rs:873` |
+| `log` | `serial.output` | `apps/gallery/src/main.rs:978` |
+| `settings_set` | `fs.write` | `apps/gallery/src/main.rs:2094` |
+| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/gallery/src/main.rs:6131` |
+| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/gallery/src/main.rs:6152` |
+| `event_poll` | `event.poll` | `apps/gallery/src/main.rs:6159` |
+| `input_event_poll` | `event.poll` | `apps/gallery/src/main.rs:6273` |
 
 **Declared but not exercised**: `CAP_CONTENT_INDEX`, `CAP_CONTENT_INTENT`
 
@@ -472,15 +472,15 @@ the answer for being unparseable.
 | SDK entry point | Capability checked by the kernel | Evidence |
 | --- | --- | --- |
 | `settings_set` | `fs.write` | `apps/music/src/lib.rs:546` |
-| `settings_get` | `fs.read`, `fs.write` | `apps/music/src/lib.rs:1371` |
+| `settings_get` | `fs.read`, `fs.write` | `apps/music/src/lib.rs:1439` |
 | `log` | `serial.output` | `apps/music/src/main.rs:276` |
-| `get_ticks` | `timer.tick` | `apps/music/src/main.rs:2893` |
-| `ipc_send` | `ai.inference`, `ipc.send`, `search.service` | `apps/music/src/main.rs:3607` |
-| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/music/src/main.rs:3762` |
-| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/music/src/main.rs:3793` |
-| `event_poll` | `event.poll` | `apps/music/src/main.rs:3814` |
-| `input_event_poll` | `event.poll` | `apps/music/src/main.rs:3826` |
-| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/music/src/main.rs:3842` |
+| `get_ticks` | `timer.tick` | `apps/music/src/main.rs:2907` |
+| `ipc_send` | `ai.inference`, `ipc.send`, `search.service` | `apps/music/src/main.rs:3631` |
+| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/music/src/main.rs:3801` |
+| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/music/src/main.rs:3832` |
+| `event_poll` | `event.poll` | `apps/music/src/main.rs:3853` |
+| `input_event_poll` | `event.poll` | `apps/music/src/main.rs:3865` |
+| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/music/src/main.rs:3881` |
 | `audio_stream_open` | `audio.stream` | `apps/music/src/playback.rs:384` |
 | `audio_stream_status` | `audio.stream` | `apps/music/src/playback.rs:711` |
 | `audio_stream_write` | `audio.stream` | `apps/music/src/playback.rs:773` |
